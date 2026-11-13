@@ -460,4 +460,9 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
+// DS4_MODULE_WARM=1 (lazy module loading): every kernel this binary registered loaded on the current device now, the
+// names holding a DS4_MODULE_WARM_SKIP substring left lazy; {loaded, failed}.  Defined in ds4_main.cpp
+bool module_warm_on();
+std::pair<int, int> module_warm_current();
+
 }  // namespace maya::ds4

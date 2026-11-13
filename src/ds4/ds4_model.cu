@@ -4325,6 +4325,16 @@ struct Model::Impl {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
+            if (module_warm_on()) {   // (DS4_MODULE_WARM: our kernels in before the budgets read the free VRAM)
+                size_t f0 = 0, f1 = 0, tot = 0;
+                CK(mem_info(&f0, &tot));
+                const double t0 = now_ms();
+                const auto [n, bad] = module_warm_current();
+                CK(mem_info(&f1, &tot));
+                std::fprintf(stderr, "ds4: CUDA%d DS4_MODULE_WARM: %d kernels loaded (%d not) in %.0f ms, %.0f MiB; the "
+                                     "rest (cuBLAS's) load lazily\n",
+                             d.id, n, bad, now_ms() - t0, ((double) f0 - (double) f1) / 1048576.0);
+            }
             CK(mem_info(&d.free0, &d.total));
         }
         late_read();   // (#1026: what this PC's start and requests took after the plan before - kept free beside it)
@@ -16478,6 +16488,7 @@ struct Model::Impl {
         cudaGetDevice(&cur);
         const uint64_t avail0 = ram_avail();
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        if (ok && module_warm_on()) (void) module_warm_current();   // (a helper GPU outside devs: its kernels too)
         size_t fr = 0, tot = 0;
         cudaDeviceProp pr{};
         ok = ok && mem_info(&fr, &tot) == cudaSuccess && cudaGetDeviceProperties(&pr, helper_id) == cudaSuccess;
