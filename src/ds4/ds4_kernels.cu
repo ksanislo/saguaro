@@ -5376,6 +5376,8 @@ void win_submit(cudaStream_t s) {
     (void) s;
 #endif
 }
+static std::atomic<bool> g_xfer_wait1{false};
+void xfer_wait1(bool on) { g_xfer_wait1.store(on); }
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
@@ -5385,7 +5387,7 @@ void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s)
         const char* v = std::getenv("DS4_XFER_WAIT1");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    if (wait1) {
+    if (wait1 || g_xfer_wait1.load(std::memory_order_relaxed)) {
         pdl_launch(wait_flags_kernel, 1, 32, 0, s, flag, 1, 0, seq);
         pdl_launch(xfer_copy_kernel, blocks, kThreads, 0, s, x);
         return;

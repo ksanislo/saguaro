@@ -1960,6 +1960,15 @@ struct Model::Impl {
     std::mutex ep_mu;
     std::condition_variable ep_cv;
     std::deque<EpJob> ep_q;
+    unsigned* ep_abort = nullptr;   // host-mapped [kRing]: a take's release (its slot's job will not be published)
+    struct EpLive {
+        int il;
+        unsigned seq;
+        double t;
+    };
+    std::deque<EpLive> ep_live;     // (DS4_EP_DEBUG) the queued jobs not yet answered, for the stall dump
+    bool ep_debug = false;
+    std::thread ep_wd;
     bool ep_quit = false;
     std::atomic<bool> ep_dead{false};
     std::thread ep_th;
@@ -17358,6 +17367,7 @@ struct Model::Impl {
         if (o.expert_cache) bad += " the expert cache (pass --no-expert-cache)";
         if (!pk.gguf) bad += " a non-GGUF pack";
         if (helper_id >= 0) bad += " DS4_HELPER";
+        if (sync_decode || async_max_t < kWin) bad += " DS4_SYNC / DS4_ASYNC_T < 16 (EP runs on async windows only)";
         if (!bad.empty()) {
             err = "DS4_EP=1 (static expert parallel decode) refuses:" + bad;
             return false;
@@ -17414,6 +17424,7 @@ struct Model::Impl {
             pools += " CUDA" + std::to_string(d.id) + " " + std::to_string(P.cap >> 20) + " MiB";
         }
         ep_on = true;
+        xfer_wait1(true);   // (a partner's 64-block hand-off spin kept its EP kernels off the card: the hang of 11-15)
         std::fprintf(stderr, "ds4: DS4_EP on: %s; each card's pool for its partner's experts (share %.2f of its expert "
                              "room):%s; decode only (the expert cache, prefetch, borrow, reader, read help and elastic "
                              "take are off)\n", said.c_str(), share, pools.c_str());
@@ -17472,7 +17483,9 @@ struct Model::Impl {
     bool ep_open(std::string& err) {
         if (!ep_on) return true;
         const size_t D = (size_t) g.dim, FF = (size_t) g.ff, WE = (size_t) kWin * kPicks;
-        if (!hmap(ep_flags, (size_t) 2 * kRing + 32, err) || !hmap(ep_res, (size_t) kRing * kWin * D, err)) return false;
+        if (!hmap(ep_flags, (size_t) 2 * kRing + 32, err) || !hmap(ep_res, (size_t) kRing * kWin * D, err) ||
+            !hmap(ep_abort, (size_t) kRing, err))
+            return false;
         int lo = 0, hi = 0;
         for (size_t di = 0; di < devs.size(); ++di) {
             EpDev& P = ep_devs[di];
@@ -17510,8 +17523,11 @@ struct Model::Impl {
             }
             CK(cudaMemcpy(l.vram_tab, own.data(), own.size() * 8, cudaMemcpyHostToDevice));
         }
-        if (!ep_check(err)) return false;
+        if (!ep_check(err) || !ep_check_routed(err)) return false;
         ep_th = std::thread([this] { ep_loop(); });
+        const char* dv = ds4_env("DS4_EP_DEBUG");
+        ep_debug = dv != nullptr && std::atoi(dv) != 0;
+        if (ep_debug) ep_wd = std::thread([this] { ep_watch(); });
         std::fprintf(stderr, "ds4: DS4_EP: %d layers split; check passed\n", layers);
         return true;
     }
@@ -17523,8 +17539,8 @@ struct Model::Impl {
         const size_t D = (size_t) g.dim;
         const int e0 = gg::launch_errors();
         if (cudaSetDevice(devs[(size_t) l.ep_dev].id) != cudaSuccess) return false;
-        helper_take(req, sq, l.k_exp, g.dim, l.ep_tab, l.n_exp, P.plan, P.w, P.x, ep_flags + slot,
-                    ep_flags + 2 * kRing, P.st);
+        helper_take(req, sq, l.k_exp, g.dim, l.ep_tab, l.n_exp, P.plan, P.w, P.x, ep_flags + slot, ep_abort + slot,
+                    P.st);
         float* out = ep_res + (size_t) slot * kWin * D;
         bool ok = true;
         if (T > 1 && !tokens) {
@@ -17596,9 +17612,68 @@ struct Model::Impl {
         {
             std::lock_guard<std::mutex> lk(ep_mu);
             for (int il = 0; il < g.nl; ++il)
-                if (L[(size_t) il].ep_dev >= 0 && wp.seq[il] != 0) ep_q.push_back({il, wp.seq[il], T});
+                if (L[(size_t) il].ep_dev >= 0 && wp.seq[il] != 0) {
+                    ep_abort[wp.seq[il] % kRing] = 0u;   // (its slot's last job answered: the window before it ended)
+                    ep_q.push_back({il, wp.seq[il], T});
+                    if (ep_debug) ep_live.push_back({il, wp.seq[il], now_ms()});
+                }
         }
         ep_cv.notify_one();
+    }
+    // (a window that failed after ep_window) its jobs the owner never published: their takes released (they compute
+    // nothing and answer), waited for up to 2 s - so the next window's takes are not queued behind a take that waits for good
+    void ep_release(const WinPlan& wp) {
+        if (!ep_on) return;
+        std::vector<unsigned> open_;
+        for (int il = 0; il < g.nl; ++il) {
+            const unsigned sq = wp.seq[il];
+            if (L[(size_t) il].ep_dev < 0 || sq == 0) continue;
+            if (*(volatile unsigned*) (ep_flags + kRing + sq % kRing) == sq) continue;
+            *(volatile unsigned*) (ep_abort + sq % kRing) = 1u;
+            open_.push_back(sq);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const double t0 = now_ms();
+        for (unsigned sq : open_)
+            while (*(volatile unsigned*) (ep_flags + kRing + sq % kRing) != sq && now_ms() - t0 < 2000.0)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+        size_t left = 0;
+        for (unsigned sq : open_) left += *(volatile unsigned*) (ep_flags + kRing + sq % kRing) != sq;
+        if (!open_.empty())
+            std::fprintf(stderr, "ds4: DS4_EP: a failed window: %zu partner takes released%s\n", open_.size(),
+                         left ? (", " + std::to_string(left) + " did not answer - restart the engine").c_str() : "");
+    }
+    // (DS4_EP_DEBUG=1) a queued job unanswered for 10 s: every unanswered job's state, once a stall (all host-mapped)
+    void ep_watch() {
+        bool said = false;
+        unsigned front = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::lock_guard<std::mutex> lk(ep_mu);
+            if (ep_quit) return;
+            while (!ep_live.empty() && *(volatile unsigned*) (ep_flags + kRing + ep_live.front().seq % kRing) ==
+                                           ep_live.front().seq)
+                ep_live.pop_front();
+            if (ep_live.empty() || ep_live.front().seq != front) said = false;
+            if (ep_live.empty()) continue;
+            front = ep_live.front().seq;
+            if (said || now_ms() - ep_live.front().t < 10000.0) continue;
+            said = true;
+            std::fprintf(stderr, "ds4: DS4_EP_DEBUG: stalled %.1f s; %zu jobs not answered, %zu not yet enqueued:\n",
+                         (now_ms() - ep_live.front().t) / 1000.0, ep_live.size(), ep_q.size());
+            int n = 0;
+            for (const EpLive& j : ep_live) {
+                if (++n > 16) break;
+                const int sl = (int) (j.seq % kRing);
+                const Layer& l = L[(size_t) j.il];
+                std::fprintf(stderr, "ds4: DS4_EP_DEBUG:   layer %d CUDA%d -> CUDA%d seq %u slot %d: reqs.seq %u T %d, took %u, "
+                                     "answered %u, abort %u, resps.seq %u\n", j.il, devs[(size_t) l.dev].id,
+                             devs[(size_t) l.ep_dev].id, j.seq, sl, *(volatile unsigned*) &reqs[sl].seq,
+                             *(volatile int*) &reqs[sl].T, *(volatile unsigned*) (ep_flags + sl),
+                             *(volatile unsigned*) (ep_flags + kRing + sl), *(volatile unsigned*) (ep_abort + sl),
+                             *(volatile unsigned*) &resps[sl].seq);
+            }
+        }
     }
     // the load check, on a private request (no service thread yet): every split layer, its partner's picks of up to k
     // of its experts, through the token path (T 1) and the window path at T 2, 3, 5, 9, 16 (token 0 the same, the others
@@ -17680,15 +17755,152 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: DS4_EP check: %d layers, token and window paths alike on the partners, ep_add exact\n", n);
         return true;
     }
+    // the routed check (after ep_check, before any request): a split layer's real token path end to end - the owner's
+    // routing on its table (the tags) into the decode ring at seq % kRing, the partner's take there while the partner's
+    // own stream waits on a hand-off (xfer_get, as in a window: the 11-15 hang), its kernels, ep_add on the owner.  Each
+    // layer at T 1 and 3; no answer in 5 s fails the load (the take released, nothing left spinning).  Checked: every
+    // tagged pick planned 0, every other its table entry, x published, ep_add's sum = the partial a private request of
+    // the same picks gives
+    bool ep_check_routed(std::string& err) {
+        const size_t D = (size_t) g.dim;
+        unsigned* hold = ep_flags + 2 * kRing + 8;   // (the partner stream's hand-off flag)
+        Req* rq = nullptr;
+        if (!hmap(rq, 1, err)) return false;
+        uint32_t rng = 0x2545f491u;
+        auto rnd = [&] {
+            rng = rng * 1664525u + 1013904223u;
+            return ((rng >> 8) & 0xffff) / 32768.0f - 1.0f;
+        };
+        unsigned sq = 0x40000000u;
+        int n = 0, tagged = 0;
+        std::vector<float*> o1s(devs.size(), nullptr);
+        auto fail = [&](const Layer& l, const std::string& why) {
+            err = "DS4_EP routed check: layer " + std::to_string(l.il) + " (CUDA" + std::to_string(devs[(size_t) l.dev].id) +
+                  " -> CUDA" + std::to_string(devs[(size_t) l.ep_dev].id) + "): " + why;
+            return false;
+        };
+        for (const Layer& l : L) {
+            if (l.ep_dev < 0) continue;
+            std::vector<int> mine, other;
+            for (int e = 0; e < l.n_exp; ++e) (ep_owned(l, e) ? mine : other).push_back(e);
+            if (mine.empty()) continue;
+            std::vector<unsigned long long> tab((size_t) l.n_exp);
+            Dev& d = devs[(size_t) l.dev];
+            Dev& pd = devs[(size_t) l.ep_dev];
+            EpDev& P = ep_devs[(size_t) l.ep_dev];
+            cudaSetDevice(d.id);
+            CK(cudaMemcpy(tab.data(), l.vram_tab, tab.size() * 8, cudaMemcpyDeviceToHost));
+            std::vector<float> bias((size_t) l.n_exp, 0.0f);
+            if (l.gate_bias != nullptr) CK(cudaMemcpy(bias.data(), l.gate_bias, bias.size() * 4, cudaMemcpyDeviceToHost));
+            float mb = 0.0f;
+            for (float b : bias) mb = std::max(mb, std::fabs(b));
+            const float hi = std::max(30.0f, (2.0f * mb + 2.0f) * (2.0f * mb + 2.0f));   // (sqrt(hi) beats any bias)
+            for (int T : {1, 3}) {
+                const unsigned s1 = ++sq;
+                const int slot = (int) (s1 % kRing);
+                std::vector<float> lg((size_t) T * 1024, -30.0f), x((size_t) T * D);
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < l.k_exp; ++i) {
+                        const bool m = (i & 1) == 0 || other.empty();
+                        lg[(size_t) t * 1024 + (size_t) (m ? mine[(size_t) (i + 3 * t) % mine.size()]
+                                                           : other[(size_t) (i * 13 + 5 * t) % other.size()])] = hi;
+                    }
+                for (float& v : x) v = rnd();
+                CK(cudaMemcpy(d.glog, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d.x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+                *(volatile unsigned*) hold = 0u;
+                *(volatile unsigned*) (ep_abort + slot) = 0u;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                // the partner: its own stream waiting on a hand-off, then the take on its EP stream
+                Xfer xf;
+                xf.n = 1;
+                xf.src[0] = ep_res + (size_t) (kRing - 1) * kWin * D;
+                xf.dst[0] = P.part;
+                xf.bytes[0] = (size_t) kWin * D * 4;
+                cudaSetDevice(pd.id);
+                xfer_get(xf, hold, 1u, pd.st);
+                if (!ep_enqueue(l, reqs + slot, slot, s1, T)) return fail(l, "the partner's launches");
+                // the owner: the routing as decode publishes it (the tags), then ep_add
+                cudaSetDevice(d.id);
+                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, (int) D, d.ridx,
+                              d.rw, d.plan_ptr, reqs + slot, s1, d.st);
+                float*& o1 = o1s[(size_t) l.dev];
+                if (o1 == nullptr && !dalloc(d, o1, (size_t) kWin * D, err)) return false;
+                std::vector<float> one((size_t) T * D, 1.0f), got((size_t) T * D);
+                CK(cudaMemcpyAsync(o1, one.data(), one.size() * 4, cudaMemcpyHostToDevice, d.st));
+                ep_add(o1, ep_res + (size_t) slot * kWin * D, T * (int) D, ep_flags + kRing + slot, s1, d.st);
+                const double t0 = now_ms();
+                while (*(volatile unsigned*) (ep_flags + kRing + slot) != s1 && now_ms() - t0 < 5000.0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const bool answered = *(volatile unsigned*) (ep_flags + kRing + slot) == s1;
+                *(volatile unsigned*) hold = 1u;
+                if (!answered) {   // (released: the take passes, the kernels answer, the owner's wait ends)
+                    *(volatile unsigned*) (ep_abort + slot) = 1u;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    const double t1 = now_ms();
+                    while (*(volatile unsigned*) (ep_flags + kRing + slot) != s1 && now_ms() - t1 < 5000.0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    return fail(l, "the partner did not answer a routed token in 5 s (T " + std::to_string(T) +
+                                       ", its stream waiting on a hand-off)");
+                }
+                CK(cudaStreamSynchronize(d.st));
+                cudaSetDevice(pd.id);
+                CK(cudaStreamSynchronize(pd.st));
+                CK(cudaStreamSynchronize(P.st));
+                cudaSetDevice(d.id);
+                std::vector<int> idx((size_t) T * kPicks);
+                std::vector<unsigned long long> plan((size_t) T * kPicks);
+                CK(cudaMemcpy(idx.data(), d.ridx, idx.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(plan.data(), d.plan_ptr, plan.size() * 8, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(got.data(), o1, got.size() * 4, cudaMemcpyDeviceToHost));
+                int mine_t = 0;
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < l.k_exp; ++i) {
+                        const int e = idx[(size_t) t * kPicks + i];
+                        const unsigned long long p = plan[(size_t) t * kPicks + i];
+                        if (e < 0 || e >= l.n_exp) return fail(l, "a pick out of range");
+                        if (ep_owned(l, e) ? p != 0ull : p != tab[(size_t) e]) return fail(l, "a pick planned wrong");
+                        mine_t += ep_owned(l, e);
+                    }
+                if (mine_t == 0) return fail(l, "no tagged pick routed");
+                tagged += mine_t;
+                if (std::memcmp((const void*) reqs[slot].x[0], x.data(), D * 4) != 0)
+                    return fail(l, "the token's x not published");
+                // the reference: the same picks through a private request
+                std::memcpy((void*) rq, (const void*) &reqs[slot], sizeof(Req));
+                const unsigned s2 = ++sq;
+                const int slot2 = (int) (s2 % kRing);
+                *(volatile unsigned*) (ep_abort + slot2) = 0u;
+                rq->seq = s2;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!ep_enqueue(l, rq, slot2, s2, T)) return fail(l, "the reference's launches");
+                cudaSetDevice(pd.id);
+                CK(cudaStreamSynchronize(P.st));
+                const float* ref = ep_res + (size_t) slot2 * kWin * D;
+                for (size_t i = 0; i < (size_t) T * D; ++i)
+                    if (got[i] != 1.0f + ref[i]) return fail(l, "ep_add's sum is not the partner's partial");
+            }
+            ++n;
+        }
+        std::memset((void*) reqs, 0, sizeof(Req) * kRing);   // (the service thread starts at seq 1 on a clean ring)
+        std::memset((void*) resps, 0, sizeof(Resp) * kRing);
+        std::memset((void*) ep_flags, 0, ((size_t) 2 * kRing + 32) * 4);
+        std::memset((void*) ep_abort, 0, (size_t) kRing * 4);
+        std::fprintf(stderr, "ds4: DS4_EP routed check: %d layers, %d tagged picks through the owners' routing, the partners' "
+                             "takes beside a waiting hand-off, ep_add = the partial\n", n, tagged);
+        return true;
+    }
     void ep_close() {
         if (!ep_on) return;
-        if (ep_flags != nullptr) *(volatile unsigned*) (ep_flags + 2 * kRing) = 1u;
         {
             std::lock_guard<std::mutex> lk(ep_mu);
             ep_quit = true;
         }
         ep_cv.notify_all();
         if (ep_th.joinable()) ep_th.join();
+        if (ep_wd.joinable()) ep_wd.join();
+        if (ep_abort != nullptr)   // (every take still waiting released)
+            for (int i = 0; i < kRing; ++i) *(volatile unsigned*) (ep_abort + i) = 1u;
         for (size_t di = 0; di < ep_devs.size(); ++di) {
             EpDev& P = ep_devs[di];
             if (P.st == nullptr) continue;
@@ -26060,6 +26272,7 @@ struct Model::Impl {
         const double tl = now_ms();
         spec_win = spec;
         ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        if (!ok && wp.async) ep_release(wp);   // (DS4_EP: the unreached layers' takes)
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;
