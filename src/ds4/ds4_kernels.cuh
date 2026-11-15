@@ -397,6 +397,11 @@ struct Resp {
     int cpu[kWin];   // 1: part[t] is the CPU lane's weighted sum for token t
     float part[kWin][kMaxDim];
 };
+/// (DS4_EP) a VRAM table entry for an expert the owner's partner GPU computes in decode: plan entry 0, not the CPU
+/// lane's (no answer waited for on its account), the token's x published for the partner
+constexpr unsigned long long kEpTag = 1ull;
+/// (DS4_EP) once *flag == seq: out[i] += add[i], i < n (add: the partner's partial, host-mapped)
+void ep_add(float* out, const float* add, int n, const unsigned* flag, unsigned seq, cudaStream_t s);
 /// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
 /// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).  resp given
 /// (with cpu_any, a device int left 0, and host_done, the host's last answered seq): when no pick of the window is on

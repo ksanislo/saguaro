@@ -3040,7 +3040,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     if (threadIdx.x == 0) {
         float s = 0.0f;
         for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
-        int cpu = 0;
+        int cpu = 0, ep = 0;
         float sk;
         // PLAN-turbo-live: the row's request's own drop N (turbo_drop): the route's k-N heaviest picks,
         // renormalised (route_keep's rule, the request ruling over the env's RESIDENT_TOPK for its tokens).
@@ -3054,16 +3054,18 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
             const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * route_scale : 0.0f;
             idx[(size_t) t * kPicks + r] = pick[r];
             w[(size_t) t * kPicks + r] = wv;
-            const unsigned long long v = kept ? *(volatile const unsigned long long*) &vram[pick[r]] : 0ull;
+            const unsigned long long v0 = kept ? *(volatile const unsigned long long*) &vram[pick[r]] : 0ull;
+            const unsigned long long v = v0 == kEpTag ? 0ull : v0;   // (DS4_EP: the partner's - not the CPU lane's)
             plan_ptr[(size_t) t * kPicks + r] = v;
-            cpu |= kept && v == 0ull;
+            cpu |= kept && v0 == 0ull;
+            ep |= kept && v0 == kEpTag;
             if (req != nullptr) {
                 req->ids[t][r] = kept ? pick[r] : -1;
                 req->w[t][r] = wv;
                 if (pf) req->gpu[t][r] = v != 0ull;
             }
         }
-        on_cpu = cpu;
+        on_cpu = cpu | ep;   // (DS4_EP: the partner reads the token's x too)
         if (cpu && cpu_any != nullptr) atomicOr(cpu_any, 1);
     }
     // the token's FFN input to the host only where the CPU lane reads it (a pick of its on the CPU lane): each row
@@ -3179,9 +3181,10 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
                 const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * a.route_scale : 0.0f;
                 a.idx[(size_t) t * kPicks + r] = pick[r];
                 a.w[(size_t) t * kPicks + r] = wv;
-                const unsigned long long v = kept ? *(volatile const unsigned long long*) &a.vram[pick[r]] : 0ull;
+                const unsigned long long v0 = kept ? *(volatile const unsigned long long*) &a.vram[pick[r]] : 0ull;
+                const unsigned long long v = v0 == kEpTag ? 0ull : v0;   // (DS4_EP: as route_publish_kernel)
                 a.plan_ptr[(size_t) t * kPicks + r] = v;
-                cpu |= kept && v == 0ull;
+                cpu |= kept && (v0 == 0ull || v0 == kEpTag);   // (x published: the CPU lane's or the partner's)
                 if (a.req != nullptr) {
                     a.req->ids[t][r] = kept ? pick[r] : -1;
                     a.req->w[t][r] = wv;
@@ -3250,6 +3253,14 @@ __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, 
     for (int t = 0; t < T; ++t) resp->cpu[t] = 0;
     __threadfence_system();
     *(volatile unsigned*) &resp->seq = seq;
+}
+
+// (DS4_EP) the partner's partial (host-mapped, complete once wait_seq saw its flag) added after the owner's sum
+__global__ void ep_add_kernel(float* __restrict__ out, const float* add, int n) {
+    pdl_wait();
+    pdl_trigger();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = out[i] + ((const volatile float*) add)[i];
 }
 
 __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
@@ -4041,6 +4052,10 @@ void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned lo
     helper_take_kernel<<<1, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
 }
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) { signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq); }
+void ep_add(float* out, const float* add, int n, const unsigned* flag, unsigned seq, cudaStream_t s) {
+    wait_seq(flag, seq, s);
+    pdl_launch(ep_add_kernel, cdiv(n, kThreads), kThreads, 0, s, out, add, n);
+}
 void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, cdiv(T * 8, 128), 128, 0, s, pre, T); }
 
 void embed(const uint16_t* rows, int T, float* h, int dim, int hc, cudaStream_t s) {
