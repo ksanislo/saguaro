@@ -17656,22 +17656,28 @@ struct Model::Impl {
     }
     // (DS4_EP_DEBUG=1) a queued job unanswered for 10 s: every unanswered job's state, once a stall (all host-mapped)
     void ep_watch() {
+        // (a job is answered once its slot's answered word reached its seq: the slot moves on to later seqs - seq - 64
+        //  apart - so "at least", never "equal"; a stall is time since the last job answered, while some still wait)
+        auto done = [&](const EpLive& j) {
+            return (int) (*(volatile unsigned*) (ep_flags + kRing + j.seq % kRing) - j.seq) >= 0;
+        };
         bool said = false;
-        unsigned front = 0;
+        double last = now_ms();
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             std::lock_guard<std::mutex> lk(ep_mu);
             if (ep_quit) return;
-            while (!ep_live.empty() && *(volatile unsigned*) (ep_flags + kRing + ep_live.front().seq % kRing) ==
-                                           ep_live.front().seq)
-                ep_live.pop_front();
-            if (ep_live.empty() || ep_live.front().seq != front) said = false;
-            if (ep_live.empty()) continue;
-            front = ep_live.front().seq;
-            if (said || now_ms() - ep_live.front().t < 10000.0) continue;
+            const size_t n0 = ep_live.size();
+            ep_live.erase(std::remove_if(ep_live.begin(), ep_live.end(), done), ep_live.end());
+            if (ep_live.size() != n0 || ep_live.empty()) {
+                last = now_ms();
+                said = false;
+            }
+            if (ep_live.empty() || said || now_ms() - last < 10000.0) continue;
             said = true;
-            std::fprintf(stderr, "saguaro ds4: DS4_EP_DEBUG: stalled %.1f s; %zu jobs not answered, %zu not yet enqueued:\n",
-                         (now_ms() - ep_live.front().t) / 1000.0, ep_live.size(), ep_q.size());
+            std::fprintf(stderr, "saguaro ds4: DS4_EP_DEBUG: no job answered for %.1f s; %zu jobs in flight, %zu not yet "
+                                 "enqueued:\n",
+                         (now_ms() - last) / 1000.0, ep_live.size(), ep_q.size());
             int n = 0;
             for (const EpLive& j : ep_live) {
                 if (++n > 16) break;
