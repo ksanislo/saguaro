@@ -88,8 +88,13 @@ bool module_warm_on() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_DS4_MODULE_WARM");
         if (v == nullptr) v = std::getenv("DS4_MODULE_WARM");
+        const char* ep = std::getenv("STRATA_DS4_EP");
+        if (ep == nullptr) ep = std::getenv("DS4_EP");
         const char* ml = std::getenv("CUDA_MODULE_LOADING");
-        return v != nullptr && std::atoi(v) != 0 && (ml == nullptr || std::strcmp(ml, "EAGER") != 0);
+        // (DS4_EP=1 always: a kernel's first load waits for the device's running work, and EP's spinning takes and
+        //  hand-off waits are that work - CUDA's lazy-loading deadlock)
+        const bool want = (v != nullptr && std::atoi(v) != 0) || (ep != nullptr && std::strcmp(ep, "1") == 0);
+        return want && (ml == nullptr || std::strcmp(ml, "EAGER") != 0);
     }();
     return on;
 }
