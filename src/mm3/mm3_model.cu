@@ -432,6 +432,37 @@ static void numa_unmap(uint8_t* p, size_t bytes) {
     (void) p, (void) bytes;
 #endif
 }
+// The pinned pool as anonymous memory registered with the GPU (cudaHostRegister), not cudaHostAlloc's: on AMD,
+// hipHostMalloc's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps them out -
+// a 69 GB pool on a 91 GB PC swapped in and out at 100-400 MB/s and read a 1K prompt at 3.5 tok/s; registered memory is
+// pinned outside that limit (the GLM engine's RAM tier, the same way).  SAGUARO_MM3_POOL_REGISTER=1/0; AMD's default 1,
+// NVIDIA's 0 (cudaHostAlloc as before).
+static bool pool_register() {
+    static const bool on = [] {
+        const char* v = ::mm3::env("MM3_POOL_REGISTER");
+#if defined(MAYA_USE_HIP)
+        return v == nullptr || std::atoi(v) != 0;
+#else
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
+    return on;
+}
+static uint8_t* reg_map(size_t bytes) {
+#if defined(__linux__)
+    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
+        cudaGetLastError();
+        ::munmap(m, bytes);
+        return nullptr;
+    }
+    return (uint8_t*) m;
+#else
+    (void) bytes;
+    return nullptr;
+#endif
+}
 
 struct Model::Impl {
     Options o;
@@ -1021,6 +1052,7 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
+    size_t pool_reg = 0;             // (pool_register(): its bytes, mapped + registered; 0: cudaHostAlloc's)
     std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
@@ -1202,7 +1234,14 @@ struct Model::Impl {
         for (auto& kv : ov_events)
             for (cudaEvent_t e : kv.second) cudaEventDestroy(e);
         for (auto& kv : help_ev) cudaEventDestroy(kv.second);
-        if (pool && node_pools.empty()) cudaFreeHost(pool);
+        if (pool && node_pools.empty()) {
+            if (pool_reg) {
+                cudaHostUnregister(pool);
+                numa_unmap(pool, pool_reg);
+            } else {
+                cudaFreeHost(pool);
+            }
+        }
         for (auto& np : node_pools) {
             cudaHostUnregister(np.first);
             numa_unmap(np.first, np.second);
@@ -1379,6 +1418,42 @@ struct Model::Impl {
 
     // expert e's pieces dropped from the mapped files' pages once copied (MM3_LOAD_DROP_PAGES=0: kept - a restart then
     // starts warm and a pack that fits in RAM loads a few seconds faster without the calls)
+    // the experts the pinned pool leaves to the model's files: their pages evicted once read (a staging copy assembled,
+    // the CPU lane's sums done), so the page cache never grows past them.  Kept, a pool that holds most of the RAM plus
+    // the files' pages over-commit it, and the kernel swaps the pool itself (91 GB RX 9070 XT PC, Maya-S: 27 GB swapped
+    // in and out for a 1K prompt and 64 tokens, 0.39 tok/s); each such expert is read from the SSD at each use instead.
+    // SAGUARO_MM3_FILE_EVICT=1/0; AMD's default 1, NVIDIA's 0 (as before).  Nothing to do when the pool holds them all.
+    static bool file_evict() {
+        static const bool on = [] {
+            const char* v = ::mm3::env("MM3_FILE_EVICT");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        return on;
+    }
+    // (file_evict: an expert about to be read from the files asked for at once - MADV_WILLNEED starts the reads of its
+    //  pieces, so the few a token or a prompt pass needs come in side by side instead of one page fault after another)
+    void willneed_src(const Layer& l, int e) const {
+#if defined(__linux__)
+        const Src& s = l.src[(size_t) e];
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) {
+                const uintptr_t a = (uintptr_t) s.p[i] & ~(uintptr_t) 4095;
+                (void) ::madvise((void*) a, (size_t) ((uintptr_t) s.p[i] + s.n[i] - a), MADV_WILLNEED);
+            }
+#else
+        (void) l, (void) e;
+#endif
+    }
+    void evict_src(const Layer& l, int e) const {
+        const Src& s = l.src[(size_t) e];
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) os::drop_mapped(s.p[i], s.n[i]);
+    }
+
     void drop_src(const Layer& l, int e) const {
         static const bool on = [] {
             const char* v = ::mm3::env("MM3_LOAD_DROP_PAGES");
@@ -2639,7 +2714,9 @@ struct Model::Impl {
                 }
             }
             if (!node_pools.empty()) pool = node_pools[0].first;   // (the pool is there: its experts below, by node)
-            while (want > 0 && node_pools.empty() && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
+            while (want > 0 && node_pools.empty() &&
+                   (pool_register() ? (pool = reg_map(want)) == nullptr
+                                    : cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess)) {
                 pool = nullptr;
                 cudaGetLastError();
                 const size_t next = want / 4 * 3;
@@ -2649,6 +2726,7 @@ struct Model::Impl {
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
             }
+            if (pool != nullptr && node_pools.empty() && pool_register()) pool_reg = want;
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
                 if (total > 0)
@@ -2882,6 +2960,7 @@ struct Model::Impl {
         if (src == nullptr) {
             CK(cudaStreamSynchronize(cs));
             assemble(l, e, d.pin);
+            if (file_evict()) evict_src(l, e);
             src = d.pin;
         }
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, src, l.blob, cudaMemcpyHostToDevice, cs));
@@ -2894,6 +2973,7 @@ struct Model::Impl {
         if (src == nullptr) {
             CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
             assemble(l, e, d.pin);
+            if (file_evict()) evict_src(l, e);
             src = d.pin;
         }
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, src, l.blob, cudaMemcpyHostToDevice, d.s));
@@ -3137,6 +3217,7 @@ struct Model::Impl {
         int* ng = ge + kWin * 8;
         std::vector<char> busy((size_t) d.n_slots, 0);
         std::vector<CpuExpert> cpu;
+        std::vector<int> from_files;   // (file_evict: the CPU lane's experts read from the model's files)
         std::vector<std::vector<std::pair<int, float>>> users;
         std::vector<std::pair<int, int>> order;   // the CPU entries (expert, its user) token by token, slot by slot
         std::vector<int> cpu_of((size_t) g.n_exp, -1);
@@ -3181,6 +3262,10 @@ struct Model::Impl {
                     if (cpu_of[(size_t) x] < 0) consider_promotion(l, d, x);
                     if (cpu_of[(size_t) x] < 0) {
                         cpu_of[(size_t) x] = (int) cpu.size();
+                        if (!pooled(l, x) && file_evict()) {
+                            from_files.push_back(x);
+                            willneed_src(l, x);
+                        }
                         cpu.push_back(cpu_expert(l, x, 1.0f));
                         users.emplace_back();
                     }
@@ -3227,6 +3312,7 @@ struct Model::Impl {
         if (with_cpu) {   // the CPU lane's parts while the device runs the others; then the word it waits on
             const double tl = now();
             lane_run_multi(cpu, users, rx, T, cpu_rows, &order);
+            for (int x : from_files) evict_src(l, x);
             for (int t = 0; t < T; ++t) cpu_flags[t] = 0;
             for (const auto& u : users)
                 for (const auto& tu : u) cpu_flags[tu.first] = 1;
@@ -3540,6 +3626,7 @@ struct Model::Impl {
         unsigned long long* ph = d.plan_h;
         float* pw = (float*) (d.plan_h + 8);
         std::vector<CpuExpert> cpu;
+        std::vector<int> from_files;   // (file_evict: the CPU lane's experts read from the model's files)
         // (of the experts the CPU lane would take, lane_split's - ones in the pinned pool - to staging slots instead)
         int to_stage = 0, to_help = 0;
         // SAGUARO_MM3_DECODE_HELP=1: the card beside d (its NUMA node) stages and computes some of them over its own link
@@ -3588,6 +3675,10 @@ struct Model::Impl {
                 ++cpu_seen[li * g.n_exp + top[i]];
                 consider_promotion(l, d, top[i]);
                 ph[i] = 0;
+                if (!pooled(l, top[i]) && file_evict()) {
+                    from_files.push_back(top[i]);
+                    willneed_src(l, top[i]);
+                }
                 cpu.push_back(cpu_expert(l, top[i], pw[i]));
                 continue;
             }
@@ -3641,6 +3732,7 @@ struct Model::Impl {
             if (!cpu.empty()) {
                 const double tl = now();
                 lane_run(cpu, d.xh_h, part);
+                for (int x : from_files) evict_src(l, x);
                 const double dt = now() - tl;
                 st.t_lane += dt;
                 flag = 1;
@@ -3829,6 +3921,11 @@ struct Model::Impl {
             if (&c != &d) CK(cudaSetDevice(c.id));
             if (p.staged) {
                 if (ov) CK(cudaStreamWaitEvent(c.cs, ov_ev(c, 2 + p.half), 0));   // (its half's last pass computed)
+                if (file_evict())   // (the pass's experts the files serve: their reads started together)
+                    for (int s = 0; s < c.n_slots; ++s) {
+                        const int e = p.slot_expert[(size_t) s];
+                        if (e >= 0 && c.slot_owner[(size_t) s] != lid * 1024 + e && !pooled(l, e)) willneed_src(l, e);
+                    }
                 for (int s = 0; s < c.n_slots; ++s) {
                     const int e = p.slot_expert[(size_t) s];
                     if (e < 0) continue;
