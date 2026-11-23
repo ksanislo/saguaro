@@ -1558,9 +1558,18 @@ struct Model::Impl {
 
     // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
     // 4 to 16 GB (8 when the RAM is not known)
+    // the RAM left to the OS beside the pinned pool and KV streaming's host cache: SAGUARO_MM3_RAM_HEADROOM_GB, else a
+    // tenth of the RAM (4-16 GB); on AMD 16 GB - ROCm's pinned host memory is TTM pages the kernel swaps out under
+    // pressure (a 9 GB headroom on 91 GB with a third of the experts read from the files: swap-ins at ~400 MB/s, a 1K
+    // prompt not read in 4 minutes), and the experts read from the files need the page cache
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB")) return std::max(0.0, std::atof(h)) * (1u << 30);
+#if defined(MAYA_USE_HIP)
+        return 16.0 * (1u << 30);
+#else
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
+#endif
     }
 
     // a layer's dense tensors' bytes in VRAM (the EXL3 matrices as stored, the F32 / BF16 vectors and matrices as F32),
