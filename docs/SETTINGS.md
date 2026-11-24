@@ -1058,7 +1058,7 @@ the copy swaps (`ds4: DISK_SKIP: ...`).
 Where the RAM cannot hold every expert VRAM leaves over (a 64 GB PC beside a 120-270 GB GGUF), the CPU lane reads them
 in place from the model's files (`--mmap-experts`, auto when the copy does not fit), and the OS page cache decides which
 stay in RAM: it knows nothing of which experts are hot, reads a page at a time as the lane faults, and gives them up to
-any other I/O. `--ssd-cache` gives that RAM to a store of whole experts instead:
+any other I/O. `--ssd-cache` gives that RAM to a store of whole experts instead (the setup writes `--ssd-cache auto` into a GGUF's config on AMD under Linux: an RX 9070 XT with 91 GB of RAM and GSQ-RCO IQ2_XS decodes at 11-13 tok/s with it, 4.4 without):
 
 - an expert is read whole into a slot of the store's own, past the page cache (Linux: `O_DIRECT`; a file whose
   unbuffered reads fail - some USB bridges refuse them - is read through the page cache from then on, and the log says
@@ -2021,6 +2021,11 @@ Setup and debugging variables:
 | `SAGUARO_MM3_GRAPH` | `1` | decode on one GPU with every MoE layer host-free: a token's and a verify window's forward replayed as one graph (the same tokens); `0`: launched kernel by kernel |
 | `SAGUARO_MM3_HOST_STAGE` | `0` | several GPUs: `1` hands the activations between GPUs over through pinned host memory on every pair (by default a pair copies peer to peer only where the driver offers it, the IOMMU translates neither GPU and a test copy at load arrives intact, else the shorter wait of the driver's copy and this, timed at load - `SAGUARO_LINK_PICK`; `SAGUARO_MM3_PEER=1` tries peer copies under a translating IOMMU too, still tested) |
 | `SAGUARO_LINK_PICK` | measured | a pair without peer access (saguaro-ik2's two-GPU split, saguaro-mm3's layer split; the upstream `MAYA_LINK_PICK` name works as an alias): at load the driver's copy and pinned host memory are timed on a chain of copies the engine's own size, and the shorter wait is taken (an RTX 5080 + RTX 4060 Ti without P2P: 97-116 us a round trip against 120-170 us by the driver; saguaro-ik2 67.4 -> 73.2 tok/s after a 302-token prompt). `driver` (or `off`): the driver's copy wherever its test passed. `SAGUARO_LINK_PICK_MARGIN`: the percent ours has to be shorter by (5) |
+| `SAGUARO_MM3_RAM_HEADROOM_GB` | AMD `16`; NVIDIA a tenth of the RAM (4-16) | the RAM left to the OS beside the pinned pool and KV streaming's host cache |
+| `SAGUARO_MM3_POOL_REGISTER` | AMD `1`, NVIDIA `0` | the pinned pool as anonymous memory registered with the GPU (`1`) or from the driver's pinned allocator (`0`); on AMD the allocator's pages count against TTM's limit (half the RAM), past which the kernel swaps them out |
+| `SAGUARO_MM3_DIRECT` | AMD `1`, NVIDIA `0` | the experts the pool leaves to the model's files read unbuffered (O_DIRECT, Linux) into pinned blobs (staging) or the CPU lane's own; `0`: through the file mapping and the page cache. On an RX 9070 XT with 91 GB of RAM and Maya-S (a third of the experts on the SSD) prompts 12 -> 45 tok/s, decode 1.8 -> 4 tok/s; the same tokens |
+| `SAGUARO_MM3_FILE_READERS` | `8` | with `SAGUARO_MM3_DIRECT`: the threads that read a prompt pass's experts from the files side by side; `0`: one at a time |
+| `SAGUARO_MM3_FILE_EVICT` | AMD `1`, NVIDIA `0` | without `SAGUARO_MM3_DIRECT` (or where a file will not open unbuffered): the experts read through the mapping dropped from the page cache once used, so the cache never crowds out the pinned pool |
 | `SAGUARO_MM3_WIN_SUBMIT` | `1` | Windows + AMD: each layer's queued work started as it is enqueued (the driver otherwise waits for the host); `0`: off |
 | `SAGUARO_MM3_ATTN_WIDE`, `SAGUARO_MM3_MSA_WIDE` | `1` | the sparse attention's decode kernel with more threads, the indexer's prompt scores in register tiles - each the same results as before; `0`: the earlier kernels |
 | `SAGUARO_MM3_LT_STORE` | the pack's `lt-picks.txt` | where hipBLASLt's measured kernels are kept |
