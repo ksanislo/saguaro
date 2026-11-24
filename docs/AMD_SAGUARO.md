@@ -342,8 +342,8 @@ that are not copied to the GPU. Checked on an RX 9070 XT (16 GB, gfx1201, ROCm 7
 | load | 20-70 s (the 69 GB pool read from the SSD) |
 | where the experts are | 75 of 7,296 in VRAM (the dense part takes 14 GB of the 16), ~4,950 in the pinned pool (69 GB), ~2,300 on the SSD |
 | context | 16K at most on a 16 GB card (VRAM: the dense part and the chunk's buffers) |
-| prompt read | 1K: 37-48 tok/s; 2K: 45 tok/s; 8K: 45 tok/s |
-| decode | 3.3-4.2 tok/s (5 after a short chat prompt), 4.1 tok/s at 8K deep; 0.4-0.9 GB read from the SSD a token |
+| prompt read | 1K: 29-47 tok/s; 2K: 45 tok/s; 8K: 45 tok/s; 16K: 44 tok/s |
+| decode | 3.3-4.6 tok/s, 4.1 at 8K deep, 4.0 at 16K; 0.4-0.9 GB read from the SSD a token |
 
 The answers are the same from run to run (the same logits twice). Against the Tesla T4 build the logits differ about
 as much as the T4 build differs from itself with another prompt chunk or another prompt length (MiniMax's prompt path
