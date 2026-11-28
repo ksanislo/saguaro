@@ -984,22 +984,10 @@
   "gpu_temp": 61.0,
   "gpu_power": 82.5,
   "gpu_power_limit": 150.0,
+  "gpu_pcie_gen": 4,
+  "gpu_pcie_gen_max": 4,
+  "gpu_pcie_width": 16,
   "gpu_pcie_rx_mb": 120.5,
-  "gpus": [
-   {
-    "index": 0,
-    "util": 38.0,
-    "mem_used": 23100000000,
-    "mem_total": 25769803776,
-    "temp": 61.0,
-    "power": 82.5,
-    "power_limit": 150.0,
-    "pcie_gen": 4,
-    "pcie_gen_max": 4,
-    "pcie_width": 16,
-    "pcie_rx_mb": 120.5
-   }
-  ],
   "cpu": 27.0,
   "ram_used": 64990887936,
   "ram_total": 137438953472,

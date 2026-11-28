@@ -374,7 +374,11 @@ def render_gpus(m, caps, width):
     """Every GPU: its use as a graph of the last minute, its power against its cap, its heat, its PCIe link."""
     hw, h = m.get("hardware") or {}, m.get("history") or {}
     names = ((m.get("hardware_static") or {}).get("gpu_name") or "").split(" + ")
-    gpus = (hw.get("gpus") or [hw]) if hw else []
+    gpus = list(hw.get("gpus") or [])
+    if not gpus and any(hw.get(k) is not None for k in ("gpu_util", "gpu_power", "gpu_temp")):
+        # (a one-card box keeps its readings FLAT - gpu_util/gpu_power/...: serve/telemetry.py:1030-1046 puts a
+        #  per-card "gpus" list only when there is more than one card) - and cpu/ram alone are no GPU readings
+        gpus = [{k[4:]: v for k, v in hw.items() if k.startswith("gpu_")}]
     lines = []
     for i, g in enumerate(x for x in gpus if x):
         util, power, plim, temp = g.get("util"), g.get("power"), g.get("power_limit"), g.get("temp")

@@ -180,6 +180,8 @@ class Renderers(unittest.TestCase):
         self.assertIn("21.5 / 24.0 GB", self.render(m=no_map))                #  to hardware's gpu_mem_used/total)
 
     def test_gpus(self):
+        """The one-card box: telemetry.sample() keeps its readings FLAT (gpu_util/gpu_power/...), no list."""
+        self.assertNotIn("gpus", SAMPLE["hardware"])                          # (a list appears only with 2+ cards)
         out = self.render()
         self.assertIn("GPU0", out)
         self.assertIn("use 38%", out)
@@ -188,8 +190,25 @@ class Renderers(unittest.TestCase):
         self.assertIn("Gen4 x16", out)
         self.assertIn("use 1 min", out)
         hot = json.loads(json.dumps(SAMPLE))
-        hot["hardware"]["gpus"][0]["temp"] = 91.0
+        hot["hardware"]["gpu_temp"] = 91.0
         self.assertIn("91 C", self.render(m=hot))                             # (the reading itself is kept)
+        no = json.loads(json.dumps(SAMPLE))
+        no["hardware"] = {"cpu": 5.0, "ram_used": 8000000000, "ram_total": 16000000000}
+        self.assertIn("no GPU readings", self.render(m=no))                   # (cpu/ram alone is not a GPU line)
+
+    def test_gpus_multi(self):
+        """With more than one card the telemetry carries its per-card gpus list (serve/telemetry.py:1040)."""
+        m = json.loads(json.dumps(SAMPLE))
+        m["hardware"]["gpus"] = [{"index": 0, "util": 38.0, "power": 82.5, "power_limit": 150.0, "temp": 61.0,
+                                  "pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16},
+                                 {"index": 1, "util": 12.0, "power": 40.0, "power_limit": 150.0, "temp": 88.0,
+                                  "pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 8}]
+        out = self.render(m=m)
+        self.assertIn("GPU0", out)
+        self.assertIn("GPU1", out)
+        self.assertIn("use 12%", out)                                         # (each card's own readings)
+        self.assertIn("40.0/150 W", out)
+        self.assertIn("88 C", out)
 
     def test_savings(self):
         out = self.render()
