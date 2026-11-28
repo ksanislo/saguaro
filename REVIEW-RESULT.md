@@ -1,115 +1,112 @@
-# P124y2 review (local agent, read-only) - FIX-FIRST
+# P124y2 review (local agent, read-only) - re-review of 5aeb144a6..HEAD (9 commits, 326e09e8a tip)
 
-FIX-FIRST - the plan's work is not in the tree: no REPORT (step 1), nothing committed (step 2's
-"commit each" - the whole change sits uncommitted in the working tree), and the delivered fix cannot
-be the proven cause of the mortar crash: the state it refuses is unreachable in the base it ships on.
-The three commits in `git diff f2e39c87..HEAD` are the two already-deployed fixes plus the fatal-signal
-trace (plan calls them deployed context); reviewed here too - they are sound, nits only.
+MERGE-WITH-NITS - every plan step is now in the tree and verified at HEAD: the line-by-line ownership
+trace is on file and I re-walked it in the code (it holds); the delivered fix is the smallest correct
+change, production-unreachable by construction (its only caller already gates on the same predicate),
+and it disables none of the park, the turn save or the adopt; the new test really fails pre-fix at
+runtime and passes post-fix native AND under ASan/UBSan - all three ways re-run here; the step-3 sm_75
+build postdates every source edit; `serve/qfn_engine.py` is untouched and still byte-identical to a
+fresh extractor run. Three wording nits remain, all in the report prose, no code change wanted.
 
-## HIGH
+## Findings (by severity - all LOW, none blocks)
 
-1. **Step 1 undelivered; the MANAGER proof requirement unmet.** `REPORT-p124y2-park-fallback.md`
-   does not exist. `git log f2e39c87..HEAD` ends at `5aeb144a6` = the plan's own base ("branch =
-   release/1.2.4-pre 5aeb144a6"), so the reviewed range contains none of this task's work. scratch/
-   holds the investigation binaries (session_log_asan 04:22, turn_save_asan 04:24, conv_cache_asan
-   04:25, conv_cache_asan_fixed 04:34) but no run output and no line-by-line ownership trace is
-   recorded anywhere. "Fix the defect you prove" has no proof on file.
+1. LOW - `REPORT-p124y2-park-fallback.md:146-147` mis-states the mechanism of its own decisive
+   experiment. `SAGUARO_KV_VRAM_ELASTIC=0` drops `g_vram_follow` (`qsa_set_vram_elastic`,
+   engines/qfn/src/core/layer.cpp:2100-2105), NOT `g_follow_live` (layer.cpp:694), which only the
+   load's fallback lowers (`qsa_vram_follow_off` called at
+   engines/qfn/src/program/generate.cpp:7298). The conclusion is still right - with
+   `qsa_vram_follow_wanted()` false (layer.cpp:1817-1823) no follow pool is built and
+   `s.scores_elastic` stays -1 (engines/qfn/src/core/session.cpp:143-148), so `qsa_follow_trim` /
+   `qsa_scores_trim` return at their handle checks (layer.cpp:1890-1891, 2038-2039) and the suspect
+   VMM unmap family can never run - but the sentence says the wrong flag does it. One-line wording fix.
 
-2. **The delivered fix cannot explain the crash it hunts.** The change (conversation_cache.hpp:276-299)
-   refuses an external (view/alias) K/V at `retain()`. But the only production `retain()` call is
-   generate.cpp:20719, already gated by the whole-image external guard at generate.cpp:20705-20720
-   (commit 900c6fd17, an ancestor of the review base f2e39c87 - verified: `git merge-base
-   --is-ancestor 900c6fd17 f2e39c87` true). The crashing build already had that guard: its log prints
-   `saguaro_fatal_trace` (ref/mortar-crashes.txt:66), i.e. build >= 3b94f71dc (Nov 28 00:29), two days
-   after 900c6fd17 (Nov 26). And the crashed park had no reuse at all: `reused_kv_bytes=0`,
-   batch slot 0 (ref/mortar-crashes.txt:65), while a slot's park never consults reuse_
-   (generate.cpp:11285). Even pre-guard the pre-fix consequence was not corruption: writing an
-   external reuse buffer goes through `resize_for_overwrite -> resize -> own()`, which copies to owned
-   segments first (conversation_buffer.hpp:166,201,301-311), and `visit()` refuses writes to external
-   bytes outright (conversation_buffer.hpp:314-316), with `keep_` holding the source alive
-   (conversation_buffer.hpp:342). So the change is correct defense-in-depth - the invariant belongs in
-   the cache - but it does not fix the refused-adopt -> fresh-capture jump into the heap, which stays
-   un-explained. What I verified on the ownership side (the trace the report owes): the capture is held
-   strongly by `TurnHold::adopt_cap` (generate.cpp:11094-11110), copied to the park-local `turn_cap`
-   (generate.cpp:11300-11301) *before* `hold.adopt_clear()` (11308), so `live_src`/`turn_cap` outlive
-   `conversation_snapshot_save` (generate.cpp:11437-11440, conversation_state.cpp:356-368); the writer
-   holds its own `job.turn` (generate.cpp:11194-11215); an adopted image's aliases pin the capture via
-   `keep_` (conversation_state.cpp:480). The open 28 ms window (park line -> SIGSEGV at a heap ip,
-   ref/mortar-crashes.txt:64-69) needs a report over generate.cpp:11410-11463 (refused-adopt re-admit,
-   put, write) and the threaded copy of conversation_snapshot.cpp:200-231 - not delivered.
+2. LOW - `REPORT-p124y2-park-fallback.md:6` ("Line numbers are this branch's tip") is stale for
+   generate.cpp: the four nit commits (`3a0bb7748`, `92b701fca`, `07d24bd8e`, `6bccadd08`) shifted
+   that file +3..+6 lines after the report was committed at `a664c4b79`. E.g. the `turn_cap` strong
+   copy cited :11300-11301 is generate.cpp:11303-11304 at HEAD, `adopt_clear` :11308 is :11311, the
+   "saving slot N's conversation" line :16326 is :16332, the pool trims :18972/:19017 are
+   :18978/:19023, the M1 re-admit :11425-11431 is :11428-11434. Every substantive claim re-verified
+   here at the drifted lines. Other files' citations (session_dir.cpp, conversation_state.cpp,
+   conversation_snapshot.cpp, conversation_buffer.hpp, conversation_copy.hpp) are exact. Re-anchor or
+   say "as of `a664c4b79`".
 
-3. **Uncommitted work + stale step-3 build.** `git status`: M engines/qfn/include/strata/core/
-   conversation_cache.hpp, M engines/qfn/src/core/conversation_cache_test.cpp - no commit per step as
-   the plan requires. The delivered engine binary predates the delivered fix: build finished 04:22
-   (scratch/build-p124y2.build.log, 180/180, CUDA arch 75 - step 3 done), header edited 04:32, test
-   04:34. This review rebuilt `ninja -C scratch/build-p124y2 saguaro-qfn`: clean (pre-existing
-   warnings only), so the header change compiles in generate.cpp.
+3. LOW - `REPORT-p124y2-park-fallback.md:121-123` says the retained alias is "RAM the budget does not
+   see until the park". Not exactly: an alias counts its own bytes (`ConversationBuffer::bytes()`
+   returns `charge_` for external buffers, engines/qfn/include/strata/core/conversation_buffer.hpp:141-146,
+   :100-105), and `retain()`'s budget check counts them (conversation_cache.hpp:298). What the budget
+   does not see is the REST of the pinned `SessionLogTurn` the alias drags along via `keep_`
+   (conversation_buffer.hpp:342) - the capture's other parts - and the view case, which charges 0.
+   The defect stands; the sentence overstates which bytes go uncounted.
 
-## MEDIUM
+## What I verified (file:line at HEAD)
 
-4. **The test cannot "fail before it" as a test.** The new block (conversation_cache_test.cpp:704-743)
-   references `ConversationCache::external_kv`, which does not exist pre-fix: red pre-fix only as a
-   compile error, and ASan/UBSan cannot fire on it anyway - `alias_layer()`/`view_layer()` keep their
-   owner alive via the shared_ptr, so nothing dangles. I demonstrated the behavioural red separately
-   (scratch/review_pre_fix_probe.cpp against `git show HEAD:` of the header): pre-fix
-   `retain(alias...)` retains it (retained_bytes=8580 - the next park's reuse prefix is read-only),
-   post-fix refuses (0). The retain-refusal assertions should stand without the new API (or the report
-   must state the compile-error red), so the pin survives a revert test.
-
-## GREEN (verified)
-
-- **Feature OFF byte-identical**: retain's new checks are pure refusals for external inputs, and the
-  only production input is non-external (guard above), so no path or byte changes; no new prints.
-  `session_host_trim` (session.cpp:289-300): `qsa_follow_trim` early-returns when
-  `follow_elastic < 0` (layer.cpp:1891), so dropping it from the host trim is byte-identical with
-  elastic follow off; its freed-bytes return was never added to the host count even before. The
-  reset/slot-fit paths keep their follow trims (session.cpp:227,231,245,249) exactly as the commit
-  claims, and qsa_follow_trim really unmaps shared-pool DEVICE chunks (layer.cpp:1890-1912) that
-  generate.cpp:6350-6351 says the residency map may name - the fix is right in direction.
-- **Locks**: no lock in the changed cache code (`external_kv` static/pure). The new publish loop
-  (generate.cpp:13847-13851) takes g_slot_mu once per state via qsa_slot_backed_bytes
-  (layer.cpp:1666-1668); its four call sites (generate.cpp:15287, 15958, 16013, 23414) hold no outer
-  lock - no nested acquire of the non-reentrant mutex.
-- **Threads/stdout**: `g_vl_slot_backed` (generate.cpp:2769) is written only by the serve thread and
-  read relaxed by the beat - the beat no longer dereferences bslot_ss SessionStates, which is exactly
-  the mangonel use-after-free (old vl_split body walked bslot_ss on the beat thread); no new beat-thread
-  prints, no line interleaving change. Fatal handler (generate.cpp:2769-2790) writes to fd 2 only.
-- **Generated file**: neither serve/qfn_engine.py nor engines/qfn/serve/server.py touched anywhere in
-  the range or the working tree - no extractor run owed.
-- **Scope/hygiene**: no paths outside the repo, no secrets in the range; the three commits carry no
-  Co-Authored-By/Claude-Session/Assisted-by lines. The fix disables nothing: park_policy.hpp, the turn
-  save (turn_capture, generate.cpp:11118-11222) and adopt_turn_capture (park_policy.hpp:201-204) are
-  untouched; a refused retain only means the next park captures fresh - the fallback already logged.
-- **Tests run, one at a time, no GPU**: (1) scratch/build-p124y2/conversation_cache_test (rebuilt
-  first - the shipped binary predated the final test edit): 4818 checks passed; (2) same module under
-  `g++ -fsanitize=address,undefined` (scratch/review_conv_cache_asan): 4818 checks passed, no ASan/UBSan
-  report - with leak detection ON LeakSanitizer calls ~160 MiB leaked: that is the SAGUARO_PARK_POOL_MIB
-  static pool (conversation_buffer.hpp:24-58) holding its 16 MiB blocks at exit by design, pre-existing;
-  (3) the HEAD-vs-worktree probes above; (4) the saguaro-qfn rebuild noted in HIGH-3.
-
-## LOW / nits
-
-5. Comment/code mismatch, VramLive fix: generate.cpp:13484-13485 says the publish is "vl_publish_slots,
-   once a second from batch_stat_line" - there is no `vl_publish_slots`, and the loop runs before the
-   one-second gate (generate.cpp:13847-13854), i.e. every batch window (fine for freshness, wrong words).
-6. The publish loop is not gated on `vram_report_s() > 0`, so with VramLive OFF the serve thread still
-   walks bslot_ss per window (work only, no output) - gate it inside the same `if` if byte-cheap OFF
-   matters.
-7. Fatal handler (generate.cpp:2771-2784): `backtrace()`/`snprintf` are not formally async-signal-safe
-   (backtrace_symbols_fd is), there is no sigaltstack so a stack-overflow SIGSEGV prints nothing, and a
-   handler that faults on a corrupted stack dies by the kernel's hand (observed: the 3-frame trace,
-   ref/mortar-crashes.txt:66-69). Acceptable for a debug aid; worth a sentence in the comment.
-8. `external_kv` (conversation_cache.hpp:276-281) is a verbatim clone of the restore-site `external_image`
-   lambda (generate.cpp:20708-20713); a follow-up should make the caller call the static (leaving it was
-   the smaller correct change here).
-9. The three in-range commits (signal trace, VramLive race, host trim) carry no unit tests - the plan
-   asked for a test only for step 2, so informational.
-
-## Verdict detail
-
-MERGE-worthy pieces: the retain/external_kv hardening (with the test decoupling of MEDIUM-4), the
-VramLive publish change, the host-only trim, the fatal-signal trace. Blocked on: the REPORT with the
-line-by-line ownership trace or ASan stack for the ACTUAL refused-adopt -> fresh-capture crash (the
-delivered change demonstrably cannot produce or prevent it), the per-step commits, and a step-3 engine
-binary built after the final header. No 'fix' here disables the park, the turn save or the adopt -
-that part of the manager line is satisfied.
+- MANAGER requirement - ownership trace, re-walked line by line, holds. Both strong owners of the
+  turn capture: writer job (`turn_write` moves it in at
+  engines/qfn/src/core/session_dir.cpp:375, saves `*j.turn` at :422 with `mu_` unlocked :413-424,
+  `j` dies at :452) and the park frame's copy (generate.cpp:11303-11304; `hold.adopt_clear()` at
+  :11311 drops only the hold; HELD STRONG comment generate.cpp:11103-11107). The refusal publishes
+  nothing partial: `conversation_snapshot_from_capture` validates before it assigns
+  (`image = std::move(captured)` only on success, engines/qfn/src/core/conversation_state.cpp:485;
+  the crash log's refusal at :478-479), and the caller re-clears (`image = {}`, generate.cpp:11419)
+  before the fresh capture at :11442. The alias pins the capture (`keep_`, conversation_state.cpp:480,
+  conversation_buffer.hpp:342). The pool's take/give/trim are all under one mutex
+  (conversation_buffer.hpp:42-77) and both trim sites run only in `park_tick` on the serve thread
+  (generate.cpp:18978, :19023). No async writer outlives the call: threaded memcpys join inside
+  (conversation_snapshot.cpp:196) and only run on both-host ends (:128-136, :157-158, :206/:219);
+  the park path uses the per-copy-syncing `copy_nonblocking` (conversation_copy.hpp:124-137, never
+  `queued`); checkpoint copies thread into distinct pre-sized slots and join
+  (conversation_copy.hpp:245-267). No `std::function`/vtable rides freed or copied bytes:
+  `SessionLogTurn` is shared_ptrs + PODs + owned buffers (session_log.hpp:50-68), and the only
+  `std::function`s (`SessionKvSource::read`, wrapped at generate.cpp:11154-11160) die inside
+  `turn_capture`. An attempted-then-refused adopt gets no host running state (generate.cpp:11309-11310,
+  :11440-11441), matching the report.
+- The fix (step 2). `ConversationCache::external_kv` + the refusal:
+  engines/qfn/include/strata/core/conversation_cache.hpp:276-281, :290-299 (refuse at :293-295, after
+  `reuse_ = {}`, so nothing partial can stand). Smallest correct change; refused buffers are never
+  moved-from (caller keeps them whole - no leak, no double free). Pre-fix the danger was real, not
+  theoretical: the next capture continues into `reuse_` and an external part survives only because
+  `resize()` copies it first (`own()`, conversation_buffer.hpp:165-166, :200-201, :301-311) - reading
+  through a view whose file the writer may rewrite, or pinning a whole capture the budget undercounts.
+  Production behaviour is unchanged whether the feature is ON or OFF: the only production `retain()`
+  (generate.cpp:20722) is gated by the same predicate at :20716-20718 (`SAGUARO_SNAPSHOT_FULL_CAPTURE`
+  skips it entirely), and the restore site now calls the cache's own static (nit 8, `6bccadd08`) -
+  same truth table as the removed lambda (all five parts, every layer, first stage + each stage image).
+  Park, turn save and adopt are untouched - a refused retain is exactly the fresh-capture fallback
+  this branch already logs (generate.cpp:11420-11421, ref/mortar-crashes.txt:63).
+- Feature-OFF byte-identical (nit 6, `92b701fca`). The gated publish loop writes only
+  `g_vl_slot_backed`, whose only reader is `vl_split` (generate.cpp:13490-13492) inside the beat
+  registered behind the same cached-static gate `vram_report_s() > 0` (generate.cpp:13424,
+  engines/qfn/include/strata/program/vram_live.hpp:22-32); `session_slot_backed` is a pure read
+  (engines/qfn/src/core/session.cpp:348-352); nothing prints in the loop. With VramLive ON the code
+  is identical to base. With VramLive OFF the diff only removes dead, unobservable work - stdout/
+  stderr byte-identical.
+- Locks / threads / stdout. The diff adds no lock acquisition, no thread and no print site, so no
+  nested `g_slot_mu` (qsa_follow_trim still takes it once, layer.cpp:1892) and no new line-
+  interleaving risk. nit 7 is a comment only (`07d24bd8e`), and it is truthful: no `sigaltstack`
+  call exists anywhere in generate.cpp (the only hit is the comment itself, :2776).
+- Generated file. `serve/qfn_engine.py` and `engines/qfn/serve/server.py` are untouched in every
+  commit of the range, and a fresh extractor run with its OUT redirected into scratch is
+  byte-identical to the committed file (`diff -q` clean, 152 definitions) - no regeneration was owed.
+- Tests really exercise the change (all re-run here, one module at a time, no GPU):
+  `conversation_cache_test` (block at engines/qfn/src/core/conversation_cache_test.cpp:726-769,
+  `enable_if` compatibility :23-38) - post-fix native `g++ -std=c++20 -I engines/qfn/include`:
+  `4818 checks passed`; post-fix `-fsanitize=address,undefined` (`ASAN_OPTIONS=detect_leaks=0`):
+  `4818 checks passed`, exit 0, no ASan/UBSan report; pre-fix (same test against
+  `git show 5aeb144a6:...conversation_cache.hpp` overlaid at scratch/review-p124y2/preinc): COMPILES
+  and fails at runtime - `FAIL: PLAN-p124y2: an adopted (alias) K/V is never retained as the next
+  park's reuse prefix`, exit 1. The leak-note (pre-existing SAGUARO_PARK_POOL_MIB static pool,
+  conversation_buffer.hpp:21-58) matches observation.
+- Plan steps. Step 1 REPORT on file (`a664c4b79`), answering all four questions the plan poses (owner
+  after refusal, free/move/reuse during the writer, size-vs-length pair via the single `layout()` -
+  conversation_snapshot.cpp:38-82, :278, :297-298 - , and the `std::function`/vtable question).
+  Step 2 committed at `b1f4b8150`. Step 3: fresh `scratch/build-p124y2f`, `CMAKE_CUDA_ARCHITECTURES=75`,
+  `[180/180] Linking CXX executable saguaro-qfn`, binary mtime 2026-11-28 06:56:58 - newer than the
+  last engine-source commit (06:46:35; the only later edit `c1fcabb0e` is a test-file comment); no
+  GPU run. The report declines to overclaim: the crashing park was a slot park that never consults
+  `reuse_` (generate.cpp:11287-11288, `reused_kv_bytes=0` at ref/mortar-crashes.txt:65), so the fix
+  is defense-in-depth and the follow-pool VMM suspect stays open, made falsifiable per finding 1.
+- Hygiene. Nine commits, one per step/nit, each touching only its named files; no Co-Authored-By /
+  Claude-Session / Assisted-by lines in any message; worktree clean; no absolute paths in any added
+  code line; no secrets in the range; scratch artifacts confined to `scratch/`; the 06:48 foreign
+  comment episode (FIX-REPORT.md:98-106) is consistent with `c1fcabb0e`, whose wording matches the
+  design I re-verified by the pre-fix compile above.
