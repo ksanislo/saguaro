@@ -12,7 +12,8 @@ older llama-swap without /running, a key that refuses it, or an answer that is n
 
 STYLE: 256 colour with braille-dot graphs when the terminal takes them, falling back step by step:
 truecolor -> 256 -> 16 colours (COLORTERM / TERM / NO_COLOR say which) and braille -> block -> half-block ->
-ASCII (the locale's encoding says which) - all the way to plain VT100: no colour, ASCII graphs, only the cursor
+ASCII (the locale's encoding says dots or ASCII; --charset picks a middle rung) - plain VT100 too: no colour,
+ASCII graphs, only the cursor
 codes of a VT100 (home, clear-to-EOL), so it runs on a vintage terminal too.  --plain forces that floor and
 --charset tells a stubborn terminal which rung of the ladder it is on.  Nothing beyond the Python standard
 library.
@@ -41,9 +42,10 @@ import urllib.request
 def color_depth(env=None, tty=True, plain=False) -> str:
     """How many colours this terminal answers with: "truecolor", "256", "16" or "none" (plain VT100).
     COLORTERM says truecolor (xterm, kitty, iTerm, Windows Terminal all set it); TERM says the rest; NO_COLOR
-    and a not-a-terminal (a pipe, a log) take them away; --plain and TERM=dumb are the floor."""
+    and a not-a-terminal (a pipe, a log) take them away (NO_COLOR counts when non-empty, as its convention
+    says - an empty one is ignored); --plain and TERM=dumb are the floor."""
     env = os.environ if env is None else env
-    if plain or not tty or env.get("NO_COLOR") is not None or env.get("TERM", "") in ("", "dumb"):
+    if plain or not tty or env.get("NO_COLOR") or env.get("TERM", "") in ("", "dumb"):
         return "none"
     if env.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
         return "truecolor"
@@ -51,9 +53,10 @@ def color_depth(env=None, tty=True, plain=False) -> str:
 
 
 def charset(env=None, enc=None, plain=False, override=None) -> str:
-    """Which graph alphabet to draw with: "braille", "blocks", "halfblock" or "ascii".  Only a UTF-8 locale can
-    carry the braille dots and block shades, so the encoding decides the rung; --charset says otherwise and
-    --plain is ASCII.  The ladder: braille -> blocks -> half-block -> ASCII."""
+    """Which graph alphabet to draw with: "braille", "blocks", "halfblock" or "ascii".  Detection only knows
+    the encoding: a UTF-8 locale carries the dots (braille) and anything else draws ASCII; the middle rungs of
+    the ladder - blocks and half-block, for a terminal with no dots - are what --charset picks, and --plain is
+    the ASCII floor over everything."""
     if plain:
         return "ascii"
     if override:

@@ -43,6 +43,7 @@ class Detect(unittest.TestCase):
         self.assertEqual(mo.color_depth({"TERM": "dumb"}), "none")            # a vintage terminal
         self.assertEqual(mo.color_depth({"TERM": ""}), "none")
         self.assertEqual(mo.color_depth({**env, "NO_COLOR": "1"}), "none")    # the NO_COLOR convention
+        self.assertEqual(mo.color_depth({**env, "NO_COLOR": ""}), "truecolor")   # (... an EMPTY one is ignored)
 
     def test_charset_ladder(self):
         self.assertEqual(mo.charset({"LANG": "en_US.UTF-8"}), "braille")
