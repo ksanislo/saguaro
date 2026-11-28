@@ -1627,6 +1627,23 @@ cudaError_t mem_info(size_t* fr, size_t* tot) {
     }
     return e;
 }
+// (the card review 11-28 asked for the VRAM each load step takes, printed at the load: the plan line says what a
+//  context should cost, this says what the load did cost and when the card ran out.  Log lines (stderr), so the
+//  engine's protocol stream and the Monitor's NOTEs stay clean and the lines stand even in a load that dies.
+//  The first call baselines: every later one prints what the steps between took.)
+size_t g_load_fr = 0;
+void load_mem(const char* step, const std::string& extra = "") {
+    size_t fr = 0, tot = 0;
+    if (mem_info(&fr, &tot) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    std::fprintf(stderr, "saguaro ik2: load mem %s: %.2f GiB%s (free %.2f of %.2f)\n", step,
+                 g_load_fr ? (double) (g_load_fr >= fr ? g_load_fr - fr : 0) / 1073741824.0 : 0.0,
+                 extra.c_str(), fr / 1073741824.0, tot / 1073741824.0);
+    std::fflush(stderr);
+    g_load_fr = fr;
+}
 // SAGUARO_IK2_STATS=1: per request, how many tokens the prefill's experts each ran ([0] 1, [1] 2, [2] 3-7, [3] 8+)
 uint64_t g_cnt_hist[4] = {0, 0, 0, 0};
 // SAGUARO_IK2_STATS: a request's experts by where they came from: used and already cached / used and prefetched for this
@@ -8370,6 +8387,7 @@ int main(int argc, char** argv) {
 
     // the dense weights
     const double t_dense = now();
+    load_mem("plan");   // (the review 11-28 measurement: every later line is what its step took)
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
     Model* const M0p = &M;
@@ -8608,6 +8626,7 @@ int main(int argc, char** argv) {
         }
     }
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
+    load_mem("dense weights");
     M.V.resize(c.n_visit);
     for (int v = 0; v < c.n_visit; ++v) {
         Visit& Vi = M.V[v];
@@ -8786,6 +8805,18 @@ int main(int argc, char** argv) {
                     kv_host ? (" + " + std::to_string((int) ((kv_host + (1 << 19)) >> 20)) + " MiB pinned-host").c_str() : "",
                     c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
+        // (and what it measured, not what it planned: the committed bytes and the ceiling's address range
+        //  behind them, per the review's 11-28 ask to print the VRAM each allocation takes at the load)
+        std::string kv_extra;
+        if (g_kv_vmm && !g_kvvma.empty()) {
+            char nb[160];
+            std::snprintf(nb, sizeof nb, " - %zu ranges, %.2f GiB committed of the %.2f GiB the ceiling reserves",
+                          g_kvvma.size() * 2,
+                          (double) g_kvvma.size() * 2 * (size_t) g_kvc.used * g_kv_chunk_b / 1073741824.0,
+                          (double) g_kvvma.size() * 2 * (size_t) g_kvc.n_total * g_kv_chunk_b / 1073741824.0);
+            kv_extra = nb;
+        }
+        load_mem("K / V", kv_extra);
     }
     size_t fr = 0, tot = 0;
     for (int d = 0; d < n_gpu; ++d) {
@@ -9296,6 +9327,7 @@ int main(int argc, char** argv) {
     // takes one), else it is left out with a NOTE.  Measured here, not estimated: the plan reserves a fixed 1.5 GiB
     // for the work buffers, and at 262,144 tokens they take more - a drafter loaded before them took the experts'
     // last 135 MiB, and the model ran on the cache path at two thirds of its speed.
+    load_mem("work buffers");
     if (d == 0 && !draft_path.empty()) {
         size_t cache_need = 0;   // (every expert in slots, as ExpertCache::init sizes them)
         for (int l = 0; l < c.n_layer; ++l)
@@ -9439,6 +9471,7 @@ int main(int argc, char** argv) {
         std::printf("  pool %zu: %d slots of %.1f MiB (%.1f GiB, %d layers)\n", p, EC.pools[p].n_slots,
                     EC.pools[p].slot_bytes / 1048576.0,
                     (double) EC.pools[p].n_slots * EC.pools[p].slot_bytes / 1073741824.0, EC.pools[p].n_layers);
+    load_mem("expert cache");
     // (P125e b1, preload the offload tier): a card that takes the offload path with NO picks profile copied nothing
     // into its VRAM tier at the load - "offload: 0 of 3072 experts" (ref/REPORT-p125b-ik2-vram.md 2.2) - and every
     // cold expert cost a host fetch until the dynamic cache learned.  The pool is there anyway; fill it at the load
