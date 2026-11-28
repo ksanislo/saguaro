@@ -15152,7 +15152,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // P124s: same as the batch pump's timed-out window: a release that found the streams not
                     // drained leaves a spin kernel on the card; the process ends here rather than unwinding
                     // onto it (the server's pump then never SIGKILLs: no more exit -9, the reload says exit 1).
-                    if (strata::core::verify_err_stuck_gpu(shown)) {
+                    // Review F4: a drive.d.failed pool message can SHADOW the note-carrying err (shown is then
+                    // the pool's words): gate on either string, the note is the same on the card either way.
+                    if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
                         std::_Exit(1);
                     }
@@ -23365,8 +23367,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fflush(stdout);
                     // P124s: a decode window whose timed-out release did not drain leaves a spin kernel on the
                     // card: end the process here (exit 1) instead of returning through destructors that sync the
-                    // stuck stream and let the server's pump SIGKILL us (-9, 1.2.4 mortar).
-                    if (strata::core::verify_err_stuck_gpu(shown)) {
+                    // stuck stream and let the server's pump SIGKILL us (-9, 1.2.4 mortar).  Review F4: the
+                    // shown message can be the drive's pool failure while err carries the note - gate on either.
+                    if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
                         std::_Exit(1);
                     }
