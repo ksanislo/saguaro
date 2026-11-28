@@ -59,6 +59,18 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 # them.  There is no terminate step: the QFN engine ignores SIGTERM under --serve by design (it installs SIG_IGN -
 # engine_args), so terminate was always a wait that could not succeed (P125a: its 5 s were wasted every time).
 ENGINE_QUIT_WAIT_S, ENGINE_KILL_WAIT_S = 20, 20
+# P124s: after a fatal #267 line the pump gives the engine this many seconds to end ITSELF before it kills.  The
+# engine's timed-out-verify ERR paths now exit the process on their own (a not-drained GPU: _Exit right after the
+# ERR, never unwinding onto the stuck stream), so the normal wait is milliseconds and the reload says "exit code 1"
+# instead of the pump's preemptive SIGKILL (-9, the 1.2.4 mortar box).  Only an engine that will not leave by
+# itself (an older build) waits out this grace and gets killed then, as before.  Review F5 (report open question 3):
+# SAGUARO_FATAL_EXIT_S overrides it for deployments (same fallbacks as SAGUARO_SHUTDOWN_S; 0 = kill at once, the
+# pre-P124s shape); the module value stays plain so a test can shorten it.  A fatal engine nothing closes idles
+# inside this grace until close()'s QUIT reaps it.
+try:
+    ENGINE_FATAL_EXIT_S = max(0.0, float(os.environ.get("SAGUARO_FATAL_EXIT_S", "") or 10.0))
+except ValueError:
+    ENGINE_FATAL_EXIT_S = 10.0
 def shutdown_budget_s() -> float:
     """SAGUARO_SHUTDOWN_S (default 15): the seconds the whole server-side shutdown gives the engine to end on its
     own - the QUIT grace; past it close() goes straight to SIGKILL.  0 ends the engine at once.  Bad values fall
@@ -533,6 +545,13 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
 # The rule here is the protocol's half: never SIGKILL a recovered line, and a recovered line means what it
 # says. "did not finish within 5 s", a split verifier's still-closed note, and every "an earlier window
 # never finished" still invalidate the engine, and so does a timed-out line with no note at all.
+# P124s (the 1.2.4 mortar -9): an invalidated engine now ENDS ITSELF. The not-drained shape leaves a spin kernel
+# on the card, and unwinding onto it hangs every stream sync (~Verifier, cudaFree), which is why the pump used to
+# preempt with SIGKILL (exit -9, "the engine had stopped (exit code -9)"). The engine's timed-out ERR paths check
+# the same note (verify_err_stuck_gpu, verify.cpp) and _Exit right after the ERR line, as the CUDA-fault branch
+# already did; the pump's kill became a fallback: after publishing EOF it waits ENGINE_FATAL_EXIT_S for the
+# process, and only kills one that will not leave (an older build ends -9 as before, but after its requests have
+# already ended on the EOF). The reload's line now reads "the engine had stopped (exit code 1)".
 # The version coupling (review F4): the finished-note means recovered only because the engine printing it is
 # THIS tree's - qfn_engine.py is extracted from this very file and ships with the engine binary it drives,
 # and that engine prints the note only once its verifier really re-armed (F3). Pairing this server with an
@@ -953,7 +972,7 @@ class StrataEngine:
         slot_q = self.slot_q
         log = self.log
         es = self.__dict__.get("estats") or self.__dict__.setdefault("estats", EngineStats())
-        line = None
+        line, fatal_proc = None, None
         for line in proc.stdout:
             try:
                 es.on_line(line)
@@ -976,10 +995,13 @@ class StrataEngine:
                 if self.proc is proc:
                     self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
                     self.ended = True
-                try:
-                    proc.kill()                 # the engine ignores SIGTERM in --serve
-                except OSError:
-                    pass
+                # P124s: do not SIGKILL a process that has just announced its own end.  The engine's timed-out
+                # verify ERR paths exit the process themselves now (a not-drained GPU: _Exit after the ERR, never
+                # unwinding onto the stuck stream), so the reload that follows reads "exit code 1", not -9.  The
+                # EOF published below ends every request with this error; the wait for the self-exit (and the
+                # kill of an engine that will not leave - an older build, the same -9 as before but only after
+                # its requests ended) runs after the EOF, at the loop's end.
+                fatal_proc = proc
                 break                           # publish EOF, never the trailing DONE
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
@@ -1051,6 +1073,14 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if fatal_proc is not None:              # P124s: EOF is out - now let the dying engine end itself
+            try:                                # (the ERR line's own words promise this for a fixed engine)
+                fatal_proc.wait(timeout=ENGINE_FATAL_EXIT_S)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                try:
+                    fatal_proc.kill()           # the engine ignores SIGTERM in --serve
+                except OSError:
+                    pass
 
     # --session-dir (engine notes on its stdout, from any of its threads): the folder's state for /status, the last
     # request's context source for the request line, and one plain line per event in the server's output
@@ -1136,8 +1166,16 @@ class StrataEngine:
     def exit_code(self):
         if self.proc is None:
             return None
+        rc = self.proc.poll()          # review F2: poll first - the pump's grace wait may already have reaped it
+        if rc is not None:
+            return rc
         try:
-            return self.proc.wait(timeout=5)
+            # P124s: once the pump has called the process gone (ended), it may still be inside the self-exit it
+            # promised (or the pump's ENGINE_FATAL_EXIT_S grace): a request's words must not sit 5 s on wait()
+            # for it.  A short grace catches the self-exit (it follows the ERR line by milliseconds); an engine
+            # that lingers (an older build with no self-exit) reports None here and its real code when the pump
+            # reaps it - the reload line words that case instead of printing "exit code None".
+            return self.proc.wait(timeout=5 if not getattr(self, "ended", False) else 0.5)
         except subprocess.TimeoutExpired:
             return None
 
@@ -1344,6 +1382,24 @@ class StrataEngine:
                  "stage_ms": stage_ms, "rt": rt, "rate": None, "slot": slot, "rid": rid, "t": time.time()}
         pi, slash, pn = kv.get("pass", "").partition("/")
         entry["pass"] = [int(pi), int(pn)] if pi.isdigit() and slash and pn.isdigit() else None
+        # P124v2 (PLAN-p124v2-read-rate-true): chunk=<tokens of the unit these passes count> and
+        # pos0=<its first token position>.  done= is whole units; the server's readout shares the unit
+        # in flight (chunk x pass_i/pass_n) when done stands exactly at pos0 - reused: true until some
+        # boundary above the card's unit is revealed, after which the cross-card done already holds
+        # that share (read_progress.hpp); a pass fraction coming back DOWN on one unit is two cards
+        # of a split reporting it, and the server then stops adding shares and follows the engine's
+        # figure.  Absent fields: no share, the server keeps the old figure.  The fields are plain
+        # integers (%lld): int() of the string, so no float round-trip (a float'd "1e400" would make
+        # int() raise OverflowError on the pump thread); a malformed field reads as absent.  The
+        # piece-boundary line prints pos0=-1 chunk=0: no unit in flight, nothing to share.
+        try:
+            entry["chunk"] = max(0, int(kv.get("chunk") or 0))
+        except ValueError:
+            entry["chunk"] = 0
+        try:
+            entry["pos0"] = int(kv["pos0"]) if "pos0" in kv else None
+        except ValueError:
+            entry["pos0"] = None
         if prev:
             dd, dm = done - prev["done"], rt - prev["rt"]
             entry["rate"] = dd / (dm / 1000.0) if dd > 0 and dm > 0 else prev.get("rate")
