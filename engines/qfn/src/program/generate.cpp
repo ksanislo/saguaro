@@ -2765,6 +2765,18 @@ static bool vram_short(const std::string& e) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+// P124q (review): is the CUDA context POISONED?  The idiom vram_short above leans on: a last error that
+// SURVIVES cudaGetLastError()'s clear is sticky - the context carries it until reset, and everything
+// after it fails.  One that only stands there uncleared (a healed cudaErrorMemoryAllocation nobody
+// consumed - exactly the class vram_short clears) says nothing about the device: it is cleared here, so
+// a refusal trailing a transient OOM keeps its refusal's fate instead of the ERR-and-exit a raw
+// cudaPeekAtLastError() != cudaSuccess gave it.  (Serve-thread calls only, as every peek here.)
+static bool device_poisoned() {
+    if (cudaPeekAtLastError() == cudaSuccess) return false;
+    (void) cudaGetLastError();
+    return cudaPeekAtLastError() != cudaSuccess;
+}
+
 // 1.2.4-pre: each batch slot's backed K/V bytes, written by the serve thread, read by VramLive's beat thread.
 static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 #if defined(__linux__)
@@ -17443,7 +17455,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     end_slot();
                     std::printf("BRE %d lending the prompt path its slots failed: %s\n", b, e.c_str());
                     std::fflush(stdout);
-                    if (cudaPeekAtLastError() != cudaSuccess) {
+                    if (device_poisoned()) {
                         std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
                         std::fflush(stdout);
                         return AdmEnd::fatal;
@@ -17746,7 +17758,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // a failure that is not a refusal keeps the fatal meaning it had.  (No ERR on the survivable
                 // paths: a stray ERR line would be read as the NEXT control-lines request's own answer.)
                 const bool refusal = strata::core::read_refusal(read_err);
-                const bool sick = cudaPeekAtLastError() != cudaSuccess;
+                const bool sick = device_poisoned();
                 // P124q step 3 (manager 07:53, the 07:49 hang): the refused read leaves NO device wait pending
                 // before its request's error goes back.  The gate refuses the chunk BEFORE launching it, but this
                 // read's earlier chunks stand in flight on the stages' streams, and a window queued behind them
@@ -18204,7 +18216,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // A read admitted after a failed lend reaches the gate's refusal - or the yield below and the
                     // next run's BRE here - and fails its request the same way; the engine never exits on it.)
                     std::fprintf(stderr, "saguaro batch: lending the prompt path its slots failed: %s\n", e.c_str());
-                    const bool fatal_lend = strata::core::read_failure_fatal(true, cudaPeekAtLastError() != cudaSuccess);
+                    const bool fatal_lend = strata::core::read_failure_fatal(true, device_poisoned());
                     for (auto& hj : cy_held) {   // their reads cannot go on without this loan: their requests fail
                         BSlot& hsl = bs[(size_t) hj->r.slot];
                         hsl.reading = false;
@@ -18522,7 +18534,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // request (the BRE); the run goes on with the other reads.  Only a poisoned context (or a
                     // failure that is not a refusal) ends the engine.
                     const bool refusal = strata::core::read_refusal(j.err);
-                    const bool sick = cudaPeekAtLastError() != cudaSuccess;
+                    const bool sick = device_poisoned();
                     const bool fatal_read = strata::core::read_failure_fatal(refusal, sick);
                     // P124q step 3 (manager 07:53, the 07:49 hang): no device wait outlives the refusal.  What this
                     // read still had QUEUED is already cancelled (`failed` latched, so every piece's should_stop
