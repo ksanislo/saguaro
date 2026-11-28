@@ -67,5 +67,70 @@ the cancelled request ends, as the serve-side record `read_pause` with the conve
    has no RESUME branch: under --batch - the card's shape, and even the batch engine's alone-on-idle GEN leg
    runs through _control - engine.reused stays 0 from the per-request reset (qfn_engine.py:1874),
    `isinstance(kept, int) and 0 <= kept` passes, and the line prints the engine's REAL "RESUME 42240" as
-   "0 of 80,198 tokens reused" after every resume (log 13:08:16.851, :36.031, 13:09:08.579). The test's FAIL
-   reads exactly that figure (tools/card_tests/lost_read.sh REUSED parsing).
+    "0 of 80,198 tokens reused" after every resume (log 13:08:16.851, :36.031, 13:09:08.579). The test's FAIL
+    reads exactly that figure (tools/card_tests/lost_read.sh REUSED parsing).
+
+## Step 2 - the fix: a parked paused read survives every release (commits a6dd3a7ec, engine)
+
+One invariant, enforced where each path could break it: an image carrying a pause (SavedConversation::paused(),
+rows non-empty) is NEVER on disk, never written, never evicted - and leaves only UNSAVED, where nothing readable
+is pretended.
+
+- park_policy.hpp: Entry carries `paused`. plan(): pass 1 (drop droppable on-disk) and the write_drop pass both
+  skip a paused entry - the stale-file mis-claim of 1b cannot fire because entries_of no longer asks the folder
+  (below); a paused entry leaves only under the HARD floor (Why::severe: the host below the hard line, where
+  pinned live context outranks the parked - the P124x order) or via the idle pass, and then as Do::drop_unsaved.
+  Ordinary pressure, budget and pool-full keep it: its request resumes within seconds.
+- park_release.hpp entries_of: `paused = image && image->paused()` from the SHARED image (not the peek);
+  `on_disk = !paused && (i.on_disk || dir->saved(...) == yes)` - the same-head clause (session_dir.cpp:191) can
+  no longer call a paused image droppable beside the stale file of its first leg (hole 1b).
+  release(): the write_drop branch never queues `dir->write(image)` for a paused image (hole 1d: the file format
+  has no pause, the write persisted half-read cells as complete).
+- session_dir.cpp SessionDir::write: refuses an image with paused() outright - the invariant's backstop for any
+  future caller; nothing else can turn a paused park into a misleading file.
+- conversation_cache.hpp: make_room and evict_oldest hold a paused entry like a pinned prefix (hole 1e: the
+  parking side - dropping it for an incoming snapshot lost the same reads). drop()/drop_superseded stay
+  unchanged: the hard floor's drop_unsaved and a genuinely superseded conversation still work.
+
+What a pause keeps is then the same at the 2nd, 3rd and nth pause (the DONE keep 23871-23901 and the park
+capture 11527-11549 already carry record + rows with the conversation): everything read up to that pause - the
+rows of ITS paused chunk and the checkpoints below - and the resume re-arms the NEWEST pause (20956-20985) and
+goes on inside ITS chunk (21161-21189). Run 2 of the card shape reuses 70,400 (the whole parked read, the
+paused chunk counted as reused), not the first pause's 42,240.
+
+## Step 3 - the fix: the continued line says the engine's figure (commits 05f114e5a + f377052d2, server)
+
+engines/qfn/serve/server.py _control (the BATCH control-line reader) gained the RESUME branch the solo generator
+has (3039-3041): `self.reused = int(line.split()[1])`. serve/qfn_engine.py regenerated with
+tools/saguaro/extract_qfn_engine.py (152 definitions; nothing else changed). The engine prints RESUME before its
+first PP line, so serve/server.py's line (6000-6009, P124b) now reports what the engine really reused on the
+resumed call at the line's exact moment - its first item, where it reads engine.reused (with step 2, the card's
+run 2 says 70,400 of 80,198 where it once said 0).
+
+Test (serve/test_priority.py, TheResumeLine.test_the_batch_solo_driver_keeps_its_resume_figure): the real qfn
+driver class against a fake batch engine (INFO batch_slots=1, READY, GEN -> RESUME 42240 + PP + T + DONE
+reused=42240): at the first heartbeat - the exact moment the server logs the line - engine.reused is the
+engine's own 42240, and it holds through DONE.
+
+## Build and tests run
+
+- Build: tools/qfn/build.sh scratch/build-p125x (NEW dir), CUDA sm_75 -
+  QFN_GGML_DIR=/data/llm/maya/third_party/llama.cpp (the pinned 3cf03257f): QFN BUILD OK f377052d2, 182/182.
+- serve.test_priority (the plan's module, run once, no GPU, no servers):
+  /opt/llm/saguaro/.venv/bin/python -m unittest serve.test_priority - 83 tests OK (111.9 s), after all edits
+  including the new test.
+- park_policy_test (the header's unit test, also built into scratch/build-p125x by ninja): 73 checks passed
+  (8 new P125x ones: paused stays under budget/pressure/pool-full; unsaved only at the hard floor; the stale
+  file never makes it droppable; idle leaves unsaved, never written). Host g++ build first, then the sm_75
+  build's binary - both pass.
+- serve/test_priority.TheResumeLine: 3 tests OK (solo, multi and the new batch driver keep their own figure).
+
+## Open questions
+
+- The session file still cannot carry a pause (the format has no pause fields); the fix keeps paused images in
+  RAM-only instead of extending the format. A park that must leave at the hard floor or on idle loses the read
+  as it did before - now honestly unsaved (its cells never pose as complete).
+- drop_superseded can still remove a paused entry when the same conversation is parked again from a fresh full
+  read; that reads as genuinely superseded (the new park holds everything), so it was left alone.
+- The card test itself (lost_read.sh on mortar, the manager's step) is the end-to-end proof of step 2: the
+  unit tests pin the policy, not a 20-minute three-cut read.
