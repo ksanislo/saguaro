@@ -1864,7 +1864,7 @@ void use_dev(int d) {
 //  request's own commit (its kv_grow at the top) always outranks an earlier give-back.  The CUDA graphs are
 //  unaffected: the base pointer never moves and a replayed kernel reads below pos, with pages under every row
 //  it reads.  A no-op on every layout but the VMM-backed one.)
-void kv_give_back(int live_pos) {
+void kv_give_back(int live_pos, bool note = false) {
     if (!g_kv_vmm) return;
     const int keep = ik2plan::kv_chunks_for(std::max(live_pos, 0), g_kv_rpc);
     const int gave = g_kvc.give_back_to(keep);
@@ -1882,11 +1882,19 @@ void kv_give_back(int live_pos) {
     cudaSetDevice(prev_dev);
     cudaGetLastError();
     g_kv_given += gave;
-    std::printf("NOTE kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d committed, %d free"
-                " (%d given back since the load)\n",
-                gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used, g_kvc.n_total,
-                g_kvc.free(), g_kv_given);
-    std::fflush(stdout);
+    // (the line, as the kept-conversation notes: always the log, and a NOTE for the server's Monitor - the
+    //  @-protocol reader gets its lines only)
+    std::fprintf(stderr, "saguaro ik2 kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d"
+                         " committed, %d free (%d given back since the load)\n",
+                 gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used, g_kvc.n_total,
+                 g_kvc.free(), g_kv_given);
+    if (note) {
+        std::printf("NOTE kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d committed, %d free"
+                    " (%d given back since the load)\n",
+                    gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used,
+                    g_kvc.n_total, g_kvc.free(), g_kv_given);
+        std::fflush(stdout);
+    }
 }
 
 // --tp: a layer's attention and MoE stop at their partial sums in W.tmp (before the short convs): tp_forward
@@ -10415,7 +10423,7 @@ int main(int argc, char** argv) {
                 draft_choice = best;
                 draft_remember(draft_key_s, tps, best);
                 reset();
-                kv_give_back(kv_live());   // (a4: the trials' grown rows are nobody's conversation - what they
+                kv_give_back(kv_live(), serve_maya);   // (a4: the trials' grown rows are nobody's conversation - what they
                                            //  committed above the empty cache goes back before READY)
                 std::printf("NOTE saguaro ik2: measured this PC once in %.0f s: drafting - %s (no drafting %.1f, the prompt "
                             "lookup %.1f, the drafter %.1f, both %.1f tokens/s)\n", now() - tm0, kDraftNames[best],
@@ -11068,7 +11076,7 @@ int main(int argc, char** argv) {
                         // (a4: the request is over and the cache holds nothing (the reset above) - what its
                         //  failed commit and the old conversation had grown go back; the next request commits
                         //  what it needs again)
-                        kv_give_back(kv_live());
+                        kv_give_back(kv_live(), serve_maya);
                         busy = false;
                         g_wd_busy = false;
                         continue;
@@ -11259,7 +11267,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 // (a4: the read ended back at a snapshot it kept, or at nothing - the chunks above where the
                 //  state stands (the rewind above, or the reset) are dead rows: given back, not held idle)
-                kv_give_back(kv_live());
+                kv_give_back(kv_live(), serve_maya);
                 busy = false;
                 g_wd_busy = false;
                 continue;
@@ -11481,7 +11489,7 @@ int main(int argc, char** argv) {
             //  (parked out of the cache, or the next request being a new conversation that resets) gives back
             //  its turns here too - the reset() / rewind paths inside a request run again into that request's
             //  own commit, so the give-back waits for this point, host-side, with the GPU idle)
-            kv_give_back(kv_live());
+            kv_give_back(kv_live(), serve_maya);
             busy = false;
             g_wd_busy = false;
         }
