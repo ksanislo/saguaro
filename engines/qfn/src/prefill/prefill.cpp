@@ -3303,9 +3303,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 int64_t lim = m.stage_cells;
                 if (m.check_backed) lim = std::min(lim, strata::core::session_backed_cells(*sg.ss));
                 if (sg.p0 + sg.n > lim) {
-                    err = "prefill: the K/V staging and the backed context hold " + std::to_string(lim) +
-                          " cells, the chunk reaches " + std::to_string(sg.p0 + sg.n) +
-                          " (its loan was laid out for a shorter read)";
+                    err = std::string("prefill: ") + std::string(strata::core::kRefusalStagingHold) + " " +
+                          std::to_string(lim) + " cells, the chunk reaches " + std::to_string(sg.p0 + sg.n) +
+                          " (" + std::string(strata::core::kRefusalLoanShort) + ")";
                     return false;
                 }
             }
