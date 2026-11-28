@@ -514,6 +514,14 @@ const int64_t g_test_drop = [] {
 }();
 }  // namespace
 
+bool verify_err_stuck_gpu(const std::string& err) {
+    // the not-drained words of timed_out_note()/released_note() below: the only #267 shape whose streams were
+    // still busy after every handshake word was raised.  A drained one (re-armed, or the split's still-closed
+    // note) unwinds fine: the spin kernels left the card.
+    return err.find("timed out at layer") != std::string::npos &&
+           err.find("did not finish within 5 s") != std::string::npos;
+}
+
 std::string Verifier::timed_out_note() {
     bool re_armed = false;
     const bool drained = release_gpu_waits(5000, false, &re_armed);
