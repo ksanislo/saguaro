@@ -22482,6 +22482,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                         cancelled = true;
                         break;
                     }
+                    // 1.2.4 gate (mortar, SAGUARO_TEST_REFUSE_AT): the solo read's refusal (the K/V staging / backed
+                    // context, out of memory) ended the engine with ERR + exit 1 - P124q made only the batch paths
+                    // survivable.  On a healthy device it is this request's failure: the same cancel route as no VRAM.
+                    if (yielded_at < 0 && !batch_fatal && !stop_req.load() && strata::core::read_refusal(err) &&
+                        !strata::core::read_failure_fatal(true, device_poisoned()) &&
+                        !strata::core::verify_err_stuck_gpu(err)) {
+                        std::fprintf(stderr, "saguaro serve: %s: the read is refused; the request fails, the engine "
+                                             "goes on\n", err.c_str());
+                        read_vram = true;
+                        cancelled = true;
+                        break;
+                    }
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "saguaro serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
