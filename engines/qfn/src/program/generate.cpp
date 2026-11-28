@@ -17055,6 +17055,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // still wins as before (adm_gain).
                 const bool keeps_slot = adm_solo_keep && !busy && own >= adm_solo_min && own * 2 >= n;
                 direct = strata::program::slot_admit_direct(busy || keeps_slot, false, own, other, adm_gain);
+                // P125v: this line is the caches the DECISION compared; a read beside the slots may still copy its
+                // start from another idle slot (adm_prepare), so `other` understates what the read gets - the record
+                // of that is adm_prepare's "slot %d takes N tokens of this conversation from idle slot M" line and
+                // the ", reused from idle slot M" clause on the admitted line, not these two figures.
                 if (trace)
                     std::fprintf(stderr, "saguaro trace: BGEN %d: %s (the slot holds %lld of %lld tokens, another cache "
                                          "%lld)\n", r.slot, direct ? "read beside the slots" : "the old way",
