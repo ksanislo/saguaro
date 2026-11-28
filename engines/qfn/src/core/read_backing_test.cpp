@@ -163,6 +163,28 @@ int main() {
               refusal_leaves_no_wait(false, false) == !read_failure_fatal(false, false) &&
               refusal_leaves_no_wait(false, true) == !read_failure_fatal(false, true),
           "P124q: the drain is owed exactly where the fate table does not end the engine");
+    // the failed LEND is the refusal of the reads that needed the loan (generate.cpp's two lend sites): the
+    // pair with refusal=true - a loan that could not be laid out fails those requests (BRE), the engine stays.
+    check(!read_failure_fatal(true, false), "P124q: a lend that cannot lay the loan out fails its reads on a healthy card");
+    check(read_failure_fatal(true, true), "P124q: a poisoned context ends the engine from the lend site too");
+
+    // ---- P124q (review finding 4): the run's ONE loan is sized from the held read with the largest NEED.  The
+    // review's counterexample at the live context: slot A grown ahead by its previous turn (n 65000, backed
+    // 70000) needs 201072; slot B freshly backed and reaching FURTHER (n 65537, backed 65538) needs only
+    // 196610 - sizing from the furthest prompt (the old run_far) lays out B's 196610 and A's gate fails every
+    // run until B ends; sizing from the largest need covers both.
+    const int64_t needA = stage_cells_elastic(65000, 70000, CTX), needB = stage_cells_elastic(65537, 65538, CTX);
+    check(needA == 201072 && needB == 196610 && needA > needB,
+          "P124q: the review's numbers: the grown-ahead slot needs MORE than the furthest, freshly-backed one");
+    check(run_far_read({needA, needB}) == 0, "P124q: run_far_read picks the largest need, not the first or the largest n");
+    check(run_far_read({needB, needA}) == 1 && run_far_read({needA}) == 0 && run_far_read({needA, needA}) == 0,
+          "P124q: the pick is by need wherever it sits (single read, and ties keep the first)");
+    const int64_t loan_for_B = stage_cells_elastic(65537, 65538, CTX);   // the old sizing (the furthest read's session)
+    check(!stage_loan_covers(loan_for_B, needA, CTX),
+          "P124q: the old furthest-read loan does NOT cover the hungrier read: its gate fails every run");
+    const int64_t loan_for_A = stage_cells_elastic(65537, 70000, CTX);   // the new sizing: A's state, the run's reach
+    check(stage_loan_covers(loan_for_A, needA, CTX) && stage_loan_covers(loan_for_A, needB, CTX) && loan_for_A == needA,
+          "P124q: sized from the largest need the one loan covers every held read's gate - nobody starves");
 
     std::printf("read_backing_test: %d checks OK\n", checks);
     return 0;
