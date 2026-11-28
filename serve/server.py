@@ -7599,6 +7599,42 @@ def key_list(value) -> list[str]:
     return [k.strip() for k in str(value).split(",") if k.strip()]
 
 
+def parse_allow(value) -> list:
+    """The config's "allow" (or --allow / SAGUARO_ALLOW): the client networks the server answers, such as
+    "192.168.40.0/22" - a list, or several separated by commas; a bare address is one host.  Missing or empty = every
+    client the listening address reaches (the old behaviour).  This PC (loopback) is always let in.  A ValueError
+    says which entry is wrong."""
+    import ipaddress
+    if value is None or value == "" or value == []:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    nets = []
+    for item in items:
+        t = str(item).strip()
+        if not t:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(t, strict=False))
+        except ValueError:
+            raise ValueError(f'"allow": {t!r} is not a network like "192.168.40.0/22" or an address') from None
+    return nets
+
+
+def client_allowed(ip: str, nets) -> bool:
+    """Whether a client at `ip` may connect: every client when no networks are set, loopback always, else an address
+    inside one of `nets` (an IPv4 client on a dual-stack socket arrives as ::ffff:a.b.c.d and is checked as IPv4)."""
+    if not nets:
+        return True
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(a, "ipv4_mapped", None):
+        a = a.ipv4_mapped
+    return a.is_loopback or any(a.version == n.version and a in n for n in nets)
+
+
 def parse_cors_origins(value) -> list[str]:
     """The config's "cors_origins": a list of page origins such as "http://127.0.0.1:8090" (or ["*"]) -> the list
     without trailing slashes; missing or empty = none (no CORS headers at all).  A ValueError says what is wrong."""
@@ -9144,6 +9180,21 @@ class Server(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[0], self.server_address[1]
 
+    allow: list = []        # the client networks answered (parse_allow); empty = every client
+
+    def verify_request(self, request, client_address):
+        # "allow": a client outside the listed networks is closed before a byte is read - no page, no API, no error
+        # text (socketserver shuts the connection when this answers False).  One log line per address.
+        ip = client_address[0] if client_address else ""
+        if client_allowed(ip, self.allow):
+            return True
+        seen = self.__dict__.setdefault("_refused", set())
+        if ip not in seen and len(seen) < 256:
+            seen.add(ip)
+            print(f"[saguaro] refused a connection from {ip}: not in \"allow\" "
+                  f"({', '.join(str(n) for n in self.allow)})", flush=True)
+        return False
+
     def server_close(self):
         service = getattr(self, "response_service", None)
         try:
@@ -9234,9 +9285,10 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
-def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
+    httpd.allow = list(allow)
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
     httpd.response_service = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -9693,10 +9745,12 @@ def make_loading_handler(state: LoadState):
     return LoadingHandler
 
 
-def serve_loading(state: LoadState, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve_loading(state: LoadState, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     """Bind the port before the engine starts, and answer on it from the first second (issue #20 phase 1): every
-    start and restart used to leave the port dead for the minutes the model takes to load."""
+    start and restart used to leave the port dead for the minutes the model takes to load.  `allow`: the client
+    networks answered (parse_allow) - set before the first connection, kept when the real service takes over."""
     httpd = Server((host, port), make_loading_handler(state))
+    httpd.allow = list(allow)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 
@@ -10427,6 +10481,9 @@ def main() -> int:
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
+    ap.add_argument("--allow", default=os.environ.get("SAGUARO_ALLOW", ""),
+                    help="answer only clients in these networks, e.g. 192.168.40.0/22 (several separated by commas; "
+                         "this PC is always let in); also \"allow\" in the config.  Empty = every client --host reaches")
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
@@ -10482,6 +10539,10 @@ def main() -> int:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     api_key = a.api_key or cfg.get("api_key", "")
+    try:
+        allow = parse_allow(a.allow or cfg.get("allow"))
+    except ValueError as e:
+        ap.error(str(e))
     supervisor = os.environ.get("SAGUARO_SUPERVISOR") or supervisor_name()
     # the page answers on this port from the first second of the load (issue #20); this bind doubles as the old
     # "is the port free" check: a second start stops here, before the minutes of loading.  SAGUARO_SWITCH=1 (set by
@@ -10492,7 +10553,7 @@ def main() -> int:
                            family=maya_quants.family_of(cfg) if cfg and kind != "mock" else "",   # (P125m: whose
                            config_path=str(Path(a.config).resolve()) if a.config else None)   # (milestones its log has)
     try:
-        httpd = serve_loading(load_state, host=a.host, port=a.port)
+        httpd = serve_loading(load_state, host=a.host, port=a.port, allow=allow)
     except OSError:
         ap.error(f"port {a.port} is already in use - is Saguaro (or another server) already running? "
                  f"Close it, or start this one with a different --port")
@@ -10771,8 +10832,12 @@ def main() -> int:
             print(f"       from other devices: http://{ip}:{a.port}/   (API: http://{ip}:{a.port}/v1)", flush=True)
         if not ips:
             print("       from other devices: http://<this PC's IP address>:" + str(a.port) + "/", flush=True)
+        if allow:
+            print(f"       only clients in: {', '.join(str(n) for n in allow)} (and this PC); others are refused",
+                  flush=True)
         if not svc.api_key:
-            print("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" "
+            print("       WARNING: no API key - anyone on your network" + (" in those ranges" if allow else "") +
+                  " can use this model. Add \"api_key\": \"...\" "
                   "to the config (clients send it as their API key; the web page asks for it)", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "

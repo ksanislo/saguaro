@@ -3563,3 +3563,46 @@ class QfnBoundedShutdown(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllowNetworks(unittest.TestCase):
+    """The config's "allow" (--allow / SAGUARO_ALLOW): the client networks the server answers; others are closed
+    before a byte is read (Server.verify_request).  Loopback always gets in; empty = every client."""
+
+    def test_parse(self):
+        from serve.server import parse_allow
+        self.assertEqual(parse_allow(None), [])
+        self.assertEqual(parse_allow(""), [])
+        self.assertEqual(parse_allow([]), [])
+        self.assertEqual([str(n) for n in parse_allow("192.168.40.0/22, 10.0.0.5")], ["192.168.40.0/22", "10.0.0.5/32"])
+        self.assertEqual([str(n) for n in parse_allow(["192.168.41.7/22"])], ["192.168.40.0/22"])   # (strict=False)
+        with self.assertRaises(ValueError):
+            parse_allow("192.168.400.0/22")
+
+    def test_allowed(self):
+        from serve.server import client_allowed, parse_allow
+        nets = parse_allow("192.168.40.0/22")
+        self.assertTrue(client_allowed("203.0.113.9", []))            # (no list: every client, as before)
+        self.assertTrue(client_allowed("192.168.42.20", nets))        # (inside the /22)
+        self.assertFalse(client_allowed("192.168.44.1", nets))        # (just outside it)
+        self.assertTrue(client_allowed("127.0.0.1", nets))            # (this PC, always)
+        self.assertTrue(client_allowed("::1", nets))
+        self.assertTrue(client_allowed("::ffff:192.168.41.5", nets))  # (IPv4 on a dual-stack socket)
+        self.assertFalse(client_allowed("::ffff:8.8.8.8", nets))
+        self.assertFalse(client_allowed("fe80::1%eth0", nets))        # (a scoped IPv6 outside the IPv4 list)
+        self.assertFalse(client_allowed("not-an-address", nets))
+
+    def test_verify_request_refuses_and_logs_once(self):
+        from serve.server import Server, parse_allow
+        import http.server
+        httpd = Server(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        try:
+            httpd.allow = parse_allow("192.168.40.0/22")
+            out = io.StringIO()
+            with unittest.mock.patch("sys.stdout", out):
+                self.assertTrue(httpd.verify_request(None, ("192.168.41.1", 5000)))
+                self.assertFalse(httpd.verify_request(None, ("10.1.2.3", 5000)))
+                self.assertFalse(httpd.verify_request(None, ("10.1.2.3", 5001)))
+            self.assertEqual(out.getvalue().count("refused a connection from 10.1.2.3"), 1)
+        finally:
+            httpd.server_close()
