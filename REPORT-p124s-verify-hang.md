@@ -74,15 +74,15 @@ Engine (`engines/qfn`): every serve path that prints a timed-out verify ERR now 
 note says the release did not drain - same shape as the CUDA-fault branch, which already said "unwinding the
 destructors on it could hang until the 60 s watchdog: leave at once":
 
-- `strata::core::verify_err_stuck_gpu(err)` (new, `verify.cpp:517-523`, declared `verify.hpp:82`): true for the
+- `strata::core::verify_err_stuck_gpu(err)` (new, `verify.cpp:517-525`, declared `verify.hpp:89`): true for the
   not-drained words themselves - "did not finish within 5 s" (review F1: no "timed out at layer" prefix needed, so
   `check_external`'s x_failed_ gather give-up and `done()`'s "the window never finished" count too; a drained
   release - re-armed or the split's still-closed note - unwinds fine and keeps today's clean `return 1`).
 - Checked at every serve ERR path that ends the request loop: the batch pump's `batch_poll` failure
-  (`generate.cpp:15937`, mortar's exact shape), `batch_step()`'s window failure (`generate.cpp:15147`), the piped
-  loop's `die()` (`generate.cpp:22546`), the solo decode window (`generate.cpp:23354`), and the batch_fatal /
+  (`generate.cpp:15947`, mortar's exact shape), `batch_step()`'s window failure (`generate.cpp:15147`), the piped
+  loop's `die()` (`generate.cpp:22550`), the solo decode window (`generate.cpp:23364`), and the batch_fatal /
   solo prompt-read exit, which extends its existing `cudaPeekAtLastError()` `_Exit(1)` condition
-  (`generate.cpp:22300-22307`). Each: `ERR` printed and flushed on stdout first, then `std::_Exit(1)` - the
+  (`generate.cpp:22302-22311`). Each: `ERR` printed and flushed on stdout first, then `std::_Exit(1)` - the
   process leaves on its own with exit code 1, the stuck kernel dies with it, and nothing syncs a poisoned stream.
   At the two `drive.d.failed` sites the gate checks the SHOWN message OR `err` (review F4: a pool message in
   `drive.d.fail` can shadow the note-carrying `err`; the card is stuck whichever string the request reads).
