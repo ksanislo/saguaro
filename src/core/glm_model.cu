@@ -968,6 +968,7 @@ Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::
     const std::vector<int> ls = dsa_layers();
     if (ls.empty()) return nullptr;
     auto* K = new KvStream();
+    K->dev = dev_;
     K->page = g_.idx_kpool;
     K->row_bytes = lat_q8_ ? k::glmf::lat8_rec_bytes(g_.kv_lora) : g_.kv_lora * 2;
     K->slots = cells / K->page;
@@ -1096,8 +1097,21 @@ bool Glm5Model::kv_pin(const KvStream* K, int64_t end_pos, std::string& err) {
     // const K: pinning is the arena's mutex-guarded bookkeeping, not a write to the stream's data (the rows'
     // read-only views name their positions through it too)
     maya::core::GranuleArena& ar = const_cast<maya::core::GranuleArena&>(K->arena);
+    // P125w (PLAN-p125w-glm-hip-lazy): every step that pins more of the cache says so, once - what it held before
+    // this call, what it holds now, against the ceiling.  Quiet when the step pinned nothing (every call inside a
+    // granule); the wording stays clear of the load line's "pinned latent cache" shape, which the card test reads
+    // from the engine log.  A refused step still prints what it pinned before the error ends the request.
+    const uint64_t was = ar.pinned_bytes();
+    const auto step = [&]() {
+        const uint64_t now = ar.pinned_bytes();
+        if (now == was) return;
+        std::fprintf(stderr, "glm kv: CUDA%d latent cache grew with use: %llu -> %llu MiB pinned, ceiling %.2f GB\n",
+                     K->dev, (unsigned long long) (was >> 20), (unsigned long long) (now >> 20),
+                     (double) K->host_bytes / 1e9);
+    };
     for (const uint64_t slab : K->pin_slabs)
         if (!ar.ensure(slab, span, kv_pinner(), err)) {
+            step();
             char b[320];
             std::snprintf(b, sizeof b, "KV streaming: cannot grow the pinned latent cache (%s) - lower the context, "
                           "or turn it off (--kv-streaming off in the config's args; under WSL the driver pins only "
@@ -1105,6 +1119,7 @@ bool Glm5Model::kv_pin(const KvStream* K, int64_t end_pos, std::string& err) {
             err = b;
             return false;
         }
+    step();
     return true;
 }
 

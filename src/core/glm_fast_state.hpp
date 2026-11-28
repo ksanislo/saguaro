@@ -1035,6 +1035,7 @@ struct Glm5Model::FastState {
 // state_ + dsa_lat_[il] (slots * page rows).  Since P125g the copy lives in a GranuleArena: the whole range is
 // reserved at the load and only the granules a conversation has written are pinned (host_bytes stays the ceiling).
 struct Glm5Model::KvStream {
+    int dev = 0;           // the part's device (P125w: the growth line names it; kv_pin is static, it has no dev_)
     int64_t slots = 0;     // VRAM pages a layer
     int page = 4;          // positions a page: one indexer pool
     int row_bytes = 0;     // one position's latent row: FP16 kv_lora, or an INT8 record (lat8_rec_bytes)

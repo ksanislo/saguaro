@@ -169,6 +169,14 @@ int main() {
         t.close();
     }
 
+    // the arena's gate (P125w, PLAN-p125w-glm-hip-lazy), driver-free: the promise OR the proof opens it - CUDA on
+    // the promise, HIP on the probe (ROCm refuses the attribute although its flat VA keeps the address, the case
+    // mortar's card test caught), and only where both say no is the eager whole-cache pin what is left.
+    check(lazy_wanted(true, false), "the promise alone opens the arena (CUDA)");
+    check(lazy_wanted(true, true), "promise and proof: the same answer");
+    check(lazy_wanted(false, true), "the probe overrules a refused attribute (HIP's flat VA)");
+    check(!lazy_wanted(false, false), "refused by both: the eager whole-cache pin is what is left");
+
     std::printf("granule_arena_test: %d checks passed\n", checks);
     return 0;
 }
