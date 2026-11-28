@@ -177,7 +177,8 @@ def ago(s):
 
 
 def clip(text, width):
-    """Text cut to `width` VISIBLE characters: escape codes count for nothing and never get cut in half."""
+    """Text cut to `width` VISIBLE characters: escape codes count for nothing, never get cut in half, and the
+    ones after the cut still ride along - a colour opened in the kept part must be closed again."""
     out, n, i = [], 0, 0
     while i < len(text):
         if text[i] == "\x1b":
@@ -185,10 +186,10 @@ def clip(text, width):
             out.append(text[i:j + 1])
             i = j + 1
             continue
-        if n >= width:
-            break
-        out.append(text[i])
-        n, i = n + 1, i + 1
+        if n < width:
+            out.append(text[i])
+            n += 1
+        i += 1
     return "".join(out)
 
 
@@ -410,8 +411,8 @@ def render_screen(m, url, caps, width, height=None):
     """The whole view, top to bottom: header, Right now, Speed, Memory, GPUs, the savings line."""
     lines = (render_header(m, url, caps, width) + render_now(m, caps, width) + render_speed(m, caps, width)
              + render_memory(m, caps, width) + render_gpus(m, caps, width) + render_savings(m, caps, width))
-    lines.append(caps.theme.paint("Ctrl+C quits - this view only ever asks /metrics (and llama-swap's /running):"
-                                  " a model off the card stays off", "dim"))
+    lines.append(clip(caps.theme.paint("Ctrl+C quits - this view only ever asks /metrics (and llama-swap's"
+                                       " /running): a model off the card stays off", "dim"), width))
     if height:
         lines = lines[:height]
     return "\n".join(lines)
