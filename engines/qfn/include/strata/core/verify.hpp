@@ -79,6 +79,15 @@ struct VerifyHits {
     int64_t blob = 0;
 };
 
+/// P124s: true when a verify error carries the #267 note's not-drained words ("did not finish within 5 s",
+/// review F1: the gate is the note itself, so a gather-failure give-up or "the window never finished" counts too) -
+/// a spin kernel is still on the card, and any teardown that syncs a stream (every ~Verifier, every cudaFree) would
+/// wait on a kernel that may never end.  The serve loop's ERR paths check this and end the process there
+/// (std::_Exit, as the CUDA-fault branch at the request loop does), so the server's pump never has to preempt it
+/// with a SIGKILL (the 1.2.4 mortar box: "ERR verify batch: timed out at layer 20 ... did not finish within 5 s"
+/// then exit -9).
+bool verify_err_stuck_gpu(const std::string& err);
+
 class Verifier {
 public:
     Verifier() = default;

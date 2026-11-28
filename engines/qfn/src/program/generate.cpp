@@ -15176,7 +15176,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 if (drive.d.failed || !vram_short(err)) {
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    const std::string shown = drive.d.failed && drive.d.fail ? drive.d.fail : err;
+                    std::printf("ERR %s\n", shown.c_str());
+                    std::fflush(stdout);
+                    // P124s: same as the batch pump's timed-out window: a release that found the streams not
+                    // drained leaves a spin kernel on the card; the process ends here rather than unwinding
+                    // onto it (the server's pump then never SIGKILLs: no more exit -9, the reload says exit 1).
+                    // Review F4: a drive.d.failed pool message can SHADOW the note-carrying err (shown is then
+                    // the pool's words): gate on either string, the note is the same on the card either way.
+                    if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
                     return false;
                 }
                 // no VRAM for the window on a stage (before its launch there): its requests fail, their slots drop what
@@ -15964,7 +15975,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (gi < 0) continue;
                 strata::core::Verifier& vk = stage_verifier(k);
                 const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r < 0) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    // P124s: a note saying the GPU did not drain after the release means a spin kernel is still on
+                    // the card: returning would unwind ~Verifier onto cudaStreamSynchronize of that stream (the
+                    // server's pump then SIGKILLs: 1.2.4 mortar's exit -9).  End here instead - the process leaves
+                    // on its own, exit 1, the EOF ends the requests; no kill, and the pump sees a clean exit code.
+                    if (strata::core::verify_err_stuck_gpu(err)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
+                    return false;
+                }
                 if (r == 0) continue;
                 if (stage_serving) drive_fold(*stsv[(size_t) k]->drives[0], drive);   // its window is served: the Drive is idle
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
@@ -22463,8 +22486,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::fprintf(stderr, "saguaro serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
-                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
-                        if (cudaPeekAtLastError() != cudaSuccess) {
+                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once.
+                        // P124s: the same holds for a verify timeout whose release found the streams NOT drained
+                        // (a spin kernel still on the card): the server's pump must never need its SIGKILL.
+                        if (cudaPeekAtLastError() != cudaSuccess || strata::core::verify_err_stuck_gpu(err)) {
                             std::fflush(stdout);
                             std::fflush(stderr);
                             std::_Exit(1);
@@ -22714,6 +22739,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     std::printf("ERR %s\n", m.c_str());
                     std::fflush(stdout);
+                    // P124s: the release above said whether the card drained; if it did not, the joins and the
+                    // return would unwind onto a stream that never ends - leave with a clean exit code instead.
+                    if (strata::core::verify_err_stuck_gpu(m)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
                     return 1;
                 };
                 // SAGUARO_PIPELINE_TRACE=<file>: every event of the loop with its time (appended per request)
@@ -23512,7 +23543,17 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    const std::string shown = drive.d.failed && drive.d.fail ? drive.d.fail : err;
+                    std::printf("ERR %s\n", shown.c_str());
+                    std::fflush(stdout);
+                    // P124s: a decode window whose timed-out release did not drain leaves a spin kernel on the
+                    // card: end the process here (exit 1) instead of returning through destructors that sync the
+                    // stuck stream and let the server's pump SIGKILL us (-9, 1.2.4 mortar).  Review F4: the
+                    // shown message can be the drive's pool failure while err carries the note - gate on either.
+                    if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
                     return 1;
                 }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
