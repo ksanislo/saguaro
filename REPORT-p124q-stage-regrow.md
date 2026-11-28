@@ -12,9 +12,9 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
 - **Defect 1 (the refusal itself).** P124e round 8 sizes an elastic staging loan from what the
   conversation is BACKED for (`stage_cells_elastic`), and prefill's gate (`run_impl`,
   prefill.cpp:3301) checks the session the read RUNS ON. The lend side, though, asked its coverage
-  question of `pf_parts[].ses` - the MAIN session fixed at construction (generate.cpp:9690).
+  question of `pf_parts[].ses` - the MAIN session fixed at construction (generate.cpp:9710, re-grepped).
   Beside the slots (`SAGUARO_SLOT_ADMIT`) the prompt path reads into the slot's own `SessionState`
-  (`adm_read`'s `set_session`, generate.cpp:17432), which the admission's fit (`slot_fit(b, n+1)`
+  (`adm_read`'s `set_session`, generate.cpp:17481, re-grepped), which the admission's fit (`slot_fit(b, n+1)`
   in `adm_prepare`) has just backed past the chunk - the log's "the host copy backs 176128 cells".
   Sized from the idle main session's backing instead, the stale loan (163840 = 32768-backed + one
   step) still "covered" the 165888-cell turn, `lend` kept it (`want <= lent_chunk && stage_covers`)
@@ -28,7 +28,7 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
 
 ## What changed
 
-### Commit 1 `3d353f265` - defect 1: the coverage decision per read session
+### Commit 1 `d72f04e32` - defect 1: the coverage decision per read session (pre-rebase hash `3d353f265`)
 - `engines/qfn/include/strata/core/read_backing.hpp`: new pure `stage_loan_covers(have, need, full)`
   (nothing staged: covered; `need` 0 - reach off / `SAGUARO_STAGE_REACH=0` - only a whole-context
   loan covers).
@@ -38,12 +38,13 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
   today's solo behavior). The `cells` a relayout lays out is sized from the read's session too.
   - `adm_read` builds the slot's per-stage session vector and passes it to the coverage test and
     the lend, so a continued turn relays the loan out (grow first) instead of reaching the refusal.
-  - the `adm_multi_run` (queued reads / SAGUARO_READ_YIELD) run sizes the loan from the held read
-    that reaches furthest - every admitted slot is backed for its whole prompt by its fit, and the
-    need is monotonic in the reach past a backed state, so the furthest one's session needs the
-    largest loan; the per-job feeding gates (`lent_reaches(j.n)`) ask each read's own slot
-    (precomputed `adm_slot_ses` table), and a read set up past the loan still yields the run for
-    the next lend, as the comment already promised.
+  - the `adm_multi_run` (queued reads / SAGUARO_READ_YIELD) run sizes the loan from the held read's
+    session. As first committed it picked the read that reaches FURTHEST, arguing the need is
+    monotonic in the reach - true per session only (review finding 4): a slot grown ahead by its
+    previous turn can need more than a furthest, freshly-backed one. The review-fix round
+    (`run_far_read`) sizes from the LARGEST elastic need instead; the per-job feeding gates
+    (`lent_reaches(j.n)`) ask each read's own slot (precomputed `adm_slot_ses` table), and a read
+    set up past the loan still yields the run for the next lend, as the comment already promised.
   - the solo path's lend (reach = piece end, `p.ses` = the session it reads) is unchanged.
 - `engines/qfn/src/core/read_backing_test.cpp` (+9 checks): the two live refusals' exact numbers -
   first loan from 32768 / 65536-cell backing == 163840 / 196608; asked of the OTHER (idle)
@@ -51,7 +52,7 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
   it does not (so it relays out); the regrown loan and the backing hold the chunk (gate passes);
   for every turn position to the context, a loan laid out for a backed-ahead read always covers it.
 
-### Commit 2 `c631b0d13` - defect 2: a refusal fails its request, the engine goes on
+### Commit 2 `e5946d15a` - defect 2: a refusal fails its request, the engine goes on (pre-rebase hash `c631b0d13`)
 - `engines/qfn/include/strata/core/read_backing.hpp`: `read_refusal(e)` (the staging / backed
   gate's own words) and `read_failure_fatal(refusal, device_sick)` (fatal only for a poisoned CUDA
   context or a non-refusal failure), plus `<string>`.
@@ -83,7 +84,9 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
 - `ninja strata` (sm_75): links `saguaro-qfn` clean; the only warnings are pre-existing unused-
   variable ones in untouched code (generate.cpp:16247, layer.cpp, verify.cpp).
 - Tests run (the module the plan names, one at a time): `scratch/p124q-sm75/read_backing_test` -
-  111 checks OK at commit 1, **120 checks OK** at HEAD. No GPU runs.
+  111 checks OK at commit 1, **120 checks OK** at the reviewed HEAD; the review-fix round takes it to
+  **132 checks OK** (drain decision, run_far counterexample, lend-site fate pair - see FIX-REPORT.md).
+  No GPU runs.
 
 ## Open questions
 1. The plan says the refusal must give "an ERR to the server". On the batch protocol the request's
@@ -97,9 +100,11 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
    `vram_short` (request fails with DONE `vram`, engine goes on); after commit 1 its pieces never
    pass the staging, so prefill's segment gate cannot fire there. A dedicated DONE refusal tag
    (instead of `vram`) would need a protocol addition on the server side.
-3. The queued-reads run picks one session per participant (the furthest held read's) rather than a
-   max over all held reads' elastic needs; argued safe by monotonicity (all admitted slots are
-   backed for their whole prompt) but not GPU-exercised.
+3. RESOLVED in the review-fix round (review finding 4 took it): the monotonicity argument held per
+   session only, so the queued-reads run now sizes its one loan from the MAX of the held reads'
+   elastic needs (`run_far_read`, the report's own former open-question wording made the rule); a
+   per-stage participant whose own backing dominates is still covered by the piece-boundary yield,
+   bounded, and the decision is pinned by tests - still not GPU-exercised.
 4. `SAGUARO_STAGE_HEADROOM=0` / `SAGUARO_STAGE_REACH=0` keep their meaning: the reach/env clamp
    stays in `Prefill::stage_cells_elastic`, and `stage_loan_covers` receives the already-clamped
    `need`.
