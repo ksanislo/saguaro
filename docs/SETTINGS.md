@@ -2090,6 +2090,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_PARK_FAST` | on | parking a conversation: the K/V buffer grows without the zero fill (the copy is the pages' first touch), the threaded host copies start at 4 MiB instead of 64 and wake on completion, and the prompt checkpoints copy on several threads; `0`: the pre-2026-11-19 path. The same bytes |
 | `SAGUARO_YARN_ELASTIC` | off | with `--rope-scaling yarn`, the native rope and indexer kernels and INT8/K8V4/FP16 K without a rotation: a conversation runs plain RoPE until a request of it passes `--yarn-orig-ctx` tokens (`SAGUARO_YARN_ELASTIC_THR` overrides), then reads the YaRN table - short chats never feel the extension, so their tokens differ from the always-YaRN run's by design |
 | `SAGUARO_API_KEY` | unset (no key; a warning on a network-reachable server) | the keys the server accepts, several comma-separated; the config's `"api_key"` is the same |
+| `SAGUARO_ALLOW` | unset (every client `--host` reaches) | the client networks the server answers (CIDR or addresses, comma-separated); the config's `"allow"` and `--allow` say the same. Loopback is always let in |
 | `SAGUARO_ALLOWED_HOSTS` | unset | extra `Host` names this server answers (the DNS-rebinding check); `"*"` answers any; the config's `"allowed_hosts"` is the same |
 | `SAGUARO_ENGINE_READY_S` | 900 | how long an engine start may take before the server ends it (the next request tries again); 0 waits for ever, as before. The config's `"engine_ready_s"` sets the same |
 | `SAGUARO_VISION_READY_S` / `SAGUARO_VISION_ENCODE_S` | 300 | the picture encoder's start wait and its wait for one picture, same rule |
@@ -2220,6 +2221,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"allowed_hosts"` | unset | extra `Host` names answered beside the listening address; `"*"`: any (the Host check off) |
 | `"trusted_proxies"` | unset | the proxy networks whose `X-Forwarded-For` may name the client in the logs |
 | `"cors_origins"` | unset | origins allowed CORS on `/v1/*` (a wildcard is said as a warning without an API key) |
+| `"allow"` | unset: every client | the client networks the server answers, e.g. `"192.168.40.0/22"` (a list, or comma-separated; a bare address is one host). Others are closed before a byte is read and logged once; this PC (loopback) is always let in. Behind a proxy on the same PC (llama-swap) every client is loopback - filter there instead. Also `--allow` / `SAGUARO_ALLOW` |
 | `"trusted_origins"` | unset | origins counted as Strata's own page for `/settings` and the MCP tools (never a wildcard) |
 | `"max_queue"` | unset: no cap | requests waiting before new ones are refused (0..4096) |
 | `"queue_timeout"` | unset | the seconds a request may wait its turn before it is answered with a timeout |
