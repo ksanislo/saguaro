@@ -17436,8 +17436,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!adapt_tick(true)) { std::printf("ERR an adaptive refill failed\n"); return AdmEnd::fatal; }
                 xcache_verify("admission: before its lend");
                 if (!lend(read_n, e, 0, n, &rses)) {
-                    std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
-                    return AdmEnd::fatal;
+                    // P124q (mangonel, 11-28): the loan this read could not get fails THIS admission (the BRE is the
+                    // server's request error); only a poisoned CUDA context still ends the engine.
+                    std::fprintf(stderr, "saguaro batch: slot %d: lending the prompt path its slots failed: %s\n",
+                                 b, e.c_str());
+                    end_slot();
+                    std::printf("BRE %d lending the prompt path its slots failed: %s\n", b, e.c_str());
+                    std::fflush(stdout);
+                    if (cudaPeekAtLastError() != cudaSuccess) {
+                        std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
+                        std::fflush(stdout);
+                        return AdmEnd::fatal;
+                    }
+                    return AdmEnd::done;
                 }
                 adm_fence_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
             }
@@ -17730,9 +17741,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, read_err.c_str());
                 std::printf("BRE %d %s\n", b, read_err.c_str());
-                std::printf("ERR %s\n", read_err.c_str());
+                // P124q (mangonel, 11-28): a read the staging / backing gate REFUSED (163840 cells held, 165888
+                // reached) fails THIS request - the BRE above is the server's request error (engine_refusal) - and
+                // the engine keeps its next line.  A poisoned CUDA context ends the engine whatever the words, and
+                // a failure that is not a refusal keeps the fatal meaning it had.  (No ERR on the survivable
+                // paths: a stray ERR line would be read as the NEXT control-lines request's own answer.)
+                if (strata::core::read_failure_fatal(strata::core::read_refusal(read_err),
+                                                     cudaPeekAtLastError() != cudaSuccess)) {
+                    std::printf("ERR %s\n", read_err.c_str());
+                    std::fflush(stdout);
+                    return AdmEnd::fatal;
+                }
                 std::fflush(stdout);
-                return AdmEnd::fatal;
+                return AdmEnd::done;
             }
             if (paused) {
                 ++j.pauses;
@@ -18439,9 +18460,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     end_slot();
                     std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, j.err.c_str());
                     std::printf("BRE %d %s\n", b, j.err.c_str());
-                    std::printf("ERR %s\n", j.err.c_str());
+                    // P124q (mangonel, 11-28): as in adm_read: a read REFUSED by a coverage gate fails its own
+                    // request (the BRE); the run goes on with the other reads.  Only a poisoned context (or a
+                    // failure that is not a refusal) ends the engine.
+                    const bool fatal_read = strata::core::read_failure_fatal(strata::core::read_refusal(j.err),
+                                                                             cudaPeekAtLastError() != cudaSuccess);
+                    if (fatal_read) std::printf("ERR %s\n", j.err.c_str());
                     std::fflush(stdout);
-                    return false;
+                    return !fatal_read;
                 }
                 const std::vector<int64_t>& ids = j.r.ids;
                 const int64_t n = j.n;

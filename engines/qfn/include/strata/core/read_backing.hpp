@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 
 namespace strata::core {
 
@@ -65,6 +66,25 @@ inline bool stage_loan_covers(int64_t have, int64_t need, int64_t full) {
 /// request-start fit does): `ahead` cells past `q`, never past the request's own end.
 inline int64_t read_back_cells(int64_t q, int64_t ahead, int64_t request_end) {
     return std::min(request_end, q + std::max<int64_t>(1, ahead));
+}
+
+/// P124q (mangonel, 11-28): was this read REFUSED by a coverage gate - the K/V staging or the backed context
+/// stopping short of the chunk (prefill's segment check and the read loop's matching checks)?  A refusal is the
+/// engine saying "not this read": THAT request ends with this error; the engine itself is well.  Anything else
+/// (a failed upload, a device fault) keeps its old meaning of an engine failure.
+inline bool read_refusal(const std::string& e) {
+    return e.find("the K/V staging and the backed context hold") != std::string::npos ||
+           e.find("its loan was laid out for a shorter read") != std::string::npos ||
+           e.find("the K/V staging ends at cell") != std::string::npos ||
+           e.find("the read reaches past the cells this conversation can back") != std::string::npos;
+}
+
+/// P124q: does a failed prompt read end the ENGINE?  A refused read ends only its request - the server is told
+/// (BRE on the batch protocol, the ERR/DONE pair on the control lines), the loan is given back, and the serve
+/// loop reads the next line; a poisoned CUDA context ends the engine whatever the words, and a failure that is
+/// not a refusal keeps the fatal meaning it had before.
+inline bool read_failure_fatal(bool refusal, bool device_sick) {
+    return device_sick || !refusal;
 }
 
 }  // namespace strata::core

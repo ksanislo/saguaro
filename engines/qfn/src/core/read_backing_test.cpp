@@ -125,6 +125,28 @@ int main() {
               "P124q: a loan laid out for a backed-ahead read always covers it: prefill never refuses the chunk");
     }
 
+    // ---- P124q defect 2 (mangonel, 11-28): a refusal that still gets through ends THAT request, not the engine
+    // (the live engine printed ERR <refusal> and exited 1; the server saw "the engine had stopped").
+    check(read_refusal("prefill: the K/V staging and the backed context hold 163840 cells, the chunk reaches "
+                       "165888 (its loan was laid out for a shorter read)"),
+          "P124q: the live card's refusal line is a refusal");
+    check(read_refusal("prefill: the K/V staging ends at cell 196608, the read reaches 202050 (out of memory: the "
+                       "slots it can lend stay shorter than the read)"),
+          "P124q: the read loop's matching refusal is one too");
+    check(read_refusal("the read reaches past the cells this conversation can back (out of memory)"),
+          "P124q: and the backing's refusal");
+    check(!read_refusal("prefill: the PLE rows' upload failed: out of memory"),
+          "P124q: a failed upload is not a refusal: it keeps its old fatal meaning");
+    check(!read_refusal("prefill: an illegal memory access was encountered"), "P124q: a device fault is not a refusal");
+    const std::string live_err = "prefill: the K/V staging and the backed context hold 196608 cells, the chunk "
+                                 "reaches 202050 (its loan was laid out for a shorter read)";
+    check(!read_failure_fatal(read_refusal(live_err), false),
+          "P124q: a refused read on a healthy card fails its request and the engine goes on (no exit code 1)");
+    check(read_failure_fatal(read_refusal(live_err), true),
+          "P124q: a poisoned CUDA context still ends the engine, refusal words or not");
+    check(read_failure_fatal(false, false), "P124q: a failure that is not a refusal stays fatal");
+    check(read_failure_fatal(false, true), "P124q: a device fault ends the engine");
+
     std::printf("read_backing_test: %d checks OK\n", checks);
     return 0;
 }
