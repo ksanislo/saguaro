@@ -68,5 +68,103 @@
   119). At 6.8 GiB free / 5.5 GiB swap the 2.4 GB 111K-token park was dropped (line 702); relief existed but only
   answered K/V grows of ~0.02 GiB (lines 562-568).
 
-## Steps 2-3
-(continued below as implemented)
+## Step 2 — the give-way order, implemented (commit ec66d35d8)
+
+- New pure policy: `engines/qfn/include/strata/core/ram_giveback_policy.hpp`
+  (`giveback::tier_give_bytes` - the ask capped by the tier above its floor; `giveback::tier_take_back_bytes` -
+  rate-limited regrow, only while calm: no pressure, no swap over the bar, no stalls, known telemetry, and the
+  step itself must not take available RAM to the park's free floor). Unit test
+  `engines/qfn/src/core/giveback_policy_test.cpp` (CMake target + ctest, registered beside `park_policy_test`).
+- `park_policy.hpp`: `Limits::keep_unsaved` (default off - `park_policy_test` unchanged). With it, under the hard
+  floor an unwritten entry is `write_drop` (file complete first, RAM back when the write ends) instead of
+  `drop_unsaved`: never "on disk: no - dropped unsaved".
+- `park_tick` (generate.cpp):
+  - the own_pinned credit is now the tier's LIVE bytes (`resident_expert_stats`, P125s) - RAM a give-way returned
+    is RAM the pressure must see (the P124a arena-size credit assumed the tier never shrinks);
+  - after the pooled-park-buffer trim and before any conversation release: while `(pressed || hard)` and the
+    engine is quiet (the `!conc_serving && !in_prompt_read && !share_live && !cy_held_n && !adm_active &&
+    !pipe_inflight()` guards `turn_tick` uses), `src.relieve_ram_floor(min(ask, step), floor, &n, true)` loops
+    until the ask is answered or nothing more can go, logging
+    **"saguaro serve: expert RAM tier gives back %.2f GiB (coldest %lld experts) for RAM pressure ..."**;
+  - what it gave counts as `pending_bytes` in `pk::plan` (the same shortage is never asked twice), so a tier
+    that answered the whole ask releases NO conversation;
+  - `park_lim.keep_unsaved = sdir != nullptr`;
+  - the calm early-return does the take-back: `giveback::tier_take_back_bytes` + `src.restore_resident`, one
+    round per `SAGUARO_EXPERT_TIER_TAKE_S`, logging **"saguaro serve: expert RAM tier takes back %.2f GiB
+    (re-pins %lld hot experts from the files) ..."**.
+- `FileExpertSource`:
+  - `relieve_ram_floor(bytes, floor_live_bytes, experts_given, allow_unpin)` - P124e's two-phase give-way with
+    the floor judged on the copy's live bytes, an expert count, and the trimmed places remembered
+    (`complement_trims_`, coldest first). `relieve_ram(bytes)` delegates (floor 0, no unpin) and keeps its old
+    log line, so the K/V grow path is unchanged;
+  - `allow_unpin` (the idle serve tick only): when the ask reaches into the GPU-registered prefix, the device
+    alias and pinned marks are nulled first (so `pinned()/device_alias()/pcie_layer()` refuse every new window),
+    `cudaHostUnregister` undoes the registration (it undoes the WHOLE region - that is why the kept share is
+    registered again), the coldest registered experts are trimmed too, and `re_register_prefix` puts the driver
+    pin back on the hottest share of what stays, cut at an expert boundary (the #1250 rule). A refused
+    unregister restores the old state. The windows that existed were drained by the caller-side device sync
+    (`set_host_relief`'s handler), and none can be enqueued while the serve thread sits in the call;
+  - `restore_resident(bytes, experts_taken)` - walks the trims hottest-first, re-reads the blob from the files
+    into its arena place BEFORE re-publishing the offset (a reader never sees the zero page the give-way's
+    `MADV_DONTNEED` left), re-checks under `complement_mu_` that the adaptive tier has not re-homed the expert
+    meanwhile, skips indices the staged-promotion queue holds, retakes the working-set lock inside the span the
+    pin asked for (`complement_lock_end_`, best-effort - where the P125q ulimit refused it at start it refuses
+    again and the bytes stay pageable, as they were), and re-registers the prefix once the tier is back to it;
+  - `has_trims()`, `tier_target_bytes()`; the pin records `complement_lock_end_`, `close()` clears the new state.
+- Knobs: `SAGUARO_EXPERT_TIER_FLOOR_GIB` (0), `SAGUARO_EXPERT_TIER_STEP_GIB` (8),
+  `SAGUARO_EXPERT_TIER_TAKE_GIB` (4), `SAGUARO_EXPERT_TIER_TAKE_S` (10).
+- `serve/qfn_engine.py` untouched: the new lines are engine stderr, not `sess_event=` INFO fields, so the
+  extractor had nothing to re-run.
+
+## Step 3 - CUDA/HIP
+
+- No CUDA-only calls in the new path: every CUDA name the diff adds
+  (`cudaHostUnregister`, `cudaHostRegister`, `cudaHostGetDevicePointer`, `cudaSuccess`, `cudaGetLastError`, ...)
+  is mapped in `engines/qfn/include/strata/platform/hip_compat/strata_hip.h` (cudaHostUnregister ->
+  hipHostUnregister at :129), the header the HIP build forces onto the include path
+  (engines/qfn/CMakeLists.txt:71,223-227). The main-tree scan `tools/check_hip_compat.py` passes.
+- CUDA sm_75: `QFN_GGML_DIR=../strata-main/third_party/llama.cpp bash tools/qfn/build.sh scratch/p125y-build`
+  -> **"QFN BUILD OK ec66d35d8 -> scratch/p125y-build"**, 180/180 targets (saguaro-qfn + libstrata_kq.so +
+  libstrata_kq_tab.so), zero FAILED.
+- HIP syntax check: `tools/hip_syntax_check.py` needs a ROCm clang (`--rocm`, default `/opt/rocm`) and this host
+  has none (`FileNotFoundError: /opt/rocm/llvm/bin/clang++ not found`) - the clang-level HIP sweep is the
+  manager's side or a ROCm-equipped PC; here it was covered by the name mapping above (the only class of break
+  the check exists for in a call-level diff) plus the clean CUDA compile of the same sources.
+
+## Tests run (one at a time, as the plan names them)
+
+| module | how | result |
+|---|---|---|
+| `giveback_policy_test` (new; the plan's "unit test of the give-way order") | standalone g++ -std=c++20; then CMake/CTest in `scratch/p125y-early` and `scratch/p125y-build` | **22 checks passed** (all three) |
+| `park_policy_test` (its header gained `keep_unsaved`, default off) | standalone g++; CTest in `scratch/p125y-build` | **56 checks passed** - unchanged behaviour |
+
+Nothing else was run: the full suite, servers and GPUs are out of scope per the plan (the give-way/take-back
+execution paths, the unregister step included, are card-test material: tools/card_tests/park.sh on mortar and
+Paul's box after this lands - "the 100K conversation stays parked or restores from disk; the expert tier shrinks
+instead; reads afterwards correct").
+
+## Files changed
+
+- new: `engines/qfn/include/strata/core/ram_giveback_policy.hpp`, `engines/qfn/src/core/giveback_policy_test.cpp`
+- `engines/qfn/include/strata/core/park_policy.hpp` - `Limits::keep_unsaved`
+- `engines/qfn/include/strata/core/expert_source.hpp` / `engines/qfn/src/core/expert_source.cpp` -
+  `relieve_ram_floor`, `restore_resident`, `re_register_prefix`, the trim records, the unpin step, live-credit state
+- `engines/qfn/src/program/generate.cpp` - `park_tick` give-way order + take-back, env knobs, live-tier credit
+- `engines/qfn/CMakeLists.txt` - the `giveback_policy_test` target
+
+## Open questions
+
+1. The clang HIP syntax sweep (hip_syntax_check.py) could not run here - no ROCm on this host. The name-level
+   requirement (hipHostUnregister equivalence) is met; a ROCm PC should run the sweep once.
+2. The give-way's quiet-engine gate means pressure arriving mid-window is answered from park RAM for that second
+   (the next quiet tick gives the tier back); parking/prompting storms between turns are exactly when relief runs.
+   If a storm with zero quiet moments ever bites, the fallback is the K/V-grow relief already wired.
+3. A cudaHostAlloc'd (non-paced) arena stays immovable (the driver owns it whole); Windows keeps the old rule
+   (VirtualLock is the whole range). Both decline politely, as P124e did.
+4. Floor default is 0 GiB (give until the pressure clears; the registered prefix / arena are hard floors anyway).
+   If the card shows a decode too cold after a give-way before the take-back catches up, raise the default.
+5. `park_tick` answers pressure only while the conversation cache is enabled (`conversations.enabled()` gates the
+   tick); a cacheless rig never sees the tier give-way. Untouched - the card's rig has the cache on.
+6. CHANGELOG entry was not added (the release rounds add them at merge time); the card test after this is the
+   manager's step, per the plan.
+
