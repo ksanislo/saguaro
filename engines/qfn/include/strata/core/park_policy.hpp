@@ -14,7 +14,9 @@
 //   * Otherwise they stay: nothing expires by age unless SAGUARO_PARK_IDLE_S says so.
 // An entry whose session file is written leaves at once.  One that is not yet on disk has its write started now (no
 // write delay) and its RAM goes back when the write ends; it is dropped unwritten only when the available RAM is
-// under the hard floor (--conversation-cache-min-free-mib), where pinned live context would be at risk.
+// under the hard floor (--conversation-cache-min-free-mib), where pinned live context would be at risk - and not
+// even then with Limits::keep_unsaved (PLAN-p125y: the expert RAM tier gives way first, and a conversation leaves
+// only with its file complete).
 #pragma once
 
 #include <algorithm>
@@ -40,6 +42,12 @@ struct Limits {
     // owners swap pages back in or exit, so the bar is deliberately above dust - it holds while swap holds,
     // which is exactly "the host moved working pages to disk and they are still there".  0: off.
     uint64_t swap_bytes = 256ull << 20;
+    // PLAN-p125y: under RAM pressure a conversation leaves only once its session file is complete, so it can be
+    // restored from disk - never "dropped unsaved".  Set when there is a session folder to write to: past the hard
+    // floor an unwritten entry is written at once (its RAM comes back when the write ends) instead of dropped, the
+    // expert RAM tier's give-way having answered the pressure first.  Off (the old rule) without a folder: there
+    // an unwritten entry that must go is still dropped, as the cache always did - nothing can write it.
+    bool keep_unsaved = false;
 };
 
 struct Memory {
@@ -158,7 +166,7 @@ inline std::vector<Action> plan(const std::vector<Entry>& entries, uint64_t park
         const Entry& e = entries[i];
         if (e.keep || e.on_disk) continue;
         Action a{e.serial, Do::write_drop, stalls && need == 0 ? Why::pressure : why};
-        if (hard && (why == Why::pressure || !can_write)) a = {e.serial, Do::drop_unsaved, Why::severe};
+        if (hard && !lim.keep_unsaved && (why == Why::pressure || !can_write)) a = {e.serial, Do::drop_unsaved, Why::severe};
         else if (!can_write && over > freed) a = {e.serial, Do::drop_unsaved, Why::budget};
         else if (!can_write) continue;
         out.push_back(a);

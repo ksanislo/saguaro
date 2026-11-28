@@ -42,6 +42,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/session_dir.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/park_policy.hpp"
+#include "strata/core/ram_giveback_policy.hpp"   // P125y: expert RAM tier first, conversations second, grow back calm
 #include "strata/core/park_release.hpp"
 #include "strata/core/resident_policy.hpp"
 #include "strata/core/vram_policy.hpp"
@@ -10904,6 +10905,14 @@ vs.d_skip_usage = gs.d_skip_usage;
         // The parked conversations' limits (park_policy.hpp has the order of claims on RAM).  SAGUARO_PARK_MIB (auto
         // or a number) wins over --conversation-cache-mib.
         strata::core::park::Limits park_lim;
+        // PLAN-p125y: the expert RAM tier's place in the give-way order (ram_giveback_policy.hpp): under pressure
+        // it hands back its coldest experts BEFORE a parked conversation is dropped, in steps of
+        // SAGUARO_EXPERT_TIER_STEP_GIB down to a floor of SAGUARO_EXPERT_TIER_FLOOR_GIB (0: give until the
+        // pressure clears - the GPU-registered prefix and a cudaHostAlloc arena are lower bounds anyway); when
+        // the RAM is free again it takes SAGUARO_EXPERT_TIER_TAKE_GIB back per round, one round per
+        // SAGUARO_EXPERT_TIER_TAKE_S, and never while under pressure.
+        strata::core::giveback::Limits gb_lim;
+        double gb_take_s = 10.0;
         {
             auto env_num = [](const char* name, double def) {
                 const char* v = std::getenv(name);
@@ -10918,6 +10927,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             park_lim.psi = env_num("SAGUARO_PARK_PSI", 10.0);
             park_lim.idle_s = env_num("SAGUARO_PARK_IDLE_S", 0.0);
             park_lim.swap_bytes = (uint64_t) env_num("SAGUARO_PARK_SWAP_MIB", 256.0) << 20;
+            gb_lim.floor_bytes = (uint64_t) (env_num("SAGUARO_EXPERT_TIER_FLOOR_GIB", 0.0) * 1073741824.0);
+            gb_lim.step_bytes = (uint64_t) (env_num("SAGUARO_EXPERT_TIER_STEP_GIB", 8.0) * 1073741824.0);
+            gb_lim.regrow_bytes = (uint64_t) (env_num("SAGUARO_EXPERT_TIER_TAKE_GIB", 4.0) * 1073741824.0);
+            gb_take_s = env_num("SAGUARO_EXPERT_TIER_TAKE_S", 10.0);
             if (o.conversation_cache_pool) {
                 // one pool with the live K/V: every batch slot at --max-context (the solo session alone without --batch)
                 const uint64_t per_token = strata::core::qsa_kv_bytes_per_cell(g) * (uint64_t) std::max<int64_t>(0, g.n_qsa_layers());
@@ -19015,28 +19028,36 @@ vs.d_skip_usage = gs.d_skip_usage;
         // windows - and never while a request is choosing or restoring a parked conversation (park_busy).
         bool park_busy = false;
         Clock::time_point park_last{}, park_psi_last{};
+        Clock::time_point gb_last_take{};   // P125y 3): the rate limit of the tier's take-back rounds
         auto park_tick = [&]() {
             if (!conversations.enabled() || park_busy) return;
             const auto now = Clock::now();
             if (now - park_last < std::chrono::milliseconds(1000)) return;
             park_last = now;
             namespace pk = strata::core::park;
+            namespace gb = strata::core::giveback;
             if (park_lim.pool_bytes > 0)
                 conversations.set_budget((size_t) pk::budget(park_lim, strata::core::qsa_kv_host_bytes()));
             const size_t pooled = strata::core::parked_block_pool_held();
-            if (conversations.size() == 0 && pooled == 0) return;
+            // P125y: with nothing parked the tick still has work: the expert tier answers host-RAM pressure and
+            // grows back when the RAM is free.
+            const bool tier_movable = srcp != &arena_src && src.complement_ready();
+            if (conversations.size() == 0 && pooled == 0 && !tier_movable) return;
             pk::Memory mem;
             const auto reading = strata::core::sample_host_memory();
             if (reading) mem.available = reading->available;
             // PLAN-p124a: the resident expert tier and the live K/V pool are ours and no release gives them back -
             // count them out of the shortage, or a resident-RAM engine drops every park seconds after parking it
             // while the host is wide open (mortar: 8.6 GiB "free", 81 GiB actually there, 68 GiB pinned by us).
-            // Only what is really pinned is credited: during a pin or after a failed one resident_bytes() names the
-            // PLANNED tier, which is not RAM held yet (complement_ready() as at :8573; the credit stops at the
-            // hard floor anyway - review F9).
-            mem.own_pinned = (srcp == &arena_src
-                                  ? arena_src.pinned_arena_bytes()
-                                  : (src.complement_ready() ? src.resident_bytes() : 0)) +
+            // Only what is really pinned is credited: during a pin or after a failed one nothing is credited
+            // (complement_ready() as at :8573; the credit stops at the hard floor anyway - review F9).
+            // PLAN-p125y: the credit is the tier's LIVE bytes, not the arena's size: RAM a give-way handed back
+            // really is gone, and the pressure (and the floor maths below) must see it - a tier that gave 12 GiB
+            // of its 68 credits 56, the same 12 the kernel just got back.
+            int64_t tier_experts = 0;
+            uint64_t tier_live = 0;
+            if (tier_movable) src.resident_expert_stats(tier_experts, tier_live);
+            mem.own_pinned = (srcp == &arena_src ? arena_src.pinned_arena_bytes() : tier_live) +
                              strata::core::qsa_kv_host_bytes();
             {
                 std::ifstream psi("/proc/pressure/memory");
@@ -19051,8 +19072,29 @@ vs.d_skip_usage = gs.d_skip_usage;
             const bool hard = pk::severe(mem, park_lim);
             const bool psi_due = pk::psi_high(mem, park_lim) && now - park_psi_last >= std::chrono::seconds(10);
             const bool over = conversations.parked_bytes_live() > conversations.budget();
-            if (!pressed && !hard && !psi_due && !over && park_lim.idle_s <= 0.0) return;
             const double free_gib = mem.available ? (double) *mem.available / 1073741824.0 : -1.0;
+            if (!pressed && !hard && !psi_due && !over && park_lim.idle_s <= 0.0) {
+                // PLAN-p125y 3): the RAM is free again: the tier takes back what a give-way handed over - the
+                // hottest of the experts it trimmed, re-read from the files, rate-limited, and only now: this
+                // branch is what calm means (tier_take_back_bytes re-checks the swap bar, the stalls, and that
+                // the step itself would not take available RAM under the park's free floor).
+                if (tier_movable && src.has_trims() &&
+                    now - gb_last_take >= std::chrono::milliseconds((int64_t) (gb_take_s * 1000.0))) {
+                    const uint64_t want = gb::tier_take_back_bytes(tier_live, src.tier_target_bytes(), mem,
+                                                                   park_lim, gb_lim);
+                    int64_t kn = 0;
+                    const uint64_t got = want > 0 ? src.restore_resident(want, &kn) : 0;
+                    if (got > 0) {
+                        gb_last_take = now;
+                        std::fprintf(stderr, "saguaro serve: expert RAM tier takes back %.2f GiB (re-pins %lld hot "
+                                             "experts from the files): the RAM tier is %.2f of its %.2f GiB again "
+                                             "(%.1f GiB free)\n", (double) got / 1073741824.0, (long long) kn,
+                                     (double) (tier_live + got) / 1073741824.0,
+                                     (double) src.tier_target_bytes() / 1073741824.0, free_gib);
+                    }
+                }
+                return;
+            }
             // the freed blocks the park pool keeps mapped are RAM nobody uses: they go before any conversation
             if (pressed && pooled > 0) {
                 const size_t n = strata::core::parked_block_pool_trim(0);
@@ -19063,10 +19105,53 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      "pooled park buffers go back to the OS\n", free_gib, sw, n >> 20);
                 return;   // (the next tick samples again)
             }
+            // PLAN-p125y 1): experts can always be read again from the SSD; a dropped conversation costs its whole
+            // re-read.  So under pressure the expert RAM tier gives back its coldest experts BEFORE any parked
+            // conversation leaves - in steps, until the ask is answered or its floor is reached (the GPU-
+            // registered prefix included, unregistered first when the engine is idle) - and only the shortfall it
+            // could not answer may take a park (2: and that only with its session file complete, below).  Quiet
+            // engine only (the guards turn_tick uses): the relief path device-syncs and its grace window covers
+            // the CPU lanes, no window can be ENQUEUED while the serve thread sits in the call, and a window that
+            // was running was drained by the sync.
+            uint64_t tier_gave = 0;
+            int64_t tier_gave_n = 0;
+            if (tier_movable && (pressed || hard) && !conc_serving && !in_prompt_read && !share_live &&
+                cy_held_n == 0 && !adm_active && !pipe_inflight()) {
+                uint64_t left = pk::pressure_need(mem, park_lim);
+                if (left == 0 && hard && mem.available)
+                    left = park_lim.severe_bytes > *mem.available ? park_lim.severe_bytes - *mem.available : 1;
+                for (; left > 0;) {
+                    int64_t kn = 0;
+                    const uint64_t got = src.relieve_ram_floor(std::min(left, gb_lim.step_bytes), gb_lim.floor_bytes,
+                                                               &kn, true);
+                    if (got == 0) break;   // the floor is reached, or this backing cannot unpin: no more this tick
+                    tier_gave += got;
+                    tier_gave_n += kn;
+                    left = got < left ? left - got : 0;
+                }
+                if (tier_gave > 0) {
+                    char sw2[64] = "";
+                    if (mem.swap_used && *mem.swap_used > 0)
+                        std::snprintf(sw2, sizeof sw2, ", %.1f GiB in swap", (double) *mem.swap_used / 1073741824.0);
+                    std::fprintf(stderr, "saguaro serve: expert RAM tier gives back %.2f GiB (coldest %lld experts) "
+                                         "for RAM pressure (%.1f GiB free%s): %.2f of its %.2f GiB left, the parked "
+                                         "conversations keep their room\n", (double) tier_gave / 1073741824.0,
+                                 (long long) tier_gave_n, free_gib, sw2,
+                                 (double) (tier_live > tier_gave ? tier_live - tier_gave : 0) / 1073741824.0,
+                                 (double) src.tier_target_bytes() / 1073741824.0);
+                }
+            }
             if (conversations.size() == 0) return;
             const std::vector<pk::Entry> entries = pk::entries_of(conversations, sdir.get(), park_clock());
+            // PLAN-p125y 2): a conversation leaves RAM only once its session file is complete, so it can be
+            // restored from disk: with a folder an unwritten entry is WRITTEN first (its RAM comes back when the
+            // write ends) and never dropped unsaved.  And the bytes the tier handed back this tick count like a
+            // write in flight: the same shortage is never asked for twice, so a tier that answered the whole ask
+            // leaves every park in place.
+            park_lim.keep_unsaved = sdir != nullptr;
             const auto acts = pk::plan(entries, conversations.parked_bytes_live(), conversations.budget(),
-                                       sdir ? sdir->orphan_bytes() : 0, mem, park_lim, sdir != nullptr, psi_due);
+                                       (sdir ? sdir->orphan_bytes() : 0) + tier_gave, mem, park_lim,
+                                       sdir != nullptr, psi_due);
             if (psi_due && !acts.empty()) park_psi_last = now;
             for (const pk::Released& r : pk::release(conversations, sdir.get(), entries, acts)) {
                 const char* disk = r.action.what == pk::Do::drop ? "yes"
