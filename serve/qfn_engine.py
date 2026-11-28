@@ -1160,11 +1160,15 @@ class StrataEngine:
     def exit_code(self):
         if self.proc is None:
             return None
+        rc = self.proc.poll()          # review F2: poll first - the pump's grace wait may already have reaped it
+        if rc is not None:
+            return rc
         try:
             # P124s: once the pump has called the process gone (ended), it may still be inside the self-exit it
             # promised (or the pump's ENGINE_FATAL_EXIT_S grace): a request's words must not sit 5 s on wait()
             # for it.  A short grace catches the self-exit (it follows the ERR line by milliseconds); an engine
-            # that lingers reports None here and its real code when the pump reaps it.
+            # that lingers (an older build with no self-exit) reports None here and its real code when the pump
+            # reaps it - the reload line words that case instead of printing "exit code None".
             return self.proc.wait(timeout=5 if not getattr(self, "ended", False) else 0.5)
         except subprocess.TimeoutExpired:
             return None
