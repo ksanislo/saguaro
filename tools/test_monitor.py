@@ -112,6 +112,10 @@ class Theme(unittest.TestCase):
         self.assertEqual(visible(gone), "abc")
         self.assertIn("\x1b[0m", gone)                                        # (...the colour still closes)
 
+    def test_clip_survives_a_dangling_escape(self):
+        self.assertEqual(mo.clip("a\x1b[1", 5), "a\x1b[1")                    # (ESC with no m: no escape, no hang)
+        self.assertEqual(visible(mo.clip("ab\x1b[31mcd", 3)), "abc")
+
 
 class Renderers(unittest.TestCase):
     """Every card, against the fixed sample."""

@@ -181,9 +181,9 @@ def clip(text, width):
     ones after the cut still ride along - a colour opened in the kept part must be closed again."""
     out, n, i = [], 0, 0
     while i < len(text):
-        if text[i] == "\x1b":
-            j = text.find("m", i)
-            out.append(text[i:j + 1])
+        j = text.find("m", i) if text[i] == "\x1b" else -1
+        if j != -1:                                           # (an ESC with no later m is no escape: a malformed
+            out.append(text[i:j + 1])                         #  server string must not restart the loop forever)
             i = j + 1
             continue
         if n < width:
