@@ -18180,7 +18180,35 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (SAGUARO_READ_YIELD: the whole chunk's loan, so a request served while reads are held needs no other;
                 // SAGUARO_SLOT_ADMIT_CHUNK caps it: the slots decoding beside the read keep the rest of the cache)
                 if (!lend(br_lend > 0 ? br_lend : piece, e, br_lend > 0 ? br_lend : cy_on && adm_chunk_cap == 0 ? o.prefill_chunk : 0,
-                          run_reach, run_rses)) { std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str()); return false; }
+                          run_reach, run_rses)) {
+                    // P124q (review): as at adm_read's lend site - "the loan could not be laid out" is the same
+                    // class of failure at both, so it gets the same fate: the reads that needed THIS loan (the held
+                    // ones - this lend is what lets them go on) end with the BRE, their slots are given back, and
+                    // the run goes on; only a poisoned CUDA context still ends the engine.  (The failed lend is the
+                    // refusal for these reads: read_failure_fatal's pair with the loan's own refusal, refusal=true.
+                    // A read admitted after a failed lend reaches the gate's refusal - or the yield below and the
+                    // next run's BRE here - and fails its request the same way; the engine never exits on it.)
+                    std::fprintf(stderr, "saguaro batch: lending the prompt path its slots failed: %s\n", e.c_str());
+                    const bool fatal_lend = strata::core::read_failure_fatal(true, cudaPeekAtLastError() != cudaSuccess);
+                    for (auto& hj : cy_held) {   // their reads cannot go on without this loan: their requests fail
+                        BSlot& hsl = bs[(size_t) hj->r.slot];
+                        hsl.reading = false;
+                        hsl.ids.clear();
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : hsl.checks) ckpt_pool.give(std::move(c));
+                        hsl.checks.clear();
+                        adm_stop_of[(size_t) hj->r.slot] = nullptr;   // (their BSTOP has nowhere left to land)
+                        std::printf("BRE %d lending the prompt path its slots failed: %s\n", hj->r.slot, e.c_str());
+                    }
+                    std::fflush(stdout);
+                    cy_held.clear();
+                    cy_held_n = 0;
+                    if (fatal_lend) {
+                        std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
+                        std::fflush(stdout);
+                        return false;
+                    }
+                }
                 adm_fence_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
                 if (cy_on && cy_held_n > 0)
                     std::fprintf(stderr, "saguaro batch: SAGUARO_READ_YIELD: the loan was lent again under held reads\n");
