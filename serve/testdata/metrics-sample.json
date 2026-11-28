@@ -239,6 +239,10 @@
    "ram": 0.0,
    "disk_mb": 0.0,
    "engram_ms": 0.0,
+   "vram_used": 102,
+   "vram_slots": 112,
+   "ram_used": 2048,
+   "ram_slots": 4096,
    "time": 1795823998.7
   },
   "history": {
