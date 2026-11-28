@@ -2,7 +2,8 @@
 
 Branch `saguaro/q1-p124q-stage-regrow`, two commits per the plan's two defects.
 
-## What was wrong (from ref/mangonel-refusals.txt)
+## What was wrong (from ref/mangonel-refusals.txt, machine-local; the cited lines are kept in the tree as
+serve/fixtures/mangonel-p124q-refusals.txt - review round 1, Info 8)
 
 Both deaths are slot admissions (`saguaro batch: slot N: the prompt read failed: prefill: the K/V
 staging and the backed context hold 163840 cells, the chunk reaches 165888 (its loan was laid out
