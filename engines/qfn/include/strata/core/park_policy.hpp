@@ -15,6 +15,10 @@
 // An entry whose session file is written leaves at once.  One that is not yet on disk has its write started now (no
 // write delay) and its RAM goes back when the write ends; it is dropped unwritten only when the available RAM is
 // under the hard floor (--conversation-cache-min-free-mib), where pinned live context would be at risk.
+// P125x: an entry parked WITH a prompt read paused between two layers of a chunk has no file that could hold it
+// (the session file carries no pause rows, and its cells past the pause are written for the lower layers alone):
+// it is never dropped as if a file covered it and never written - it leaves unsaved only under the hard floor,
+// or past the idle limit where nobody is coming back for it.  The read that made it resumes within seconds.
 #pragma once
 
 #include <algorithm>
@@ -66,6 +70,7 @@ struct Entry {
     double idle_s = 0.0;
     bool on_disk = false;   // its session file (or a newer one of the same conversation) is written
     bool keep = false;      // holds a pinned shared prefix, or is being borrowed from: never released
+    bool paused = false;    // P125x: parked with a prompt read paused mid-chunk: no file can hold it (park_release)
 };
 
 enum class Why { budget, pressure, severe, idle };
@@ -148,7 +153,7 @@ inline std::vector<Action> plan(const std::vector<Entry>& entries, uint64_t park
     // on disk already: gone at once, oldest first
     for (size_t i = 0; i < entries.size() && more(); ++i) {
         const Entry& e = entries[i];
-        if (e.keep || !e.on_disk) continue;
+        if (e.keep || e.paused || !e.on_disk) continue;
         out.push_back({e.serial, Do::drop, stalls && need == 0 ? Why::pressure : why});
         taken[i] = 1;
         freed += e.bytes;
@@ -157,7 +162,17 @@ inline std::vector<Action> plan(const std::vector<Entry>& entries, uint64_t park
     // is no folder to write to and the budget itself is exceeded (the cache's own limit, as before)
     for (size_t i = 0; i < entries.size() && more(); ++i) {
         const Entry& e = entries[i];
-        if (e.keep || e.on_disk) continue;
+        if (e.keep || (e.on_disk && !e.paused)) continue;
+        if (e.paused) {
+            // P125x: a file cannot carry this image (pause rows, half-written cells past the pause): the only
+            // release is an unsaved one, and only under the hard floor - otherwise it stays until the paused
+            // read comes back for it, which is seconds away at the latest (the priority resume grace)
+            if (!hard) continue;
+            out.push_back({e.serial, Do::drop_unsaved, Why::severe});
+            taken[i] = 1;
+            freed += e.bytes;
+            continue;
+        }
         Action a{e.serial, Do::write_drop, stalls && need == 0 ? Why::pressure : why};
         if (hard && (why == Why::pressure || !can_write)) a = {e.serial, Do::drop_unsaved, Why::severe};
         else if (!can_write && over > freed) a = {e.serial, Do::drop_unsaved, Why::budget};
@@ -169,7 +184,12 @@ inline std::vector<Action> plan(const std::vector<Entry>& entries, uint64_t park
     if (lim.idle_s > 0.0)
         for (size_t i = 0; i < entries.size(); ++i) {
             const Entry& e = entries[i];
-            if (taken[i] || e.keep || e.idle_s <= lim.idle_s || (!e.on_disk && !can_write)) continue;
+            if (taken[i] || e.keep || e.idle_s <= lim.idle_s) continue;
+            // P125x: idle and paused (nobody came back for the read): unsaved - writing it would lose the
+            // pause's rows and persist the half-written chunk as complete, and "its file is written" is not
+            // true of a paused image however the folder's file of its conversation reads
+            if (e.paused) { out.push_back({e.serial, Do::drop_unsaved, Why::idle}); continue; }
+            if (!e.on_disk && !can_write) continue;
             out.push_back({e.serial, e.on_disk ? Do::drop : Do::write_drop, Why::idle});
         }
     return out;

@@ -431,7 +431,12 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i]->pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        // P125x: an image parked WITH a paused prompt read stays too (like a pinned one): its read resumes
+        // within seconds and evicting it would throw away everything read since the pause for some other
+        // conversation's snapshot - the parking side of the release rule (park_policy.hpp)
+        auto stays = [&](size_t i) {
+            return entries_[i]->pinned() || entries_[i]->paused() || (guarded_ != 0 && serials_[i] == guarded_);
+        };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -456,9 +461,13 @@ public:
     // to the kernel at once - the next admission check reads it back from /proc/meminfo.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
     bool evict_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor; since
+        // P125x also never one parked WITH a paused prompt read (its read resumes within seconds: make_room's
+        // loop, the park-side evict loop in generate.cpp and the physical-RAM gate all free RAM this way, and
+        // dropping a paused park loses everything read since the pause - the pause never reaches a file)
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i]->pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            if (entries_[i]->pinned() || entries_[i]->paused() ||
+                (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i]->bytes();
             erase(i);
             ++evictions_;

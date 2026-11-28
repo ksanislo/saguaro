@@ -15,8 +15,9 @@ void check(bool ok, const char* label) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
 constexpr uint64_t G = 1ull << 30;
-Entry entry(uint64_t serial, uint64_t gib, bool on_disk, double idle = 100.0, bool keep = false) {
-    return {serial, gib * G, gib * 80000, idle, on_disk, keep};
+Entry entry(uint64_t serial, uint64_t gib, bool on_disk, double idle = 100.0, bool keep = false,
+            bool paused = false) {
+    return {serial, gib * G, gib * 80000, idle, on_disk, keep, paused};
 }
 std::string said(const std::vector<Action>& a) {
     std::string s;
@@ -152,6 +153,37 @@ int main() {
         check(said(plan(e, parked, 90 * G, 0, calm, idle, true, true)) == "1d:idle 2w:idle ", "idle past the limit: dropped if on disk, else written first");
         check(said(plan(e, parked, 90 * G, 0, calm, idle, false, true)) == "1d:idle ", "never the only copy: without a folder an unwritten idle entry stays");
         check(said(plan(e, parked, 21 * G, 0, calm, idle, true, true)) == "1d:budget 2w:idle ", "one action an entry");
+    }
+    // P125x (mortar card run 2026-11-28, lost_read.sh): a conversation parked WITH a prompt read paused between
+    // two layers has no file that could carry it - the format holds no pause rows, and its cells past the pause
+    // are written for the lower layers alone. Such an entry never counts as on disk (an OLDER file of the same
+    // conversation is not newer than the pause: the run dropped the 70,400-token paused park beside the stale
+    // 42,240-token file whose deepest checkpoint matched), is never written, and leaves only unsaved - under
+    // the hard floor, or past the idle limit where nobody came back for the read.
+    {
+        const std::vector<Entry> one{entry(9, 2, false, 100.0, false, true)};
+        check(plan(one, 2 * G, 90 * G, 0, calm, lim, true, true).empty(),
+              "room and calm: a paused park stays, nothing is released");
+        check(plan(one, 2 * G, 0, 0, calm, lim, true, true).empty(),
+              "the live K/V filling the pool does not drop a paused read: its request resumes within seconds");
+        check(plan(one, 2 * G, 90 * G, 0, low, lim, true, true).empty(),
+              "ordinary pressure waits for the paused park too (mortar released its parks at 10 GiB free)");
+        check(said(plan(one, 2 * G, 90 * G, 0, dire, lim, true, true)) == "9u:unsaved ",
+              "the hard floor is the exception: a paused park leaves UNSAVED, a file could not hold it");
+        const std::vector<Entry> stale{entry(10, 2, true, 100.0, false, true)};   // an older file of the same conversation
+        check(plan(stale, 2 * G, 90 * G, 0, low, lim, true, true).empty(),
+              "the stale file of the same conversation does not make a paused image droppable");
+        check(said(plan(stale, 2 * G, 90 * G, 0, dire, lim, true, true)) == "10u:unsaved ",
+              "hard floor with the stale file present: still unsaved - that file holds neither its pause nor its rows");
+        {
+            Limits idle = lim;
+            idle.idle_s = 1800;
+            const std::vector<Entry> aged{entry(9, 2, false, 2000.0, false, true)};
+            check(said(plan(aged, 2 * G, 90 * G, 0, calm, idle, true, true)) == "9u:idle ",
+                  "idle past the limit (nobody came back for the read): unsaved, never written");
+            check(said(plan(aged, 2 * G, 90 * G, 0, calm, idle, false, true)) == "9u:idle ",
+                  "idle with no folder either: it leaves unsaved, the conversation's next turn reads its prompt again");
+        }
     }
     // PLAN-p124a2: adopting the turn save's host capture instead of copying the K/V a second time. Only the
     // conjunction adopts: a live whole capture, one stage, nothing retained over it, nothing run since, the same
