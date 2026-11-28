@@ -115,8 +115,14 @@ ENGINE_QUIT_WAIT_S, ENGINE_KILL_WAIT_S = 20, 20
 # engine's timed-out-verify ERR paths now exit the process on their own (a not-drained GPU: _Exit right after the
 # ERR, never unwinding onto the stuck stream), so the normal wait is milliseconds and the reload says "exit code 1"
 # instead of the pump's preemptive SIGKILL (-9, the 1.2.4 mortar box).  Only an engine that will not leave by
-# itself (an older build) waits out this grace and gets killed then, as before.  Module value: a test can shorten it.
-ENGINE_FATAL_EXIT_S = 10.0
+# itself (an older build) waits out this grace and gets killed then, as before.  Review F5 (report open question 3):
+# SAGUARO_FATAL_EXIT_S overrides it for deployments (same fallbacks as SAGUARO_SHUTDOWN_S; 0 = kill at once, the
+# pre-P124s shape); the module value stays plain so a test can shorten it.  A fatal engine nothing closes idles
+# inside this grace until close()'s QUIT reaps it.
+try:
+    ENGINE_FATAL_EXIT_S = max(0.0, float(os.environ.get("SAGUARO_FATAL_EXIT_S", "") or 10.0))
+except ValueError:
+    ENGINE_FATAL_EXIT_S = 10.0
 
 
 def shutdown_budget_s() -> float:
