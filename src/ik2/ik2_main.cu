@@ -9388,7 +9388,31 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        const auto* head_w = S.info("output.weight");
+        const int head_rows = head_w ? (int) (head_w->elements() / c.C) : 201024;
         for (int kv8 = kv_want == "fp8" ? 1 : 0; kv8 <= (kv_want == "f16" ? 0 : 1) && !drafter; ++kv8) {
+            // (the card review 11-28, its nit and its fail-fast: one log line per try, and a try that cannot
+            //  fit does not run - its own bytes beside every expert are the plan's own draft_room figure,
+            //  sized by the committed context rows, and the card's free is measured right here.  What cannot
+            //  fit by more than a 64 MiB tolerance is recorded short and skipped: the doomed file read, the
+            //  fold, the destroy and the next one's are off a failing load's way (the 11-28 262144 row spent
+            //  its five minutes on exactly those).  What runs is still decided by the measurement below)
+            const size_t est = draft_room(draft_path, g_kv_commit, chunk, c, head_rows, kv8 != 0);
+            size_t fr_pre = 0, tot_pre = 0;
+            CU(mem_info(&fr_pre, &tot_pre));
+            if (g_fast_want && keep + est > fr_pre + ((size_t) 64 << 20)) {
+                short_b = keep + est - fr_pre;
+                std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: skipped, its ~%.2f GiB beside the"
+                                     " experts' %.2f GiB does not fit in %.2f GiB free (%.2f GiB short)\n",
+                             kv8, est / 1073741824.0, keep / 1073741824.0, fr_pre / 1073741824.0,
+                             short_b / 1073741824.0);
+                std::fflush(stderr);
+                continue;
+            }
+            std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: loading ~%.2f GiB beside the experts'"
+                                 " %.2f GiB, %.2f GiB free\n", kv8, est / 1073741824.0,
+                         keep / 1073741824.0, fr_pre / 1073741824.0);
+            std::fflush(stderr);
             ik2::draft::Drafter* dr = nullptr;
             try {
                 if (g_drem.dev >= 0) {
@@ -9418,6 +9442,11 @@ int main(int argc, char** argv) {
                 break;
             }
             short_b = keep - fr_now;
+            std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: left it out, %.2f GiB measured took the"
+                                 " room the experts' %.2f GiB needs (%.2f GiB free, %.2f GiB short)\n",
+                         kv8, (double) ik2::draft::bytes(dr) / 1073741824.0, keep / 1073741824.0,
+                         fr_now / 1073741824.0, short_b / 1073741824.0);
+            std::fflush(stderr);
             ik2::draft::destroy(dr);
             CU(cudaFree(g_taps));
             g_taps = nullptr;
