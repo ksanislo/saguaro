@@ -1746,6 +1746,10 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(slot_idle_test src/program/slot_idle_test.cpp)
   target_include_directories(slot_idle_test PRIVATE include)
   add_test(NAME slot_idle_test COMMAND slot_idle_test)
+  # P125v: which idle slot a batch admission beside the decoding slots takes its prefix from (header-only, CPU)
+  add_executable(admit_reuse_test src/program/admit_reuse_test.cpp)
+  target_include_directories(admit_reuse_test PRIVATE include)
+  add_test(NAME admit_reuse_test COMMAND admit_reuse_test)
 endif()
 
 add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp

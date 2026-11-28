@@ -13818,6 +13818,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             double adm_read_ms = 0.0, adm_wait_ms = 0.0;
             int64_t adm_rows = 0, adm_tokens = 0, adm_reused = 0;
             std::string adm_notes;   ///< where the admission's time went (its line at the first token)
+            std::string adm_src;     ///< P125v: where `adm_reused` tokens came from ("idle slot 3"; empty: its own)
             // SAGUARO_FAST_LANE: its prompt `lane_ids` is read through its group's windows from p on (x = lane_ids[p]);
             // nothing is emitted until the window with the prompt's last token, whose pick is the first token
             bool lane = false;
@@ -13865,9 +13866,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!sl.adm_log) return;
             sl.adm_log = false;
             std::fprintf(stderr, "saguaro batch: slot %d admitted beside the decoding slots: %lld prompt tokens (%lld reused) "
-                                 "read in %.0f ms after %.0f ms queued; the other slots decoded %lld rows during the read; "
+                                 "read in %.0f ms after %.0f ms queued%s; the other slots decoded %lld rows during the read; "
                                  "first token %.0f ms after its BGEN%s%s\n", b, (long long) sl.adm_tokens,
-                         (long long) sl.adm_reused, sl.adm_read_ms, sl.adm_wait_ms, (long long) sl.adm_rows,
+                         (long long) sl.adm_reused, sl.adm_read_ms, sl.adm_wait_ms,
+                         sl.adm_src.empty() ? "" : (", reused from " + sl.adm_src).c_str(),
+                         (long long) sl.adm_rows,
                          std::chrono::duration<double, std::milli>(Clock::now() - sl.adm_t0).count(),
                          sl.adm_notes.empty() ? "" : "; ", sl.adm_notes.c_str());
             sl.adm_notes.clear();
@@ -17928,6 +17931,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.adm_rows = j.rows;
             sl.adm_tokens = n;
             sl.adm_reused = j.resume;
+            sl.adm_src = j.src_note;   // P125v: idle slot N, when its start was copied from there
             // (no first draft: that needs the last prompt token's row, which the slot's first window computes)
             ver.set_slot_sampling(b, j.r.sp);
             std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
@@ -18648,6 +18652,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.adm_rows = j.rows;
                 sl.adm_tokens = n;
                 sl.adm_reused = j.resume;
+                sl.adm_src = j.src_note;   // P125v: idle slot N, when its start was copied from there
                 {   // where its time went, from its BGEN
                     auto at = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - j.t_bgen).count(); };
                     const int64_t su = j.setup_us.load();
