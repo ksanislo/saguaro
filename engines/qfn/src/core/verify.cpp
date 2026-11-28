@@ -523,6 +523,24 @@ bool verify_err_stuck_gpu(const std::string& err) {
 }
 
 std::string Verifier::timed_out_note() {
+    // P124s (the 1.2.4 mortar log had only the ERR line's note): say first WHICH side stalled, before the
+    // release runs - the host served flag/A/B for the layer the GPU never rang (a slow expert pool), or the
+    // GPU rang ahead and the doorbell server was not there (ar_on's shapes).  One line, no SAGUARO_VERIFY_TRACE
+    // needed; its ring and breadcrumbs only exist when that env is set, and they give the last kernels.
+    {
+        auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
+        if (last_batch_ && last_t_ >= 1)
+            std::fprintf(stderr, "saguaro verify: 20 s with no ring at layer step %u: %s; the host served flag %u, "
+                                 "plan A %u, copies B %u; the GPU rang seq %u\n",
+                         cur_layer_ + 1, bwindow_note(last_t_, last_rows_, last_pos_b_).c_str(),
+                         rd(h_flag_), rd(h_flagA_), rd(h_flagB_), rd(h_seq_));
+        else
+            std::fprintf(stderr, "saguaro verify: 20 s with no ring at layer step %u: %d tokens at position %lld; "
+                                 "the host served flag %u, plan A %u, copies B %u; the GPU rang seq %u\n",
+                         cur_layer_ + 1, last_t_, (long long) last_pos0_,
+                         rd(h_flag_), rd(h_flagA_), rd(h_flagB_), rd(h_seq_));
+        std::fflush(stderr);
+    }
     bool re_armed = false;
     const bool drained = release_gpu_waits(5000, false, &re_armed);
     return released_note(drained, re_armed);
@@ -543,10 +561,23 @@ bool Verifier::release_gpu_waits(int timeout_ms, bool poison, bool* re_armed) {
     _mm_sfence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    for (cudaStream_t s : {cs_, copy_}) {
-        if (s == nullptr) continue;
-        while (cudaStreamQuery(s) == cudaErrorNotReady) {
+    // P124s: the next "did not finish within 5 s" must say WHICH stream is stuck, whether raising the words
+    // moved the ring at all (a spin kernel released by the store vs queued work that is merely slow), and what
+    // every word reads now - the three figures that name the stuck wait without a GPU to look at.
+    const uint32_t seq0 = h_seq_ ? *(const volatile uint32_t*) h_seq_ : 0u;
+    const std::pair<cudaStream_t, const char*> drains[] = {{cs_, "the window's stream (cs_)"},
+                                                           {copy_, "the copy stream (copy_)"}};
+    for (const auto& d : drains) {
+        if (d.first == nullptr) continue;
+        while (cudaStreamQuery(d.first) == cudaErrorNotReady) {
             if (ms_since(t0) > timeout_ms) {
+                auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
+                std::fprintf(stderr, "saguaro verify: the #267 release did not drain %s within %d ms: the ring moved "
+                                     "%u -> %u since the words were raised, flag %u A %u B %u hand-off %u%s\n",
+                             d.second, timeout_ms, seq0, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_),
+                             rd(hflag_in_h_), g_trace ? "" : " (SAGUARO_VERIFY_TRACE=1: the handshake ring and the "
+                                                          "GPU breadcrumbs name the last kernels)");
+                std::fflush(stderr);
                 trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
                 released_.store(true);   // a kernel still spins on the card: no later window may launch
                 return false;
