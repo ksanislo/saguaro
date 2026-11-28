@@ -1479,11 +1479,43 @@ class TheMultiCutNamesOneRequest(unittest.TestCase):
         self.assertEqual(err, [])
         self.assertEqual(got, [None])
         self.assertEqual(eng.proc.stdin.sent[-1], "STOP 1")     # its rid alone: never an engine-wide STOP
+# a saguaro-qfn-shaped fake BATCH engine (P125x): INFO batch_slots=1, so the shared server drives the batch
+# control reader (serve/qfn_engine.py generate_batched, the solo leg).  Its read says the engine's RESUME line
+# before its first PP (generate.cpp:21219) and carries the same figure in DONE's reused field; FAKE_RESUME is
+# what that read reuses.  The figure must reach StrataEngine.reused, which serve/server.py's "the <prio> prompt
+# read continued: N of M tokens reused" line reads off the engine at the continued call's first item.
+BATCH_RESUME_ENGINE = r'''#!/usr/bin/env python3
+import os, sys
+reuse = int(os.environ.get("FAKE_RESUME", "42240"))
+sys.stdout.write("INFO engine=fake-batch engine_kind=qfn batch_slots=1 model=FakeBatch ctx=8192\n")
+sys.stdout.write("READY 8192 stop\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    f = line.split()
+    if not f:
+        continue
+    if f[0] == "QUIT":
+        break
+    if f[0] in ("GEN", "GENI"):
+        ids = [int(x) for x in f[-1].split(",")]
+        sys.stdout.write(f"RESUME {reuse}\n")
+        sys.stdout.write(f"PP {reuse} {len(ids)} 12.0 900.0\n")
+        for tok in (111, 107, 257):
+            sys.stdout.write(f"T {tok}\n")
+        sys.stdout.write(f"DONE 3 {len(ids)} 12.0 5.0 stop 0 0 {reuse}\n")
+        sys.stdout.flush()
+
+
+'''
+
+
 class TheResumeLine(Env):
     """P124k round 3: the RESUME figure a line-protocol engine says before its read (GLM's prep_prompt, DS4's kept
     prompt read) must reach the attribute the continue line reads - not only the QFN driver set engine.reused, so
     a DS4 read kept at 32,768 logged its numberless line beside the figure its own engine had printed.  The real
-    StrataEngine driver, against the fake engines that speak those lines."""
+    StrataEngine driver, against the fake engines that speak those lines.  P125x: the same for the QFN BATCH
+    driver's solo leg - mortar's card run cut a low read twice and logged "0 of 80,198 tokens reused" three
+    times, because _control (the batch control-line reader) had no RESUME branch and the per-request 0 stood."""
 
     def test_the_solo_driver_keeps_its_resume_figure(self):
         from serve.server import StrataEngine
@@ -1507,6 +1539,28 @@ class TheResumeLine(Env):
             self.assertEqual(eng.reused, 0)                  # (RESUME <rid> 0: routed to its request, parsed)
         finally:
             eng.close()
+
+    def test_the_batch_solo_driver_keeps_its_resume_figure(self):
+        from serve.server import _qfn_engine_class           # P125x: the QFN batch driver's solo leg (GEN on the
+        with tempfile.TemporaryDirectory() as d:             #  control lines) is a THIRD reader of those lines
+            path = Path(d) / "fake_batch_resume_engine.py"
+            path.write_text(BATCH_RESUME_ENGINE)
+            path.chmod(0o755)
+            eng = _qfn_engine_class()(str(path), [], env=dict(os.environ, FAKE_RESUME="42240"))
+            try:
+                self.assertEqual(eng.reused, 0)              # (the batch driver's per-request reset: 0, not None)
+                seen, said = [], False
+                for item in eng.generate(list(range(60)), 3, {}, threading.Event()):
+                    if item is None and not said:            # the first heartbeat (the read's first PP line, the
+                        said = True                          #  moment serve/server.py logs the continued line)
+                        self.assertEqual(eng.reused, 42240)  #  (RESUME was heard BEFORE it: the engine's own figure)
+                    elif isinstance(item, int):
+                        seen.append(item)
+                self.assertTrue(said, "the fake's PP line never reached the control reader")
+                self.assertEqual(seen, [111, 107, 257])      # (the read completed over these lines)
+                self.assertEqual(eng.reused, 42240)          # (through DONE: what the continued line reports)
+            finally:
+                eng.close()
 
 
 class AcrossThePause(Env):
