@@ -2805,13 +2805,28 @@ static bool vram_short(const std::string& e) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+// P124q (review): is the CUDA context POISONED?  The idiom vram_short above leans on: a last error that
+// SURVIVES cudaGetLastError()'s clear is sticky - the context carries it until reset, and everything
+// after it fails.  One that only stands there uncleared (a healed cudaErrorMemoryAllocation nobody
+// consumed - exactly the class vram_short clears) says nothing about the device: it is cleared here, so
+// a refusal trailing a transient OOM keeps its refusal's fate instead of the ERR-and-exit a raw
+// cudaPeekAtLastError() != cudaSuccess gave it.  (Serve-thread calls only, as every peek here.)
+static bool device_poisoned() {
+    if (cudaPeekAtLastError() == cudaSuccess) return false;
+    (void) cudaGetLastError();
+    return cudaPeekAtLastError() != cudaSuccess;
+}
+
 // 1.2.4-pre: each batch slot's backed K/V bytes, written by the serve thread, read by VramLive's beat thread.
 static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 #if defined(__linux__)
 #include <execinfo.h>
 // 1.2.4-pre: a fatal signal prints the stack to stderr (the engine log) before the default action - a QFN engine
 // maps 70-100+ GB of pinned host memory, too large for a core to finish before the server restarts it.  Resolve:
-// addr2line -f -C -e saguaro-qfn <frame - (the address printed - nm saguaro-qfn saguaro_fatal_trace)>.
+// addr2line -f -C -e saguaro-qfn <frame - (the address printed - nm saguaro-qfn saguaro_fatal_trace)>.  Debug aid,
+// not a guarantee: backtrace() and snprintf are not formally async-signal-safe (only backtrace_symbols_fd is),
+// there is no sigaltstack so a stack-overflow SIGSEGV prints nothing, and a handler that faults on an already
+// corrupted stack dies by the kernel's hand - a missing or 3-frame trace means the stack itself was the damage.
 static void saguaro_fatal_trace(int sig) {
     void* f[64];
     const int n = backtrace(f, 64);
@@ -8643,7 +8658,12 @@ int main(int argc, char** argv) {
     // first chunk or a read mostly busy staging its K/V from RAM no longer looks frozen until it ends and the
     // server's rate of it is a live figure, not a per-chunk jump):
     //   `RHB rid=<rid|0> stage=<stage|read> done=<new tokens done> new=<new tokens total> reused=<n>
-    //        pass=<i>/<n> ms=<read ms> [stage_ms=<ms>]` - stage: the reused prefix is being copied host->VRAM,
+    //        pass=<i>/<n> ms=<read ms> [stage_ms=<ms>] pos0=<unit's first token> chunk=<unit's tokens>` -
+    //   pos0 / chunk name the unit the passes count and print on EVERY RHB line (the piece-boundary line's
+    //   defined pos0=-1 chunk=0 included: done= just moved piece by piece, no unit in flight); a reader
+    //   before P124v2 ignores the two fields and books no share, and one reading a line without them (a
+    //   replay, an older engine) likewise keeps the whole-units figure.
+    //   stage: the reused prefix is being copied host->VRAM,
     //   read: new tokens are being read; done / new count from where THIS read started (never a reused / restored
     //   / parked prefix); pass is the current host pass (layer pass of the chunk, or piece of the plan between
     //   pieces) of their total; ms is this request's own read time (the PP lines' read_ms) and stage_ms the part
@@ -11625,10 +11645,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         // second: the server's live read rate follows the read at its own cadence, without a client-side window
         // hiding a stall), printed from the host points between layer passes / pipe pieces / KV staging passes:
         //   RHB rid=<rid|0> stage=<stage|read> done=<new tokens done> new=<new tokens total> reused=<n>
-        //       pass=<i>/<n> ms=<read ms> stage_ms=<staging part of it>
+        //       pass=<i>/<n> ms=<read ms> stage_ms=<staging part of it> pos0=<unit's first token> chunk=<unit's tokens>
         // stage: its K/V prefix is coming in from RAM; read: its new tokens are being read.  ms is this read's
         // own running time (the read clock above: not the waits between pieces) and stage_ms the part of it spent
-        // staging: ms - stage_ms is its own elapsed READ time.  Output only - every existing line stays exactly
+        // staging: ms - stage_ms is its own elapsed READ time.  P124v2: pos0/chunk= name the unit the passes
+        // count (a chunk, or a piece of a pipelined read): done= is whole units, and the server's readout
+        // shares the unit in flight (chunk x pass_i/pass_n) when done stands at pos0 - reused.
+        // Output only - every existing line stays exactly
         // as it was, and rid=0 lines (the batch path's) carry an appended slot=<b>.
         std::mutex rhb_mu;
         Clock::time_point rhb_t{};
@@ -11640,23 +11663,26 @@ vs.d_skip_usage = gs.d_skip_usage;
         // at `new` when the read ends.  One card: exactly the figure its own host points report (what it printed).
         strata::program::ReadProgress solo_prog;
         auto rhb_print = [&](long long rid, const char* stage, long long done, long long newn, long long reused,
-                             long long pass_i, long long pass_n, double ms, double stage_ms) {
+                             long long pass_i, long long pass_n, double ms, double stage_ms,
+                             long long pos0, long long chunk) {
             std::lock_guard<std::mutex> lk(rhb_mu);
             const auto now = Clock::now();
             if (rhb_rid == rid && std::chrono::duration<double, std::milli>(now - rhb_t).count() < 230.0) return;
             rhb_rid = rid;
             rhb_t = now;
-            std::printf("RHB rid=%lld stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f\n",
-                        rid, stage, done, newn, reused, pass_i, pass_n, ms, stage_ms);
+            std::printf("RHB rid=%lld stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f"
+                        " pos0=%lld chunk=%lld\n",
+                        rid, stage, done, newn, reused, pass_i, pass_n, ms, stage_ms, pos0, chunk);
             std::fflush(stdout);
         };
-        auto rhb_solo = [&](const char* stage, int64_t card, int64_t pos0, long long pass_i, long long pass_n) {
+        auto rhb_solo = [&](const char* stage, int64_t card, int64_t pos0, long long pass_i, long long pass_n,
+                            long long chunk) {
             if (pp_rid == 0 || pp_total <= pp_from) return;   // nothing of this request is being read (a warm run)
             pp_host_point(stage[0] == 's');   // P124v: this pass's time into the read's staging / read clocks
             solo_prog.report(card, pos0, pass_i, pass_n);     // this card's host point, into the read's figure
             rhb_print(pp_rid, stage, (long long) solo_prog.done(),
                       (long long) (pp_total - pp_from), (long long) pp_from, pass_i, pass_n, pp_running_ms(),
-                      pp_stage_ms());
+                      pp_stage_ms(), pos0, chunk);
         };
         // the host point between the pieces of a pipelined read: the piece ended, everything below `pos` has
         // passed every card - the read's figure takes it as its fully-read point (U5b)
@@ -11666,7 +11692,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             solo_prog.report_full(pos);
             rhb_print(pp_rid, stage, (long long) solo_prog.done(),
                       (long long) (pp_total - pp_from), (long long) pp_from, pass_i, pass_n, pp_running_ms(),
-                      pp_stage_ms());
+                       pp_stage_ms(), -1, 0);   // (chunk 0: done= just moved piece by piece; no unit in flight here,
+                                                //  so no unit's first token: pos0=-1, NOT the piece's end `pos`)
         };
         // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
         // mid-read reports as read, instead of the whole prompt
@@ -12019,8 +12046,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // The batch slot reads replace these for the time they hold the path (see the admission's swap below).
         // U5b: the card is its first layer (`lb`, unique across a split's stages); the read's shared figure
         // (solo_prog) is what the line's done= shows - every card reports, one figure prints.
-        sp.on_layer_pass = [&](int64_t pass, int64_t passes, bool staged, int64_t lb, int64_t pos0) {
-            rhb_solo(staged ? "stage" : "read", lb, pos0, (long long) pass, (long long) passes);
+        sp.on_layer_pass = [&](int64_t pass, int64_t passes, bool staged, int64_t lb, int64_t pos0, int64_t chunk) {
+            rhb_solo(staged ? "stage" : "read", lb, pos0, (long long) pass, (long long) passes, (long long) chunk);
         };
         for (auto& st : stages)
             st->sp.on_layer_pass = sp.on_layer_pass;
@@ -13536,8 +13563,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int64_t vl_ctx = o.max_context;
             // 1.2.4-pre crash (mangonel, the fatal-signal stack): vl_split runs on VramLive's BEAT THREAD, and walking
             // bslot_ss's SessionStates there raced the serve thread that parks / restores / frees them (SIGSEGV in
-            // session_slot_backed, heap corruption beside it).  The serve thread publishes each slot's backed bytes
-            // (vl_publish_slots, once a second from batch_stat_line); the beat reads only these atomics.
+            // session_slot_backed, heap corruption beside it).  The serve thread publishes each slot's backed bytes at
+            // the head of batch_stat_line (below, the g_vl_slot_backed stores) - every batch window, ahead of that
+            // line's own one-second gate, so freshness does not wait for the print; the beat reads only these atomics.
             auto vl_split = [&](const VLCard& c, uint64_t& kv, uint64_t& pool, uint64_t& kvram) {
                 kv = c.eslot ? c.solo : c.solo + c.slotf;
                 if (c.eslot && c.slot < g_vl_slot_backed.size()) kv += g_vl_slot_backed[c.slot].load(std::memory_order_relaxed);
@@ -13915,10 +13943,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             bstat_toks0 = bstat_toks; bstat_off0 = bstat_off; bstat_acc0 = bstat_acc;
         };
         const auto batch_stat_line = [&](int active_slots) {
-            for (size_t k = 0; k < bslot_ss.size() && k < g_vl_slot_backed.size(); ++k) {   // (serve thread: VramLive reads these)
-                uint64_t b = 0;
-                for (const auto& u : bslot_ss[k]) b += strata::core::session_slot_backed(*u);
-                g_vl_slot_backed[k].store(b, std::memory_order_relaxed);
+            if (strata::program::vram_report_s() > 0) {   // (VramLive OFF: nothing reads these atomics, walk nothing)
+                for (size_t k = 0; k < bslot_ss.size() && k < g_vl_slot_backed.size(); ++k) {   // (serve thread: VramLive reads these)
+                    uint64_t b = 0;
+                    for (const auto& u : bslot_ss[k]) b += strata::core::session_slot_backed(*u);
+                    g_vl_slot_backed[k].store(b, std::memory_order_relaxed);
+                }
             }
             const Clock::time_point now = Clock::now();
             const double el = std::chrono::duration<double>(now - bstat_t1).count();
@@ -15232,7 +15262,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 if (drive.d.failed || !vram_short(err)) {
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    const std::string shown = drive.d.failed && drive.d.fail ? drive.d.fail : err;
+                    std::printf("ERR %s\n", shown.c_str());
+                    std::fflush(stdout);
+                    // P124s: same as the batch pump's timed-out window: a release that found the streams not
+                    // drained leaves a spin kernel on the card; the process ends here rather than unwinding
+                    // onto it (the server's pump then never SIGKILLs: no more exit -9, the reload says exit 1).
+                    // Review F4: a drive.d.failed pool message can SHADOW the note-carrying err (shown is then
+                    // the pool's words): gate on either string, the note is the same on the card either way.
+                    if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
                     return false;
                 }
                 // no VRAM for the window on a stage (before its launch there): its requests fail, their slots drop what
@@ -16020,7 +16061,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (gi < 0) continue;
                 strata::core::Verifier& vk = stage_verifier(k);
                 const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r < 0) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    // P124s: a note saying the GPU did not drain after the release means a spin kernel is still on
+                    // the card: returning would unwind ~Verifier onto cudaStreamSynchronize of that stream (the
+                    // server's pump then SIGKILLs: 1.2.4 mortar's exit -9).  End here instead - the process leaves
+                    // on its own, exit 1, the EOF ends the requests; no kill, and the pump sees a clean exit code.
+                    if (strata::core::verify_err_stuck_gpu(err)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
+                    return false;
+                }
                 if (r == 0) continue;
                 if (stage_serving) drive_fold(*stsv[(size_t) k]->drives[0], drive);   // its window is served: the Drive is idle
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
@@ -16654,18 +16707,26 @@ vs.d_skip_usage = gs.d_skip_usage;
             return o.prefill_head_alias ? o.prefill_chunk
                  : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small) : want_full;
         };
-        // a participant's K/V staging covers reads reaching `reach` cells (0: the whole context; nothing staged: always)
-        auto stage_covers = [&](const PfPart& p, int64_t reach) {
+        // a participant's K/V staging covers reads reaching `reach` cells (0: the whole context; nothing staged: always).
+        // P124q (mangonel, 11-28): `rses` - the session this read RUNS ON: beside the slots the prompt path reads into
+        // the slot's own SessionState, and the loan is sized from what THAT conversation is backed for.  Sizing it from
+        // `p.ses` (the main context, what the part was built with) let a continued conversation's next turn keep a loan
+        // that was laid out while the MAIN session's backing was the one that mattered - and prefill's gate, which
+        // checks the slot's session, refused the chunk (163840 held, 165888 reached) and the engine went with it.
+        auto stage_covers = [&](const PfPart& p, int64_t reach, const strata::core::SessionState* rses = nullptr) {
+            const strata::core::SessionState& ses = rses != nullptr ? *rses : *p.ses;
             const int64_t have = p.sp->stage_cells();
             if (have <= 0) return true;
             // P124e (round 8, manager card): an elastic conversation's loan is sized from what it is BACKED for
             // (a loan whose staging reaches cells that are only addressed, not mapped, is a fault waiting).
-            const int64_t need = strata::prefill::Prefill::stage_cells_elastic(*p.ses, reach,
-                                                                               strata::core::session_backed_cells(*p.ses));
-            return have >= (need > 0 ? need : p.ses->qsa_states[p.ses->qsa_primary()].max_cells);
+            const int64_t need = strata::prefill::Prefill::stage_cells_elastic(ses, reach,
+                                                                               strata::core::session_backed_cells(ses));
+            return strata::core::stage_loan_covers(have, need, ses.qsa_states[ses.qsa_primary()].max_cells);
         };
         // `reach`: the furthest cell the reads on this loan go to (0: any - the K/V staging covers the whole context)
-        auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t reach = 0) -> bool {
+        // `rses` (P124q): the read's session per participant (index = pf_parts index), null entries: the main one
+        auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t reach = 0,
+                        const std::vector<const strata::core::SessionState*>* rses = nullptr) -> bool {
             seg_lend = 0;
             if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
             const auto t_ln = Clock::now();
@@ -16690,17 +16751,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return false;
             }
             bool any = false;
-            for (PfPart& p : pf_parts) {
+            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
+                PfPart& p = pf_parts[ki];
                 if (p.first < 0) continue;
+                // P124q: the session this read runs on (the slot's own state beside the slots), for the sizing below
+                const strata::core::SessionState* rses_k =
+                    rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
                 // P124e (round 8, manager card): the staging is sized from the ELASTIC STATE (backed cells + the
                 // one step the read's grow runs ahead), not from a whole-context reach: what cannot be backed
                 // must not be staged, and a smaller region is a smaller loan (the cache keeps the slots).
                 const int64_t cells = o.prefill_head_alias
                                           ? 0
                                           : strata::prefill::Prefill::stage_cells_elastic(
-                                                *p.ses, reach, strata::core::session_backed_cells(*p.ses));
+                                                rses_k != nullptr ? *rses_k : *p.ses, reach,
+                                                strata::core::session_backed_cells(rses_k != nullptr ? *rses_k
+                                                                                                     : *p.ses));
                 if (!p.lent.empty()) {
-                    if (want <= p.lent_chunk && stage_covers(p, reach)) continue;   // its current loan already covers this
+                    // its current loan already covers this - as judged against the session the read runs on (P124q)
+                    if (want <= p.lent_chunk && stage_covers(p, reach, rses_k)) continue;
                     // ONLY this participant's loan goes back: `refill` would return the other participants'
                     // loans too, and their buffers are still laid out in their caches - marking those slots
                     // resident again would hand the next window a prompt buffer in place of an expert
@@ -16746,7 +16814,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      (long long) need_p, (long long) (p.cache->slots() - p.first));
                     first = (int32_t) (p.cache->slots() - need_p);
                 }
-                if (want_p != p.sp->chunk() || first != p.first_now || (!o.prefill_head_alias && !stage_covers(p, reach))) {
+                if (want_p != p.sp->chunk() || first != p.first_now ||
+                    (!o.prefill_head_alias && !stage_covers(p, reach, rses_k))) {
                     // SAGUARO_DEBUG_SLOT_GUARD: the relaid loan must not reach a slot another part loans on this
                     // cache or a chunk either give-way handed out - the loan's region is the one the round-10
                     // card suspects the give-ways of crossing with (round 10 update 2's lead, from one line).
@@ -17073,16 +17142,26 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         bool share_block = false;   // a run of queued reads (SAGUARO_SLOT_ADMIT_MULTI) is under way
         auto read_share_now = [&] { return rt_share && !share_block && !batch_on() && !pipe_inflight(); };
-        auto adm_lend_covers = [&](int64_t tokens, int64_t reach = 0) {
+        // `rses` (P124q): the read's session per participant - beside the slots, the slot's own states; the coverage
+        // of a growing conversation's next turn is asked of the conversation it reads, not of the main context
+        auto adm_lend_covers = [&](int64_t tokens, int64_t reach = 0,
+                                   const std::vector<const strata::core::SessionState*>* rses = nullptr) {
             const int64_t want = lend_want(tokens);
-            for (const PfPart& p : pf_parts)
-                if (p.first >= 0 && (p.lent.empty() || want > p.lent_chunk || (!o.prefill_head_alias && !stage_covers(p, reach))))
+            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
+                const PfPart& p = pf_parts[ki];
+                const strata::core::SessionState* s = rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
+                if (p.first >= 0 && (p.lent.empty() || want > p.lent_chunk ||
+                                     (!o.prefill_head_alias && !stage_covers(p, reach, s))))
                     return false;
+            }
             return true;
         };
-        auto lent_reaches = [&](int64_t reach) {
-            for (const PfPart& p : pf_parts)
-                if (p.first >= 0 && !o.prefill_head_alias && !stage_covers(p, reach)) return false;
+        auto lent_reaches = [&](int64_t reach, const std::vector<const strata::core::SessionState*>* rses = nullptr) {
+            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
+                const PfPart& p = pf_parts[ki];
+                const strata::core::SessionState* s = rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
+                if (p.first >= 0 && !o.prefill_head_alias && !stage_covers(p, reach, s)) return false;
+            }
             return true;
         };
         auto stage_prefill = [&](size_t k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[k - 1]->sp; };
@@ -17170,13 +17249,17 @@ vs.d_skip_usage = gs.d_skip_usage;
         // itself at most one line per ~0.23 s (a steady four or so a second) from host points between the layer
         // passes of its pieces:
         //   RHB rid=0 stage=<stage|read> done=<new tokens done> new=<new tokens total> reused=<n>
-        //       pass=<i>/<n> ms=<read ms> stage_ms=<staging part of it> slot=<b>
+        //       pass=<i>/<n> ms=<read ms> stage_ms=<staging part of it> pos0=<unit's first token> chunk=<unit's
+        //       tokens> slot=<b>
         // rid=0 (as in the protocol note): the slot tells which read it is, like its BRP / BRA lines. done and
         // new count from where THIS read started (never its reused / parked prefix); ms is this read's own time
         // over its runs so far (the legs add up like the BRP lines' read_ms; a read held at a piece boundary
         // prints no lines and adds no time while held) and stage_ms the part of it spent staging its K/V in
         // from RAM: ms - stage_ms is its own elapsed READ time (a restored prefix staged first must not dilute
         // the read's rate to single digits - the server's figure divides by the read's time, staging left out).
+        // P124v2: pos0/chunk= name the unit (chunk, or a piece of a pipelined read) these passes count;
+        // done= is whole units, and the server shares the one in flight (chunk x pass_i/pass_n) when done
+        // stands at pos0 - reused.
         // U5b (PLAN-u5b-split-progress): done is this read's shared figure (its AdmJob's ReadProgress): every
         // card's host point feeds its own card, one figure prints - never decreasing, ending at `new` (the BRP
         // points report the chunks that passed every card); two reads at once keep separate figures by their slot.
@@ -17195,7 +17278,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return (double) j.stage_us.load(std::memory_order_relaxed) / 1000.0;
         };
         auto rhb_slot = [&](AdmJob& j, int b, int64_t n, Clock::time_point t_read, int64_t card, int64_t pos0,
-                            long long pass_i, long long pass_n, bool staged) {
+                            long long pass_i, long long pass_n, bool staged, int64_t chunk) {
             adm_host_point(j, staged);   // P124v: this pass's time into the read's staging / read clocks
             j.prog.report(card, pos0, pass_i, pass_n);   // this card's host point, into the read's figure
             std::lock_guard<std::mutex> lk(rhb_mu);   // (every stage's thread reports: two pieces of one read at a time)
@@ -17204,11 +17287,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::chrono::duration<double, std::milli>(now - j.rhb_t).count() < 230.0) return;
             j.rhb_t = now;
             std::printf(
-                "RHB rid=0 stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f slot=%d\n",
+                "RHB rid=0 stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f"
+                " pos0=%lld chunk=%lld slot=%d\n",
                 staged ? "stage" : "read", (long long) j.prog.done(),
                         (long long) std::max<int64_t>(0, n - j.resume), (long long) j.resume, pass_i, pass_n,
                         j.read_ms + std::chrono::duration<double, std::milli>(now - t_read).count(),
-                        adm_stage_ms(j), b);
+                        adm_stage_ms(j), (long long) pos0, (long long) chunk, b);
             std::fflush(stdout);
         };
         // SAGUARO_SLOT_GRID=N (buckets, 0 = off; 6 keeps at most 12, two per bucket): a batch slot's conversation keeps grid checkpoints
@@ -17460,15 +17544,32 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             const int64_t read_n = adm_loan(n - 1 - j.at);
             std::string e;
-            if (read_n > 0 && !adm_lend_covers(read_n, n)) {   // the loan changes only with no window in flight
+            // P124q (mangonel, 11-28): this read runs on the slot's own sessions, and its loan is sized from what
+            // THIS conversation is backed for - the admission's fit backed it for the whole prompt (its backing grew
+            // ahead of the chunk), so the coverage test asked of the slot's state relays the loan out to the chunk
+            // this read reaches instead of leaving a loan laid out for a shorter read behind.
+            std::vector<const strata::core::SessionState*> rses;
+            for (size_t k = 0; k < bslot_ss.size(); ++k) rses.push_back(bslot_ss[k][(size_t) b].get());
+            if (read_n > 0 && !adm_lend_covers(read_n, n, &rses)) {   // the loan changes only with no window in flight
                 const auto tf = Clock::now();
                 if (!pipe_drain()) return AdmEnd::fatal;
                 xcache_verify("admission: before the adaptive drain");
                 if (!adapt_tick(true)) { std::printf("ERR an adaptive refill failed\n"); return AdmEnd::fatal; }
                 xcache_verify("admission: before its lend");
-                if (!lend(read_n, e, 0, n)) {
-                    std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
-                    return AdmEnd::fatal;
+                if (!lend(read_n, e, 0, n, &rses)) {
+                    // P124q (mangonel, 11-28): the loan this read could not get fails THIS admission (the BRE is the
+                    // server's request error); only a poisoned CUDA context still ends the engine.
+                    std::fprintf(stderr, "saguaro batch: slot %d: lending the prompt path its slots failed: %s\n",
+                                 b, e.c_str());
+                    end_slot();
+                    std::printf("BRE %d lending the prompt path its slots failed: %s\n", b, e.c_str());
+                    std::fflush(stdout);
+                    if (device_poisoned()) {
+                        std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
+                        std::fflush(stdout);
+                        return AdmEnd::fatal;
+                    }
+                    return AdmEnd::done;
                 }
                 adm_fence_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
             }
@@ -17477,7 +17578,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const size_t n_st = stages.size() + 1;
             strata::prefill::Prefill& rep = multi_gpu ? stages.back()->sp : sp;   // the stage that reports a chunk
             std::vector<std::function<bool(int64_t, std::string&)>> old_stage_chunk(n_st);
-            std::vector<std::function<void(int64_t, int64_t, bool, int64_t, int64_t)>> old_layer_pass(n_st);   // (U5 heartbeat)
+            std::vector<std::function<void(int64_t, int64_t, bool, int64_t, int64_t, int64_t)>> old_layer_pass(n_st);   // (U5 heartbeat)
             auto old_chunk = std::move(rep.on_chunk);
             auto old_stop = std::move(sp.should_stop);
             auto old_yield = std::move(sp.stop_at_chunk);
@@ -17526,8 +17627,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (size_t k = 0; k < n_st; ++k) {
                 old_layer_pass[k] = std::move(stage_prefill(k).on_layer_pass);
                 stage_prefill(k).on_layer_pass = [&, b](int64_t pass, int64_t passes, bool staged, int64_t lb,
-                                                        int64_t pos0) {
-                    rhb_slot(j, b, n, t_read, lb, pos0, (long long) pass, (long long) passes, staged);
+                                                        int64_t pos0, int64_t chunk) {
+                    rhb_slot(j, b, n, t_read, lb, pos0, (long long) pass, (long long) passes, staged, chunk);
                 };
             }
             const int64_t at0 = j.at;
@@ -17760,10 +17861,36 @@ vs.d_skip_usage = gs.d_skip_usage;
                     return AdmEnd::done;
                 }
                 std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, read_err.c_str());
+                // P124q (mangonel, 11-28): a read the staging / backing gate REFUSED (163840 cells held, 165888
+                // reached) fails THIS request - the BRE below is the server's request error (engine_refusal) - and
+                // the engine keeps its next line.  A poisoned CUDA context ends the engine whatever the words, and
+                // a failure that is not a refusal keeps the fatal meaning it had.  (No ERR on the survivable
+                // paths: a stray ERR line would be read as the NEXT control-lines request's own answer.)
+                const bool refusal = strata::core::read_refusal(read_err);
+                const bool sick = device_poisoned();
+                // P124q step 3 (manager 07:53, the 07:49 hang): the refused read leaves NO device wait pending
+                // before its request's error goes back.  The gate refuses the chunk BEFORE launching it, but this
+                // read's earlier chunks stand in flight on the stages' streams, and a window queued behind them
+                // waits on a doorbell the refused read never rings (the main thread then sits in
+                // cuStreamSynchronize with GPU0 at 100 % - scratch/hang-0749-gdb.txt).  The pump serves the
+                // doorbells the in-flight work waits on: drain the pipeline, then sync the stages' streams before
+                // the BRE; a drain or a sync that fails is the device itself.
+                if (strata::core::refusal_leaves_no_wait(refusal, sick)) {
+                    if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
+                    if (!sync_stages()) {
+                        std::printf("ERR a device sync after the refused read failed\n");
+                        std::fflush(stdout);
+                        return AdmEnd::fatal;
+                    }
+                }
                 std::printf("BRE %d %s\n", b, read_err.c_str());
-                std::printf("ERR %s\n", read_err.c_str());
+                if (strata::core::read_failure_fatal(refusal, sick)) {
+                    std::printf("ERR %s\n", read_err.c_str());
+                    std::fflush(stdout);
+                    return AdmEnd::fatal;
+                }
                 std::fflush(stdout);
-                return AdmEnd::fatal;
+                return AdmEnd::done;
             }
             if (paused) {
                 ++j.pauses;
@@ -17996,6 +18123,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             } share_block_scope{share_block};
             share_block = true;
             const size_t n_st = stages.size() + 1;
+            // P124q (mangonel, 11-28): each slot's own sessions, per stage - the coverage tests of the reads beside
+            // the slots are asked of the conversation they read, not of the main context (`pf_parts`' `ses`).
+            std::vector<std::vector<const strata::core::SessionState*>> adm_slot_ses(bs.size());
+            for (size_t b = 0; b < bs.size(); ++b)
+                for (size_t k = 0; k < bslot_ss.size(); ++k) adm_slot_ses[b].push_back(bslot_ss[k][b].get());
             std::vector<std::unique_ptr<AdmJob>> live;
             struct Joins {   // (after `live`: first to go) every set-up thread joined, no slot left marked queued
                 std::vector<std::unique_ptr<AdmJob>>& l;
@@ -18146,8 +18278,35 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the K/V staging reaches as far as the held reads go (SAGUARO_READ_YIELD: a read set up later that goes
             // further yields the run, and the next one lends for it); without held reads to go on, the whole context
             int64_t run_reach = cy_on ? 1 : 0;
-            for (const auto& j : cy_held) if (run_reach > 0) run_reach = std::max(run_reach, j->n);
-            if (!pf_parts.empty() && !adm_lend_covers(br_lend > 0 ? br_lend : piece, run_reach)) {
+            // P124q (review finding 4): the loan is sized from the held read whose LOAN NEED is the largest, not
+            // from the one whose prompt reaches furthest.  A read's need is the elastic size of its OWN session
+            // (the number its feeding gate asks it) and monotonic in the reach only WITHIN that session: a slot
+            // grown ahead by its previous turn can need more than a freshly-backed one reaching further, and
+            // sizing from the furthest prompt then starves the hungrier read at every run's gate until the
+            // furthest one ends (bounded - the yield keeps it no deadlock - but a whole run of pieces wasted).
+            // The per-stage need maxima ride the same rule; a read the loan still cannot reach yields the run at
+            // its next piece boundary (SAGUARO_READ_YIELD), as before.  With no held reads it is whole-context.
+            const AdmJob* run_far = nullptr;
+            std::vector<const strata::core::SessionState*> run_ses;
+            if (run_reach > 0 && !cy_held.empty()) {
+                std::vector<const AdmJob*> run_reads;
+                std::vector<int64_t> run_needs;
+                for (const auto& j : cy_held) {
+                    run_reach = std::max(run_reach, j->n);
+                    run_reads.push_back(j.get());
+                    int64_t need = 0;   // the biggest of this read's per-stage needs (what its gate will ask)
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        const strata::core::SessionState& u = *bslot_ss[k][(size_t) j->r.slot];
+                        need = std::max(need, strata::prefill::Prefill::stage_cells_elastic(
+                                                  u, j->n, strata::core::session_backed_cells(u)));
+                    }
+                    run_needs.push_back(need);
+                }
+                run_far = run_reads[strata::core::run_far_read(run_needs)];
+                for (size_t k = 0; k < bslot_ss.size(); ++k) run_ses.push_back(bslot_ss[k][(size_t) run_far->r.slot].get());
+            }
+            const std::vector<const strata::core::SessionState*>* run_rses = run_far != nullptr ? &run_ses : nullptr;
+            if (!pf_parts.empty() && !adm_lend_covers(br_lend > 0 ? br_lend : piece, run_reach, run_rses)) {
                 const auto tf = Clock::now();
                 std::string e;
                 if (!pipe_drain()) return false;
@@ -18157,7 +18316,36 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (SAGUARO_READ_YIELD: the whole chunk's loan, so a request served while reads are held needs no other;
                 // SAGUARO_SLOT_ADMIT_CHUNK caps it: the slots decoding beside the read keep the rest of the cache)
                 if (!lend(br_lend > 0 ? br_lend : piece, e, br_lend > 0 ? br_lend : cy_on && adm_chunk_cap == 0 ? o.prefill_chunk : 0,
-                          run_reach)) { std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str()); return false; }
+                          run_reach, run_rses)) {
+                    // P124q (review): as at adm_read's lend site - "the loan could not be laid out" is the same
+                    // class of failure at both, so it gets the same fate: the reads that needed THIS loan (the held
+                    // ones - this lend is what lets them go on) end with the BRE, their slots are given back, and
+                    // the run goes on; only a poisoned CUDA context still ends the engine.  (The failed lend is the
+                    // refusal for these reads: read_failure_fatal's pair with the loan's own refusal, refusal=true.
+                    // A read admitted after a failed lend reaches the gate's refusal - or the yield below and the
+                    // next run's BRE here - and fails its request the same way; the engine never exits on it.)
+                    std::fprintf(stderr, "saguaro batch: lending the prompt path its slots failed: %s\n", e.c_str());
+                    const bool fatal_lend = strata::core::read_failure_fatal(true, device_poisoned());
+                    for (auto& hj : cy_held) {   // their reads cannot go on without this loan: their requests fail
+                        BSlot& hsl = bs[(size_t) hj->r.slot];
+                        hsl.reading = false;
+                        hsl.ids.clear();
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : hsl.checks) ckpt_pool.give(std::move(c));
+                        hsl.checks.clear();
+                        adm_stop_of[(size_t) hj->r.slot] = nullptr;   // (their BSTOP has nowhere left to land)
+                        bslot_ss[0][(size_t) hj->r.slot]->ple = strata::core::PleRun{};   // (as every read-less release)
+                        std::printf("BRE %d lending the prompt path its slots failed: %s\n", hj->r.slot, e.c_str());
+                    }
+                    std::fflush(stdout);
+                    cy_held.clear();
+                    cy_held_n = 0;
+                    if (fatal_lend) {
+                        std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
+                        std::fflush(stdout);
+                        return false;
+                    }
+                }
                 adm_fence_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
                 if (cy_on && cy_held_n > 0)
                     std::fprintf(stderr, "saguaro batch: SAGUARO_READ_YIELD: the loan was lent again under held reads\n");
@@ -18297,8 +18485,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // U5b: `lb` names the card (this one callback runs on every stage's thread); done= is the read's
                 // shared figure (jp->prog), fed by every card, printed by whichever point opens the 230 ms gate.
                 pj->on_layer_pass = [&, jp, b, n](int64_t pass, int64_t passes, bool staged, int64_t lb,
-                                                  int64_t pos0) {
-                    rhb_slot(*jp, b, n, jp->t_read, lb, pos0, (long long) pass, (long long) passes, staged);
+                                                  int64_t pos0, int64_t chunk) {
+                    rhb_slot(*jp, b, n, jp->t_read, lb, pos0, (long long) pass, (long long) passes, staged, chunk);
                 };
                 if (j.msg_at > j.resume && z == j.msg_at && (int64_t) jp->mparts.size() == (int64_t) n_st)
                     for (size_t k = 0; k < n_st; ++k)   // stage k's part of the message checkpoint, as it reaches it
@@ -18452,10 +18640,25 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!j.setup_ok || j.failed.load()) {
                     end_slot();
                     std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, j.err.c_str());
+                    // P124q (mangonel, 11-28): as in adm_read: a read REFUSED by a coverage gate fails its own
+                    // request (the BRE); the run goes on with the other reads.  Only a poisoned context (or a
+                    // failure that is not a refusal) ends the engine.
+                    const bool refusal = strata::core::read_refusal(j.err);
+                    const bool sick = device_poisoned();
+                    const bool fatal_read = strata::core::read_failure_fatal(refusal, sick);
+                    // P124q step 3 (manager 07:53, the 07:49 hang): no device wait outlives the refusal.  What this
+                    // read still had QUEUED is already cancelled (`failed` latched, so every piece's should_stop
+                    // says, and the run gets here only with the job's inflight back at 0); what it LAUNCHED still
+                    // stands: the pieces that ran put chunks on the stages' streams, and a window behind them waits
+                    // on a doorbell the refused read never rings.  Drain the pipeline - the pump serves those
+                    // doorbells - before the BRE; a drain that fails is the device itself.  (adm_read adds a stage
+                    // sync on top: its read ran on this thread's own streams, while here other reads' pieces may
+                    // still stand on them.)
+                    if (strata::core::refusal_leaves_no_wait(refusal, sick) && !pipe_drain()) return false;
                     std::printf("BRE %d %s\n", b, j.err.c_str());
-                    std::printf("ERR %s\n", j.err.c_str());
+                    if (fatal_read) std::printf("ERR %s\n", j.err.c_str());
                     std::fflush(stdout);
-                    return false;
+                    return !fatal_read;
                 }
                 const std::vector<int64_t>& ids = j.r.ids;
                 const int64_t n = j.n;
@@ -18580,7 +18783,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     AdmJob* starved = nullptr;
                     for (auto& jj : live) {
                         AdmJob& j = *jj;
-                        if (!j.queued || cy_done(j) || !lent_reaches(j.n) || std::find(fed.begin(), fed.end(), j.r.slot) != fed.end())
+                        if (!j.queued || cy_done(j) ||
+                            !lent_reaches(j.n, &adm_slot_ses[(size_t) j.r.slot]) ||   // (P124q: its own conversation)
+                            std::find(fed.begin(), fed.end(), j.r.slot) != fed.end())
                             continue;
                         if (sp.jobs_queued_for(bslot_ss[0][(size_t) j.r.slot].get()) > 0) { ++waiting; continue; }
                         if (cy_starve_s > 0.0 && std::chrono::duration<double>(now - j.t_fed).count() >= cy_starve_s &&
@@ -18615,7 +18820,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     AdmJob* starved = nullptr;
                     for (auto& jj : live) {
                         AdmJob& j = *jj;
-                        if (!j.queued || cy_done(j) || !lent_reaches(j.n)) continue;   // (past the staging: the run yields)
+                        if (!j.queued || cy_done(j) ||
+                            !lent_reaches(j.n, &adm_slot_ses[(size_t) j.r.slot]))   // (past the staging: the run yields)
+                            continue;
                         if (cy_starve_s > 0.0 && std::chrono::duration<double>(now - j.t_fed).count() >= cy_starve_s &&
                             (starved == nullptr || j.t_fed < starved->t_fed))
                             starved = &j;
@@ -18681,7 +18888,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool far = false;
                 for (const auto& j : live)
                     far = far || (cy_on && j->set_up.load(std::memory_order_acquire) && j->setup_ok && !cy_done(*j) &&
-                                  !lent_reaches(j->n));
+                                  !lent_reaches(j->n, &adm_slot_ses[(size_t) j->r.slot]));
                 if (far && !yielding)
                     std::fprintf(stderr, "saguaro batch: a read reaches past the loan's K/V staging: the reads stop at their "
                                          "next piece boundary and the loan is lent again for it\n");
@@ -20797,15 +21004,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ctx_from = incoming_src;
                 // a mapped image's K/V are read-only views (and an adopted one's are aliases - review N: the whole
                 // image is checked, not one sampled buffer, so a partly-external K/V never reaches retain() to be
-                // written into by the next park): they are not kept for the next park to write into
-                auto external_image = [](const strata::core::SavedConversation& s) {
-                    for (const auto& l : s.kv)
-                        for (const strata::core::ConversationBuffer* b : {&l.k, &l.v, &l.k_scale, &l.v_scale, &l.pooled})
-                            if (b->external()) return true;
-                    return false;
-                };
-                bool mapped = external_image(*incoming);
-                for (const auto& si : incoming->stage_images) mapped = mapped || external_image(si);
+                // written into by the next park): they are not kept for the next park to write into.  The check is
+                // the cache's own static (P124y2: one rule, one place - retain() now refuses it again as belt
+                // and braces), so this site and the cache can never drift apart.
+                bool mapped = strata::core::ConversationCache::external_kv(incoming->kv);
+                for (const auto& si : incoming->stage_images)
+                    mapped = mapped || strata::core::ConversationCache::external_kv(si.kv);
                 if (std::getenv("SAGUARO_SNAPSHOT_FULL_CAPTURE") == nullptr && !mapped) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
@@ -22371,12 +22575,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                         cancelled = true;
                         break;
                     }
+                    // 1.2.4 gate (mortar, SAGUARO_TEST_REFUSE_AT): the solo read's refusal (the K/V staging / backed
+                    // context, out of memory) ended the engine with ERR + exit 1 - P124q made only the batch paths
+                    // survivable.  On a healthy device it is this request's failure: the same cancel route as no VRAM.
+                    if (yielded_at < 0 && !batch_fatal && !stop_req.load() && strata::core::read_refusal(err) &&
+                        !strata::core::read_failure_fatal(true, device_poisoned()) &&
+                        !strata::core::verify_err_stuck_gpu(err)) {
+                        std::fprintf(stderr, "saguaro serve: %s: the read is refused; the request fails, the engine "
+                                             "goes on\n", err.c_str());
+                        read_vram = true;
+                        cancelled = true;
+                        break;
+                    }
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "saguaro serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
-                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
-                        if (cudaPeekAtLastError() != cudaSuccess) {
+                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once.
+                        // P124s: the same holds for a verify timeout whose release found the streams NOT drained
+                        // (a spin kernel still on the card): the server's pump must never need its SIGKILL.
+                        if (cudaPeekAtLastError() != cudaSuccess || strata::core::verify_err_stuck_gpu(err)) {
                             std::fflush(stdout);
                             std::fflush(stderr);
                             std::_Exit(1);
@@ -22626,6 +22844,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     std::printf("ERR %s\n", m.c_str());
                     std::fflush(stdout);
+                    // P124s: the release above said whether the card drained; if it did not, the joins and the
+                    // return would unwind onto a stream that never ends - leave with a clean exit code instead.
+                    if (strata::core::verify_err_stuck_gpu(m)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
                     return 1;
                 };
                 // SAGUARO_PIPELINE_TRACE=<file>: every event of the loop with its time (appended per request)
@@ -23437,7 +23661,17 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    const std::string shown = drive.d.failed && drive.d.fail ? drive.d.fail : err;
+                    std::printf("ERR %s\n", shown.c_str());
+                    std::fflush(stdout);
+                    // P124s: a decode window whose timed-out release did not drain leaves a spin kernel on the
+                    // card: end the process here (exit 1) instead of returning through destructors that sync the
+                    // stuck stream and let the server's pump SIGKILL us (-9, 1.2.4 mortar).  Review F4: the
+                    // shown message can be the drive's pool failure while err carries the note - gate on either.
+                    if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    }
                     return 1;
                 }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
@@ -24217,6 +24451,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 helper_bytes_before = bytes;
             }
         }
+        // 1.2.4-pre: the VramLive beat reads the caches / arena / slot pools the teardown below frees - stop it first.
+        strata::program::VramLive::stop();
         if (sdir) {   // --session-dir: the active conversation too, then everything queued, before the engine ends
             // P125d: a GiB conversation parked into swapped-out RAM copies at well under 1 MiB/s (#2049/#2065/#1971) -
             // the whole exit save gets --session-dir-exit-s (10 s).  Past it the rest is skipped: what is on disk

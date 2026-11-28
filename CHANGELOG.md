@@ -19,6 +19,61 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.4 (2026-11-28)
+
+Based on Project Maya v1.1.78. Tested in real use for two days on three machines before release: 4 x Tesla T4
+(Linux, CUDA), an RX 9070 XT (Linux, ROCm/HIP) and a Tesla P40 + GTX 1080 (Linux, CUDA, Pascal). Update recommended:
+it fixes engine crashes under long agent conversations.
+
+**Reliability (Qwen3.8-Flash-Next)**
+- **No more engine crashes under long, growing conversations:** fixed a double release of GPU memory chunks when a
+  conversation's context grew (the hourly crashes on 16 GB cards), a host-memory trim that unmapped memory the GPU still
+  used, a race in the live VRAM map, a batch slot that grew its GPU ring but not its host copy (a later read was then
+  refused), and a crash at exit after the experts were released.
+- **A refused prompt read fails only its own request:** when a conversation's next read cannot be backed (out of memory),
+  that request gets an error and can be retried; the engine keeps running and serving the others. Before, the engine
+  exited and restarted (a minute or two of downtime, the conversations in memory lost).
+- **A verify step that hangs ends its request, not the engine:** the engine leaves on its own instead of waiting for a
+  SIGKILL.
+- **A fatal crash prints its stack to the engine's log**, so it can be found.
+
+**Faster follow-ups**
+- **Qwen3.8 reuses its last answer:** the web chat sends each answer's reasoning back with the history, so the next
+  message continues from the engine's cache instead of reading the whole last answer again (a 14K-token answer: about
+  30 s saved before the next reply starts).
+
+**Request priority on every engine**
+- `"priority": "low"` requests (agents, background jobs) step aside for normal ones on every engine - mid-answer and,
+  on GLM, DeepSeek, MiniMax and Hy4-Flash, mid-prompt-read - and resume without reading again. The idle grace before a
+  low request starts or resumes is now 5 s (was 30).
+
+**Small machines (16 GB cards, 96 GB or less of RAM)**
+- Memory-pressure rules: the expert RAM tier gives memory back before the system swaps, a conversation that cannot be
+  kept in RAM is written to disk instead, and context memory is pinned in steps as a conversation grows (automatic -
+  no setting).
+- GLM-5.3: its latent cache and small buffers grow as they are written instead of being sized for the full context at
+  load (CUDA; see Known issues for AMD).
+- The setup recommends the largest Qwen3.8-Flash-Next quant that fits (UD-Q4_K_XL, IQ3_S, Coder IQ1_M) and, on an
+  existing install, uses the model folder it already has instead of downloading again.
+
+**Monitor and tools**
+- The prompt-read rate on the Monitor is the true rate (tokens read since the read started / its time; peaks over 5 s).
+- A bounded shutdown: every wait logged, at most `SAGUARO_SHUTDOWN_S` (15 s) for the server and `--session-dir-exit-s`
+  (10 s) for the exit save.
+- `saguaro.py --bench` also measures several answers at once. API price comparisons from OpenRouter (off by default:
+  nothing leaves the machine unless you turn it on). Turbo is never applied to an API request that did not ask for it.
+- Release checks: memory at load must not depend on `--max-context`, a headless page-load check, a task-score runner
+  for quant quality.
+
+**Known issues**
+- A stop or restart during a long prompt read waits for the current chunk to finish; on slower cards (Pascal) that can
+  pass the 15 s grace and the engine is then killed instead of quitting (the conversations are saved first).
+- On a host short of RAM, a parked conversation can be dropped (it is written to disk) before the expert RAM tier gives
+  way; on AMD (HIP) GLM-5.3's latent cache is still pinned whole at load (2.8 GB at 262K).
+- Under `--batch`, a follow-up that arrives while another conversation is answering can be read again in full.
+- A low-priority prompt read already in progress finishes its current chunk before stepping aside.
+- Apple Silicon (Metal) builds but is not ready: macOS support comes in 1.2.5.
+
 ### Saguaro 1.2.3 (2026-11-26)
 
 Based on Project Maya v1.1.78. A fix release: update now if you run Saguaro on Python 3.12 (Ubuntu 24.04's).

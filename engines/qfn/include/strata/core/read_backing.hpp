@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -50,10 +52,69 @@ inline int64_t read_piece_end(int64_t r, int64_t backed, int64_t staged) {
     return std::min(r, std::min(backed, staged));
 }
 
+/// P124q (mangonel, 11-28): does a loan that laid out `have` cells still cover a read that needs `need`
+/// cells (`need` from stage_cells_elastic of the session the read ACTUALLY runs on - sizing it from another
+/// conversation's backing is how a growing agent chat's next turn ran past a stale loan and prefill refused
+/// it)?  `have` <= 0: nothing is staged, the read indexes the session itself: covered.  `need` 0 (reach off /
+/// no elastic sizing): only a whole-context loan (`full`) covers.  A loan that no longer covers is LAID OUT
+/// AGAIN before the read - the staging never refuses the chunk about to run.
+inline bool stage_loan_covers(int64_t have, int64_t need, int64_t full) {
+    if (have <= 0) return true;
+    return have >= (need > 0 ? need : full);
+}
+
 /// The cells to back before the piece at `q` (the fits then give the card / RAM the room the same way the
 /// request-start fit does): `ahead` cells past `q`, never past the request's own end.
 inline int64_t read_back_cells(int64_t q, int64_t ahead, int64_t request_end) {
     return std::min(request_end, q + std::max<int64_t>(1, ahead));
+}
+
+/// P124q (mangonel, 11-28): was this read REFUSED by a coverage gate - the K/V staging or the backed context
+/// stopping short of the chunk (prefill's segment check and the read loop's matching checks)?  A refusal is the
+/// engine saying "not this read": THAT request ends with this error; the engine itself is well.  Anything else
+/// (a failed upload, a device fault) keeps its old meaning of an engine failure.
+inline bool read_refusal(const std::string& e) {
+    return e.find("the K/V staging and the backed context hold") != std::string::npos ||
+           e.find("its loan was laid out for a shorter read") != std::string::npos ||
+           e.find("the K/V staging ends at cell") != std::string::npos ||
+           e.find("the read reaches past the cells this conversation can back") != std::string::npos;
+}
+
+/// P124q: does a failed prompt read end the ENGINE?  A refused read ends only its request - the server is told
+/// (BRE on the batch protocol, the ERR/DONE pair on the control lines), the loan is given back, and the serve
+/// loop reads the next line; a poisoned CUDA context ends the engine whatever the words, and a failure that is
+/// not a refusal keeps the fatal meaning it had before.
+inline bool read_failure_fatal(bool refusal, bool device_sick) {
+    return device_sick || !refusal;
+}
+
+/// P124q (review finding 4): a run of queued reads lays out ONE shared loan for every held read.  A read's
+/// need is the elastic size of its OWN session - the number its feeding gate will ask it - and that is
+/// monotonic in the reach WITHIN one session, NOT across sessions with different backing: the furthest
+/// prompt is not automatically the hungriest, since a slot grown ahead by its previous turn can need more
+/// than a freshly-backed one reaching further (context 786432: n 65000 backed 70000 needs 201072 > n 65537
+/// backed 65538's 196610).  So the run picks the read with the LARGEST need (`needs`, index 0 on an empty
+/// list): every read whose need the loan reaches feeds; a read still past it yields the run at a piece
+/// boundary for the next lend, bounded and no deadlock - but with the largest need first the common
+/// single-stage case never starves a held read for a whole run, as picking by the largest prompt could.
+inline size_t run_far_read(const std::vector<int64_t>& needs) {
+    size_t far = 0;
+    for (size_t i = 1; i < needs.size(); ++i)
+        if (needs[i] > needs[far]) far = i;
+    return far;
+}
+
+/// P124q step 3 (manager 07:53, the 07:49 hang): must the refusal path leave NO device wait pending
+/// before it returns the request's error?  The staging gate refuses the chunk BEFORE launching it,
+/// but the read's earlier chunks are already in flight, and a window queued behind them waits on a
+/// doorbell the refused read never rings - the engine then stands in cuStreamSynchronize with the
+/// GPU spinning (scratch/hang-0749-gdb.txt, the gdb dump of every thread).  A refusal that ends
+/// only its request is answered AFTER the
+/// drain / cancel of what the refused read queued; a failure that ends the engine is answered with
+/// the ERR and left to the server's restart.  The generate.cpp refusal paths drain exactly where
+/// this says true (read_backing_test pins it).
+inline bool refusal_leaves_no_wait(bool refusal, bool device_sick) {
+    return !read_failure_fatal(refusal, device_sick);
 }
 
 }  // namespace strata::core
