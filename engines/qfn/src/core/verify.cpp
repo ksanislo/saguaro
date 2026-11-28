@@ -515,11 +515,13 @@ const int64_t g_test_drop = [] {
 }  // namespace
 
 bool verify_err_stuck_gpu(const std::string& err) {
-    // the not-drained words of timed_out_note()/released_note() below: the only #267 shape whose streams were
-    // still busy after every handshake word was raised.  A drained one (re-armed, or the split's still-closed
-    // note) unwinds fine: the spin kernels left the card.
-    return err.find("timed out at layer") != std::string::npos &&
-           err.find("did not finish within 5 s") != std::string::npos;
+    // P124s review F1: the not-drained words THEMSELVES are the gate, not the "timed out at layer" prefix.
+    // "did not finish within 5 s" is in an error string only through released_note(false) - the timed-out give-up,
+    // check_external's x_failed_ give-up ("verify: <gather error>; ..."), and done()'s "the window never
+    // finished" all carry it while a spin kernel is still on the card, and unwinding any of those hangs the same
+    // on ~Verifier/cudaFree.  A drained note (re-armed, or the split's still-closed words) unwinds fine: the
+    // spin kernels left the card.
+    return err.find("did not finish within 5 s") != std::string::npos;
 }
 
 std::string Verifier::timed_out_note() {

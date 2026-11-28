@@ -14,7 +14,9 @@ release means a spin kernel is still on the card, so the serve ERR paths _Exit r
 (the fake's 'selfexit' mode) instead of unwinding onto the stuck stream.  The pump no longer SIGKILLs
 pre-emptively: it publishes the EOF (every request ends on the error) and waits ENGINE_FATAL_EXIT_S for the
 process; only one that will not leave on its own (the older fake: it idles, and the split/no-note fakes
-that print DONE and keep reading stdin) is killed, after the grace."""
+that print DONE and keep reading stdin) is killed, after the grace.  Review F1: the not-drained note is the
+whole gate - the gather-failure give-up (the 'gatherexit' fake) carries it WITHOUT a "timed out at layer"
+prefix, is not one of the pump's fatal lines, and its self-exit (exit 1, plain EOF) must still stand."""
 import os
 from pathlib import Path
 import subprocess
@@ -52,6 +54,11 @@ for line in sys.stdin:
      # (_Exit right after the line, no DONE, no return to stdin), so the pump must never preempt it with
      # SIGKILL: its own exit (code 1) is what the reload reports
      print(f'ERR {kind}: timed out at layer 18; its GPU waits were released but the GPU did not finish within 5 s (#267)',flush=True)
+     import os as _os;_os._exit(1)
+    elif mode=='gatherexit':
+     # P124s review F1: the x_failed_ give-up carries the not-drained note WITHOUT a "timed out at layer"
+     # prefix; the engine's ERR path ends the process itself all the same, and the pump sees a plain EOF
+     print(f'ERR {kind}: the expert table gather failed; its GPU waits were released but the GPU did not finish within 5 s (#267)',flush=True)
      import os as _os;_os._exit(1)
     elif mode=='split':
      # drained, but the split verifier stays closed: the fatal shape P124x review F3 must keep fatal
@@ -125,6 +132,17 @@ class FatalRecovery(unittest.TestCase):
         with self.assertRaises(EngineDied):self.run_request(svc)
         self.wait_dead(e)
         self.assertEqual(e.exit_code(),1,'the pump must not preempt a process that ends itself with a SIGKILL')
+
+    def test_a_not_drained_note_without_the_timed_out_prefix_also_ends_the_process(self):
+        # P124s review F1: the verify_err_stuck_gpu gate is the not-drained words themselves, so the
+        # x_failed_ give-up ("verify: <gather error> ... did not finish within 5 s") _Exits too - a shape with
+        # no "timed out at layer" prefix, NOT one of the pump's fatal lines: the pump takes the plain EOF,
+        # never waits or kills, and the reload reads exit code 1 (the request ends on the ERR line itself).
+        e=self.engine('gatherexit');svc=self.service(e)
+        with self.assertRaises(ValueError):self.run_request(svc)     # the ERR line ends this request
+        self.wait_dead(e)
+        self.assertEqual(e.exit_code(),1,'a self-exited engine must not be SIGKILLed by the pump')
+        self.assertIsNone(e.silent_note,'the gather shape is no fatal prefix: the EOF, not the fatal branch, ended it')
 
     def test_a_drained_267_timeout_ends_the_request_not_the_engine(self):
         # P124x (d): waits released AND the GPU finished - the verifier re-armed, and this fake speaks that
