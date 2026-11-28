@@ -17384,7 +17384,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 vs.push_back(std::move(v));
             }
-            return strata::program::admit_reuse::pick(ids, images, yarn_plain, vs, req);
+            return strata::program::admit_reuse::pick(ids, images, yarn_plain, vs);
         };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {

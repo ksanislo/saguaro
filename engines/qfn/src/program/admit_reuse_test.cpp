@@ -68,58 +68,51 @@ int main() {
     const std::vector<int64_t> p520 = prompt(520), p6100 = prompt(6100);
     const std::vector<int32_t> ya500 = first(p6100, 500), ya6000 = first(p6100, 6000);
 
-    // the reported case: slot 0 holds turn 1 (a prefix of the prompt), the BGEN went to the empty slot 4
+    // the reported case: slot 0 holds turn 1 (a prefix of the prompt), the read went to the empty slot 4
     {
-        const auto got = pick(p, false, false, {kept(0, turn1), kept(1, none)}, 4);
-        check(got.slot == 0 && got.tokens == 191 && got.checkpoint == SIZE_MAX && !got.self,
-              "an idle slot holding the prompt's start is taken whole, wherever the BGEN went");
+        const auto got = pick(p, false, false, {kept(0, turn1), kept(1, none)});
+        check(got.slot == 0 && got.tokens == 191 && got.checkpoint == SIZE_MAX,
+              "an idle slot holding the prompt's start is taken whole");
     }
     {   // nothing holds any of it: read the prompt from token 0
-        const auto got = pick(p, false, false, {kept(0, none)}, 0);
-        check(got.slot == -1 && got.tokens == 0 && !got.self, "nothing held: no source");
+        const auto got = pick(p, false, false, {kept(0, none)});
+        check(got.slot == -1 && got.tokens == 0, "nothing held: no source");
     }
     {   // as long as the prompt, but one token rewritten
-        const auto got = pick(p, false, false, {kept(0, wrong)}, 4);
+        const auto got = pick(p, false, false, {kept(0, wrong)});
         check(got.slot == -1, "a slot whose tokens are not this prompt's start is not a source");
     }
-    {   // the requested slot holds it itself: the read goes on in place
-        const auto got = pick(p, false, false, {kept(0, turn1)}, 0);
-        check(got.slot == 0 && got.tokens == 191 && got.self, "the slot's own state is a source too, marked self");
-    }
-    {   // and when another slot holds just as much, nothing has to be copied
-        const auto got = pick(p, false, false, {kept(0, turn1), kept(4, turn1)}, 4);
-        check(got.self && got.slot == 4, "a tie goes to the slot being admitted to");
-    }
-    {   // between two others of the same depth, the lower index (a deterministic choice)
-        const auto got = pick(p, false, false, {kept(2, turn1), kept(0, turn1)}, 4);
-        check(got.slot == 0, "two others of the same depth: the lower slot index");
+    {   // of two slots holding just as much, the lower index (a deterministic choice; the requested slot is
+        // never on the list - the caller's `usable` excludes it, what it holds is its read's own resume)
+        const auto got = pick(p, false, false, {kept(4, turn1), kept(0, turn1)});
+        check(got.slot == 0, "two slots of the same depth: the lower slot index");
     }
     {   // a checkpoint deeper than what a slot holds whole (its conversation moved on past a rewritten tail)
         Slot s1 = kept(1, cut60);
         add(s1, ck180);
-        const auto got = pick(p, false, false, {kept(0, cut60), s1}, 4);
+        const auto got = pick(p, false, false, {kept(0, cut60), s1});
         check(got.slot == 1 && got.tokens == 180 && got.checkpoint == 0,
               "a checkpoint deeper than the slot's whole conversation, with its index");
     }
     {   // and a checkpoint shallower than it is not the source
         Slot s = kept(0, turn1);
         add(s, older);
-        const auto got = pick(p, false, false, {s}, 4);
+        const auto got = pick(p, false, false, {s});
         check(got.tokens == 191 && got.checkpoint == SIZE_MAX, "the deeper of a slot's two states");
     }
     {   // the guards, told to the view as `usable`: a slot that is decoding, being read, holding a read that gave
         // way there, tainted by #879, holding pictures, or read with another control vector
         Slot s = kept(0, turn1);
         s.usable = false;
-        const auto got = pick(p, false, false, {s}, 4);
+        const auto got = pick(p, false, false, {s});
         check(got.slot == -1, "an unusable slot is no source, however deep it holds the prompt");
     }
     {
-        const auto got = pick(p, true, false, {kept(0, turn1)}, 4);
+        const auto got = pick(p, true, false, {kept(0, turn1)});
         check(got.slot == -1, "a prompt with pictures takes no slot's cells");
     }
     {
-        const auto got = pick(p, false, false, {kept(0, whole)}, 4);
+        const auto got = pick(p, false, false, {kept(0, whole)});
         check(got.slot == -1, "a source is at most n-1 tokens (the last one is the slot's first row)");
     }
     {   // a checkpoint inside a picture conversation, or one whose stage parts are not all there
@@ -129,7 +122,7 @@ int main() {
         add(b, ck180, false, false);
         Slot c = kept(3, none);
         add(c, ck180, false, true);
-        const auto got = pick(p, false, false, {a, b, c}, 4);
+        const auto got = pick(p, false, false, {a, b, c});
         check(got.slot == 3 && got.tokens == 180, "a picture checkpoint or an incomplete one is not taken");
     }
     {   // SAGUARO_YARN_ELASTIC: a prompt that stays plain goes on with its own conversation at YaRN (its deepest
@@ -137,11 +130,11 @@ int main() {
         Slot s = kept(0, cut60);
         add(s, ya500, false, true, 1);
         add(s, ya6000, false, true, 1);
-        check(pick(p6100, false, true, {s}, 4).tokens == 6000,
+        check(pick(p6100, false, true, {s}).tokens == 6000,
               "a plain prompt takes its conversation's deepest checkpoint at YaRN");
-        const auto over = pick(p520, false, true, {s}, 4);
+        const auto over = pick(p520, false, true, {s});
         check(over.tokens == 60, "a plain prompt passes over a shallower YaRN checkpoint, and its slot's whole state stands");
-        check(pick(p520, false, false, {s}, 4).tokens == 500, "a prompt that reads at YaRN takes it");
+        check(pick(p520, false, false, {s}).tokens == 500, "a prompt that reads at YaRN takes it");
     }
     std::printf("admit_reuse_test: %d checks\n", checks);
     return 0;

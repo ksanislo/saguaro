@@ -43,13 +43,11 @@ struct Slot {
 };
 
 /// The state to continue from: whose (`slot`), how deep (`tokens` cells the prompt starts with), from what
-/// (`checkpoint`: its index in that slot's `checks`, or SIZE_MAX for the slot's whole conversation).  `self`:
-/// it is the slot being admitted to, so nothing has to be copied.
+/// (`checkpoint`: its index in that slot's `checks`, or SIZE_MAX for the slot's whole conversation).
 struct Source {
     int slot = -1;
     int64_t tokens = 0;
     size_t checkpoint = SIZE_MAX;
-    bool self = false;
 };
 
 /// `pre` is the start of `ids`?  A whole conversation or one of its checkpoints; pictures are the caller's
@@ -67,12 +65,11 @@ inline bool is_prefix(const std::vector<A>& pre, const std::vector<B>& ids) {
 /// The deepest state this prompt may continue from.  `ids` is the prompt (its last token is the slot's first
 /// row, so a source is at most n-1 tokens); `images` whether the prompt has pictures (then no slot's cells
 /// match); `yarn_plain` whether it stays at plain RoPE, which passes over a YaRN checkpoint shallower than the
-/// deepest of its own conversation (SAGUARO_YARN_ELASTIC, as the solo path applies it); `requested` the slot
-/// the server sent the BGEN to.  The deepest source wins; a tie goes to the requested slot (nothing to copy),
-/// else to the lower slot index; none when nothing reaches 1 token.
+/// deepest of that slot's checkpoints (SAGUARO_YARN_ELASTIC, as the solo path applies it).  The caller's
+/// `usable` already excludes the slot being admitted to (what it holds is its read's own `resume`).  The
+/// deepest source wins, a tie the lower slot index (a deterministic choice); none when nothing reaches 1 token.
 template <class Tok>
-inline Source pick(const std::vector<Tok>& ids, bool images, bool yarn_plain, const std::vector<Slot>& slots,
-                   int requested) {
+inline Source pick(const std::vector<Tok>& ids, bool images, bool yarn_plain, const std::vector<Slot>& slots) {
     Source best;
     const int64_t n = (int64_t) ids.size();
     if (images || n < 2) return best;
@@ -80,7 +77,6 @@ inline Source pick(const std::vector<Tok>& ids, bool images, bool yarn_plain, co
         if (!s.usable || s.slot < 0 || s.ids == nullptr) continue;
         Source c;
         c.slot = s.slot;
-        c.self = s.slot == requested;
         if ((int64_t) s.ids->size() <= n - 1 && is_prefix(*s.ids, ids)) c.tokens = (int64_t) s.ids->size();
         size_t deepest = 0;
         for (const Checkpoint& k : s.checks)
@@ -96,8 +92,7 @@ inline Source pick(const std::vector<Tok>& ids, bool images, bool yarn_plain, co
             c.checkpoint = i;
         }
         if (c.tokens <= 0) continue;
-        if (c.tokens > best.tokens) best = c;
-        else if (c.tokens == best.tokens && (c.self != best.self ? c.self : c.slot < best.slot)) best = c;
+        if (c.tokens > best.tokens || (c.tokens == best.tokens && c.slot < best.slot)) best = c;
     }
     return best;
 }
