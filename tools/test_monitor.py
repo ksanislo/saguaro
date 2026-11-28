@@ -5,6 +5,8 @@ and every renderer against the fixed /metrics sample serve/testdata/metrics-samp
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import sys
@@ -276,11 +278,12 @@ class Unloaded(unittest.TestCase):
             return 200, {"running": [{"model": "other", "state": "ready"}]}   # (ours is not on the card)
 
         with mock.patch.object(mo, "get_json", fake):
-            screen, wait, gate = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
+            screen, wait, gate, err = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
         self.assertEqual(asked, ["http://h:1/running"])                       # (/metrics was never touched)
         self.assertEqual(gate, "off")
         self.assertIn("not loaded", screen)
         self.assertGreaterEqual(wait, 5.0)
+        self.assertIsNone(err)                                                # (the gate answered: --once exits 0)
 
     def test_cycle_ready(self):
         asked = []
@@ -292,10 +295,11 @@ class Unloaded(unittest.TestCase):
             return 200, SAMPLE
 
         with mock.patch.object(mo, "get_json", fake):
-            screen, _, gate = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
+            screen, _, gate, err = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
         self.assertEqual(asked, ["http://h:1/running", "http://h:1/upstream/gpt-oss/metrics"])
         self.assertEqual(gate, "ready")
         self.assertIn("GLM-5.3-Flash", screen)
+        self.assertIsNone(err)
 
     def test_cycle_no_gate_polls_as_today(self):
         """endpoints() must say what cycle() asks: an answer that is not llama-swap's shape is NO gate - the
@@ -307,15 +311,41 @@ class Unloaded(unittest.TestCase):
             return 200, {"models": []} if url.endswith("running") else SAMPLE
 
         with mock.patch.object(mo, "get_json", fake):
-            screen, _, gate = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
+            screen, _, gate, err = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
         self.assertIsNone(gate)
         self.assertEqual(asked, mo.endpoints("http://h:1/upstream/gpt-oss", None))
         self.assertIn("GLM-5.3-Flash", screen)
+        self.assertIsNone(err)
 
     def test_cycle_401_says_how_to_answer_it(self):
         with mock.patch.object(mo, "get_json", lambda url, key=None, timeout=5.0: (401, None)):
-            screen, _, _ = mo.cycle("http://127.0.0.1:8080", None, mo.Caps(), W, 40, 1.0)
+            screen, _, _, err = mo.cycle("http://127.0.0.1:8080", None, mo.Caps(), W, 40, 1.0)
         self.assertIn("--key", screen)
+        self.assertIn("401", err)
+
+
+class Once(unittest.TestCase):
+    """--once for pipes and scripts: the exit code says whether the server answered."""
+
+    def run_once(self, get_json):
+        with mock.patch.object(mo, "get_json", get_json), contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = mo.main(["--once", "--plain", "--url", "http://127.0.0.1:8080"])
+        return rc, buf.getvalue()
+
+    def test_answered_is_zero(self):
+        rc, out = self.run_once(lambda url, key=None, timeout=5.0: (200, SAMPLE))
+        self.assertEqual(rc, 0)
+        self.assertIn("GLM-5.3-Flash", out)
+
+    def test_did_not_answer_is_not_zero(self):
+        self.assertEqual(self.run_once(lambda url, key=None, timeout=5.0: (500, None))[0], 1)
+        self.assertEqual(self.run_once(lambda url, key=None, timeout=5.0: (401, None))[0], 1)
+        self.assertEqual(self.run_once(lambda url, key=None, timeout=5.0: (200, "not json"))[0], 1)
+
+        def down(url, key=None, timeout=5.0):
+            raise mo.MonitorError("127.0.0.1:8080: refused")
+
+        self.assertEqual(self.run_once(down)[0], 1)
 
 
 class Key(unittest.TestCase):

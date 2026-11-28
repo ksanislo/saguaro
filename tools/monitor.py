@@ -534,7 +534,8 @@ def endpoints(url, gate):
 # --------------------------------------------------------------------------------------------- the loop
 def cycle(url, key, caps, width, height, interval, gate=None):
     """One reading: the gate first (when the URL is a llama-swap proxy), then /metrics - or the card that says
-    why there are no numbers.  Returns (screen, seconds to wait, the gate as it now stands)."""
+    why there are no numbers.  Returns (screen, seconds to wait, the gate as it now stands, and why the server
+    did not answer or None - the answer of the gate alone counts as an answer, as does 'not loaded')."""
     probe = swap_probe(url)
     if probe:
         try:                                                  # (/running loads nothing: it may be asked freely)
@@ -546,17 +547,18 @@ def cycle(url, key, caps, width, height, interval, gate=None):
         except MonitorError:
             pass                                              # (a blip keeps the last answer: a cycle opening on
         if gate in ("off", "loading"):                        #  a 404 alone must never wake a swapped-out model)
-            return render_unloaded(url, gate, probe[1], caps, width), 5.0, gate
+            return render_unloaded(url, gate, probe[1], caps, width), 5.0, gate, None
     try:
         status, m = get_json(metrics_url(url), key)
     except MonitorError as e:
-        return render_error(url, e, caps, width), 3.0, gate
+        return render_error(url, e, caps, width), 3.0, gate, str(e)
     if status == 401:
         return render_error(url, "the server asks for an API key: add --key FILE (the file holds it)",
-                            caps, width), 3.0, gate
+                            caps, width), 3.0, gate, "HTTP 401: the server asks for an API key"
     if status != 200 or not isinstance(m, dict):
-        return render_error(url, f"HTTP {status} - is this a Saguaro server?", caps, width), 3.0, gate
-    return render_screen(m, url, caps, width, height), interval, gate
+        return render_error(url, f"HTTP {status} - is this a Saguaro server?", caps, width), 3.0, gate, \
+            f"HTTP {status} - is this a Saguaro server?"
+    return render_screen(m, url, caps, width, height), interval, gate, None
 
 
 def main(argv=None):
@@ -569,7 +571,9 @@ def main(argv=None):
                     help="the graph alphabet, when the terminal is not to be trusted")
     ap.add_argument("--interval", type=float, default=1.0, metavar="S",
                     help="seconds between readings (llama-swap's gate always waits 5)")
-    ap.add_argument("--once", action="store_true", help="one reading, print, exit (for pipes and scripts)")
+    ap.add_argument("--once", action="store_true",
+                    help="one reading, print, exit (for pipes and scripts: a non-zero code says the server"
+                         " did not answer)")
     a = ap.parse_args(argv)
     try:
         key = read_key(a.key) if a.key else None
@@ -592,7 +596,7 @@ def main(argv=None):
         while True:
             w, h = shutil.get_terminal_size((100, 32))
             started = time.time()
-            screen, wait, gate = cycle(a.url, key, caps, w, h, a.interval, gate)
+            screen, wait, gate, err = cycle(a.url, key, caps, w, h, a.interval, gate)
             lines = screen.split("\n")
             if live:
                 out.write("\x1b[H")                           # (home; every line clears to EOL and the LAST one
@@ -604,8 +608,8 @@ def main(argv=None):
                     out.write(line + "\n")
             out.flush()
             if a.once:
-                return 0
-            time.sleep(max(0.05, wait - (time.time() - started)))
+                return 1 if err else 0                    # (for pipes and scripts: the exit code says whether
+            time.sleep(max(0.05, wait - (time.time() - started)))   #  the server answered this screen)
     except KeyboardInterrupt:
         pass
     finally:
