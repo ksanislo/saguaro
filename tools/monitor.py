@@ -582,10 +582,15 @@ def main(argv=None):
             w, h = shutil.get_terminal_size((100, 32))
             started = time.time()
             screen, wait, gate = cycle(a.url, key, caps, w, h, a.interval, gate)
+            lines = screen.split("\n")
             if live:
-                out.write("\x1b[H")                           # (home; every line ends ESC[K, so no clear-all)
-            for line in screen.split("\n"):
-                out.write(line + ("\x1b[K" if live else "") + "\n")
+                out.write("\x1b[H")                           # (home; every line clears to EOL and the LAST one
+                for line in lines[:-1]:                       #  gets no newline: a full-height frame must not
+                    out.write(line + "\x1b[K\n")              #  scroll its header into scrollback - and the ESC[J
+                out.write(lines[-1] + "\x1b[K\x1b[J")         #  erases the lines a shorter frame leaves below)
+            else:
+                for line in lines:
+                    out.write(line + "\n")
             out.flush()
             if a.once:
                 return 0
