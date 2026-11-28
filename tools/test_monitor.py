@@ -262,6 +262,10 @@ class Unloaded(unittest.TestCase):
         self.assertEqual(mo.endpoints(url, "ready"), ["http://h:1/running", url + "/metrics"])
         self.assertEqual(mo.endpoints(url + "/", "ready"), ["http://h:1/running", url + "/metrics"])
         self.assertEqual(mo.endpoints("http://127.0.0.1:8080", None), ["http://127.0.0.1:8080/metrics"])
+        # behind the swap with NO gate (an older llama-swap, a refused key): poll as today, as cycle() does
+        self.assertEqual(mo.endpoints(url, None), ["http://h:1/running", url + "/metrics"])
+        # (a --url with a query string: the /metrics joins on the PATH, not behind the query)
+        self.assertEqual(mo.endpoints("http://127.0.0.1:8080/?token=x", None), ["http://127.0.0.1:8080/metrics?token=x"])
 
     def test_cycle_gated(self):
         asked = []
@@ -290,6 +294,21 @@ class Unloaded(unittest.TestCase):
             screen, _, gate = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
         self.assertEqual(asked, ["http://h:1/running", "http://h:1/upstream/gpt-oss/metrics"])
         self.assertEqual(gate, "ready")
+        self.assertIn("GLM-5.3-Flash", screen)
+
+    def test_cycle_no_gate_polls_as_today(self):
+        """endpoints() must say what cycle() asks: an answer that is not llama-swap's shape is NO gate - the
+        web's rule (serve/web/server.js) - so the metrics are polled beside the /running."""
+        asked = []
+
+        def fake(url, key=None, timeout=5.0):
+            asked.append(url)
+            return 200, {"models": []} if url.endswith("running") else SAMPLE
+
+        with mock.patch.object(mo, "get_json", fake):
+            screen, _, gate = mo.cycle("http://h:1/upstream/gpt-oss", None, mo.Caps(), W, 40, 1.0)
+        self.assertIsNone(gate)
+        self.assertEqual(asked, mo.endpoints("http://h:1/upstream/gpt-oss", None))
         self.assertIn("GLM-5.3-Flash", screen)
 
     def test_cycle_401_says_how_to_answer_it(self):

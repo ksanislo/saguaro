@@ -510,13 +510,21 @@ def swap_state(rep, model_id):
     return "off" if x is None else ("ready" if x.get("state") == "ready" else "loading")
 
 
+def metrics_url(url):
+    """The /metrics beside `url`, joined on the PATH: a --url carrying a query string still answers
+    (/metrics?...) where a plain rstrip("/") + "/metrics" built the nonsense '.../?a=b/metrics'."""
+    p = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path.rstrip("/") + "/metrics", p.query, p.fragment))
+
+
 def endpoints(url, gate):
     """The requests one cycle asks - kept a pure function because what it must NEVER contain is the metrics URL
-    while the gate says the model is off the card: every request under /upstream/ is what loads it."""
+    while the gate says the model is off the card: every request under /upstream/ is what loads it.  With no
+    gate it asks the metrics too, exactly as cycle() does: the web's 'no gate: poll as today'."""
     probe = swap_probe(url)
     urls = [probe[0]] if probe else []
-    if probe is None or gate == "ready":
-        urls.append(url.rstrip("/") + "/metrics")
+    if probe is None or gate not in ("off", "loading"):
+        urls.append(metrics_url(url))
     return urls
 
 
@@ -537,7 +545,7 @@ def cycle(url, key, caps, width, height, interval, gate=None):
         if gate in ("off", "loading"):                        #  a 404 alone must never wake a swapped-out model)
             return render_unloaded(url, gate, probe[1], caps, width), 5.0, gate
     try:
-        status, m = get_json(url.rstrip("/") + "/metrics", key)
+        status, m = get_json(metrics_url(url), key)
     except MonitorError as e:
         return render_error(url, e, caps, width), 3.0, gate
     if status == 401:
