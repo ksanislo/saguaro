@@ -17763,9 +17763,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // before its request's error goes back.  The gate refuses the chunk BEFORE launching it, but this
                 // read's earlier chunks stand in flight on the stages' streams, and a window queued behind them
                 // waits on a doorbell the refused read never rings (the main thread then sits in
-                // cuStreamSynchronize with GPU0 at 100 % - hang-0749-gdb.txt).  The pump serves the doorbells the
-                // in-flight work waits on: drain the pipeline, then sync the stages' streams before the BRE; a
-                // drain or a sync that fails is the device itself.
+                // cuStreamSynchronize with GPU0 at 100 % - scratch/hang-0749-gdb.txt).  The pump serves the
+                // doorbells the in-flight work waits on: drain the pipeline, then sync the stages' streams before
+                // the BRE; a drain or a sync that fails is the device itself.
                 if (strata::core::refusal_leaves_no_wait(refusal, sick)) {
                     if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
                     if (!sync_stages()) {

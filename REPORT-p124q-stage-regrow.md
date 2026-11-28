@@ -103,4 +103,5 @@ for a shorter read)`; the second 196608 / 202050), each followed by `ERR ...` an
    stays in `Prefill::stage_cells_elastic`, and `stage_loan_covers` receives the already-clamped
    `need`.
 5. A `hang-0749-gdb.txt` appeared in the worktree mid-session (an external gdb dump, not from this
-   work); left untracked, not committed.
+   work); untracked, and now kept under `scratch/` (gitignored) so no later `git add` can sweep an
+   718-line gdb dump with full paths and PIDs into the tree (review round 1, Info 7).

@@ -108,7 +108,8 @@ inline size_t run_far_read(const std::vector<int64_t>& needs) {
 /// before it returns the request's error?  The staging gate refuses the chunk BEFORE launching it,
 /// but the read's earlier chunks are already in flight, and a window queued behind them waits on a
 /// doorbell the refused read never rings - the engine then stands in cuStreamSynchronize with the
-/// GPU spinning (hang-0749-gdb.txt).  A refusal that ends only its request is answered AFTER the
+/// GPU spinning (scratch/hang-0749-gdb.txt, the gdb dump of every thread).  A refusal that ends
+/// only its request is answered AFTER the
 /// drain / cancel of what the refused read queued; a failure that ends the engine is answered with
 /// the ERR and left to the server's restart.  The generate.cpp refusal paths drain exactly where
 /// this says true (read_backing_test pins it).
