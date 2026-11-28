@@ -183,9 +183,9 @@
     "decode_tok_s": null,
     "tokens_read": 0,
     "tokens_written": 0,
-    "state": "queued",
+    "state": "waiting",
     "turn": {
-     "state": "queued",
+     "state": "waiting",
      "phase": null,
      "prompt_tokens": 90112,
      "prompt_read": null,
@@ -1691,7 +1691,7 @@
  "time": 1795824000.0,
  "reload": null,
  "storage": {
-  "path": "/home/ken/models/glm-5.3-flash",
+  "path": "/models/glm-5.3-flash",
   "free": 512000000000,
   "total": 2000000000000
  },
