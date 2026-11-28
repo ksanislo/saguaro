@@ -18157,18 +18157,33 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the K/V staging reaches as far as the held reads go (SAGUARO_READ_YIELD: a read set up later that goes
             // further yields the run, and the next one lends for it); without held reads to go on, the whole context
             int64_t run_reach = cy_on ? 1 : 0;
-            const AdmJob* run_far = nullptr;   // P124q: the held read that reaches furthest
-            for (const auto& j : cy_held)
-                if (run_reach > 0) {
-                    if (run_far == nullptr || j->n > run_far->n) run_far = j.get();
-                    run_reach = std::max(run_reach, j->n);
-                }
-            // P124q: the loan is sized from the furthest held read's conversation: every admitted slot was backed for
-            // its whole prompt by its fit, so the furthest one's need is the one to lay out for (need is monotonic
-            // in the reach once the state is backed past it).  With no held reads the loan is whole-context anyway.
+            // P124q (review finding 4): the loan is sized from the held read whose LOAN NEED is the largest, not
+            // from the one whose prompt reaches furthest.  A read's need is the elastic size of its OWN session
+            // (the number its feeding gate asks it) and monotonic in the reach only WITHIN that session: a slot
+            // grown ahead by its previous turn can need more than a freshly-backed one reaching further, and
+            // sizing from the furthest prompt then starves the hungrier read at every run's gate until the
+            // furthest one ends (bounded - the yield keeps it no deadlock - but a whole run of pieces wasted).
+            // The per-stage need maxima ride the same rule; a read the loan still cannot reach yields the run at
+            // its next piece boundary (SAGUARO_READ_YIELD), as before.  With no held reads it is whole-context.
+            const AdmJob* run_far = nullptr;
             std::vector<const strata::core::SessionState*> run_ses;
-            if (run_far != nullptr)
+            if (run_reach > 0 && !cy_held.empty()) {
+                std::vector<const AdmJob*> run_reads;
+                std::vector<int64_t> run_needs;
+                for (const auto& j : cy_held) {
+                    run_reach = std::max(run_reach, j->n);
+                    run_reads.push_back(j.get());
+                    int64_t need = 0;   // the biggest of this read's per-stage needs (what its gate will ask)
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        const strata::core::SessionState& u = *bslot_ss[k][(size_t) j->r.slot];
+                        need = std::max(need, strata::prefill::Prefill::stage_cells_elastic(
+                                                  u, j->n, strata::core::session_backed_cells(u)));
+                    }
+                    run_needs.push_back(need);
+                }
+                run_far = run_reads[strata::core::run_far_read(run_needs)];
                 for (size_t k = 0; k < bslot_ss.size(); ++k) run_ses.push_back(bslot_ss[k][(size_t) run_far->r.slot].get());
+            }
             const std::vector<const strata::core::SessionState*>* run_rses = run_far != nullptr ? &run_ses : nullptr;
             if (!pf_parts.empty() && !adm_lend_covers(br_lend > 0 ? br_lend : piece, run_reach, run_rses)) {
                 const auto tf = Clock::now();

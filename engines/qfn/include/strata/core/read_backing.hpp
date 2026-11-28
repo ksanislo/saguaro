@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -85,6 +86,22 @@ inline bool read_refusal(const std::string& e) {
 /// not a refusal keeps the fatal meaning it had before.
 inline bool read_failure_fatal(bool refusal, bool device_sick) {
     return device_sick || !refusal;
+}
+
+/// P124q (review finding 4): a run of queued reads lays out ONE shared loan for every held read.  A read's
+/// need is the elastic size of its OWN session - the number its feeding gate will ask it - and that is
+/// monotonic in the reach WITHIN one session, NOT across sessions with different backing: the furthest
+/// prompt is not automatically the hungriest, since a slot grown ahead by its previous turn can need more
+/// than a freshly-backed one reaching further (context 786432: n 65000 backed 70000 needs 201072 > n 65537
+/// backed 65538's 196610).  So the run picks the read with the LARGEST need (`needs`, index 0 on an empty
+/// list): every read whose need the loan reaches feeds; a read still past it yields the run at a piece
+/// boundary for the next lend, bounded and no deadlock - but with the largest need first the common
+/// single-stage case never starves a held read for a whole run, as picking by the largest prompt could.
+inline size_t run_far_read(const std::vector<int64_t>& needs) {
+    size_t far = 0;
+    for (size_t i = 1; i < needs.size(); ++i)
+        if (needs[i] > needs[far]) far = i;
+    return far;
 }
 
 /// P124q step 3 (manager 07:53, the 07:49 hang): must the refusal path leave NO device wait pending
