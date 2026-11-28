@@ -18225,6 +18225,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             for (ConvCheckpoint& c : hsl.checks) ckpt_pool.give(std::move(c));
                         hsl.checks.clear();
                         adm_stop_of[(size_t) hj->r.slot] = nullptr;   // (their BSTOP has nowhere left to land)
+                        bslot_ss[0][(size_t) hj->r.slot]->ple = strata::core::PleRun{};   // (as every read-less release)
                         std::printf("BRE %d lending the prompt path its slots failed: %s\n", hj->r.slot, e.c_str());
                     }
                     std::fflush(stdout);
