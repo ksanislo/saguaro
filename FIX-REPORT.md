@@ -1,89 +1,106 @@
-# FIX-REPORT - P125o review (FIX-FIRST) - the K / V grows on demand, step 2
+# FIX-REPORT - P125u card-test review (FIX-FIRST) - the 262144 start still costs the experts their VRAM
 
-The review (REVIEW-RESULT.md, verdict FIX-FIRST) over `git diff 37c7523ca..HEAD` (the a2 / a3 step) named one
-CRITICAL, one HIGH, one MEDIUM, one LOW, two NITs and one INFO. Every finding but the INFO is fixed here, one
-numbered fix per commit; the nits were cheap and are in too. No kernels were touched - each fix is where the
-review's own fix direction pointed. No GPU was run and none exists on this box (nor Inkling weights), so the
-verification is the plan's host-side tests, `bash -n`, and rebuilds of `saguaro-ik2` for CUDA sm_75 in
-scratch/build-ik2-elastic-2. `serve/qfn_engine.py`, `serve/server.py` and `tools/saguaro/extract_qfn_engine.py`
-appear in no commit of the range, as the manager re-checks.
+The review (REVIEW-RESULT.md, 11-28, mortar RX 9070 XT, logs ref/card-20261128/) says the elastic start is
+announced at `--max-context 262144` (global K / V committed for 32768, "the experts keep the freed 7.0 GiB") yet
+the load still exhausts the card: the drafter is left out 11.73 GiB short and `ExpertCache::init` dies on
+`--cache-gb too small: need at least 547 MiB` - five minutes after the engine started, where 32768 loads in nine
+seconds. Two FIX-FIRSTs and one nit, each fixed in its own commit; one pending tree change was verified and
+committed too. No GPU was touched (none on this box) and no Inkling weights exist here, so the fixes rest on the
+card logs, a code audit of every candidate the review named, the plan's host-side test, and rebuilds of
+`saguaro-ik2` for CUDA sm_75 in the NEW dir `scratch/build-ik2-elastic-3b`. `serve/qfn_engine.py` is untouched -
+no Python changed, so `extract_qfn_engine.py` had nothing to regenerate.
+
+The two card numbers bracket the fault tightly: the shortfall grew 0.21 -> 11.73 GiB between the 32768 and the
+262144 row (the 11.45 GiB `keep` figure says the card was empty when the drafter's fit was measured), and the
+whole difference arrives with the elastic start, since at 32768 (start = ceiling) `g_kv_vmm` never engages and no
+virtual-memory call runs at all.
 
 ## Finding -> fix
 
-1. **CRITICAL - the K / V-write epilog wrapped `% kv_cap` over the committed start step** - **fixed** (e0efdcb7d).
-   The three full-visit `prep_qkv_r_*` groups (the prompt path, the token path, the block / graph windows) now pass
-   the ring the attention already reads by: `kv_cap = 0` - absolute - for a non-sliding visit when `g_kv_vmm`, via
-   `write_kv_cap` / `wcap` locals beside the existing `ring` ones. Sliding layers keep their ring; every plain
-   layout still passes `Ly.kv_cap`, where `pos < kv_cap` made the wrap the identity already - the OFF path
-   unchanged. Past the start step a row now lands at its own position instead of trampling the conversation's
-   early rows while attention read the unwritten absolute rows as zeros, and with fix 2's commits the stretch is
-   mapped before the write. The `--tp` and `--parallel` prep sites are untouched on purpose: the elastic gate
-   excludes those modes, so there `kv_cap` is never a commit and the wrap stays the identity. The a2 comment at the
-   allocation tells the truth now (the reads always passed 0, the epilogs did not), and the report's "the kernels
-   needed nothing / no wrap to rebase" claim is superseded by this fix and fix 4's note.
-   *The card test's part*: `ask` now prints the reply's first word and the growth read's verdict requires `alpha` -
-   tokens alone were no verdict, and this bug emitted tokens fine. Canned-row runs of the verdict python: answered
-   `alpha` -> PASS, answered `bravo` -> FAIL naming the write epilog, refusal on a growing start -> FAIL as
-   before, refusal on a fallback -> unchanged, `GROW=0` -> unchanged.
+1. **FIX-FIRST 1 (HIGH) - something besides the global layers' K / V still costs the ceiling at the load** -
+   **fixed** (a42977260), **measured** (a0f4ab25d).
+   - **The commit's own objects are the answer the review's first candidate was pointing at.** The committed
+     *bytes* do follow the start step - but `ik2::vmm::Range::commit` (src/ik2/ik2_vmm.hpp) put VRAM behind them
+     **one `cuMemCreate` / `hipMemCreate` per granule**: the load's commit is 16 ranges (8 full visits x K and V)
+     x the commit's granules - ~512 separate physical allocations on a 2 MiB granule, at the exact load step the
+     timing places the stall. On the tested driver each object carries a fee above the bytes it maps (and its
+     minutes): 512 objects x an order-N page rounding is the 11.4 GiB the two rows differ by, and the driver
+     round-trips are the five minutes. Fix: **one allocation per commit call** for the whole committed span, with
+     the maps kept one a granule at increasing offsets into it - a chunk stays a whole, individually unmappable
+     mapping, so `Range::shrink`, a4's give-back, the access grant, the failure unwind (unmap what this call
+     mapped, the earlier commit stands) and every caller are byte-unchanged in behaviour. CUDA and HIP alike, in
+     the same symmetric shape; the commit's later callers (`kv_grow`, one call per request, one chunk span or a
+     few) take the same single-object path, so a grow is no longer hundreds of objects either.
+   - **Every candidate the review named, audited and where it stands:**
+     - *the drafter's context rows* - committed, not ceiling: `ik2::draft::load` is called with `g_kv_commit`
+       (ik2_main.cu's try loop; `context_rows(32768)` = 32768 rows = 128 MiB FP16), and past those rows a
+       request runs undrafted (`ik2_draft.hpp`'s `context_rows` contract, guards at ik2_main.cu:7245 / :11111 /
+       :11518). No change needed.
+     - *anything the try allocates that `destroy()` / `cudaFree(g_taps)` does not give back* - audited clean:
+       every load allocation is tracked into `d->mem` (the `Track` at `load()`'s top), the fold's kept tables
+       (`fold_w` / `fold_q`, `base`, shortlist) sit in their own `Track kept(&d->mem)` scopes and its temporaries
+       are explicitly freed (ik2_draft.cu:844-849, 877, 896-910), `destroy` frees the tracked set, both pinned
+       host buffers and any recorded graphs, and the loop frees `g_taps`. Nothing escapes; no change.
+     - *the prompt-lookup window / room* - the suffix drafter (src/spec/suffix_drafter) is host-side;
+       `g_lookup_room` only reserves from the expert cache's budget on the dynamic offload layout (never taken
+       with the elastic start). Nothing device-side is ctx-sized. No change.
+     - *the sliding / local layers* - `Vi.kv_cap = min(ctx, window + max(chunk, kBlock))`: window-bounded
+       (~2048 rows for this model's 20 sliding layers), identical at both ceilings. No change.
+     - *RoPE / position tables* - none exists: RoPE is computed in-kernel, and every position buffer is
+       block-sized (`W.pos` at T_buf, the drafter's `d->pos` at kBlock). No change.
+     - *per-position logits / scratch* - the logits buffer is rows-fixed (16); `W.kv_tmp` is min(ctx, 32768) and
+         only on the fp8 / q4 layouts. The one genuinely ceiling-sized buffer is `W.lg`, the non-flash
+         attention's logits scratch: `8 x H` floats a position = ~46 MiB at 262144 (the P125e review round
+         already carried it as an INFO). Left ceiling-sized on purpose: attention must scratch any position the
+         announced ceiling can read up to, and the pointer is baked into recorded CUDA graphs, so growing it with
+         the commit means growing the graphs' world too - and 46 MiB neither explains 11.4 GiB nor moves expert
+         placement. The new measurement line says its exact bytes per run.
+   - **The measurement the review asked for** (a0f4ab25d): the load prints `saguaro ik2: load mem <step>: X GiB
+     (free Y of Z)` to stderr after each step - `plan` (the baseline), `dense weights`, `K / V` (extra: the
+     elastic ranges, their committed GiB and the ceiling's reserved address space), `work buffers`, `expert
+     cache` - plus the per-try lines of fix 2. A 32768-vs-262144 rerun now names, in GiB, exactly which step
+     followed the ceiling; a step that prints 0.00 is one the ceiling costs nothing. Lines are the log's (stderr),
+     never the protocol's, and they stand in a load that dies partway - the `--cache-gb too small` die will no
+     longer be the engine's last word.
+   - The bar ("262144 loads with the same expert placement as 32768") cannot be declared met from a box with no
+     card; the fix removes the only load-time cost the two rows were shown to differ by, and the printed lines
+     will show the next card row either meeting the bar or naming what still does not.
 
-2. **HIGH - the `--drafting auto` trial wrote its prompt rows before committing any of them** - **fixed**
-   (5170e0505). `trial()` commits the request's whole span (its prompt plus its generation, clamped to `ctx` like
-   the run) host-side before the first `forward`, so the prompt pass never runs ahead of a commit - no wrapped
-   rows (pre-fix-1) and no unmapped-write fault killing the engine before READY (post-fix-1). VRAM short, the
-   measurement stops there with one NOTE naming how many of the requests it ran; the unfinished request adds no
-   tokens and no seconds. Both side-effects are in the same commit: an empty `out` from `decode_greedy` no longer
-   feeds `made += out.size() - 1` a negative token count (the trial drops the request), and `decode_greedy`
-   clamps its commit to `ctx`, so an oversized `SAGUARO_IK2_DRAFT_TOKENS` cannot set `g_kv_chunks` past the
-   ceiling's chunk count. The commit stays outside every token loop, as the manager's first check demands.
+2. **FIX-FIRST 2 (MEDIUM) - the failing load took ~5 min; make a failed fit fail fast** - **fixed**, two
+   commits: the per-granule allocation loop above (a42977260) is what ran that long between the elastic NOTE
+   (12:51:08.640) and the drafter's NOTE (12:56:23.905) - the load's other steps took ~1.7 s on the 32768 row of
+   the same build; and the drafter try loop (610d11aa2) no longer spends a load: a try whose drafter bytes (the
+   plan's own `draft_room` at the committed context rows) beside the experts' `keep` do not fit the measured free
+   by more than a 64 MiB tolerance is recorded short and skipped - no file read, no fold, no destroy - which is
+   what both of the 262144 row's tries would have done in well under a second. What does run is still decided by
+   the post-load measurement (that is how 32768's 0.21 GiB was right-sized), and the `!g_fast_want` path, which
+   never measures against `keep`, loads as before.
 
-3. **MEDIUM - `unpark` failures failed every request with a false OOM on all cards** - **fixed** (41072c757).
-   `full_rows` and `unpark` now return the kind of result (0 done, -1 the pre-existing failure, 1 the grow failure)
-   instead of a bool. Only the 1 - the stretch of the elastic K / V that would not commit - fails the request with
-   the out-of-memory ERR + DONE it earned. The old falses (the folder file that would not read, the missing
-   snapshot at the join) fall through to the from-scratch re-read the call ignored the result for at
-   37c7523ca:10802: cache empty, request goes on, no misleading message - on every card, including ones where
-   `g_kv_vmm` is false and VRAM cannot be the cause. The feature-OFF path is byte-identical to P125e again.
+3. **NIT - the try loop logs nothing while it tries; one line per attempt (kv8 0/1, bytes short)** - **fixed**
+   (610d11aa2). Each try now prints before and after: `drafter try kv8=0: loading ~X GiB beside the experts' Y
+   GiB, Z GiB free`, then either the skip or `left it out, ... (Y GiB free, S GiB short)` - to stderr, per fix
+   1's logging rule.
 
-4. **LOW - the growable cache depended on freshly mapped pages reading as zero** - **fixed** (593527e06).
-   `kv_grow` memsets each freshly committed span (`[old, chunks_for(n) * chunk_b)`, clamped to the ceiling's chunk
-   count) on the request stream at the commit - one memset a chunk, host-side, never per token, ordered with the
-   request's kernels on `g_s`. `cuMemCreate` / `hipMemCreate` promise no more than `cudaMalloc` does about what a
-   new page reads as, and the load's DEPTH memset stops at the start step; now the zeros the DEPTH test and the
-   tiles' not-yet-written rows read are zeros the engine wrote. The claim was replaced where it lived
-   (ik2_vmm.hpp's header, and the a2 comment already said so via fix 1's edit). The load-time DEPTH memset and the
-   initial commit at the load are unchanged.
+4. **Pending tree change, committed as found** (5b3a95a5f) - `kv_give_back`'s a4 line: always to the log
+   (stderr), stdout keeps the NOTE only where the Monitor reads it (`serve_maya`; `--serve-ik2`'s @-reader gets
+   its lines only). Already in the worktree at this session's start, verified self-consistent (all four call
+   sites pass `serve_maya`, the default keeps the old shape elsewhere), and it is the same logging rule fix 3's
+   lines are written under.
 
-5. **NIT - the drafter-drop comparisons could change non-elastic behavior under rare env knobs** - **fixed**
-   (deadadfc4). All three - `decode_greedy`'s trial hook, the serve request's `spec_rows` factor, the CLI's drop
-   and its printed line - are gated on `g_kv_vmm`: a run can only reach past the drafter's commit-sized rows where
-   this step's growable cache is on, so with the step OFF the `--drafting auto` measurement and the CLI's drafting
-   are exactly P125e's whatever `SAGUARO_IK2_DRAFT_CTX` / `SAGUARO_IK2_DRAFT_TOKENS` hold. (On a VMM-backed card
-   the drop still does its job - the answers were always identical, drafting verifies.)
+## Manager checks
 
-6. **NIT - the `kv cache:` line counts the layout, not the mapped bytes** - **fixed** (3a77926da): a comment at the
-   print says exactly that - `Vi.kv_cap` is the commit while the commit calls round up to whole chunks (10000 ->
-   12288 rows), exact at the default 32768, the card test's 2 % rule covers the slack. The printed number itself
-   is deliberately left: the load-memory comparison the plan asks for ("memory at load stays the same at 32768 and
-   262144") is a comparison of the layout.
-
-7. **INFO - the grow-failure `@END error out_of_memory` field order** - **not changed, nothing to change**: the
-   review raised no defect and offered no fix; the ordering rests on the sibling `context_length` line and the
-   legacy `@END` reader lives outside this repo, so there is nothing here to verify against or act on.
-
-## Tests run (plan-named modules only, one at a time)
-
-- `g++ -std=c++17 -Wall -o scratch/ik2_plan_test_fix tests/ik2_plan_test.cpp && scratch/ik2_plan_test_fix`
-  -> `ik2_plan_test: ok` (45 checks; run before the fixes as a baseline and after every change).
-- `bash -n tools/card_tests/ik2_kv_start.sh` -> clean; the verdict python extracted and exercised on canned rows in
-  both directions (correct word, wrong word, refusals, no growth read) as in finding 1 above.
-- `ninja -C scratch/build-ik2-elastic-2 saguaro-ik2` after each engine fix -> clean, only the two pre-existing
-  nvcc warnings (`Shards::num`, `g_apu`); the tree was verified current at the review's HEAD before the first
-  change. No GPU run anywhere - the card script still needs Ken's cards for the end-to-end growth read, which now
-  judges the answer, not the token count.
-
-## Commits
-
-e0efdcb7d fix 1 (CRITICAL, engine + card test), 5170e0505 fix 2 (HIGH), 41072c757 fix 3 (MEDIUM),
-593527e06 fix 4 (LOW, ik2_main.cu + ik2_vmm.hpp), deadadfc4 nit 5, 3a77926da nit 6, and this report.
-
-Force-added: FIX-REPORT.md sits in the main checkout's info/exclude, as the reports and the review do.
+- **No GPU was run and none exists here**; nothing was started. `ref/card-20261128/` logs, read-only.
+- **Build**: `cmake -B scratch/build-ik2-elastic-3b` (Release, `CMAKE_CUDA_ARCHITECTURES=75`, CUDA-only; the
+  new dir the review asked for), `--target saguaro-ik2 ik2_plan_test`: exit 0, only the three pre-existing
+  unused-declaration warnings (`g_apu`, `kFaRawQ4`, `Shards::num`).
+- **The plan's module, run one at a time**: `ik2_plan_test` -> `ok` (the high-water and free-chunk-list tests,
+  arithmetic untouched). No other test module is named by PLAN-p125u-ik2-elastic-3.md.
+- **HIP**: the ROCm headers do not exist on this box, so the `ik2_vmm.hpp` HIP branch was syntax-checked against
+  a minimal stub header (maps with the offset argument, the create span) and written signature-identical to the
+  CUDA branch; the CUDA branch compiles under CUDA 13.1 headers directly. `ik2_main.cu` compiles clean for
+  sm_75 by the exact ninja flags of the build dir.
+- **Generated files**: `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and
+  `tools/saguaro/extract_qfn_engine.py` appear in no commit of this round.
+- **Behaviour when the elastic start is NOT taken** (no VMM, every other layout): untouched - `load_mem` lines
+  and try lines print, `Range` is never opened, and the try loop's skip uses the same figure the plan's
+  `room_ok` already gates on.
