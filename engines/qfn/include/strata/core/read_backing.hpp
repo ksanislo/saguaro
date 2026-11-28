@@ -87,4 +87,16 @@ inline bool read_failure_fatal(bool refusal, bool device_sick) {
     return device_sick || !refusal;
 }
 
+/// P124q step 3 (manager 07:53, the 07:49 hang): must the refusal path leave NO device wait pending
+/// before it returns the request's error?  The staging gate refuses the chunk BEFORE launching it,
+/// but the read's earlier chunks are already in flight, and a window queued behind them waits on a
+/// doorbell the refused read never rings - the engine then stands in cuStreamSynchronize with the
+/// GPU spinning (hang-0749-gdb.txt).  A refusal that ends only its request is answered AFTER the
+/// drain / cancel of what the refused read queued; a failure that ends the engine is answered with
+/// the ERR and left to the server's restart.  The generate.cpp refusal paths drain exactly where
+/// this says true (read_backing_test pins it).
+inline bool refusal_leaves_no_wait(bool refusal, bool device_sick) {
+    return !read_failure_fatal(refusal, device_sick);
+}
+
 }  // namespace strata::core

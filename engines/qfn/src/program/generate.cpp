@@ -17740,14 +17740,30 @@ vs.d_skip_usage = gs.d_skip_usage;
                     return AdmEnd::done;
                 }
                 std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, read_err.c_str());
-                std::printf("BRE %d %s\n", b, read_err.c_str());
                 // P124q (mangonel, 11-28): a read the staging / backing gate REFUSED (163840 cells held, 165888
-                // reached) fails THIS request - the BRE above is the server's request error (engine_refusal) - and
+                // reached) fails THIS request - the BRE below is the server's request error (engine_refusal) - and
                 // the engine keeps its next line.  A poisoned CUDA context ends the engine whatever the words, and
                 // a failure that is not a refusal keeps the fatal meaning it had.  (No ERR on the survivable
                 // paths: a stray ERR line would be read as the NEXT control-lines request's own answer.)
-                if (strata::core::read_failure_fatal(strata::core::read_refusal(read_err),
-                                                     cudaPeekAtLastError() != cudaSuccess)) {
+                const bool refusal = strata::core::read_refusal(read_err);
+                const bool sick = cudaPeekAtLastError() != cudaSuccess;
+                // P124q step 3 (manager 07:53, the 07:49 hang): the refused read leaves NO device wait pending
+                // before its request's error goes back.  The gate refuses the chunk BEFORE launching it, but this
+                // read's earlier chunks stand in flight on the stages' streams, and a window queued behind them
+                // waits on a doorbell the refused read never rings (the main thread then sits in
+                // cuStreamSynchronize with GPU0 at 100 % - hang-0749-gdb.txt).  The pump serves the doorbells the
+                // in-flight work waits on: drain the pipeline, then sync the stages' streams before the BRE; a
+                // drain or a sync that fails is the device itself.
+                if (strata::core::refusal_leaves_no_wait(refusal, sick)) {
+                    if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
+                    if (!sync_stages()) {
+                        std::printf("ERR a device sync after the refused read failed\n");
+                        std::fflush(stdout);
+                        return AdmEnd::fatal;
+                    }
+                }
+                std::printf("BRE %d %s\n", b, read_err.c_str());
+                if (strata::core::read_failure_fatal(refusal, sick)) {
                     std::printf("ERR %s\n", read_err.c_str());
                     std::fflush(stdout);
                     return AdmEnd::fatal;
@@ -18459,12 +18475,22 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!j.setup_ok || j.failed.load()) {
                     end_slot();
                     std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, j.err.c_str());
-                    std::printf("BRE %d %s\n", b, j.err.c_str());
                     // P124q (mangonel, 11-28): as in adm_read: a read REFUSED by a coverage gate fails its own
                     // request (the BRE); the run goes on with the other reads.  Only a poisoned context (or a
                     // failure that is not a refusal) ends the engine.
-                    const bool fatal_read = strata::core::read_failure_fatal(strata::core::read_refusal(j.err),
-                                                                             cudaPeekAtLastError() != cudaSuccess);
+                    const bool refusal = strata::core::read_refusal(j.err);
+                    const bool sick = cudaPeekAtLastError() != cudaSuccess;
+                    const bool fatal_read = strata::core::read_failure_fatal(refusal, sick);
+                    // P124q step 3 (manager 07:53, the 07:49 hang): no device wait outlives the refusal.  What this
+                    // read still had QUEUED is already cancelled (`failed` latched, so every piece's should_stop
+                    // says, and the run gets here only with the job's inflight back at 0); what it LAUNCHED still
+                    // stands: the pieces that ran put chunks on the stages' streams, and a window behind them waits
+                    // on a doorbell the refused read never rings.  Drain the pipeline - the pump serves those
+                    // doorbells - before the BRE; a drain that fails is the device itself.  (adm_read adds a stage
+                    // sync on top: its read ran on this thread's own streams, while here other reads' pieces may
+                    // still stand on them.)
+                    if (strata::core::refusal_leaves_no_wait(refusal, sick) && !pipe_drain()) return false;
+                    std::printf("BRE %d %s\n", b, j.err.c_str());
                     if (fatal_read) std::printf("ERR %s\n", j.err.c_str());
                     std::fflush(stdout);
                     return !fatal_read;

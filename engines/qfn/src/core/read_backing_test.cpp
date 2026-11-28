@@ -147,6 +147,23 @@ int main() {
     check(read_failure_fatal(false, false), "P124q: a failure that is not a refusal stays fatal");
     check(read_failure_fatal(false, true), "P124q: a device fault ends the engine");
 
+    // ---- P124q step 3 (manager 07:53, the 07:49 hang): the refusal path must leave no device wait pending -
+    // the generate.cpp refusal sites drain the pipeline (and sync the stages where the read ran on this
+    // thread's streams) EXACTLY where this says true, before the request's error (BRE) goes back: the refused
+    // read's earlier chunks stand in flight and a window behind them waits on a doorbell the read never rings
+    // (main thread in cuStreamSynchronize, GPU0 at 100 %).  A failure that ends the engine leaves the waits to
+    // the server's restart instead of stalling where it stands.
+    check(refusal_leaves_no_wait(read_refusal(live_err), false),
+          "P124q: a refused read on a healthy card drains before it answers the request (no stall)");
+    check(!refusal_leaves_no_wait(read_refusal(live_err), true),
+          "P124q: a poisoned context ends the engine: the pending waits go with the restart, no drain");
+    check(!refusal_leaves_no_wait(false, false), "P124q: a non-refusal failure keeps ERR + exit: nothing to drain");
+    check(!refusal_leaves_no_wait(false, true), "P124q: a device fault ends the engine: nothing to drain");
+    check(refusal_leaves_no_wait(true, true) == !read_failure_fatal(true, true) &&
+              refusal_leaves_no_wait(false, false) == !read_failure_fatal(false, false) &&
+              refusal_leaves_no_wait(false, true) == !read_failure_fatal(false, true),
+          "P124q: the drain is owed exactly where the fate table does not end the engine");
+
     std::printf("read_backing_test: %d checks OK\n", checks);
     return 0;
 }
