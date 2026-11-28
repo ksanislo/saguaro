@@ -142,8 +142,9 @@ struct Range {
         acc = access_list(d);
         return true;
     }
-    // put VRAM behind [mapped, round(bytes)): granule by granule, one access grant for the span; a failure gives
-    // back what this call mapped (the earlier commit stands) and says why
+    // put VRAM behind [mapped, round(bytes)): ONE physical allocation for the span, granule-sized maps with an
+    // offset into it so shrink() can still unmap a chunk at a time; one access grant for the span; a failure
+    // gives back what this call mapped (the earlier commit stands) and says why
     bool commit(size_t bytes, std::string& err) {
         const Api& v = api();
         if (bytes >= cap) bytes = cap;
@@ -157,23 +158,28 @@ struct Range {
         const CUmemAllocationProp p = prop_of(cd);
         const size_t from = mapped;
         bool ok = true;
-        while (mapped < bytes) {
-            CUmemGenericAllocationHandle h{};
-            const CUresult r = v.create(&h, gran, &p, 0);
-            if (r != CUDA_SUCCESS) {
-                err = r == CUDA_ERROR_OUT_OF_MEMORY ? "CUDA" + std::to_string(dev) + ": out of device memory"
-                                                    : "cuMemCreate failed (" + std::to_string((int) r) + ")";
-                ok = false;
-                break;
+        // (the card review 11-28: one cuMemCreate / hipMemCreate PER GRANULE made the elastic start's commit
+        //  hundreds of physical allocations - and on the tested driver each object cost its own fee of time
+        //  and of VRAM above the bytes mapped. One allocation for the committed span, the driver told its
+        //  size once; the maps stay one a granule, at increasing offsets into this allocation, because
+        //  shrink() / a4's give-back unmaps whole mappings and must keep returning chunks one at a time)
+        CUmemGenericAllocationHandle h{};
+        const CUresult r = v.create(&h, bytes - from, &p, 0);
+        if (r != CUDA_SUCCESS) {
+            err = r == CUDA_ERROR_OUT_OF_MEMORY ? "CUDA" + std::to_string(dev) + ": out of device memory"
+                                                : "cuMemCreate failed (" + std::to_string((int) r) + ")";
+            ok = false;
+        } else {
+            while (mapped < bytes) {
+                const bool m = v.map(base + mapped, gran, mapped - from, h, 0) == CUDA_SUCCESS;
+                if (!m) {
+                    err = "cuMemMap failed";
+                    ok = false;
+                    break;
+                }
+                mapped += gran;
             }
-            const bool m = v.map(base + mapped, gran, 0, h, 0) == CUDA_SUCCESS;
             v.release(h);   // (the mapping holds the memory: unmapping gives it back)
-            if (!m) {
-                err = "cuMemMap failed";
-                ok = false;
-                break;
-            }
-            mapped += gran;
         }
         if (mapped > from && v.access(base + from, mapped - from, acc.data(), acc.size()) != CUDA_SUCCESS) {
             err = "cuMemSetAccess failed";
@@ -251,7 +257,8 @@ struct Range {
         base = (uintptr_t) p;
         return true;
     }
-    // put VRAM behind [mapped, round(bytes)): granule by granule, one access grant for the span; a failure gives
+    // put VRAM behind [mapped, round(bytes)): ONE physical allocation for the span, granule-sized maps with an
+    // offset into it (so shrink() can unmap a chunk at a time), one access grant for the span; a failure gives
     // back what this call mapped (the earlier commit stands) and says why.  The elastic K / V is one GPU's
     // (--parallel, --tp and two GPUs keep their own layouts), so the grant is that device's alone.
     bool commit(size_t bytes, std::string& err) {
@@ -265,21 +272,26 @@ struct Range {
         a.flags = hipMemAccessFlagsProtReadWrite;
         const size_t from = mapped;
         bool ok = true;
-        while (mapped < bytes) {
-            hipMemGenericAllocationHandle_t h = 0;
-            if (hipMemCreate(&h, gran, &p, 0) != hipSuccess) {
-                err = "HIP" + std::to_string(dev) + ": out of device memory (hipMemCreate)";
-                ok = false;
-                break;
+        // (the card review 11-28: one hipMemCreate PER GRANULE made the elastic start's commit hundreds of
+        //  physical allocations on this driver - the 262144 row spent its five minutes and its free VRAM on
+        //  them (ref/card-20261128). One allocation for the committed span; the maps stay one a granule, at
+        //  increasing offsets into it, because unmap removes a whole mapping and shrink() / a4's give-back
+        //  must keep returning chunks one at a time. The maps and the grant are unchanged otherwise)
+        hipMemGenericAllocationHandle_t h = 0;
+        if (hipMemCreate(&h, bytes - from, &p, 0) != hipSuccess) {
+            err = "HIP" + std::to_string(dev) + ": out of device memory (hipMemCreate)";
+            ok = false;
+        } else {
+            while (mapped < bytes) {
+                const bool m = hipMemMap((hipDeviceptr_t) (base + mapped), gran, mapped - from, h, 0) == hipSuccess;
+                if (!m) {
+                    err = "hipMemMap failed";
+                    ok = false;
+                    break;
+                }
+                mapped += gran;
             }
-            const bool m = hipMemMap((hipDeviceptr_t) (base + mapped), gran, 0, h, 0) == hipSuccess;
             hipMemRelease(h);   // (the mapping holds the memory: unmapping gives it back)
-            if (!m) {
-                err = "hipMemMap failed";
-                ok = false;
-                break;
-            }
-            mapped += gran;
         }
         if (mapped > from && hipMemSetAccess((hipDeviceptr_t) (base + from), mapped - from, &a, 1) != hipSuccess) {
             err = "hipMemSetAccess failed";
