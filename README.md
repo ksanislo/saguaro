@@ -322,6 +322,10 @@ the slowest while the caches fill with what you use.
 - **From another device:** `./saguaro.sh --setup --host 0.0.0.0 --api-key <secret>`. Always set a key.
 - **Tuning:** `./saguaro.sh --calibrate` tunes the engine to your hardware in 10-15 minutes. Every setting:
   [docs/SETTINGS.md](docs/SETTINGS.md).
+- **From the terminal:** `./saguaro.sh monitor` shows the live monitor as a refreshing btop-style terminal view -
+  rates, conversations and their priority, the places, RAM / VRAM, the GPUs and the savings line - from the
+  server's own `/metrics`; it never wakes an unloaded model (behind llama-swap it says "not loaded" until the
+  model is back). `--plain` for a vintage terminal, `--key FILE` when the server asks for a key.
 - <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>**Each model's own options** - GLM-5.3-Flash's several requests at once (`--parallel`), long contexts and DFlash2
   drafter; DeepSeek's kept conversations, expert loading and Engram read-ahead; MiniMax's thinking levels:
   [docs/MODELS.md](docs/MODELS.md).

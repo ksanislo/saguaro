@@ -19,6 +19,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.4 (pre)
+
+- **CLI monitor:** `./saguaro.sh monitor [--url http://127.0.0.1:8080] [--key FILE]` is the web Monitor on a
+  refreshing terminal of its own - the reads / answers with their live rates, the conversations and their
+  priority, the places, RAM and every GPU's VRAM, the expert cache, the GPUs (use, power, heat) and the
+  savings line - all read from the server's own `GET /metrics`, and it NEVER wakes an unloaded model: behind
+  llama-swap it reads its `/running` first and shows "not loaded" until the model is back. A btop look with
+  braille graphs in truecolor / 256 colours, falling back step by step to plain VT100 (`--plain`, `--charset`);
+  standard-library Python, nothing to build.
+
 ### Saguaro 1.2.3 (2026-11-26)
 
 Based on Project Maya v1.1.78. A fix release: update now if you run Saguaro on Python 3.12 (Ubuntu 24.04's).
