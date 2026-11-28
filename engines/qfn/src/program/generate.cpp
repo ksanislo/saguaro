@@ -123,6 +123,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/vlen_pause.hpp"
 #include "strata/program/vlen_preempt.hpp"
 #include "strata/program/fast_lane.hpp"
+#include "strata/program/admit_reuse.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
@@ -14841,7 +14842,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // budget is short, idle slots give their memory back and drop the conversations they keep (parked reads last)
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)
         std::function<void(int, const char*)> slot_drop_save;   // --session-dir: a kept conversation saved before it is dropped
-        auto slot_admit_fit = [&](int b, int64_t upto, std::string& e) -> bool {
+        auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -14856,7 +14857,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (const auto& v : bslot_ss)
                         big = big || v[(size_t) j]->slot_cells > 1 ||
                               strata::core::session_host_backed_cells(*v[(size_t) j]) > ehost_step;
-                    if (j == b || j == admit_slot || sj.active || sj.reading || sj.partial != (pass == 1) || !big) continue;
+                    // P125v: `keep` is the idle slot this admission's prompt continues from: room for the new slot
+                    // must not be made by dropping the conversation the read is about to copy from it
+                    if (j == b || j == admit_slot || j == keep || sj.active || sj.reading ||
+                        sj.partial != (pass == 1) || !big) continue;
                     if (slot_drop_save) slot_drop_save(j, "it gives its memory to another slot");
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
                         strata::core::SessionState& u = *bslot_ss[k][(size_t) j];
@@ -15035,6 +15039,54 @@ vs.d_skip_usage = gs.d_skip_usage;
                     strata::core::device_sync() != cudaSuccess)
                     return false;
                 mtp.set_prompt_len(upto);
+            }
+            return true;
+        };
+        // P125v: one idle slot's state -> another idle slot's.  A batch admission read beside the decoding slots goes
+        // into the slot the server named, which cannot be moved (the request waits for that slot's lines), so when a
+        // DIFFERENT idle slot holds the start of its prompt the conversation comes over to it instead of being read
+        // again - the admit-beside reading of the `slot_source` copy above (that one brings a slot back to the main
+        // session; this one brings one slot to another).  `at`: the source's checkpoint the prompt continues from -
+        // its running state is restored into the target and only the K/V up to it comes over; null: the source's
+        // whole state to the tokens it holds.  The source keeps everything it had (its own next turn resumes in
+        // place), and the drafter's K/V follows the cells (rows below the copy point are verified either way, so
+        // leaving them stale would only cost draft acceptances).  The caller fitted the target for its prompt first:
+        // the copies refuse a destination that is not backed for `upto`.
+        auto copy_slot_into = [&](int from, int to, const ConvCheckpoint* at, std::string& e) -> bool {
+            const std::vector<int32_t>& src_ids = bs[(size_t) from].ids;
+            const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) src_ids.size();
+            if (upto < 1) { e = "the slot holds nothing of this prompt"; return false; }
+            if (at != nullptr && at->stage_parts.size() != stages.size()) {
+                e = "a checkpoint without its stage parts";
+                return false;
+            }
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& src = *bslot_ss[k][(size_t) from];
+                strata::core::SessionState& dst = *bslot_ss[k][(size_t) to];
+                const strata::core::OnDevice on_k(eslot_dev(k));
+                if (strata::core::device_sync() != cudaSuccess) { e = "batch slot copy: device sync failed"; return false; }
+                if (at != nullptr) {
+                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], dst, g, e))
+                        return false;
+                } else if (!strata::core::conversation_checkpoint_copy(src, dst, src_ids, g, e)) return false;
+                for (int64_t j = 0; j < src.qsa_alloc; ++j)
+                    if (!strata::core::conversation_kv_copy(src.qsa_states[src.qsa_ord0 + j],
+                                                            dst.qsa_states[dst.qsa_ord0 + j], g, upto, true, e))
+                        return false;
+                if (strata::core::device_sync() != cudaSuccess) { e = "batch slot copy: device sync failed"; return false; }
+            }
+            if (batch_mtp) {   // both slot drafters sit on the drafter's device (the last stage's with a split)
+                const strata::core::OnDevice on_d(slot_mtp[(size_t) from]->device());
+                strata::core::ConversationKv image;
+                if (strata::core::device_sync() != cudaSuccess) { e = "batch slot copy: device sync failed"; return false; }
+                if (!slot_mtp[(size_t) from]->idle(e) || !slot_mtp[(size_t) to]->idle(e) ||
+                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) from]->kv_state(), draft_geometry,
+                                                        upto, false, e) ||
+                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) to]->kv_state(), draft_geometry,
+                                                           upto, false, e) ||
+                    strata::core::device_sync() != cudaSuccess)
+                    return false;
+                slot_mtp[(size_t) to]->set_prompt_len(upto);
             }
             return true;
         };
@@ -17108,6 +17160,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             AdmReq r;
             int64_t n = 0, resume = 0, at = 0, turn_at = -1;
             const ConvCheckpoint* ck = nullptr;   // the slot's checkpoint to restore before the first read
+            // P125v: the start of its prompt came from ANOTHER idle slot, copied into this one at the set-up
+            // (admit_reuse.hpp): where it came from (what the admitted line says) and that this slot's file starts
+            // over (what its own session file holds is the conversation it kept before)
+            std::string src_note;
+            bool src_copy = false;
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
             bool yarn_mv = false;                 //   reached from plain at `resume` (moved at the set-up)
             bool started = false, have_ck = false;
@@ -17296,6 +17353,36 @@ vs.d_skip_usage = gs.d_skip_usage;
             return false;
         };
         std::function<bool()> adm_quiet;   // SAGUARO_SLOT_ADMIT_MULTI: until no queued read is in flight
+        // P125v: the request path's `slot_source` search (generate.cpp's own: every idle slot's conversation and its
+        // checkpoints), as the decision of admit_reuse.hpp - which OTHER slot holds the deepest start of this prompt.
+        // `req` is never a candidate: what it holds is already its read's `resume`.  The guards are the request
+        // path's: text only (a picture conversation's cells sit at other positions than their index), a kept state
+        // (#879: not one that ran when the poison dropped), read with this control vector, and never a slot that is
+        // decoding, being read, or holding a read that gave way there (that one goes on in place).
+        auto adm_deepest_slot = [&](const std::vector<int64_t>& ids, bool images, bool yarn_plain, int req) {
+            std::vector<strata::program::admit_reuse::Slot> vs;
+            vs.reserve(bs.size());
+            for (size_t i = 0; i < bs.size(); ++i) {
+                const BSlot& s = bs[i];
+                strata::program::admit_reuse::Slot v;
+                v.slot = (int) i;
+                v.usable = o.prompt_cache > 0 && !nan_flush && (int) i != req && s.cached && !s.active &&
+                           !s.reading && !s.partial && !s.tainted && !s.img && s.cvec == cvec_cached &&
+                           !adm_queued[i] && !adm_paused[i];
+                v.ids = &s.ids;
+                if (v.usable)
+                    for (const ConvCheckpoint& c : s.checks) {
+                        strata::program::admit_reuse::Checkpoint k;
+                        k.ids = &c.ids;
+                        k.images = !c.imgs.empty();
+                        k.complete = c.stage_parts.size() == stages.size();
+                        k.rope_level = c.rope_level;
+                        v.checks.push_back(k);
+                    }
+                vs.push_back(std::move(v));
+            }
+            return strata::program::admit_reuse::pick(ids, images, yarn_plain, vs, req);
+        };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
             const int b = j.r.slot;
@@ -17331,6 +17418,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::snprintf(nb, sizeof nb, "%s%s %.0f ms", j.notes.empty() ? "" : ", ", what, ms);
                 j.notes += nb;
             };
+            // P125v: which OTHER slot holds the deepest start of this prompt (adm_deepest_slot, admit_reuse.hpp)
+            const bool yarn_adm = yarn_rows && n <= yarn_thr;   // SAGUARO_YARN_ELASTIC: it stays at plain RoPE
+            auto adm_source = [&](int req) { return adm_deepest_slot(j.r.ids, j.r.img, yarn_adm, req); };
             if (sdir) {
                 const auto t_sd = Clock::now();
                 struct NoteAt { std::function<void()> f; ~NoteAt() { f(); } } sd_note{[&] { note("its old conversation saved", t_sd); }};
@@ -17345,6 +17435,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // SAGUARO_ELASTIC_SLOTS: the slot backed for the whole prompt before the read writes it; when the budget is short,
             // everything drains and the old admission's fit runs (it starts the slot over: only its checkpoints resume)
             bool fresh = false;
+            // P125v: decided BEFORE the room is made, because making it is one of the ways an idle slot loses the
+            // conversation it kept (slot_admit_fit hands the next slot its memory and clears it) - the source is
+            // looked for again after the fit, but the fit itself is told to keep this one
+            const int adm_keep = adm_source(b).slot;
             {   // (the note covers this block only)
             const auto t_fit = Clock::now();
             struct FitNote { std::function<void()> f; ~FitNote() { f(); } } fit_note{[&] { note("room made for the slot (queued reads waited for, groups drained)", t_fit); }};
@@ -17356,7 +17450,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!pipe_drain()) return AdmEnd::fatal;
                     // SAGUARO_ELASTIC_IDLE: with the cards quiet the expert caches give room and the slot keeps what it holds
                     if (!(eidle_on && slot_fit(b, n + 1, false, all_quiet) == 0)) {
-                        if (!slot_admit_fit(b, n, fe)) {
+                        if (!slot_admit_fit(b, n, fe, adm_keep)) {
                             sl.cached = false;
                             return refuse(fe.c_str());
                         }
@@ -17370,7 +17464,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached) {
                 if (sl.cached && !fresh && pre(sl.ids)) j.resume = (int64_t) sl.ids.size();
                 // (SAGUARO_YARN_ELASTIC: one that stays plain skips a YaRN checkpoint below the slot's deepest)
-                const bool plain = yarn_rows && n <= yarn_thr;
+                const bool plain = yarn_adm;
                 size_t deepest = 0;
                 for (const ConvCheckpoint& c : sl.checks) deepest = std::max(deepest, c.ids.size());
                 for (const ConvCheckpoint& c : sl.checks)
@@ -17379,6 +17473,40 @@ vs.d_skip_usage = gs.d_skip_usage;
                         j.resume = (int64_t) c.ids.size();
                         j.ck = &c;
                     }
+            }
+            // P125v: this prompt starts deepest in ANOTHER idle slot - the state the solo path would have gone on from
+            // (`slot_source` and `copy_from_slot`, which brought a slot back to the main session).  The server chose
+            // this slot and the engine cannot move the admission, so the state comes over to it here and the read
+            // starts where the solo path's would; the source keeps its conversation and its checkpoints for its own
+            // next turn.  A copy that fails is no loss: the read starts where this slot stands, as before.
+            if (o.prompt_cache > 0 && !nan_flush && !j.r.img) {
+                auto src = adm_source(b);
+                if (src.slot >= 0 && src.slot != b && src.tokens > j.resume) {
+                    const std::vector<ConvCheckpoint>& sc = bs[(size_t) src.slot].checks;
+                    const int64_t want = src.tokens;   // (what the lines say was there, before the checks went)
+                    const ConvCheckpoint* ck = nullptr;
+                    if (src.checkpoint != SIZE_MAX && src.checkpoint < sc.size()) ck = &sc[src.checkpoint];
+                    else if (src.checkpoint != SIZE_MAX) src.tokens = 0;   // (its checkpoints went: nothing to take)
+                    std::string ce;
+                    const auto t_cp = Clock::now();
+                    if (src.tokens > 0 && copy_slot_into(src.slot, b, ck, ce)) {
+                        j.resume = src.tokens;
+                        j.ck = nullptr;   // (its running state came with the copy, as its RoPE level)
+                        j.src_copy = true;
+                        j.src_note = ck == nullptr ? "idle slot " + std::to_string(src.slot)
+                                                   : "idle slot " + std::to_string(src.slot) + "'s checkpoint";
+                        std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens of this conversation from idle "
+                                             "slot %d (%s) in %.1f ms\n", b, (long long) src.tokens, src.slot,
+                                             ck == nullptr ? "all it holds" : "its checkpoint",
+                                             std::chrono::duration<double, std::milli>(Clock::now() - t_cp).count());
+                        std::string nt = "its start copied from idle slot " + std::to_string(src.slot);
+                        note(nt.c_str(), t_cp);
+                    } else {
+                        std::fprintf(stderr, "saguaro batch: slot %d: taking %lld tokens of it from idle slot %d failed "
+                                             "(%s); its prompt reads from %lld\n", b, (long long) want, src.slot,
+                                             ce.c_str(), (long long) j.resume);
+                    }
+                }
             }
             j.at = j.resume;
             if (yarn_rows) {   // the level it reads on at (a move runs at the set-up, with the slot's state restored)
@@ -17772,7 +17900,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return AdmEnd::paused;
             }
             std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.grid_ck);   // SAGUARO_SLOT_GRID
-            if (j.yarn_mv || j.resume <= 0) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+            // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
+            if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
             else turn_slot[(size_t) b].begin(j.resume);
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -17900,6 +18029,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if ((int64_t) c.ids.size() > resume) return false;   // (a turn checkpoint to restore: the queued way)
                 }
             }
+            // P125v: another idle slot holds more of this prompt than the slot itself does: the queued way, which
+            // copies it over into this slot before its read (the lane reads straight through the windows from what
+            // this slot holds and would read those tokens again).
+            if (adm_deepest_slot(r.ids, false, yarn_rows && n <= yarn_thr, b).tokens > resume) return false;
             if (!strata::program::fast_lane::eligible_len(n, resume, fast_lane_max)) {
                 // context-aware fast-lane limit (read-stall fallback): past SAGUARO_FAST_LANE_MAX, this read still
                 // goes by lane while its rows on the lane's measured row cost stay under the prompt path's measured
@@ -18487,7 +18620,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.gparts.clear();
                 j.gpart_ok.clear();
                 std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, grid_new);
-                if (j.yarn_mv || j.resume <= 0) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+                // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
+                if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
                 else turn_slot[(size_t) b].begin(j.resume);
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
