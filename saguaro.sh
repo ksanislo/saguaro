@@ -3,6 +3,20 @@
 # model, builds the pack and starts the dashboard; later runs just start it.  ./saguaro.sh --help lists the options.
 # Nothing is installed system-wide: a missing Python is reported with the command that installs it.
 cd "$(dirname "$0")" || exit 1
+# ./saguaro.sh monitor [--url URL] [--key FILE]: the terminal monitor of a running Saguaro (tools/monitor.py).
+# Plain standard-library Python 3, nothing to build or install - the private .venv's Python when there is one,
+# otherwise any python3 on the PATH; the monitor asks the server's own /metrics (and llama-swap's /running) only
+if [ "${1:-}" = monitor ]; then
+  shift
+  for c in .venv/bin/python python3 python; do
+    # (bare `python` can be Python 2: only take it when it says 3 - else it dies with a SyntaxError, not the hint)
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' 2>/dev/null; then
+      exec "$c" tools/monitor.py "$@"
+    fi
+  done
+  echo "monitor needs Python 3: install it, e.g. sudo apt-get install -y python3"
+  exit 1
+fi
 # Python 3.10+ that can make a venv WITH pip: Debian/Ubuntu ship `venv` without `ensurepip` (that is the separate
 # python3-venv package), and a venv made without it has no pip
 ok_py() { "$1" -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }
