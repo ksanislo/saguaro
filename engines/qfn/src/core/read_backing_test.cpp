@@ -93,6 +93,99 @@ int main() {
     while (q < N) { q = read_piece_end(N, healthy_back, 786432); ++pieces; }
     check(pieces == 1 && q == N, "the card's healthy read stays the single run it was");
 
+    // ---- P124q (mangonel, 11-28): a growing agent chat's NEXT turn on a batch slot.  The loan was laid out while the
+    // conversation was backed for less (the elastic sizing: backed + one step); the next turn's admission backs the
+    // slot for the whole prompt (its fit) and reads past the stale loan.  The coverage decision is asked of the
+    // conversation being READ - a loan that no longer covers is laid out again before the read, never refused.
+    const int64_t CTX = 786432;                                     // the live card's context
+    const int64_t first_loan = stage_cells_elastic(30000, 32768, CTX);
+    check(first_loan == 163840, "P124q: the first loan: backed 32768 + the step - the 163840 of the live refusal");
+    const int64_t turn_backed = 176128, turn_reach = 165888;        // the next turn, the live numbers
+    check(turn_reach <= turn_backed, "P124q: the admission's fit backed the slot past the chunk this read reaches");
+    check(stage_loan_covers(first_loan, stage_cells_elastic(turn_reach, 0, CTX), CTX),
+          "P124q: the defect's shape: asked of another, idle conversation (backed 0) the stale loan looked covered");
+    check(!stage_loan_covers(first_loan, stage_cells_elastic(turn_reach, turn_backed, CTX), CTX),
+          "P124q: asked of the conversation being read it is NOT covered: the loan is laid out again, never refused");
+    const int64_t regrown = stage_cells_elastic(turn_reach, turn_backed, CTX);
+    check(regrown == 262144 && std::min(regrown, turn_backed) >= turn_reach &&
+              stage_loan_covers(regrown, stage_cells_elastic(turn_reach, turn_backed, CTX), CTX),
+          "P124q: the regrown loan - staging AND backing hold the chunk that reached 165888");
+    // the second live refusal (slot 0, 06:35): 196608 held, 202050 reached - a conversation backed for 65536 first
+    check(stage_cells_elastic(30000, 65536, CTX) == 196608, "P124q: the second live loan, backed for 65536 cells");
+    check(!stage_loan_covers(196608, stage_cells_elastic(202050, 202051, CTX), CTX),
+          "P124q: its stale loan does not cover the 202050-cell turn either: it regrows before the read");
+    const int64_t regrown2 = stage_cells_elastic(202050, 202051, CTX);
+    check(std::min(regrown2, (int64_t) 202051) >= 202050 &&
+              stage_loan_covers(regrown2, stage_cells_elastic(202050, 202051, CTX), CTX),
+          "P124q: regrown, the staging and the backing hold the chunk to 202050");
+    for (int64_t turn = 100000; turn < CTX; turn += 32768) {   // any continued conversation, any turn
+        const int64_t bk = turn + 1;                            // the slot backed for its whole prompt by its fit
+        const int64_t loan = stage_cells_elastic(turn, bk, CTX);
+        check(stage_loan_covers(loan, stage_cells_elastic(turn, bk, CTX), CTX) && std::min(loan, bk) >= turn,
+              "P124q: a loan laid out for a backed-ahead read always covers it: prefill never refuses the chunk");
+    }
+
+    // ---- P124q defect 2 (mangonel, 11-28): a refusal that still gets through ends THAT request, not the engine
+    // (the live engine printed ERR <refusal> and exited 1; the server saw "the engine had stopped").
+    check(read_refusal("prefill: the K/V staging and the backed context hold 163840 cells, the chunk reaches "
+                       "165888 (its loan was laid out for a shorter read)"),
+          "P124q: the live card's refusal line is a refusal");
+    check(read_refusal("prefill: the K/V staging ends at cell 196608, the read reaches 202050 (out of memory: the "
+                       "slots it can lend stay shorter than the read)"),
+          "P124q: the read loop's matching refusal is one too");
+    check(read_refusal("the read reaches past the cells this conversation can back (out of memory)"),
+          "P124q: and the backing's refusal");
+    check(!read_refusal("prefill: the PLE rows' upload failed: out of memory"),
+          "P124q: a failed upload is not a refusal: it keeps its old fatal meaning");
+    check(!read_refusal("prefill: an illegal memory access was encountered"), "P124q: a device fault is not a refusal");
+    const std::string live_err = "prefill: the K/V staging and the backed context hold 196608 cells, the chunk "
+                                 "reaches 202050 (its loan was laid out for a shorter read)";
+    check(!read_failure_fatal(read_refusal(live_err), false),
+          "P124q: a refused read on a healthy card fails its request and the engine goes on (no exit code 1)");
+    check(read_failure_fatal(read_refusal(live_err), true),
+          "P124q: a poisoned CUDA context still ends the engine, refusal words or not");
+    check(read_failure_fatal(false, false), "P124q: a failure that is not a refusal stays fatal");
+    check(read_failure_fatal(false, true), "P124q: a device fault ends the engine");
+
+    // ---- P124q step 3 (manager 07:53, the 07:49 hang): the refusal path must leave no device wait pending -
+    // the generate.cpp refusal sites drain the pipeline (and sync the stages where the read ran on this
+    // thread's streams) EXACTLY where this says true, before the request's error (BRE) goes back: the refused
+    // read's earlier chunks stand in flight and a window behind them waits on a doorbell the read never rings
+    // (main thread in cuStreamSynchronize, GPU0 at 100 %).  A failure that ends the engine leaves the waits to
+    // the server's restart instead of stalling where it stands.
+    check(refusal_leaves_no_wait(read_refusal(live_err), false),
+          "P124q: a refused read on a healthy card drains before it answers the request (no stall)");
+    check(!refusal_leaves_no_wait(read_refusal(live_err), true),
+          "P124q: a poisoned context ends the engine: the pending waits go with the restart, no drain");
+    check(!refusal_leaves_no_wait(false, false), "P124q: a non-refusal failure keeps ERR + exit: nothing to drain");
+    check(!refusal_leaves_no_wait(false, true), "P124q: a device fault ends the engine: nothing to drain");
+    check(refusal_leaves_no_wait(true, true) == !read_failure_fatal(true, true) &&
+              refusal_leaves_no_wait(false, false) == !read_failure_fatal(false, false) &&
+              refusal_leaves_no_wait(false, true) == !read_failure_fatal(false, true),
+          "P124q: the drain is owed exactly where the fate table does not end the engine");
+    // the failed LEND is the refusal of the reads that needed the loan (generate.cpp's two lend sites): the
+    // pair with refusal=true - a loan that could not be laid out fails those requests (BRE), the engine stays.
+    check(!read_failure_fatal(true, false), "P124q: a lend that cannot lay the loan out fails its reads on a healthy card");
+    check(read_failure_fatal(true, true), "P124q: a poisoned context ends the engine from the lend site too");
+
+    // ---- P124q (review finding 4): the run's ONE loan is sized from the held read with the largest NEED.  The
+    // review's counterexample at the live context: slot A grown ahead by its previous turn (n 65000, backed
+    // 70000) needs 201072; slot B freshly backed and reaching FURTHER (n 65537, backed 65538) needs only
+    // 196610 - sizing from the furthest prompt (the old run_far) lays out B's 196610 and A's gate fails every
+    // run until B ends; sizing from the largest need covers both.
+    const int64_t needA = stage_cells_elastic(65000, 70000, CTX), needB = stage_cells_elastic(65537, 65538, CTX);
+    check(needA == 201072 && needB == 196610 && needA > needB,
+          "P124q: the review's numbers: the grown-ahead slot needs MORE than the furthest, freshly-backed one");
+    check(run_far_read({needA, needB}) == 0, "P124q: run_far_read picks the largest need, not the first or the largest n");
+    check(run_far_read({needB, needA}) == 1 && run_far_read({needA}) == 0 && run_far_read({needA, needA}) == 0,
+          "P124q: the pick is by need wherever it sits (single read, and ties keep the first)");
+    const int64_t loan_for_B = stage_cells_elastic(65537, 65538, CTX);   // the old sizing (the furthest read's session)
+    check(!stage_loan_covers(loan_for_B, needA, CTX),
+          "P124q: the old furthest-read loan does NOT cover the hungrier read: its gate fails every run");
+    const int64_t loan_for_A = stage_cells_elastic(65537, 70000, CTX);   // the new sizing: A's state, the run's reach
+    check(stage_loan_covers(loan_for_A, needA, CTX) && stage_loan_covers(loan_for_A, needB, CTX) && loan_for_A == needA,
+          "P124q: sized from the largest need the one loan covers every held read's gate - nobody starves");
+
     std::printf("read_backing_test: %d checks OK\n", checks);
     return 0;
 }
