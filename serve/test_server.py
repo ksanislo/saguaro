@@ -1111,10 +1111,15 @@ class EngineDeath(unittest.TestCase):
             self.assertIn("stopped unexpectedly", text)
             self.assertTrue(text.rstrip().endswith("data: [DONE]"))
             self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
-            code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
+            import contextlib
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
             self.assertEqual(eng.restarts, 1)
             self.assertEqual(json.loads(text)["usage"]["completion_tokens"], 50)
+            self.assertIn("the engine had stopped (exit code not reported yet: it is still ending)", out.getvalue())
+            self.assertNotIn("exit code None", out.getvalue())
         finally:
             httpd.shutdown()
             httpd.server_close()

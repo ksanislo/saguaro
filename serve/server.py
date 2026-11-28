@@ -3693,7 +3693,8 @@ class Service:
                 print("[saguaro] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                print(f"[saguaro] the engine had stopped (exit code {code}); starting it again "
+                words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
+                print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
