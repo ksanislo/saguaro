@@ -204,8 +204,8 @@ def gpu_name(name):
 def section(title, lines, caps, width):
     """A btop card: the title in the top border, the lines between, every row `width` cells wide."""
     b = caps.box
-    t = f" {title} "
-    out = [b["tl"] + b["h"] + caps.theme.paint(t, "title", bold=True)
+    t = (f" {title} ")[:max(0, width - 3)]          # (a title longer than the card is cut, never wider than it:
+    out = [b["tl"] + b["h"] + caps.theme.paint(t, "title", bold=True)   #  the border keeps its corners + 1)
            + b["h"] * max(0, width - len(t) - 3) + b["tr"]]
     out += [b["v"] + " " + clip(line, width - 4) + " " + b["v"] for line in lines]
     out.append(b["bl"] + b["h"] * (width - 2) + b["br"])
@@ -273,7 +273,8 @@ def render_now(m, caps, width):
             fig = f"waiting - {fmt(c.get('prompt_tokens'))} prompt"
         else:
             fig = f"{fmt(c.get('generated'))} tok" + (f" - {fmt(c['tok_s'], 1)} tok/s" if c.get("tok_s") else "")
-        fig += f" - {ago(c.get('elapsed_s'))}{paused}"
+        e = ago(c.get("elapsed_s"))                          # (no elapsed figure: no dangling " - " either)
+        fig += (f" - {e}" if e else "") + paused
         tone = {"queued": "dim", "reading": "blue", "thinking": "acc", "writing": "acc",
                 "tool": "yellow"}.get(st, "def")
         lines.append(who + " " + caps.theme.paint(f"[{st}{tag}]", tone) + " " + fig)

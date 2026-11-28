@@ -135,6 +135,9 @@ class Renderers(unittest.TestCase):
         for gamut in ("braille", "blocks", "halfblock", "ascii"):
             for line in self.render("256", gamut).splitlines():
                 self.assertLessEqual(len(visible(line)), W, line)
+        for width in (40, 20, 10):                       # (a card narrower than its title: the title is cut -
+            for line in mo.section("a title far too long for this card", ["body"], mo.Caps(), width):
+                self.assertLessEqual(len(visible(line)), width, line)   #  the border never outgrows the card)
 
     def test_now(self):
         out = self.render()
@@ -144,6 +147,12 @@ class Renderers(unittest.TestCase):
         self.assertIn("waits for a higher one", out)                          # (the R122 pause)
         self.assertIn("conversations: 4 (3 active, 1 idle)", out)
         self.assertIn("places: 8 slots x 262,144 - 108,856 / 2,097,152 positions", out)
+        no_t = json.loads(json.dumps(SAMPLE))
+        for c in no_t["live"]["chats"]:
+            c["elapsed_s"] = None                          # (a chat with no elapsed figure yet: no dangling
+        out_t = self.render(m=no_t)                        #  " - " at the end of the row, pause tag or not)
+        self.assertNotIn(" - |", out_t)
+        self.assertIn("waiting - 90,112 prompt (waits for a higher one) |", out_t)
 
     def test_speed(self):
         out = self.render()
