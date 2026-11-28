@@ -16586,18 +16586,26 @@ vs.d_skip_usage = gs.d_skip_usage;
             return o.prefill_head_alias ? o.prefill_chunk
                  : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small) : want_full;
         };
-        // a participant's K/V staging covers reads reaching `reach` cells (0: the whole context; nothing staged: always)
-        auto stage_covers = [&](const PfPart& p, int64_t reach) {
+        // a participant's K/V staging covers reads reaching `reach` cells (0: the whole context; nothing staged: always).
+        // P124q (mangonel, 11-28): `rses` - the session this read RUNS ON: beside the slots the prompt path reads into
+        // the slot's own SessionState, and the loan is sized from what THAT conversation is backed for.  Sizing it from
+        // `p.ses` (the main context, what the part was built with) let a continued conversation's next turn keep a loan
+        // that was laid out while the MAIN session's backing was the one that mattered - and prefill's gate, which
+        // checks the slot's session, refused the chunk (163840 held, 165888 reached) and the engine went with it.
+        auto stage_covers = [&](const PfPart& p, int64_t reach, const strata::core::SessionState* rses = nullptr) {
+            const strata::core::SessionState& ses = rses != nullptr ? *rses : *p.ses;
             const int64_t have = p.sp->stage_cells();
             if (have <= 0) return true;
             // P124e (round 8, manager card): an elastic conversation's loan is sized from what it is BACKED for
             // (a loan whose staging reaches cells that are only addressed, not mapped, is a fault waiting).
-            const int64_t need = strata::prefill::Prefill::stage_cells_elastic(*p.ses, reach,
-                                                                               strata::core::session_backed_cells(*p.ses));
-            return have >= (need > 0 ? need : p.ses->qsa_states[p.ses->qsa_primary()].max_cells);
+            const int64_t need = strata::prefill::Prefill::stage_cells_elastic(ses, reach,
+                                                                               strata::core::session_backed_cells(ses));
+            return strata::core::stage_loan_covers(have, need, ses.qsa_states[ses.qsa_primary()].max_cells);
         };
         // `reach`: the furthest cell the reads on this loan go to (0: any - the K/V staging covers the whole context)
-        auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t reach = 0) -> bool {
+        // `rses` (P124q): the read's session per participant (index = pf_parts index), null entries: the main one
+        auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t reach = 0,
+                        const std::vector<const strata::core::SessionState*>* rses = nullptr) -> bool {
             seg_lend = 0;
             if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
             const auto t_ln = Clock::now();
@@ -16622,17 +16630,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return false;
             }
             bool any = false;
-            for (PfPart& p : pf_parts) {
+            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
+                PfPart& p = pf_parts[ki];
                 if (p.first < 0) continue;
+                // P124q: the session this read runs on (the slot's own state beside the slots), for the sizing below
+                const strata::core::SessionState* rses_k =
+                    rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
                 // P124e (round 8, manager card): the staging is sized from the ELASTIC STATE (backed cells + the
                 // one step the read's grow runs ahead), not from a whole-context reach: what cannot be backed
                 // must not be staged, and a smaller region is a smaller loan (the cache keeps the slots).
                 const int64_t cells = o.prefill_head_alias
                                           ? 0
                                           : strata::prefill::Prefill::stage_cells_elastic(
-                                                *p.ses, reach, strata::core::session_backed_cells(*p.ses));
+                                                rses_k != nullptr ? *rses_k : *p.ses, reach,
+                                                strata::core::session_backed_cells(rses_k != nullptr ? *rses_k
+                                                                                                     : *p.ses));
                 if (!p.lent.empty()) {
-                    if (want <= p.lent_chunk && stage_covers(p, reach)) continue;   // its current loan already covers this
+                    // its current loan already covers this - as judged against the session the read runs on (P124q)
+                    if (want <= p.lent_chunk && stage_covers(p, reach, rses_k)) continue;
                     // ONLY this participant's loan goes back: `refill` would return the other participants'
                     // loans too, and their buffers are still laid out in their caches - marking those slots
                     // resident again would hand the next window a prompt buffer in place of an expert
@@ -16678,7 +16693,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      (long long) need_p, (long long) (p.cache->slots() - p.first));
                     first = (int32_t) (p.cache->slots() - need_p);
                 }
-                if (want_p != p.sp->chunk() || first != p.first_now || (!o.prefill_head_alias && !stage_covers(p, reach))) {
+                if (want_p != p.sp->chunk() || first != p.first_now ||
+                    (!o.prefill_head_alias && !stage_covers(p, reach, rses_k))) {
                     // SAGUARO_DEBUG_SLOT_GUARD: the relaid loan must not reach a slot another part loans on this
                     // cache or a chunk either give-way handed out - the loan's region is the one the round-10
                     // card suspects the give-ways of crossing with (round 10 update 2's lead, from one line).
@@ -17005,16 +17021,26 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         bool share_block = false;   // a run of queued reads (SAGUARO_SLOT_ADMIT_MULTI) is under way
         auto read_share_now = [&] { return rt_share && !share_block && !batch_on() && !pipe_inflight(); };
-        auto adm_lend_covers = [&](int64_t tokens, int64_t reach = 0) {
+        // `rses` (P124q): the read's session per participant - beside the slots, the slot's own states; the coverage
+        // of a growing conversation's next turn is asked of the conversation it reads, not of the main context
+        auto adm_lend_covers = [&](int64_t tokens, int64_t reach = 0,
+                                   const std::vector<const strata::core::SessionState*>* rses = nullptr) {
             const int64_t want = lend_want(tokens);
-            for (const PfPart& p : pf_parts)
-                if (p.first >= 0 && (p.lent.empty() || want > p.lent_chunk || (!o.prefill_head_alias && !stage_covers(p, reach))))
+            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
+                const PfPart& p = pf_parts[ki];
+                const strata::core::SessionState* s = rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
+                if (p.first >= 0 && (p.lent.empty() || want > p.lent_chunk ||
+                                     (!o.prefill_head_alias && !stage_covers(p, reach, s))))
                     return false;
+            }
             return true;
         };
-        auto lent_reaches = [&](int64_t reach) {
-            for (const PfPart& p : pf_parts)
-                if (p.first >= 0 && !o.prefill_head_alias && !stage_covers(p, reach)) return false;
+        auto lent_reaches = [&](int64_t reach, const std::vector<const strata::core::SessionState*>* rses = nullptr) {
+            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
+                const PfPart& p = pf_parts[ki];
+                const strata::core::SessionState* s = rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
+                if (p.first >= 0 && !o.prefill_head_alias && !stage_covers(p, reach, s)) return false;
+            }
             return true;
         };
         auto stage_prefill = [&](size_t k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[k - 1]->sp; };
@@ -17397,13 +17423,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             const int64_t read_n = adm_loan(n - 1 - j.at);
             std::string e;
-            if (read_n > 0 && !adm_lend_covers(read_n, n)) {   // the loan changes only with no window in flight
+            // P124q (mangonel, 11-28): this read runs on the slot's own sessions, and its loan is sized from what
+            // THIS conversation is backed for - the admission's fit backed it for the whole prompt (its backing grew
+            // ahead of the chunk), so the coverage test asked of the slot's state relays the loan out to the chunk
+            // this read reaches instead of leaving a loan laid out for a shorter read behind.
+            std::vector<const strata::core::SessionState*> rses;
+            for (size_t k = 0; k < bslot_ss.size(); ++k) rses.push_back(bslot_ss[k][(size_t) b].get());
+            if (read_n > 0 && !adm_lend_covers(read_n, n, &rses)) {   // the loan changes only with no window in flight
                 const auto tf = Clock::now();
                 if (!pipe_drain()) return AdmEnd::fatal;
                 xcache_verify("admission: before the adaptive drain");
                 if (!adapt_tick(true)) { std::printf("ERR an adaptive refill failed\n"); return AdmEnd::fatal; }
                 xcache_verify("admission: before its lend");
-                if (!lend(read_n, e, 0, n)) {
+                if (!lend(read_n, e, 0, n, &rses)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str());
                     return AdmEnd::fatal;
                 }
@@ -17933,6 +17965,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             } share_block_scope{share_block};
             share_block = true;
             const size_t n_st = stages.size() + 1;
+            // P124q (mangonel, 11-28): each slot's own sessions, per stage - the coverage tests of the reads beside
+            // the slots are asked of the conversation they read, not of the main context (`pf_parts`' `ses`).
+            std::vector<std::vector<const strata::core::SessionState*>> adm_slot_ses(bs.size());
+            for (size_t b = 0; b < bs.size(); ++b)
+                for (size_t k = 0; k < bslot_ss.size(); ++k) adm_slot_ses[b].push_back(bslot_ss[k][b].get());
             std::vector<std::unique_ptr<AdmJob>> live;
             struct Joins {   // (after `live`: first to go) every set-up thread joined, no slot left marked queued
                 std::vector<std::unique_ptr<AdmJob>>& l;
@@ -18083,8 +18120,20 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the K/V staging reaches as far as the held reads go (SAGUARO_READ_YIELD: a read set up later that goes
             // further yields the run, and the next one lends for it); without held reads to go on, the whole context
             int64_t run_reach = cy_on ? 1 : 0;
-            for (const auto& j : cy_held) if (run_reach > 0) run_reach = std::max(run_reach, j->n);
-            if (!pf_parts.empty() && !adm_lend_covers(br_lend > 0 ? br_lend : piece, run_reach)) {
+            const AdmJob* run_far = nullptr;   // P124q: the held read that reaches furthest
+            for (const auto& j : cy_held)
+                if (run_reach > 0) {
+                    if (run_far == nullptr || j->n > run_far->n) run_far = j.get();
+                    run_reach = std::max(run_reach, j->n);
+                }
+            // P124q: the loan is sized from the furthest held read's conversation: every admitted slot was backed for
+            // its whole prompt by its fit, so the furthest one's need is the one to lay out for (need is monotonic
+            // in the reach once the state is backed past it).  With no held reads the loan is whole-context anyway.
+            std::vector<const strata::core::SessionState*> run_ses;
+            if (run_far != nullptr)
+                for (size_t k = 0; k < bslot_ss.size(); ++k) run_ses.push_back(bslot_ss[k][(size_t) run_far->r.slot].get());
+            const std::vector<const strata::core::SessionState*>* run_rses = run_far != nullptr ? &run_ses : nullptr;
+            if (!pf_parts.empty() && !adm_lend_covers(br_lend > 0 ? br_lend : piece, run_reach, run_rses)) {
                 const auto tf = Clock::now();
                 std::string e;
                 if (!pipe_drain()) return false;
@@ -18094,7 +18143,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (SAGUARO_READ_YIELD: the whole chunk's loan, so a request served while reads are held needs no other;
                 // SAGUARO_SLOT_ADMIT_CHUNK caps it: the slots decoding beside the read keep the rest of the cache)
                 if (!lend(br_lend > 0 ? br_lend : piece, e, br_lend > 0 ? br_lend : cy_on && adm_chunk_cap == 0 ? o.prefill_chunk : 0,
-                          run_reach)) { std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str()); return false; }
+                          run_reach, run_rses)) { std::printf("ERR lending the prompt path its slots failed: %s\n", e.c_str()); return false; }
                 adm_fence_ms += std::chrono::duration<double, std::milli>(Clock::now() - tf).count();
                 if (cy_on && cy_held_n > 0)
                     std::fprintf(stderr, "saguaro batch: SAGUARO_READ_YIELD: the loan was lent again under held reads\n");
@@ -18517,7 +18566,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     AdmJob* starved = nullptr;
                     for (auto& jj : live) {
                         AdmJob& j = *jj;
-                        if (!j.queued || cy_done(j) || !lent_reaches(j.n) || std::find(fed.begin(), fed.end(), j.r.slot) != fed.end())
+                        if (!j.queued || cy_done(j) ||
+                            !lent_reaches(j.n, &adm_slot_ses[(size_t) j.r.slot]) ||   // (P124q: its own conversation)
+                            std::find(fed.begin(), fed.end(), j.r.slot) != fed.end())
                             continue;
                         if (sp.jobs_queued_for(bslot_ss[0][(size_t) j.r.slot].get()) > 0) { ++waiting; continue; }
                         if (cy_starve_s > 0.0 && std::chrono::duration<double>(now - j.t_fed).count() >= cy_starve_s &&
@@ -18552,7 +18603,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     AdmJob* starved = nullptr;
                     for (auto& jj : live) {
                         AdmJob& j = *jj;
-                        if (!j.queued || cy_done(j) || !lent_reaches(j.n)) continue;   // (past the staging: the run yields)
+                        if (!j.queued || cy_done(j) ||
+                            !lent_reaches(j.n, &adm_slot_ses[(size_t) j.r.slot]))   // (past the staging: the run yields)
+                            continue;
                         if (cy_starve_s > 0.0 && std::chrono::duration<double>(now - j.t_fed).count() >= cy_starve_s &&
                             (starved == nullptr || j.t_fed < starved->t_fed))
                             starved = &j;
@@ -18618,7 +18671,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool far = false;
                 for (const auto& j : live)
                     far = far || (cy_on && j->set_up.load(std::memory_order_acquire) && j->setup_ok && !cy_done(*j) &&
-                                  !lent_reaches(j->n));
+                                  !lent_reaches(j->n, &adm_slot_ses[(size_t) j->r.slot]));
                 if (far && !yielding)
                     std::fprintf(stderr, "saguaro batch: a read reaches past the loan's K/V staging: the reads stop at their "
                                          "next piece boundary and the loan is lent again for it\n");

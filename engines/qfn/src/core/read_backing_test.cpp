@@ -93,6 +93,38 @@ int main() {
     while (q < N) { q = read_piece_end(N, healthy_back, 786432); ++pieces; }
     check(pieces == 1 && q == N, "the card's healthy read stays the single run it was");
 
+    // ---- P124q (mangonel, 11-28): a growing agent chat's NEXT turn on a batch slot.  The loan was laid out while the
+    // conversation was backed for less (the elastic sizing: backed + one step); the next turn's admission backs the
+    // slot for the whole prompt (its fit) and reads past the stale loan.  The coverage decision is asked of the
+    // conversation being READ - a loan that no longer covers is laid out again before the read, never refused.
+    const int64_t CTX = 786432;                                     // the live card's context
+    const int64_t first_loan = stage_cells_elastic(30000, 32768, CTX);
+    check(first_loan == 163840, "P124q: the first loan: backed 32768 + the step - the 163840 of the live refusal");
+    const int64_t turn_backed = 176128, turn_reach = 165888;        // the next turn, the live numbers
+    check(turn_reach <= turn_backed, "P124q: the admission's fit backed the slot past the chunk this read reaches");
+    check(stage_loan_covers(first_loan, stage_cells_elastic(turn_reach, 0, CTX), CTX),
+          "P124q: the defect's shape: asked of another, idle conversation (backed 0) the stale loan looked covered");
+    check(!stage_loan_covers(first_loan, stage_cells_elastic(turn_reach, turn_backed, CTX), CTX),
+          "P124q: asked of the conversation being read it is NOT covered: the loan is laid out again, never refused");
+    const int64_t regrown = stage_cells_elastic(turn_reach, turn_backed, CTX);
+    check(regrown == 262144 && std::min(regrown, turn_backed) >= turn_reach &&
+              stage_loan_covers(regrown, stage_cells_elastic(turn_reach, turn_backed, CTX), CTX),
+          "P124q: the regrown loan - staging AND backing hold the chunk that reached 165888");
+    // the second live refusal (slot 0, 06:35): 196608 held, 202050 reached - a conversation backed for 65536 first
+    check(stage_cells_elastic(30000, 65536, CTX) == 196608, "P124q: the second live loan, backed for 65536 cells");
+    check(!stage_loan_covers(196608, stage_cells_elastic(202050, 202051, CTX), CTX),
+          "P124q: its stale loan does not cover the 202050-cell turn either: it regrows before the read");
+    const int64_t regrown2 = stage_cells_elastic(202050, 202051, CTX);
+    check(std::min(regrown2, (int64_t) 202051) >= 202050 &&
+              stage_loan_covers(regrown2, stage_cells_elastic(202050, 202051, CTX), CTX),
+          "P124q: regrown, the staging and the backing hold the chunk to 202050");
+    for (int64_t turn = 100000; turn < CTX; turn += 32768) {   // any continued conversation, any turn
+        const int64_t bk = turn + 1;                            // the slot backed for its whole prompt by its fit
+        const int64_t loan = stage_cells_elastic(turn, bk, CTX);
+        check(stage_loan_covers(loan, stage_cells_elastic(turn, bk, CTX), CTX) && std::min(loan, bk) >= turn,
+              "P124q: a loan laid out for a backed-ahead read always covers it: prefill never refuses the chunk");
+    }
+
     std::printf("read_backing_test: %d checks OK\n", checks);
     return 0;
 }

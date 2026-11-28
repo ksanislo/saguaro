@@ -50,6 +50,17 @@ inline int64_t read_piece_end(int64_t r, int64_t backed, int64_t staged) {
     return std::min(r, std::min(backed, staged));
 }
 
+/// P124q (mangonel, 11-28): does a loan that laid out `have` cells still cover a read that needs `need`
+/// cells (`need` from stage_cells_elastic of the session the read ACTUALLY runs on - sizing it from another
+/// conversation's backing is how a growing agent chat's next turn ran past a stale loan and prefill refused
+/// it)?  `have` <= 0: nothing is staged, the read indexes the session itself: covered.  `need` 0 (reach off /
+/// no elastic sizing): only a whole-context loan (`full`) covers.  A loan that no longer covers is LAID OUT
+/// AGAIN before the read - the staging never refuses the chunk about to run.
+inline bool stage_loan_covers(int64_t have, int64_t need, int64_t full) {
+    if (have <= 0) return true;
+    return have >= (need > 0 ? need : full);
+}
+
 /// The cells to back before the piece at `q` (the fits then give the card / RAM the room the same way the
 /// request-start fit does): `ahead` cells past `q`, never past the request's own end.
 inline int64_t read_back_cells(int64_t q, int64_t ahead, int64_t request_end) {
