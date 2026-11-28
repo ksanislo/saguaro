@@ -344,10 +344,13 @@ def render_memory(m, caps, width):
     for i, g in enumerate(cards):
         if not g.get("total"):
             continue
-        frac = (g.get("used") or 0) / g["total"]
+        used = g.get("used")                              # (gpu_map.view() sends total + free and no used: the web
+        if used is None and g.get("free") is not None:    #  Monitor's math too - serve/web/monitor.js' total - free)
+            used = g["total"] - g["free"]
+        frac = (used or 0) / g["total"]
         tag = "" if len(cards) == 1 else f" {g.get('index', i)}"
         lines.append(caps.theme.paint(f"VRAM{tag}", "title") + " " + caps.bar(frac, 14)
-                     + f" {gib(g.get('used'))} / {gib(g.get('total'))} GB"
+                     + f" {gib(used)} / {gib(g.get('total'))} GB"
                      + caps.theme.paint(f"   {gpu_name(g.get('name'))[:24]}", "dim"))
     if tn:
         seg = [caps.theme.paint("cache hit ", "title")

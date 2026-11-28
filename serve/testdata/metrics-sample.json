@@ -875,8 +875,7 @@
    "pci": "0000:01:00",
    "name": "NVIDIA GeForce RTX 4090",
    "total": 25769803776,
-   "used": 23100000000,
-   "free": 2669803776,
+   "free": 2099803776,
    "slots": 112,
    "split_age": 12.0,
    "parts": {

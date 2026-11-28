@@ -170,11 +170,14 @@ class Renderers(unittest.TestCase):
         out = self.render()
         self.assertIn("RAM ", out)
         self.assertIn("60.5 / 128.0 GB", out)
-        self.assertIn("21.5 / 24.0 GB   RTX 4090", out)                       # (the gpu_map's VRAM for that card)
+        self.assertIn("22.0 / 24.0 GB   RTX 4090", out)   # (gpu_map's used = total - free: it never sends `used`)
         self.assertIn("cache hit 91%", out)
         self.assertIn("slots 102/112", out)
         self.assertIn("from RAM 0.42/tok", out)
         self.assertIn("#", out)                                               # (a bar, ASCII rung)
+        no_map = json.loads(json.dumps(SAMPLE))
+        del no_map["gpu_map"]                                                 # (no VRAM lines: the card falls back
+        self.assertIn("21.5 / 24.0 GB", self.render(m=no_map))                #  to hardware's gpu_mem_used/total)
 
     def test_gpus(self):
         out = self.render()
