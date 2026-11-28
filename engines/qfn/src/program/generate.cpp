@@ -17492,7 +17492,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     else if (src.checkpoint != SIZE_MAX) src.tokens = 0;   // (its checkpoints went: nothing to take)
                     std::string ce;
                     const auto t_cp = Clock::now();
-                    if (src.tokens > 0 && copy_slot_into(src.slot, b, ck, ce)) {
+                    if (src.tokens <= 0)
+                        std::fprintf(stderr, "saguaro batch: slot %d: idle slot %d's checkpoint of %lld of its tokens is "
+                                             "gone; its prompt reads from %lld\n", b, src.slot,
+                                             (long long) want, (long long) j.resume);
+                    else if (copy_slot_into(src.slot, b, ck, ce)) {
                         j.resume = src.tokens;
                         j.ck = nullptr;   // (its running state came with the copy, as its RoPE level)
                         j.src_copy = true;
