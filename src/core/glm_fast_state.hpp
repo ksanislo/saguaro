@@ -1048,8 +1048,9 @@ struct Glm5Model::KvStream {
     // address space at the load, a granule cudaHostRegister'ed when a position of it is first named (Glm5Model::
     // kv_pin) and given back when its conversation resets, parks or ends.  host_bytes pinned at load was 2.95 GB at
     // 262144 whether or not a conversation wrote a byte of it; pinned_bytes() is what it holds NOW.  Empty for the
-    // eager fallback (a machine where the device cannot use the host pointer of registered memory: one cudaHostAlloc
-    // as before).  pin_slabs: where each DSA layer's rows start in the arena; slab_bytes: one layer's length.
+    // eager fallback (a machine where the device cannot use the host pointer of registered memory - the attribute
+    // AND the P125w probe say so - one cudaHostAlloc as before; HIP passes the probe and is not such a machine).
+    // pin_slabs: where each DSA layer's rows start in the arena; slab_bytes: one layer's length.
     maya::core::GranuleArena arena;
     std::vector<uint64_t> pin_slabs;
     uint64_t slab_bytes = 0;

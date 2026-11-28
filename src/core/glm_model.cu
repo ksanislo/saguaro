@@ -910,6 +910,34 @@ maya::core::Pinner& kv_pinner() {
     static KvPinner p;
     return p;
 }
+// P125w (PLAN-p125w-glm-hip-lazy): the attribute is a promise, this probe the proof - P124e's rule, learned on
+// mortar's RX 9070 XT by the QFN engine's growing host copies (engines/qfn/src/core/layer.cpp:695-712).  ROCm
+// answers CanUseHostPointerForRegisteredMem as unsupported (hip_compat/cuda_runtime.h:29 maps the CUDA name to
+// the HIP attribute, and the driver says no) while its flat VA keeps a registered page's device address its host
+// address anyway.  One backed page, registered with KvPinner's own flags, says which world this driver lives in:
+// a page whose device address IS its host address means the granule arena works here even though the attribute
+// said no.  Windows never registers host copies (WDDM moves the address; QFN's kv_host_alloc pins there, period):
+// the probe is that answer without the round trip.
+bool probe_registered_host_pointer() {
+#if defined(_WIN32)
+    return false;
+#else
+    const uint64_t page = maya::core::granule_detail::kPageSize;
+    void* m = mmap(nullptr, (size_t) page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { cudaGetLastError(); return false; }
+    std::memset(m, 0, (size_t) page);   // pin what is resident: the arena backs a granule before registering it
+    bool ok = false;
+    if (cudaHostRegister(m, (size_t) page, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+        void* d = nullptr;
+        ok = cudaHostGetDevicePointer(&d, m, 0) == cudaSuccess && d == m;
+        if (cudaHostUnregister(m) != cudaSuccess) cudaGetLastError();
+    } else {
+        cudaGetLastError();
+    }
+    munmap(m, (size_t) page);
+    return ok;
+#endif
+}
 // The granule an arena divides into: 64-256 MB, the report's range (M of ref/REPORT-p125c-glm-mem.md), moved by
 // SAGUARO_GLM_KV_PIN_GRANULE_MB; a cache smaller than one granule is one granule.
 uint64_t kv_pin_granule(uint64_t total) {
@@ -931,7 +959,9 @@ uint64_t kv_pin_granule(uint64_t total) {
 // conversation resets, parks or ends.  What a conversation pins is what it writes, not what --max-context allows;
 // the addresses never move, so the layers' host rows are still one pointer each.  A machine whose device cannot use
 // the host pointer of registered memory (or where the reservation itself fails) keeps the old whole-max
-// cudaHostAlloc, pinned at the load as it was.  Under WSL the driver pins only about 1 GB in all: with the granules
+// cudaHostAlloc, pinned at the load as it was - and since P125w "cannot" means the attribute AND a probe refuse it:
+// ROCm refuses the attribute although its flat VA keeps the address (probe_registered_host_pointer above), so the
+// arena opens on HIP too.  Under WSL the driver pins only about 1 GB in all: with the granules
 // that cap is no longer a load error, it stops a conversation where it reaches it (kv_pin's err).
 Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::string& err) {
     namespace k = maya::kernels;
@@ -960,8 +990,16 @@ Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::
         cudaGetLastError();
         can = 0;
     }
+    // P125w (PLAN-p125w-glm-hip-lazy): a driver that refuses the promise (HIP: the attribute is unsupported,
+    // hip_compat/cuda_runtime.h:29) still opens the arena when the probe proves the address holds - ROCm's flat VA
+    // answers cudaHostGetDevicePointer with the registered page's own address.  The cache then starts empty and
+    // grows granule by granule there too.  Neither promise nor proof: the eager whole-cache pin below, as before.
+    const bool proved = can == 0 && probe_registered_host_pointer();
     std::string aerr;
-    if (can && K->arena.open(K->host_bytes, kv_pin_granule(K->host_bytes), aerr)) {
+    if (maya::core::lazy_wanted(can != 0, proved) && K->arena.open(K->host_bytes, kv_pin_granule(K->host_bytes), aerr)) {
+        if (proved)
+            std::fprintf(stderr, "glm pack: CUDA%d KV streaming: the host-pointer attribute is refused here, but a "
+                         "registered page answers with its own address: the latent cache grows with use\n", dev_);
         K->host_arena = K->arena.base();
         d = K->host_arena;
         K->pin_slabs.reserve(ls.size());
