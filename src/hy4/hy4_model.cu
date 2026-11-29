@@ -25,6 +25,8 @@
 #include "ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "maya/core/granule_arena.hpp"   // (G3: the streamed host rows' granule arena, the GLM P125g pattern)
+#include "hy4_elastic.hpp"               // (G3: the elastic K/V's byte spans and backing regions)
 
 #include <atomic>
 #include <cublas_v2.h>
@@ -285,6 +287,25 @@ struct VPart {
     explicit VPart(int p) : prev(t_vpart) { t_vpart = p; }
     ~VPart() { t_vpart = prev; }
 };
+// The streamed host rows' granule arena registration (G3, the GLM P125g pattern): cudaHostRegister a granule when a
+// conversation's rows first land in it, hipHostRegister in HIP builds through the shim - mapped and portable exactly
+// as the whole-context cudaHostAlloc was.
+struct KvPinner : maya::core::Pinner {
+    bool pin(void* at, uint64_t bytes) override {
+        if (cudaHostRegister(at, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+    void unpin(void* at, uint64_t) override {
+        if (cudaHostUnregister(at) != cudaSuccess) cudaGetLastError();
+    }
+};
+maya::core::Pinner& kv_pinner() {
+    static KvPinner p;
+    return p;
+}
 
 }  // namespace
 
@@ -1055,8 +1076,13 @@ struct Model::Impl {
         if (h_cpu) cudaFreeHost(h_cpu);
         if (h_stage) cudaFreeHost(h_stage);
         if (h_pmap) cudaFreeHost(h_pmap);
-        for (uint16_t* p : kv_host)
-            if (p) cudaFreeHost(p);
+        for (auto& ar : kv_arena)   // (G3: the elastic rows: unregister, then the reservation goes; eager ones below)
+            if (ar) {
+                ar->release(kv_pinner());
+                ar->close();
+            }
+        for (size_t i = 0; i < kv_host.size(); ++i)
+            if (kv_host[i] && (i >= kv_arena.size() || !kv_arena[i])) cudaFreeHost(kv_host[i]);
         for (int* p : sp_host)
             if (p) cudaFreeHost(p);
         for (Gpu& gp : G)
@@ -1320,6 +1346,13 @@ struct Model::Impl {
         return kv_res() > 0 ? (size_t) kSub * (g.ix_top_k + g.ix_kpool) * (kv_rb() + 8) + (size_t) o.max_ctx * 4 + 1024 : 0;
     }
     std::vector<uint16_t*> kv_host;   // the host's rows, a layer (shared by its tensor-parallel members)
+    // (G3, HY4_KV_HOST_ELASTIC) the streamed rows pinned as they are written: kv_arena[i] non-null means
+    // kv_host[i] is its base - the whole context reserved as address space, a granule (one HY4_KV_HOST_STEP
+    // step of positions) cudaHostRegister'ed the first time a position of it is written (kv_host_grow), so a
+    // conversation pins what it writes and not --max-context.  The eager rows (the switch off, a device that
+    // cannot use a registered range's host pointer, or a reservation that failed) stay one cudaHostAlloc.
+    std::vector<std::unique_ptr<maya::core::GranuleArena>> kv_arena;
+    int kv_host_lazy = -1;   // (decided once, at the first layer's rows: the switch and the devices)
     bool kv_said = false;
     // KV spill: the file; the newest positions' rows in RAM (sp_res a layer, 0: off), each layer copy's slots for a
     // read's rows from the drive (sp_f), the copies a layer (sp_m: its tensor-parallel members), the regions (an
@@ -1525,6 +1558,22 @@ struct Model::Impl {
                 ++j;
             runs.push_back({i, j - i});
             i = j;
+        }
+        // (G3) the slots this read fills are registered first: the drive's rows land in them on the host and the
+        // attention names them from the GPU - an unregistered granule there is a fault, as it is for a store.
+        if (!runs.empty() && !kv_arena.empty() && kv_arena[(size_t) std::min(l.il, g.n_layer + 1)]) {
+            maya::core::GranuleArena& ar = *kv_arena[(size_t) std::min(l.il, g.n_layer + 1)];
+            int lo = 1 << 30, hi = 0;
+            for (const auto& q : runs) {
+                const int s0 = l.hset[2 * q.first + 1];
+                lo = std::min(lo, s0);
+                hi = std::max(hi, s0 + q.second);
+            }
+            uint64_t off = 0, len = 0;
+            std::string aerr;
+            if (!el::host_slot_span(lo, hi, kv_rb(), ar.reserved_bytes(), off, len))
+                return fail("the read's slots run past the arena");
+            if (!ar.ensure(off, len, kv_pinner(), aerr)) return fail(aerr.c_str());
         }
         const size_t rb = kv_rb();
         uint8_t* base = (uint8_t*) l.hrows;
@@ -3504,22 +3553,92 @@ struct Model::Impl {
         CK(cudaMemset(gp.pslot, 0xff, sizeof(int) * (size_t) o.max_ctx));
         return true;
     }
-    // (KV streaming) a layer's rows in host memory: pinned and mapped for every GPU, one buffer a layer
+    // (G3) whether this run pins the streamed rows granule by granule as they are written (HY4_KV_HOST_ELASTIC
+    // on by default; off with =0, or where a GPU cannot read and write registered memory through the host's own
+    // pointer - the rows are named by every member's kernels).  Decided once, at the first layer's rows.
+    bool host_elastic() {
+        if (kv_host_lazy < 0) {
+            const char* e = std::getenv("HY4_KV_HOST_ELASTIC");
+            bool on = !(e && *e && std::atoi(e) == 0);
+            if (on)
+                for (const Gpu& gp : G) {
+                    int can = 0;
+                    if (cudaDeviceGetAttribute(&can, cudaDevAttrCanUseHostPointerForRegisteredMem, gp.dev) !=
+                            cudaSuccess || !can) {
+                        cudaGetLastError();
+                        on = false;
+                        break;
+                    }
+                }
+            kv_host_lazy = on ? 1 : 0;
+        }
+        return kv_host_lazy == 1;
+    }
+    // (KV streaming) a layer's rows in host memory, pinned and mapped for every GPU, one buffer a layer.  Elastic
+    // (G3): the arena reserves the whole context as address space here and a granule - one HY4_KV_HOST_STEP step
+    // of positions - is registered the first time a conversation writes a position of it (kv_host_grow, before the
+    // rows land), so a conversation costs what it writes and not --max-context (QFN's host growth in steps, GLM's
+    // P125g arena).  Fallback (the switch off, a device that cannot name registered memory, or a reservation that
+    // failed): one cudaHostAlloc of the whole thing, exactly as before.
     bool kv_host_rows(Layer& l, std::string& err) {
-        if (kv_host.empty()) kv_host.assign((size_t) g.n_layer + 2, nullptr);
-        uint16_t*& h = kv_host[(size_t) std::min(l.il, g.n_layer + 1)];
+        if (kv_host.empty()) {
+            kv_host.assign((size_t) g.n_layer + 2, nullptr);
+            kv_arena.resize((size_t) g.n_layer + 2);
+        }
+        const size_t i = (size_t) std::min(l.il, g.n_layer + 1);
+        uint16_t*& h = kv_host[i];
         const size_t b = (spill() ? (size_t) sp_res + (size_t) sp_m * sp_f : (size_t) o.max_ctx) * kv_rb();
-        if (!h && cudaHostAlloc((void**) &h, b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            h = nullptr;
-            cudaGetLastError();
-            char eb[256];
-            std::snprintf(eb, sizeof eb, "KV streaming: no %.1f GB of pinned memory for layer %d's rows at a context of "
-                          "%lld tokens (a smaller context, or 8-bit rows: --kv q8)", b / 1e9, l.il, (long long) o.max_ctx);
-            err = eb;
-            return false;
+        if (!h) {
+            if (host_elastic()) {
+                const char* se = std::getenv("HY4_KV_HOST_STEP");
+                const uint64_t gr = el::host_granule(el::host_step_cells(se && *se ? std::atoll(se) : 0), kv_rb());
+                std::string aerr;
+                auto ar = std::make_unique<maya::core::GranuleArena>();
+                if (ar->open(b, gr, aerr)) {
+                    h = (uint16_t*) ar->base();
+                    kv_arena[i] = std::move(ar);
+                } else if (l.il == 0)
+                    info.push_back("NOTE elastic pinned rows off: " + aerr + " (the rows pinned whole, as before)");
+            }
+            if (!h && cudaHostAlloc((void**) &h, b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                h = nullptr;
+                cudaGetLastError();
+                char eb[256];
+                std::snprintf(eb, sizeof eb, "KV streaming: no %.1f GB of pinned memory for layer %d's rows at a context of "
+                              "%lld tokens (a smaller context, or 8-bit rows: --kv q8)", b / 1e9, l.il, (long long) o.max_ctx);
+                err = eb;
+                return false;
+            }
         }
         l.hrows = h;
         return true;
+    }
+    // (G3) pin the arena's granules holding the rows the positions below `end_pos` are stored to and read from,
+    // before any kernel names them: without spill the rows sit at their positions, so a conversation's writes are
+    // a growing prefix; with spill they sit in the newest tier's ring slots p % sp_res, so the prefix stops at the
+    // tier.  True for a layer whose rows were pinned whole at the load.  False with err: the driver refused the
+    // registration (a host out of RAM, the WSL cap) - what pinned before the refusal stays, the request ends.
+    bool kv_host_grow(Layer& l, int64_t end_pos, std::string& err) {
+        if (l.res <= 0 || kv_arena.empty() || !kv_arena[(size_t) std::min(l.il, g.n_layer + 1)]) return true;
+        maya::core::GranuleArena& ar = *kv_arena[(size_t) std::min(l.il, g.n_layer + 1)];
+        const uint64_t bytes = spill() ? el::host_store_bytes_ring(end_pos, sp_res, kv_rb(), ar.reserved_bytes())
+                                       : el::host_store_bytes(end_pos, kv_rb(), ar.reserved_bytes());
+        if (bytes == 0) return true;
+        std::string aerr;
+        if (ar.ensure(0, bytes, kv_pinner(), aerr)) return true;
+        char eb[300];
+        std::snprintf(eb, sizeof eb, "KV streaming: no more pinned memory for layer %d's rows at position %lld (%s) - "
+                      "a smaller context, or 8-bit rows: --kv q8", l.il, (long long) end_pos, aerr.c_str());
+        err = eb;
+        return false;
+    }
+    // (G3, give-back) unregister every granule and hand its pages to the kernel: the conversation that wrote them
+    // is gone (a warm-up or a measurement ends, a saved conversation is read over an empty cache), so the next one
+    // pins what it writes, not the last one's high-water mark.  The device is idle where this is called; a layer
+    // whose rows were pinned whole gives nothing back (there is nothing to give).
+    void kv_host_give_back() {
+        for (auto& ar : kv_arena)
+            if (ar) ar->release(kv_pinner());
     }
     bool caches(Layer& l, Gpu& gp, std::string& err) {
         VPart vpart(l.mtp ? kVDrafter : kVKv);
@@ -3541,10 +3660,22 @@ struct Model::Impl {
                 kv_said = true;
                 int nix = 1;   // (the MTP block's rows with the trunk's indexed layers')
                 for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
-                char sb[320];
-                std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=%.2f (the indexed layers' "
-                              "rows: the newest %d positions in VRAM, every position in pinned memory)", l.res,
-                              (double) nix * o.max_ctx * kv_rb() / 1e9, l.res);
+                char sb[400];
+                // (G3) the lazy line names what is PINED NOW at the load (the arenas start empty) and what one
+                // conversation at this context can grow it to - tools/mem_vs_ctx.py's declared pin; the eager
+                // fallback's line states the whole cache pinned at the load, as it always did.
+                bool lazy = false;
+                for (const auto& a : kv_arena)
+                    if (a) { lazy = true; break; }
+                if (lazy)
+                    std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=0.00 (the indexed "
+                                  "layers' rows: the newest %d positions in VRAM, every position in pinned memory: "
+                                  "the rows' pin grows with use, 0 MiB of pinned RAM at start, up to %.2f GB)",
+                                  l.res, l.res, (double) nix * o.max_ctx * kv_rb() / 1e9);
+                else
+                    std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=%.2f (the indexed "
+                                  "layers' rows: the newest %d positions in VRAM, every position in pinned memory)",
+                                  l.res, (double) nix * o.max_ctx * kv_rb() / 1e9, l.res);
                 info.push_back(sb);
             }
         } else {
@@ -5103,6 +5234,10 @@ struct Model::Impl {
                    bool cache_only = false, bool xa_pre = false) {
         const int E = g.n_embd, H = l.H, KL = g.kv_lora, R = g.rope, KR = g.kv_row(), nope = g.nope();
         cudaStream_t s = gp.s;
+        // (G3) the streamed rows this window stores and reads must be registered before the kernels name them:
+        // the granules of the positions below p0 + T (a no-op where the rows were pinned whole, or the arena
+        // already backs the prefix - the check is a handful of byte compares)
+        if (l.res > 0 && !kv_host_grow(l, p0 + T, err)) return false;
         part0(gp);
         if (cache_only) {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
@@ -9158,6 +9293,7 @@ bool Model::load(const Options& o, std::string& err) {
             x.end = 0;
             x.ring_lo = 0;
             x.mtp_done = 0;
+            x.kv_host_give_back();   // (G3: the rows written so far give their pinning back with the cleared state)
         };
         x.hot.on = false;
         x.hot.quiet = true;
@@ -9394,6 +9530,7 @@ bool Model::load(const Options& o, std::string& err) {
             x.end = 0;
             x.ring_lo = 0;
             x.mtp_done = 0;
+            x.kv_host_give_back();   // (G3: the rows written so far give their pinning back with the cleared state)
         };
         restart();
         std::vector<float> lg((size_t) V);
@@ -9539,6 +9676,7 @@ bool Model::load(const Options& o, std::string& err) {
     m->end = 0;
     m->mtp_done = 0;
     m->ring_lo = 0;
+    m->kv_host_give_back();   // (G3: the warm-up's rows give their pinning back: a start pins nothing it has not written)
     m->st = keep;
     if (ok && m->fx.layers > 0 && m->fx.mode == 1) ok = m->fetch_restore(err);   // (the slots as loaded again)
     if (!ok) {
