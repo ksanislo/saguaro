@@ -2178,11 +2178,12 @@ struct Model::Impl {
             size_t total = 0;
             for (const Layer& l : L) total += l.kvh.ring > 0 ? nb * l.sk.size() : 0;
             CK(cudaSetDevice(D[0].id));
-            const int seqs_n = (int) (L.empty() ? 1 : L[0].sk.size());
+#if defined(__linux__)
             if (kvh_host_wanted(o.max_ctx)) {
                 // every carve offset is rows * (some row bytes) and every step a whole multiple of 4096
                 // positions, so all of them land on page borders whenever max_ctx does - what the switch checked
-#if defined(__linux__)   // (kvh_host_wanted already proved the registered address on every card of this model)
+                // (kvh_host_wanted already proved the registered address on every card of this model)
+                const int seqs_n = (int) (L.empty() ? 1 : L[0].sk.size());
                 const size_t span = (total + 4095) / 4096 * 4096;
                 void* m = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -2195,8 +2196,8 @@ struct Model::Impl {
                 } else
                     info.push_back("NOTE: SAGUARO_MM3_KV_HOST_ELASTIC: the " + std::to_string(total >> 20) +
                                    " MB address range is not there: the host K / V is pinned whole at the load");
-#endif
             }
+#endif
             if (!kvh_elastic &&
                 cudaHostAlloc((void**) &kv_host, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 kv_host = nullptr;
