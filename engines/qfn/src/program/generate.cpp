@@ -11556,7 +11556,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 f.ids.size(), snapshot_bytes, park_ms);
                     std::fflush(stdout);
                 }
-                if (!stored) spill();
+                // P125x review: a park REFUSED for a PAUSED read spills nothing either. The rows left with the
+                // refused image, and this park cleared the pause two lines above, so spill_current's guard no
+                // longer sees it - its file would pose the half-written cells above the pause as complete, the
+                // exact corruption the never-write rule exists to prevent (write_now has no pause guard). The
+                // read falls back to a re-read: the honest unsaved the policy promises.
+                if (!stored && !parked_paused) spill();
                 const std::string split = strata::core::conversation_snapshot_take_split(park_ms);   // (read-stall instrumentation; wait = outside the split, PLAN-p124a)
                 std::fprintf(stderr, "saguaro serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s; %s\n",
                              stored ? "parked" : "skipped", f.ids.size(), park_ms,
