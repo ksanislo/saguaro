@@ -2061,6 +2061,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 if (!el_room(m.pos() + room + 64)) {   // (elastic KV: the answer ends where the pool can no longer grow)
+                    std::fprintf(stderr, "saguaro ds4 serve: the elastic pool can grow no further: the answer ends at %lld "
+                                         "positions (its DONE says length, but not for max_new_tokens)\n",
+                                 (long long) m.pos());
                     finish = "length";
                     break;
                 }
