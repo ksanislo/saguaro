@@ -18,7 +18,7 @@
  [38;2;171;155;139mIdle    [0m - #5    "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and carry it out                                                                           338   328k   0.4+3.5   448 [38;2;171;155;139m     -[0m     2m
  [38;2;171;155;139mIdle    [0m - #4    "Read ./PLAN-ds4-elastic.md (and ./ref/ if present) and carry it out                                                                          153   260k   0.4+2.7   469 [38;2;171;155;139m     -[0m    30m
  [38;2;171;155;139mIdle    [0m - #9    "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PLAN-p125y-expert-ram-giveback.md,                                                     51   121k   0.4+1.0   440 [38;2;171;155;139m     -[0m    47m
-[38;2;171;155;139m  +5 more idle[0m
+[38;2;171;155;139m  +5 more conversations[0m
 
 [38;2;171;155;139m GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s[0m
  [38;2;216;204;191mGPU 0 [0m 0-10   [38;2;57;135;229m█[0m[38;2;25;158;112m█[0m[38;2;201;133;0m█[0m[38;2;98;189;124m████████████[0m[38;2;126;113;101m█[0m 15.7/16.0  40% 70.9/70  [38;2;243;236;228m  58°C[0m         2

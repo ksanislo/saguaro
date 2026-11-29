@@ -18,7 +18,7 @@ DECODE · TOK/S                                              PREFILL · TOK/S
  Idle     - #5    "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car>   338   328k   0.4+3.5   448      -     2m
  Idle     - #4    "Read ./PLAN-ds4-elastic.md (and ./ref/ if present) and ca>   153   260k   0.4+2.7   469      -    30m
  Idle     - #9    "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL>    51   121k   0.4+1.0   440      -    47m
-  +5 more idle
+  +5 more conversations
 
  GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s
  GPU 0  0-10   ################ 15.7/16.0  40% 70.9/70     58C         2

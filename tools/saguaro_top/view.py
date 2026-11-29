@@ -380,7 +380,7 @@ def _sec_convs(rend, m, width, uni) -> list[str]:
     for c in rows[:MAX_CONV_ROWS]:
         out.append(_conv_row(rend, c, vw, uni))
     if len(rows) > MAX_CONV_ROWS:
-        out.append(_lbl(rend, f"  +{len(rows) - MAX_CONV_ROWS} more idle"))
+        out.append(_lbl(rend, f"  +{len(rows) - MAX_CONV_ROWS} more conversations"))
     elif not rows:
         out.append(_lbl(rend, "  no conversations"))
     return out

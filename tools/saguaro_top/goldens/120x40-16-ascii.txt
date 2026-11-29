@@ -18,7 +18,7 @@
  [90mIdle    [0m - #5    "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car>   338   328k   0.4+3.5   448 [90m     -[0m     2m
  [90mIdle    [0m - #4    "Read ./PLAN-ds4-elastic.md (and ./ref/ if present) and ca>   153   260k   0.4+2.7   469 [90m     -[0m    30m
  [90mIdle    [0m - #9    "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL>    51   121k   0.4+1.0   440 [90m     -[0m    47m
-[90m  +5 more idle[0m
+[90m  +5 more conversations[0m
 
 [90m GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s[0m
  [37mGPU 0 [0m 0-10   [94m#[0m[36m#[0m[93m#[0m[92m############[0m[90m#[0m 15.7/16.0  40% 70.9/70  [97m   58C[0m         2
