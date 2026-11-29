@@ -1,88 +1,121 @@
-# FIX-REPORT - P125u card-test round 2 (FIX-FIRST) - the elastic commit's maps are what this ROCm refuses
+# FIX-REPORT - P125u card-test round 3 (FIX-FIRST) - the grow takes the room from the expert tier
 
-The review (REVIEW-RESULT.md, 11-28 round 2, mortar RX 9070 XT 16 GB, logs `ref/card-mortar-c2/`): after the
-fix round, `--max-context 32768` loads (every expert in VRAM, K / V 1.31 GiB) but `--max-context 262144`
-STILL fails to load. Read `engine-262144.log` to the line it exits on: which allocation is still sized by the
-ceiling, and why the fix round's change did not take on this path (HIP? the drafter path? a second buffer?).
-The bar is unchanged: 262144 loads with the same expert placement as 32768, the drafter left out or in exactly
-as at 32768. FIX-FIRST 2: if the load still takes minutes before failing, make the failed fit fail fast.
+The review (REVIEW-RESULT.md, card batch 3, mortar RX 9070 XT 16 GB / 96 GB RAM, logs `ref/card-mortar-c3/`):
+`--max-context 262144` now loads with the same placement as 32768 - but the growth read past the committed
+start step (GROW=60000) fails with HTTP 400 "the GPU ran out of memory growing the context cache". Every
+expert is resident, so growing the K / V needs VRAM the card no longer has; the bar is that the 60K read
+answers at 262144 - "a conversation that grows past the start step takes VRAM from the experts", not fails.
 
-Two FIX-FIRSTs; the first is fixed in `d443fd23f`, the second needed no change (it already holds - said below).
-The merge review's (c380b5afb) still-open MEDIUM and nits are cheap, so they are fixed too (`d443fd23f`,
-`c775b6797`). No GPU was touched (none on this box), no server started; the fixes rest on the two card rows,
-the plan's host-side test, a CUDA sm_75 rebuild in the NEW dir `scratch/build-ik2-elastic-3c`, and a HIP
-syntax check against the stub. `serve/qfn_engine.py` is untouched - no Python changed, so
-`extract_qfn_engine.py` had nothing to regenerate.
+One FIX-FIRST, fixed here as the plan's step b4 (`ref/REPORT-p125b-ik2-vram.md`), plus the merge review's
+still-open MEDIUM and its cheap nits and infos. No GPU was touched (none on this box), no server started; the
+fixes rest on the card row, the plan's named host-side test (`ik2_plan_test`, run alone), a CUDA sm_75 rebuild
+in the NEW dir `scratch/build-ik2-elastic-3e`, and HIP stub syntax checks of both VMM branches.
+`serve/qfn_engine.py` is untouched - no Python changed, so `extract_qfn_engine.py` had nothing to regenerate.
 
-## Finding -> fix
+## Diagnosis - where the grow is refused and why the tier did not give way
 
-1. **FIX-FIRST 1 - 262144 still fails to load** - **fixed** (`d443fd23f`).
-   - **Where it exits** (`ref/card-mortar-c2/engine-262144.log`, 0.4 s after the dense weights, before the
-     drafter try or the expert cache): `elastic K / V: the committed 64 MiB of the global layers' cache did
-     not land: hipMemMap failed`. The first range's commit dies in `hipMemMap` - so the drafter path and a
-     second buffer are ruled out by the log itself (the engine never reached them), and the answer is the
-     HIP path's commit.
-   - **Which allocation is still sized by the ceiling:** the elastic range's **address reservation** -
-     `open()` reserves the ceiling's cap (262144 rows x 2 KiB = 512 MiB a range, 16 ranges, 8 GiB of VA).
-     That is by design (the base pointer must never move, and the round-1 row proves the reservation
-     itself lands: the old per-granule code mapped into the same 512 MiB reservations). What does NOT land
-     is the round-1 fix's **map pattern**.
-   - **Why the fix round's change did not take on this path:** it did take effect - one `hipMemCreate` per
-     commit instead of ~512 per-granule objects, which is why this row dies in half a second instead of
-     five minutes - but the pattern it introduced, granule-sized `hipMemMap`s at increasing **offsets**
-     into one big allocation, is what this ROCm (7.1, RDNA4) refuses. The card has only ever landed
-     whole-allocation maps at offset 0: every offset-0 map of the 11-28 per-granule row succeeded, and this
-     row's first offset map failed.
-   - **The fix:** the HIP `Range::commit` now maps its one allocation **whole, at offset 0** - the
-     object-count win stands (16 creates + 16 maps at the start commit, not ~500 objects). A chunk stays
-     individually unmappable because `hipMemUnmap` takes a granule-aligned *range*, not a whole mapping:
-     `shrink()` gives back its chunk-aligned span in one unmap (the old granule-by-granule loop cost a
-     driver call per granule for the same pages), and the failure unwind unmaps what this call mapped in
-     one call. The reservation is aligned to the **recommended** granularity where the driver reports one
-     (the minimum can be finer than an allocation's backing pages, and a whole allocation lands only on a
-     VA those pages agree with - the belt for the other way this row could have been failing). The create
-     error now carries its code instead of always claiming OOM (the merge review's INFO), and the map
-     error names the size and offset for the next card row.
-   - **Why the bar should hold at 262144:** the start commit is 16 objects - at the round-1 row's measured
-     ~22 MiB fee an object, ~0.35 GiB instead of the ~12 GiB the 512 granule objects ate - over 1.0 GiB
-     mapped; dense 0.79 + K / V 1.0 + fee + work buffers 0.85 leaves ~12.2 GiB free, the drafter try
-     (sized by the committed 32768 rows, 0.73 GiB) beside the experts' 11.73 GiB `keep` is skipped, and
-     the expert cache takes its 11.45 GiB: every expert stays in VRAM, the same placement as the 32768
-     row, the drafter left out exactly as there (0.23 GiB short).
-   - **CUDA branch unchanged:** `cuMemMap`'s offset maps are NVIDIA's documented pattern (the finding is
-     this ROCm's `hipMemMap`); the CUDA path compiles as before.
+* **Where** (`ref/card-mortar-c3/engine-262144.log:56`): at the request top, the serve loop's
+  `kv_grow(ids + max_new)` for the 71479-position request fails with `hipMemSetAccess failed` inside
+  `Range::commit`, and the engine answers the 400 (line 57); the retry at 39108 positions fails the same way
+  (line 59). The refusal is clean - the engine stays up, every earlier request passed.
+* **Why it cannot get the pages**: this start put all 3072 experts in VRAM (11.4 GiB, lines 15/38), plus dense
+  weights 1.1 GiB and the grown K / V; the commit for 71479 positions wants 12 more chunks of 8 MiB across the
+  16 K / V buffers - ~1.15 GiB - and `hipMemSetAccess` is this driver's voice for "no physical pages": the free
+  VRAM by then is under what even the first granule of that needs. The 32832/39108-position retries
+  (~0.5-0.75 GiB) fail for the same reason; the card has room for neither tier's growth.
+* **Why the tier did not give way**: b4 was never implemented - the engine's own text says so ("the experts
+  keep their VRAM until the demotion step"). `ExpertCache::Pool::data` was one plain `dalloc` (cudaMalloc):
+  individual pool slots are not unmappable, so a grow had nothing to take from. That is what this round
+  builds.
 
-2. **FIX-FIRST 2 - a failed fit must fail fast** - **no change needed; it already holds.**
-   - The round-2 row fails 0.4 s after the engine starts (`hipMemMap` returns at once and the load dies),
-     not five minutes: the round-1 commits killed both long paths - the ~512 per-granule driver round-trips
-     and the two doomed drafter attempts (a try that cannot fit is recorded short and skipped, 610d11aa2).
-     After this round's fix a still-failing commit dies at the same first call, now with the size and
-     offset in its message; nothing else in the load runs before it.
+## FIX-FIRST 1 -> fixed: the expert tier now gives way to a growing conversation
 
-3. **Merge review (c380b5afb) MEDIUM - the drafter try-skip decides on the estimate** - **fixed**
-   (`c775b6797`). The skip is gated on the elastic start (`g_kv_vmm`) and a local drafter: the estimate
-   decides only where the doomed ceiling-row tries were the five minutes, never for a
-   `SAGUARO_IK2_DRAFT_GPU=N` drafter whose VRAM is GPU N's while the measured free is GPU 0's; everywhere
-   else the measurement stays the decider, as P125e had it.
+Commit `4ab4bb71a` (the plan arithmetic - `ik2plan::pool_mapped` / `take_plan` and their tests - is `2a46b59ef`).
+The sibling engine's `ctx_take` (`src/mm3/mm3_model.cu`, proven on this card class by the P125m row) is the
+shape; b4's spec (victim order, keep floor, host copies) is the rule. Between requests only, host-side:
 
-4. **Merge review NITs** - **fixed** (`c775b6797`): the `load mem` lines and the per-try drafter lines
-   print only on a VMM-backed start (they are the elastic feature's instrumentation; an OFF-path load
-   keeps its quiet log); the KVVRAM comment says what READY can show after the auto-drafting trial's
-   give-back to 0 - committed below the start step, the first conversation's `kv_grow` taking those
-   chunks again. The INFO (the HIP create error always claiming OOM) rode in with `d443fd23f`.
+* **The pools stand on ranges now** (b3-lite for the tier): on an elastic VMM start
+  (`EC.pools_vmm`, set at the load only for `g_kv_vmm && !offload && !dual() && !g_tp`), each pool's VRAM is an
+  `ik2::vmm::Range` - the same flat bytes as before (`data = resv.ptr()`, so kernels', tables' and `where()`'s
+  addressing never moves) but committed in 64 MiB steps (the whole-allocation map this ROCm lands, the
+  `d443fd23f` lesson) and returnable chunk by chunk. A refused open or commit falls back to the plain
+  allocation and simply disables the take - the grow then behaves exactly as on this card row.
+* **`kv_take(M, bytes, err)`**: waits for every stream (nothing may read a slot while pages move), then per
+  pool `ik2plan::take_plan` picks the coldest slots (freq, then used, then slot; a slot with a lazy copy in
+  flight never gives way; each pool keeps a quarter of its slots so every layer keeps a resident share). The
+  victims' bytes go to a freshly pinned `cudaHostAlloc(portable|mapped)` run in the slot layout they hold -
+  no reassembly; the survivors above the keep line compact down one device-to-device copy each with their
+  metadata (owner / used / sseq / freq / loc), the queue and free-list state resets around the new geometry,
+  and the pool's tail chunks `shrink()` back to the driver. Freed short of the need walks the next pool;
+  every pool at its floor or a host that will not pin becomes the grow's error text.
+* **The tables, which is what makes it answer instead of crash**: every layer's expert-pointer table is
+  rewritten in place - survivors at their new slots, demoted experts at their pinned RAM copies. The routing
+  kernels take the expert addresses from `Ly.tab_blob` *in device memory* on every launch, so a CUDA graph
+  re-reads the new addresses without any re-record; the host mirror `tab_h` moves with it (the short-prompt
+  group tables read it). A demoted expert's bytes are read over the bus - the mechanism this card already
+  runs on in production shape: the offload path's fetch kernel (`src/ik2/ik2_off.cu`) reads host-registered
+  expert memory the same way, and the offload row's tokens were bit-identical. Same bytes, same bits; the
+  trade b4 always named: a prompt whose picks hit demoted experts pays the PCIe read until the tier is
+  reloaded with the model.
+* **`kv_grow` asks first, retries once**: before committing it reads the card's measured free
+  (`mem_info`, so the APU-emulation cap is honoured); when free cannot cover the chunks plus a 64 MiB floor it
+  takes the shortfall from the tier first; a commit the driver refuses anyway takes the shortfall as the card
+  reports it then and retries once. Only when there is nothing left to take does the old rollback run and the
+  request fail - the failure text now says the tier was asked and is at its keep floor (the same ERR line the
+  server passes on; the a4 give-back NOTEs are unchanged apart from the free-VRAM field below).
+* **Witness lines**: `kv_take` prints `saguaro ik2 kv: the expert tier gave way: N experts moved to host RAM,
+  X GiB of VRAM returned to the card (free now Y GiB, ...)` to the log and `NOTE kv: the expert tier gave way:
+  ...` to the server's Monitor, and `g_kv_taken_experts` counts for the stats.
 
-## Manager checks
+On the card row's terms: at 262144 the 60K read asks for ~1.2 GiB beside a tier of 11.4 GiB, the pre-check
+takes it (the card's `take_plan` figure for that pool is 400 slots of 3 MiB for 1.2 GiB - a thirteenth of the
+tier, every layer keeping 96 slots), the commit lands, the read runs - tokens routing to a demoted expert
+read those experts through the bus, and the verdict check (first word `alpha`) is untouched by that.
 
-- **No GPU was run and none exists here**; no server started. `ref/card-mortar-c2/` logs read-only.
-- **Build**: `cmake -B scratch/build-ik2-elastic-3c` (Release, `CMAKE_CUDA_ARCHITECTURES=75`, CUDA-only;
-  the new dir the review asked for), `--target saguaro-ik2 ik2_plan_test`: exit 0, only the three
-  pre-existing unused-declaration warnings (`g_apu`, `kFaRawQ4`, `Shards::num`).
-- **The plan's module, run alone**: `ik2_plan_test` -> `ok` (the high-water and free-chunk-list
-  arithmetic, untouched this round). No other test module is named by PLAN-p125u-ik2-elastic-3.md.
-- **HIP**: the ROCm headers do not exist on this box, so the `ik2_vmm.hpp` HIP branch was syntax-checked
-  against the minimal stub (`scratch/tx/`, extended with `hipMemAllocationGranularityRecommended` and
-  `hipErrorOutOfMemory`); the CUDA branch compiles under CUDA 13.1 headers in the build above.
-- **Generated files**: `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and
-  `tools/saguaro/extract_qfn_engine.py` appear in no commit of this round.
-- **Behaviour when the elastic start is NOT taken**: unchanged except the logging - no `Range` is opened,
-  the load mem / try lines go quiet (nit 4), and the drafter try loop measures as P125e did (finding 3).
+## The merge review's open items - all cheap, all fixed
+
+* **MEDIUM - `Range::shrink` discarded the unmap's answer** (`076260270`, both branches, parity kept): it now
+  returns bool and the driver's code (CUDA: stops the walk at the first refused granule and keeps `mapped`
+  honest; HIP: one span unmap, `mapped` stays on refusal). `kv_give_back` reads it - a buffer the driver would
+  not unmap keeps its chunks counted (the free-list counter is re-derived from what any buffer still maps),
+  the refusal prints its code, and both the log line and the NOTE now close with `free %.2f GiB` measured
+  after the unmaps: the counts moving is no longer the give-back's proof, the card's own free figure is. The
+  failure-rollback unmaps in `commit()` stay fire-and-forget (that path is already dying and says so).
+* **INFO - recommended-vs-minimum granularity split** (`076260270`): `ik2::vmm::granule_rounding()` answers
+  the recommended granularity where the driver reports one (both branches; stub 0 = no elastic start); the
+  HIP `open()` cap rounds to the same alignment its reservation is aligned to, and the chunk bytes
+  (`g_kv_rpc`, ik2_main.cu) round to `granule_rounding` - commit and give-back boundaries now sit where the
+  backing pages agree, the split `d443fd23f` fought.
+* **INFO - no witness for the give-back on the card row** (`cb0647fc3`): the engine's side is the free field
+  above; the script greps the engine log per context for `kv: gave back` / `expert tier gave way` (last three
+  lines) and the summary carries "the expert tier gave way to the grow on $BIG (b4): yes/no". The
+  `GROWABLE` grep's substring is untouched.
+* **NITs** (`cb0647fc3`): the unpark OOM's ERR+DONE gets the `serve_maya` gate its request-top sibling has
+  (`@END error out_of_memory` on the other protocol); the CLI die text is restored to "prompt + gen past
+  --ctx"; the drafter tries' `S.info("output.weight")`, `draft_room` estimate and per-try `mem_info` run only
+  on the elastic start that reads them; the card script's stop and cleanup kills are `|| true` (under
+  `set -eu` a copy that died early must not take the script down before the summary), and `ask()` catches
+  `URLError` so a server that died mid-read prints `HTTP down - ...` instead of a traceback.
+
+## Verification
+
+* `tests/ik2_plan_test.cpp` - the plan's named module - run alone:
+  `g++ -std=c++17 -Wall -O1 -o scratch/ik2_plan_test_p125u3 tests/ik2_plan_test.cpp && ./scratch/ik2_plan_test_p125u3`
+  -> `ik2_plan_test: ok` (the b4 cases: the card pool's exact geometry - 1536 x 3 MiB at a 2 MiB granule needs
+  1200 MiB -> 400 slots / exactly 1200 MiB freed, 1201 MiB -> 401 - the floor walk to 1152 slots with
+  `enough` false, the freq/used/slot ordering, lazy-copy and free-slot skips).
+* CUDA sm_75: fresh `scratch/build-ik2-elastic-3e` (configure log `scratch/build3e-configure.log`),
+  `cmake --build ... --target saguaro-ik2` -> clean, twice (after the engine step and after the nits).
+* HIP syntax checks against the stub (`scratch/tx/stub`, the review pattern): the VMM branch
+  (`SAGUARO_IK2_HIP_VMM`) and the no-VMM-API stub branch both compile clean with the new `shrink(bytes,
+  int*)`, `granule_rounding`, and the default-argument rollback calls.
+* `bash -n tools/card_tests/ik2_kv_start.sh` and a compile of `ask()`'s embedded Python: clean.
+
+## For the next card row
+
+Run `ik2_kv_start.sh` as before. On 262144 the 60K read should answer 200 / `alpha`, with the engine log
+carrying `the expert tier gave way: ... GiB of VRAM returned` (one line per grow that needed it) before the
+committed chunk counts rise, and the give-back lines now ending in their `free X GiB` witness. If a read ever
+fails after the tier is at its floor, the NOTE says so in those words. The demotion is one-way until the
+model reloads (b4 as scoped) - a long session of growth reads keeps the demoted share; decode tokens of later
+requests pay the bus only when they route to demoted experts.
