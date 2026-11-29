@@ -56,7 +56,7 @@
 // two; off / mtp / dfly2 (--mtp, --dfly2): by hand, not measured.
 //
 // --serve speaks what serve/server.py's StrataEngine expects (maya-mm3's protocol, one conversation): INFO lines, then
-// `READY <context> stop`; per request `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms>
+// `READY <context> stop keepread`; per request `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms>
 // <tok/s> <reused>` while the prompt is read, `T <id>` lines, `STAT ...` every 8 tokens and `DONE <generated> <prompt>
 // <prompt ms> <decode ms> <stop|length|cancel> 0 0 <reused> 0 0`; `STOP` ends a request early, `WRAP` closes a
 // thinking block still open, `QUIT` the engine.  A prompt that shares a start with the state (the last conversation)
@@ -955,7 +955,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
-    std::printf("READY %lld stop\n", (long long) m.max_ctx());
+    // (parity audit, shared/server gap: READY says its own `keepread` - R122's keep: a STOP lands between the read's
+    //  chunks (the `!last` gate below), the tokens it read stand in the state, the cancel DONE reports how far it read
+    //  as its reused, and the next request of the same prompt reads only the rest.  serve/server.py takes
+    //  keeps_stopped_read from the word; its engine_kind=hy4 rule is only the fallback for a binary predating the word.)
+    std::printf("READY %lld stop keepread\n", (long long) m.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "saguaro hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
                          "QUIT\n");
