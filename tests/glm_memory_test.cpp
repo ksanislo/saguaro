@@ -78,8 +78,80 @@ static void check_ram_plan() {
     assert(balanced_resident_ram(true, true, false));
 }
 
+// The decode's indexer score rows (P125i, the GLM memory report rows H and J): the carve is one sub-batch grid of
+// pools, growth doubles toward the context's max_pools, and the step's need is never left short.
+static void check_score_rows() {
+    using namespace maya::core::glmfast;
+    // GLM-5.3-Flash geometry: kpool 4, the grid 8256 positions -> 2064 pools
+    assert(kScoreGridPositions == 8256);
+    assert(glm_score_rows_start(65536, 4) == 2064);   // 262144 ctx: 8 KB carved, not the 256 KB of --max-context
+    assert(glm_score_rows_start(8192, 4) == 2064);    // 32768 ctx: the grid, not 8192 pools
+    assert(glm_score_rows_start(2064, 4) == 2064);    // 8256 ctx: grid == max_pools
+    assert(glm_score_rows_start(1000, 4) == 1000);    // a context shorter than the grid: its own max_pools
+    assert(glm_score_rows_start(0, 4) == 0);          // and kpool variants keep the grid in positions
+    assert(glm_score_rows_start(2064, 2) == 2064 && glm_score_rows_start(9000, 1) == 8256);
+    assert(glm_score_rows_grow(2064, 2064, 65536) == 2064);   // a step that still fits: no growth
+    assert(glm_score_rows_grow(2064, 2065, 65536) == 4128);   // the grid passes: double
+    assert(glm_score_rows_grow(2064, 5000, 65536) == 5000);   // a step far ahead: jump to its need
+    assert(glm_score_rows_grow(60000, 65536, 65536) == 65536);   // capped at the context's max_pools
+    assert(glm_score_rows_grow(0, 7, 100) == 7);              // zero capacity: exactly the need
+    // doubling from the grid reaches any context, never short of the step, never above max_pools
+    for (const int64_t mp : {2064LL, 65536LL, 262144LL}) {
+        int64_t cap = glm_score_rows_start(mp, 4);
+        for (int64_t pools = 1; pools <= mp; pools += mp / 8 + 1) {
+            const int64_t next = glm_score_rows_grow(cap, pools, mp);
+            assert(next >= std::max(pools, cap) && next <= mp);
+            cap = next;
+        }
+        assert(cap >= mp);
+    }
+}
+
+// P125w: how deep the prompt path may lend the pool's tail (glmfast::lend_keep_floor, src/core/glm_memory.hpp)
+static void check_lend_keep_floor() {
+    using maya::core::glmfast::lend_keep_floor;
+    // mortar's card test at ctx 262144: 14 slots a layer, pool_keep 14 (a route's 9 + 3 spares + the 2 a loan's
+    // landing token needs) over a floor of 12 - a pool ON the keep has nothing to lend, so the 2 go too
+    assert(lend_keep_floor(14, 14, 12) == 12);
+    assert(lend_keep_floor(13, 14, 12) == 12);   // (a pool even short of the keep: the floor is what it may lend to)
+    // a pool with a slot to spare keeps its keep: the deeper lend never answers a question that was not asked
+    assert(lend_keep_floor(15, 14, 12) == 14);
+    assert(lend_keep_floor(288, 14, 12) == 14);   // (a complete pool lends its tail and holds everything else)
+    // nothing below the floor to lend, and a keep already at the floor (SAGUARO_GLM_PREFILL_KEEP) stays as it is
+    assert(lend_keep_floor(14, 12, 12) == 12);
+    assert(lend_keep_floor(12, 12, 12) == 12);
+    assert(lend_keep_floor(14, 11, 12) == 11);   // (a keep under the floor is not deepened past it)
+}
+
+// P125w (review, card test batch 3): the keep's floor also answers "the keep affords only chunks that re-stage the
+// experts per token" (glmfast::prompt_lend_keep): 768-token chunks cost that card 8.29 ms a token against 1536's
+// 5.86, and a pool one slot over its keep would otherwise land between the two with 256..512-token chunks.
+static void check_prompt_lend_keep() {
+    using maya::core::glmfast::prompt_lend_keep;
+    using maya::core::glmfast::kPromptAmortChunk;
+    assert(kPromptAmortChunk == 1536);
+    // the zero-lend case keeps lend_keep_floor's answer exactly
+    assert(prompt_lend_keep(14, 14, 12, -1) == 12);
+    assert(prompt_lend_keep(13, 14, 12, 2048) == 12);
+    assert(prompt_lend_keep(15, 14, 12, -1) == 14);   // (no chunk given: only the zero case deepens)
+    // card-test-batch-3's pool, one slot over its keep: the keep affords 1 slot a layer - a chunk of 256..768
+    // tokens - so the floor (a route's experts and the spares) is what the prompt may leave
+    assert(prompt_lend_keep(16, 15, 13, 768) == 13);
+    assert(prompt_lend_keep(16, 15, 13, 512) == 13);
+    assert(prompt_lend_keep(16, 15, 13, 0) == 13);    // (no chunk at all is the most starved case)
+    // a keep that affords the amortizing chunk keeps everything above the floor it was given
+    assert(prompt_lend_keep(16, 15, 13, 1536) == 15);
+    assert(prompt_lend_keep(288, 14, 12, 32768) == 14);
+    // a keep already at (or under) the floor is never deepened past it, whatever the chunk
+    assert(prompt_lend_keep(15, 13, 13, 768) == 13);
+    assert(prompt_lend_keep(14, 11, 12, 256) == 11);
+}
+
 int main() {
     check_ram_plan();
+    check_score_rows();
+    check_lend_keep_floor();
+    check_prompt_lend_keep();
     using maya::core::glmfast::expert_pool_budget;
     using maya::core::glmfast::minimal_ram_tier;
     using maya::core::glmfast::full_unified_pool;

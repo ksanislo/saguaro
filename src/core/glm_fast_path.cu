@@ -1694,15 +1694,42 @@ bool Glm5Model::fast_setup(std::string& err) {
             }
         }
         if (pf_ != nullptr) {
-            k_extra = tail_slots(prefill_borrow_bytes());
             // (the prestage buffer is the part that can shrink: to what the pool can lend, else none)
-            const int k_keep = pool_keep(g.n_exp_used);
-            const int k_max = per - k_keep;
-            if (k_extra > k_max && k_max > 0) k_extra = tail_slots(prefill_trim_prestage((size_t) k_max * stride_sum));
-            if (k_extra > k_max && k_max > 0) k_extra = tail_slots(prefill_trim_chunk((size_t) k_max * stride_sum));
+            const int k_keep0 = pool_keep(g.n_exp_used);
+            // P125w (review, card test batch 3): prefill_setup may have deepened the prompt's keep to the pool's
+            // floor already - its chunk was picked against it, so lend against the same keep (prompt_lend_keep,
+            // glm_memory.hpp: a chunk under kPromptAmortChunk stages its experts all over again per token)
+            const int k_setup_keep = prefill_keep_slots();
+            const int k_keep = k_setup_keep > 0 && k_setup_keep < k_keep0 ? k_setup_keep : k_keep0;
+            const int k_floor = g.n_exp_used + gf::kSpares;   // (pool_keep's floor: a route and the spares)
+            // the tail a main-slot keep of `keep` leaves, as slots a layer: the whole borrow shrunk to it - first the
+            // prestage buffer, then the chunk (both say nothing and change nothing when the borrow already fits, so
+            // trying a deeper keep after a shallower one trims only what that deeper keep still asks for)
+            const auto lend_of = [&](int keep) {
+                const int k_max = per - keep;
+                int k = tail_slots(prefill_borrow_bytes());
+                if (k > k_max && k_max > 0) k = tail_slots(prefill_trim_prestage((size_t) k_max * stride_sum));
+                if (k > k_max && k_max > 0) k = tail_slots(prefill_trim_chunk((size_t) k_max * stride_sum));
+                return k;
+            };
             // (a prompt runs alone - no decode beside it, unlike the vision encoder's lending below - so its main
             // slots need little more than one route's experts and the spares)
-            if (pf_ != nullptr && per - k_extra < k_keep) {
+            // P125w (mortar's card test on the plan): a pool that lands exactly ON the keep lends no slot at all (a
+            // k_max of 0 skips both trims) and the whole batched prompt path goes away - the 12.43x read of that run,
+            // token by token at 89.2 ms a token where the same card's 768-token chunks ran 11.2.  prompt_lend_keep
+            // (glm_memory.hpp, lend_keep_floor widened by the review's batch 3) deepens the lend to the floor for
+            // that card and for one whose keep affords only chunks under kPromptAmortChunk tokens - card test batch
+            // 3 measured what those cost: 768-token chunks at 8.29 ms a token against 1536-token chunks at 5.86, the
+            // same card, every chunk staging about the same experts either way.  The main segments still hold the
+            // floor the pool's own sizing needs (need below) and what a prompt borrows comes back when it ends.
+            const int k_deep = glmfast::prompt_lend_keep(per, k_keep, k_floor, prefill_chunk());
+            // the deepened lend goes first when the shallow one would not hold the keep: lend_of's trims are one-way,
+            // and a chunk trimmed to fit a 1-slot keep does not grow back when a 3-slot keep turns out to be allowed
+            const int k_try = per - tail_slots(prefill_borrow_bytes()) < k_keep ? k_deep : k_keep;
+            k_extra = lend_of(k_try);
+            if (k_deep != k_try && per - k_extra < k_try)
+                k_extra = lend_of(k_deep);
+            if (per - k_extra < k_deep) {
                 std::fprintf(stderr, "glm prefill: CUDA%d the pool (%d slots/layer) cannot lend %zu MB - token by token\n",
                              dev_, per, prefill_borrow_bytes() >> 20);
                 prefill_destroy();
@@ -5269,9 +5296,10 @@ std::vector<Glm5Model::VramReport> Glm5Model::vram_report() const {
     std::vector<VramReport> out;
     int cur = 0;
     cudaGetDevice(&cur);
-    // PLAN-context-panel, output only: the pinned host K/V this engine allocated for KV streaming (0 when it does
-    // not stream) - the engine's figure, carried on every part's line; this engine keeps no conversations parked
-    // in RAM outside its slots, so every line's `parked` is 0
+    // PLAN-context-panel, output only: the pinned host K/V this engine holds for KV streaming NOW (0 when it does
+    // not stream) - P125g: the granules written so far, read again every time the line is re-printed, so a
+    // re-printed line follows the growing and the giving-back; the engine's figure, carried on every part's line;
+    // this engine keeps no conversations parked in RAM outside its slots, so every line's `parked` is 0
     const uint64_t host_room = kv_host_bytes();
     for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         const FastState* F = m->fast_;
@@ -5288,7 +5316,7 @@ std::vector<Glm5Model::VramReport> Glm5Model::vram_report() const {
         cudaGetLastError();
         r.weights = m->w_arena_bytes_;
         r.kv = m->state_bytes_;
-        r.kv_ram = m->kv_ != nullptr ? m->kv_->host_bytes : 0;
+        r.kv_ram = m->kv_ != nullptr ? m->kv_->pinned_now() : 0;   // P125g: what it holds pinned now
         r.act = m->sc_bytes_ + (F != nullptr ? F->arena_bytes + F->scratch_bytes : 0);
         r.drafter = m->mtp_arena_bytes_ + (m->dflash_ ? m->dflash_->bytes() : 0);
         if (F != nullptr) {
@@ -5325,7 +5353,7 @@ std::vector<std::array<uint64_t, 5>> Glm5Model::vram_fingerprint() const {
         std::array<uint64_t, 5> r;
         r[0] = m->elastic() ? m->el_held() : m->state_bytes_;
         r[1] = m->elp_ != nullptr ? m->el_pool_mapped() : (F != nullptr ? F->pool_bytes : 0);
-        r[2] = m->kv_ != nullptr ? m->kv_->host_bytes : 0;
+        r[2] = m->kv_ != nullptr ? m->kv_->pinned_now() : 0;   // P125g: the same bytes as the VRAM line's kv_ram
         r[3] = m->prefill_borrow_bytes();
         r[4] = m->vision_lend_bytes();
         out.push_back(r);
@@ -7560,6 +7588,7 @@ static bool kda_graph_wanted() {
 bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     (void) hop_in;
     if (!el_.empty() && !seq_grow(seq_index(), p + 1, err)) return false;   // elastic: position p backed
+    if (kv_ != nullptr && !kv_pin(kv_, p + 1, err)) return false;   // P125g: its host pages registered (the window's too)
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
@@ -7921,6 +7950,7 @@ bool Glm5Model::fast_token(int32_t token, std::string& err) {
 bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step, bool sub, bool read_back,
                          const float* emb_staged, bool head) {
     if (!el_.empty() && !seq_grow(seq_index(), p + 1, err)) return false;
+    if (kv_ != nullptr && !kv_pin(kv_, p + 1, err)) return false;   // P125g: the draft block's rows land in the host copy
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
@@ -10049,6 +10079,9 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
             return false;
         }
     }
+    for (Glm5Model* m : parts)   // P125g: the slot's granules registered before its rows are copied into them -
+        if (m->kv_ != nullptr && !kv_pin(m->kv_, n, err)) return false;   //  once the parts proved ready, so a
+                                                                          //  refused load does not hold the pins
     // the part that runs layer il now (the NextN block: the one that carries it), and il's place among its KDA layers
     // and its DSA layers
     const auto owner = [&](int il) -> Glm5Model* {
@@ -10363,6 +10396,9 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
                 return false;
             }
         }
+        // P125g: this part's granules registered once its layout proved right (a slot of another model, or one
+        // this engine cannot lay out, must not leave the pins held) and before any of its rows is written
+        if (m->kv_ != nullptr && !kv_pin(m->kv_, n, err)) return false;
         cudaSetDevice(m->dev_);
         cudaStreamSynchronize(m->fast_->cs);
         if (m->snap_ == nullptr && n_rec > 0 &&

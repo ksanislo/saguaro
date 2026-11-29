@@ -1,3 +1,4 @@
+#include "strata/platform/mac_memory.hpp"
 #include "strata/core/conversation_memory.hpp"
 
 #include <algorithm>
@@ -17,6 +18,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+#if defined(__linux__)
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -252,6 +256,75 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
     return meminfo_kb_bytes(meminfo, "MemAvailable:");
 }
 
+std::optional<uint64_t> conversation_swap_used(std::istream& meminfo) {
+    std::optional<uint64_t> total, free;
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        std::istringstream fields(line);
+        std::string key, value, unit, extra;
+        if (!(fields >> key) || (key != "SwapTotal:" && key != "SwapFree:")) continue;
+        std::optional<uint64_t>& into = key == "SwapTotal:" ? total : free;
+        if (into || !(fields >> value >> unit) || unit != "kB" || (fields >> extra)) return {};
+        uint64_t kb = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), kb);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+            kb > std::numeric_limits<uint64_t>::max() / 1024)
+            return {};
+        into = kb * 1024;
+    }
+    if (meminfo.bad() || (meminfo.fail() && !meminfo.eof())) return {};
+    if (!total) return {};                    // no SwapTotal line: the kernel's swap picture is unknown
+    if (!free) return {};                     // SwapTotal without SwapFree: do not guess
+    return *total >= *free ? *total - *free : 0;
+}
+
+std::optional<uint64_t> host_swap_used_bytes() {
+#if defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    if (!meminfo) return {};
+    return conversation_swap_used(meminfo);
+#elif defined(__APPLE__)
+    // macOS keeps its swap files long after the pressure that filled them has passed, so the swap in use says
+    // nothing about now on its own: it counts only while the kernel says memory is under pressure (warning or
+    // critical), 0 at the normal level - the same "the host is out of RAM now" the Linux reading stands for
+    uint64_t used = 0;
+    if (!strata::platform::mac_swap_used(used)) return {};
+    return strata::platform::mac_memory_pressure() >= 2 ? used : 0;
+#else
+    return {};
+#endif
+}
+
+std::optional<uint64_t> host_swap_io_bytes() {
+#if defined(__linux__)
+    // PLAN-p125y c3: pswpin + pswpout (pages since boot) - the swap's MOVEMENT, which the meminfo level hides.
+    // macOS gates its swap reading on its memory-pressure level (above), which already says NOW; Windows has
+    // no swap-in/out counter: off those the caller keeps the level-only rule (park::Memory::swap_recent unset).
+    std::ifstream vmstat("/proc/vmstat");
+    if (!vmstat) return {};
+    uint64_t pages = 0;
+    bool found = false;
+    std::string line;
+    while (std::getline(vmstat, line)) {
+        std::istringstream fields(line);
+        std::string key, value;
+        if (!(fields >> key >> value) || (key != "pswpin" && key != "pswpout")) continue;
+        uint64_t n = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return {};
+        pages += n;
+        found = true;
+    }
+    if (!found) return {};   // a kernel that does not export the counters: unknown, not zero
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uint64_t page = ps > 0 ? (uint64_t) ps : 4096;
+    if (pages > std::numeric_limits<uint64_t>::max() / page) return {};
+    return pages * page;
+#else
+    return {};
+#endif
+}
+
 void set_memory_limit_bytes(uint64_t bytes) { g_memory_limit_bytes.store(bytes, std::memory_order_relaxed); }
 uint64_t memory_limit_bytes() { return g_memory_limit_bytes.load(std::memory_order_relaxed); }
 
@@ -286,6 +359,11 @@ std::optional<HostMemoryReading> sample_host_memory() {
     return combine(std::min<uint64_t>(status.ullAvailPhys, status.ullAvailPageFile), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes());
 #elif defined(__linux__)
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+#elif defined(__APPLE__)
+    // free + speculative + inactive + purgeable pages (MemAvailable's sense), of hw.memsize; no cgroups on macOS
+    strata::platform::MacHostMemory m;
+    if (!strata::platform::mac_host_memory(m)) return {};
+    return combine(m.available, m.total, CgroupScan{}, memory_limit_bytes());
 #else
     return {};
 #endif

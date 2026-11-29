@@ -1,4 +1,5 @@
-// serve/web/settings.js - the Settings dialog: General, Model (the context size and the port: each a restart), Savings
+// serve/web/settings.js - the Settings dialog: General, Model (the context size and the port: each a restart), Network
+// (the client networks the server answers, the low-priority idle grace), Savings
 // (the API prices the sidebar's Saved counts with), Chat defaults (sampling, thinking, shared with other apps), Instructions, Tools (MCP), Connect your tools, Data, About and
 // updates.  A change applies at once; the two that restart the model ask first.
 import {html, useEffect, useRef, useState} from "./preact.js";
@@ -6,8 +7,8 @@ import {MOD, api, ctxfmt, fmt, gb, isPhone, modelLabel, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, ctxYarn, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared,
+import {allowError, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, ctxYarn, fetchReport, idleError, loadCtxInfo, loadMcp, loadNetInfo, loadPortInfo, loadShared,
+        budgetError, loadThinkBudget, saveAllow, saveIdleGrace, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared,
         unloaded, whenHealth} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
@@ -17,6 +18,7 @@ import {CtxSlider, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 const SECTIONS = [
   {id: "general", label: "General", icon: "settings"},
   {id: "model", label: "Model", icon: "cpu"},
+  {id: "network", label: "Network", icon: "globe"},
   {id: "savings", label: "Savings", icon: "dollar"},
   {id: "chat", label: "Chat defaults", icon: "gauge"},
   {id: "instr", label: "Instructions", icon: "edit"},
@@ -109,6 +111,55 @@ function Model() {
                         : `Saved for the next start: this server was not started by Saguaro's start script, so it stays on ${pi.port} until then.`}</span>
         ${pv >= 1024 && pv <= 65535 ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${() => confirmPort(pv)}>Move to ${pv}</button>` : null}
       </div>` : null}` : null}`;
+}
+
+// ------------------------------------------------------------------ Network: the allow list and the low-priority idle grace
+// ("allow" and SAGUARO_PRIORITY_IDLE_S, serve/server.py).  Both are followed at once - the server checks every
+// connection as it arrives, and the queue re-reads the grace on each grant check - so nothing here needs a restart.
+export function Network() {   // (exported for serve/test_dashboard.py: it walks the section, as the Tools rows are)
+  const n = S.netInfo;
+  const [allow, setAllow] = useState(null), [idle, setIdle] = useState(null);
+  useEffect(() => { setAllow(null); setIdle(null); }, [n && JSON.stringify(n)]);
+  if (S.health.supervisor) return html`<h3>Network</h3>
+    <p class="set-note">This server runs under ${S.health.supervisor}: which networks it answers and how its queue
+      favours the low-priority requests are its configuration, not this page's. Behind a proxy on this PC every
+      client arrives as this PC - filter there.</p>`;
+  if (!n) return html`<h3>Network</h3>
+    <p class="set-note">${unloaded() ? UNLOADED : "Reading the server's network settings…"}</p>`;
+  if (!n.saved) return html`<h3>Network</h3>
+    <div class="set-block"><span class="set-row__label">Answer only these networks</span>
+      <span class="set-row__sub">${n.allow.length ? n.allow.join(", ") : "Every client the listening address reaches"}.
+        Nothing to save here: this server runs without a config - start it with --allow or SAGUARO_ALLOW to set it.</span></div>
+    <div class="set-block"><span class="set-row__label">Low-priority idle grace</span>
+      <span class="set-row__sub">${n.idle_s} s. Nothing to save here: start the server with SAGUARO_PRIORITY_IDLE_S to change it.</span></div>`;
+  const cur = n.allow.join(", "), text = allow != null ? allow : cur;
+  const aChanged = text.trim() !== cur, aBad = aChanged ? allowError(text) : "";
+  const iCur = String(n.idle_s), iText = idle != null ? idle : iCur, iChanged = iText.trim() !== iCur;
+  const iBad = iChanged ? idleError(iText) : "";
+  return html`<h3>Network</h3>
+    <div class="set-block">
+      <label class="field"><span class="field__label">Answer only these networks</span>
+        <span class="set-row__sub">The client networks the server answers, e.g. "192.168.40.0/22" or "10.0.0.5" - several
+          separated by commas, a bare address is one host. Anyone else is closed before a byte is read. This PC is always
+          answered, so this cannot lock you out, and new connections follow a change right away - no restart; the list is
+          saved in the run config. Empty: every client the listening address reaches.</span>
+        <span class="set-row__ctl"><input id="set-allow" class="input input--key" value=${text} placeholder="everyone" spellcheck="false"
+          aria-label="The networks the server answers" aria-invalid=${aChanged && aBad ? "true" : "false"}
+          onInput=${(e) => setAllow(e.target.value)}
+          onKeyDown=${(e) => { if (e.key === "Enter" && aChanged && !aBad) saveAllow(text); }}/>
+        ${aChanged && !aBad ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${() => saveAllow(text)}>Save</button>` : null}</span></label>
+      ${aChanged && aBad ? html`<span class="set-row__sub" role="alert">${aBad}</span>` : null}</div>
+    <div class="set-block">
+      <label class="field"><span class="field__label">Low-priority idle grace</span>
+        <span class="set-row__sub">Seconds the model stays reserved for ordinary requests after an answer ends: a
+          low-priority request starts, or resumes after a pause, only past that idle time (0 = no grace). It applies at
+          once and is saved in the run config; the default is 5 s.</span>
+        <span class="set-row__ctl"><input id="set-idle" class="input input--num" inputmode="decimal" value=${iText}
+          aria-label="Low-priority idle grace in seconds" aria-invalid=${iChanged && iBad ? "true" : "false"}
+          onInput=${(e) => setIdle(e.target.value)}
+          onKeyDown=${(e) => { if (e.key === "Enter" && iChanged && !iBad) saveIdleGrace(iText); }}/>
+        ${iChanged && !iBad ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${() => saveIdleGrace(iText)}>Save</button>` : null}</span></label>
+      ${iChanged && iBad ? html`<span class="set-row__sub" role="alert">${iBad}</span>` : null}</div>`;
 }
 
 // ------------------------------------------------------------------ Thinking budget (the model's run config; applies at once)
@@ -501,13 +552,13 @@ export function About() {   // (exported for serve/test_dashboard.py: it walks t
 }
 
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, model: Model, savings: Savings, chat: ChatDefaults, instr: Instructions, tools: Tools, connect: Connect, data: Data, about: About};
+const BODIES = {general: General, model: Model, network: Network, savings: Savings, chat: ChatDefaults, instr: Instructions, tools: Tools, connect: Connect, data: Data, about: About};
 
-// the dialog's six asks of the server.  Behind llama-swap each one is an upstream request that loads the model, so every
+// the dialog's seven asks of the server.  Behind llama-swap each one is an upstream request that loads the model, so every
 // loader refuses while the gate is closed (server.js) - opening Settings over an unloaded model then asks nothing, and
 // the rows say "unloaded - the next message loads it"; the browser's own settings show all along.
 export function loadSettingsRows() {
-  loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate();
+  loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadNetInfo(); loadThinkBudget(); loadUpdate();
 }
 
 export function SettingsDialog() {

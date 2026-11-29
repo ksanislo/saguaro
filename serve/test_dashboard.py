@@ -520,6 +520,11 @@ QFN_INFO = ("INFO logit_bias=1 context=1048576 kv=q8_0 kv_resident=65536 kv_byte
 QFN_KIND = "INFO engine_kind=qfn experts=13824 vram_slots=16384 vram_gb=50.8 ram_slots=0 ram_gb=63.4"
 QFN_STAT = ("STAT tok_s=21.40 ms_tok=46.73 vram_hit=0.9512 ram_fetch=0.487 disk=0.000 promo=0.031 vram_used=4096 "
             "vram_slots=5120 ram_used=9728 ram_gb=71.2 vram_gb=2.4 disk_gb=0.0 draft_acc=37 draft_off=58 active=1")
+# P125s: the same line from a --resident-budget-gib rig: the RAM tier is the complement's experts and bytes,
+# disk= counts this window's file-tier reads per token and disk_gb the experts only the SSD holds
+QFN_STAT_SSD = ("STAT tok_s=14.20 ms_tok=70.42 vram_hit=0.6112 ram_fetch=1.204 disk=1.876 promo=0.002 "
+                "vram_used=4096 vram_slots=5120 ram_used=2048 ram_gb=11.0 vram_gb=2.4 disk_gb=70.2 "
+                "draft_acc=12 draft_off=36 active=1")
 QFN_HMEM = "HMEM 3221225472 6442450944 2 1073741824 2147483648"
 QFN_KMEM = "KMEM 1 0 4294967296 1073741824 536870912"
 QFN_SESS = ('INFO sess_json={"files":2,"bytes":73400320,"max_bytes":1073741824,"max_files":16,"max_age_days":14,'
@@ -556,7 +561,12 @@ class QfnStatsToMonitor(unittest.TestCase):
         """The fixtures above are the formats generate.cpp prints (T6a's mtp= and promo= included) and the driver
         still passes its special lines through into engine.info / the session folder's state."""
         self.assertIn("mtp_max=%d mtp=%d lookup=%d vram_free_mib=%lld", QFN_CPP)
-        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=0.000 promo=%.3f "', QFN_CPP)
+        # P125s: disk= and disk_gb= are read fields now (a --resident-budget-gib rig's file tier), never the old
+        # constants - the printf prints them from its computed tiers
+        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=%.3f "', QFN_CPP)
+        self.assertIn("vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f ", QFN_CPP)
+        self.assertNotIn("disk=0.000 promo=%.3f", QFN_CPP)
+        self.assertNotIn("disk_gb=0.0 \"", QFN_CPP)
         self.assertIn('"INFO engine_kind=qfn experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f\\n"',
                       QFN_CPP)
         for src in (QFN_DRIVER, QFN_GEN):
@@ -1076,6 +1086,20 @@ console.log(JSON.stringify({glm: sv.tierShares(n, {experts: 2000}), none: sv.tie
         self.assertIsNone(got["none"]["diskGb"])                                   # (an engine that reports no bytes: the count alone)
         self.assertEqual((got["full"]["disk"], got["full"]["diskGb"]), (0, 0))
 
+    def test_a_qfn_stat_line_with_disk_draws_a_nonzero_ssd_share(self):
+        # P125s: a --resident-budget-gib rig's STAT line (the complement's ram_used/ram_gb, the file tier's disk
+        # and disk_gb) through the QFN driver and into tierShares: the bar shows an SSD share, not RAM-everything
+        drv = QfnStatsToMonitor("test_the_lines_are_the_formats_the_engine_prints")
+        n = drv.driver([QFN_KIND, QFN_STAT_SSD]).stat
+        self.assertEqual((n["disk"], n["ram_used"], n["ram_gb"], n["disk_gb"]), (1.876, 2048.0, 11.0, 70.2))
+        fields = json.dumps({k: n[k] for k in ("vram_used", "ram_used", "vram_gb", "ram_gb", "disk_gb")})
+        eng = json.dumps({"engine_kind": "qfn", "engine": "0.1.49.2", "experts": 13824})   # (QFN_KIND's experts)
+        got = self.node(f"console.log(JSON.stringify(sv.tierShares({fields}, {eng})));\n")
+        self.assertEqual((got["vu"], got["ru"], got["total"]), (4096, 2048, 13824))
+        self.assertEqual(got["disk"], 13824 - 4096 - 2048)                        # (the experts only the SSD holds)
+        self.assertGreater(got["disk"], 0)
+        self.assertEqual((got["vramGb"], got["ramGb"], got["diskGb"]), (2.4, 11.0, 70.2))
+
     def test_context_slider_reaches_each_models_own_top(self):
         # the Models page's Context size: Settings > Model's stops over each model's range (its trained context, up to
         # 1M), the size a config has kept as a stop of its own
@@ -1178,6 +1202,147 @@ console.log(JSON.stringify({off, offConn, log, conn: st.S.conn, metrics: !!st.S.
         self.assertEqual(got["conn"], "ok")
         self.assertTrue(got["metrics"])
 
+    def test_the_gate_needs_no_supervisor_name_only_lama_swap_running(self):
+        # P125n (mangonel 11-27): llama-swap started the server through a wrapper script, its parent-process
+        # detection missed, /health said no supervisor - and the page took that for "no gate here" and polled
+        # /metrics under /upstream/ every second, which is exactly the request llama-swap loads a model on (the
+        # unloaded model was back on the card within a minute).  The gate now trusts the probe's answer, not the
+        # name in /health: under /upstream/, llama-swap's {"running": [...]} decides.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = null;   // (/health never named the supervisor)
+const log = [];
+let ready = false;
+globalThis.fetch = async (u) => { log.push(u);
+  return {ok: true, status: 200, json: async () => u.endsWith("/running")
+    ? {running: ready ? [{model: "glm-5.3-flash", state: "ready"}] : [{model: "other", state: "ready"}]}
+    : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
+await sv.poll();
+const off = {log: log.slice(), conn: st.S.conn, metricsNull: st.S.metrics === null};
+ready = true;
+await sv.poll(); sv.stopPoll();                                     // (back on the card: the usual health, metrics)
+console.log(JSON.stringify({off, log: log.slice(), conn: st.S.conn}));""")
+        self.assertEqual(got["off"]["log"], ["/running"])           # (asked nothing of the model, name or no name)
+        self.assertEqual(got["off"]["conn"], "unloaded")
+        self.assertTrue(got["off"]["metricsNull"])
+        self.assertEqual(got["log"], ["/running", "/running", "health", "metrics"])   # (back: its facts, then the poll)
+        self.assertEqual(got["conn"], "ok")
+
+    def test_the_load_button_is_the_one_deliberate_request_while_unloaded(self):
+        # P125n: the quiet unloaded state now says so and offers a Load button for the ONE request that does it on
+        # purpose (a /health llama-swap answers by starting the model and holding the request until it is ready);
+        # a second click asks nothing, and the polls stay on /running until it says ready.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const log = [];
+let ready = false;
+globalThis.fetch = async (u) => { log.push(u);
+  return {ok: true, status: 200, json: async () => u.endsWith("/running")
+    ? {running: ready ? [{model: "glm-5.3-flash", state: "ready"}] : []}
+    : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
+await sv.poll();                                                    // (off the card: the gate closed)
+await sv.loadNow();                                                 // (the click: the one deliberate request)
+await sv.loadNow();                                                 // (and no second one while it is in flight)
+const clicked = {log: log.slice(), waking: sv.waking()};
+ready = true;
+await sv.poll(); sv.stopPoll();                                     // (ready: health once, metrics back, waking off)
+console.log(JSON.stringify({clicked, log: log.slice(), waking: sv.waking(), conn: st.S.conn}));""")
+        self.assertEqual(got["clicked"]["log"], ["/running", "health"])   # (the deliberate /health, nothing else)
+        self.assertTrue(got["clicked"]["waking"])                   # (... and until /running says ready it is loading)
+        self.assertEqual(got["log"], ["/running", "health", "/running", "health", "metrics"])
+        self.assertFalse(got["waking"])
+        self.assertEqual(got["conn"], "ok")
+
+    def test_the_unloaded_monitor_card_offers_the_load_button(self):
+        # P125n: what the off-card Monitor page shows instead of the figures: the unloaded sentence with its Load
+        # button, and while that request is in flight, the loading sentence with no second button.
+        got = self.node(self.WALK + """
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const mo = await import(web + "/monitor.js");
+const log = [];
+let ready = false;
+globalThis.fetch = async (u) => { log.push(u);
+  return {ok: true, status: 200, json: async () => u.endsWith("/running")
+    ? {running: ready ? [{model: "glm-5.3-flash", state: "ready"}] : []}
+    : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
+await sv.poll();                                                    // (off the card)
+st.S.metrics = null;
+const keep = (v) => strs(v).filter((s) => s.startsWith("Unloaded -") || s.includes("Loading the model") || s === "Load it now");
+const closed = keep(mo.MonitorPage());
+await sv.loadNow();                                                 // (the button was clicked)
+const wakingTree = keep(mo.MonitorPage());
+sv.stopPoll();
+console.log(JSON.stringify({closed, wakingTree}));""")
+        self.assertEqual(len(got["closed"]), 2, got["closed"])      # (the sentence and the button, nothing else)
+        self.assertTrue(any(s.startswith("Unloaded") for s in got["closed"]), got["closed"])
+        self.assertIn("Load it now", got["closed"])
+        self.assertEqual(len(got["wakingTree"]), 1, got["wakingTree"])
+        self.assertTrue(got["wakingTree"][0].startswith("Loading the model"), got["wakingTree"])
+
+    def test_booting_off_card_asks_no_turbo_and_asks_it_once_the_gate_opens(self):
+        # P125n: app.js' boot chain calls loadTurbo() - api/turbo under /upstream/ is an upstream request like
+        # /metrics, so a page opened or restored off the card loaded the model back with it (the last unguarded
+        # loader of the boot chain).  It refuses while the gate is closed; app.js re-arms it through whenHealth, and
+        # the first health after the gate opens brings the Turbo state.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const tb = await import(web + "/turbo.js");
+const log = [];
+let ready = false;
+globalThis.fetch = async (u) => { log.push(u);
+  return {ok: true, status: 200, json: async () => u.endsWith("/running")
+    ? {running: ready ? [{model: "glm-5.3-flash", state: "ready"}] : []}
+    : u === "api/turbo" ? {supported: true, on: false, engine: false, plan: {}, env: {}, restarts: false}
+    : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
+await sv.poll();                                                    // (off the card)
+await tb.loadTurbo();                                               // (the boot's call: asks nothing, wants nothing)
+const off = {log: log.slice(), unavailable: !!st.S.turbo.unavailable};
+ready = true;
+await sv.poll();                                                    // (back on the card: its health lands)
+await tb.loadTurbo();                                               // (... and the re-armed call asks once)
+sv.stopPoll();
+console.log(JSON.stringify({off, log: log.slice(), turbo: {supported: st.S.turbo.supported,
+                                                           unavailable: !!st.S.turbo.unavailable}}));""")
+        self.assertEqual(got["off"]["log"], ["/running"])           # (off-card boot: nothing asked of the model)
+        self.assertFalse(got["off"]["unavailable"])                 # (not marked "no Turbo": nothing was answered)
+        self.assertEqual(got["log"], ["/running", "/running", "health", "metrics", "api/turbo"])
+        self.assertTrue(got["turbo"]["supported"])                  # (the state is here as soon as it may be asked)
+        self.assertFalse(got["turbo"]["unavailable"])
+
+    def test_a_resumed_answer_waits_out_the_closed_gate(self):
+        # P125n: an answer cut off by a reload - or one whose stream died when llama-swap unloaded the model - took
+        # itself back up through v1/strata/stream every 2 s for ten minutes, and behind llama-swap every one of
+        # those reconnects is an upstream request that loads the model straight back.  While the gate is closed it
+        # waits; once /running says ready, it takes the stream up again.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const ch = await import(web + "/chats.js");
+const log = [];
+let ready = false;
+globalThis.fetch = async (u) => { log.push(u);
+  if (u.startsWith("v1/strata/stream")) return {ok: false, status: 404, json: async () => ({})};
+  return {ok: true, status: 200, json: async () => u.endsWith("/running")
+    ? {running: ready ? [{model: "glm-5.3-flash", state: "ready"}] : []}
+    : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
+await sv.poll();                                                    // (the model is off the card)
+const c = ch.newChatObj(); st.S.current = c; st.S.chats = [c];
+c.messages.push({role: "user", text: "tell me about cacti"});
+c.messages.push({role: "assistant", text: "", pending: true, job: "j1"});
+ch.resumePending();                                                 // (the reload took this chat back up)
+await new Promise((ok) => setTimeout(ok, 300));
+const off = {log: log.slice(), conn: st.S.conn};
+ready = true;
+await sv.poll();                                                    // (back on the card)
+await new Promise((ok) => setTimeout(ok, 6200)); sv.stopPoll();     // (its wait is over: the stream is asked again)
+console.log(JSON.stringify({off, asked: log.filter((u) => u.startsWith("v1/strata/stream"))}));""")
+        self.assertEqual(got["off"]["log"], ["/running"])           # (the reconnect loop asked nothing of the model)
+        self.assertEqual(got["off"]["conn"], "unloaded")
+        self.assertEqual(got["asked"], ["v1/strata/stream?id=j1&from=0"])   # (the gate open: it takes the answer up)
+
     def test_a_hidden_tab_asks_nothing_in_every_setup(self):
         # a hidden tab stops all polling - plain, and behind llama-swap; visible again it picks up at once
         got = self.node("""
@@ -1202,21 +1367,24 @@ console.log(JSON.stringify({hiddenPlain, shown, hiddenSwap: log.slice(), conn: s
         self.assertEqual(got["conn"], "ok")
 
     def test_not_behind_llama_swap_polls_exactly_as_before(self):
-        # no supervisor (the usual single-server setup), or an /upstream/ path without one (another proxy): /metrics
-        # directly, as before - /running is never asked
+        # no supervisor (the usual single-server setup): /metrics directly, as before - /running is never asked.
+        # An /upstream/ path whose /running is NOT llama-swap's {"running": [...]} shape (another proxy under that
+        # path): the probe is asked once, gets no shape to trust, and the page polls as before - P125n dropped the
+        # old /health supervisor-name condition (a llama-swap that started us through a wrapper script never got
+        # named, and the page polled /metrics under /upstream/ and woke the model), but a foreign answer is still
+        # "no gate here", not "off the card".
         got = self.node("""
 const log = [];
 globalThis.fetch = async (u) => { log.push(u);
   return {ok: true, status: 200, json: async () => ({model: "glm-5.3-flash", live: {state: "idle"}})}; };
 await sv.poll(); sv.stopPoll();
 const plain = log.slice();
-location.pathname = "/upstream/glm-5.3-flash/";                     // (the path alone is not enough: health said no supervisor)
-st.S.health.supervisor = null;
+location.pathname = "/upstream/glm-5.3-flash/";
 await sv.poll(); sv.stopPoll();
 console.log(JSON.stringify({plain, pathOnly: log.slice(), conn: st.S.conn}));""")
-        self.assertEqual(got["plain"], ["metrics"])
-        self.assertEqual(got["pathOnly"], ["metrics", "metrics"])
-        self.assertEqual(got["conn"], "ok")
+        self.assertEqual(got["plain"], ["metrics"])                                    # (plain port: no probe, ever)
+        self.assertEqual(got["pathOnly"], ["metrics", "/running", "metrics"])          # (probe once; its answer is
+        self.assertEqual(got["conn"], "ok")                                            #  not llama-swap's: poll on)
 
     def test_the_first_poll_of_a_page_load_asks_no_health_of_its_own(self):
         # (the model-names review's nit 2: app.js starts poll() next to loadChats().then(loadHealth), and the first
@@ -1426,7 +1594,8 @@ const strs = (v, out = []) => {
 };"""
 
     def test_opening_settings_while_unloaded_asks_only_running(self):
-        # (the P2 review's L3: Settings' six asks - settings, mcp, api/context, api/port, api/thinking-budget,
+        # (the P2 review's L3: Settings' seven asks - settings, mcp, api/context, api/port, api/network,
+        # api/thinking-budget,
         # api/update - are upstream requests behind llama-swap too, and the dialog's open effect fired them all:
         # a click that wanted the dialog, not the model. Every loader now refuses while the gate is closed, the
         # server-backed rows say "unloaded - the next message loads it" (the browser's own settings show all
@@ -1447,6 +1616,7 @@ globalThis.fetch = async (u) => { log.push(u);
     : u === "mcp" ? {servers: [{status: "ready", name: "x", transport: "stdio", tools: [{tool: "t"}]}], tools: 1}
     : u === "api/context" ? {context: 32768, min: 4096, max: 262144}
     : u === "api/port" ? {port: 8080, restarts: false, saved: true}
+    : u === "api/network" ? {allow: ["192.168.40.0/22"], idle_s: 5, saved: true}
     : u === "api/thinking-budget" ? {budget: 0, supported: true, saved: true}
     : u === "api/update" ? {enabled: false, current: "9.9.9"}
     : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
@@ -1460,12 +1630,12 @@ await sv.poll();                                                // (back on the 
 await new Promise((ok) => setTimeout(ok, 100)); sv.stopPoll();
 console.log(JSON.stringify({unloaded,
   asked: log.filter((u) => !u.endsWith("/running") && u !== "health" && u !== "metrics"),
-  loaded: st.S.ctxInfo !== null && st.S.portInfo !== null && st.S.thinkBudget !== null && st.S.update !== null
-          && (st.S.mcp.servers || []).length === 1}));""")
+  loaded: st.S.ctxInfo !== null && st.S.portInfo !== null && st.S.netInfo !== null && st.S.thinkBudget !== null
+          && st.S.update !== null && (st.S.mcp.servers || []).length === 1}));""")
         self.assertEqual(got["unloaded"]["log"], ["/running"])   # (the open dialog asked nothing of the model)
         self.assertTrue(got["unloaded"]["note"])                 # (Tools says what stands in for the servers)
-        self.assertEqual(sorted(got["asked"]), sorted(["settings", "mcp", "api/context", "api/port",
-                                                       "api/thinking-budget", "api/update"]))   # (ready: all six once)
+        self.assertEqual(sorted(got["asked"]), sorted(["settings", "mcp", "api/context", "api/port", "api/network",
+                                                       "api/thinking-budget", "api/update"]))   # (ready: all seven once)
         self.assertTrue(got["loaded"])
 
     def test_the_meter_re_estimates_when_the_chat_changes_while_unloaded(self):
@@ -1651,6 +1821,49 @@ console.log(JSON.stringify({about: strs(aboutTree), head: strs(headTree), report
         self.assertIn("on this machine", " ".join(got["head"]))
         self.assertNotIn("9.9.9", got["report"])                       # (Copy report: the engine's INFO pairs are out)
         self.assertIn("Engine: arena_mib=70000 engine_kind=qfn experts=13824", got["report"])  # (... its facts stay)
+
+    def test_network_shows_the_allow_list_and_the_idle_grace(self):
+        # (S1: Settings > Network - the server's live allow list and the low-priority idle grace in the page's own
+        # words, a run without a config said instead of offered, and a supervised server pointing at its supervisor.
+        # The entry check is parse_allow's, told here: a bad entry names itself, good ones pass.)
+        got = self.node(self.WALK + """
+const se = await import(web + "/settings.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const shoot = async (f) => { let t; const c = () => { t = f(); return null; };
+                             render(html`<${c}/>`, el); await new Promise((ok) => setTimeout(ok, 50)); return strs(t); };
+st.S.netInfo = {allow: ["192.168.40.0/22", "10.0.0.5/32"], idle_s: 7.5, saved: true};
+const shown = await shoot(se.Network);
+st.S.netInfo = {allow: [], idle_s: 5, saved: false};
+const unsaved = await shoot(se.Network);
+st.S.netInfo = {allow: [], idle_s: 5, saved: true}; st.S.health.supervisor = "llama-swap";
+const under = await shoot(se.Network);
+const checks = {bad: sv.allowError("192.168.400.0/22"), mixed: sv.allowError("192.168.40.0/22, 10.0.0.5 ::1"),
+                scoped: sv.allowError("fe80::1%eth0"), pfxBig: sv.allowError("fe80::1/200"),
+                grace0: sv.idleError("0"), graceBig: sv.idleError("3601"),
+                list: sv.allowList("192.168.40.0/22, 10.0.0.5\\nfe80::1")};
+console.log(JSON.stringify({shown, unsaved, under, checks}));""")
+        shown = " ".join(got["shown"])
+        self.assertIn("Answer only these networks", shown)
+        self.assertIn("192.168.40.0/22, 10.0.0.5/32", shown)     # (the applied list, as the server holds it)
+        self.assertIn("Low-priority idle grace", shown)
+        self.assertIn("7.5", shown)                              # (the grace it reads now, not the default)
+        self.assertIn("no restart", shown)                       # (said: the change is followed at once)
+        unsaved = " ".join(got["unsaved"])
+        self.assertIn("Every client the listening address reaches", unsaved)
+        self.assertIn("without a config", unsaved)               # (nothing offered that could not be saved)
+        self.assertNotIn("Save", unsaved)
+        under = " ".join(got["under"])
+        self.assertIn("This server runs under", under)           # (llama-swap owns it: the row points there)
+        self.assertIn("llama-swap", under)
+        self.assertIn("192.168.400.0/22 is not a network", got["checks"]["bad"])   # (parse_allow's check, in words)
+        self.assertEqual(got["checks"]["mixed"], "")
+        self.assertEqual(got["checks"]["scoped"], "")            # (a scoped IPv6, as parse_allow takes it in)
+        self.assertIn("not a network", got["checks"]["pfxBig"])  # (the shape passes, parse_allow refuses the 200)
+        self.assertEqual(got["checks"]["grace0"], "")
+        self.assertIn("3600", got["checks"]["graceBig"])
+        self.assertEqual(got["checks"]["list"], ["192.168.40.0/22", "10.0.0.5", "fe80::1"])
 
 
 if __name__ == "__main__":

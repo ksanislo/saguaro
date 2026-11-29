@@ -157,7 +157,10 @@ expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512).
 (`SAGUARO_IK2_EP_SPLIT`, GPU 1's share), each GPU with its own cache and link; attention and the KV cache stay on GPU 0.
 Without it the layers are split between the GPUs.
 
-**Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
+**Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop` -
+its solo line adds `keepread` where a STOP keeps the read at the chunk boundary its passes ran to (off with
+`SAGUARO_IK2_KEEP=0`, KV-streaming or KV-Q4, or a drafter without `SAGUARO_IK2_DRAFT_SNAP`); `--parallel` says
+`READY <ctx> stop multi=N` and no word, since a stopped reader's slot is reset and its prompt dropped - then
 `GEN`, `PP`, `T`, `DONE`, `STOP`), keeps the conversation's cache for its next turn, and ends a request at
 `<|content_model_end_sampling|>` and `<|endoftext|>` (`--eos` to change). The server side:
 

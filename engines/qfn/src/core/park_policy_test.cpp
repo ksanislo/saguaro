@@ -15,14 +15,15 @@ void check(bool ok, const char* label) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
 constexpr uint64_t G = 1ull << 30;
-Entry entry(uint64_t serial, uint64_t gib, bool on_disk, double idle = 100.0, bool keep = false) {
-    return {serial, gib * G, gib * 80000, idle, on_disk, keep};
+Entry entry(uint64_t serial, uint64_t gib, bool on_disk, double idle = 100.0, bool keep = false,
+            bool paused = false) {
+    return {serial, gib * G, gib * 80000, idle, on_disk, keep, paused};
 }
 std::string said(const std::vector<Action>& a) {
     std::string s;
     for (const Action& x : a)
-        s += std::to_string(x.serial) + (x.what == Do::drop ? "d" : x.what == Do::write_drop ? "w" : "u") + ":" +
-             why_name(x.why) + " ";
+        s += std::to_string(x.serial) + (x.what == Do::drop ? "d" : x.what == Do::write_drop ? "w"
+                                        : x.what == Do::write ? "q" : "u") + ":" + why_name(x.why) + " ";
     return s;
 }
 }  // namespace
@@ -105,6 +106,34 @@ int main() {
               plan(four, parked, 90 * G, 0, above, lim, true, true).empty(),
               "1 GiB over the hard floor is the resident mode working again, not pressure");
     }
+    // PLAN-p124x: swap in use above the bar voids the credit - the mortar box ran 2-5 GiB of swap behind a
+    // credited-calm reading while the releases did nothing (report 1.4), so "the kernel already moved working
+    // pages to disk" is what the parks must answer to, however much the engine itself pins.
+    {
+        check(lim.swap_bytes == 256ull << 20,
+              "the swap bar is 256 MiB: above a calm box's residual dust, under every mortar storm (392 MiB+)");
+        check(!swap_high(mortar, lim), "no swap reading: only the floor rules decide, as before");
+        Memory dust = mortar;
+        dust.swap_used = 64ull << 20;   // residual swap under the bar: idle daemons paged out once
+        check(!swap_high(dust, lim) && pressure_need(dust, lim) == 0 &&
+              plan(four, parked, 90 * G, 0, dust, lim, true, true).empty(),
+              "64 MiB of residual swap is dust: the credit holds and the parks stay");
+        Memory edge = dust;
+        edge.swap_used = lim.swap_bytes;
+        check(!swap_high(edge, lim), "swap exactly at the bar is not above it");
+        Memory storm = mortar;
+        storm.swap_used = 2 * G;   // the mortar shape
+        check(swap_high(storm, lim), "swap above the bar: the host is out of RAM, the pinned tier gives no calm");
+        check(pressure_need(storm, lim) == 10 * G,
+              "the raw reading decides again: the same 8 GiB under the 16 GiB floor asks 8 + an eighth back");
+        check(said(plan(four, parked, 90 * G, 0, storm, lim, true, true)) == "1d:pressure 3d:pressure 2w:pressure ",
+              "68 GiB pinned and 2 GiB in swap: on disk first, then written - the parks give back before the storm");
+        Limits off = lim;
+        off.swap_bytes = 0;   // SAGUARO_PARK_SWAP_MIB=0
+        check(!swap_high(storm, off) && pressure_need(storm, off) == 0 &&
+              plan(four, parked, 90 * G, 0, storm, off, true, true).empty(),
+              "the swap rule is off when its env says 0: exactly the P124a behaviour");
+    }
     // memory stalls with RAM above the floor: one entry a round, only when the caller says a round is due
     const Memory stalled{40 * G, 23.5};
     check(said(plan(four, parked, 90 * G, 0, stalled, lim, true, true)) == "1d:pressure ", "memory stalls: the oldest entry on disk");
@@ -124,6 +153,98 @@ int main() {
         check(said(plan(e, parked, 90 * G, 0, calm, idle, true, true)) == "1d:idle 2w:idle ", "idle past the limit: dropped if on disk, else written first");
         check(said(plan(e, parked, 90 * G, 0, calm, idle, false, true)) == "1d:idle ", "never the only copy: without a folder an unwritten idle entry stays");
         check(said(plan(e, parked, 21 * G, 0, calm, idle, true, true)) == "1d:budget 2w:idle ", "one action an entry");
+    }
+    // P125x (mortar card run 2026-11-28, lost_read.sh): a conversation parked WITH a prompt read paused between
+    // two layers has no file that could carry it - the format holds no pause rows, and its cells past the pause
+    // are written for the lower layers alone. Such an entry never counts as on disk (an OLDER file of the same
+    // conversation is not newer than the pause: the run dropped the 70,400-token paused park beside the stale
+    // 42,240-token file whose deepest checkpoint matched), is never written, and leaves only unsaved - under
+    // the hard floor, or past the idle limit where nobody came back for the read.
+    {
+        const std::vector<Entry> one{entry(9, 2, false, 100.0, false, true)};
+        check(plan(one, 2 * G, 90 * G, 0, calm, lim, true, true).empty(),
+              "room and calm: a paused park stays, nothing is released");
+        check(plan(one, 2 * G, 0, 0, calm, lim, true, true).empty(),
+              "the live K/V filling the pool does not drop a paused read: its request resumes within seconds");
+        check(plan(one, 2 * G, 90 * G, 0, low, lim, true, true).empty(),
+              "ordinary pressure waits for the paused park too (mortar released its parks at 10 GiB free)");
+        check(said(plan(one, 2 * G, 90 * G, 0, dire, lim, true, true)) == "9u:unsaved ",
+              "the hard floor is the exception: a paused park leaves UNSAVED, a file could not hold it");
+        const std::vector<Entry> stale{entry(10, 2, true, 100.0, false, true)};   // an older file of the same conversation
+        check(plan(stale, 2 * G, 90 * G, 0, low, lim, true, true).empty(),
+              "the stale file of the same conversation does not make a paused image droppable");
+        check(said(plan(stale, 2 * G, 90 * G, 0, dire, lim, true, true)) == "10u:unsaved ",
+              "hard floor with the stale file present: still unsaved - that file holds neither its pause nor its rows");
+        {
+            Limits idle = lim;
+            idle.idle_s = 1800;
+            const std::vector<Entry> aged{entry(9, 2, false, 2000.0, false, true)};
+            check(said(plan(aged, 2 * G, 90 * G, 0, calm, idle, true, true)) == "9u:idle ",
+                  "idle past the limit (nobody came back for the read): unsaved, never written");
+            check(said(plan(aged, 2 * G, 90 * G, 0, calm, idle, false, true)) == "9u:idle ",
+                  "idle with no folder either: it leaves unsaved, the conversation's next turn reads its prompt again");
+        }
+    }
+    // PLAN-p124a2: adopting the turn save's host capture instead of copying the K/V a second time. Only the
+    // conjunction adopts: a live whole capture, one stage, nothing retained over it, nothing run since, the same
+    // tokens, no images. The mortar case: every one of the six true, and every single one of them false refuses.
+    check(adopt_turn_capture(true, true, true, true, true, true),
+          "a whole capture the park follows: the park adopts it, no second copy");
+    check(!adopt_turn_capture(false, true, true, true, true, true), "no capture alive (its file write ended): capture normally");
+    check(!adopt_turn_capture(true, false, true, true, true, true), "a layer split parks per stage: capture normally");
+    check(!adopt_turn_capture(true, true, false, true, true, true), "the retained K/V is the source already: it keeps its prefix");
+    check(!adopt_turn_capture(true, true, true, false, true, true), "a request ran since the capture: the session is no longer those bytes");
+    check(!adopt_turn_capture(true, true, true, true, false, true), "another conversation, or more tokens: the ids say no");
+    check(!adopt_turn_capture(true, true, true, true, true, false), "images on either side: the capture is not compared against them");
+    // PLAN-p124a2 (manager review 2026-11-26): the RUNNING STATE is reused on these five terms alone - the retained
+    // K/V is the sixth adoption term only. Where adoption refuses for retention (or later, for a part that will not
+    // alias), the park still takes the capture's host copy of the running state instead of the device copy.
+    check(reuse_turn_state(true, true, true, true, true), "the capture's host running state stands in, retained K/V or not");
+    check(!reuse_turn_state(false, true, true, true, true), "no capture held: the park copies the running state itself");
+    check(!reuse_turn_state(true, false, true, true, true), "a layer split: each stage's running state is its own");
+    check(!reuse_turn_state(true, true, false, true, true), "a request ran since the capture: its bytes are stale");
+    check(!reuse_turn_state(true, true, true, false, true), "other tokens: the host copy is not this conversation's");
+    check(!reuse_turn_state(true, true, true, true, false), "images: the capture is not compared against them");
+    check(!adopt_turn_capture(true, true, false, true, true, true) && reuse_turn_state(true, true, true, true, true),
+          "retained K/V: no whole adoption, but the running state reuse still holds (the slow park's shape)");
+    // PLAN-p125k: what the NARROWED park/restore wait waits for. Streams are int tags here - the wait-set is
+    // the tested decision; conversation_copy.hpp `narrow_sync` waits for exactly these plus this thread's
+    // private copy stream, so a park or a restore waits for its own bytes and no other conversation's
+    // queued work. The order the copy paths keep around this wait: every park copy lands (source cells are
+    // not reused before the copy read them) and every restore copy lands (restored cells are not read
+    // before their bytes) - both before the function returns, whatever the wait set selects.
+    {
+        using Scope = std::vector<std::pair<int, int>>;   // (device, stream tag)
+        const Scope own{{0, 10}, {1, 20}, {0, 11}};       // two of this conversation's streams on card 0, one on card 1
+        const auto d0 = wait_streams(own, 0);
+        check(d0.size() == 2 && d0[0] == 10 && d0[1] == 11,
+              "on card 0 the narrowed wait is this conversation's two streams on THAT card, in scope order");
+        const auto d1 = wait_streams(own, 1);
+        check(d1.size() == 1 && d1[0] == 20,
+              "on the other card only its own stream - waiting a card-0 stream from card 1 would wait the wrong device");
+        const auto d9 = wait_streams(own, 9);
+        check(d9.empty(),
+              "a card whose turn the wait runs on with no stream of this conversation queued: the wait narrows to its own copy stream alone");
+        const Scope none{};
+        check(wait_streams(none, 0).empty() && wait_streams(none, 9).empty(),
+              "an empty scope selects no stream at all: the caller keeps the whole-device sync (narrowing is the caller's term, not this filter's)");
+        const Scope solo{{0, 7}};   // the gated shape: the main conversation, one card, its session stream alone
+        check(wait_streams(solo, 0).size() == 1 && wait_streams(solo, 0)[0] == 7,
+              "the single-card main conversation: its own streams are the whole producer set");
+        // the wait's coverage, on fake streams: a scope-set wait covers a queued copy iff its stream is in
+        // the device's set (plus this thread's copy stream, which covers the copies themselves); without a
+        // scope the sync stays the whole-device one and covers everything - the over-wide wait of before.
+        auto wait_covers = [](bool scope_set, const Scope& scope, int dev, int s) {
+            if (!scope_set) return true;   // no scope: cudaDeviceSynchronize waits for every stream, as before
+            const auto w = wait_streams(scope, dev);
+            return std::find(w.begin(), w.end(), s) != w.end();
+        };
+        check(wait_covers(false, own, 0, 99), "no scope: the unrelated stream 99 is (over-)waited, the pre-P125k sync");
+        check(!wait_covers(true, own, 0, 99), "with the scope: a busy conversation's queued work (99) is NOT waited - the fix");
+        check(wait_covers(true, own, 0, 10) && wait_covers(true, own, 0, 11),
+              "this conversation's queued work on its card-0 streams IS waited: no source cell is reused before its copy read it, no restored cell read before its bytes landed");
+        check(!wait_covers(true, own, 0, 20) && wait_covers(true, own, 1, 20),
+              "a stream of the other device is waited on that device's turn, never from here (the wrong-device stream wait)");
     }
     {
         std::istringstream psi("some avg10=12.34 avg60=3.00 avg300=1.00 total=123\nfull avg10=1.00 avg60=0.5 avg300=0.1 total=9\n");

@@ -133,6 +133,11 @@ void SessionDir::start_preload() {
 
 void SessionDir::write(std::shared_ptr<const SavedConversation> image) {
     if (!image || image->live.ids.empty()) return;
+    // P125x: a conversation parked WITH a paused prompt read has no file (the format carries no pause: the rows
+    // would go and the cells above the pause would read back as complete).  The park path never queues one
+    // (generate.cpp's `!parked_paused`) and neither does a release (park_release.hpp); refusing here keeps any
+    // future caller from breaking the invariant that reloads never see half-written cells as live.
+    if (image->paused()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
         // a queued image of the same conversation, older: this one replaces it (never written twice)
@@ -227,6 +232,40 @@ void SessionDir::flush() {
     cv_.notify_all();
     cv_.wait(lk, [&] { return jobs_.empty() && writing_ == nullptr && turn_jobs_.empty() && !turn_busy_; });
     flushing_ = stop_;
+}
+
+bool SessionDir::flush_until(std::chrono::steady_clock::time_point deadline, const char* what) {
+    std::unique_lock<std::mutex> lk(mu_);
+    const auto queued = [&] { return jobs_.size() + turn_jobs_.size() + (writing_ != nullptr ? 1 : 0); };
+    if (what != nullptr)
+        say(std::string("flushing ") + std::to_string(queued()) + " session write(s) at " + what);
+    const auto t0 = std::chrono::steady_clock::now();
+    flushing_ = true;
+    cv_.notify_all();
+    const auto done = [&] { return jobs_.empty() && writing_ == nullptr && turn_jobs_.empty() && !turn_busy_; };
+    bool ok = done();
+    if (!ok) {
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left > std::chrono::steady_clock::duration::zero()) ok = cv_.wait_for(lk, left, done);
+    }
+    flushing_ = stop_;
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (what != nullptr)
+        say(ok ? "flush done after " + std::to_string((long long) (s * 1000.0)) + " ms"
+               : "flush TIMED OUT after " + std::to_string((long long) s) + " s: " + std::to_string(queued()) +
+                     " write(s) still queued");
+    return ok;
+}
+
+void SessionDir::drop_queued() {
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t n = jobs_.size() + turn_jobs_.size();
+    jobs_.clear();
+    for (SessionTurnJob& j : turn_jobs_) j.track->broken = true;   // its turn did not land: the next one goes whole
+    turn_jobs_.clear();
+    if (writing_ != nullptr) write_cancel_.store(writing_, std::memory_order_relaxed);   // stops at its next block
+    cv_.notify_all();
+    say("dropped " + std::to_string(n) + " queued write(s) at exit: what is on disk is what the last turn left");
 }
 
 size_t SessionDir::files() const {
@@ -505,7 +544,8 @@ void SessionDir::preload_loop() {
         SavedConversation image;
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = read_file(path, image, err);
+        bool transient = false;
+        const bool ok = read_file(path, image, err, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         lk.lock();
         for (size_t i = 0; i < entries_.size(); ++i) {
@@ -519,6 +559,11 @@ void SessionDir::preload_loop() {
                 say(b);
                 ready_.push_back({path, std::move(image)});
                 state_locked();
+            } else if (transient) {   // kept: no RAM to preload it now (and no retrying in a loop: preloading stops)
+                entries_[i].state = State::idle;
+                say("preload stopped: " + err + " (the file is kept)");
+                cv_.notify_all();
+                return;
             } else {
                 say("preload failed: " + err);
                 drop_entry_locked(i, "unreadable");
@@ -649,7 +694,8 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
         SavedConversation image;
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = read_file(path, image, err);
+        bool transient = false;
+        const bool ok = read_file(path, image, err, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         lk.lock();
         fetching_ = false;
@@ -658,6 +704,14 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
             if (ok) {
                 entries_[i].state = State::idle;
                 touch_locked(entries_[i]);
+            } else if (transient) {   // kept for a later turn: the RAM was short, not the file
+                entries_[i].state = State::idle;
+                say("read deferred: " + err + " (the file is kept)");
+                cv_.notify_all();
+                // the request must NOT loop back up: the kept entry would re-match unchanged, be taken again,
+                // and be refused again forever.  nullopt (tokens left at 0) sends this request down the plain
+                // prompt path; a later turn with more RAM re-reads the kept file.
+                return std::nullopt;
             } else {
                 say("read failed: " + err);
                 drop_entry_locked(i, "unreadable");
@@ -681,9 +735,10 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
     }
 }
 
-bool SessionDir::read_file(const std::string& path, SavedConversation& image, std::string& error) const {
+bool SessionDir::read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient) const {
     size_t bytes = 0;
     SessionStatus st;
+    if (transient) *transient = false;
     const bool log = fs::path(path).extension() == kSessionLogExt;
     auto read = [&](const SessionFileIdentity& id) {
         // (v1/v2: K/V as views into the mapping, no RAM copy; an appending file's chunks are read into owned buffers)
@@ -691,7 +746,18 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
                    : session_file_map(path, id, image, bytes, error, o_.limits, &st);
     };
     if (read(o_.id)) return true;
-    if (o_.id_yarn.config == 0 || !read(o_.id_yarn)) return false;
+    if (st.error == SessionError::memory) {   // the RAM admission refused it: the file is fine, try again later
+        if (transient) *transient = true;
+        return false;
+    }
+    // (here the first read failed for a NON-memory reason - usually a YaRN conversation's file refusing the plain
+    // identity (config fingerprint differs), which is why it is retried under the yarn one).  st now describes that
+    // retry, and a memory refusal on it is just as transient as one on the first attempt: the file may be fine, the
+    // RAM is just short.
+    if (o_.id_yarn.config == 0 || !read(o_.id_yarn)) {
+        if (transient && st.error == SessionError::memory) *transient = true;
+        return false;
+    }
     // a YaRN conversation's file: the level rides on every state it restores
     image.live.rope_level = 1;
     for (auto& p : image.live.stage_parts) p.rope_level = 1;

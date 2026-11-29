@@ -142,6 +142,13 @@ const uint8_t* cache_complement_blob_or_fallback(
     size_t index, const std::vector<uint64_t>& offsets, const uint8_t* complement_host,
     const uint8_t* mapped_fallback);
 
+/// P125s: the experts the compact copy holds NOW, and their bytes: the entries of `offsets` that are not
+/// kNoCacheComplement, each counted at its own layer's blob size.  Slot relief trims entries to
+/// kNoCacheComplement and the adaptive tier moves them between `in` and `out`, so this is what the copy
+/// actually holds when it is asked - the STAT line's split of the RAM tier from the file tier.
+void count_cache_complement(const std::vector<uint64_t>& offsets, int64_t n_expert,
+                            const std::vector<uint64_t>& layer_blob_bytes, int64_t& count, uint64_t& bytes);
+
 /// The resident RAM mode: which GPU-cache slots' experts are kept in RAM too.  The prompt path lends the cache's
 /// LAST slots (from `lend_from` on; a short prompt lends only the last few), and a lent slot's expert is streamed
 /// from RAM during the prompt and copied back into its slot after it.  `base_bytes` (every expert no slot holds)
@@ -216,6 +223,12 @@ public:
     /// A file-backed source: this expert lives in VRAM, so its pages need not stay in RAM - hand them back to the
     /// kernel (a later read re-reads the file; no result depends on it).  Returns the bytes released; 0 elsewhere.
     virtual uint64_t release(int64_t layer, int64_t expert) { (void) layer; (void) expert; return 0; }
+    /// P124e: the resident RAM tier gives way to a growing conversation's K/V - at least `bytes` of its coldest
+    /// resident experts handed back (their reads fall back to the files; no result depends on them).  Returns the
+    /// bytes given back, 0 when the tier cannot shrink (nothing resident, pinned whole, or no handler).  May wait
+    /// a grace window for CPU readers that latched a trimmed blob before its offset was trimmed; the caller must
+    /// have the devices quiet, and the engine holds it as a slow path (a K/V pin that RAM refused).
+    virtual uint64_t relieve_ram(uint64_t bytes) { (void) bytes; return 0; }
     /// Whether the verify window may give the GPU a PCIe share of this layer's misses at all (each expert is still
     /// checked with `pinned`).  The arena answers per layer through its expert 0; the resident RAM mode's compact
     /// copy has no expert 0 when the GPU cache holds it, so it answers for the whole copy.
@@ -764,6 +777,11 @@ public:
     int64_t blobs() const { return blobs_; }
     uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
+    /// P125s: how many experts the compact copy holds, and their bytes - the count_cache_complement of its live
+    /// offsets, so a slot relief's trims and the adaptive tier's moves are in the figures (unlike
+    /// `resident_bytes()`, the arena's size).  One pass under complement_mu_, so one STAT line's count and
+    /// bytes cannot straddle a relief's trim.  Both 0 with no copy (plain mmap, or the resident arena).
+    void resident_expert_stats(int64_t& count, uint64_t& bytes) const;
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
     uint64_t locked_bytes() const { return complement_locked_; }
@@ -902,6 +920,29 @@ public:
     /// Windows, opt-in with SAGUARO_FILE_RELEASE=1: trim the file mapping's full pages after their expert reaches
     /// VRAM. Never touches the resident complement or staging buffers. Disabled by default.
     uint64_t release(int64_t layer, int64_t expert) override;
+    /// P124e: give the resident complement's coldest experts back to the OS (madvise, and their working-set lock
+    /// undone) so a growing conversation's K/V can be pinned; reads of a trimmed expert go back to the files.
+    uint64_t relieve_ram(uint64_t bytes) override;
+    /// P125y: relieve_ram with the give-way order's knobs.  The copy never drops under `floor_live_bytes` of held
+    /// experts (its resident_expert_stats figure - a configurable floor beside the GPU-registered prefix), and
+    /// `experts_given`, when set, counts the trimmed experts.  `allow_unpin` is the serve tick's, with the engine
+    /// idle and the cards synced: when the bytes above the registered prefix cannot answer the ask, the
+    /// registration is undone so the coldest REGISTERED experts can go too (pinned()/device_alias()/pcie_layer()
+    /// answer false first, so no new window reads the dying alias), and the hottest share of what stays is
+    /// re-registered if the driver takes it back.  The K/V grow path never passes it: a verify window may still be
+    /// reading the registered pages over PCIe there.  The trimmed places are remembered for restore_resident.
+    uint64_t relieve_ram_floor(uint64_t bytes, uint64_t floor_live_bytes, int64_t* experts_given = nullptr,
+                               bool allow_unpin = false);
+    /// P125y 3): take back what the give-way handed over - the HOTTEST trimmed experts first, re-read from the
+    /// files into their places (`bytes` of them), the offsets re-published, the working-set lock and the GPU
+    /// registration retaken best-effort.  A place the adaptive tier gave another expert since is left alone, and
+    /// so is one the staged promotions queue holds.  The caller's thread, between windows, with no relief or
+    /// exchange in flight (park_tick's quiet path).  Returns the bytes taken back; `experts_taken` counts them.
+    uint64_t restore_resident(uint64_t bytes, int64_t* experts_taken = nullptr);
+    /// Whether the give-way holds trimmed experts a take-back could restore.
+    bool has_trims() const { return complement_trim_n_.load(std::memory_order_relaxed) > 0; }
+    /// The tier's size as the pin built it: the figure a take-back grows back toward (0 without a copy).
+    uint64_t tier_target_bytes() const { return complement_ready_ ? complement_bytes_ : 0; }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
@@ -1193,6 +1234,10 @@ private:
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;
     std::vector<uint64_t> complement_offsets_;
+    mutable std::mutex complement_mu_;          ///< P124e r2: relief's phase-1 offset trims (relieve_ram) are excluded
+                                                ///< with every complement_offsets_ writer (commit_exchanges,
+                                                ///< commit_flip, install_resident), or a writer adopts a just-freed
+                                                ///< place and phase 2 zeroes the expert it named there
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
@@ -1202,6 +1247,18 @@ private:
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
+    // PLAN-p125y: the give-way's trimmed slots (relieve_ram_floor) and the take-back's memory of them
+    // (restore_resident).  `complement_trims_` is under complement_mu_; the atomic count is the lock-free
+    // mirror has_trims() reads, as complement_ready_ is for the other readers.
+    struct Trim { size_t index; uint64_t off, len; };
+    std::vector<Trim> complement_trims_;                  ///< coldest first (a take-back walks it from the back)
+    std::atomic<int64_t> complement_trim_n_{0};
+    uint64_t complement_pin_pref_ = 0;                    ///< the registered prefix a give-way unregistered
+    uint64_t complement_lock_end_ = 0;                    ///< the working-set lock was asked over [lock_off, end)
+    /// (re-)register the hottest `want` bytes of the complement, cut at an expert boundary (the #1250 rule: a
+    /// blob may not straddle the registration), and set the pinned/registered flags on success.  Under
+    /// complement_mu_; used by pin_cache_complement's paced path, give-way's re-register and the take-back's.
+    bool re_register_prefix(uint64_t want);
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     std::vector<const uint8_t*> override_;    ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };

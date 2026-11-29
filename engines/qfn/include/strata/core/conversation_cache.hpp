@@ -177,6 +177,16 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
+    // P125j: parked while its prompt read was PAUSED between two layers of a chunk: that chunk's first
+    // token (absolute), the first layer it did not read, its token count and ids, and its residual rows
+    // (pause_tokens rows of hc*n_embd FP32: the hidden states after the last layer it read), which
+    // restore back into the prompt path.  A conversation without one parks and restores exactly as
+    // before; one carrying a pause is never written to the session dir (the file could not hold it), so
+    // a disk-restored conversation never looks complete while its K/V is only half-written.
+    int64_t pause_pos = -1, pause_layer = -1, pause_tokens = 0;
+    std::vector<int32_t> pause_ids;
+    std::vector<float> pause_rows;
+    bool paused() const { return pause_pos >= 0 && !pause_rows.empty(); }
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -188,7 +198,8 @@ struct SavedConversation {
 
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
-                   kv.capacity() * sizeof(ConversationKv);
+                   kv.capacity() * sizeof(ConversationKv) +
+                   pause_ids.capacity() * sizeof(int32_t) + pause_rows.capacity() * sizeof(float);   // P125j
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -268,13 +279,31 @@ public:
         return n;
     }
 
+    // True when any K/V part of these layers is a read-only external buffer: a session-file mapping's view, or an
+    // adopted park's alias into its turn capture (PLAN-p124a2). A retained K/V is the next park's reuse prefix: a
+    // later capture continues into it, so it must be uniquely owned, writable bytes. This is the invariant the whole-
+    // image guard at the restore site enforces (900c6fd17); making it local here means a partly-external K/V can never
+    // reach reuse_, whatever path hands it to the cache. Refusing is always safe: a park simply captures fresh.
+    static bool external_kv(const std::vector<ConversationKv>& kv) {
+        for (const auto& l : kv)
+            for (const ConversationBuffer* b : {&l.k, &l.v, &l.k_scale, &l.v_scale, &l.pooled})
+                if (b->external()) return true;
+        return false;
+    }
+
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
+    // An external (read-only) K/V - a file-mapping view or an adoption alias - is refused outright: it is never a
+    // reuse prefix a later park can continue into, and dropping it (rather than storing it to be copied on the next
+    // capture) keeps the reused bytes honestly owned end to end.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
         reuse_ = {};
+        if (external_kv(kv)) return;
+        for (const auto& k : stage_kv)
+            if (external_kv(k)) return;
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
         if (enabled() && bytes_ <= budget_ && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
@@ -420,7 +449,12 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i]->pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        // P125x: an image parked WITH a paused prompt read stays too (like a pinned one): its read resumes
+        // within seconds and evicting it would throw away everything read since the pause for some other
+        // conversation's snapshot - the parking side of the release rule (park_policy.hpp)
+        auto stays = [&](size_t i) {
+            return entries_[i]->pinned() || entries_[i]->paused() || (guarded_ != 0 && serials_[i] == guarded_);
+        };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -445,9 +479,13 @@ public:
     // to the kernel at once - the next admission check reads it back from /proc/meminfo.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
     bool evict_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor; since
+        // P125x also never one parked WITH a paused prompt read (its read resumes within seconds: make_room's
+        // loop, the park-side evict loop in generate.cpp and the physical-RAM gate all free RAM this way, and
+        // dropping a paused park loses everything read since the pause - the pause never reaches a file)
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i]->pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            if (entries_[i]->pinned() || entries_[i]->paused() ||
+                (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i]->bytes();
             erase(i);
             ++evictions_;

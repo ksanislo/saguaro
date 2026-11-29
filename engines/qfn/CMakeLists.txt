@@ -170,6 +170,32 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(park_policy_test src/core/park_policy_test.cpp)
   target_include_directories(park_policy_test PRIVATE include)
   add_test(NAME park_policy_test COMMAND park_policy_test)
+  # PLAN-p125y: the order of give-way under RAM pressure - expert RAM tier first, conversations second, grow back
+  # while calm (header-only, CPU; it drives park::plan too, so both policy headers are covered here)
+  add_executable(giveback_policy_test src/core/giveback_policy_test.cpp)
+  target_include_directories(giveback_policy_test PRIVATE include)
+  add_test(NAME giveback_policy_test COMMAND giveback_policy_test)
+  # P124e: the streamed host K/V's growth sizing (header-only, CPU)
+  add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
+  target_include_directories(kv_host_growth_test PRIVATE include)
+  add_test(NAME kv_host_growth_test COMMAND kv_host_growth_test)
+  # P124e (round 6): the device-state grow's order (give way before the map) and its failure line (header-only, CPU)
+  add_executable(vmm_grow_test src/core/vmm_grow_test.cpp)
+  target_include_directories(vmm_grow_test PRIVATE include)
+  add_test(NAME vmm_grow_test COMMAND vmm_grow_test)
+  # P124e (round 8): the staging size and the read's backing order on an elastic conversation (header-only, CPU)
+  add_executable(read_backing_test src/core/read_backing_test.cpp)
+  target_include_directories(read_backing_test PRIVATE include)
+  add_test(NAME read_backing_test COMMAND read_backing_test)
+  # P124y: the VMM grow paths' chunk handover - take() must remove a mapped chunk from `got` so the
+  # "release what the map did not take" loops cannot double-release a handle the range still holds
+  add_executable(vmm_grow_ownership_test src/core/vmm_grow_ownership_test.cpp)
+  target_include_directories(vmm_grow_ownership_test PRIVATE include)
+  add_test(NAME vmm_grow_ownership_test COMMAND vmm_grow_ownership_test)
+  # P124e (round 10): the give-way crossing guard SAGUARO_DEBUG_SLOT_GUARD (header-only, CPU)
+  add_executable(slot_give_guard_test src/core/slot_give_guard_test.cpp)
+  target_include_directories(slot_give_guard_test PRIVATE include)
+  add_test(NAME slot_give_guard_test COMMAND slot_give_guard_test)
   # ... carried out on a real conversation cache and session folder
   add_executable(park_release_test src/core/park_release_test.cpp src/core/session_dir.cpp src/core/session_log.cpp
                  src/core/conversation_file.cpp)
@@ -370,6 +396,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
   add_test(NAME host_limits_test COMMAND host_limits_test)
+  # P124x (a): how much of the host the resident tier may claim (resident_policy.hpp): header-only, no GPU
+  add_executable(resident_policy_test tests/program/resident_policy_test.cpp)
+  target_include_directories(resident_policy_test PRIVATE include)
+  add_test(NAME resident_policy_test COMMAND resident_policy_test)
+  # P124x (b): the VRAM floor the ROCm expert cache sizes against (vram_policy.hpp): header-only, no GPU
+  add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
+  target_include_directories(vram_policy_test PRIVATE include)
+  add_test(NAME vram_policy_test COMMAND vram_policy_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -625,7 +659,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/session_dir.cpp
+    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/devnotes.cpp src/core/conversation_file.cpp src/core/session_dir.cpp
     src/core/session_log.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -1710,6 +1744,12 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(fast_lane_test src/program/fast_lane_test.cpp)
   target_include_directories(fast_lane_test PRIVATE include)
   add_test(NAME fast_lane_test COMMAND fast_lane_test)
+  # P125j: where a mid-chunk STOP pauses (the last layer pass never does, the short last chunk keeps its count,
+  # a one-layer stage has no between), which run goes on with the saved rows (the whole-chunk check at the run's
+  # own c0, a cross-run continuation at c0 0, a relayout's different C), the rows' byte count (saturates) (header-only, CPU)
+  add_executable(layer_pause_test src/program/layer_pause_test.cpp)
+  target_include_directories(layer_pause_test PRIVATE include)
+  add_test(NAME layer_pause_test COMMAND layer_pause_test)
   # which --batch slot conversation --session-dir saves before the slot is overwritten (header-only, CPU)
   add_executable(slot_persist_test src/program/slot_persist_test.cpp)
   target_include_directories(slot_persist_test PRIVATE include)

@@ -55,8 +55,31 @@ def popen(what: str, args: list, role: str = "engine", **kw):
                           "with --vision no (see docs/TROUBLESHOOTING.md)") from e
         raise
 
-# How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
-ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+# How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten
+# them.  There is no terminate step: the QFN engine ignores SIGTERM under --serve by design (it installs SIG_IGN -
+# engine_args), so terminate was always a wait that could not succeed (P125a: its 5 s were wasted every time).
+ENGINE_QUIT_WAIT_S, ENGINE_KILL_WAIT_S = 20, 20
+# P124s: after a fatal #267 line the pump gives the engine this many seconds to end ITSELF before it kills.  The
+# engine's timed-out-verify ERR paths now exit the process on their own (a not-drained GPU: _Exit right after the
+# ERR, never unwinding onto the stuck stream), so the normal wait is milliseconds and the reload says "exit code 1"
+# instead of the pump's preemptive SIGKILL (-9, the 1.2.4 mortar box).  Only an engine that will not leave by
+# itself (an older build) waits out this grace and gets killed then, as before.  Review F5 (report open question 3):
+# SAGUARO_FATAL_EXIT_S overrides it for deployments (same fallbacks as SAGUARO_SHUTDOWN_S; 0 = kill at once, the
+# pre-P124s shape); the module value stays plain so a test can shorten it.  A fatal engine nothing closes idles
+# inside this grace until close()'s QUIT reaps it.
+try:
+    ENGINE_FATAL_EXIT_S = max(0.0, float(os.environ.get("SAGUARO_FATAL_EXIT_S", "") or 10.0))
+except ValueError:
+    ENGINE_FATAL_EXIT_S = 10.0
+def shutdown_budget_s() -> float:
+    """SAGUARO_SHUTDOWN_S (default 15): the seconds the whole server-side shutdown gives the engine to end on its
+    own - the QUIT grace; past it close() goes straight to SIGKILL.  0 ends the engine at once.  Bad values fall
+    back to the default; ENGINE_KILL_WAIT_S still bounds the wait for the kill to be reaped."""
+    try:
+        return max(0.0, float(os.environ.get("SAGUARO_SHUTDOWN_S", "") or 15.0))
+    except ValueError:
+        return 15.0
+
 def rttime_limit_note() -> str:
     """#3238: Linux only. A hard RLIMIT_RTTIME that is not unlimited (PipeWire's client module sets it to 0 when rtkit is
     missing; every program started from that desktop inherits it) makes the kernel SIGKILL a process as soon as it
@@ -158,9 +181,10 @@ class EngineNonFinite(ValueError):
     ends one that had started (as "length").  A ValueError, so a stream that has started reports it as an error event."""
 
 class EngineOutOfVram(EngineNonFinite):
-    """A DONE / BDONE that said `vram`: the request's prompt read or batch window found no free VRAM on a card (after the
-    card's expert cache gave what it could).  The engine goes on and the slot dropped its state; handled as #879's
-    non-finite end (sent once more when nothing was produced yet, a 503 otherwise)."""
+    """A DONE / BDONE that said `vram`, or an ERR / BRE that says "no VRAM is left": the request's prompt read, batch
+    window or context grow found no free VRAM on a card (after the card's expert cache gave what it could).  The engine
+    goes on and the slot dropped its state; handled as #879's non-finite end (sent once more when nothing was produced
+    yet, a 503 otherwise)."""
 
 class EngineOutOfRam(EngineOutOfVram):
     """A DONE / BDONE that said `ram`, or an ERR / BRE that says "no RAM is left": the conversation's context could not be
@@ -170,9 +194,18 @@ class EngineOutOfRam(EngineOutOfVram):
 
 RAM_SHORT = ("no RAM is left to pin the context of this conversation (the engine goes on; it parked every idle "
              "conversation first): fewer long conversations at once, or a shorter one")
+VRAM_SHORT = ("no VRAM is left for the context of this conversation (the engine goes on; the card's expert cache gave "
+              "all it can first): fewer long conversations at once, or a shorter one")
 def engine_refusal(message: str) -> ValueError:
-    """The engine's ERR / BRE text as the exception the request ends with: no RAM is the server's (503), not the request's."""
-    return EngineOutOfRam(f"{RAM_SHORT} - {message}") if message.startswith("no RAM is left") else ValueError(message)
+    """The engine's ERR / BRE text as the exception the request ends with: no RAM / no VRAM is the server's (503), not
+    the request's.  P124e round 6: a VRAM refusal says "no VRAM is left" and ends as no-VRAM, never as no-RAM.
+    P124e round 7: so does "no VRAM for the YaRN RoPE rows" / "no VRAM for its YaRN RoPE rows" (the level switch) -
+    it is the same card, the same retry-when-the-cache-settles remedy."""
+    if message.startswith("no RAM is left"):
+        return EngineOutOfRam(f"{RAM_SHORT} - {message}")
+    if message.startswith("no VRAM is left") or message.startswith("no VRAM for"):
+        return EngineOutOfVram(f"{VRAM_SHORT} - {message}")
+    return ValueError(message)
 
 def raise_bad_finish(finish) -> None:
     """The request's end the engine reported as a failure of its own: #879's non-finite logits, no VRAM, or no RAM."""
@@ -200,8 +233,8 @@ class SessionRefused(ValueError):
         return self.STATUS[self.kind]
 
 class EngineStuck(RuntimeError):
-    """The engine process did not end after QUIT, terminate and kill: the server keeps it (and says so) rather than
-    reporting its GPU and RAM as given back."""
+    """The engine process did not end after QUIT and kill: the server keeps it (and says so) rather than reporting
+    its GPU and RAM as given back."""
 
 class GpuBusy(RuntimeError):
     """The model is unloaded and the GPU has less free VRAM than min_free_vram_mib: something else (a game, another
@@ -318,6 +351,15 @@ def cpu_isa_words() -> tuple:
     have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
     missing = [f for f in ("avx", "avx2", "fma", "f16c") if f not in flags]
     return f"{model or 'this CPU'} ({have})", missing
+
+def start_log_tail_lines(log: str | None, offset: int, n: int = 20) -> list:
+    """P125m phase 2: the same last n lines start_log_tail shows, as a list - for the crash page, which draws the
+    engine's own lines one per row beside its exit code ("" dropped, each line trimmed to 500 characters)."""
+    tail = start_log_tail(log, offset, n)
+    head = "\nthe engine log's last lines:\n"
+    if not tail or not tail.startswith(head):
+        return []
+    return [x.strip()[:500] for x in tail[len(head):].splitlines() if x.strip()]
 
 def start_exit_note(rc: int | None, exe=None) -> str:
     """The sentence the start error carries about how the engine process ended (the engine log is silent when the
@@ -492,6 +534,38 @@ SLOT_LINES = ("BT ", "BDONE ", "BRP ", "BRA ", "BRE ")
 # finished, #267): the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
+# PLAN-p124x (d): a timed-out window whose GPU waits DRAINED and whose verifier re-armed (the note the
+# engine prints, released_note/timed_out_note in verify.cpp) says the card is clean: the request ends with
+# this error instead of the pump's SIGKILL of a process that is ending itself, and the verifier can take
+# another window. What it does NOT yet do (review F-A): keep this process to the next request. Every serve
+# path that prints a timed-out ERR returns 1 out of the request loop (the solo prompt read and the solo
+# decode window, the batch step and a batch_fatal prompt read in generate.cpp), so the engine exits seconds
+# after this line, "the engine had stopped" is logged and a reload follows - the one-minute reload the
+# 9070 XT box saw on every #267 is avoided only once those paths return to stdin on the re-armed shape.
+# The rule here is the protocol's half: never SIGKILL a recovered line, and a recovered line means what it
+# says. "did not finish within 5 s", a split verifier's still-closed note, and every "an earlier window
+# never finished" still invalidate the engine, and so does a timed-out line with no note at all.
+# P124s (the 1.2.4 mortar -9): an invalidated engine now ENDS ITSELF. The not-drained shape leaves a spin kernel
+# on the card, and unwinding onto it hangs every stream sync (~Verifier, cudaFree), which is why the pump used to
+# preempt with SIGKILL (exit -9, "the engine had stopped (exit code -9)"). The engine's timed-out ERR paths check
+# the same note (verify_err_stuck_gpu, verify.cpp) and _Exit right after the ERR line, as the CUDA-fault branch
+# already did; the pump's kill became a fallback: after publishing EOF it waits ENGINE_FATAL_EXIT_S for the
+# process, and only kills one that will not leave (an older build ends -9 as before, but after its requests have
+# already ended on the EOF). The reload's line now reads "the engine had stopped (exit code 1)".
+# The version coupling (review F4): the finished-note means recovered only because the engine printing it is
+# THIS tree's - qfn_engine.py is extracted from this very file and ships with the engine binary it drives,
+# and that engine prints the note only once its verifier really re-armed (F3). Pairing this server with an
+# older engine (which poisoned even a drained window under the same words) is not "safe" the other way: it
+# keeps an engine whose next request then dies on "an earlier window never finished" - one extra failed
+# request before the restart. Keep the server and the engine from one build.
+RECOVERED_267 = "released and the GPU finished (#267)"
+def fatal_engine_line(line: str) -> bool:
+    """True for the engine's #267 words that mean the verifier cannot take another window."""
+    if not line.startswith(FATAL_PREFIXES):
+        return False
+    timed_out = line.startswith("ERR verify: timed out at layer ") or line.startswith("ERR verify batch: timed out at layer ")
+    return not (timed_out and RECOVERED_267 in line)
+
 def parse_engine_stage_line(line: str) -> list[dict] | None:
     """Accept only the engine's final, contiguous stage plan (inclusive layer ends)."""
     line = logctx.unstamp(line)
@@ -805,8 +879,13 @@ class StrataEngine:
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
             if tail and lines and all(logctx.unstamp(x.strip()).startswith("[saguaro]") for x in lines):
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
-            raise EngineDied(why + (f" (see {log})" if log else "") + note +
+            err = EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+            # P125m phase 2: the crash page draws the exit code and the engine's last lines as their own fields,
+            # not only inside the message text (the shared server reads these off the exception in main()).
+            err.exit_code = self.proc.returncode
+            err.lines = start_log_tail_lines(log, log_start)
+            raise err
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -893,7 +972,7 @@ class StrataEngine:
         slot_q = self.slot_q
         log = self.log
         es = self.__dict__.get("estats") or self.__dict__.setdefault("estats", EngineStats())
-        line = None
+        line, fatal_proc = None, None
         for line in proc.stdout:
             try:
                 es.on_line(line)
@@ -908,16 +987,21 @@ class StrataEngine:
             if line.startswith("INFO ") and self._session_note(line):
                 continue                                # a session note: shown and kept, never an answer
             # checked before batch routing: a fatal line is never a slot's own
-            if line.startswith(FATAL_PREFIXES):
+            if fatal_engine_line(line):
                 # release_gpu_waits invalidates the verifier, even if the native
-                # process stays alive and prints DONE afterwards.
+                # process stays alive and prints DONE afterwards.  (A timed-out window whose waits drained is not
+                # one of those: the engine re-armed its verifier, P124x - the request ends with the error, the
+                # engine keeps the next one.)
                 if self.proc is proc:
                     self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
                     self.ended = True
-                try:
-                    proc.kill()                 # the engine ignores SIGTERM in --serve
-                except OSError:
-                    pass
+                # P124s: do not SIGKILL a process that has just announced its own end.  The engine's timed-out
+                # verify ERR paths exit the process themselves now (a not-drained GPU: _Exit after the ERR, never
+                # unwinding onto the stuck stream), so the reload that follows reads "exit code 1", not -9.  The
+                # EOF published below ends every request with this error; the wait for the self-exit (and the
+                # kill of an engine that will not leave - an older build, the same -9 as before but only after
+                # its requests ended) runs after the EOF, at the loop's end.
+                fatal_proc = proc
                 break                           # publish EOF, never the trailing DONE
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
@@ -989,6 +1073,14 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if fatal_proc is not None:              # P124s: EOF is out - now let the dying engine end itself
+            try:                                # (the ERR line's own words promise this for a fixed engine)
+                fatal_proc.wait(timeout=ENGINE_FATAL_EXIT_S)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                try:
+                    fatal_proc.kill()           # the engine ignores SIGTERM in --serve
+                except OSError:
+                    pass
 
     # --session-dir (engine notes on its stdout, from any of its threads): the folder's state for /status, the last
     # request's context source for the request line, and one plain line per event in the server's output
@@ -1074,8 +1166,16 @@ class StrataEngine:
     def exit_code(self):
         if self.proc is None:
             return None
+        rc = self.proc.poll()          # review F2: poll first - the pump's grace wait may already have reaped it
+        if rc is not None:
+            return rc
         try:
-            return self.proc.wait(timeout=5)
+            # P124s: once the pump has called the process gone (ended), it may still be inside the self-exit it
+            # promised (or the pump's ENGINE_FATAL_EXIT_S grace): a request's words must not sit 5 s on wait()
+            # for it.  A short grace catches the self-exit (it follows the ERR line by milliseconds); an engine
+            # that lingers (an older build with no self-exit) reports None here and its real code when the pump
+            # reaps it - the reload line words that case instead of printing "exit code None".
+            return self.proc.wait(timeout=5 if not getattr(self, "ended", False) else 0.5)
         except subprocess.TimeoutExpired:
             return None
 
@@ -1180,7 +1280,8 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            if eq and key in ("chunk", "experts_streamed",
+                              "paused_layer", "paused_chunk", "paused_at"):   # P125j: where a layer pause cut it
                 try:
                     self.last[key] = int(value)
                 except ValueError:
@@ -1206,48 +1307,64 @@ class StrataEngine:
         hist.append(st)
 
     def _pp_new(self, f):
-        """PLAN-qfn-per-request-read-stats: `PP <pos> <total> <ms> <tok/s> new_read=<n> read_ms=<ms> rid=<id>` -
-        this request's own counted tokens (from where its read started, never a reused / restored / parked
-        position) over the time its read has actually been running.  Both None for an engine before the fields,
-        so the shared server keeps its old RESUME-based counting."""
+        """PLAN-qfn-per-request-read-stats: `PP <pos> <total> <ms> <tok/s> new_read=<n> read_ms=<ms> rid=<id>
+        [stage_ms=<ms>]` - this request's own counted tokens (from where its read started, never a reused /
+        restored / parked position) over the time its read has actually been running; P124v: the reported
+        read_ms MINUS its stage_ms (the read's K/V staging, floored at 0) is what the server's rate divides by.
+        Both None for an engine before the fields, so the shared server keeps its old RESUME-based counting."""
         self.progress_new = self.progress_read_ms = None
+        read_ms = stage_ms = 0.0
         for kv in f[5:]:
             k, _, v = kv.partition("=")
             try:
                 if k == "new_read":
                     self.progress_new = int(float(v))
                 elif k == "read_ms":
-                    self.progress_read_ms = float(v)
+                    read_ms = float(v)
+                elif k == "stage_ms":
+                    stage_ms = float(v)
             except ValueError:
                 pass
+        if self.progress_new is not None:
+            self.progress_read_ms = max(0.0, read_ms - stage_ms)
 
     def _rdone(self, line):
-        """`RDONE rid=<id> new=<n> ms=<ms>` (PLAN-qfn-per-request-read-stats): one solo read has ended - the exact
-        new tokens for this request's read and its own running time (the batch path says the same on its BRA line).
-        The request's consumer takes it from here; a line nobody consumed must not reach the next request."""
+        """`RDONE rid=<id> new=<n> ms=<ms> [stage_ms=<ms>]` (PLAN-qfn-per-request-read-stats + P124v): one solo
+        read has ended - the exact new tokens for this request's read and its own running time, the staging part
+        (stage_ms) left out: a restored read's rate must not be diluted by the time its K/V spent coming in from
+        RAM (the batch path says the same on its BRA line).  The request's consumer takes it from here; a line
+        nobody consumed must not reach the next request."""
         kv = dict(x.partition("=")[::2] for x in line.split()[1:] if "=" in x)
         try:
-            self.read_done = (int(float(kv["new"])), float(kv["ms"]))
+            self.read_done = (int(float(kv["new"])),
+                              max(0.0, float(kv["ms"]) - float(kv.get("stage_ms") or 0.0)))
         except (KeyError, ValueError):
             pass
         if getattr(self, "read_live", None) is not None:   # (U5: heartbeats over - RDONE carries the final figures)
             self.read_live["solo"] = None
 
     def _rhb(self, line):
-        """`RHB rid=<rid|0> stage=<stage|read> done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> [slot=<b>]`
-        (PLAN-u5-read-heartbeat): a reading request reports itself about once a second, from the engine's host
-        points between layer passes / pipe pieces / KV staging passes - `stage` while its reused prefix is being
-        copied from RAM into VRAM, `read` while its new tokens are read.  The pump keeps the latest per reader:
-        read_live["solo"] for the read on the control lines, read_live["slots"][<slot>] for a read into a batch
-        slot.  The live prefill rate is the tokens between two heartbeats over the time between them (None while
-        nothing moved); it stands until the tokens move again.  U5b (PLAN-u5b-split-progress): `done` is a belt -
-        the most it has been in this read, so a split read's recorded beats never go back and the rate never
-        spikes; a new read (other `new` or `rid`) starts over.  The old engine prints no such lines."""
+        """`RHB rid=<rid|0> stage=<stage|read> done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> [stage_ms=<ms>]
+        [slot=<b>]` (PLAN-u5-read-heartbeat + PLAN-p124v-read-rate): a reading request reports itself about four
+        times a second, from the engine's host points between layer passes / pipe pieces / KV staging passes -
+        `stage` while its reused prefix is being copied from RAM into VRAM, `read` while its new tokens are read.
+        The pump keeps the latest per reader: read_live["solo"] for the read on the control lines,
+        read_live["slots"][<slot>] for a read into a batch slot.  ms is the read's own clock and stage_ms the part
+        of it spent staging its K/V in from RAM (an engine before P124v prints no stage_ms: then 0 - its ms mixes
+        the staging in, and a restored read reads slow until the engine is updated).  The live prefill rate is
+        computed over the READ time (ms - stage_ms, floored at 0): the tokens between two heartbeats over the read
+        time between them, or - the read's first - its tokens done over its own read time so far (None while the
+        read has spent all its time staging: nothing has been READ); it stands until the tokens move again.
+        U5b (PLAN-u5b-split-progress): `done` is a belt - the most it has been in this read, so a split read's
+        recorded beats never go back and the rate never spikes; a new read (other `new` or `rid`) starts over.
+        The old engine prints no such lines."""
         kv = dict(x.partition("=")[::2] for x in line.split()[1:] if "=" in x)
         try:
             done, new, reused, ms = int(kv["done"]), int(kv["new"]), int(kv["reused"]), float(kv["ms"])
+            stage_ms = float(kv.get("stage_ms") or 0.0)
         except (KeyError, ValueError):
             return
+        rt = max(0.0, ms - stage_ms)             # P124v: the read's own elapsed READ time (staging left out)
         live = getattr(self, "read_live", None)     # (an engine built without __init__: the first line lays it out)
         if live is None:
             live = self.read_live = {"solo": None, "slots": {}}
@@ -1263,14 +1380,32 @@ class StrataEngine:
         if prev:
             done = max(done, prev["done"])          # U5b: the belt over this read's beats so far
         entry = {"stage": kv.get("stage") or "read", "done": done, "new": new, "reused": reused, "ms": ms,
-                 "rate": None, "slot": slot, "rid": rid, "t": time.time()}
+                 "stage_ms": stage_ms, "rt": rt, "rate": None, "slot": slot, "rid": rid, "t": time.time()}
         pi, slash, pn = kv.get("pass", "").partition("/")
         entry["pass"] = [int(pi), int(pn)] if pi.isdigit() and slash and pn.isdigit() else None
+        # P124v2 (PLAN-p124v2-read-rate-true): chunk=<tokens of the unit these passes count> and
+        # pos0=<its first token position>.  done= is whole units; the server's readout shares the unit
+        # in flight (chunk x pass_i/pass_n) when done stands exactly at pos0 - reused: true until some
+        # boundary above the card's unit is revealed, after which the cross-card done already holds
+        # that share (read_progress.hpp); a pass fraction coming back DOWN on one unit is two cards
+        # of a split reporting it, and the server then stops adding shares and follows the engine's
+        # figure.  Absent fields: no share, the server keeps the old figure.  The fields are plain
+        # integers (%lld): int() of the string, so no float round-trip (a float'd "1e400" would make
+        # int() raise OverflowError on the pump thread); a malformed field reads as absent.  The
+        # piece-boundary line prints pos0=-1 chunk=0: no unit in flight, nothing to share.
+        try:
+            entry["chunk"] = max(0, int(kv.get("chunk") or 0))
+        except ValueError:
+            entry["chunk"] = 0
+        try:
+            entry["pos0"] = int(kv["pos0"]) if "pos0" in kv else None
+        except ValueError:
+            entry["pos0"] = None
         if prev:
-            dd, dm = done - prev["done"], ms - prev["ms"]
+            dd, dm = done - prev["done"], rt - prev["rt"]
             entry["rate"] = dd / (dm / 1000.0) if dd > 0 and dm > 0 else prev.get("rate")
-        elif ms > 0 and done > 0:
-            entry["rate"] = done / (ms / 1000.0)      # the read's first heartbeat: its own mean so far
+        elif rt > 0 and done > 0:
+            entry["rate"] = done / (rt / 1000.0)      # the read's first heartbeat: its own read-time mean so far
         if slot is not None:
             self.read_live["slots"][slot] = entry
             if len(self.read_live["slots"]) > 64:     # (a lost BRA could leave one behind; fresh ones outlive it)
@@ -1461,6 +1596,17 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("RESUME "):          # P125x: the reused tokens of the read on these lines (the
+                #  same figure the solo generator parses at its RESUME branch, and the one the engine's DONE
+                #  carries): the engine prints it before its first PP line, so when the shared server's cut read
+                #  comes back and logs "the <prio> prompt read continued: N of M tokens reused" (serve/server.py,
+                #  P124b) the first item this generator yields already carries the engine's REAL figure -
+                #  without this branch the batch driver left self.reused at the per-request 0 and the line said
+                #  0 reused for a read that reused 42,240 (mortar lost_read.sh, 2026-11-28)
+                try:
+                    self.reused = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
             elif line.startswith("RHB "):                # U5 read heartbeat: the pump kept read_live current; a
                 yield None                               #  per-second heartbeat for whoever watches the read
             elif line.startswith("RDONE "):               # the read on the control lines ended (per-request stats)
@@ -2263,7 +2409,7 @@ class StrataEngine:
                         "figures": {"generated": 0, "prompt_tokens": n, "prompt_ms": num("read_ms") + num("wait_ms"),
                                     "decode_ms": 0.0, "finish": "length", "reused": reused,
                                     "prompt_read": max(0, n - reused)}}
-            elif line.startswith("RHB "):                    # U5 read heartbeat: the slot's read every ~1 s (the
+            elif line.startswith("RHB "):                    # U5 read heartbeat: the slot's read ~four times a
                 kv = dict(x.partition("=")[::2] for x in f[1:] if "=" in x)   #  pump kept read_live's copy current)
                 try:
                     live["prompt_read"] = int(kv.get("reused") or 0) + int(kv.get("done") or 0)
@@ -2701,29 +2847,44 @@ class StrataEngine:
             raise out_of_step(line)
 
     def close(self):
-        """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
-        a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
-        EngineStuck when it still runs after all three."""
+        """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can
+        take a while), waited for up to SAGUARO_SHUTDOWN_S (15 s, P125d) and no more than ENGINE_QUIT_WAIT_S; when
+        that runs out, SIGKILL, waited for up to ENGINE_KILL_WAIT_S.  No terminate step: the engine ignores SIGTERM
+        under --serve by design, so it was a wait that could not succeed.  Raises EngineStuck when it still runs
+        after the kill.  Each wait prints one line when it starts and one when the engine ended or the wait ran out:
+        a slow exit says where it was (P125a's 6-minute shutdown was silent)."""
         if self.proc is None:
             return
+        t0 = time.monotonic()
+        grace = min(float(ENGINE_QUIT_WAIT_S), shutdown_budget_s())
         try:
             if self.proc.poll() is None:
                 try:
                     # STOP first: a request still running ends at its next step instead of being waited for (the
                     # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue)
+                    print(f"[saguaro] stopping the engine: STOP + QUIT, {grace:.0f} s of grace "
+                          f"(SAGUARO_SHUTDOWN_S)", flush=True)
                     self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    self.proc.wait(timeout=grace)
+                    print(f"[saguaro] the engine ended on QUIT after {time.monotonic() - t0:.1f} s", flush=True)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
-                    self.proc.terminate()
-                    self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            try:
-                self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
-            except subprocess.TimeoutExpired:
-                raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits") from None
+                    # terminate would be a no-op (the engine SIG_IGNs SIGTERM in --serve, engine_args) - go straight
+                    # to what works
+                    print(f"[saguaro] QUIT did not end the engine after {time.monotonic() - t0:.1f} s; it ignores "
+                          f"SIGTERM: killing, waiting up to {ENGINE_KILL_WAIT_S:.0f} s for it to be reaped",
+                          flush=True)
+                    self.proc.kill()
+                    try:
+                        self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
+                        print(f"[saguaro] the engine was killed and reaped after {time.monotonic() - t0:.1f} s",
+                              flush=True)
+                    except subprocess.TimeoutExpired:
+                        print(f"[saguaro] the engine still runs {ENGINE_KILL_WAIT_S:.0f} s after SIGKILL: it is still "
+                              f"releasing GPU/RAM (EngineStuck)", flush=True)
+                        raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits") \
+                            from None
         except OSError:
             pass
         finally:

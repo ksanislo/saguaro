@@ -18,8 +18,22 @@
 #include <mutex>
 #include <cstdio>
 
+#if defined(STRATA_GPU_METAL)
+namespace strata::metal_engine {
+// The Metal decode window (metal/src/engine/window.cpp) holds the QSA layers' K/V itself; the session's own K/V
+// buffers are given back at load.  This hands out the window's CPU-visible buffers for one of the session's QSA
+// states: [K int8, V int8, K scales, V scales, pooled index rows].  false: `st` is not one of the window's.
+bool window_kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& pools);
+}  // namespace strata::metal_engine
+#endif
+
 namespace strata::core {
 namespace {
+#if defined(STRATA_GPU_METAL)
+// the window's K/V: INT8 [cell][head][head_dim] with an fp16 scale per 64 values, one pooled index row per idx_block
+// cells - its own format id, so a Metal image never restores into a CUDA state or the reverse
+constexpr int kMetalKvFormat = 0x4D00 | 1;
+#endif
 struct Layout {
     int format;
     int64_t cells, pooled_rows, page_size;
@@ -37,6 +51,28 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
+#if defined(STRATA_GPU_METAL)
+    {
+        const auto s = strata::kernels::qsa_real_shapes();
+        if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim % 64 || g.idx_key_dim <= 0) {
+            error = "conversation snapshot: invalid K/V geometry";
+            return false;
+        }
+        const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
+        const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+        l = {kMetalKvFormat, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+        using conversation_detail::product;
+        if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, (uint64_t) g.head_dim}) ||
+            !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv, (uint64_t) (g.head_dim / 64) * 2}) ||
+            !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+            error = "conversation snapshot: K/V byte count overflow";
+            return false;
+        }
+        l.value_data = l.data;
+        l.value_scales = l.scales;
+        return true;
+    }
+#endif
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
@@ -82,6 +118,12 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+#if defined(STRATA_GPU_METAL)
+    (void) resident;
+    std::array<void*, 5> w{};
+    if (!strata::metal_engine::window_kv_pools(&st, w)) w = {};
+    return w;
+#endif
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
@@ -95,6 +137,16 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    // the window's buffers (pools above): the session's paging fields describe buffers Metal does not use
+    std::array<void*, 5> w{};
+    if (upto < 0 || upto > st.max_cells || !strata::metal_engine::window_kv_pools(&st, w) ||
+        l.pooled_rows > st.idx_pooled_rows) {
+        error = "conversation snapshot: not a K/V state of the Metal decode window, or beyond its extent";
+        return false;
+    }
+    return true;
+#endif
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -133,6 +185,18 @@ bool host_both(const void* dst, const void* src) {
         return x.type != cudaMemoryTypeDevice && x.type != cudaMemoryTypeManaged;
     };
     return host(a) && host(b);
+}
+// P124e round 2 finding 5: host_both cannot tell a CPU address from a GPU alias for memory it does not know, and
+// in prefix mode an elastic state's `host` pointers are the DEVICE bases cudaHostGetDevicePointer answered with
+// (that is what the mode means).  The threaded memcpy must never run through one: the driver copy (transfer's
+// default) maps those bytes from both sides.  An unknown pointer still counts as host for everything else - the
+// parked image's own buffers are plain memory, and their threaded copy is the 11-19 park-stall fix.
+bool host_end_is_cpu(const QsaState& st) {
+#if defined(STRATA_GPU_METAL)
+    (void) st;
+    return true;   // the window's buffers are CPU-visible (unified memory)
+#endif
+    return st.host_elastic < 0 || !qsa_host_elastic_prefix();
 }
 struct CopyJob { void* dst; const void* src; size_t n; };
 using conversation_detail::park_fast;
@@ -192,29 +256,36 @@ bool host_copy_threaded(const std::vector<CopyJob>& jobs) {
 bool host_copy_threaded(void* dst, const void* src, size_t n) {
     return host_copy_threaded(std::vector<CopyJob>{{dst, src, n}});
 }
-bool transfer(void* dst, const void* src, size_t n, std::string& error) {
+bool transfer(void* dst, const void* src, size_t n, std::string& error, bool cpu_ends = true) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
-    if (host_copy_threaded(dst, src, n)) return true;
+#if defined(STRATA_GPU_METAL)
+    // both ends are CPU memory on Metal: the window's buffers (pools) and the host image
+    (void) cpu_ends;
+    if (!host_copy_threaded(dst, src, n)) std::memcpy(dst, src, n);
+    return true;
+#endif
+    if (cpu_ends && host_copy_threaded(dst, src, n)) return true;   // (cpu_ends: no end is a known GPU alias)
     // Default handles both device allocations and device-mapped host pool aliases.
     const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n);
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
 }
-// the jobs together on threads when they can be (host_copy_threaded), else one by one as transfer()
-bool transfer_jobs(const std::vector<CopyJob>& jobs, std::string& error) {
+// the jobs together on threads when they can be (host_copy_threaded), else one by one as transfer();
+// `cpu_ends` false (a prefix-mode elastic host copy: its pool end is a device base) keeps every thread off
+bool transfer_jobs(const std::vector<CopyJob>& jobs, std::string& error, bool cpu_ends = true) {
     const auto t0 = std::chrono::steady_clock::now();   // (the park/restore split: output only)
     size_t total = 0;
     for (const CopyJob& j : jobs) total += j.n;
-    if (host_copy_threaded(jobs)) {
+    if (cpu_ends && host_copy_threaded(jobs)) {
         conversation_detail::snapshot_split().copy_ms += conversation_detail::split_ms(t0, std::chrono::steady_clock::now());
         conversation_detail::snapshot_split().copy_bytes += total;
         ++conversation_detail::snapshot_split().threaded;
         return true;
     }
     for (const CopyJob& j : jobs)
-        if (!transfer(j.dst, j.src, j.n, error)) return false;
+        if (!transfer(j.dst, j.src, j.n, error, cpu_ends)) return false;
     conversation_detail::snapshot_split().copy_ms += conversation_detail::split_ms(t0, std::chrono::steady_clock::now());
     conversation_detail::snapshot_split().copy_bytes += total;
     ++conversation_detail::snapshot_split().plain;
@@ -279,6 +350,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
     const auto src = pools(st);
+    const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: `src` ends are device bases, no CPU memcpy - finding 5)
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < dst.size(); ++i) {
@@ -299,7 +371,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 if (!src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
                 jobs.push_back({p, static_cast<const uint8_t*>(src[i]) + at, n});
                 return true;
-            }) || !transfer_jobs(jobs, error)) return false;
+            }) || !transfer_jobs(jobs, error, pool_cpu)) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
     return true;
@@ -329,19 +401,51 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
-bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+// `stream`: what the refresh runs on. A restore passes the thread's private copy stream, so the refresh is
+// stream-ordered right after the pool copies it follows and the copy-stream wait that ends the restore
+// covers it (PLAN-p125k - on the legacy stream it made that wait a whole-device sync again). `wait_on_null`:
+// the restore fallback - a thread with no copy stream at all launches on the legacy stream and waits there,
+// because `copy_done` only waits on the copy stream; the direct copy passes null WITHOUT the wait, as
+// before (its caller's device sync, and in queued mode the ordering event, are its completion).
+bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                       void* stream, bool wait_on_null) {
+#if defined(STRATA_GPU_METAL)
+    (void) st; (void) g; (void) upto; (void) error; (void) stream; (void) wait_on_null;
+    return true;   // the window reads its K/V in place: nothing is resident elsewhere
+#endif
+    const bool streamed = st.kv_mode == 1 || (st.kv_mode == 2 && upto > 0);
+    // P124e: a follow pool's page table is written only where it is mapped (the fresh chunks are -1 filled)
+    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream, qsa_table_backed_pages(st));
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
     }
     const auto status = cudaGetLastError();
-    if (status == cudaSuccess) return true;
-    error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
-    return false;
+    if (status != cudaSuccess) {
+        error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
+        return false;
+    }
+    if (stream == nullptr && wait_on_null && streamed &&
+        cudaStreamSynchronize((cudaStream_t) nullptr) != cudaSuccess) {
+        error = "conversation snapshot residency restore: the refresh wait failed";
+        return false;
+    }
+    return true;
+}
+
+// PLAN-p125k: the restore paths' refresh stream: this thread's private copy stream, ordered after the
+// copies it just carried; a thread that cannot get one keeps today's behaviour (the legacy stream, with
+// the caller's device sync as the wait).
+void* restore_refresh_stream() {
+    cudaStream_t s = nullptr;
+    if (conversation_detail::private_stream(s) != cudaSuccess) {
+        cudaGetLastError();   // (no copy stream: the legacy stream, as before)
+        return nullptr;
+    }
+    return s;
 }
 } // namespace
 
@@ -366,6 +470,10 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+#if defined(STRATA_GPU_METAL)
+        if (src[i] != dst[i]) std::memcpy(dst[i], src[i], sizes[i]);
+        continue;
+#endif
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
@@ -373,7 +481,9 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
-    return refresh_residency(to, g, upto, error);
+    // (the legacy-stream refresh, as before: this path's caller waits with a device sync, and in `queued`
+    //  mode the event above is what orders the legacy stream after the copies)
+    return refresh_residency(to, g, upto, error, nullptr, false);
 }
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -381,15 +491,16 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: `dst` ends are device bases, no CPU memcpy - finding 5)
     for (size_t i = 0; i < src.size(); ++i)
     {
         std::vector<CopyJob> jobs;
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 jobs.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
                 return true;
-            }) || !transfer_jobs(jobs, error)) return false;
+            }) || !transfer_jobs(jobs, error, pool_cpu)) return false;
     }
-    return refresh_residency(st, g, upto, error);
+    return refresh_residency(st, g, upto, error, restore_refresh_stream(), true);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -406,15 +517,16 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: `dst` ends are device bases, no CPU memcpy - finding 5)
     for (size_t i = 0; i < src.size(); ++i)
     {
         std::vector<CopyJob> jobs;
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 jobs.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
                 return true;
-            }) || !transfer_jobs(jobs, error)) return false;
+            }) || !transfer_jobs(jobs, error, pool_cpu)) return false;
     }
-    return refresh_residency(st, g, upto, error);
+    return refresh_residency(st, g, upto, error, restore_refresh_stream(), true);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
@@ -435,10 +547,11 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const auto src = pools(st);
     const auto sizes = s.sizes;
+    const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: `src` ends are device bases, no CPU memcpy - finding 5)
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, why, pool_cpu](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
-        return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
+        return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why, pool_cpu);
     };
     s.error = [why] { return *why; };
     out = std::move(s);
@@ -448,12 +561,13 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: authoritative host ends are device bases - finding 5)
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
+            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error, pool_cpu)) return false;
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
                 error = "conversation snapshot: restored K/V bytes differ";
                 return false;

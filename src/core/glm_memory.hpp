@@ -169,6 +169,39 @@ inline int warm_pool_slots(bool unified, int slots, int experts, int spares) {
     return full_unified_pool(unified, slots, experts) ? experts : std::min(experts, std::max(0, slots - spares));
 }
 
+// The deepest main-slot keep the prompt path may lend the pool's tail down to (P125w, PLAN-p125w-glm-hip-lazy).  The
+// lend keeps `keep` slots a layer (pool_keep: a route's experts, the spares and the 2 for the token that lands as the
+// loan is handed back) - but a pool that lands exactly ON that keep has no slot to lend at all, and the card that
+// meets it loses the whole batched prompt path: mortar's RX 9070 XT at ctx 262144, 14 slots a layer against
+// pool_keep's 14, read a 20K prompt 12.43x the ctx 32768 one (89.2 ms a token token by token where its 768-token
+// chunks ran 11.2).  A prompt runs alone, so what it needs beside one route's experts and the spares is nothing: at
+// per == keep those 2 slots are lent too, down to `floor_slots`.  A pool with a slot to spare keeps `keep` - this
+// never deepens a lend that was already possible, it only answers "the pool can lend zero slots".
+inline int lend_keep_floor(int per, int keep, int floor_slots) {
+    return per - keep <= 0 && keep > floor_slots ? floor_slots : keep;
+}
+
+// A chunk shorter than this re-stages nearly the whole routing set for too few tokens (P125w, the card test batch 3:
+// the SAME card at ctx 262144 ran 768-token chunks at 8.29 ms a token and at ctx 32768 1536-token chunks at 5.86 -
+// every chunk stages about the same number of experts (~7000: 768 tokens x 11 routes a layer already covers the
+// layer's routing), so halving the chunk near-doubles its PCIe bytes a token: 101 against 55 MB).  1536 is the grid
+// size where the staging amortizes on that card; a bigger chunk amortizes it better still.
+inline constexpr int kPromptAmortChunk = 1536;
+
+// prompt_lend_keep: lend_keep_floor's rule, widened by one case (P125w review, card test batch 3).  A pool ONE slot
+// over its keep can lend a single slot column a layer and runs tiny chunks - and tiny chunks cost: at per = keep + 1
+// the keep alone leaves a card the 256-token chunks that stage the same experts per token twice over, which is the
+// same cliff as lend_keep_floor's, only one notch up.  So: the prompt's keep drops to the floor whenever the chunk
+// the keep affords is under kPromptAmortChunk tokens (`chunk_tokens`: the batched path's current chunk, -1 unknown)
+// or the pool is at/under the keep (lend_keep_floor's case).  A prompt runs alone (fast_setup's comment): its main
+// slots need one route's experts and the spares, and the pool's own sizing holds the floor regardless - fast_setup's
+// `need`/`fl` give every layer n_exp_used + kSpares + the tail, whatever the keep says.  A pool whose keep affords a
+// kPromptAmortChunk-or-bigger chunk keeps `keep`: untouched, as before.
+inline int prompt_lend_keep(int per, int keep, int floor_slots, int chunk_tokens) {
+    const bool starved = per - keep <= 0 || (chunk_tokens >= 0 && chunk_tokens < kPromptAmortChunk);
+    return starved && keep > floor_slots ? floor_slots : keep;
+}
+
 // Ordinary tiers and staging-only APU tiers retain their existing sizing policy.
 inline bool balanced_resident_ram(bool requested, bool resident, bool staging_only) {
     return requested && resident && !staging_only;
@@ -210,6 +243,22 @@ inline bool ram_class_plan(uint64_t budget, const std::vector<size_t>& stride,
     }
     slots.swap(plan);
     return true;
+}
+
+// The decode's indexer score rows - sc_score in the scratch arena (src/core/glm_model.cu) and the rows' ascore
+// (src/core/glm_rows.cu) - hold one score per COMPLETED pool: a sequence at position p wants (p + 1) / kpool floats,
+// so the need grows with the context actually decoded, not with --max-context (the GLM memory report, rows H and J).
+// The carve at load is one sub-batch grid of pools - the prompt path's largest sub-batch + slack, the same 8192 + 64
+// positions the ik/ig rings keep (row C) - capped by the context's max_pools; a step whose pools pass the capacity
+// doubles it toward max_pools (the sub-batch grid doubling of row I), so a 1M-token context pays its 1 MB only once
+// it has really been decoded.
+constexpr int64_t kScoreGridPositions = 8192 + 64;
+inline int64_t glm_score_rows_start(int64_t max_pools, int kpool) {
+    return std::min(max_pools, kScoreGridPositions / std::max(1, kpool));
+}
+inline int64_t glm_score_rows_grow(int64_t cap, int64_t pools, int64_t max_pools) {
+    if (pools <= cap) return cap;
+    return std::max(pools, std::min(max_pools, std::max<int64_t>(1, cap) * 2));
 }
 
 }  // namespace maya::core::glmfast

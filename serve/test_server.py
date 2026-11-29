@@ -1111,10 +1111,15 @@ class EngineDeath(unittest.TestCase):
             self.assertIn("stopped unexpectedly", text)
             self.assertTrue(text.rstrip().endswith("data: [DONE]"))
             self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
-            code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
+            import contextlib
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
             self.assertEqual(eng.restarts, 1)
             self.assertEqual(json.loads(text)["usage"]["completion_tokens"], 50)
+            self.assertIn("the engine had stopped (exit code not reported yet: it is still ending)", out.getvalue())
+            self.assertNotIn("exit code None", out.getvalue())
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -3476,5 +3481,265 @@ class Ds4OneGpuSwitchNote(unittest.TestCase):
         self.assertIsNone(note({**self.CFG, "exe": "/x/maya-mm3"}, env))             # another model
 
 
+class QfnBoundedShutdown(unittest.TestCase):
+    """P125d: the QFN driver's end (serve/qfn_engine.py) is bounded, escalates straight and logs every wait:
+    SAGUARO_SHUTDOWN_S (default 15) is the QUIT grace, and an engine that ignores QUIT - and SIGTERM, as the QFN
+    engine does under --serve by design - is SIGKILLed at once, never given a terminate that could not succeed.
+    Fake engines only (subprocesses), like the QFN tree's own close() tests."""
+
+    IGNORING = ("import signal, sys, time\n"
+                "if hasattr(signal, 'SIGTERM'): signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "print('READY 4096 stop', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    pass\n"                       # never answers QUIT: reads until EOF, then sleeps
+                "time.sleep(600)\n")
+    QUITTING = ("import sys\n"
+                "print('READY 4096 stop', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    if line.strip() == 'QUIT': sys.exit(0)\n")
+
+    def engine(self, script):
+        import subprocess
+        from serve import qfn_engine as QE
+        engine = QE.StrataEngine("missing-executable", [], lazy=True)
+        engine.proc = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        engine.proc.stdout.readline()             # READY: the fake engine is up
+        self.addCleanup(lambda: engine.proc.kill() if engine.proc is not None and engine.proc.poll() is None else None)
+        return engine
+
+    def test_shutdown_budget_s(self):
+        from serve import qfn_engine as QE
+        for env, want in (({}, 15.0), ({"SAGUARO_SHUTDOWN_S": "7.5"}, 7.5), ({"SAGUARO_SHUTDOWN_S": "0"}, 0.0),
+                          ({"SAGUARO_SHUTDOWN_S": ""}, 15.0), ({"SAGUARO_SHUTDOWN_S": "soon"}, 15.0),
+                          ({"SAGUARO_SHUTDOWN_S": "-3"}, 0.0)):
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(QE.shutdown_budget_s(), want, env)
+
+    def test_an_engine_ignoring_quit_and_sigterm_is_killed_after_the_grace(self):
+        import signal as signal_mod
+        from serve import qfn_engine as QE
+        buf = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {"SAGUARO_SHUTDOWN_S": "1"}), \
+                unittest.mock.patch.object(sys, "stdout", buf):
+            engine = self.engine(self.IGNORING)
+            victim = engine.proc
+            t0 = time.monotonic()
+            engine.close()
+        self.assertLess(time.monotonic() - t0, 8.0, "close() waited on something that cannot end it")
+        self.assertIsNotNone(victim.poll(), "the engine is still running after close()")
+        self.assertIsNone(engine.proc)
+        out = buf.getvalue()
+        self.assertIn("STOP + QUIT, 1 s of grace", out)
+        self.assertIn("it ignores SIGTERM: killing", out)
+        self.assertIn("killed and reaped", out)
+        if os.name == "posix":
+            self.assertEqual(victim.returncode, -signal_mod.SIGKILL, "only the kill ended it")
+
+    def test_an_engine_that_honours_quit_ends_without_a_kill(self):
+        from serve import qfn_engine as QE
+        buf = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {}, clear=True), unittest.mock.patch.object(sys, "stdout", buf):
+            engine = self.engine(self.QUITTING)
+            victim = engine.proc
+            t0 = time.monotonic()
+            engine.close()
+        self.assertEqual(victim.poll(), 0, "the fake exited 0 on QUIT")
+        self.assertLess(time.monotonic() - t0, 5.0)
+        out = buf.getvalue()
+        self.assertIn("the engine ended on QUIT", out)
+        self.assertNotIn("killing", out)
+
+    def test_the_escalation_never_terminates(self):
+        # a mock proc: QUIT times out -> SIGKILL at once (the QFN engine SIG_IGNs SIGTERM: terminate was the wait
+        # that could not succeed)
+        import subprocess as sp
+        from serve import qfn_engine as QE
+        engine = QE.StrataEngine("missing-executable", [], lazy=True)
+        proc = unittest.mock.Mock()
+        proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
+        proc.poll.side_effect = [None, 0]
+        proc.wait.side_effect = [sp.TimeoutExpired("engine", 15), 0]
+        engine.proc = proc
+        with unittest.mock.patch.object(sys, "stdout", io.StringIO()):
+            engine.close()
+        proc.terminate.assert_not_called()
+        proc.kill.assert_called_once()
+        self.assertIsNone(engine.proc)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllowNetworks(unittest.TestCase):
+    """The config's "allow" (--allow / SAGUARO_ALLOW): the client networks the server answers; others are closed
+    before a byte is read (Server.verify_request).  Loopback always gets in; empty = every client."""
+
+    def test_parse(self):
+        from serve.server import parse_allow
+        self.assertEqual(parse_allow(None), [])
+        self.assertEqual(parse_allow(""), [])
+        self.assertEqual(parse_allow([]), [])
+        self.assertEqual([str(n) for n in parse_allow("192.168.40.0/22, 10.0.0.5")], ["192.168.40.0/22", "10.0.0.5/32"])
+        self.assertEqual([str(n) for n in parse_allow(["192.168.41.7/22"])], ["192.168.40.0/22"])   # (strict=False)
+        with self.assertRaises(ValueError):
+            parse_allow("192.168.400.0/22")
+
+    def test_allowed(self):
+        from serve.server import client_allowed, parse_allow
+        nets = parse_allow("192.168.40.0/22")
+        self.assertTrue(client_allowed("203.0.113.9", []))            # (no list: every client, as before)
+        self.assertTrue(client_allowed("192.168.42.20", nets))        # (inside the /22)
+        self.assertFalse(client_allowed("192.168.44.1", nets))        # (just outside it)
+        self.assertTrue(client_allowed("127.0.0.1", nets))            # (this PC, always)
+        self.assertTrue(client_allowed("::1", nets))
+        self.assertTrue(client_allowed("::ffff:192.168.41.5", nets))  # (IPv4 on a dual-stack socket)
+        self.assertFalse(client_allowed("::ffff:8.8.8.8", nets))
+        self.assertFalse(client_allowed("fe80::1%eth0", nets))        # (a scoped IPv6 outside the IPv4 list)
+        self.assertFalse(client_allowed("not-an-address", nets))
+
+    def test_verify_request_refuses_and_logs_once(self):
+        from serve.server import Server, parse_allow
+        import http.server
+        httpd = Server(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        try:
+            httpd.allow = parse_allow("192.168.40.0/22")
+            out = io.StringIO()
+            with unittest.mock.patch("sys.stdout", out):
+                self.assertTrue(httpd.verify_request(None, ("192.168.41.1", 5000)))
+                self.assertFalse(httpd.verify_request(None, ("10.1.2.3", 5000)))
+                self.assertFalse(httpd.verify_request(None, ("10.1.2.3", 5001)))
+            self.assertEqual(out.getvalue().count("refused a connection from 10.1.2.3"), 1)
+        finally:
+            httpd.server_close()
+
+
+class NetworkSettings(unittest.TestCase):
+    """Settings > Network (GET/POST /api/network): the client networks the server answers (the config's "allow")
+    and the low-priority idle grace (SAGUARO_PRIORITY_IDLE_S, default 5).  Both saved into the run config like the
+    port - the entries checked like parse_allow does - and followed at once, no restart.  The refusing of a client
+    itself is AllowNetworks'; here it is the settings API."""
+
+    def setUp(self):
+        import tempfile
+        from serve.server import parse_allow
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = Path(self.tmp.name) / "maya-test.json"
+        self.cfg.write_text(json.dumps({"exe": "strata", "args": ["--max-context", "32768"],
+                                        "allow": ["192.168.40.0/22"]}, indent=1))
+        os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.config_path = str(self.cfg)
+        self.httpd = serve(self.svc, port=0, allow=parse_allow(json.loads(self.cfg.read_text())["allow"]))
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+        os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
+
+    def req(self, method, path="/api/network", body=None, headers=None):
+        h = {"Content-Type": "application/json"} if body is not None else {}
+        h.update(headers or {})
+        r = urllib.request.Request(self.base + path, method=method, headers=h,
+                                   data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def saved(self):
+        return json.loads(self.cfg.read_text())
+
+    def test_get_reports_the_applied_list_the_grace_and_a_config(self):
+        code, b = self.req("GET")
+        self.assertEqual((code, b["allow"], b["saved"]), (200, ["192.168.40.0/22"], True))
+        self.assertEqual(b["idle_s"], 5.0)                    # (SAGUARO_PRIORITY_IDLE_S unset: the default 5)
+
+    def test_allow_saved_to_the_config_and_followed_at_once(self):
+        code, b = self.req("POST", body={"allow": ["192.168.41.7/22", "10.0.0.5"]})
+        # (as parse_allow reads them: a host address carries /32)
+        self.assertEqual((code, b), (200, {"allow": ["192.168.40.0/22", "10.0.0.5/32"]}))
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22", "10.0.0.5/32"])
+        self.assertEqual(self.saved()["args"], ["--max-context", "32768"])     # (the rest kept)
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertTrue(self.httpd.verify_request(None, ("192.168.41.1", 5000)))    # (inside the /22)
+            self.assertFalse(self.httpd.verify_request(None, ("203.0.113.9", 5000)))    # (outside it, from now)
+
+    def test_allow_emptied_back_to_every_client(self):
+        code, b = self.req("POST", body={"allow": []})
+        self.assertEqual((code, b), (200, {"allow": []}))
+        self.assertEqual(self.saved()["allow"], [])
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertTrue(self.httpd.verify_request(None, ("203.0.113.9", 5000)))
+
+    def test_a_bad_entry_is_refused_with_nothing_saved(self):
+        for value in (["192.168.400.0/22"], ["192.168.40.0/22", "not-a-network"], "everything", {"x": 1}):
+            code, b = self.req("POST", body={"allow": value})
+            self.assertEqual(code, 400, value)
+            self.assertIn("allow", b["error"]["message"])
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22"])            # (as it was)
+
+    def test_grace_saved_and_followed_at_once(self):
+        from serve.server import priority_idle_seconds
+        code, b = self.req("POST", body={"priority_idle_s": 2.5})
+        self.assertEqual((code, b), (200, {"idle_s": 2.5}))
+        self.assertEqual(self.saved()["priority_idle_s"], 2.5)
+        self.assertEqual(priority_idle_seconds(), 2.5)          # (the queue re-reads it on every grant check)
+        code, _ = self.req("POST", body={"priority_idle_s": 0})               # (0 = no grace)
+        self.assertEqual((self.saved()["priority_idle_s"], priority_idle_seconds()), (0, 0.0))
+
+    def test_a_bad_grace_is_refused_with_nothing_saved(self):
+        for value in ("x", -1, 3601, None, True):
+            code, _ = self.req("POST", body={"priority_idle_s": value})
+            self.assertEqual(code, 400, value)
+        self.assertNotIn("priority_idle_s", self.saved())
+        self.assertIsNone(os.environ.get("SAGUARO_PRIORITY_IDLE_S"))
+
+    def test_both_fields_or_one(self):
+        code, b = self.req("POST", body={"port": 8080})
+        self.assertEqual(code, 400)
+        self.assertIn("priority_idle_s", b["error"]["message"])
+        code, b = self.req("POST", body={"allow": [], "priority_idle_s": 1})
+        self.assertEqual((code, b), (200, {"allow": [], "idle_s": 1.0}))
+
+    def test_only_the_apps_own_page_may_change_it(self):
+        code, _ = self.req("POST", body={"allow": []}, headers={"Origin": "http://elsewhere.example"})
+        self.assertEqual(code, 403)
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22"])
+
+    def test_without_a_config_nothing_can_be_saved(self):
+        self.svc.config_path = None
+        for body in ({"allow": []}, {"priority_idle_s": 5}):
+            code, b = self.req("POST", body=body)
+            self.assertEqual(code, 400, body)
+            self.assertIn("without a config", b["error"]["message"])
+
+    def test_under_a_supervisor_the_supervisor_owns_the_server(self):
+        self.svc.supervisor = "llama-swap"
+        code, b = self.req("POST", body={"allow": []})
+        self.assertEqual(code, 409)
+        self.assertIn("llama-swap", b["error"]["message"])
+
+    def test_the_config_key_starts_where_the_page_left_it(self):
+        from serve.server import apply_server_env, priority_idle_seconds
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({"priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 7.5)
+        with unittest.mock.patch.dict(os.environ, {"SAGUARO_PRIORITY_IDLE_S": "1"}, clear=True):
+            apply_server_env({"priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 1.0)      # (the environment keeps the lead)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({"env": {"SAGUARO_PRIORITY_IDLE_S": "1.5"}, "priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 1.5)      # (as over every server setting, the config's env leads)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({})
+            self.assertEqual(priority_idle_seconds(), 5.0)      # (and the default stays 5)

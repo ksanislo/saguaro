@@ -1,7 +1,8 @@
-"""serve/test_read_heartbeat.py - the U5 read heartbeat: prompt reads report progress about every second.
+"""serve/test_read_heartbeat.py - the U5 read heartbeat: prompt reads report their progress at a steady cadence.
 
 The engine prints `RHB rid=<rid|0> stage=<stage|read> done=<new tokens done> new=<new tokens total>
-reused=<n> pass=<i>/<n> ms=<read ms>` (the batch path's with an appended `slot=<b>`) at most once per ~1 s
+reused=<n> pass=<i>/<n> ms=<read ms> stage_ms=<staging part, P124v>` (the batch path's with an appended
+`slot=<b>`) at most once per ~0.23 s
 from host points between layer passes / pipe pieces / KV staging passes.  Behind a fake engine speaking
 those lines: the driver parses them into read_live (the solo read + per slot, the live rate the tokens
 between two heartbeats over the time between them), and the shared server's live figures refresh with every
@@ -111,6 +112,26 @@ class DriverReadLive(unittest.TestCase):
         eng = pump_engine(["RDONE rid=1 new=500 ms=158.0"])
         self.assertFalse(hasattr(eng, "read_live"))      # (no RHB line ever came: the state is never laid out)
 
+    def test_the_staging_time_leaves_the_read_s_clock(self):
+        # P124v (PLAN-p124v-read-rate): ms is the read's clock and stage_ms the part of it spent staging the
+        # reused prefix in from RAM.  While the read only stages (stage_ms == ms) its READ time is 0 and there
+        # is no rate; the first read beat's rate is its tokens over the READ time, undiluted by the staging.
+        eng = pump_engine([
+            "RHB rid=1 stage=stage done=0 new=800 reused=50000 pass=4/64 ms=1500 stage_ms=1500",
+            "RHB rid=1 stage=read done=120 new=800 reused=50000 pass=1/64 ms=2700 stage_ms=1500",
+        ])
+        s = eng.read_live["solo"]
+        self.assertEqual((s["stage"], s["done"], s["rt"], s["stage_ms"]), ("read", 120, 1200.0, 1500.0))
+        self.assertAlmostEqual(s["rate"], 100.0)         # 120 tokens over the 1.2 s it spent READING, not 2.7
+        eng = pump_engine(["RHB rid=1 stage=stage done=0 new=800 reused=50000 pass=4/64 ms=1500 stage_ms=1500"])
+        s = eng.read_live["solo"]
+        self.assertEqual(s["rt"], 0.0)                   # nothing has been read yet
+        self.assertIsNone(s["rate"])                     # (and there is no rate to freeze at)
+        # RDONE's finished figures carry it too: the exact read time is the clock minus the staging
+        eng = pump_engine([])
+        eng._rdone("RDONE rid=1 new=800 ms=5500.0 stage_ms=4000.0")
+        self.assertEqual(eng.read_done, (800, 1500.0))
+
     def test_a_split_read_solo_beats_are_a_belt(self):
         # U5b (PLAN-u5b-split-progress), a 4 x T4 layer split (ref/hb-4xT4.txt): every card's host point printed
         # its own piece count, so a line printed 14592, 19456, 14592; 34048, 29184 - backwards beats whose next
@@ -135,6 +156,26 @@ class DriverReadLive(unittest.TestCase):
         self.assertEqual(eng.read_live["solo"]["done"], 100)
         eng._rhb("RHB rid=2 stage=read done=50 new=9000 reused=0 pass=0/1 ms=1000")    # another read (new): over
         self.assertEqual(eng.read_live["solo"]["done"], 50)
+
+    def test_the_p124v2_fields_parse_without_the_float_round_trip(self):
+        # P124v2 review round 5: the pos0=/chunk= parse paths the modules had never walked - a line
+        # without them (the P124v engine: pos0 None, chunk 0, the old behaviour), and a malformed
+        # field: int(float(...)) used to turn chunk=1e400 into int(inf) - an OverflowError that
+        # ESCAPED _rhb on the pump thread.  The fields are plain %lld integers now: a bad value
+        # reads as absent, and the defined piece-boundary line (pos0=-1 chunk=0) keeps its values.
+        eng = pump_engine(["RHB rid=1 stage=read done=600 new=1142 reused=0 pass=0/1 ms=11000"])
+        s = eng.read_live["solo"]
+        self.assertIsNone(s["pos0"])
+        self.assertEqual(s["chunk"], 0)
+        eng._rhb("RHB rid=2 stage=read done=1 new=2 reused=0 pass=0/1 ms=1 chunk=1e400 pos0=12345")
+        s = eng.read_live["solo"]
+        self.assertEqual((s["chunk"], s["pos0"]), (0, 12345))     # (no exception escapes _rhb)
+        eng._rhb("RHB rid=3 stage=read done=1 new=2 reused=0 pass=0/1 ms=1 chunk=abc pos0=nan")
+        s = eng.read_live["solo"]
+        self.assertEqual((s["chunk"], s["pos0"]), (0, None))
+        eng._rhb("RHB rid=0 stage=read done=9216 new=27254 reused=0 pass=0/1 ms=5000 pos0=-1 chunk=0 slot=7")
+        s = eng.read_live["slots"][7]
+        self.assertEqual((s["pos0"], s["chunk"]), (-1, 0))
 
     def test_a_split_read_slot_beats_are_a_belt(self):
         # the same belt on a batch slot's read (rid=0): its slot entry only ever moves forward, the rate follows
@@ -339,6 +380,25 @@ class LiveEverySecond(unittest.TestCase):
         self.assertEqual(self.svc._read_counted(stat), 19456)            # only the forward tokens were booked
         self.assertAlmostEqual(eng.eng.read_live["slots"][7]["rate"], 4864.0, places=1)
 
+    def test_a_piece_boundary_line_books_only_its_done(self):
+        # P124v2 review round 5: the piece-boundary RHB line (pos0=-1 chunk=0, rhb_solo_piece) behind
+        # the real adapter - no unit in flight, so the server's share guard (chunk > 0) takes nothing
+        # from it: the whole done= stands, booked straight, no share and no fall signal.
+        eng = ReadingEngine(self.svc)
+        stat = self.reading()
+        eng.watch(7, stat)
+        it = eng.wait(7)
+        eng.feed(7, "RHB rid=0 stage=read done=4608 new=13824 reused=0 pass=10/78 ms=6000 stage_ms=0 "
+                    "pos0=4608 chunk=4608 slot=7")
+        self.assertIsNone(eng.step(it))
+        self.assertEqual(self.svc._read_counted(stat), 4608 + 590)      # (the unit's 10/78 share)
+        self.tick(0.3)                                                  # (the mocked clock must move:
+        eng.feed(7, "RHB rid=0 stage=read done=9216 new=13824 reused=0 pass=1/78 ms=6300 stage_ms=0 "   #  on_hb fires
+                    "pos0=-1 chunk=0 slot=7")                           #  once per beat timestamp)
+        self.assertIsNone(eng.step(it))
+        self.assertEqual(self.svc._read_counted(stat), 9216)            # (done only: the piece line)
+        self.assertEqual(len([r for r in self.svc.reads if r[0] is stat]), 1)   # (no restart signal)
+
     def test_a_stale_heartbeat_is_not_shown(self):
         # a read whose last beat is older than three seconds (the engine went quiet, a BRA was lost): the row
         # stops showing it - a frozen figure on the Monitor is worse than none
@@ -360,9 +420,18 @@ class EngineSideContract(unittest.TestCase):
 
     def test_the_engine_prints_the_documented_fields(self):
         cpp = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
-        self.assertIn('"RHB rid=%lld stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f\\n"', cpp)
-        self.assertIn('"RHB rid=0 stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f slot=%d\\n"', cpp)
-        self.assertIn("at most one line per ~1 s", cpp)
+        # P124v: the beat carries the read's own staging time (stage_ms=) beside its read clock (ms=), and the
+        # gate is a steady ~4 lines a second (230 ms), not the old ~1.
+        # P124v2: and the unit in flight's position and length (pos0=, chunk=), so the server can count its
+        # pass=<i>/<n> share of tokens that done= (whole units only) leaves out.
+        self.assertIn('"RHB rid=%lld stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld '
+                      'ms=%.0f stage_ms=%.0f"', cpp)
+        self.assertIn('" pos0=%lld chunk=%lld\\n"', cpp)
+        self.assertIn('"RHB rid=0 stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld '
+                      'ms=%.0f stage_ms=%.0f"', cpp)
+        self.assertIn('" pos0=%lld chunk=%lld slot=%d\\n"', cpp)
+        self.assertIn("at most one line per ~0.23 s", cpp)
+        self.assertIn("stage_ms=%.1f", cpp)          # PP / RDONE / BRP / BRA carry it too (the finished figures)
 
     def test_the_driver_keeps_the_heartbeat_per_reader(self):
         for rel in ("engines/qfn/serve/server.py", "serve/qfn_engine.py"):
