@@ -160,9 +160,10 @@ __global__ void place_rows_kernel(const float* y, const float* bias, const float
 
 int blocks_for(size_t n) { return (int) std::min<size_t>((n + 255) / 256, 65535); }
 
-#if !defined(MAYA_USE_HIP)
-// HY4_VISION_F16=1 (no BF16 tensor cores before sm_80): a GEMM's BF16 operands to FP16 in place - exact for
-// |v| <= 65504 (FP16 has the longer mantissa), beyond it clamped, below 2^-24 flushed (maya-mm3's tower, the same)
+// HY4_VISION_F16=1 / HY4_VISION_FP16=1 (CUDA: no BF16 tensor cores before sm_80; AMD: hipBLAS has no BF16 GemmEx on
+// gfx906 / RDNA 1-2, auto there - see load; upstream #1153's vision fallback): a GEMM's BF16 operands to FP16 in
+// place - exact for |v| <= 65504 (FP16 has the longer mantissa), beyond it clamped, below 2^-24 flushed
+// (maya-mm3's tower, the same)
 __global__ void bf16_to_f16_inplace(uint16_t* __restrict__ x, size_t n) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         float v = __uint_as_float((uint32_t) x[i] << 16);
@@ -173,7 +174,6 @@ __global__ void bf16_to_f16_inplace(uint16_t* __restrict__ x, size_t n) {
 void to16(const void* x, size_t n, cudaStream_t s) {
     bf16_to_f16_inplace<<<(int) std::min<size_t>((n + 255) / 256, 4096), 256, 0, s>>>((uint16_t*) x, n);
 }
-#endif
 
 size_t al(size_t n) { return (n + 255) & ~(size_t) 255; }
 
@@ -280,7 +280,8 @@ struct Vision::Impl {
     size_t host_b = 0, last_b = 0;
     bool last_lent = false;
     bool tf32 = std::getenv("HY4_VISION_F32") == nullptr;   // (attention's products in TF32; =1: plain F32)
-    bool f16 = false;   // (HY4_VISION_F16=1: the BF16 GEMMs on FP16 tensor cores - see to16)
+    bool f16 = false;   // (the BF16 GEMMs on FP16 tensor cores - see to16; load(): HY4_VISION_F16 / HY4_VISION_FP16,
+                        //  auto on where the device has no BF16 matrix math - gfx906 / gfx10xx on HIP, #1153)
 
     ~Impl() {
         if (dev >= 0) cudaSetDevice(dev);
@@ -360,16 +361,14 @@ struct Vision::Impl {
         return off;
     }
 
-    // C [rows][ldc] F32 (columns [0, N) of it) = X [rows][K] BF16 . W [N][K]^T BF16
+    // C [rows][ldc] F32 (columns [0, N) of it) = X [rows][K] BF16 (or FP16: f16) . W [N][K]^T, the same type
     bool gemm(const uint8_t* W, int N, int K, const bf16_t* X, int rows, float* C, int ldc, std::string& err) {
         const float one = 1.0f, zero = 0.0f;
-#if !defined(MAYA_USE_HIP)
         if (f16) {   // (W and X made FP16 by their owners: w16 / xr in encode)
             VB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, rows, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero,
                             C, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             return true;
         }
-#endif
         VB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, rows, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero,
                         C, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
@@ -379,12 +378,24 @@ struct Vision::Impl {
         if (!Vision::geometry(pk, g, err)) return false;
         dev = dev_;
         VK(cudaSetDevice(dev));
-#if !defined(MAYA_USE_HIP)
-        if (const char* fv = std::getenv("HY4_VISION_F16"); fv != nullptr && std::atoi(fv) != 0) {
-            f16 = true;
-            std::fprintf(stderr, "saguaro hy4: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");
-        }
+        {
+            const char* fv = std::getenv("HY4_VISION_F16");          // (the name this tree's T4 layout writes)
+            if (fv == nullptr) fv = std::getenv("HY4_VISION_FP16");  // (upstream #1153's name for the same switch)
+#if defined(MAYA_USE_HIP)
+            // AMD: hipBLAS' BF16 GemmEx needs the matrix cores' BF16 (RDNA 3 / 3.5 / 4, CDNA): gfx906 (Vega 20) and
+            // RDNA 1 / 2 (gfx10xx) have none - the tower runs its GEMMs in FP16 there, unless the switch says
+            // otherwise (#1153 scopes its auto exactly the same way; =0 keeps BF16 on a card that has it)
+            bool need = false;
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+                need = std::strncmp(p.gcnArchName, "gfx906", 6) == 0 || std::strncmp(p.gcnArchName, "gfx10", 5) == 0;
+            f16 = fv != nullptr ? std::atoi(fv) != 0 : need;
+#else
+            f16 = fv != nullptr && std::atoi(fv) != 0;   // (CUDA: a switch as ever - the sm_75 layout writes =1)
 #endif
+            if (f16)
+                std::fprintf(stderr, "saguaro hy4: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");
+        }
         VK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         VK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
         for (int b = 0; b < 2; ++b) {
@@ -654,13 +665,7 @@ struct Vision::Impl {
         if (!upload(0) || (ns > 1 && !upload(1))) return false;
         const float one = 1.0f, zero = 0.0f;
         // (FP16 GEMMs: a stage's matrices once it is in its slot, an input once its kernel wrote it)
-        auto w16 = [&](const uint8_t* W, size_t n) {
-#if !defined(MAYA_USE_HIP)
-            if (f16) to16(W, n, s);
-#else
-            (void) W, (void) n;
-#endif
-        };
+        auto w16 = [&](const uint8_t* W, size_t n) { if (f16) to16(W, n, s); };
         auto xr = [&](const bf16_t* X, size_t n) { w16((const uint8_t*) X, n); };
         // the patch embedding (F32) onto the resampled positions, + its bias: the residual stream
         VB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, P, &one, pv(o_wpatch), P, px, P, &one, h, D));

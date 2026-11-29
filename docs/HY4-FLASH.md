@@ -51,9 +51,11 @@ git clone https://github.com/ksanislo/saguaro.git && cd saguaro
    `python tools/hy4/pack_gguf.py --model <folder> --files <trunk> <table> --mmproj <mmproj> --mtp none --drafter none`;
 5. writes `saguaro-hy4-flash-maya-s.json` and starts the dashboard on `http://127.0.0.1:8080`.
 
-On four equal 16 GB cards the config is the measured one: `--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K context and
-`HY4_HOT=1`, which places the experts in VRAM by the scores shipped in `data/` for Maya-S, and `HY4_VISION_F16=1` (the
-vision tower's GEMMs on FP16 tensor cores: a T4 has no BF16 ones). Any other set of cards gets
+On four equal 16 GB NVIDIA cards the config is the measured one: `--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K
+context and `HY4_HOT=1`, which places the experts in VRAM by the scores shipped in `data/` for Maya-S, and
+`HY4_VISION_F16=1` (the vision tower's GEMMs on FP16 tensor cores: a T4 has no BF16 ones; `HY4_VISION_FP16` is
+upstream's name for the same switch - `1` or `0` forces it either way on any card, and the AMD build picks FP16 by
+itself on gfx906 and RDNA 1 / 2, where hipBLAS has no BF16 GEMM). Any other set of cards, AMD ones included, gets
 the engine's own choices (`--tp auto`, `--chunk auto`) at a 32K context.
 
 **Tesla T4s: lock the GPU clocks before you start.** While a card waits its turn it idles its clock down; with the
