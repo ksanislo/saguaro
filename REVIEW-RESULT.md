@@ -1,101 +1,94 @@
-# P125u merge review (local agent, no GPU) - diff d210adc7..a53228f1f against PLAN-p125u-ik2-elastic-3.md and the coder's report. Verdict: FIX-FIRST.
+# P125u merge review (local agent, no GPU) - diff 37c7523ca..HEAD against PLAN-p125u-ik2-elastic-3.md and the coder's report. Verdict: MERGE-WITH-NITS.
 
 Note: the brief's REPORT-p125u-ik2-elastic-3.md again does not exist in this tree; the report reviewed is
-FIX-REPORT.md (both P125u FIX-FIRST rounds live there, card round 3 + merge review 11-29). The last round's
-CRITICAL 1, MEDIUM 2 and all three nits plus INFO 1 are verified fixed (below). One new MEDIUM, found in the
-give-back's bookkeeping the last round's INFO waved through.
+FIX-REPORT.md (three sections: card round 3, merge review 11-29, merge review 11-29 round 2 at 216-314). The
+round-2 MEDIUM and its sub-case and the three INFOs are all verified fixed below (each to its commit:
+`b3ca7f58c`, `644a75a24`, `7b5f189dd`, `98175082e`); `5c4c1b646..HEAD` touches only `src/ik2/ik2_main.cu` and
+FIX-REPORT.md, so the last round's other verified items stand. One new NIT and one INFO, both small.
 
-## MEDIUM 1 - a partially refused give-back leaves buffers mapped below the shared chunk count, and the next grow never remaps them: a later request writes into unmapped VA
-kv_give_back shrinks every range to the same byte target and re-derives the shared counter from what ANY buffer
-still maps (ik2_main.cu:1991-2002: `still = max(mapped)`, `g_kvc.used = ceil(still / g_kv_chunk_b)` when
-`still > bytes`). The buffer(s) whose unmap the driver refused keep their higher `mapped` (ik2_vmm.hpp:233-249 CUDA,
-380-396 HIP), so the count is right for them - but the buffers whose unmaps LANDED now stand at
-`keep * chunk_b < used * chunk_b`: chunks counted committed, unmapped in those ranges.
-kv_grow then early-returns on the count (ik2_main.cu:584-585: `if (need <= g_kvc.used) return true;`) - commit_all
-never runs, so the lagging ranges are never remapped. The next request whose rows reach those positions writes
-them absolutely (the write epilog's `write_kv_cap`/`wcap` at ik2_main.cu:2465, 3785, 4903) into unmapped VA of the
-landed buffers: kernel fault, engine down. That is the manager's rule from the other side - the VA a kernel is
-about to read and write must hold pages - and the 1.2.4-pre crash's class.
-The last round's acceptance does not cover this direction: FIX-REPORT.md:190-191 says a refusal "self-heals on the
-next commit remap", which is true for a buffer left ABOVE the count (kv_grow's fire-and-forget rollback at 595-598,
-a grow past `used` runs commit_all from each range's own `mapped` and reconciles) and false for one left BELOW it,
-because the early return at 584-585 skips the commit entirely.
-Reachability: only after a give-back the driver partially refused - precisely the failure class the 11-28 MEDIUM
-(076260270) added the status/witness machinery for, on the ROCm whose refusals this diff has already seen
-(d443fd23f). Nothing on the NVIDIA path refuses today, so no card row has met it; the invariant is still broken.
-Fix (cheap, host-side, between requests): in kv_give_back, when `still > bytes` re-commit the ranges that landed
-back up to `still` in the same loop (Range::commit is idempotent from its own `mapped`, so the refused ones are
-no-ops); or drop kv_grow's count-only early return and let every commit reconcile, which also fixes the sub-case
-below. Sub-case, same root: kv_grow's memset starts at `old` (636-638), so on a grow PAST `used` a lagging range
-remaps [its `mapped`, old) as fresh pages that are not zeroed - a SAGUARO_IK2_DEPTH read there sees garbage, not
-zeros; start each range's memset from that range's own pre-commit `mapped`.
-Test note: the unit tests hold the list's arithmetic (tests/ik2_plan_test.cpp:128-171) but nothing pins the
-kv_give_back / kv_grow pairing, and the card probe only greps log lines (tools/card_tests/ik2_kv_start.sh:188-193) -
-a card row cannot catch this either, only a refusal does.
+## NIT 1 - the give-way gate's `--parallel` test case vanished, unreplaced
+`de8a5d9bb` (in this range, P125o step 1) deleted `expect(!elastic_start(... false, false, true, false),
+"not --parallel")` from tests/ik2_plan_test.cpp - the neighbouring two-GPU / q4 / --tp cases (now 63-65) stayed.
+Nothing else in that commit or the range justifies it: `elastic_start`'s `!parallel` clause is unchanged
+(ik2_plan.hpp:40-44) and the engine still passes `g_par > 1` (ik2_main.cu:8527-8528), so behaviour is right -
+but the test suite now pins the parallel gate nowhere, silently and mid-a-commit-with-an-unrelated message.
+Re-add the one line.
 
-## INFOs
-- kv_give_back / kv_take say they "wait for every GPU's streams" (ik2_main.cu:1977-1979, 2044-2045) but wait
-  `D.s` and `g_kv_cs` only, never the per-device copy stream `D.cs`; mm3's ctx_take device-syncs instead
-  (src/mm3/mm3_model.cu:602). Unreachable on this start (cs copies exist at load - warm/preload - and
-  EC.pools_vmm / elastic_start exclude the offload and streaming starts, 9778, ik2_plan.hpp:40-44), but a
-  cudaDeviceSynchronize or adding `.cs` would make the comment true.
-- kv_take returns true after freeing less than asked (walk ends at the floor, 2140; return 2183); kv_grow then
-  retries the commit short and the request-top NOTE says the expert tier "had none left to give" (11346-11349)
-  after it did give some. The stderr line's figures tell the truth (2170-2173); wording only.
-- That NOTE also says the tier "was asked" when short_of() saw enough free and only the commit failed - kv_take
-  runs there only when the measured free was short (606-611).
+## INFO 1 - a successful give-back repair recounts its re-mapped span unzeroed
+On a partially refused give-back whose repair lands, `kv_give_back` re-commits the landed ranges up to `still`
+(ik2_main.cu:2042-2048) and then counts the span through `still` (2051-2055) - but those pages are fresh
+physical pages and nothing zeroes [bytes, still): a later request with `need <= used` early-returns
+(584-585) with no memset, so that counted prefix stands mapped-but-unzeroed. Unreachable in practice: the
+unwritten-row-reads-as-zero semantics are the DEPTH test's, and DEPTH dies on serve (11945) while the give-back
+only runs on serve (10836, 11501, 11692, 11914); attention reads [0, pos0+T) of rows the current conversation
+already wrote (2544-2548), and tile over-reads have always seen unzeroed pages on the plain-cudaMalloc layouts.
+But it is the one asymmetry with the sub-case fix's own rule (a fresh remap is zeroed - 651-667); one memset
+pair over the repair span in the give-back, or a comment saying why it is not needed, closes it.
 
-## Verified - manager's checks and the last round's seven
-1. No unmap while a kernel can still read: kv_take's compaction copies (ik2_main.cu:2095-2103) are waited for by
-   the per-pool `cudaStreamSynchronize(g_s)` at 2114-2119 before that pool's shrink at 2124, the final wait 2157 -
-   mm3's proven shape (mm3_model.cu:629-633: sync, then the shrink loop); ik2_main.cu now has that line.
-   kv_give_back syncs the streams at 1978-1979 before any shrink (1991-1998) and runs only with the request over.
-   The commit-rollback unmaps stay fire-and-forget, as accepted ("that path is already dying"). No fourth unmap
-   site. The 1.2.4-pre trim's pattern - repeated.
-2. Floor fix (MEDIUM 2): Pool::n_load (1098) set at both load paths (1308, 1473); floor `max(P.n_load/4, 1)`
-   (2061-2063); `got` is the mapped delta and `progress = got > 0` (2130-2137); a refusal breaks the walk and
-   bars the while (2053, 2126, 2138); freed == 0 names the stop that happened (2159-2164). The request-top NOTE
-   dropped its fixed floor clause (11346-11349).
-3. NITs taken: g_kv_taken_experts printed (2170-2173, and experts_demoted= on the KVVRAM line 10838-10842);
-   kv_take's NOTE gated on `note` like give_back's (567-570, 580, 608, 618; decode_greedy's kv_note 7516/7530,
-   trial passes serve_maya 10760; CLI keeps the default); the CUDA branch takes the HIP pairings -
-   granule_rounding's `rec >= g && power-of-two` check starting from granule() (ik2_vmm.hpp:125-136) and the
-   recommended-aligned reservation with cap rounded to it (147-177; HIP mirror 284-292, 302-329).
-4. INFO 1 taken at the walk (2064-2067); INFO 2/3 left exactly as reviewed.
-5. HIP parity for every VMM call, both branches plus the no-API stub (ik2_vmm.hpp:23-256 CUDA, 258-403 HIP,
-   405-426 stub): attribute/granularity x2, AddressReserve/Free, Create/Release, Map/Unmap, SetAccess - pairs at
-   86-97/270-278, 147-177/302-329, 181-227/334-376, 233-249/380-396, 250-255/397-402; the configure gate
-   SAGUARO_IK2_HIP_VMM in CMakeLists.txt (check_cxx_source_compiles).
-6. OFF path byte-identical: SAGUARO_IK2_KV_START=0 (or any non-elastic card) leaves g_kv_run == g_kv_commit == ctx,
-   and every touched print reduces to its old bytes (INFO ctx= 10810, READY 10846, @READY 10848, GEN guard
-   11322, STAT kv_cap 10911, CLI die text restored 11866, Vi.kv_cap 8904, write caps = Ly.kv_cap 2465/3785/4903,
-   spec_rows true 11468); kv_grow / kv_give_back / kv_take / load_mem / the drafter try lines return at their top
-   (581, 1973, 2038, 1722, 9683/9692/9726). pools_vmm false keeps the plain cudaMalloc pools (1316, 1481).
-7. Locks / threads / stdout: the diff adds no mutex, no thread; the kv code runs on the request thread only,
-   between requests - kv_grow call sites 7530, 10518, 10730, 11344, 11871, 11988 and give-back sites 10775, 11437,
-   11628, 11850, none inside a token's path (grep over the decode/forward loops). NOTE lines printf+fflush on
-   stdout from that one thread, gated on serve_maya; the always-on witnesses are stderr; the stdin reader thread
-   prints nothing and only sets g_cancel. No nested lock - there is no lock.
-8. Generated file: serve/qfn_engine.py is not in the diff; it is generated from engines/qfn/serve/server.py by
-   tools/saguaro/extract_qfn_engine.py (its SRC line), and neither it nor engines/qfn/ changed - nothing to
-   regenerate. Last touch to the generated file predates the range (4e4265202).
-9. Paths / secrets: the 13 changed files are all in-repo; the card test drops the api_key from its config copy
-   (tools/card_tests/ik2_kv_start.sh, `cfg.pop("api_key", None)`) and writes only under its --out folder.
-10. The plan's a4 shape is there: the high-water across the slots (kv_live 10544-10548 on ik2_plan.hpp:87-92), the
-    free-chunk list (ik2_plan.hpp:100-120), give-back at request end / cancelled read / grow-failure end / the
-    pre-READY trials, stats line beside the VRAM map (KVVRAM dev= at 10832-10842). The counters become the free
-    list (g_kvc, 562) and re-committed chunks are memset (625-641).
-11. The tests really exercise the change: tests/ik2_plan_test.cpp's 100 checks include the a4 high-water and
-    free-list block (112-171: the 262144 walk, the early-stop slack, reset gives all) and the b4 take_plan block
-    (173-239: the mortar pool's 400/401-slot figures, the floor walk, the lazy-copy skip, the order).
+## Round 2's findings - verified fixed
+1. MEDIUM 1 (`b3ca7f58c`, ik2_main.cu:2016-2067): the repair. When any range still maps above the target
+   (`still > bytes`), every range `commit(still)` (2042-2048) - idempotent from its own `mapped`
+   (ik2_vmm.hpp:185 CUDA, 337 HIP), so the refused ranges no-op - and the count becomes the floored min of what
+   EVERY range fully backs (2051-2055), never the ceil of the max. The invariant "counted => mapped everywhere"
+   then holds in all three shapes: all unmaps landed (count = keep, mapped = bytes everywhere); repair landed
+   (lockstep at `still`, count = still/chunk_b); repair refused (Range::commit is all-or-nothing - it rolls
+   `mapped` back to `from` at ik2_vmm.hpp:221-224 CUDA / 370-373 HIP - so `least` is at worst the landed
+   ranges' `bytes`, count <= keep). kv_grow's count-only early return (584-585) is sound on that invariant, and
+   its `roll_back` shrinks only to `old` = used*chunk_b (603-606), never below the count, so a failed grow
+   cannot re-break it either. The repair maps (no unmap, GPU idle after 2010-2014) and a repair failure gets
+   its `remap_fail` witness (2064-2067) beside the refusal line; `gave = gave0 - (used - keep)` (2056) is the
+   honest net. On a driver that refuses nothing, `still == bytes` and neither block runs - byte-identical to
+   the accepted round-1 shape. `least` is granule-aligned by construction (every `mapped` move is a granule,
+   ik2_vmm.hpp:206-214/237-245) so the floor cannot split a mapped chunk out of a counted one.
+2. Sub-case (`644a75a24`, 588-595, 658-667): `was` snapshots each range's `k.mapped` / `v.mapped` before any
+   commit of the call; each memset starts at `min(was, old)` (664-666) - a lagging range's fresh remap
+   [its `mapped`, old) is zeroed, a SAGUARO_IK2_DEPTH read past a high count sees zeros; for every range in
+   lockstep `was == old` and the zeroing is byte-identical to the old `[old, zero_hi)`. `zero_hi = min(bytes,
+   n_total*chunk_b)` sits inside every post-commit `mapped`.
+3. INFO (`7b5f189dd`, 2010-2014, 2102-2106): both give and take now sync `D.s` AND `D.cs` per device; `cs` is
+   created for every device at load (8195), so no NULL-stream sync, and the comment's stated rule is true.
+4. INFOs 2/3 (`98175082e`): `asked` / `gave` tracked at both take sites (614-636); on failure the true clause
+   rides the err (645-648) - gave-once-still-short / asked-and-nothing-left / no tier clause when never asked -
+   and every caller carries it: the request-top NOTE+ERR (11411-11421), the kept-conversation note (10580), the
+   drafting-measure NOTE (10792-10795), the CLI die (11936), the warm-up die (12053). Wording only; same asks,
+   same one retry.
+
+## Verified - manager's checks and the standing items
+1. No unmap while a kernel can still read: give-back waits every `D.s` / `D.cs` / `g_kv_cs` (2010-2014) before
+   its shrink walk (2034-2041), runs only between requests with `busy` still held, and its repair only maps;
+   kv_take waits every stream up front (2102-2106), waits its own queued compaction copies on `g_s` (2156-2164,
+   wait 2180) before that pool's `resv.shrink` (2185) - mm3's ctx_take shape, the 1.2.4-pre trim's rule - and
+   the final `g_s` wait stands (2218). No new unmap site in the range; the commit-rollback unmaps stay
+   fire-and-forget on the dying path, as accepted. A pool refusal breaks the walk (2199) and `progress = got > 0`
+   (2198) still holds from last round.
+2. HIP equivalents for every VMM call: `cuMem`/`hipMem` appear in ik2_main.cu only in comments; the calls live
+   in ik2_vmm.hpp's paired branches (CUDA 138-256, HIP 294-403, no-API stub 405-426) - attribute/granularity
+   x2, AddressReserve/Free, Create/Release, Map/Unmap, SetAccess; the configure gate `SAGUARO_IK2_HIP_VMM`
+   (CMakeLists.txt, check_cxx_source_compiles) unchanged since last round.
+3. Locks / threads / stdout: the kv code takes no lock (none exists in it), runs on the request thread only,
+   between requests (`busy` / `g_wd_busy` set/cleared around every give-back site); `printf` NOTEs are
+   fflushed from that one thread, gated on `serve_maya` like last round; witnesses are stderr. No nested
+   acquire - there is no acquire.
+4. OFF path byte-identical: kv_grow (581), kv_give_back (2001) and kv_take (2095) return at their tops unless
+   `g_kv_vmm`; elastic_start still excludes two GPUs / q4 / --parallel / --tp (ik2_plan.hpp:40-44, engine
+   8527-8529); `pools_vmm` (9839) keeps the plain pools off the elastic start; the round-2 hunks are all
+   inside those guarded bodies - the OFF path never reaches the new repair, `was`, or cs waits.
+5. Generated file: `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and
+   `tools/saguaro/extract_qfn_engine.py` are in no diff of the range - nothing to regenerate.
+6. The tests really exercise the plan's a4 arithmetic: tests/ik2_plan_test.cpp's high-water / free-list walk
+   (the 262144 row, the early-stop slack, reset gives all) and take_plan blocks; `ik2_plan_test` at HEAD: ok.
+   (The pairing of give-back and grow - the MEDIUM's actual seam - still cannot be pinned without a driver
+   that refuses, as FIX-REPORT.md:283-291 says; the next card row is the witness, per its section 307-314.)
+7. Paths / secrets: every changed file in the range is in-repo; the card test strips `api_key` from its config
+   copy and writes only under its --out folder; no secret, no /data//tmp//opt path in any added line.
+8. The plan's shape: give-back on session end / reset / rewind / the trials' end only, never on the token path
+   (give sites 10836, 11501, 11692, 11914; grow sites stay host-side between passes); stats beside the
+   "VRAM dev=..." map (load 9140-9152, KVVRAM 10890-10905); CUDA and HIP first-class; the build ran in a new
+   scratch dir per the plan.
 
 ## Ran (the plan's named modules only, one at a time; no GPU)
-- `g++ -std=c++17 -Wall -O1 -o scratch/ik2_plan_test_review3 tests/ik2_plan_test.cpp &&
-   ./scratch/ik2_plan_test_review3` -> `ik2_plan_test: ok`, exit 0.
-- Fresh `scratch/build-ik2-elastic-3h` (CUDA 13.1.115, arch 75, Release):
-  `cmake --build scratch/build-ik2-elastic-3h --target saguaro-ik2 -j 8` -> exit 0, only the three pre-existing
-  warnings (kFaRawQ4, Shards::num, g_apu); log scratch/build3h.log.
-- Both HIP branches of ik2_vmm.hpp syntax-checked against the stub headers (scratch/tx/stub, MAYA_USE_HIP with
-  and without SAGUARO_IK2_HIP_VMM) with open / commit / shrink(bytes,&code) / the default-arg rollback call /
-  granule_rounding / close instantiated - clean.
-- The plan names ik2_plan_test and the saguaro-ik2 sm_75 build in a new scratch dir; exactly those were run.
+- `g++ -std=c++17 -Wall -O1 -o scratch/ik2_plan_test_review4 tests/ik2_plan_test.cpp &&
+   ./scratch/ik2_plan_test_review4` -> `ik2_plan_test: ok`, exit 0.
+- `cmake --build scratch/build-ik2-elastic-3i --target saguaro-ik2 -j 8` (CUDA, arch 75, Release) -> exit 0,
+  every target current (log scratch/build3i-rereview.log): its fresh build at the fixes was recorded in
+  FIX-REPORT.md:293-301 and only FIX-REPORT.md changed since, so HEAD's sources are the built ones.
