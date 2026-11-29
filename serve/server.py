@@ -1656,8 +1656,8 @@ class StrataEngine:
                 #  end, or the last message's start), so a cut read continues from where the engine kept it;
                 #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (:10516-10525) - so the
                 #  multi one is not given it and its reads run to their end.
-        if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:962 says it)
-            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1096-1099, :1110-1114)
+        if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:983 says both words)
+            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1119-1122, :1133-1141); its READY says `pause` too (G5, the audit's Hy4 gap), so can_pause comes from the word and the fair slices send PAUSE / PAUSE keep - the same keep, said as its own wire
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
