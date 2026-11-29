@@ -564,10 +564,12 @@ int g_kv_given = 0;            // chunks given back since the load (a4, for the 
 int g_kv_taken_experts = 0;    // experts demoted to host RAM since the load (b4, for the stats)
 
 cudaError_t mem_info(size_t* fr, size_t* tot);             // (the device section below: the free figures, APU cap included)
-bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false);   // (b4: the experts give way - defined
-                                                                             //  beside kv_give_back; the merge review
-                                                                             //  11-29's NIT: its NOTE rides the same
-                                                                             //  caller flag give_back's does)
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,   // (b4: the experts give way - defined
+             size_t* gave_b = nullptr);                                     //  beside kv_give_back; the merge
+                                                                            //  review 11-29's NIT: its NOTE rides
+                                                                            //  the same caller flag give_back's
+                                                                            //  does; batch 6 step 6: gave_b is
+                                                                            //  the bytes it handed over)
 
 // (a3: put VRAM behind the chunks covering positions [0, n) of the elastic global K / V, in the position order,
 //  before anything writes one - host-side, at a request's start or where a kept conversation's rows land, never
@@ -613,27 +615,32 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     };
     bool asked = false, gave = false;   // (what the tier did, for the caller's sentence - the merge review
                                         //  11-29 round 2's INFOs: see the note on the failure below)
+    size_t tier_gave = 0;               // (the batch 6: what the tier actually handed over, for the grow's line)
+    std::string terr;
     if (const size_t short_b = short_of()) {
         asked = true;
-        std::string terr;
-        if (kv_take(M, short_b, terr, note)) gave = true;   // (its NOTE when the tier gives way - gated on the
-                                                           //  caller's flag like give_back's; no room: the commit
-                                                           //  says so)
+        if (kv_take(M, short_b, terr, note, &tier_gave)) gave = true;   // (its NOTE when the tier gives way -
+                                                                        //  gated on the caller's flag like
+                                                                        //  give_back's)
+        // (the batch 6's step 6 / root cause A: kv_take's WHY used to die in a local string - the row saw only
+        //  the generic sentence at the request top; print it the moment it happens)
+        else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
     }
     bool ok = commit_all();
     if (!ok) {
-        // (the driver refused what the free figure seemed to cover - or the first take found nothing to give:
-        //  take the shortfall as the card sees it now, once, and try the commit again)
+        // (the driver refused the commit - and the batch 6's (ii): it asks the tier NOW whatever the measured
+        //  free says, for max(short_of(), need_b + floor_b).  The old shape asked only when short_of() > 0, and
+        //  the card's 39108 read was refused although the free figure looked enough and the tier sat on 11 GiB
+        //  untouched; a refused commit IS the card saying it is short, so the ask is the whole need beside the
+        //  floor, once)
         roll_back();
-        std::string terr;
-        if (const size_t short_b = short_of()) {
-            asked = true;
-            if (kv_take(M, short_b, terr, note)) {
-                gave = true;
-                ok = commit_all();
-                if (!ok) roll_back();
-            }
-        }
+        const size_t ask = std::max(short_of(), need_b + floor_b);
+        asked = true;
+        if (kv_take(M, ask, terr, note, &tier_gave)) {
+            gave = true;
+            ok = commit_all();
+            if (!ok) roll_back();
+        } else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
     }
     if (!ok) {
         // (the merge review 11-29 round 2's INFOs 2/3, wording only: the request-top NOTE said the tier
@@ -644,8 +651,9 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         //  NOTE and the ERR line carry it, and kv_take's own stderr line already prints the figures)
         if (gave) err += " - the expert tier gave way once and the room it freed still did not fit";
         else if (asked) err += " - the expert tier was asked and had no room left to give";
-        //  (never asked: the measured free covered the commit and the driver refused anyway - err above is
-        //  the driver's own why)
+        //  (the batch 6's step 6 made a refused commit ask unconditionally, so every grow failure has now
+        //  asked - the two clauses above are the whole story, and the never-asked shape (kept for the belt)
+        //  just rides the driver's own why in err)
         return false;
     }
     // (zero the freshly committed span: cuMemCreate / hipMemCreate promise no more than cudaMalloc does about
@@ -667,6 +675,15 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     }
     cudaSetDevice(prev_dev);
     g_kvc.commit(need);   // (the chunks taken were the free list's; ik2_plan.hpp's arithmetic)
+    if (gave) {
+        // (the batch 6's growth-row witness: the tier moved, the chunks landed - and the free figure that
+        //  proves the freed VRAM reached the card, not only the counters)
+        size_t fr3 = 0, tot3 = 0;
+        mem_info(&fr3, &tot3);
+        std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the tier gave %.2f GiB;"
+                             " free %.2f GiB\n",
+                     need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
+    }
     return true;
 }
 uint8_t *g_kv_stage_k = nullptr, *g_kv_stage_v = nullptr;   // a host visit's rows for a prompt chunk (VRAM)
@@ -2112,7 +2129,8 @@ void kv_give_back(int live_pos, bool note = false) {
 //  place; no re-record.  A pool keeps a quarter of its slots so every layer keeps a resident share, a slot with
 //  a lazy copy in flight never gives way, and a plain-cudaMalloc tier (a start that could not open the ranges)
 //  gives way not at all - the grow then fails as it did before b4)
-bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b) {
+    if (gave_b) *gave_b = 0;
     if (!g_kv_vmm || bytes == 0) return false;
     ExpertCache& EC = g_dev[0].EC;
     // (the batch 6's step 5: pools_vmm says this start PUT its pools on ranges, not that every pool landed -
@@ -2140,7 +2158,8 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
     std::string hterr;
     while (freed < bytes && progress && hterr.empty() && !refused) {
         progress = false;
-        for (auto& P : EC.pools) {
+        for (size_t pi = 0; pi < EC.pools.size(); ++pi) {
+            ExpertCache::Pool& P = EC.pools[pi];
             if (freed >= bytes || !hterr.empty()) break;
             if (P.resv.base == 0) continue;   // (a plain cudaMalloc pool - whole tier or just this one after a
                                               //  failed open (batch 6): nothing here can unmap its bytes)
@@ -2210,19 +2229,27 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
             //  out before its give-back, the way mm3's ctx_take waits d.s before its shrink loop (mm3_model.cu:630) -
             //  no unmap while a queued copy can still read the chunk, the manager's rule and the 1.2.4-pre trim's class)
             CU(cudaStreamSynchronize(g_s));
-            // 5. the tail goes back to the driver; a refused unmap leaves the bytes mapped (the experts stand
-            //    where the table says, either way) but says so in the log
-            const size_t before = P.resv.mapped;
-            int code = 0;
-            const bool shrunk = P.resv.shrink((size_t) n1 * P.slot_bytes, &code);
-            if (!shrunk) {
-                refused = true;
-                std::fprintf(stderr, "saguaro ik2 kv: the pool's give-back unmap was refused (code %d): the tail "
-                                     "stays mapped; %d experts still moved to host RAM\n", code, (int) plan.slots.size());
-            }
-            const size_t got = before - P.resv.mapped;
-            freed += got;
-            n_taken += (int) plan.slots.size();
+             // 5. the tail goes back to the driver; a refused unmap leaves the bytes mapped (the experts stand
+             //    where the table says, either way) but says so in the log.  The batch 6's line: the free VRAM
+             //    measured across this pool's shrink - units out, bytes back, free rising is the proof
+             const size_t before = P.resv.mapped;
+             size_t fr0 = 0, fr1 = 0, tot9 = 0;
+             mem_info(&fr0, &tot9);
+             int code = 0;
+             const bool shrunk = P.resv.shrink((size_t) n1 * P.slot_bytes, &code);
+             mem_info(&fr1, &tot9);
+             if (!shrunk) {
+                 refused = true;
+                 std::fprintf(stderr, "saguaro ik2 kv: the pool's give-back unmap was refused (code %d): the tail "
+                                      "stays mapped; %d experts still moved to host RAM\n", code, (int) plan.slots.size());
+             }
+             const size_t got = before - P.resv.mapped;
+             std::fprintf(stderr, "saguaro ik2 kv: pool %zu gave %d experts, unmapped %zu of %zu units (%.2f GiB),"
+                                  " free %.2f -> %.2f GiB\n",
+                          pi, (int) plan.slots.size(), got / P.resv.unit, before / P.resv.unit,
+                          got / 1073741824.0, fr0 / 1073741824.0, fr1 / 1073741824.0);
+             freed += got;
+             n_taken += (int) plan.slots.size();
             // (the merge review 11-29's MEDIUM: progress must mean VRAM actually returned - progress=true on
             //  bookkeeping alone re-entered the walk to take another 3/4 of what was left while zero came back,
             //  one-way, until the whole tier was demoted; the walk stops at a refusal, and the load-time floor
@@ -2260,10 +2287,12 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
     size_t fr2 = 0, tot2 = 0;
     mem_info(&fr2, &tot2);
     g_kv_taken_experts += n_taken;
+    if (gave_b) *gave_b = freed;   // (what actually reached the card, for the grow's line)
     std::fprintf(stderr, "saguaro ik2 kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB of VRAM"
-                         " returned to the card (free now %.2f GiB, %d slots left in VRAM, %d experts demoted since"
-                         " the load)\n",
-                 n_taken, freed / 1073741824.0, fr2 / 1073741824.0, EC.total_slots(), g_kv_taken_experts);
+                         " returned to the card (asked %.2f GiB, free now %.2f GiB, %d slots left in VRAM,"
+                         " %d experts demoted since the load)\n",
+                 n_taken, freed / 1073741824.0, bytes / 1073741824.0, fr2 / 1073741824.0, EC.total_slots(),
+                 g_kv_taken_experts);
     // (the merge review 11-29's NIT: the NOTE for the server's Monitor rides the caller's flag, as give_back's
     //  does - the always-log stderr line above is its witness either way; CLI/measure starts stay as quiet here
     //  as they are everywhere else)
