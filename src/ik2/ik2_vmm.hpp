@@ -167,8 +167,10 @@ struct Range {
                 rec >= gran && (rec & (rec - 1)) == 0) align = rec;
         }
         cap = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
-        if (v.reserve(&base, cap, align, 0, 0) != CUDA_SUCCESS) {
-            err = "CUDA" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) + " MiB not reserved";
+        const CUresult rs = v.reserve(&base, cap, align, 0, 0);
+        if (rs != CUDA_SUCCESS) {
+            err = "CUDA" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) +
+                  " MiB not reserved (cu " + std::to_string((int) rs) + ")";
             base = 0;
             return false;
         }
@@ -203,10 +205,12 @@ struct Range {
                                                 : "cuMemCreate failed (" + std::to_string((int) r) + ")";
             ok = false;
         } else {
+            CUresult rm = CUDA_SUCCESS;
             while (mapped < bytes) {
-                const bool m = v.map(base + mapped, gran, mapped - from, h, 0) == CUDA_SUCCESS;
-                if (!m) {
-                    err = "cuMemMap failed";
+                rm = v.map(base + mapped, gran, mapped - from, h, 0);
+                if (rm != CUDA_SUCCESS) {
+                    err = "cuMemMap failed at offset " + std::to_string(mapped >> 20) + " MiB (cu " +
+                          std::to_string((int) rm) + ")";
                     ok = false;
                     break;
                 }
@@ -214,9 +218,13 @@ struct Range {
             }
             v.release(h);   // (the mapping holds the memory: unmapping gives it back)
         }
-        if (mapped > from && v.access(base + from, mapped - from, acc.data(), acc.size()) != CUDA_SUCCESS) {
-            err = "cuMemSetAccess failed";
-            ok = false;
+        if (mapped > from) {
+            const CUresult ra = v.access(base + from, mapped - from, acc.data(), acc.size());
+            if (ra != CUDA_SUCCESS) {
+                err = "cuMemSetAccess failed for " + std::to_string((mapped - from) >> 20) + " MiB at offset " +
+                      std::to_string(from >> 20) + " MiB (cu " + std::to_string((int) ra) + ")";
+                ok = false;
+            }
         }
         if (!ok) {
             for (size_t o = from; o < mapped; o += gran) v.unmap(base + o, gran);
@@ -291,6 +299,10 @@ inline size_t granule_rounding(int dev) {
     return g;
 }
 
+// (the card row 11-29 batch 6's A/B: the driver codes ride every err - a dropped hipError told the mortar row
+//  nothing but "hipMemSetAccess failed" while the code that said why went into the void)
+inline const char* err_str(int rc) { return hipGetErrorString((hipError_t) rc); }
+
 struct Range {
     int dev = -1;
     size_t gran = 0, cap = 0, mapped = 0;
@@ -319,8 +331,10 @@ struct Range {
             rec >= gran && (rec & (rec - 1)) == 0) align = rec;
         cap = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
         hipDeviceptr_t p = 0;
-        if (hipMemAddressReserve(&p, cap, align, 0, 0) != hipSuccess) {
-            err = "HIP" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) + " MiB not reserved";
+        const int rr = hipMemAddressReserve(&p, cap, align, 0, 0);
+        if (rr != hipSuccess) {
+            err = "HIP" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) +
+                  " MiB not reserved (hip " + std::to_string(rr) + " " + err_str(rr) + ")";
             base = 0;
             return false;
         }
@@ -353,19 +367,26 @@ struct Range {
         hipMemGenericAllocationHandle_t h = 0;
         const int rc = hipMemCreate(&h, bytes - from, &p, 0);
         if (rc != hipSuccess) {
-            err = "hipMemCreate failed (" + std::to_string(rc) + ")" +
+            err = "hipMemCreate failed for " + std::to_string((bytes - from) >> 20) + " MiB (hip " +
+                  std::to_string(rc) + " " + err_str(rc) + ")" +
                   (rc == hipErrorOutOfMemory ? ": HIP" + std::to_string(dev) + " out of device memory" : "");
             ok = false;
         } else {
-            if (hipMemMap((hipDeviceptr_t) (base + from), bytes - from, 0, h, 0) != hipSuccess) {
-                err = "hipMemMap failed for " + std::to_string((bytes - from) >> 20) + " MiB at offset 0";
+            const int rm = hipMemMap((hipDeviceptr_t) (base + from), bytes - from, 0, h, 0);
+            if (rm != hipSuccess) {
+                err = "hipMemMap failed for " + std::to_string((bytes - from) >> 20) + " MiB at offset 0 (hip " +
+                      std::to_string(rm) + " " + err_str(rm) + ")";
                 ok = false;
             } else mapped = bytes;
             hipMemRelease(h);   // (the mapping holds the memory: unmapping gives it back)
         }
-        if (mapped > from && hipMemSetAccess((hipDeviceptr_t) (base + from), mapped - from, &a, 1) != hipSuccess) {
-            err = "hipMemSetAccess failed";
-            ok = false;
+        if (mapped > from) {
+            const int ra = hipMemSetAccess((hipDeviceptr_t) (base + from), mapped - from, &a, 1);
+            if (ra != hipSuccess) {
+                err = "hipMemSetAccess failed for " + std::to_string((mapped - from) >> 20) + " MiB at offset " +
+                      std::to_string(from >> 20) + " MiB (hip " + std::to_string(ra) + " " + err_str(ra) + ")";
+                ok = false;
+            }
         }
         if (!ok) {
             if (mapped > from) hipMemUnmap((hipDeviceptr_t) (base + from), mapped - from);
