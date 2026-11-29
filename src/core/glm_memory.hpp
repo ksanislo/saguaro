@@ -228,4 +228,15 @@ inline int64_t glm_score_rows_grow(int64_t cap, int64_t pools, int64_t max_pools
     return std::max(pools, std::min(max_pools, std::max<int64_t>(1, cap) * 2));
 }
 
+// The prompt path prices its chunk the same way (src/core/glm_prefill.cu): one DSA layer's staged latent rows
+// (--kv-streaming) and one sub-batch's indexer score rows are laid out for kPrefillPricePositions positions at the
+// load, not for --max-context's whole.  The ceiling is not memory the conversation wrote: at 1048576 a whole layer's
+// staging is about 1 GB and a sub-batch's scores about 268 MB, so a card whose expert pool can lend a bit over that
+// priced no chunk at all and read every prompt - even a 20K one - token by token at 12x the cost (the mortar card,
+// 2026-11-29).  A read whose end passes the price grows the layout with its own end (prefill_carve), the way the
+// score rows above double with the positions decoded; past what the pool's tail can hold, the read takes the token
+// path (prefill_begin's "no prompt path for this read") instead of a failed request.  32768 keeps every context up
+// to the common default priced as it always was.
+constexpr int64_t kPrefillPricePositions = 32768;
+
 }  // namespace maya::core::glmfast

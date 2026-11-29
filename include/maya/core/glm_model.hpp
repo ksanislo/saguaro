@@ -1175,9 +1175,10 @@ public:
     void prefill_cap(int T, const char* why);              // its pinned staging for chunks of at most T
     float* slot_bounce();                                  // AMD: slot_save / slot_load's pinned bounce (nullptr: none)
     void prefill_settle(double pinned_share);              // --prefill auto's lend cap from the pinned share (85/90%)
-    // a chunk's device buffers {kept rows, scratch}; kv_stage: the KV streaming stage's bytes (SIZE_MAX: the whole
-    // context's, kv_stage_bytes_)
-    std::pair<size_t, size_t> prefill_bytes_for(size_t T, size_t kv_stage = SIZE_MAX) const;
+    // a chunk's device buffers {kept rows, scratch}; kv_stage: the KV streaming stage's bytes (SIZE_MAX: what the load
+    // prices - one layer's rows up to kPrefillPricePositions positions, not the ceiling's whole kv_stage_bytes_),
+    // score_pools: the score rows' pool capacity (< 1: the same price, S->price_pools)
+    std::pair<size_t, size_t> prefill_bytes_for(size_t T, size_t kv_stage = SIZE_MAX, int64_t score_pools = -1) const;
     // the pinned host bytes a part's prompt path takes at its start (the token rows and the disk landing ring) and the
     // residual rows a part that hands on adds - this part's sizes
     struct PinnedPrompt {
