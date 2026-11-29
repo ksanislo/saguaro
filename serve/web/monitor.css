@@ -189,11 +189,6 @@
 .legend b { color: var(--st-ink); font-weight: 600; }
 .sw { width: 10px; height: 10px; flex: none; border-radius: 3px; background: var(--gm-c, var(--st-ink-muted)); }
 .sw--free { background: transparent; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
-.tiles--4 { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
-.tile { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border-radius: var(--st-r-md); background: var(--st-surface-2); }
-.tile__sub { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
-.tile .spark { margin-top: 4px; height: 26px; }
 
 /* what fills the GPUs: one hue a part, in the bar's order (each next to the next told apart under the three colour
    blindnesses, on both themes); the expert pool keeps the experts' VRAM colour, the CUDA context a neutral grey, free the
