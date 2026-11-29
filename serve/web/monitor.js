@@ -507,14 +507,18 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
   const gave = +(t && t.ram_gaveback_gb) || 0;
   const ramDim = ramCur != null && ramFull > 0 && Math.abs(ramCur - ramFull) > 0.05 ? `${fmt(ramCur, 1)} / ${fmt(ramFull, 1)}`
                : ramGb == null ? null : fmt(ramGb, 1);
+  // the RAM cell's tooltip: the full size it shows "current / full" against, and what the engine gave back - the
+  // latter named whenever the log said so, not only while the cell still shows "current / full" (a tier re-
+  // extended to its full size keeps its history), at the two decimals /metrics rounds the sum to
+  const ramTips = [(ramDim != null && ramDim.includes("/")) ? `Full size ${fmt(ramFull, 1)} GB at the start` : "",
+                   gave > 0 ? `${fmt(gave, 2)} GiB given back to keep RAM free` : ""].filter(Boolean);
   const cells = [
     {k: "e-vram", label: helper ? "Primary VRAM" : "VRAM", n: vu, gb: vramGb == null ? null : fmt(vramGb, 1),
      tip: "Routed experts the cards hold."},
     {k: "e-ram", label: ds4 ? "RAM" : "Pinned RAM", n: ru, gb: ramDim,
      tip: (ds4 ? "The experts' RAM copies the CPU lane computes from."
                : "The experts' copies in pinned RAM: the CPU lane computes them there, or the cards fetch them over PCIe.")
-       + (ramDim != null && ramDim.includes("/") ? ` Full size ${fmt(ramFull, 1)} GB at the start` +
-                                                  (gave > 0 ? `; ${fmt(gave, 1)} GiB given back to keep RAM free` : "") + "." : "")},
+       + (ramTips.length ? ` ${ramTips.join("; ")}.` : "")},
     {k: "e-ssd", label: "SSD only", n: disk, gb: diskGb == null ? null : fmt(diskGb, 1),
      tip: "Experts only the model file holds, read as they are routed."}];
   const cpuLane = ["ds4", "mm3", "qfn", "hy4", "ik2"].includes(eng && eng.engine_kind);
