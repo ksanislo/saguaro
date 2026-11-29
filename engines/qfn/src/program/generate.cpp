@@ -10927,6 +10927,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             park_lim.psi = env_num("SAGUARO_PARK_PSI", 10.0);
             park_lim.idle_s = env_num("SAGUARO_PARK_IDLE_S", 0.0);
             park_lim.swap_bytes = (uint64_t) env_num("SAGUARO_PARK_SWAP_MIB", 256.0) << 20;
+            park_lim.swap_io_bytes = (uint64_t) env_num("SAGUARO_PARK_SWAP_IO_MIB", 128.0) << 20;   // P125y c3
             gb_lim.floor_bytes = (uint64_t) (env_num("SAGUARO_EXPERT_TIER_FLOOR_GIB", 0.0) * 1073741824.0);
             gb_lim.step_bytes = (uint64_t) (env_num("SAGUARO_EXPERT_TIER_STEP_GIB", 8.0) * 1073741824.0);
             gb_lim.regrow_bytes = (uint64_t) (env_num("SAGUARO_EXPERT_TIER_TAKE_GIB", 4.0) * 1073741824.0);
@@ -10947,7 +10948,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                              park_lim.psi > 0 ? (" or memory stalls pass " + std::to_string(park_lim.psi).substr(0, 5)).c_str() : "",
                              park_lim.swap_bytes > 0
                                  ? (", or swap in use passes " + std::to_string(park_lim.swap_bytes >> 20) +
-                                     " MiB (P124x)").c_str()
+                                    " MiB while the kernel moves it (P124x, P125y: a swap that only sits there is "
+                                    "a past storm's memory)").c_str()
                                  : "",
                              park_lim.idle_s > 0 ? (", or after " + std::to_string((long long) park_lim.idle_s) + " s idle").c_str() : "",
                              (long long) o.conversation_cache_min_free_mib);
@@ -19029,6 +19031,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         bool park_busy = false;
         Clock::time_point park_last{}, park_psi_last{};
         Clock::time_point gb_last_take{};   // P125y 3): the rate limit of the tier's take-back rounds
+        // P125y c3: the swap's MOVEMENT (pswpin+pswpout since the previous sample) decides the P124x rule, not
+        // its level: a resident engine's own load parks swap and nothing drains it (mortar's card of 11-29).
+        uint64_t park_swpio_prev = 0;
+        bool park_swpio_seen = false;
         auto park_tick = [&]() {
             if (!conversations.enabled() || park_busy) return;
             const auto now = Clock::now();
@@ -19065,8 +19071,20 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             // P124x: what the kernel has already moved to swap.  The credit above is a bet that the pinned tier
             // stays resident; with swap over the bar the bet is lost and the raw reading decides again (mortar ran
-            // 2-5 GiB of swap behind a credited-calm `available` while the releases did nothing).
-            if (park_lim.swap_bytes > 0) mem.swap_used = strata::core::host_swap_used_bytes();
+            // 2-5 GiB of swap behind a credited-calm `available` while the releases did nothing).  P125y c3 adds
+            // the movement: pswpin+pswpout since the previous sample, so a level that only sits there (the
+            // resident mode's own load residue, which the kernel keeps for hours) keeps the credit instead of
+            // asking the tier away every tick forever (mortar c3: 15 give-back rounds, 68 GiB "given", the raw
+            // reading never left 12-15 GiB - and the parks went anyway).
+            if (park_lim.swap_bytes > 0) {
+                mem.swap_used = strata::core::host_swap_used_bytes();
+                const auto swpio = strata::core::host_swap_io_bytes();
+                if (swpio) {
+                    if (park_swpio_seen && *swpio >= park_swpio_prev) mem.swap_recent = *swpio - park_swpio_prev;
+                    park_swpio_prev = *swpio;
+                    park_swpio_seen = true;
+                }
+            }
             const bool pressed = pk::pressure_need(mem, park_lim) > 0;
             // the hard floor is judged raw: below it the releases must run however big the credit is (F1)
             const bool hard = pk::severe(mem, park_lim);

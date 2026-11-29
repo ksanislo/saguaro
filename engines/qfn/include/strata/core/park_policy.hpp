@@ -6,8 +6,8 @@
 //     be able to pin for live context anyway.  Their budget is what the live K/V does not hold right now, so a slot
 //     that grows or a new conversation shrinks it and the oldest parked entries leave.
 //   * They never take room from the weights or from live context: when the host's available RAM falls under the
-//     floor (the kernel reports memory stalls, or swap is already in use - P124x), they are released until it is
-//     back above it.  The engine's own pinned weights and K/V pool are credited back when judging that
+//     floor (the kernel reports memory stalls, or swap is MOVING - P124x, PLAN-p125y: a swap level that only
+//     sits there is the memory of a past storm), they are released until it is back above it.  The engine's own pinned weights and K/V pool are credited back when judging that
 //     (Memory::own_pinned) - down to the hard floor: a resident-RAM engine is meant to hold most of the host, and
 //     dropping parks cannot change that, but below the hard floor - or with the kernel already moving pages to
 //     swap - the raw reading decides and the releases fire anyway (PLAN-p124a, PLAN-p124x).
@@ -42,6 +42,14 @@ struct Limits {
     // owners swap pages back in or exit, so the bar is deliberately above dust - it holds while swap holds,
     // which is exactly "the host moved working pages to disk and they are still there".  0: off.
     uint64_t swap_bytes = 256ull << 20;
+    // SAGUARO_PARK_SWAP_IO_MIB (PLAN-p125y c3): swap-in + swap-out bytes per sampling interval above this say
+    // the swap over the bar is MOVING - a storm. A resident-RAM engine's own 68 GiB load parks gigabytes in
+    // swap and the kernel keeps them there for hours: level alone voided the credit forever on mortar's card
+    // of 2026-11-29 (the tier gave back all 68 GiB for a raw reading that never left 12 GiB, and the parks
+    // went anyway). The default sits above a full host's file-thrashing leak (~30 MiB/s measured there) and
+    // under every real storm (GBs a minute, PLAN-p124x); 0: any movement is a storm. Only consulted when the
+    // caller supplies Memory::swap_recent (see swap_high).
+    uint64_t swap_io_bytes = 128ull << 20;
     // PLAN-p125y: under RAM pressure a conversation leaves only once its session file is complete, so it can be
     // restored from disk - never "dropped unsaved".  Set when there is a session folder to write to: past the hard
     // floor an unwritten entry is written at once (its RAM comes back when the write ends) instead of dropped, the
@@ -66,6 +74,11 @@ struct Memory {
     // raw reading decides again: on the mortar box the host ran 2-5 GiB of swap and 100k+ major faults while the
     // credited `available` still read calm, so the parks never gave back before the storm.
     std::optional<uint64_t> swap_used;
+    // PLAN-p125y c3: swap-in + swap-out bytes since the previous sample (the kernel's pswpin+pswpout): whether
+    // the swap is MOVING.  A level over the bar without movement is a past storm's residue - the resident mode's
+    // own load is what put it there, and no release drains it - so it does not void the credit (see swap_high).
+    // Nullopt (no counter, or the first sample): the level decides alone, exactly as P124x wrote it.
+    std::optional<uint64_t> swap_recent;
 };
 
 struct Entry {
@@ -110,8 +123,16 @@ inline bool severe(const Memory& m, const Limits& l) { return m.available && *m.
 
 /// P124x: swap the kernel already holds above the limit - the host is out of RAM NOW, and the pinned tier is not
 /// "the resident mode working" any more: it is the reason the rest had to move to disk.  (0 swap limit: off.)
+/// P125y c3 (mortar's card of 2026-11-29): on a resident-RAM box the LEVEL alone rules forever - the engine's
+/// own 68 GiB load parked 1.3 GiB in swap (and it even DRAINED, 1.4 -> 1.3, between rounds), the bar voided the
+/// credit every tick from then on, the raw 12 GiB under the 16 GiB floor asked ~5 GiB back every tick, the tier
+/// gave all 68 GiB of it and `available` never moved, and the parks went anyway.  With the activity reading
+/// (`swap_recent`) the rule says what P124x meant: pages moving to or from disk NOW.  No activity reading: the
+/// level decides, as before.
 inline bool swap_high(const Memory& m, const Limits& l) {
-    return l.swap_bytes > 0 && m.swap_used && *m.swap_used > l.swap_bytes;
+    if (l.swap_bytes == 0 || !m.swap_used || *m.swap_used <= l.swap_bytes) return false;
+    if (m.swap_recent) return *m.swap_recent > l.swap_io_bytes;
+    return true;
 }
 
 /// The bytes pressure asks back: up to an eighth above the floor, so one release does not leave it at the edge.

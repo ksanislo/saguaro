@@ -118,6 +118,34 @@ int main() {
         check(giveback::tier_take_back_bytes(56 * G, 68 * G, park::Memory{6 * G, 0.0}, nofloor, gl) == 4 * G,
               "SAGUARO_PARK_FREE_MIB=0: no margin to guard, the step still runs (pressure_need is off too)");
     }
+    // THE c3 CARD (mortar, 2026-11-29): the resident mode's own 68 GiB load parked 1.3 GiB in swap and the
+    // kernel keeps it there for hours (it even DRAINED, 1.4 -> 1.3 GiB, between test rounds).  The P124x level
+    // bar voided the credit from then on: the raw 12 GiB under the 16 GiB floor asked ~5 GiB every tick, the
+    // tier gave back all its 68 GiB over 15 rounds, `available` never moved - and the parks went anyway.
+    // Swap that only SITS is a past storm's memory: the credit holds, nothing is asked, nothing is given -
+    // and swap in real motion still reads as the storm P124x meant.
+    {
+        check(lim.swap_io_bytes == 128ull << 20, "the swap io bar defaults to 128 MiB of movement a sample");
+        park::Memory c3{13 * G, 0.0};
+        c3.own_pinned = 70 * G;        // the tier's live bytes + the live K/V pool: the P124a credit
+        c3.swap_used = 1400ull << 20;  // above the 256 MiB level bar...
+        c3.swap_recent = 30ull << 20;  // ...and moving at a file-thrashing leak's pace, not a storm's
+        check(!park::swap_high(c3, lim) && park::pressure_need(c3, lim) == 0 &&
+              giveback::tier_give_bytes(68 * G, park::pressure_need(c3, lim), 0) == 0 &&
+              park::plan(four, parked, 90 * G, 0, c3, lim, true, true).empty(),
+              "residual swap that barely moves keeps the credit: no pressure, no give-way, no release");
+        c3.swap_recent = 0;
+        check(!park::swap_high(c3, lim), "swap that does not move at all is the memory of a past storm");
+        c3.swap_recent = lim.swap_io_bytes;
+        check(!park::swap_high(c3, lim), "movement exactly at the io bar is not above it");
+        c3.swap_recent = 400ull << 20;   // the P124x shape: gigabytes a minute moving to disk
+        check(park::swap_high(c3, lim) && park::pressure_need(c3, lim) > 0,
+              "swap in real motion over the bar is still the storm: the raw reading decides again");
+        c3.swap_recent = 1;
+        park::Limits strict = lim;
+        strict.swap_io_bytes = 0;   // SAGUARO_PARK_SWAP_IO_MIB=0: any movement is a storm
+        check(park::swap_high(c3, strict), "the io bar can be set to treat any movement as a storm");
+    }
     std::printf("giveback_policy_test: %d checks passed\n", checks);
     return 0;
 }
