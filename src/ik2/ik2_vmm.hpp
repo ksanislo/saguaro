@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>   // (std::max: the unit / cap rounding at both opens - round-4 NIT 2, it was on a transitive include)
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -154,7 +155,8 @@ struct Range {
     size_t align = 0;
 
     uint8_t* ptr() const { return (uint8_t*) (uintptr_t) base; }
-    size_t round(size_t b) const { return (b + gran - 1) / gran * gran; }
+    // (the granule-sized round() is gone with the round-4 NIT 2: since step 3/4 every caller works at unit
+    //  boundaries and nothing asked for a granule-rounded figure any more - grep '\.round(' is empty)
     size_t round_unit(size_t b) const { return (b + unit - 1) / unit * unit; }
 
     bool open(int d, size_t bytes, size_t u, std::string& err) {
@@ -392,9 +394,9 @@ struct Range {
     int dev = -1;
     size_t gran = 0, cap = 0, mapped = 0, unit = 0;   // unit: the allocation step, a multiple of granule_rounding
     uintptr_t base = 0;
-    std::vector<hipMemGenericAllocationHandle_t> h;   // one entry per unit: 0 = unmapped (the marker; the mapping
-                                                      //  itself holds the physical after the create's handle is
-                                                      //  released at the map)
+    // (the per-unit handle marker of batch 6 is gone with the round-4 NIT 2: nothing ever read it - the mapped
+    //  state is `mapped` alone, the mapping itself holds the physical after the create's handle is released at
+    //  the map, and unmap addresses a unit by VA)
     size_t align = 0;                                 // the reservation's alignment (0 after the SetAccess retry)
 
     uint8_t* ptr() const { return (uint8_t*) base; }
@@ -417,9 +419,7 @@ struct Range {
         //  callers print stands.  Here rr >= gran and both are powers of two on every driver today: a pin)
         if (unit % gran != 0) unit = std::lcm(unit, gran);
         cap = (std::max<size_t>(bytes, 1) + unit - 1) / unit * unit;
-        if (!reserve_span(rr, err)) return false;
-        h.assign(cap / unit, 0);
-        return true;
+        return reserve_span(rr, err);
     }
     // put VRAM behind [mapped, round_up(bytes, unit)): one hipMemCreate / hipMemMap PER UNIT at its own offset
     // (the handle released at the map: the mapping holds the memory), then ONE access grant for the freshly
@@ -467,7 +467,6 @@ struct Range {
                 ok = false;
                 break;
             }
-            h[i] = 0;
             mapped -= unit;
             ++units_returned();
         }
@@ -480,7 +479,6 @@ struct Range {
                      //  one-span hipMemUnmap of a fresh multi-allocation range could be refused and leak the VA
                      //  footprint the pool fell back beside)
         hipMemAddressFree((hipDeviceptr_t) base, cap);
-        h.clear();
         base = 0, cap = 0, mapped = 0, unit = 0;
     }
 
@@ -522,7 +520,6 @@ struct Range {
                       " " + err_str(rm) + ")";
                 break;
             }
-            h[i] = hh;   // (the marker; the released handle is not used again - unmap addresses the unit by VA)
             mapped += unit;
         }
         bool ok = mapped >= to;
@@ -541,7 +538,6 @@ struct Range {
             while (mapped > from) {   // (this call's units only, one by one; a refusal leaves mapped honest)
                 const size_t i = mapped / unit - 1;
                 if (hipMemUnmap((hipDeviceptr_t) (base + i * unit), unit) != hipSuccess) break;
-                h[i] = 0;
                 mapped -= unit;
             }
         return ok;
