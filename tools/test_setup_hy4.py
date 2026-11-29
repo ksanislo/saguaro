@@ -151,6 +151,19 @@ class Fit(unittest.TestCase):
         other = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-m")
         self.assertEqual((other["args"], other["measured"], F.speeds(other, "maya-m")), (lay["args"], False, ""))
 
+    def test_amd_cards_are_offered_plain(self):
+        # (G11: the HIP build is offered on AMD - gfx arch cards (no CC number to compare with MIN_CC) take the
+        #  engine's own choices at a 32K context, no T4 env; the measured layout and its speeds stay the T4s' own)
+        gfx = [{"index": i, "name": "AMD Radeon RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201", "vendor": "amd"}
+               for i in range(4)]
+        lay = F.layout(gfx, self.PLAN, "maya-s")
+        self.assertEqual((lay["args"], lay["env"], lay["context"], lay["measured"], F.speeds(lay, "maya-s")),
+                         ([], {}, 32768, False, ""))
+        self.assertTrue(lay["fits"])
+        self.assertTrue(F.is_amd(gfx[0]) and not F.is_amd(t4(0)))
+        one = F.layout(gfx[:1], self.PLAN, "maya-s")   # (one 16 GB card: its own split too - it fits, it is just slow)
+        self.assertEqual((one["args"], one["context"], one["fits"]), ([], 32768, True))
+
     def test_it_matches_the_measured_config(self):
         cfg = json.loads((ROOT / "configs" / "Hy4-Flash-Maya-S-IQ2_S.json").read_text(encoding="utf-8"))
         lay = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-s")
@@ -218,10 +231,11 @@ class Picker(unittest.TestCase):
             self.assertIn(part, about)
 
     def test_check_pc_refuses_first(self):
+        # (G11: on AMD there is no early refusal - saguaro-hy4 builds for HIP and check_pc("hy4") runs on to the
+        #  HIP PC check (tools/test_setup_amd.py covers that path); Windows still stops before any GPU is read)
         with patch.object(maya.S, "gpus", side_effect=AssertionError("no GPU read before the refusal")), \
-                patch.object(maya, "WIN", False):
-            self.assertIn("NVIDIA GPUs only", refusal(lambda: maya.check_pc(args(backend="hip"), "hy4")))
-        with patch.object(maya, "WIN", True):
+                patch.object(maya, "WIN", True):
+            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(backend="hip"), "hy4")))
             self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(), "hy4")))
 
 

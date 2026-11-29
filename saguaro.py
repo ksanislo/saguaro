@@ -779,7 +779,8 @@ FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": 
 # The models a backend has no engine for in this version (family_unavailable): the model list marks them, the setup
 # stops on them. Take one out when its engine builds and runs there - and update docs/AMD_SAGUARO.md's table with it.
 NO_ENGINE = {
-    "hip": {"hy4": "Hy4-Flash runs on NVIDIA GPUs only for now (its engine has not run on an AMD GPU yet)"},
+    # (no model is HIP-less since G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines - it has not
+    #  run on an AMD card yet, which the model list's line says; nothing here stops it)
     # (saguaro-qfn runs on NVIDIA too since T2: one card, or the layers split across up to four - qfn_fit; the
     #  live 4x Tesla T4 server's hand-made configs remain the reference for what the setup writes)
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
@@ -1802,7 +1803,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if why:
             fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
-                       "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer)"), end=NOT_HERE)
+                       "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer) or AMD GPUs (--backend hip)"),
+                 end=NOT_HERE)
     if a.backend == "hip":
         if ds4 and not gguf:   # (v1.2.1-D: no experimental label - what is measured and what is not, plainly;
                                #  the GGUFs go on to check_hip_pc with no line of theirs, as GLM's and MiniMax's)
@@ -8894,8 +8896,9 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     quant that runs (qfn_recommended_quant, the setup's own fit check; the Strata ladder UD-Q4_K_XL > IQ3_S > Coder
     IQ1_M) - on NVIDIA one or two cards, on AMD its one GPU, and only where the QFN engine exists for the backend;
     Inkling 2 Mini (still offered) only where no QFN quant runs, on one or two small cards (under 24 GB each) - each
-    only where the backend has its engine (family_unavailable). Hy4-Flash where four equal 16 GB cards and the memory
-    for its Maya-S are there (the layout measured); on AMD otherwise GLM-5.3-Flash where its smallest quant fits in
+    only where the backend has its engine (family_unavailable). Hy4-Flash where four equal 16 GB NVIDIA cards and the
+    memory for its Maya-S are there (the layout measured; on AMD it is offered but never recommended until it has run
+    on a card); on AMD otherwise GLM-5.3-Flash where its smallest quant fits in
     VRAM + RAM; None elsewhere - the model question keeps its usual default (GLM, DS4 and MM3 for the bigger PCs as
     before)."""
     if not cards:
@@ -8911,8 +8914,10 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
             IK2F.amd_unsupported(cards[:1]) is None and len(cards) == 1 if backend == "hip"
             else len(cards) <= 2 and IK2F.usable(cards)):
         return "ik2"
-    if (not family_unavailable("hy4", backend) and small and len(cards) >= 4 and HY4F.equal_group(cards)
-            and vram + ram_gb >= 68):
+    if (not family_unavailable("hy4", backend) and backend != "hip" and small and len(cards) >= 4
+            and HY4F.equal_group(cards) and vram + ram_gb >= 68):
+        # (the recommendation is the measured T4 layout: NVIDIA only - on AMD four equal cards keep the GLM line below
+        #  until Hy4-Flash has run on a card)
         return "hy4"
     if backend == "hip" and vram + ram_gb >= min(m["download_gb"] for m in MODELS.values()):
         return "glm"
@@ -8937,7 +8942,8 @@ def hy4_about(here: str = "") -> str:
     """The setup's model row for Hy4-Flash."""
     return ("Tencent's Hy4-Flash (a 512-expert MoE with an n-gram table, 16 experts a token) on its own engine, in "
             "Project Maya's GGUF quants (Hy4-Flash-Maya-XS to -Maya-L; Maya-S: 117 GB of files, about 68 GB of VRAM "
-            f"and RAM together{here}); NVIDIA, Linux. Made for four cards: on 4x Tesla T4 Maya-S writes about 32 "
+            f"and RAM together{here}); NVIDIA, Linux, and its engine builds for AMD (HIP) there too - not run on an "
+            "AMD card yet. Made for four cards: on 4x Tesla T4 Maya-S writes about 32 "
             "tok/s and reads prompts at about 590 tok/s (GPU clocks locked). Fewer cards run it with most experts on "
             "the CPU - not measured; tool calls, thinking on or off, one conversation at a time. Tencent Hy License "
             "(LICENSE.hy4-flash).")

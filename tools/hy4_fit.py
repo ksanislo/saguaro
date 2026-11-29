@@ -3,16 +3,24 @@ Models page (serve/model_pull.py) alike.
 
 saguaro-hy4 keeps everything that is not a routed expert in VRAM (no RAM fallback: a size's "plan" in
 tools/hy4/download.json says how much, by context), fills the rest with experts and computes the others on the CPU.
-The one layout measured on Tesla T4s (bench/hy4/RESULTS.md) is the setup's for four equal 16 GB cards:
+The one layout measured on Tesla T4s (bench/hy4/RESULTS.md) is the setup's for four equal 16 GB NVIDIA cards:
 
   four cards  --tp 4 --chunk 2048 --reserve-gb 0.5, HY4_HOT=1 (the experts placed by the learned scores),
               HY4_VISION_F16=1 (the vision tower's GEMMs on FP16 tensor cores: sm_75 has no BF16 ones), context 131072
 
 Any other set of cards gets the engine's own choices (--tp auto, --chunk auto) at a 32K context: it runs, nothing of it
-was measured here.  Nothing in this file touches a GPU."""
+was measured here.  AMD cards (the HIP build's entries: arch "gfx...") are offered (G11) and always get that plain
+layout - the measured one is the T4s', and its HY4_VISION_F16 is the CUDA cards' switch; the engine picks the vision
+tower's FP16 fallback itself per AMD card (upstream #1153).  Nothing in this file touches a GPU."""
 from __future__ import annotations
 
 MIN_CC = 70                                         # the engine's kernels: V100 on (sm_75 is what runs here)
+AMD_ARCH = "gfx"                                    # AMD cards (the HIP backend's): arch "gfx1201", not a CC number
+
+
+def is_amd(card: dict) -> bool:
+    """This card entry is an AMD GPU (setup's amd_gpus: its arch is a gfx name, not an sm_ number)."""
+    return str(card.get("arch") or "").startswith(AMD_ARCH)
 T4_GROUP = 4
 T4_ARGS = ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]
 T4_ENV = {"HY4_HOT": "1", "HY4_VISION_F16": "1"}
@@ -48,10 +56,12 @@ def layout(cards: list, plan: dict, quant: str = "maya-s") -> dict:
     """{"gpus", "args": saguaro-hy4's flags beside --pack and --max-context, "env", "context", "measured", "fits":
     the non-expert parts fit in these cards' VRAM, "need_gib", "said"} for the cards chosen ({"arch", "vram_gb",
     "name"})."""
-    cards = [g for g in cards if int(g.get("arch") or 0) >= MIN_CC]
+    cards = [g for g in cards if is_amd(g) or int(g.get("arch") or 0) >= MIN_CC]
     vram = sum(float(g.get("vram_gb") or 0) for g in cards)
     group = equal_group(cards) if len(cards) == T4_GROUP else []
-    small = group and float(group[0].get("vram_gb") or 0) < 22
+    # (the measured layout is the Tesla T4s': NVIDIA only - four equal AMD cards take the engine's own choices below,
+    #  with its own per-card vision switch, until Hy4-Flash has run on a card)
+    small = bool(group) and not is_amd(group[0]) and float(group[0].get("vram_gb") or 0) < 22
     if small:
         ctx, args, env = T4_CONTEXT, list(T4_ARGS), dict(T4_ENV)
         said = "four equal cards: tensor parallel over them, the experts placed by the learned scores, a 131K context"

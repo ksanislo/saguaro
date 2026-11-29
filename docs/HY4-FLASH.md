@@ -140,7 +140,10 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
 - **Hand-offs between GPUs (layer split, #1100):** a peer copy only where it is offered, the IOMMU does not translate
   and a test copy arrives right, else through pinned host memory (`HY4_HOST_STAGE=1` always, `HY4_STAGE_MB` its
   pieces). Tensor parallel turns no peer access on.
-- AMD: compiles for HIP (gfx1201 checked) but has not run on an AMD GPU yet, so the setup does not offer it there ([AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)).
+- AMD: compiles for HIP (gfx1201 checked) and the setup offers it there (`--model hy4-flash-maya-s`, Linux, the engine's
+  own card split at a 32K context), but its engine has not run on an AMD GPU yet - the RX 9070 XT still has to be
+  loaded and asked a prompt ([AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)). The vision tower picks FP16 GEMMs by
+  itself on gfx906 / RDNA 1-2 (no BF16 matrix math); BF16 stays on RDNA 3 / 3.5 / 4 and newer CDNA.
   Windows and Mac: not built.
 
 ## Running it by hand or under a proxy

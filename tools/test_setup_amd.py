@@ -69,20 +69,18 @@ class Picker(unittest.TestCase):
         self.assertEqual(got["rows"][maya.FAMILIES.index("qfn")][1], "recommended for this PC (UD-Q4_K_XL)")
         self.assertEqual(got["rows"][maya.FAMILIES.index("ik2")][1], "new")
 
-    def test_models_without_an_amd_engine_are_marked(self):
+    def test_no_model_is_marked_off_on_amd_anymore(self):
+        # (G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines - nothing is engine-less on AMD now;
+        #  its row says its engine has not run on a card, which the README and AMD_SAGUARO.md carry, not a stop)
         _, got = self.pick([rx9070()])
-        for fam in ("hy4",):
-            label, note, about = got["rows"][maya.FAMILIES.index(fam)]
-            self.assertEqual(note, "not on this PC's GPU yet")
-            self.assertIn("NVIDIA GPUs only", about)
-        for fam in ("glm", "qfn", "ik2"):
+        for fam in maya.FAMILIES:
             self.assertNotEqual(got["rows"][maya.FAMILIES.index(fam)][1], "not on this PC's GPU yet")
+        self.assertEqual(got["rows"][maya.FAMILIES.index("hy4")][1], "new")
 
-    def test_picking_one_stops_plainly(self):
+    def test_picking_hy4_on_amd_no_longer_stops(self):
         text, stopped = output(lambda: self.pick([rx9070()], answer="hy4"))
-        self.assertTrue(stopped)
-        self.assertIn("not supported on this PC's GPU yet", text)
-        self.assertNotIn("Fix the item above", text)
+        self.assertFalse(stopped)   # (the model list takes it: no "not supported on this PC's GPU yet")
+        self.assertNotIn("not supported on this PC's GPU yet", text)
 
     def test_nvidia_recommendations(self):
         self.assertEqual(self.pick([t4(0), t4(1)], 251.0, "cuda")[0], "qfn")   # (P124o: QFN first on one or two)
@@ -92,27 +90,33 @@ class Picker(unittest.TestCase):
         with patch.object(maya, "mem_gb", return_value=(92.0, 86.0)), patch.object(maya, "WIN", False):
             self.assertEqual(maya.family_fit([rx9070()], 92.0, "hip"), "qfn")   # (P124o: QFN first, its one AMD GPU)
             self.assertEqual(maya.family_fit([rx9070(), rx9070(1)], 92.0, "hip"), "glm")   # (QFN/Inkling: one AMD GPU)
-            self.assertIsNone(maya.family_fit([], 92.0, "hip"))
+            four = [rx9070(i) for i in range(4)]
+            self.assertEqual(maya.family_fit(four, 92.0, "hip"), "glm")   # (G11: four equal AMD cards keep the GLM
+            self.assertEqual(maya.family_fit([t4(i) for i in range(4)], 251.0, "cuda"), "hy4")   #  line; NVIDIA's
+            self.assertIsNone(maya.family_fit([], 92.0, "hip"))                                  #  four pick stays)
             self.assertEqual(maya.family_fit([t4()], 92.0), "qfn")
             self.assertEqual(maya.family_fit([t4()], 13.0), "ik2")   # (under every QFN minimum: Inkling still)
 
     def test_unavailable(self):
         with patch.object(maya, "WIN", False):
             self.assertIsNone(maya.family_unavailable("glm", "hip"))
-            self.assertIn("NVIDIA GPUs only", maya.family_unavailable("hy4", "hip"))
+            self.assertIsNone(maya.family_unavailable("hy4", "hip"))   # (G11: the HIP build is there; a card run is not)
             self.assertIsNone(maya.family_unavailable("ik2", "hip"))
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
             self.assertIn("GLM-5.3-Flash and Qwen3.8-Flash-Next only", maya.family_unavailable("deepseek", "metal"))
         with patch.object(maya, "WIN", True):
             self.assertIn("Linux only", maya.family_unavailable("hy4", "cuda"))
+            self.assertIn("Linux only", maya.family_unavailable("hy4", "hip"))   # (the HIP build is Linux's too)
 
     def test_check_pc_refusal_is_not_a_fix_list(self):
+        # (G11: on AMD check_pc("hy4") runs on to the PC check - the HIP card rules are check_hip_pc's; the early,
+        #  plain refusal stays where the engine really is not there: Windows)
         a = SimpleNamespace(backend="hip", gpu=None, gpus=None, check=True, yes=True)
         with patch.object(maya.S, "amd_gpus", side_effect=AssertionError("refused before any GPU is read")), \
-                patch.object(maya, "WIN", False):
+                patch.object(maya, "WIN", True):
             text, stopped = output(lambda: maya.check_pc(a, "hy4"))
         self.assertTrue(stopped)
-        self.assertIn("NVIDIA GPUs only", text)
+        self.assertIn("Linux only", text)
         self.assertIn("not supported on this PC's GPU yet", text)
         self.assertNotIn("Fix the item above", text)
 
