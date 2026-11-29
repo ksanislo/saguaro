@@ -382,8 +382,8 @@ elif [ -n "$QFN_BUILD" ]; then
 fi
 
 # ---- one arm of one pair: write its config, start, measure, stop, append one runs.jsonl line -----------------------
-write_cfg() {   # write_cfg <file> <on|off> <NAME> <value>
-    "$PYTHON" - "$CFG_SRC" "$1" "$2" "$3" "$4" "$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM" "$ELOG" \
+write_cfg() {   # write_cfg <file> <on|off> <NAME> <value> <session-dir>
+    "$PYTHON" - "$CFG_SRC" "$1" "$2" "$3" "$4" "$5" "$ELOG" \
               "$PORT" "$TABLE" <<'PY' || fail "could not write the test config"
 import json, os, pathlib, sys
 src, dst, mode, name, val, sess, log, port, table = sys.argv[1:10]
@@ -523,7 +523,8 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     # "this run's first request" in a file that starts empty
     ELOG="$DIR/engine-$idx-$pair-$arm.log"
     : > "$ELOG"
-    write_cfg "$cf" "$arm" "$name" "$val"
+    local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
+    write_cfg "$cf" "$arm" "$name" "$val" "$sess"
     for _ in $(seq 1 60); do                     # start only on a free port: a held one means the old engine is in there
         [ -z "$(port_pids)" ] && break
         sleep 1
@@ -545,7 +546,9 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
-    find "$DIR" -maxdepth 1 -name 'sessions.*' -mmin +10 -exec rm -rf {} + 2>/dev/null   # the runs' conversation folders
+    # the finished runs' conversation folders - never this run's own: a cold load or 30K read can leave it
+    # untouched for well over 10 minutes, and a sweep must not delete the session dir the engine is using
+    find "$DIR" -maxdepth 1 -name 'sessions.*' ! -name "${sess##*/}" -mmin +10 -exec rm -rf {} + 2>/dev/null
 }
 
 say "the sweep: ${#SW[@]} switches + NOISE, $PAIRS pairs, rotated order"
