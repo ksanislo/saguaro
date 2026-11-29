@@ -103,8 +103,9 @@ to "nothing new this time": #1220 already was ours, #1290 stays out against our 
 ## Not done / left as-is
 
 - `serve/test_read_rate_true.py`'s `include/strata` mention (pre-existing qfn false positive above)
-  and `glmd_batch.hpp`'s `MAYA_GLM_UPLOAD_MIN_ROWS` comments (neither name is read by any code
-  here; upstream text in a file no target builds, U84c's rename pass covers it if it ever wires).
+  and the comments naming `MAYA_GLM_UPLOAD_MIN_ROWS` (`glmd_batch.hpp`) / `MAYA_GLMD_IDX_WMMA`
+  (`glmd_batch.hpp` + `glmd_batch.cu:1904`) (none of these names is read by any code here; upstream
+  text in files no target builds, U84c's rename pass covers them if they ever wire).
 - The `ling-3.2-air-maya-*` ids in `tools/ling/download.json` and `docs/LING.md` stay: those are
   the engine's own files/docs, which per the plan merged as files; U84b's is the setup/Models
   wiring that makes the ids offerable.
