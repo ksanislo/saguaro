@@ -34,6 +34,23 @@ PALETTE = {
     "line":        (0x37, 0x2E, 0x27),   # --st-line (rules between sections)
 }
 
+# serve/web/monitor.css :144-146 - the dark .gpumap part colours (the GPU memory bars)
+PART_PALETTE = {
+    "gm_weights":  (0x39, 0x87, 0xE5),   # --gm-weights
+    "gm_kv":       (0x19, 0x9E, 0x70),   # --gm-kv
+    "gm_act":      (0xC9, 0x85, 0x00),   # --gm-act
+    "gm_prompt":   (0x1A, 0xA3, 0xBE),   # --gm-prompt
+    "gm_tp":       (0x55, 0x66, 0xD0),   # --gm-tp
+    "gm_drafter":  (0xD5, 0x51, 0x81),   # --gm-drafter
+    "gm_pool":     (0x62, 0xBD, 0x7C),   # --gm-pool = --st-accent
+    "gm_helper":   (0xA2, 0x73, 0xD1),   # --gm-helper
+    "gm_vision":   (0x00, 0x83, 0x00),   # --gm-vision
+    "gm_other":    (0xD9, 0x59, 0x26),   # --gm-other
+    "gm_rest":     (0x7E, 0x71, 0x65),   # --gm-rest: ink-muted 60% over surface-3
+    "gm_used":     (0x62, 0xBD, 0x7C),   # --gm-used = --st-accent
+}
+PALETTE.update(PART_PALETTE)
+
 XTERM16 = [                                        # the base sixteen, by SGR code order
     (0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0), (0, 0, 128), (128, 0, 128),
     (0, 128, 128), (192, 192, 192), (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0),
@@ -48,6 +65,9 @@ FG16_OF_ROLE = {
     "ink": 97, "ink_soft": 37, "ink_muted": 90,
     "accent": 92, "accent_text": 92, "info": 96, "info_text": 96, "ok": 36,
     "warn": 93, "danger": 91, "focus": 93, "line": 30,
+    "gm_weights": 94, "gm_kv": 36, "gm_act": 93, "gm_prompt": 96, "gm_tp": 94,
+    "gm_drafter": 95, "gm_pool": 92, "gm_helper": 95, "gm_vision": 32, "gm_other": 33,
+    "gm_rest": 90, "gm_used": 92,
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
