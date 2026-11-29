@@ -37,14 +37,24 @@ MAX_CONV_ROWS = 5
 # ---- formatters: one unit, one precision, fixed slots (PROPOSAL.md #2-3) -------------------------
 
 def compact(n) -> str:
-    """Token counts at 3 significant figures in at most 5 cells: 334k, 1.62M."""
+    """Token counts at 3 significant figures in at most 5 cells: 334k, 1.62M; a negative
+    keeps its sign inside the same 5 cells (one less digit rather than an overflow)."""
     if n is None:
         return "-"
     n = float(n)
+    neg = n < 0
+    a = abs(n)
     for scale, unit in ((1e6, "M"), (1e3, "k")):
-        if abs(n) >= scale:
-            v = n / scale
+        if a >= scale:
+            v = a / scale
+            if neg:
+                s = f"{v:.0f}" if v >= 10 else f"{v:.1f}"
+                return "-" + (s if len(s) <= 3 else "999") + unit
             s = f"{v:.0f}" if v >= 100 else (f"{v:.1f}" if v >= 10 else f"{v:.2f}")
+            if len(s) > 4:                                      # 9.999 -> "10.00" rounds up
+                s = f"{v:.0f}"
+                if len(s) > 3:                                  # a trillion tokens: 999M
+                    s = "999"
             return s + unit
     return f"{n:.0f}"
 
@@ -119,6 +129,13 @@ def _slot(v, digits: int, cells: int, sep: bool = False) -> str:
         return s
     s = compact(v)
     return s if len(s) <= cells else s[:cells]
+
+
+def _cnt(v, cells: int) -> str:
+    """A small count in at most `cells`: clamped at 99/999 rather than shifting the columns
+    at absurd magnitudes."""
+    s = str(int(v or 0))
+    return s if len(s) <= cells else "9" * cells
 
 
 def _txt(rend: Renderer, s: str, role: str | None = None, bold: bool = False) -> str:
@@ -214,7 +231,7 @@ def _pill(rend: Renderer, live: dict, gone: bool, error: str | None) -> str:
         body = (f"down {short}" if short else "disconnected")[:14]
         return _txt(rend, f"[ {body:<14}]", "danger", True)
     word, n, role = _state_of(live)
-    body = f"{word} · {n}" if n else word
+    body = (f"{word} · {n}" if n else word)[:14]
     return _txt(rend, f"[ {body:<14}]", role, True)
 
 
@@ -270,7 +287,7 @@ def _sec_throughput(rend, m, graph, width, uni) -> list[str]:
                         width, uni)),
         " " + _txt(rend, _cut(rend, num(dec, 1), half - 1, uni).ljust(half - 1), "accent", True)
         + _txt(rend, _cut(rend, num(pf, 1), 11, uni).ljust(11), "info", True),
-        _lbl(rend, _cut(rend, f"{chats_n:>2} chats \u00b7 peak {compact(peak_d):>5} \u00b7 "
+        _lbl(rend, _cut(rend, f"{_cnt(chats_n, 2):>2} chats \u00b7 peak {compact(peak_d):>5} \u00b7 "
                               f"all chats "
                               f"{_rate(hard.get('tok_s_mean')):>6}".ljust(half)
                               + f"last {_rate(live.get('prefill_tok_s_mean')):>6} \u00b7 peak "
@@ -280,7 +297,7 @@ def _sec_throughput(rend, m, graph, width, uni) -> list[str]:
     kpi = (f" {_lbl(rend, 'Time/token')} {num(now.get('ms_tok'), 1):>6}"
            f"  {_lbl(rend, 'VRAM hit')} {pct(now.get('vram_hit'), 1):>6}%"
            f"  {_lbl(rend, drafter + ' kept')}"
-           f" {int(now.get('draft_acc') or 0):>3}/{int(now.get('draft_off') or 0):<3}"
+           f" {_cnt(now.get('draft_acc'), 3):>3}/{_cnt(now.get('draft_off'), 3):<3}"
            f"  {_lbl(rend, 'Requests')} {compact(totals.get('requests')):>6}")
     chart_d = graphs.spark((tiers.get("history") or {}).get("tok_s") or hist.get("tok_s") or [],
                            cols, graph)
@@ -463,7 +480,8 @@ def _sec_memory(rend, m, graph, width, uni) -> list[str]:
     free = ctx.get("free")
     pk_n = parked.get("conversations")
     tail = (f" {compact(vram_t):>5} VRAM {compact(ram_t):>5} RAM"
-            f" {compact(parked.get('tokens')):>5} parked \u00d7{(str(pk_n) if pk_n else '-'):<2}")
+            f" {compact(parked.get('tokens')):>5} parked "
+            f"\u00d7{(_cnt(pk_n, 2) if pk_n else '-'):<2}")
     show_free = free is not None and 28 + 8 + len(tail) + 11 <= width
     if show_free:
         tail += f" {compact(free):>5} free"
