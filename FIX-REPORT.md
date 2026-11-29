@@ -212,3 +212,103 @@ Monitor. The CRITICAL 1 sync is one the card row can prove negatively: no faults
 262144 while survivors above the keep line move (the row's shape - coldest victims - guarantees they do).
 If a driver ever refuses a pool's tail, the row now sees the refusal printed, the walk stopped at the first
 one, and the grow's error naming the refusal instead of the floor.
+
+# FIX-REPORT - P125u merge review 11-29 round 2 (FIX-FIRST) - the give-back keeps every counted chunk mapped
+
+The review (`REVIEW-RESULT.md`, committed `5c4c1b646`, diff `d210adc7..a53228f1f`): FIX-FIRST - one new MEDIUM
+(and its sub-case) in the give-back's bookkeeping, three INFOs, all cheap. Every finding below to its own
+commit; only `src/ik2/ik2_main.cu` changed. No GPU (none on this box), no server; nothing under `engines/qfn/`
+or `serve/` appears in any diff - no Python changed, so `extract_qfn_engine.py` had nothing to regenerate.
+
+## MEDIUM 1 -> fixed (`b3ca7f58c`): a counted chunk holds pages in EVERY buffer, or it is not counted
+
+The last round's give-back derived the refusal count from `max(mapped)` - right for the buffers whose unmap was
+refused, wrong for the ones whose unmap LANDED: they stood at `keep * chunk_b` while the count said `used >
+keep`, chunks counted committed with nothing mapped under them. `kv_grow`'s count-only early return
+(`ik2_main.cu:584-585`) never re-ran the commit for them, and the next request whose rows reached those
+positions wrote them absolutely into unmapped VA of the landed ranges: kernel fault, engine down - the
+manager's rule (the VA about to be written must hold pages) from the other side, the 1.2.4-pre class. The last
+round's "self-heals on the next commit remap" holds only for a buffer left ABOVE the count; below it the early
+return skips the commit entirely (the review's own reading, confirmed).
+
+Fix, host-side between requests, the review's first option: after the shrink loop, when any range still maps
+above the give-back target (`still > bytes`), every range `commit`s back up to `still` in the same pass -
+`Range::commit` is idempotent from its own `mapped`, so the refused ranges no-op and the lockstep the shared
+count assumes is restored before the count is set. The count is then the *floored min* over what every range
+fully backs, not the `ceil` of the max, for two reasons: if the repair's own `commit` is refused too (another
+process took the VRAM), the chunks no lockstep covers go free rather than stay counted - safety first; and a
+CUDA refusal mid-granule-walk leaves `still` granule-aligned but not chunk-aligned, where the old
+`ceil(still / chunk_b)` could count one chunk above what even the refused buffer maps. A repair failure gets
+its own stderr witness (`remap_fail` line, `2064-2067`) beside the refusal line; the give-back's two lines and
+the card probe's greps (`gave back`, `expert tier gave way`) are untouched. On a driver that refuses nothing
+`still == bytes` and the whole repair block, as the old `still > bytes` block, does not run - byte-identical.
+
+`kv_grow`'s early return stays: with the give-back's invariant restored it is exactly the sound fast path it
+always meant to be. (The review's second option - dropping it so every grow reconciles - would run
+`short_of()` on grows that need zero bytes and could ask the expert tier to give way for nothing.)
+
+## MEDIUM 1 sub-case -> fixed (`644a75a24`): the zeroing starts at each range's own pre-commit mapping
+
+`kv_grow`'s memset of the fresh span started at `old` (the count's byte line), so on a grow past a count left
+high by a partially refused give-back - or by the repair itself failing - a lagging range remapped
+[its `mapped`, old) with fresh pages that stood outside the memset: a `SAGUARO_IK2_DEPTH` read there sees
+garbage, not the zeros the unwritten-row semantics promise. Each range's `k.mapped` / `v.mapped` is snapshotted
+before any commit of the call (`was`, `593-595`) and its memset starts at `min(that, old)` (`664-665`) - the
+fresh-remap span included, byte-identical zeroing for every range in lockstep, which is every range after a
+give-back the driver fully accepted or fully repaired. One `cudaMemsetAsync` pair a chunk on `g_s`, as before;
+nothing on the token path.
+
+## INFO 1 -> taken (`7b5f189dd`): cs is waited for, so the comment is true
+
+`kv_give_back` and `kv_take` said they wait for every GPU's streams but waited `D.s` and `g_kv_cs` only, never
+the per-device copy stream `D.cs` (`DevCtx::cs` - the load's offload / preload copies; mm3's `ctx_take`
+device-syncs instead). Both loops now sync `D.cs` per device too (`2010-2013`, `2102-2105`). Unreachable on
+this start - `cs` carries load-time copies only and `EC.pools_vmm` / `elastic_start` exclude the offload and
+streaming starts that queue them - but the sync is cheap, between requests, and the OFF path never reaches
+these loops. (The first attempt comma-chained the two `CU()` calls; nvcc refused - the macro expands to a
+`do/while` statement - the committed shape is a two-statement loop body, caught by the incremental build.)
+
+## INFO 2, INFO 3 -> taken (`98175082e`): the grow-failure sentence says what the tier did
+
+`kv_take` returns true after freeing less than asked (its walk ends at the floor), and the request-top NOTE
+still said the tier "was asked ... and had none left to give" - after it HAD given some room; and the NOTE said
+"was asked" even where `short_of()` saw enough free and the tier was never asked at all (the driver simply
+refused the commit). `kv_grow` now tracks `asked` / `gave` at both take sites and, on failure, appends the
+true clause to the err the callers print: "the expert tier gave way once and the room it freed still did not
+fit" / "the expert tier was asked and had no room left to give" / no tier clause at all when the tier was
+never asked (err is then the driver's own why). The request-top NOTE dropped its hardcoded clause and prints
+that err; the serve ERR line, `full_rows`' note, the drafting-measure NOTE and the CLI `die` carry the same
+sentence. Wording only: same asks, same one retry, same failure; `kv_take`'s stderr figures unchanged.
+
+## Not changed, on purpose
+
+* `ik2_vmm.hpp`: untouched - the fix is host-side bookkeeping; `commit` / `shrink` already keep `mapped`
+  honest and idempotent, which is what the repair leans on.
+* `kv_grow`'s count-only early return: kept (see MEDIUM 1 - both of the review's options repair the
+  invariant; the review's first was taken, the second would ask the tier for zero-byte rooms).
+* The commit-rollback unmaps stay fire-and-forget, as accepted ("that path is already dying").
+* The card probe script and the tests: untouched (the review's test note stands - the `kv_give_back` /
+  `kv_grow` pairing cannot be pinned without a driver that refuses, and none on this box).
+
+## Verification (the plan's named modules, one at a time; no GPU)
+
+* `g++ -std=c++17 -Wall -O1 -o scratch/ik2_plan_test_fix5 tests/ik2_plan_test.cpp &&
+  ./scratch/ik2_plan_test_fix5` -> `ik2_plan_test: ok`, exit 0 (the a4 / b4 arithmetic - unchanged here;
+  nothing in the plan layer moved).
+* Fresh `scratch/build-ik2-elastic-3i` (CUDA 13.1.115, `sm_75`, Release; the first configure dropped CUDA -
+  reconfigured with `-DMAYA_ENABLE_CUDA=ON`, as the 3h dir had it),
+  `cmake --build ... --target saguaro-ik2 -j 8` at HEAD with all four fixes -> exit 0, only the three
+  pre-existing warnings (`kFaRawQ4`, `Shards::num`, `g_apu`); logs `scratch/build3i-configure.log`,
+  `scratch/build3i.log`.
+* Each numbered fix additionally incremental-built `scratch/build-ik2-elastic-3h` (`saguaro-ik2`, exit 0)
+  before its commit - which is where the INFO 1 comma-chain error was caught.
+* No GPU, no server; the generated file and `engines/qfn/` untouched - nothing to regenerate.
+
+## For the next card row
+
+On NVIDIA (no refusals today) every give-back ends where it did before: `still == bytes`, no repair, same
+counts. On a ROCm that partially refuses a chunk unmap, the row should now see - and stay up through - the
+refusal line, then either the repair working silently or its `remap_fail` witness, and the next grow either
+answering with pages under every counted chunk or failing the request cleanly; never a fault writing counted
+positions. The free-VRAM figures on the give-back's two lines remain the physical witness.
+
