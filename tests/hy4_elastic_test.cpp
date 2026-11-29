@@ -113,6 +113,25 @@ int run() {
     CHECK(charged_rows(131072, false, 0) == 131072);
     // the same step both sides: the rows a start charges equals the rows its first host granule pins
     CHECK((uint64_t) charged_rows(1048576, true, 0) == host_step_cells(0));
+
+    // (G4) the indexer's pooled keys on their group scale: the reservation spans a row a group of kpool
+    // positions plus one; a forward below end_pos names the groups it completes plus the reading margin; the
+    // charge follows the same step as the rows - and a start that writes nothing grows nothing
+    CHECK(pool_rows(0, 4) == 1);
+    CHECK(pool_rows(4, 4) == 2);
+    CHECK(pool_rows(1048576, 4) == 1048576 / 4 + 1);
+    CHECK(pool_grown_rows(0, 4) == 0);             // (a start with no conversation: nothing to back)
+    CHECK(pool_grown_rows(-7, 4) == 0);
+    CHECK(pool_grown_rows(1, 4) == 1);             // (the group its position completes... plus the margin)
+    CHECK(pool_grown_rows(4, 4) == 2);             // (group 0 complete, group 1 opened: two rows named)
+    CHECK(pool_grown_rows(9, 4) == 3);
+    CHECK(pool_grown_rows(1048576, 4) == pool_rows(1048576, 4));   // (never past the reservation)
+    CHECK(pool_charge_rows(32768, 4) == 32768 / 4 + 1);
+    CHECK(pool_charge_rows(16384, 4) == 16384 / 4 + 1);
+    CHECK(pool_charge_rows(charged_rows(131072, true, 0), 4) ==
+          pool_charge_rows(charged_rows(1048576, true, 0), 4));    // (131K and 1M charge the same pools)
+    // the pools a 200K-token conversation writes, on the pack's 672-byte-row shape of a group of 4
+    CHECK(pool_grown_rows(200000, 4) * (128ull * 2) == (200000 / 4 + 1) * 256);
     return 0;
 }
 

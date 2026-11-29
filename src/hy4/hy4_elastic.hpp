@@ -43,6 +43,18 @@ inline int64_t charged_rows(int64_t max_ctx, bool elastic, int64_t step) {
     return elastic ? std::min<int64_t>(max_ctx, host_step_cells(step)) : max_ctx;
 }
 
+// The indexer's pooled keys (G4): one row per completed group of `kpool` positions, so they grow with the
+// context too - on their own scale.  The rows a reservation spans; the rows the positions below end_pos name
+// (the groups they complete, plus one row of reading margin the scoring kernels' bounds round against); and
+// the rows a start charges, from the same step as the rows above.
+inline uint64_t pool_rows(int64_t max_ctx, int64_t kpool) { return (uint64_t)(max_ctx / kpool + 1); }
+inline uint64_t pool_grown_rows(int64_t end_pos, int64_t kpool) {
+    return end_pos <= 0 ? 0 : (uint64_t)(end_pos / kpool + 1);
+}
+inline uint64_t pool_charge_rows(int64_t charged_cells, int64_t kpool) {
+    return (uint64_t)(charged_cells / kpool + 1);
+}
+
 // The granule a layer's row arena divides into: one step of `row_bytes` rows, page rounded (at least one page).
 inline uint64_t host_granule(int64_t step_cells, uint64_t row_bytes) {
     return std::max<uint64_t>(round_up((uint64_t) host_step_cells(step_cells) * row_bytes, kPage), kPage);
