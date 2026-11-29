@@ -564,7 +564,10 @@ int g_kv_given = 0;            // chunks given back since the load (a4, for the 
 int g_kv_taken_experts = 0;    // experts demoted to host RAM since the load (b4, for the stats)
 
 cudaError_t mem_info(size_t* fr, size_t* tot);             // (the device section below: the free figures, APU cap included)
-bool kv_take(Model& M, size_t bytes, std::string& err);    // (b4: the experts give way - defined beside kv_give_back)
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false);   // (b4: the experts give way - defined
+                                                                             //  beside kv_give_back; the merge review
+                                                                             //  11-29's NIT: its NOTE rides the same
+                                                                             //  caller flag give_back's does)
 
 // (a3: put VRAM behind the chunks covering positions [0, n) of the elastic global K / V, in the position order,
 //  before anything writes one - host-side, at a request's start or where a kept conversation's rows land, never
@@ -574,7 +577,7 @@ bool kv_take(Model& M, size_t bytes, std::string& err);    // (b4: the experts g
 //  retries once.  Only if there is nothing left to take does what this call mapped go back, the old commit stand
 //  untouched, and the caller fail just its request (the CUDA graphs stay valid either way - the base pointers
 //  never move, and the experts' tables are read from device memory, so no re-record either))
-bool kv_grow(Model& M, int n, std::string& err) {
+bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     if (!g_kv_vmm || n <= 0) return true;
     // (the guards at the calls clamp n to the ceiling; the range's chunk count is the belt on top of that,
     //  as Range::commit clamps its bytes to the reserved cap)
@@ -602,7 +605,8 @@ bool kv_grow(Model& M, int n, std::string& err) {
     };
     if (const size_t short_b = short_of()) {
         std::string terr;
-        kv_take(M, short_b, terr);   // (prints its own NOTE when the tier gives way; no room: the commit says so)
+        kv_take(M, short_b, terr, note);   // (its NOTE when the tier gives way - gated on the caller's flag like
+                                          //  give_back's; no room: the commit says so)
     }
     bool ok = commit_all();
     if (!ok) {
@@ -611,7 +615,7 @@ bool kv_grow(Model& M, int n, std::string& err) {
         roll_back();
         std::string terr;
         if (const size_t short_b = short_of()) {
-            if (kv_take(M, short_b, terr)) {
+            if (kv_take(M, short_b, terr, note)) {
                 ok = commit_all();
                 if (!ok) roll_back();
             }
@@ -2030,7 +2034,7 @@ void kv_give_back(int live_pos, bool note = false) {
 //  place; no re-record.  A pool keeps a quarter of its slots so every layer keeps a resident share, a slot with
 //  a lazy copy in flight never gives way, and a plain-cudaMalloc tier (a start that could not open the ranges)
 //  gives way not at all - the grow then fails as it did before b4)
-bool kv_take(Model& M, size_t bytes, std::string& err) {
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
     if (!g_kv_vmm || bytes == 0) return false;
     ExpertCache& EC = g_dev[0].EC;
     if (!EC.pools_vmm || EC.pools.empty()) {
@@ -2164,10 +2168,15 @@ bool kv_take(Model& M, size_t bytes, std::string& err) {
                          " returned to the card (free now %.2f GiB, %d slots left in VRAM, %d experts demoted since"
                          " the load)\n",
                  n_taken, freed / 1073741824.0, fr2 / 1073741824.0, EC.total_slots(), g_kv_taken_experts);
-    std::printf("NOTE kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB returned to the card"
-                " (free now %.2f GiB); their picks read through the bus until the tier is reloaded\n",
-                n_taken, freed / 1073741824.0, fr2 / 1073741824.0);
-    std::fflush(stdout);
+    // (the merge review 11-29's NIT: the NOTE for the server's Monitor rides the caller's flag, as give_back's
+    //  does - the always-log stderr line above is its witness either way; CLI/measure starts stay as quiet here
+    //  as they are everywhere else)
+    if (note) {
+        std::printf("NOTE kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB returned to the card"
+                    " (free now %.2f GiB); their picks read through the bus until the tier is reloaded\n",
+                    n_taken, freed / 1073741824.0, fr2 / 1073741824.0);
+        std::fflush(stdout);
+    }
     return true;
 }
 
@@ -7501,7 +7510,7 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 // (the anchor first): each step a plain token or a window of the drafter's or the prompt lookup's drafts (ctl.pick);
 // lk holds the text before the anchor.  The CLI's generation and --drafting auto's trials.
 void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int gen, int ctx, SpecCtl& ctl,
-                   maya::spec::SuffixDrafter& lk, std::vector<int>& out, double* t_draft) {
+                   maya::spec::SuffixDrafter& lk, std::vector<int>& out, double* t_draft, bool kv_note = false) {
     double t_exp = 0;
     const SampleCfg sc;
     std::vector<int> next;
@@ -7515,7 +7524,7 @@ void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, in
     std::string gerr;
     // (the run stops at ctx, so nothing past it is ever written: commit up to the ceiling only - an oversized
     //  SAGUARO_IK2_DRAFT_TOKENS must not count chunks the ceiling's range never holds)
-    if (!kv_grow(M, std::min(P + gen, ctx), gerr)) return;
+    if (!kv_grow(M, std::min(P + gen, ctx), gerr, kv_note)) return;
     if (g_kv_vmm && drafter && P + gen > ik2::draft::context_rows(g_kv_commit)) drafter = nullptr;
     out.push_back(anchor);
     while ((int) out.size() < gen && P < ctx) {
@@ -10503,7 +10512,7 @@ int main(int argc, char** argv) {
             else {
                 lend_back(M, n + 1);   // (KV lending: the experts lent below n given back before the rows land)
                 std::string gerr;
-                if (!kv_grow(M, n, gerr)) {
+                if (!kv_grow(M, n, gerr, serve_maya)) {
                     say("a kept conversation of " + std::to_string(n) + " positions does not fit in the committed "
                         "context: " + gerr);
                     return 1;
@@ -10715,7 +10724,7 @@ int main(int argc, char** argv) {
                         //  card writes rows with nothing committed under them.  VRAM short: the measurement
                         //  stops where it stands - an unfinished request counts no tokens and no seconds)
                         std::string terr;
-                        if (!kv_grow(M, std::min((int) ids.size() + gen_t, ctx), terr)) {
+                        if (!kv_grow(M, std::min((int) ids.size() + gen_t, ctx), terr, serve_maya)) {
                             std::printf("NOTE saguaro ik2: the drafting measure stops at the request whose rows "
                                         "the K / V could not commit (%s); the tok/s figure is from the %d of %zu "
                                         "it ran\n", terr.c_str(), done, reqs.size());
@@ -10745,7 +10754,7 @@ int main(int argc, char** argv) {
                         std::vector<int> out;
                         const double t0 = now();
                         decode_greedy(M, mode >= 2 ? drafter : nullptr, first, (int) ids.size(), gen_t, ctx, ctl, lk1, out,
-                                      nullptr);
+                                      nullptr, serve_maya);
                         secs += now() - t0;
                         if (out.empty()) break;   // (its rows could not be committed: no tokens, no negative count)
                         made += (int) out.size() - 1, ++done;
@@ -11329,7 +11338,7 @@ int main(int argc, char** argv) {
             //  (no kernel had run))
             {
                 std::string gerr;
-                if (!kv_grow(M, (int) ids.size() + max_new, gerr)) {
+                if (!kv_grow(M, (int) ids.size() + max_new, gerr, serve_maya)) {
                     if (serve_maya) {
                         std::printf("NOTE kv: the context could not grow to this request's %d positions: %s - the "
                                     "expert tier was asked for the room and had none left to give, so the request "
