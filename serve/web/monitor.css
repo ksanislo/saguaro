@@ -149,7 +149,6 @@
 .c-written, .sw.c-written { background: var(--st-ok); }
 .lgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .lgrid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.lgrid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .lcell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .lcell .lbl { text-transform: none; letter-spacing: 0; font-size: var(--st-fs-xs); font-weight: 500; }
 .lcell b { font-size: var(--st-fs-base); font-weight: 600; white-space: nowrap; }
@@ -189,7 +188,6 @@
 .legend > span, .legend__item { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .legend b { color: var(--st-ink); font-weight: 600; }
 .sw { width: 10px; height: 10px; flex: none; border-radius: 3px; background: var(--gm-c, var(--st-ink-muted)); }
-.sw--vram { background: var(--st-accent); } .sw--ram { background: var(--st-info); } .sw--disk { background: var(--st-warn); }
 .sw--free { background: transparent; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .tiles--4 { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }

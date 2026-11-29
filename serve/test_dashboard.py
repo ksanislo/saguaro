@@ -1986,7 +1986,7 @@ console.log(JSON.stringify({
   sys: has(pg, ">System<", ">GPU load<", ">GPU power<", ">PCIe to GPUs<", ">CPU<", ">RAM<", ">Disk read<",
            "mean of 4 cards", "all 4 cards", "PCIe Gen3 x16 on every card",
            "Xeon E5-2660 v2 · 20 cores · 40 threads", "71.7 GB pinned for experts", "write 0.5 MB/s"),
-   sysNone: [pg.includes('<span class="lbl">VRAM</span>'), pg.includes(">GPU temp<"), pg.includes("GPU active")],
+  sysNone: [pg.includes('<span class="lbl">VRAM</span>'), pg.includes(">GPU temp<"), pg.includes("GPU active")],
   odd: has(od, "Apple M4 + RX 9070 XT + Tesla P4", ">Apple M4</span>", ">Tesla P4</span>",
            'class="is-warm"', " / 390 W", "mean of 3 cards"),
   oddCount: [n(od, '<span class="muted">–</span>'), n(od, 'class="mini"'),
