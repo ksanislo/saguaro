@@ -254,6 +254,42 @@ class NothingJumps(unittest.TestCase):
         self.assertEqual(len({len(p) for p in pills}), 1, pills)  # ...all the same width
 
 
+class Footer(unittest.TestCase):
+    """CLI3: the footer line (the keys' help / paused strip) pins the last line; the frame
+    stays exactly `height` lines and nothing above it moves when the sections still fit."""
+
+    def test_footer_keeps_the_height_and_the_layout(self):
+        m, h = payload()
+        for (w, hh) in ((80, 24), (120, 40)):
+            base = view.build(m, h, Renderer("none"), "ascii", w, hh)
+            got = view.build(m, h, Renderer("none"), "ascii", w, hh,
+                             footer="q quit  -  p resume")
+            self.assertEqual(len(got), hh, f"{w}x{hh}")
+            self.assertEqual(strip_ansi(got[-1]), "q quit  -  p resume")
+            self.assertEqual(got[:hh - 1], base[:hh - 1], f"{w}x{hh} above the footer")
+
+    def test_footer_is_cut_to_the_width_and_styled_like_the_rest(self):
+        m, h = payload()
+        long = "q quit  ·  c colours: truecolor  ·  g graph: braille  ·  p pause  ·  ? help"
+        self.assertGreater(len(long), 40)
+        for lvl in ("none", "16", "truecolor"):
+            got = view.build(m, h, Renderer(lvl), "ascii", 40, 40, footer=long)
+            vis = strip_ansi(got[-1])
+            self.assertEqual(len(vis), 40, lvl)
+            self.assertTrue(vis.endswith("\u2026" if len(long) <= 40 else ">"),
+                            lvl)                                    # ascii graph: ">" cut
+            self.assertEqual("\x1b" in got[-1], lvl != "none", lvl)
+            self.assertFalse("\x1b" in vis, lvl)         # no escape hides inside the text
+
+    def test_footer_survives_the_disconnected_frame(self):
+        m, h = payload()
+        got = view.build(m, h, Renderer("none"), "ascii", 80, 24, "connection refused",
+                         footer="paused - p resumes")
+        self.assertEqual(len(got), 24)
+        self.assertIn("down", got[0])
+        self.assertEqual(strip_ansi(got[-1]), "paused - p resumes")
+
+
 class Disconnected(unittest.TestCase):
     def test_layout_survives_a_lost_server(self):
         m, h = payload()

@@ -14,6 +14,9 @@ restores the terminal cleanly.
 --config is the installed run config (saguaro-<model>.json): it gives the port and the key.
 On a llama-swap host point --url at the engine's own port, not the swap's - /metrics is the
 engine's, and the swap answers for every model without it.
+
+Keys (keys.py): q quit, c the colour level, g the graph mode, p pause the refresh, ? a help
+line pinned to the bottom; the current levels show in it.  --once prints one frame and exits.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ import argparse
 import sys
 import time
 
-from . import caps, fetch, render, screen, view
+from . import caps, fetch, keys, render, screen, view
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -53,7 +56,6 @@ def run(args: argparse.Namespace) -> int:
     base = (args.url or f"http://{args.host}:{port}").rstrip("/")
     key = fetch.pick_key(args.key, args.config)
     c = caps.detect(colors=args.colors, graph=args.graph, vt100=args.vt100)
-    rend = render.Renderer(c.color_level, vt100=c.vt100)
 
     state = {"health": None, "metrics": None, "error": None}
 
@@ -65,31 +67,54 @@ def run(args: argparse.Namespace) -> int:
         except fetch.FetchError as e:
             state["error"] = str(e)
 
-    def frame(size: tuple[int, int]) -> list[str]:
+    def frame(cur: dict, size: tuple[int, int], footer: str | None = None) -> list[str]:
         w, h = size
-        return view.build(state["metrics"], state["health"], rend, c.graph, w, h, state["error"])
+        rend = render.Renderer(cur["color"], vt100=c.vt100)
+        return view.build(state["metrics"], state["health"], rend, cur["graph"],
+                          w, h, state["error"], footer=footer)
 
     if args.once:
         fetch_tick()
         import shutil
-        sys.stdout.write("\n".join(frame(shutil.get_terminal_size((80, 24)))) + "\n")
+        cur = {"color": c.color_level, "graph": c.graph}
+        sys.stdout.write("\n".join(frame(cur, shutil.get_terminal_size((80, 24)))) + "\n")
         return 1 if state["error"] else 0
 
+    cur = {"color": c.color_level, "graph": c.graph, "paused": False, "help": False}
     scr = screen.Screen(sys.stdout, vt100=c.vt100)
+    keyboard = keys.Keys()
     scr.start()
+    keyboard.start()
     try:
         while True:
             started = time.monotonic()
-            fetch_tick()
-            scr.draw(frame(scr.size()))
-            nap = args.interval - (time.monotonic() - started)
-            if nap > 0:
-                time.sleep(nap)
+            if not cur["paused"]:
+                fetch_tick()                              # paused: the frame holds, the port rests
+            footer = _status(cur) if cur["paused"] or cur["help"] else None
+            scr.draw(frame(cur, scr.size(), footer))
+            deadline = started + max(args.interval, 0.05)
+            while time.monotonic() < deadline:            # the nap, waking on any keypress
+                ch = keyboard.poll(min(0.2, deadline - time.monotonic()))
+                if ch is None:
+                    continue
+                if keys.apply_key(cur, ch):
+                    return 0                              # q
+                break                                     # c/g/p/?: redraw the change at once
     except KeyboardInterrupt:
         return 0
     finally:
+        keyboard.stop()
         scr.stop()
         sys.stdout.write("\n")
+
+
+def _status(cur: dict) -> str:
+    """The bottom line while something is off the normal frame: the pause, or the keys' help
+    (which doubles as the readout of the levels c and g just changed)."""
+    if cur["help"]:
+        return (f"q quit  \u00b7  c colours: {cur['color']}  \u00b7  g graph: {cur['graph']}  \u00b7  "
+                f"p {'resume' if cur['paused'] else 'pause'}  \u00b7  ? help")
+    return "paused - p resumes"
 
 
 def main(argv=None) -> int:

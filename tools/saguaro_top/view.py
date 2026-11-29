@@ -507,12 +507,16 @@ def _sec_system(rend, m, width, uni) -> list[str]:
 # ---- the frame -----------------------------------------------------------------------------------
 
 def build(metrics: dict | None, health: dict | None, rend: Renderer, graph: str,
-          width: int, height: int, error: str | None = None) -> list[str]:
+          width: int, height: int, error: str | None = None,
+          footer: str | None = None) -> list[str]:
     """Exactly `height` styled lines for a `width`-column terminal.  metrics None (or `error`
-    set) keeps the whole layout and marks the pill disconnected: nothing else moves."""
+    set) keeps the whole layout and marks the pill disconnected: nothing else moves.
+    `footer` (CLI3: the keys' help / paused line) pins one muted line to the bottom; the
+    sections then get `height - 1` lines, and the frame is still exactly `height`."""
     uni = graph != "ascii"                                  # braille/blocks came from UTF-8 stdout
     m = metrics or {}
     gone = error is not None
+    room = height - 1 if footer is not None else height     # the footer keeps the last line
 
     head = _sec_head(rend, m, health, width, gone, error)
     thru = _sec_throughput(rend, m, graph, width, uni)
@@ -538,7 +542,7 @@ def build(metrics: dict | None, health: dict | None, rend: Renderer, graph: str,
 
     while True:                                            # a fixed drop order, then row trims:
         lines = assemble()                                 #  every pass drops or trims one row,
-        if len(lines) <= height:                           #  so it ends even with hundreds of
+        if len(lines) <= room:                             #  so it ends even with hundreds of
             break                                          #  chats - no silent hard truncation
         if inc_sys:
             inc_sys = False
@@ -552,6 +556,8 @@ def build(metrics: dict | None, health: dict | None, rend: Renderer, graph: str,
             gpu_cap -= 1
         else:
             break
-    out = lines[:height]
-    out += [""] * (height - len(out))
+    out = lines[:room]
+    out += [""] * (room - len(out))
+    if footer is not None:
+        out.append(_cut(rend, _txt(rend, footer, "ink_soft"), width, uni))
     return out
