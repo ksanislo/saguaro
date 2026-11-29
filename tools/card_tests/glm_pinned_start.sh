@@ -36,7 +36,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 . "$(dirname "$0")/health.sh"        # readiness: ready / loading / failed (PLAN-p124t2: stop at a failed load)
-OUT=scratch/glm-pinned-start
+OUT=${OUT:-scratch/glm-pinned-start}   # (set OUT per run: two runs in a row must not overwrite each other's logs)
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=${2:?--out wants a folder}; shift 2 ;;
