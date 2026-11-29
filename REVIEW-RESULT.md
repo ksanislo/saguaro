@@ -1,196 +1,152 @@
-> **Manager, 13:05 PST: ALSO FIX-FIRST from mortar card batch 8 - SIGSEGV in kv_take's HIP copy on the 60K grow. See CARD-RESULT-batch8.md (committed). Fix it in this same round.**
+# P125u merge review round 5 (local agent, no GPU) - diff 37c7523ca..HEAD against PLAN-p125u-ik2-elastic-3.md and the coder's report. Verdict: FIX-FIRST.
 
-# P125u merge review round 4 (local agent, no GPU) - diff 37c7523ca..HEAD against PLAN-p125u-ik2-elastic-3.md and the coder's report. Verdict: FIX-FIRST.
+Inputs: the brief's `REPORT-p125u-ik2-elastic-3.md` again does not exist; the report is `FIX-REPORT.md`, whose last
+section (458-575) is this fix round. The work since round 4 is `b64c96b10` (round-4 FIX-FIRST 1), `e9225cc7e`
+(card batch 8's SIGSEGV), `b918f74b8` (round-4 NIT 1), `700f9c053` (round-4 NIT 2) and `fbe7ebe94` (the report) -
+it touches `src/ik2/ik2_vmm.hpp`, `src/ik2/ik2_main.cu`, `src/ik2/ik2_kernels.cu/.cuh`, `CARD-RESULT-batch8.md`
+and `FIX-REPORT.md`; tests, the card script and CMake are untouched since round 4, so what the last four rounds
+verified stands. All four fixes are exactly as ordered and correct (checked below). One finding: the batch-8 rule
+- no runtime copy over a range's VA - is enforced in `kv_take` but one same-class copy is still live.
 
-Note on the inputs: the brief's `REPORT-p125u-ik2-elastic-3.md` again does not exist in this tree; the report is
-`FIX-REPORT.md`, whose fourth section (315-457) is this round (card batch 6, the eight numbered steps). The work
-reviewed is `131914fde..HEAD` - `f94db338c` (step 1), `300474b59` (2), `c43fd3b6f` (3), `77af267c9` (4),
-`ca41ec719` (5), `490dc3596` (6), step 7 (verified, no change), `35a46888d` (8) and the FIX-REPORT itself; it
-touches `src/ik2/ik2_vmm.hpp`, `src/ik2/ik2_main.cu`, `src/ik2/ik2_plan.hpp`, `tests/ik2_plan_test.cpp` and
-`FIX-REPORT.md` only, so the items the last three rounds verified stand. All eight steps are in place as
-specified (checked below). One new MEDIUM in step 3's CUDA branch, two nits, four infos.
+## FIX-FIRST 1 (HIGH, AMD only) - the park path still reads the elastic K / V OUT through the runtime: batch 8's crash class, one function later
 
-## FIX-FIRST 1 (MEDIUM, CUDA only) - step 3's `shrink` indexes the unit from `mapped`, and CUDA `mapped` can sit mid-unit
+Batch 8's rule, as `e9225cc7e` states it: a `cudaMemcpy*` whose device-side operand is a VMM range's VA is taken
+for a host-memory copy by this ROCm's runtime - a `libc memmove` over a device-only VA, signal 11 (the card's
+stack). The fix moved `kv_take`'s two copies to the GPU (`ik2_main.cu:2199, :2216`) and the report closes with the
+bar "nothing should reach the runtime's copy path over a range VA at all". That bar does not hold: `full_rows`
+(ik2_main.cu:10648) saves a kept conversation's rows with
 
-`Range::shrink` (ik2_vmm.hpp:271-300) starts its walk at `const size_t i = mapped / unit - 1` (:276) - right only
-while `mapped` stands on a unit line. `commit` does not keep it there: it advances `mapped` one **granule** per map
-(:230-239), and a failure leaves it where the granules stopped - mid-unit, either after a `cuMemMap` refusal whose
-own rollback (:256-261) then failed, or - the realistic one - after `shrink` itself refused: its refusal path sets
-`mapped = u0 + o + gran` (:283), i.e. mid-unit, and returns false. From then on the buffer is poisoned:
+    cudaMemcpyAsync(cv.fk[l].data(), dk, b, cudaMemcpyDeviceToHost, g_s)   (:10668-10670)
 
-* the next `kv_give_back`'s repair cannot fix it - `commit(still)` (:204, ik2_main.cu:2080-2086) starts at
-  `i = from / unit` (:217), the partial unit itself, and `cuMemMap` on already-mapped VA fails, so the range only
-  earns its `remap_fail` line (ik2_main.cu:2084-2085, 2102-2105) while `least`/`used` floor one chunk below it
-  (:2089-2092, sound so far);
-* the next `kv_grow` on that buffer (commit refused, `roll_back` -> `shrink(old)`, ik2_main.cu:605-608) with
-  `bytes == round_unit(old) == u0` computes `i = u0/unit - 1` and unmaps the **whole unit below the give-back
-  line** - a chunk `g_kvc.used` still counts and the running conversation's rows still sit in. It then sets
-  `mapped = u0` (:295) while the partial unit's granules above it stay mapped, so `mapped` is below the truth:
-  every later `commit` early-returns true on `mapped >= bytes` (:208), counting chunks nothing backs. That is the
-  manager's rule read backwards - an unmap of VA a kernel still reads/writes, the 1.2.4-pre trim's class - and it
-   refutes the round-3 item that was verified as closed here ("`roll_back` shrinks only to `old` = used*chunk_b,
-   never below the count", and "every `mapped` move is a granule", ik2_vmm.hpp:206-214/237-245 of that round);
-* with `0 < mapped < unit` the same line underflows: `i = 0 - 1 = SIZE_MAX`, `u0 = -unit` (mod 2^64), the unmap is
-  refused and `mapped` (:283) becomes enormous - the range then reports itself fully mapped for the rest of the
-  session, and `close()` (:301-306) `addr_free`s a range still holding mappings.
+and on an elastic start `dk/dv = Ly.kc/Ly.vc` - the full visits' K / V bases are `r.k.ptr()` / `r.v.ptr()`, the
+reserved ranges (:9099, :9132-9133). This is a runtime DtoH READ from a range's VA, the exact operand shape the
+mortar card died on. The directions differ in exactly the way the card's own evidence splits: writes INTO a range
+have landed on this ROCm since the load (the pool's 3072 HtoD copies; unpark's restore at :10669 `save=false` is
+that same shape and stays fine), and reads of a range by KERNEL are the resident path; a runtime copy OUT of one
+is precisely the one shape that has only ever SIGSEGV'd.
 
-HIP is immune and needs nothing: every HIP move is a whole unit (`map_units` :470-488 and its rollback :501-507,
-`shrink` :420-434), so its `mapped` is always a unit line and its `mapped/unit - 1` is the unit it means. This is
-new in `c43fd3b6f`: the shape step 3 replaced walked granules *relative to `mapped`* and its `commit` rollback set
-`mapped = from` unconditionally, so a refusal left the figure honest at granule granularity.
+Reachable without any test trickery: this is the Maya keep-conversation feature, default on (`conv_ok` at
+:10467 gates only on `--parallel`/streaming/q4 - no elastic clause - and `keep_n` defaults to 4, :10468). On an
+elastic start of 262144, the first moment the server serves a *different* conversation than the one in the cache,
+the request's start parks the active one: `park_active()` (:10733, called at :11551/:11557) takes the rows at
+:10748; the same for the later-turn rewind (:11595) and for the folder park when the engine ends (:11997). The
+engine dies between requests, before the next request's kernels run. The card row cannot see this: the batch-8
+test sends one growing conversation per server, the grow request matched the cache's `hist` and no park fired -
+which is also why batch 8's crash surfaced in `kv_take` and not here, and why the next card rerun will PASS over
+this finding unless its asks switch conversations.
 
-Fix (host-side, the CUDA branch only, keeps the unit shape): make CUDA `mapped` unit-aligned like HIP's - map a
-unit's granules with a local cursor and add `unit` to `mapped` only when its last granule lands; on any failure
-inside a unit unmap this call's granules back down to the unit line and leave `mapped` at a unit line (never
-mid-unit, even when one of those unmaps is refused - report the code instead, as `shrink` does). Belt on
-`shrink`: walk from the unit-aligned floor of `mapped` (`top = mapped / unit * unit`, `mapped = top` before the
-walk, the loop on `top > bytes` with `i = top / unit - 1`), so a stray mid-unit value can neither point at the unit
-below the line nor underflow - its leftover granules stay mapped, which the `least`/`used` floor already accounts
-for. With the fix above the belt is dead code; keep it as the invariant's witness. Test that arming needs a driver,
-so the pin is a comment at :276 plus the invariant in `commit`'s doc; the CUDA header check must keep instantiating
-`open`/`commit`/`shrink`/`close`.
+Severity: on NVIDIA this is benign (cuMemMap'd VA is copyable by documentation - the CUDA path needs nothing). On
+the shipping card (mortar's ROCm, the manager's "do not repeat it" class) it is a SIGSEGV in the product's core
+multi-conversation flow.
 
-## NIT 1 - nothing pins `unit % gran == 0`, which CUDA's per-granule walk inside a unit needs
+The fix is `kv_take`'s own rule, with one real difference to design around: `copy_span`'s destination there is
+`cudaHostAllocMapped` pinned RAM (:2185 - the kernel-writes-host-RAM shape both stacks prove); `cv.fk[l].data()`
+is a pageable `std::vector`, which a kernel may NOT write. So either park through a pinned staging run (copy_span
+range -> pinned on `g_s`, then a plain host->host memcpy into the vector), or park the rows into pinned buffers
+for real. Do not aim `copy_span` at the pageable vector. Either shape also keeps the give-back's ordering for
+free: `park_active`'s reads complete before its `reset()` and the request-end `kv_give_back` (:11992) unmaps, and
+`full_rows` already waits every `D.s` at :10672 - keep that wait before returning and no unmap can follow an
+unfinished read.
 
-`open` rounds the unit to the *recommended* granularity (`align`, ik2_vmm.hpp:172-187) while `commit` maps it in
-steps of the *minimum* one (`for (o = 0; o < unit; o += gran)`, :230). Both are powers of two on every NVIDIA and
-AMD driver, so `gran | align | unit` today - but the plan's own test contemplates a 3 MiB granule
-(tests/ik2_plan_test.cpp:77), and there `unit = align_up(6 MiB, 4 MiB) = 8 MiB` is not a multiple of `gran`, so the
-walk maps past the unit's handle end and every commit fails. Same figure carries the "a chunk IS an allocation"
-identity the step-4 comment claims (ik2_main.cu:9117-9120) and which the load line (`unit %zu MiB`,
-`%zu units committed each`, :9215-9219) and `KVVRAM chunk_mib=` (:10967) print as fact: `g_kv_chunk_b` is rounded
-to `granule_rounding` (:9107-9109) and `open` rounds it again to the same figure, so `unit == g_kv_chunk_b` today
-by arithmetic nobody checks. One line at each `open` (`if (unit % gran) unit = lcm(...)`, or refuse to the caller's
-fallback) pins both.
+## INFO 1 - the runtime MEMSET over a range's VA is equally unproven on this ROCm
 
-## NIT 2 - header hygiene in the file every branch compiles
+`kv_grow` zeroes every freshly committed span with `cudaMemsetAsync(r.k.ptr() + z0, ...)` (ik2_main.cu:673-674)
+and the load's `SAGUARO_IK2_DEPTH` memset runs over the range when set (:9159-9160; CLI-only env, never set on a
+card row). No mortar row has ever run either one over a range: c6-c8 answered inside the committed start (no
+grow), c8 died in `kv_take` before its first grow commit. A fill is dispatched differently from a copy and
+probably lands as a device-side kernel, but after batch 8 the burden is on the card, not on the assumption. The
+next row is the first that must grow successfully, so it exercises :673-674 for the first time: if the 60K read
+now fails AFTER `pool N gave ...`, that is this line, and the `CU()` there will say so.
 
-`std::max` is used at ik2_vmm.hpp:187 and :379 with no `<algorithm>` in the include list (:16-27) - it compiles on
-the transitive include (and on `ik2_plan.hpp`'s, in this TU). `Range::round()` (:156) has no caller left after
-step 3/4 (`grep '\.round('` finds none), and the HIP branch's `h` vector (:360, written at :382/:431/:486/:505) is
-never read - the mapped state is `mapped` alone, so the "0 = unmapped marker" comment describes decoration. Drop
-or use them; add the include.
+## INFO 2 - a refused unmap inside the CUDA commit's rollback permanently disarms that range's growth
 
-## INFO 1 - `kv_take` pays the demotion before it knows whether any VRAM comes back
+Recorded so it is owned, not re-litigated: when the rollback at :276-288 hits a refused unmap it leaves that
+call's lower granules mapped *above* `mapped` (which the round-4 spec ordered to jump to `from` anyway). The next
+`commit` then re-maps from `from` and its `cuMemMap` meets already-mapped VA - so every later commit on that
+range fails, cleanly, with its line printed, until the process ends; and `close()`'s `shrink(0)` never reaches
+the stranded unit, so the `addr_free` (:341) faces a range still holding mappings and its VA plus one unit's
+physical leak with it. Everything is in the safe direction (`mapped` never claims more than the truth, no counted
+chunk over unmapped VA, every event printed) and it is driver-refusal-only - it is the direct consequence of the
+shape the round-4 review prescribed. If a card row ever shows a `commit rollback unmap refused` line, the tidy
+follow-up is to remember the dirty unit line (or tolerate an already-mapped granule) rather than fail the range;
+today nothing arms it.
 
-`take_plan` rounds its `freed` to whole units (ik2_plan.hpp:133-139, 147-180), so for a pool standing within one
-unit of its floor the walk demotes up to 21 three-MiB experts, `shrink` returns `got == 0`
-(ik2_main.cu:2235-2246), `freed == 0` fails the grow with "every pool is at its floor" (:2279-2285) - and the
-one-way move has already happened: those experts are pinned-host and bus-speed until the model reloads
-(:2264-2276). One-way work for zero VRAM is cheap but pointless; `plan.slots.empty() || plan.freed == 0` should
-skip the pool's demotion for the pass (the pool is at its whole-unit floor as far as the driver is concerned).
+## The four fixes - verified
 
-## INFO 2 - the pool unit rounds each pool's COMMITTED bytes up to 64 MiB
+1. `b64c96b10` (round-4 FIX-FIRST 1, CUDA unit line): `commit` maps a unit's granules under `next` (:234, :257)
+   and moves `mapped` only when a whole unit lands (:264); any failure unmaps back to `from` and sets
+   `mapped = from` even through a refused unmap, whose code prints (:276-288). `shrink` floors first
+   (`top = mapped / unit * unit`, `mapped = top`, :308-309) and its refusal lands `mapped = top = u0` (:328).
+   The invariant rides `commit`'s doc (:214-221) and the pin at `shrink`'s walk (:302-307). Re-checked from the
+   index side: `mapped` is unit-aligned on every path (initial 0, commit entry `from`, unit step, rollback,
+   belt floor, both `shrink` exits), so `top / unit - 1` can neither underflow nor point one unit under the
+   line; `mapped` only ever understates the mapping, never overstates, so `commit`'s `mapped >= bytes`
+   early-return (:226) never counts a chunk nothing backs, and a zero-size `SetAccess` is impossible (`mapped <
+   bytes` on unit lines guarantees the walk runs and `next > from` at :267). HIP untouched, immune as before.
+2. `b918f74b8` (NIT 1): `if (unit % gran) unit = std::lcm(unit, gran)` at both opens (:197, :420), `<numeric>`
+   in (:23). `gran == 0` returns before the pin on both branches; an lcm of a multiple of `align` is still a
+   multiple of `align`, so the reservation's alignment, the unit lines and the granule steps hold together.
+3. `700f9c053` (NIT 2): `<algorithm>` (:18); `round()` gone with the comment where it stood (:158-159) and
+   `grep '\.round('` over `src/` is empty but for that comment; the HIP branch's write-only `h` vector is gone
+   end to end - open's tail is the plain `reserve_span` return (:422), `map_units`/`shrink`/`close` carry no
+   remnant. No behaviour change anywhere.
+4. `e9225cc7e` (batch 8): `k::copy_span` (ik2_kernels.cu:7375-7393, .cuh:27) - grid-stride `uint4` loop, the
+   15-byte tail run only by the last block, a byte-loop belt for an unaligned end (:7376-7377), `n == 0` guard,
+   blocks capped at 4096 on `kBlk` 256. Step 1 (:2199) reads victims into the pinned run allocated at :2185 -
+   the kernel-writes-mapped-host-RAM shape; step 3 (:2216) compacts on the same stream, so stream order keeps
+   every step-1 read ahead of every step-3 write over the same slots, and destinations stay below `n1` while
+   sources stand at or above it. The wait at :2237 precedes the pool's `shrink` (:2245) - the RAM copy exists
+   before the VRAM goes back, the card's second check; a `cudaHostAlloc` failure (:2185) breaks before any copy
+   is launched, so the `hterr` path never returns with copies in flight, and the final wait (:2283) closes the
+   call. Step 6's tables' HtoD (:2279) correctly stays a runtime copy: host vector to plain `cudaMalloc`
+   `tab_blob`, the load's proven shape. `hr` sizing against the unit layout holds as the report says.
+5. Round-4 INFOs 1-4 - not changed, each with a reason in the report (477-502): all four read true as priced
+   (cost/wording notes awaiting the mortar row's evidence; INFO 4's greps stay the next row's bar). Accepted;
+   nothing here re-raises them.
 
-`pool_vmm_open` (ik2_main.cu:1129-1136) opens with the 64 MiB unit and commits the whole `cap`, and `cap` is
-`round_up(bytes, unit)` (ik2_vmm.hpp:188 CUDA, :380 HIP) - so a pool of 12 MiB of experts holds one 64 MiB
-allocation, and `init_packed` groups by slot size (ik2_main.cu:1330-1351) so a pack with many distinct expert
-sizes has many pools and pays up to a unit each. `EC.total_bytes()` (:1565-1569) and the fits figures still say
-`n_slots * slot_bytes`, so the load's plan line under-reports by that much (the `load mem` delta and the new
-per-pool line :1367-1372 do show it, and step 5 falls back per pool if the rounding is what did not fit).
-`take_plan` counts the same rounded figure, so the give-way arithmetic stays consistent; a note or a smaller unit
-for small pools (`unit = min(64 MiB, granule_rounding figure * ceil(...))`) closes it.
+## Verified - manager's checks and the standing items (re-run on this increment)
 
-## INFO 3 - the CUDA refusal is now also the give-back's *repair* witness wording
-
-With 1 armed, `remap_fail` (ik2_main.cu:2084-2085) prints "the give-back's repair could not take the VRAM back on
-N buffers" (:2102-2105) for what is actually our own re-map being refused on VA the driver never gave back
-(`cuMemMap` on a mapped range). Same root as 1; one extra clause naming the code the repair got would read true.
-
-## INFO 4 - two prints the card row will want and does not extract
-
-`KVVRAM` sits inside the per-device `for` (ik2_main.cu:10945, 10966-10975), so a start whose loop runs over more
-than one device prints the identical map once per device. And `tools/card_tests/ik2_kv_start.sh` still judges the
-row by the answer plus the two log greps (:189-191, :202-206): `experts_demoted`, `units_returned` and the
-`free X -> Y` figures this round added (:2247-2250, ik2_vmm.hpp:33-36) are the batch-6 bar in the report's own
-words but nothing parses them, so PASS/FAIL stays quiet about a give-way that returned nothing.
-
-## The batch 6's eight steps - verified in place
-1. `f94db338c`: every err carries the driver's code - HIP `err_str` (ik2_vmm.hpp:347) on
-   AddressReserve/Create/Map/SetAccess (:453-454, :474-476, :482-483, :493-494), the CUresult on CUDA's reserve /
-   map / SetAccess (:191-192, :233-234, :249-250); no zero-size grant (both SetAccess calls sit behind a
-   this-call-mapped test, :246/:490). No behaviour change.
-2. `300474b59`: HIP one allocation per unit - `unit` at :379, `cap` :380, the fresh-range alignment-0 retry at
-   :395-409 (only while `from == 0`, so the base no kernel or graph holds never moves once anything is mapped),
-   `map_units` :464-509 (create/map/release a unit, ONE `SetAccess` over the span, its own units back one by
-   one), `shrink` :416-437 (target rounded UP, whole units top down, stops at the first refusal with `mapped` on
-   a unit line and the code out), `close` :438-446. Matches the spec and QFN's shape.
-3. `c43fd3b6f`: CUDA takes the unit shape (:187-188, :204-264, :271-300) - present as specified, and the source of
-   FIX-FIRST 1: the shape is right, the mid-unit bookkeeping is not.
-4. `77af267c9`: callers pass the unit - K/V `open(dev, cap, g_kv_chunk_b)` (ik2_main.cu:9119-9120), pools
-   `open(..., 64 MiB)` + one `commit(cap)` and no step loop (:1130-1131), `take_plan` on `P.resv.unit` (:2174) with
-   the same rounding figure as the shrink below (:2239), so `plan.freed` is what the tail unmap returns; the load
-   line :9215-9219 and `pools_vmm=`/`units_returned=` on `KVVRAM` (:10967-10975). The 3-arg overloads are gone and
-   nothing still calls them.
-5. `ca41ec719`: both load loops name every pool's outcome with `verr` and mark only that pool (:1361-1372 packed,
-   :1535-1546 init); `pools_vmm` stays true for the rest, and `kv_take`'s guard is "some pool has `resv.base`"
-   (:2139-2145) with the per-pool skip (:2164) now reachable.
-6. `490dc3596`: `terr` printed at both take sites (:627, :643); the post-refusal ask is
-   `max(short_of(), need_b + floor_b)` unconditionally (:636-639) - the 39108 case now asks; the per-pool
-   `pool %zu gave ... free %.2f -> %.2f GiB` line with `mem_info` around the unmap (:2247-2250) and the grow's
-   `after the tier gave %.2f GiB` close (:678-686, via the new `gave_b`).
-7. Verified, nothing to change: the all-streams sync at `kv_take`'s top (:2147-2151) and the per-pool `g_s` wait
-   (:2231) still precede every `shrink` (:2239); the tables are rewritten after the moves, synchronously, before
-   `kv_take` returns (:2264-2277); the floor is `max(P.n_load / 4, 1)` from the load-time count (:2175, `n_load`
-   set on both init paths at :1355/:1531); `kv_grow`'s zeroing still starts at each range's own pre-commit
-   `mapped` (:595-597, :672-674) and its `used` advance (:677) follows a commit that landed; the give-back's
-   repair stays idempotent and its recount the floored min (:2080-2092) - all true on HIP's unit-aligned moves,
-   which is exactly why FIX-FIRST 1 is CUDA-only.
-8. `35a46888d`: the tests take the unit (tests/ik2_plan_test.cpp:181-206 - 30 MiB behind one unit, 66 MiB needs
-   two, pool 0 exactly 72 units, one slot out frees nothing and pays at 22, 406 slots pay 1216 MiB not 1200, the
-   floor walk frees 54 of 72 with the kept 1152 MiB whole) and the round-3 NIT is closed: `!parallel` is pinned
-   again (:66-68, and it fails if the clause at ik2_plan.hpp:40-44 goes).
-
-## Verified - manager's checks and the standing items
-1. No unmap while a kernel can read: `kv_give_back` waits every `D.s`, every `D.cs` and `g_kv_cs`
-   (ik2_main.cu:2048-2052) before its unmap walk (:2072-2079) and only maps afterwards; `kv_take` waits every
-   stream up front (:2147-2151) and its own queued compaction copies on `g_s` (:2231) before that pool's
-   `shrink` (:2239), with the final wait standing (:2277); the compaction's sources are the slots the shrink
-   unmaps, so the mm3 `ctx_take` order (copies, wait, unmap) is what ships; the graphs launch on `g_s`
-   (:4691, :5287, :5686, :6536), which is what those waits cover. No new unmap site in the range. FIX-FIRST 1 is
-   not a missing wait - it is CUDA `shrink` unmap-ping the wrong unit, i.e. the same rule from the index side.
-   Nothing here runs on a token's path: `kv_grow`'s sites are the request top (:10647, :10859, :11477), the kept
-   conversation's rows (:7652, before the trial's loop), the CLI (:12007) and the window warm-up (:12124);
-   `kv_give_back` runs at the four between-requests sites (:10904, :11573, :11764, :11986).
-2. HIP equivalents for every VMM call: attribute + granularity (x2), AddressReserve/AddressFree, Create/Release,
-   Map/Unmap, SetAccess, each in both branches (CUDA :38-307, HIP :309-510) plus the no-API fallback with the
-   same signatures (:512-533, `units_returned` outside the `#if` at :33-36 so every build prints the field);
-   `cuMem`/`hipMem` appear in ik2_main.cu only in comments; the configure gate (CMakeLists.txt:1015-1053)
-   unchanged.
-3. Locks / threads / stdout: none of this takes a lock (the only mutexes are the stdin queue :10986-11007 /
-   :11281 - released before a request runs - the expert-pin loader :10032 and a registration queue :9423); no
-   nested or repeated acquire anywhere in the range; every new witness is `stderr` (single `fprintf` per line)
-   and the only `stdout` additions are the two `NOTE` lines under the caller's `serve_maya` gate with `fflush`
-   (:2112-2118, :2299-2304), so one thread's line stays one line.
-4. Feature OFF: `kv_grow` / `kv_give_back` / `kv_take` return on `!g_kv_vmm` (:583, :2039, :2134), the pool loops'
-   new branches sit inside `if (pools_vmm)` (:1361, :1535), and `load mem`'s extra, the `unit` line and `KVVRAM`
-   are gated on `g_kv_vmm && !g_kvvma.empty()` (:9206, :9215, :10966) - a non-elastic load prints and allocates
-   exactly what it printed before this range, and `pool_vmm_open`'s signature change touches no other caller.
-5. Generated file: `serve/qfn_engine.py` and everything under `engines/qfn/` appear in no commit of
-   37c7523ca..HEAD (`git log --` over the range: empty) - no Python changed, so `extract_qfn_engine.py` had
-   nothing to regenerate; `ik2_vmm.hpp` is hand-written source, not generated.
-6. Tests really exercise it: the plan's module pins the arithmetic the new code works in (the 64 MiB unit, the
-   straddling unit counting nothing, the floor's whole-unit tail, the victim order, the a4 high-water and free
-   list) and the restored gate case; what no host test can reach is the driver shape itself, which the CUDA
-   header build and both HIP stub branches cover.
-7. Paths and secrets: nothing added names a path outside the repo (the only absolute-looking strings are the
-   `ref/card-*` log names in reports and comments); no key, token or host string anywhere in the diff; the new
-   build dirs and stubs are under `scratch/`.
+1. No unmap while a kernel can read: no unmap site changed; `kv_give_back` still waits every `D.s`, `D.cs`,
+   `g_kv_cs` before its walk (:2048-2052), `kv_take` still waits all streams up front (:2147-2151) and its own
+   queued `copy_span` launches per pool (:2237) before each `shrink` (:2245) - the new kernel launches sit INSIDE
+   that covered window. Nothing on a token's path: `copy_span` is called only from `kv_take`, which only
+   `kv_grow` runs, host-side between passes. FIX-FIRST 1 is not a missing wait - it is the copy ENGINE, the same
+   rule from the classification side.
+2. HIP equivalents for every VMM call: no new VMM call this round; both HIP branches still compile against the
+   stub with the unit shape instantiated; `copy_span` is plain CUDA/HIP common code (the file's own `uint4` and
+   `<<<>>>` idioms, nothing hipify needs to rewrite).
+3. Locks / threads / stdout: none taken anywhere in the new code; the only new prints are single-`fprintf`
+   stderr lines (the rollback refusal at :282, in the same style as the existing ones); zero new stdout.
+4. Feature OFF: unchanged - `copy_span` is unreachable except via `kv_take` (`!g_kv_vmm` returns at :2134), the
+   `ik2_vmm.hpp` changes sit in the header's gated branches, and no OFF-path print or allocation moved.
+5. Generated file: `git log --oneline 37c7523..HEAD -- engines serve/qfn_engine.py tools/saguaro` is empty - no
+   Python changed, nothing for `extract_qfn_engine.py` to regenerate.
+6. Tests really exercise it: `tests/` and `tools/card_tests/` are byte-identical since round 4
+   (`git diff --stat` over them, this range, is empty), so the round-4 ruling stands - the unit arithmetic, the
+   high-water and the free list are pinned by the 101 checks; the driver shape and the copy engine have no host
+   test and are covered by the CUDA build and the stub branches.
+7. Paths and secrets: nothing new in code names a path outside the repo; the only absolute strings this round
+   are the card-host log name in `CARD-RESULT-batch8.md:15` and the build recipe quoted in `FIX-REPORT.md`, the
+   same class as the earlier `ref/card-*` notes; no key, token or host string in the diff.
 
 ## Ran (the plan's modules, one at a time; no GPU, no server)
-- `g++ -std=c++17 -Wall -Wextra -O1 -o scratch/ik2_plan_test_rv4 tests/ik2_plan_test.cpp` -> `ik2_plan_test: ok`,
-  exit 0 (all 101 checks, the step-8 unit figures and the `!parallel` case included).
-- Fresh `scratch/build-ik2-elastic-3k` (CUDA 13.1.115, `sm_75`, Release, `-DMAYA_ENABLE_CUDA=ON`),
-  `cmake --build ... --target saguaro-ik2 -j 8` -> exit 0, `saguaro-ik2` linked, only the three standing warnings
-  (`ik2::k::kFaRawQ4`, `Shards::num`, `g_apu`); logs `scratch/build3k-configure.log`, `scratch/build3k.log`.
-- `g++ -std=c++17 -Wall -Wextra -fsyntax-only -I scratch/tx/stub` on `scratch/review_hip_vmm.cpp`
-  (`SAGUARO_IK2_HIP_VMM`, the unit shape's `open`/`commit`/`shrink`/`close` instantiated) and
-  `scratch/review_hip_novmm.cpp` (the no-API branch) -> both clean, exit 0.
+- `g++ -std=c++17 -Wall -Wextra -O1 -o scratch/ik2_plan_test_rv5 tests/ik2_plan_test.cpp` -> `ik2_plan_test: ok`,
+  exit 0 (the 101 checks, incl. the 64 MiB-unit figures and the `!parallel` case).
+- Fresh `scratch/build-ik2-elastic-3m` (CUDA 13.1.115, `sm_75`, Release, `-DMAYA_ENABLE_CUDA=ON`,
+  `CMAKE_CUDA_COMPILER` pinned - nvcc not on PATH here), `cmake --build ... --target saguaro-ik2 -j 8` -> exit
+  0, linked, only the three standing warnings (`kFaRawQ4`, `Shards::num`, `g_apu`); no warning touches
+  `copy_span`. Logs `scratch/build3m-configure.log`, `scratch/build3m.log`.
+- CUDA header: `g++ -std=c++20 -Wall -Wextra -fsyntax-only -I. -I/usr/local/cuda-13.1/include
+  scratch/tx/vmm_tx.cpp` -> clean. HIP branches: `g++ -std=c++20 -Wall -Wextra -fsyntax-only -I.
+  -Iscratch/tx/stub` on `scratch/review_hip_vmm5.cpp` (the `SAGUARO_IK2_HIP_VMM` unit shape, the 4-arg
+  `open(d, bytes, unit, err)` step 4 made the round-4-era `scratch/tx/vmm_hip*.cpp` checkers obsolete) and
+  `scratch/review_hip_novmm5.cpp` (the no-API branch) -> both clean.
 
-## For the next card row (after the CUDA fix)
-Unchanged from the report's expectations: the pools report `expert pool N on VMM: ... (reclaimable)` (or name
-`verr` for that pool alone), `pool N gave ... free X -> Y GiB` with Y > X, `the expert tier gave way: ... (asked
-...)`, `grew to N chunks ... after the tier gave ... GiB`, and `experts_demoted > 0` / `units_returned > 0` at the
-next `READY`; the 60K read at 262144 answers `alpha`. If anything still refuses, the line carries the hip code -
-and after FIX-FIRST 1, on NVIDIA a refusal must never move `mapped` off a unit line, so a CUDA give-back that
-partly fails should show `still > bytes` plus a `remap_fail`/refusal line and stay up.
+## For the next card row
+The batch-8 bar unchanged (the 60K read answers `alpha`, `experts_demoted > 0`, free rises, the per-pool
+`free X -> Y` line prints) - plus two things this round names: (a) after the grow answers, send ONE prompt that
+does NOT continue the current conversation: on the fix, the park's `set aside` note completes; unfixed, the row
+SIGSEGVs in `full_rows` exactly as batch 8 did in `kv_take` - the row cannot see FIX-FIRST 1 without the switch;
+(b) watch the grow's own zeroing: it is the first line of evidence that a runtime memset over a range lands
+(INFO 1). And a CUDA give-back that partly fails must still show `still > bytes` plus its refusal line, never a
+wrong unit unmapped.
