@@ -135,6 +135,12 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
 - **VRAM reserve held for the whole run (#1026):** with `--reserve-gb` given, what a start and its requests allocate
   after the plan is measured and kept free beside the reserve from the next start on (the pack's `vram-late.txt`);
   `SAGUARO_HY4_LATE_MB=<MiB>` fixes the figure (`0`: the reserve alone), `SAGUARO_HY4_LATE_FILE` names another file.
+- **Elastic K/V (G3): context not in use costs nothing.** The KV-streaming rows in pinned RAM register a granule
+  (one `HY4_KV_HOST_STEP` step of positions, 32768 by default) only when a conversation writes into it - a start
+  pins 0 MiB, and its INFO line says so ("the rows' pin grows with use ... up to X GB"); the whole-context rows in
+  VRAM are one reservation backed by doubling regions as the conversation reaches those positions. Both are on;
+  `HY4_KV_HOST_ELASTIC=0` / `HY4_KV_VRAM_ELASTIC=0` pin / allocate the whole context as before. The rows, the
+  kernels and the answers are the same either way.
 - **Hand-offs between GPUs (layer split, #1100):** a peer copy only where it is offered, the IOMMU does not translate
   and a test copy arrives right, else through pinned host memory (`HY4_HOST_STAGE=1` always, `HY4_STAGE_MB` its
   pieces). Tensor parallel turns no peer access on.
