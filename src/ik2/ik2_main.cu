@@ -1091,6 +1091,9 @@ struct ExpertCache {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
         int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
+        int n_load = 0;                 // (b4, merge review 11-29 MEDIUM: the slot count at the load - kv_take's
+                                        //  keep floor comes from this, not from the shrinking n_slots, so one
+                                        //  kv_take call can never demote past the documented quarter)
         uint8_t* data = nullptr;
         // (the card row 11-29, b4: on an elastic VMM start the pool's VRAM stands on an ik2::vmm::Range - the
         //  same flat bytes (data = the range's, so the kernels' and the tables' addressing never moves), but its
@@ -1298,6 +1301,7 @@ struct ExpertCache {
         for (int l = 0; l < n_layers; ++l) layer_pool[l] = xpool[(size_t) l * E];
         for (auto& P : pools) {
             P.prob_cap = std::max(1, P.n_slots / 5);
+            P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
             if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc)
                 std::string verr;
                 int pd = 0;
@@ -1462,6 +1466,7 @@ struct ExpertCache {
         for (size_t p = 0; p < pools.size(); ++p) {
             Pool& P = pools[p];
             P.prob_cap = std::max(1, P.n_slots / 5);
+            P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
             if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc)
                 std::string verr;
                 int pd = 0;
@@ -2039,16 +2044,19 @@ bool kv_take(Model& M, size_t bytes, std::string& err) {
     CU(cudaSetDevice(0));
     size_t freed = 0;
     int n_taken = 0;
-    bool progress = true;
+    bool progress = true, refused = false;
     std::string hterr;
-    while (freed < bytes && progress && hterr.empty()) {
+    while (freed < bytes && progress && hterr.empty() && !refused) {
         progress = false;
         for (auto& P : EC.pools) {
             if (freed >= bytes || !hterr.empty()) break;
             if (P.resv.base == 0) continue;   // (a plain cudaMalloc pool: nothing here can unmap it)
+            // (the merge review 11-29's MEDIUM: the floor is the load-time quarter, not n_slots / 4 - n_slots
+            //  steps down with every pass, so a recomputed floor slid geometrically toward zero and one kv_take
+            //  call demoted past the documented quarter (the demotion is one-way: there is no reload path))
             const ik2plan::TakePlan plan = ik2plan::take_plan(
                 P.freq, P.used, P.owner, P.sseq, g_seq_done, P.slot_bytes, P.resv.gran, bytes - freed,
-                std::max(P.n_slots / 4, 1));
+                std::max(P.n_load / 4, 1));
             if (plan.slots.empty()) continue;
             const int n0 = P.n_slots, n1 = n0 - (int) plan.slots.size();
             // 1. the victims to pinned host RAM first, in the slot layout they hold: the table entry later
@@ -2106,12 +2114,21 @@ bool kv_take(Model& M, size_t bytes, std::string& err) {
             //    where the table says, either way) but says so in the log
             const size_t before = P.resv.mapped;
             int code = 0;
-            if (!P.resv.shrink((size_t) n1 * P.slot_bytes, &code))
+            const bool shrunk = P.resv.shrink((size_t) n1 * P.slot_bytes, &code);
+            if (!shrunk) {
+                refused = true;
                 std::fprintf(stderr, "saguaro ik2 kv: the pool's give-back unmap was refused (code %d): the tail "
                                      "stays mapped; %d experts still moved to host RAM\n", code, (int) plan.slots.size());
-            freed += before - P.resv.mapped;
+            }
+            const size_t got = before - P.resv.mapped;
+            freed += got;
             n_taken += (int) plan.slots.size();
-            progress = true;
+            // (the merge review 11-29's MEDIUM: progress must mean VRAM actually returned - progress=true on
+            //  bookkeeping alone re-entered the walk to take another 3/4 of what was left while zero came back,
+            //  one-way, until the whole tier was demoted; the walk stops at a refusal, and the load-time floor
+            //  above caps what any single call can take even when every unmap lands)
+            progress = got > 0;
+            if (!shrunk) break;
         }
     }
     // 6. the tables: survivors at their new slots, demoted ones at their RAM; the device blobs in place (the
@@ -2133,7 +2150,11 @@ bool kv_take(Model& M, size_t bytes, std::string& err) {
     CU(cudaStreamSynchronize(g_s));
     cudaSetDevice(prev_dev);
     if (freed == 0) {
-        err = !hterr.empty() ? hterr : "the expert tier has nothing left to give: every pool is at its floor";
+        // (the merge review 11-29's MEDIUM: the floor sentence must only be said when the floor is what stopped
+        //  the walk - where the driver refused the unmaps, say that, which is what happened)
+        err = !hterr.empty() ? hterr
+              : refused ? "the driver refused the pools' give-back: the expert tier returned no VRAM"
+                        : "the expert tier has nothing left to give: every pool is at its floor";
         return false;
     }
     size_t fr2 = 0, tot2 = 0;
@@ -11307,9 +11328,8 @@ int main(int argc, char** argv) {
                 if (!kv_grow(M, (int) ids.size() + max_new, gerr)) {
                     if (serve_maya) {
                         std::printf("NOTE kv: the context could not grow to this request's %d positions: %s - the "
-                                    "expert tier was asked for the room and is at its keep floor (every pool kept "
-                                    "its share), so the request fails (a shorter prompt or max_tokens, or a "
-                                    "smaller --max-context)\n",
+                                    "expert tier was asked for the room and had none left to give, so the request "
+                                    "fails (a shorter prompt or max_tokens, or a smaller --max-context)\n",
                                     (int) ids.size() + max_new, gerr.c_str());
                         std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
                                     ("the GPU ran out of memory growing the context cache for this request (" + gerr +
