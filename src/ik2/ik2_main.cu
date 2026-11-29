@@ -10274,8 +10274,7 @@ int main(int argc, char** argv) {
             //  prompt is kept", the act loop below), so its line says no word.  serve/server.py reads the word; its
             //  engine_kind=ik2 + solo rule is only the fallback for a binary predating the word.)
             if (g_par > 1) std::printf("READY %d stop multi=%d\n", ctx_s, g_par);
-            else std::printf("READY %d stop%s
-", g_kv_run,
+            else std::printf("READY %d stop%s\n", g_kv_run,
                              (keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread" : "");
         } else {
             std::printf("@READY ctx %d\n", g_kv_run);
