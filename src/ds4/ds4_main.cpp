@@ -31,6 +31,7 @@
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -4457,6 +4458,8 @@ std::string shipped_profile(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     // DS4_READ_HELP: every kernel loaded at CUDA's start - a lazy first launch on a card waits for the card while it
     // spins on a hand-off that waits for the launching thread (two threads in cuLaunchKernel, the read stopped; 11-09)
     if (const char* rh = std::getenv("DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && std::getenv("CUDA_MODULE_LOADING") == nullptr)
