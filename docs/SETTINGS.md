@@ -2031,7 +2031,7 @@ states; other GPU architectures and broader workloads remain unvalidated.
 
 The HIP setup takes ROCm 7 or newer. A distribution's own ROCm 6.x packages (Debian's 6.4 under `/usr`, hipBLAS 2.x) are
 untested and refused unless this is set when the setup or `--check` runs (in the shell, not the config's `"env"`); see
-[AMD_MAYA.md](AMD_SAGUARO.md). With ROCm 7 the setting does nothing.
+[AMD_SAGUARO.md](AMD_SAGUARO.md). With ROCm 7 the setting does nothing.
 
 | Variable | Default | What it does |
 |---|---|---|
