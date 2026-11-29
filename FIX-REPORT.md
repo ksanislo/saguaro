@@ -312,3 +312,146 @@ refusal line, then either the repair working silently or its `remap_fail` witnes
 answering with pages under every counted chunk or failing the request cleanly; never a fault writing counted
 positions. The free-VRAM figures on the give-back's two lines remain the physical witness.
 
+# FIX-REPORT - P125u card batch 6 (mortar, HIP) FAIL (FIX-FIRST) - the give-way runs, and memory leaves whole
+
+The review (`REVIEW-RESULT.md`, the manager's escalated diagnosis of `ref/card-mortar-c6/`): the 262K growth
+read still fails - `hipMemSetAccess failed - the expert tier was asked and had no room left to give`, 3072
+experts resident, `experts_demoted=0`. Root causes A (the give-way never ran: `pool_vmm_open` failed at the
+load, its `verr` dropped, ONE failed pool cleared `pools_vmm` for all, `kv_take`'s `terr` dropped), B (ik2's
+HIP Range committed a multi-chunk `hipMemCreate` + one map + one `SetAccess` per step into one reservation,
+and this ROCm lands only the offset-0 step - QFN's one-allocation-per-unit shape grows fine on the same
+card), C (one straddling `hipMemUnmap` is refused whole - code 1 on 16 of 16 give-back buffers: on ROCm one
+mapping IS one allocation), plus the platform-independent trio (dropped `terr`/`verr`; a refused commit asked
+the tier only when `short_of() > 0`, so the 39108 case never asked although 11 GiB sat in the tier; one
+failed pool disabled the whole tier) and the CUDA note (a partial-span give-back frees no VRAM yet counted
+as freed). The fix spec's eight numbered steps, in order, one commit each; `131914fde` records the review
+itself. Verification (the plan's named module alone, no GPU) is at the bottom.
+
+## Step 1 -> `f94db338c`: the driver codes ride every err
+
+Every err the Ranges produce now carries the code the card row was missing: the HIP branch appends `hip` +
+the number + `hipGetErrorString` (`err_str`, `ik2_vmm.hpp:347`) on the `hipMemAddressReserve`,
+`hipMemCreate`, `hipMemMap` and `hipMemSetAccess` failures - the review's B: "the hip error codes are dropped
+(366-367)" is why the c6 row said only "hipMemSetAccess failed"; the CUDA branch appends `(cu N)` - the
+CUresult - on its reserve / map / SetAccess failures (`create` already carried it). No behavior change;
+`shrink` already handed the code up to the give-back / take lines.
+
+## Step 2 -> `300474b59`: the HIP Range is one allocation per unit (QFN's shape)
+
+`ik2_vmm.hpp:356-516`. `size_t unit` set at `open` (`:368`) - the caller's figure rounded up to
+`granule_rounding(dev)`, and `cap = round_up(bytes, unit)`; `std::vector<hipMemGenericAllocationHandle_t> h`
+(one per unit, `0 = unmapped`, `:360`); the reservation asks `granule_rounding(d)` alignment and the FIRST
+commit retries it at 0 - the engine's own `vmm.cpp` shape - where a fresh range's `hipMemSetAccess` says no
+(`commit` `:390-414`, `reserve_span` `:449`): the base pointer no kernel or table has seen can still move
+while nothing is mapped, and once anything is mapped it never does. `commit` maps units `mapped/unit ..
+ceil(bytes/unit)` - `hipMemCreate(unit) -> hipMemMap(base + i*unit, ...) -> hipMemRelease(handle)` a unit,
+then ONE `hipMemSetAccess` over the freshly mapped span; a failure unmaps only this call's units, one by
+one (`map_units` `:464`). `shrink` (`:416`) rounds its target UP to a unit and unmaps whole units top down -
+"on ROCm one mapping = one allocation: memory returns only in whole allocations" - stopping at the first
+refusal with `mapped` honest at a unit line and the code out. `close` (`:438`) unmaps every unit, then
+`hipMemAddressFree`. Refusals print the spec's lines (`:425`, `:495`). A shared
+`ik2::vmm::units_returned()` counter (`:33`) counts landed unit unmaps; the no-VMM fallback carries the
+same signatures.
+
+## Step 3 -> `c43fd3b6f`: the CUDA Range takes the same unit shape
+
+`ik2_vmm.hpp:147-306`. One `cuMemCreate` PER UNIT with the unit's granules mapped inside it at increasing
+offsets (`open` `:159`, `commit` `:204`), so `shrink` (`:271`) stops only at unit boundaries (target rounded
+UP; a straddling unit stays whole) and its granule-by-granule walk returns a unit's physical memory in full
+once its last mapping is gone - the review's CUDA note: a partial-span give-back of a commit-sized
+allocation "frees no VRAM yet freed/got count it" - each landed unit counted into `units_returned`. The
+refusal lines print `CUDA%d unmap refused at unit %zu (cu %d)` / `commit refused at unit %zu:
+cuMemSetAccess` (`:285`, `:251`).
+
+## Step 4 -> `77af267c9`: the callers pass the unit
+
+K / V: `r.k / r.v open(dev, cap, g_kv_chunk_b, ...)` (`ik2_main.cu:9119-9120`) - a chunk IS an allocation
+now. Pools: `pool_vmm_open` (`:1129`) opens with the 64 MiB unit and makes ONE `commit(cap)`, no per-step
+loop (the step shape was what this ROCm refused past offset 0). `kv_take`'s `take_plan` rounds on
+`P.resv.unit`, not `P.resv.gran` (`:2174`) - `plan.freed` counts whole units only, and `shrink` rounds its
+target to the same unit, so the plan's figure is exactly what the tail unmap returns; `P.resv.base == 0`
+pools are skipped as before (now reachable per pool). The load prints `saguaro ik2 kv: %zu buffers, unit
+%zu MiB, %zu units committed each` (`:9218`) and the KVVRAM map line gained `pools_vmm=%d
+units_returned=%zu` (`:10968`). The 3-arg `open` overloads went with their last callers.
+
+## Step 5 -> `ca41ec719`: one failed pool falls back ALONE
+
+Root cause A's tier-wide switch-off is gone. Both load loops (`:1365-1372` packed, `:1538-1545` init) name
+every pool's outcome with the driver's `verr` - `expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB
+(reclaimable)` / `expert pool %zu not reclaimable (%s): plain allocation` - mark ONLY that pool (its
+`resv.base` stays 0, its data comes from `dalloc` as before) and never clear `pools_vmm` for the others;
+`kv_take`'s guard (`:2139-2142`) is "no pool has `resv.base`". The `pools_vmm` declaration's comment and the
+per-pool skip's comment say what changed. `close()` after a failed commit in `pool_vmm_open` really unmaps
+since step 2's shape.
+
+## Step 6 -> `490dc3596`: the tier's no is printed, and a refused commit asks anyway
+
+`kv_grow`: prints `saguaro ik2 kv: the expert tier did not give way: <terr>` the moment either `kv_take`
+call comes back false (`:627`, `:643` - terr used to die in a local string, root cause A's second half),
+and the post-refusal ask is `max(short_of(), need_b + floor_b)` UNCONDITIONALLY (`:637`) - the 39108 case:
+`short_of()` saw enough free, the driver refused anyway and the tier with its 11 GiB was never asked. On
+success after a take that gave: `grew to %d chunks (%d positions) after the tier gave %.2f GiB; free %.2f
+GiB` (`:683`, via `kv_take`'s new `gave_b` out-param, `:567`). `kv_take`: per pool after its shrink -
+`pool %zu gave %d experts, unmapped %zu of %zu units (%.2f GiB), free %.2f -> %.2f GiB` (`:2247`, `mem_info`
+before/after the unmap - free rising is the proof) - and the `expert tier gave way` line prints `asked %.2f
+GiB` (`:2292`).
+
+## Step 7 -> verified, nothing to change
+
+Re-read against the rule, all standing: the all-streams sync at the `kv_take` top (`ik2_main.cu:2147-2151`)
+and the per-pool `g_s` sync (`:2231`) sit before every pool's `shrink`; the tables are rewritten after the
+moves and before anything launches (`:2272-2277`, then `kv_take` returns synchronously); the floor is
+`max(P.n_load / 4, 1)` from the load-time count (`:2175`); `kv_give_back`'s body is untouched and now works
+per unit through the Ranges (its repair `commit(still)` stays idempotent - the CUDA refusal case leaves
+`mapped` mid-unit, `least / g_kv_chunk_b` floors below it, and `roll_back` rounds only UP, so no counted
+chunk ever stands unmapped); `kv_grow`'s memset still starts at each range's own pre-commit `mapped`
+(`was[i]`).
+
+## Step 8 -> `35a46888d`: the tests take the unit, and the gate case comes back
+
+`tests/ik2_plan_test.cpp:179-205` - `pool_mapped` at the 64 MiB unit (30 MiB of slots behind ONE mapped unit
+`:183`, 66 MiB needing two - the straddling unit lands whole `:184`), the 60K-read `take_plan` walk: one
+slot out frees NOTHING - the straddling unit stays mapped, it pays at 22 slots (`:197`); 406 slots pay the
+1.2 GiB read in 19 whole units, 1216 MiB not 1200 (`:200`); the floor walk frees exactly the whole-unit tail,
+54 of 72 units with the kept 1152 MiB whole. And the round-3 NIT: `expect(!elastic_start(..., true, false),
+"not --parallel")` is back at `:65-68` (`de8a5d9bb`'s silent deletion). `ik2_plan.hpp`: the `pool_mapped` /
+`take_plan` comments now say the rounding figure is the pool range's unit.
+
+## Not changed, on purpose
+
+* `kv_give_back` / the repair's shape: untouched (step 7 - they inherit the unit behavior through the
+  Ranges).
+* Round 3's INFO 1 (the repaired span recounting unzeroed): stays as reviewed - unreachable today (DEPTH is
+  CLI-only, the give-back serve-only) and not part of this spec; a grow that could read those rows zeroes
+  from each range's own `mapped` anyway.
+* `engines/qfn/` and `serve/qfn_engine.py`: untouched - nothing to regenerate (`vmm.cpp` was the reference
+  shape, not a target).
+* The alignment-0 retry is gated to the FRESH range (nothing mapped yet): the base pointer kernels and the
+  CUDA graphs hold never moves, which is the whole a2 design. A grow refused on a stale alignment is
+  reported with its code rather than silently re-based.
+
+## Verification (the plan's named modules, one at a time; no GPU, no server)
+
+* `g++ -std=c++17 -Wall -Wextra -O1 -o scratch/ik2_plan_test_batch6 tests/ik2_plan_test.cpp` and ran it
+  alone -> `ik2_plan_test: ok`, exit 0 (the unit arithmetic and the restored `--parallel` case included).
+* Fresh `scratch/build-ik2-elastic-3j` (CUDA 13.1.115, `sm_75`, Release - configured with
+  `-DMAYA_ENABLE_CUDA=ON` and the toolkit's nvcc explicitly, as the 3i dir had it),
+  `cmake --build ... --target saguaro-ik2 -j 8` at HEAD -> exit 0, only the three standing warnings
+  (`kFaRawQ4`, `Shards::num`, `g_apu`); logs `scratch/build3j-configure.log`, `scratch/build3j.log`. Steps
+  4-6 (the ones that touch `ik2_main.cu`) additionally incremental-built `scratch/build-ik2-elastic-3i`
+  before their commit (`build3i-step{4,5,6}.log`, exit 0 each); steps 1-3 rode the header-only checks above,
+  step 8 the test compile.
+* HIP syntax checks (no ROCm here): both branches of `ik2_vmm.hpp` stub-compile clean with `-Wall -Wextra`
+  (`scratch/review_hip_vmm.cpp` with `SAGUARO_IK2_HIP_VMM` - the unit shape's methods instantiated - and
+  `scratch/review_hip_novmm.cpp` without); the CUDA header TU clean against the real toolkit. The stub gained
+  `hipError_t` / `hipGetErrorString` (scratch files only).
+
+## For the next card row
+
+The 60K read at 262144 must now ANSWER: the pools report `expert pool N on VMM: ... (reclaimable)` at the
+load (or name the driver's `verr` if a pool alone falls back), the give-way prints `pool N gave ... free
+X -> Y GiB` with Y > X and `the expert tier gave way: ... (asked ... GiB ...)`, the grow closes with `grew to
+N chunks ... after the tier gave ... GiB`, and `experts_demoted > 0` / `units_returned > 0` on the KVVRAM
+line at the next READY. If a driver still refuses anything, the refusal lines carry the hip code and string
+so the next diagnosis starts from a number, not a sentence.
+
