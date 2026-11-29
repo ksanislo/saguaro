@@ -1,7 +1,7 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
-import {html, useRef, useState} from "./preact.js";
-import {GIB, ago, agoShort, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
+import {html, useState} from "./preact.js";
+import {GIB, ago, agoShort, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, mbps, modelLabel, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {turboBadge} from "./turbo-core.js";
 import {fetchReport, loadNow, reqAll, speculationView, tierShares, waking} from "./server.js";
@@ -82,6 +82,10 @@ function Banners({m}) {
   for (const g of gpus) {
     if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
   }
+  // the GPU card's restart advice (memory the expert pool could have at the next start) lives here (PROPOSAL
+  // change 5: notes and advice go to the tooltip or Banners - this is the slot for it), not under the rows
+  const adv = gpuAdvice(m.engine || {}, m.gpu_map);
+  if (adv) out.push(["info", adv]);
   if (!out.length) return null;
   return html`<div class="banners">${out.map(([k, t]) => html`<div class=${`callout callout--${k}`} role=${k === "danger" ? "alert" : "status"}>
     <${Icon} name=${k === "info" ? "info" : k === "danger" ? "error" : "warning"} sm/><span>${t}</span></div>`)}</div>`;
@@ -533,9 +537,15 @@ function Tiers({t, eng}) {
 }
 
 // ------------------------------------------------------------------ what fills the GPUs (/metrics gpu_map)
-// a row a GPU, its bar the whole card; with several, the parts' colours once above the rows with their GB over all of
-// them, each row's load, power, temperature and PCIe link under its bar, and a row opened (a click) shows its parts with a
-// sentence each - one GPU: its row, opened (the hardware cards have its readings).  No VRAM lines: NVML's memory, from five
+// One table-like grid (PROPOSAL change 5): a single header row of uppercase labels, and rows carrying nothing but
+// numbers - GPU id over its layers | the memory bar | used GB | load | power | temperature | PCIe in - with fixed
+// tracks (css .gtab), so no live value moves a column. A totals row ("All") carries what the System cards' GPU tiles
+// used to. The card model is said once in the sub ("4 × Tesla T4 · PCIe Gen3 x16"), because all cards usually are the
+// same: a row shows its own name only when the cards differ. The split's age and the pool-lending note live in
+// tooltips (the note on the hatched segment), the restart advice in a Banner; opening a row still shows gpuDetail,
+// where the descriptive sentences belong. A reading the card does not have - Apple's unified memory without PCIe,
+// power or temperature; AMD or Pascal cards read from other sources, and any of them missing one (ADDENDUM 8) - is a
+// "–" in the same fixed slot: the row keeps its geometry.  No VRAM lines: NVML's memory, from five GPUs
 const GPU_PARTS = [
   {key: "weights", label: "Model weights"}, {key: "kv", label: "KV cache"}, {key: "act", label: "Activations"},
   {key: "prompt", label: "Prompt buffers"}, {key: "tp", label: "Tensor parallel"},
@@ -554,12 +564,57 @@ const gpuAge = (g) => (g.split_age == null ? "" : g.split_age < 90 ? `split as o
 const gpuGb = (b) => `${gb(b, b < GIB ? 2 : 1)} GB`;
 const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
   : `GPUs ${gs.slice(0, -1).map((g) => g.index ?? g.dev).join(", ")} and ${gs[gs.length - 1].index ?? gs[gs.length - 1].dev}`;
-// the layers a GPU holds: [first, last] as every engine's VRAM line says
+// the layers a GPU holds, in the row's narrow slot the way the table shows it ("L 0–10", "L 3")
 const dsparkEngine = (eng) => eng.engine_kind === "ds4" || eng.engine_kind === "mm3";
-function gpuLayers(g, eng) {
+function gpuLayers(g) {
   if (!g.layers) return "";
   const [a, last] = g.layers;                       // (every engine reports first-last inclusive)
-  return a < 0 || last < a ? "" : last > a ? `layers ${a}–${last}` : `layer ${a}`;
+  return a < 0 || last < a ? "" : last > a ? `L ${a}–${last}` : `L ${a}`;
+}
+// the cards as the table's sub and the header's model line name them: one clean model said N times
+// ("4 × Tesla T4"), every model once when the cards differ ("Apple M4 + RX 9070 XT"), "" when nothing says one.
+// Pure: a page-logic test can run it.
+export function gpuModelsLine(m) {
+  const map = (m && m.gpu_map) || [];
+  let names = map.map((g) => gpuName(g)).filter(Boolean);
+  if (!names.length) names = String(((m || {}).hardware_static || {}).gpu_name || "").split(" + ")
+    .map((s) => gpuName({name: s})).filter(Boolean);
+  if (!names.length) return "";
+  const uniq = [...new Set(names)];
+  return uniq.length === 1 ? (names.length > 1 ? `${names.length} × ${uniq[0]}` : uniq[0]) : names.join(" + ");
+}
+// the PCIe link, said once when every card has one ("PCIe Gen3 x16"; every card's own stays in its cell's
+// tooltip); cards without a PCIe at all - Apple's unified memory - leave the segment out (ADDENDUM 8)
+function gpuLinkLine(m, reads) {
+  const rs = (reads && reads.length ? reads : ((m || {}).hardware || {}).gpus) || [];
+  const links = rs.map((g) => (g.pcie_gen_max || g.pcie_gen)
+    ? `Gen${g.pcie_gen_max || g.pcie_gen}${g.pcie_width ? ` x${g.pcie_width}` : ""}` : null);
+  if (!rs.length || links.some((l) => l == null)) return "";
+  return `PCIe ${[...new Set(links)].join(" + ")}`;
+}
+// the memory the expert pool could have at the next start (the advice the GPU card's note used to print):
+// another program's hold, or a card's free memory, worth N more experts after a restart. "" when the pool is
+// already complete, there is no engine split to grow, or nothing is held back.  Pure: a page-logic test can run it.
+export function gpuAdvice(eng = {}, map) {
+  if (!map || !map.length) return "";
+  if (eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts) return "";
+  const one = map.length === 1;
+  const more = (g, b) => (g.slots && (g.parts || {}).pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
+  const where = (gs) => (one ? "this GPU" : gpuList(gs));
+  const pools = (gs) => (one ? "the expert pool" : gs.length > 1 ? "their expert pools" : "its expert pool");
+  // A dedicated helper (or drafter-only device) has no primary pool to grow on restart.
+  const hasPrimaryPool = (g) => g.slots > 0 && (g.parts || {}).pool > 0;
+  const others = map.filter((g) => hasPrimaryPool(g) && (g.parts.other || 0) >= 0.5 * GIB);
+  if (others.length) {
+    const b = others.reduce((a, g) => a + g.parts.other, 0), n = others.reduce((a, g) => a + more(g, g.parts.other), 0);
+    return `Other programs hold ${gb(b)} GB on ${where(others)}: with them closed, a restart gives ${pools(others)} about ${fmt(n)} more experts.`;
+  }
+  const frees = map.filter((g) => hasPrimaryPool(g) && !g.vision_lent && (g.free || 0) >= 2 * GIB);
+  if (frees.length) {
+    const b = frees.reduce((a, g) => a + g.free, 0), n = frees.reduce((a, g) => a + more(g, g.free - GIB), 0);
+    return `${gb(b)} GB of ${where(frees)} are free: a restart gives ${pools(frees)} about ${fmt(n)} more experts.`;
+  }
+  return "";
 }
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
@@ -569,17 +624,8 @@ function gpuSegs(g, eng) {
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
-// a GPU's NVML readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and PCIe link
-function GpuStats({r}) {
-  if (!r) return null;
-  const gen = r.pcie_gen_max || r.pcie_gen, mb = r.pcie_rx_mb;
-  const heat = r.temp >= 87 ? "is-hot" : r.temp >= 80 ? "is-warm" : "";
-  return html`<span class="gpustat num">
-    ${r.util != null ? html`<span><b>${fmt(r.util)}%</b> load</span>` : null}
-    ${r.power != null ? html`<span><b>${fmt(r.power)}</b>${r.power_limit ? ` / ${fmt(r.power_limit)}` : ""} W</span>` : null}
-    ${r.temp != null ? html`<span class=${heat}><b>${fmt(r.temp)}</b> °C</span>` : null}
-    ${gen ? html`<span>PCIe <b>Gen${gen}</b>${r.pcie_width ? ` x${r.pcie_width}` : ""}${mb == null ? "" : ` · ${rate(mb)}`}</span>` : null}</span>`;
-}
+// the temperature colour - the only value in the table that carries a status colour (PROPOSAL 2.7)
+const heat = (t) => (t >= 87 ? "is-hot" : t >= 80 ? "is-warm" : "");
 function gpuDetail(g, segs, m) {
   const eng = m.engine || {}, live = m.live || {}, last = (m.requests || [])[0];
   const ctx = g.ctx || eng.max_context || 0;
@@ -607,10 +653,9 @@ function gpuDetail(g, segs, m) {
 }
 function GpuMap({m}) {
   const [open, setOpen] = useState(store.get("gpu-open", null));   // the row opened (several GPUs), remembered here
-  const [focus, setFocus] = useState(null), [tip, setTip] = useState(null);
-  const card = useRef(null);
+  const [focus, setFocus] = useState(null);                        // the legend part a pointer is over (bars dim round it)
   let map = m.gpu_map;
-  const reads = (m.hardware || {}).gpus || [];
+  const hw = m.hardware || {}, reads = hw.gpus || [];
   const plain = !map || !map.length;   // (no VRAM lines: NVML's memory in use, from five GPUs)
   if (plain && reads.length >= GPU_PLAIN_FROM) {
     const names = ((m.hardware_static || {}).gpu_name || "").split(" + ");
@@ -620,7 +665,8 @@ function GpuMap({m}) {
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
-  const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
+  const differ = new Set(map.map((g) => gpuName(g))).size > 1;     // (the row carries its name only when the cards differ)
+  const rows = map.map((g) => ({g, key: gpuKey(g), read: byIndex[String(g.index)],
                                 segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng)}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
@@ -629,68 +675,77 @@ function GpuMap({m}) {
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
   for (const r of rows) for (const s of r.segs) { tot[s.key] = (tot[s.key] || 0) + s.bytes; label[s.key] = s.label; }
-  // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's
-  const vis = map.find((g) => g.vision_lent);
-  const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
-  const now = vis ? `The vision encoder has ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool while it encodes.`
-            : lentNow ? `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).` : "";
-  // advice: memory the expert pool could have at the next start
-  const complete = eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts;
-  const more = (g, b) => (g.slots && g.parts.pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
-  const where = (gs) => (one ? "this GPU" : gpuList(gs));
-  const pools = (gs) => (one ? "the expert pool" : gs.length > 1 ? "their expert pools" : "its expert pool");
-  // A dedicated helper (or drafter-only device) has no primary pool to grow on restart.
-  const hasPrimaryPool = (g) => g.slots > 0 && (g.parts.pool || 0) > 0;
-  const others = complete || plain ? [] : map.filter((g) => hasPrimaryPool(g) && (g.parts.other || 0) >= 0.5 * GIB);
-  const frees = complete || plain ? [] : map.filter((g) => hasPrimaryPool(g) && !g.vision_lent && (g.free || 0) >= 2 * GIB);
-  let advice = "";
-  if (others.length) {
-    const b = others.reduce((a, g) => a + g.parts.other, 0), n = others.reduce((a, g) => a + more(g, g.parts.other), 0);
-    advice = `Other programs hold ${gb(b)} GB on ${where(others)}: with them closed, a restart gives ${pools(others)} about ${fmt(n)} more experts.`;
-  } else if (frees.length) {
-    const b = frees.reduce((a, g) => a + g.free, 0), n = frees.reduce((a, g) => a + more(g, g.free - GIB), 0);
-    advice = `${gb(b)} GB of ${where(frees)} are free: a restart gives ${pools(frees)} about ${fmt(n)} more experts.`;
-  }
-  const pick = (k) => { const v = open === k ? null : k; setOpen(v); store.set("gpu-open", v); };
-  const move = (e, r) => {
-    const seg = e.target.closest(".gpubar__seg");
-    const s = seg && r.segs.find((x) => x.key === seg.dataset.k);
-    setFocus(s && s.key !== "free" ? s.key : null);
-    if (!s) { setTip(null); return; }
-    const c = card.current.getBoundingClientRect(), bar = seg.parentElement.getBoundingClientRect();
-    setTip({x: Math.min(Math.max(e.clientX - c.left, 130), c.width - 130), y: bar.top - c.top,
-            text: `${rows.length > 1 ? `${gpuLabel(r.g)} · ` : ""}${s.label} · ${gpuGb(s.bytes)} · ${fmt((100 * s.bytes) / (r.g.total || 1), 1)}% of the card`});
+  // the "All" row: what the System cards' GPU tiles used to carry - the server's own aggregates (its gpu_* readings
+  // are the total, the mean of the loads, the hottest temperature), else the same over the per-card readings
+  const agg = (k, how) => {
+    const v = reads.map((r) => r[k]).filter((x) => x != null);
+    if (!v.length) return null;
+    return how === "avg" ? v.reduce((a, b) => a + b, 0) / v.length
+         : how === "max" ? Math.max(...v) : v.reduce((a, b) => a + b, 0);
   };
-  return html`<section ref=${card} class=${`card gpumap${one ? " is-one" : ""}`} aria-label=${plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs"}>
-    <div class="card__head"><span class="card__title">${plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs"}</span>
-      <span class="card__sub">${[one ? "" : `${map.length} GPUs`, `${gb(used)} of ${gb(total, 0)} GB in use`,
+  const all = {
+    util: hw.gpu_util != null ? hw.gpu_util : agg("util", "avg"),
+    power: hw.gpu_power != null ? hw.gpu_power : agg("power", "sum"),
+    plim: hw.gpu_power_limit != null ? hw.gpu_power_limit : agg("power_limit", "sum"),
+    temp: hw.gpu_temp != null ? hw.gpu_temp : agg("temp", "max"),
+    rx: hw.gpu_pcie_rx_mb != null ? hw.gpu_pcie_rx_mb : agg("pcie_rx_mb", "sum"),
+  };
+  const pick = (k) => { const v = open === k ? null : k; setOpen(v); store.set("gpu-open", v); };
+  // a metered cell (Load, Power): the number and unit over a 44px mini meter, which says what the old
+  // "load"/"W" words said; a reading the card does not have is a "–" with the meter empty, same slot (ADDENDUM 8)
+  const metered = (v, unit, frac, title) => html`<span class="r"><span class="cellm" title=${title}>
+    <span>${v == null ? "–" : v}</span>${v == null ? null : html`<span class="u">${unit}</span>`}
+    <span class="mini"><i style=${`width:${Math.max(0, Math.min(100, (frac || 0) * 100))}%`}></i></span></span></span>`;
+  const cell = (v, unit, title) => html`<span class="r" title=${title}>${v == null ? html`<span class="muted">–</span>` : html`<span>${v}</span><span class="u">${unit}</span>`}</span>`;
+  return html`<section class="card gpumap" aria-label=${one ? "What fills the GPU" : "GPUs"}>
+    <div class="card__head"><span class="card__title">${one ? "What fills the GPU" : "GPUs"}</span>
+      <span class="card__sub">${[gpuModelsLine(m), gpuLinkLine(m, reads),
                                  map.some((g) => g.measured === "start") ? "as measured at the start" : ""].filter(Boolean).join(" · ")}</span></div>
     ${one || plain ? null : html`<div class="legend legend--sm" onPointerLeave=${() => setFocus(null)}>
       ${GPU_PARTS.map((d) => d.key).concat(["free"]).filter((k) => tot[k] > 0).map((k) => html`
         <span class="legend__item" onPointerOver=${() => setFocus(k === "free" ? null : k)}>
           <i class=${`sw${k === "free" ? " sw--free" : ""}`} style=${`--gm-c:var(--gm-${k})`}></i>${label[k]} <b class="num">${gpuGb(tot[k])}</b></span>`)}</div>`}
-    <div class="gpurows" data-focus=${focus || undefined} onPointerLeave=${() => { setFocus(null); setTip(null); }}>
+    <div class="gtab" data-focus=${focus || undefined} onPointerLeave=${() => setFocus(null)}>
+      <div class="ghead">${["GPU", "Memory", "Used GB", "Load", "Power", "Temp", "PCIe in"].map((x) => html`<span class="lbl">${x}</span>`)}</div>
       ${rows.map((r) => {
-        const g = r.g, p = g.parts || {}, o = isOpen(r);
-        const lent = reading && !g.vision_lent && g.borrow > 0 && p.pool > 0 ? Math.min(100, (100 * g.borrow) / p.pool) : 0;
-        const line = html`
-          <span class="gpurow__name" title=${gpuAge(g)}><b>${gpuLabel(g)}</b><span>${[gpuName(g), gpuLayers(g, eng), gpuAge(g)].filter(Boolean).join(" · ")}</span></span>
-          <span class="gpurow__track"><span class="gpubar" role="img" onPointerMove=${(e) => move(e, r)}
-              aria-label=${`${gpuLabel(g)}: ` + r.segs.map((s) => `${s.label} ${gpuGb(s.bytes)}`).join(", ") + (gpuAge(g) ? `, ${gpuAge(g)}` : "")}>
-              ${r.segs.map((s) => html`<span class="gpubar__seg" data-k=${s.key} style=${`--gm-c:var(--gm-${s.key});flex-grow:${s.bytes / (g.total || 1)}`}>
-                ${s.key === "pool" ? html`<i class="gpubar__lent" style=${`width:${lent}%`}></i>` : null}</span>`)}</span>
-            ${one ? null : html`<${GpuStats} r=${r.read}/>`}</span>
-          <span class="gpurow__used num"><b>${gb(Math.max(0, g.total - (g.free || 0)))}</b><span> / ${gb(g.total, 0)} GB</span>
-            ${fold ? html`<${Icon} name="chevron" sm cls=${o ? "chev" : "chev is-closed"}/>` : null}</span>`;
-        return html`<div class=${`gpurow${o ? " is-open" : ""}`} key=${r.key}>
-          ${fold ? html`<button type="button" class="gpurow__line" aria-expanded=${String(o)} onClick=${() => pick(r.key)}>${line}</button>`
-                 : html`<div class="gpurow__line">${line}</div>`}
+        const g = r.g, rd = r.read || {}, p = g.parts || {}, o = isOpen(r);
+        // what this card is doing right now: a prompt borrows the pool's tail; the vision encoder borrows the pool itself
+        const lentB = reading && !g.vision_lent && g.borrow > 0 && p.pool > 0 ? Math.min(g.borrow, p.pool) : 0;
+        const lent = lentB && p.pool ? Math.min(100, (100 * lentB) / p.pool) : 0;
+        const segTitle = (s) => s.key === "pool" && g.vision_lent
+          ? `The vision encoder has ${gb(p.vision || g.lendable)} GB of it while it encodes`
+          : s.key === "pool" && lentB ? `Reading a prompt: the pool lends it up to ${gb(lentB)} GB (hatched)`
+          : `${s.label} · ${gpuGb(s.bytes)}`;
+        const id2 = [differ ? gpuName(g) : "", gpuLayers(g)].filter(Boolean).join(" · ");
+        const rtitle = [gpuAge(g) || (g.measured === "start" ? "split as measured at the start" : ""),
+                        fold ? "open to see what fills it" : ""].filter(Boolean).join(" · ");
+        const cells = html`
+          <span class="grow__id"><b>${gpuLabel(g)}</b><span class="dim">${id2}</span></span>
+          <span class="gbar" role="img" aria-label=${`${gpuLabel(g)}: ` + r.segs.map((s) => `${s.label} ${gpuGb(s.bytes)}`).join(", ") + (gpuAge(g) ? `, ${gpuAge(g)}` : "")}>
+            ${r.segs.map((s) => html`<i data-k=${s.key} style=${`--gm-c:var(--gm-${s.key});width:${(100 * s.bytes) / (g.total || 1)}%`} title=${segTitle(s)}>
+              ${s.key === "pool" ? html`<i class="gbar__lent" style=${`width:${lent}%`}></i>` : null}</i>`)}</span>
+          <span class="r"><b>${gb(Math.max(0, g.total - (g.free || 0)))}</b><span class="dim"> / ${gb(g.total, 0)}</span></span>
+          ${metered(rd.util == null ? null : fmt(rd.util), "%", rd.util / 100,
+                    "The share of time a GPU kernel is running: 100% while an answer is written; the power says how hard it really works")}
+          ${metered(rd.power == null ? null : fmt(rd.power), "W", rd.power_limit != null ? rd.power / rd.power_limit : null,
+                    rd.power_limit != null ? `${fmt(rd.power)} W of a ${fmt(rd.power_limit)} W limit` : null)}
+          <span class="r">${rd.temp == null ? html`<span class="muted">–</span>` : html`<span class=${heat(rd.temp)}>${fmt(rd.temp)}<span class="u">°C</span></span>`}</span>
+          ${cell(rd.pcie_rx_mb == null ? null : mbps(rd.pcie_rx_mb), "MB/s",
+                 rd.pcie_gen_max || rd.pcie_gen ? `PCIe Gen${rd.pcie_gen_max || rd.pcie_gen}${rd.pcie_width ? ` x${rd.pcie_width}` : ""}` : null)}`;
+        return html`<div class="gpurow" key=${r.key}>
+          ${fold ? html`<button type="button" class="grow" aria-expanded=${String(o)} title=${rtitle} onClick=${() => pick(r.key)}>${cells}</button>`
+                 : html`<div class="grow" title=${rtitle}>${cells}</div>`}
           ${o ? html`<div class="gpurow__detail">${gpuDetail(g, r.segs, m)}</div>` : null}</div>`;
       })}
+      ${one ? null : html`<div class="grow grow--tot">
+        <span class="grow__id"><b>All</b><span class="dim"></span></span>
+        <span class="gbar" style="visibility:hidden"></span>
+        <span class="r"><b>${gb(used)}</b><span class="dim"> / ${gb(total, 0)}</span></span>
+        ${cell(all.util == null ? null : fmt(all.util), "%", "the mean of the cards")}
+        ${cell(all.power == null ? null : fmt(all.power), all.plim != null ? ` / ${fmt(all.plim)} W` : "W", "all cards together")}
+        <span class="r" title="hottest card">${all.temp == null ? html`<span class="muted">–</span>` : html`<span class=${heat(all.temp)}>${fmt(all.temp)}<span class="u">°C</span></span>`}</span>
+        ${cell(all.rx == null ? null : mbps(all.rx), "MB/s", "to the GPUs, all cards together")}</div>`}
     </div>
-    ${now ? html`<p class="card__note">${now}</p>` : null}
-    ${advice ? html`<p class="card__note card__note--tip">${advice}</p>` : null}
-    ${tip ? html`<div class="gputip" role="tooltip" style=${`left:${tip.x}px;top:${tip.y}px`}>${tip.text}</div>` : null}
   </section>`;
 }
 

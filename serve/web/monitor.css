@@ -186,44 +186,53 @@
                                --gm-drafter: #e87ba4; --gm-other: #eb6834; }
 .gpumap .sw { background: var(--gm-c); }
 .gpumap .sw--free { background: transparent; }
-.gpurows { display: flex; flex-direction: column; gap: 2px; margin: 0 -10px; }
-.gpurow__line { display: grid; grid-template-columns: 140px minmax(0, 1fr) 120px; align-items: center; gap: 6px 16px; width: 100%;
-                padding: 8px 10px; border: 0; border-radius: var(--st-r-row); background: transparent; color: inherit; text-align: left; }
-button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var(--st-surface-2); }
-.gpurow__name { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
-.gpurow__name b { font-size: var(--st-fs-md); font-weight: 600; }
-.gpurow__name span, .gpurow__used { font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap; }
-.gpurow__name span { overflow: hidden; text-overflow: ellipsis; }
-.gpurow__used { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
-.gpurow__used b { font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
-.gpurow__used .st-icon { color: var(--st-ink-muted); }
-.gpurow__track { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.gpubar { display: flex; height: 18px; border-radius: 6px; overflow: hidden; background: var(--st-surface-3); gap: 2px; }
-.gpumap.is-one .gpubar { height: 22px; }
-.gpubar__seg { position: relative; display: block; height: 100%; min-width: 2px; flex: 0 1 0; background: var(--gm-c);
-               transition: flex-grow 400ms var(--st-ease), opacity var(--st-dur); }
-.gpubar__seg[data-k="free"] { background: transparent; min-width: 0; }
-.gpubar__lent { position: absolute; top: 0; right: 0; bottom: 0; width: 0;
-                background: repeating-linear-gradient(135deg, rgba(255, 255, 255, .6) 0 3px, transparent 3px 7px); }
-.gpurows[data-focus] .gpubar__seg { opacity: .3; }
-.gpurows[data-focus="weights"] .gpubar__seg[data-k="weights"], .gpurows[data-focus="kv"] .gpubar__seg[data-k="kv"],
-.gpurows[data-focus="act"] .gpubar__seg[data-k="act"], .gpurows[data-focus="drafter"] .gpubar__seg[data-k="drafter"],
-.gpurows[data-focus="prompt"] .gpubar__seg[data-k="prompt"], .gpurows[data-focus="tp"] .gpubar__seg[data-k="tp"],
-.gpurows[data-focus="helper"] .gpubar__seg[data-k="helper"],
-.gpurows[data-focus="pool"] .gpubar__seg[data-k="pool"], .gpurows[data-focus="vision"] .gpubar__seg[data-k="vision"],
-.gpurows[data-focus="rest"] .gpubar__seg[data-k="rest"], .gpurows[data-focus="other"] .gpubar__seg[data-k="other"],
-.gpurows[data-focus="used"] .gpubar__seg[data-k="used"] { opacity: 1; }
-.gpustat { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
-.gpustat b { color: var(--st-ink-soft); font-weight: 600; }
-.gpustat .is-warm b { color: var(--st-warn-text); }
-.gpustat .is-hot b { color: var(--st-danger-text); }
+/* the GPU table (PLAN-m4-monitor-gpus, PROPOSAL change 5): one header row of uppercase labels over fixed tracks
+   92 | 1fr | 92 | 78 | 78 | 58 | 92 (GPU | Memory | Used GB | Load | Power | Temp | PCIe in), 46px rows carrying
+   nothing but numbers with a mini meter under Load and Power, and a totals row "All". No live value moves a
+   column, and a reading the card does not have (ADDENDUM 8) is a "–" in the same slot. */
+.gtab { display: flex; flex-direction: column; font-size: var(--st-fs-sm); margin: 0 -10px; }
+.ghead, .grow { display: grid; grid-template-columns: 92px minmax(120px, 1fr) 92px 78px 78px 58px 92px;
+                column-gap: 14px; align-items: center; }
+.ghead { padding: 0 10px 8px; border-bottom: 1px solid var(--st-line); }
+.ghead .lbl { justify-content: flex-end; }
+.ghead .lbl:first-child, .ghead .lbl:nth-child(2) { justify-content: flex-start; }
+.grow { height: 46px; padding: 0 10px; border-bottom: 1px solid var(--st-line); color: var(--st-ink-soft); }
+button.grow { width: 100%; border: 0; border-bottom: 1px solid var(--st-line); border-radius: 0; background: transparent;
+              color: inherit; font: inherit; text-align: left; padding: 0 10px; cursor: pointer; }
+button.grow:hover, div.grow:hover { background: var(--st-surface-2); }
+.grow__id { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
+.grow__id b { color: var(--st-ink); font-weight: 600; }
+.grow__id .dim { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grow b { font-weight: 600; color: var(--st-ink); }
+.grow .r { text-align: right; white-space: nowrap; }
+.gbar { display: flex; gap: 2px; height: 16px; border-radius: 5px; overflow: hidden; background: var(--st-surface-3); }
+.gbar i { position: relative; display: block; height: 100%; min-width: 2px; background: var(--gm-c, var(--st-surface-3));
+          flex: 0 1 auto; }
+.gbar i[data-k="free"] { background: transparent; min-width: 0; }
+.gbar__lent { position: absolute; top: 0; right: 0; bottom: 0; width: 0;
+              background: repeating-linear-gradient(135deg, rgba(255, 255, 255, .6) 0 3px, transparent 3px 7px); }
+.gtab[data-focus] .gbar i { opacity: .3; }
+.gtab[data-focus="weights"] .gbar i[data-k="weights"], .gtab[data-focus="kv"] .gbar i[data-k="kv"],
+.gtab[data-focus="act"] .gbar i[data-k="act"], .gtab[data-focus="drafter"] .gbar i[data-k="drafter"],
+.gtab[data-focus="prompt"] .gbar i[data-k="prompt"], .gtab[data-focus="tp"] .gbar i[data-k="tp"],
+.gtab[data-focus="helper"] .gbar i[data-k="helper"],
+.gtab[data-focus="pool"] .gbar i[data-k="pool"], .gtab[data-focus="vision"] .gbar i[data-k="vision"],
+.gtab[data-focus="rest"] .gbar i[data-k="rest"], .gtab[data-focus="other"] .gbar i[data-k="other"],
+.gtab[data-focus="used"] .gbar i[data-k="used"] { opacity: 1; }
+.cellm { display: inline-grid; grid-template-columns: auto auto; justify-items: end; align-items: baseline; row-gap: 3px; }
+.mini { grid-column: 1 / 3; justify-self: stretch; display: block; height: 3px; width: 44px; border-radius: 2px;
+        background: var(--st-surface-3); overflow: hidden; }
+.mini i { display: block; height: 100%; background: var(--st-ink-muted); transition: width .4s; }
+/* values keep the ink colours; only a hot card colours its number (PROPOSAL 2.7) */
+.grow .is-warm { color: var(--st-warn-text); }
+.grow .is-hot { color: var(--st-danger-text); }
+.grow--tot { height: 40px; border-bottom: 0; color: var(--st-ink-muted); }
+.grow--tot b { color: var(--st-ink-soft); }
 .gpurow__detail { padding: 12px 10px 8px; }
 .gpulegend { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px 24px; font-size: var(--st-fs-sm); }
 .gpulegend__item { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; column-gap: 8px; }
 .gpulegend__item b { font-weight: 600; }
 .gpulegend__sub { grid-column: 2 / -1; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
-.gputip { position: absolute; z-index: 3; transform: translate(-50%, calc(-100% - 8px)); padding: 6px 10px; white-space: nowrap; pointer-events: none;
-          border-radius: var(--st-r-sm); background: var(--st-surface); box-shadow: var(--st-shadow-pop); font-size: var(--st-fs-xs); color: var(--st-ink-soft); }
 
 /* the hardware cards */
 .hw { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 12px; }
@@ -301,6 +310,17 @@ table.t { width: 100%; table-layout: fixed; border-collapse: collapse; font-size
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0 -16px -16px; }
   .kpi { padding: 10px 16px 12px; }
   .kpi:nth-child(3) { border-left: 0; } .kpi:nth-child(n+3) { border-top: 1px solid var(--st-line); }
-  .gpurow__line { grid-template-columns: minmax(0, 1fr) auto; }
-  .gpurow__track { grid-column: 1 / -1; grid-row: 2; }
+  /* the GPU table on a phone (PROPOSAL "Phone"): line 1 is id, used, temp, PCIe; line 2 the bar. Load and power
+     drop out; the System strip keeps their totals. The rows stay fixed, so nothing reflows between ticks. */
+  .ghead { display: none; }
+  .grow { grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-rows: auto 14px;
+          column-gap: 14px; row-gap: 8px; height: auto; padding: 10px 8px; }
+  .grow__id { grid-area: 1 / 1; flex-direction: row; gap: 8px; align-items: baseline; }
+  .grow .gbar { grid-area: 2 / 1 / 3 / -1; }
+  .grow > :nth-child(3) { grid-area: 1 / 2; }
+  .grow > :nth-child(6) { grid-area: 1 / 3; }
+  .grow > :nth-child(7) { grid-area: 1 / 4; }
+  .grow > :nth-child(4), .grow > :nth-child(5) { display: none; }
+  .grow--tot { grid-template-rows: auto; }
+  .grow--tot .gbar { display: none; }
 }
