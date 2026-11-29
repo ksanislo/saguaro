@@ -1979,11 +1979,19 @@ void kv_give_back(int live_pos, bool note = false) {
     if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));   // (the copy stream: only streaming creates it - belt and braces)
     const size_t bytes = (size_t) g_kvc.used * g_kv_chunk_b;   // (after the give-back: what stands committed)
     // (the merge review's MEDIUM: the driver's unmap answer is not discarded - Range::shrink keeps its own
-    //  `mapped` honest, a refused buffer keeps this counter honest (what any buffer still stands behind stays
-    //  counted), and both lines print the card's measured free VRAM: a give-back the driver refused must not
-    //  read as one that landed, and the next card row must show the VRAM actually returning, not only the
-    //  chunk counts moving)
-    int refused = 0, rcode = 0;
+    //  `mapped` honest, the counters say what the buffers really stand behind, and both lines print the card's
+    //  measured free VRAM: a give-back the driver refused must not read as one that landed, and the next card
+    //  row must show the VRAM actually returning, not only the chunk counts moving.
+    //  The merge review 11-29 round 2's MEDIUM, the other side of that honesty: a range whose unmap LANDED
+    //  stands at `bytes` while a refused one holds the max - and a count derived from that max leaves the
+    //  landed ranges BELOW it, chunks counted committed with nothing mapped under them.  kv_grow's count-only
+    //  early return never remaps them, and the next request's rows reach those positions and write them
+    //  absolutely into unmapped VA: the manager's rule (the VA a kernel writes must hold pages), the 1.2.4-pre
+    //  crash's class.  A refusal is repaired here, between requests: the ranges that landed commit back up to
+    //  what the refused ones still map (Range::commit is idempotent from its own `mapped`, so the refused
+    //  ranges no-op), and the count is set only over the chunks EVERY range fully backs - if a refused range's
+    //  VRAM cannot be taken back either, the chunks no lockstep covers go free rather than stay counted)
+    int refused = 0, rcode = 0, remap_fail = 0;
     size_t still = 0;
     const size_t nbuf = g_kvvma.size() * 2;
     int prev_dev = 0;
@@ -1996,10 +2004,20 @@ void kv_give_back(int live_pos, bool note = false) {
         if (!r.v.shrink(bytes, &code)) ++refused, rcode = code;
         still = std::max(still, std::max(r.k.mapped, r.v.mapped));
     }
+    if (still > bytes)   // (put the counted chunks' pages back under every range that lost them)
+        for (auto& r : g_kvvma) {
+            if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);
+            std::string cerr;
+            if (!r.k.commit(still, cerr)) ++remap_fail;
+            if (!r.v.commit(still, cerr)) ++remap_fail;
+        }
     cudaSetDevice(prev_dev);
     cudaGetLastError();
-    if (still > bytes)   // (a driver refused somewhere: the chunks it still maps stay committed in the count)
-        g_kvc.used = (int) ((still + g_kv_chunk_b - 1) / g_kv_chunk_b);
+    if (still > bytes) {
+        size_t least = still;
+        for (auto& r : g_kvvma) least = std::min(least, std::min(r.k.mapped, r.v.mapped));
+        g_kvc.used = (int) (least / g_kv_chunk_b);   // (floored: every counted chunk is fully mapped everywhere)
+    }
     const int gave = gave0 - (g_kvc.used - keep);
     size_t fr = 0, tot = 0;
     cudaMemGetInfo(&fr, &tot);
@@ -2007,7 +2025,11 @@ void kv_give_back(int live_pos, bool note = false) {
     if (refused)
         std::fprintf(stderr, "saguaro ik2 kv: the driver refused the give-back on %d of %zu buffers (code %d): "
                              "%d of %d chunks stay counted as mapped (free %.2f GiB)\n",
-                     refused, nbuf, rcode, g_kvc.used, g_kvc.n_total, fr / 1073741824.0);
+                      refused, nbuf, rcode, g_kvc.used, g_kvc.n_total, fr / 1073741824.0);
+    if (remap_fail)
+        std::fprintf(stderr, "saguaro ik2 kv: the give-back's repair could not take the VRAM back on %d of %zu "
+                             "buffers: only the chunks every buffer fully maps stay counted (free %.2f GiB)\n",
+                      remap_fail, nbuf, fr / 1073741824.0);
     // (the line, as the kept-conversation notes: always the log, and a NOTE for the server's Monitor - the
     //  @-protocol reader gets its lines only; the free field is the give-back's witness on the card row)
     std::fprintf(stderr, "saguaro ik2 kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d"
