@@ -16,6 +16,7 @@
 
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/env_report.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
@@ -5421,6 +5422,8 @@ static int glm_pack_generate(const Options& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     {
         // the GLM tuning settings taken from the environment, said once at start (#6), with the value used where the
         // engine clamps one (the same ranges as where each is read)
