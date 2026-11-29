@@ -5135,8 +5135,9 @@ struct Model::Impl {
                 if (chunks[di] != nullptr && chunks[di]->borrow && !chunks[di]->tp_lend && !chunks[di]->x3_lend)
                     can_take = true;
             if (!can_take && el_env() < 0) {
-                std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (DS4_ELASTIC_TAKE): "
-                                     "every conversation's caches allocated whole\n");
+                std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (no "
+                                     "prompt-path tail, or only a tensor-parallel or EXL3 one): every conversation's "
+                                     "caches allocated whole\n");
                 for (size_t di = 0; di < devs.size(); ++di) {   // (el_fill's charge, if it ran: the plan is the whole caches' again)
                     Dev& d = devs[di];
                     if (!el_whole_dev.empty() && di < el->made.size()) d.caches -= el->made[di] * el->gran;
@@ -11034,7 +11035,7 @@ struct Model::Impl {
             }
             cudaSetDevice(devs[di].id);
             if (!el->fill((int) di, bytes)) {
-                err = "DS4_ELASTIC_CONV: CUDA" + std::to_string(devs[di].id) + " could not make its pool of " +
+                err = "elastic KV: CUDA" + std::to_string(devs[di].id) + " could not make its pool of " +
                       std::to_string(bytes >> 20) + " MiB";
                 return false;
             }
