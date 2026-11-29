@@ -441,9 +441,9 @@ for c in contexts:
     off = size(elog)
     _reply, wall = ask(text, decode if int(c) else max(32, decode))
     g = wait_summary(off, f"ctx{c}")
-    fig["dec_" + c] = float(g[8])                # the engine's own decode tok/s
-    if int(c) == int(read_ctx):
-        fig["read_" + read_ctx] = float(g[5])    # its prompt-read tok/s (new tokens only)
+    fig["dec_" + c] = float(g[7])                # the engine's own decode tok/s (8 groups: prompt reused read ms
+    if int(c) == int(read_ctx):                  # tok/s generated ms tok/s - the last is the decode one
+        fig["read_" + read_ctx] = float(g[4])    # its prompt-read tok/s (new tokens only)
     fig["ttft_" + c] = round(wall, 2)
 ids = []
 for i in range(3):

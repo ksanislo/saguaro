@@ -116,8 +116,10 @@ twin 4 (nv_defaults + test), twin 5 (p40_sweep.sh), docs, and this report.
   note); the per-arm config writer was exercised on a synthetic config (on arm sets the switch and keeps the base env,
   off arm removes it, `NOISE` touches neither, `api_key` dropped, own session dir/log/port, `idle_unload_s` 0,
   `SAGUARO_SM61_DEFAULTS=0` unless `TABLE=1`); the engine summary-line regex was checked against real
-  `saguaro serve: prompt ... (tok/s), ... (tok/s)` lines, including the cancelled `12288 of 98179 read` shape, and it
-  correctly refuses a truncated line.
+   `saguaro serve: prompt ... (tok/s), ... (tok/s)` lines, including the cancelled `12288 of 98179 read` shape, and it
+   correctly refuses a truncated line - and the *indices* `measure()` takes from it are now checked against the format
+   string at `engines/qfn/src/program/generate.cpp:24842-24847` too (8 capture groups: read tok/s is `g[4]`, decode
+   tok/s is `g[7]`; the first check only verified that the pattern *matched*, and the indices it fed were wrong).
 * Nothing else was run: no server, no model, no GPU work, and no other test module.
 
 ## 4. Open questions
