@@ -611,10 +611,14 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         if (mem_info(&fr, &tot) != cudaSuccess) return (size_t) 0;
         return need_b + floor_b > fr ? need_b + floor_b - fr : (size_t) 0;
     };
+    bool asked = false, gave = false;   // (what the tier did, for the caller's sentence - the merge review
+                                        //  11-29 round 2's INFOs: see the note on the failure below)
     if (const size_t short_b = short_of()) {
+        asked = true;
         std::string terr;
-        kv_take(M, short_b, terr, note);   // (its NOTE when the tier gives way - gated on the caller's flag like
-                                          //  give_back's; no room: the commit says so)
+        if (kv_take(M, short_b, terr, note)) gave = true;   // (its NOTE when the tier gives way - gated on the
+                                                           //  caller's flag like give_back's; no room: the commit
+                                                           //  says so)
     }
     bool ok = commit_all();
     if (!ok) {
@@ -623,13 +627,27 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         roll_back();
         std::string terr;
         if (const size_t short_b = short_of()) {
+            asked = true;
             if (kv_take(M, short_b, terr, note)) {
+                gave = true;
                 ok = commit_all();
                 if (!ok) roll_back();
             }
         }
     }
-    if (!ok) return false;
+    if (!ok) {
+        // (the merge review 11-29 round 2's INFOs 2/3, wording only: the request-top NOTE said the tier
+        //  "was asked ... and had none left to give" even where it had given some room (a kv_take returning
+        //  true frees what it can - the walk ends at the floor - and the retry then commits short), and
+        //  even where the tier was never asked at all (short_of() saw enough free; the driver refused the
+        //  commit anyway).  The facts live here, so the sentence rides the err out to every caller - the
+        //  NOTE and the ERR line carry it, and kv_take's own stderr line already prints the figures)
+        if (gave) err += " - the expert tier gave way once and the room it freed still did not fit";
+        else if (asked) err += " - the expert tier was asked and had no room left to give";
+        //  (never asked: the measured free covered the commit and the driver refused anyway - err above is
+        //  the driver's own why)
+        return false;
+    }
     // (zero the freshly committed span: cuMemCreate / hipMemCreate promise no more than cudaMalloc does about
     //  what a new page reads as, and the load's DEPTH memset stops at the start step - while SAGUARO_IK2_DEPTH
     //  reads the unwritten rows up to N as zeros and attention's tiles may touch a row the visit has not
@@ -11386,9 +11404,12 @@ int main(int argc, char** argv) {
                 std::string gerr;
                 if (!kv_grow(M, (int) ids.size() + max_new, gerr, serve_maya)) {
                     if (serve_maya) {
+                        // (the merge review 11-29 round 2's INFOs 2/3: the sentence about the expert tier no
+                        //  longer claims here what kv_grow knows - whether the tier was asked at all and
+                        //  whether it gave some room before the commit still failed - the accurate clause
+                        //  rides gerr, and the ERR line below carries the same)
                         std::printf("NOTE kv: the context could not grow to this request's %d positions: %s - the "
-                                    "expert tier was asked for the room and had none left to give, so the request "
-                                    "fails (a shorter prompt or max_tokens, or a smaller --max-context)\n",
+                                    "request fails (a shorter prompt or max_tokens, or a smaller --max-context)\n",
                                     (int) ids.size() + max_new, gerr.c_str());
                         std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
                                     ("the GPU ran out of memory growing the context cache for this request (" + gerr +
