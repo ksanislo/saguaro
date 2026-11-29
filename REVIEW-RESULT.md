@@ -1,3 +1,7 @@
+# g6 card batch 8 (manager) - FIX-FIRST
+
+**FIX-FIRST** - the code review passed (MERGE-WITH-NITS, below in git history); the mortar card run did not: see CARD-RESULT-batch8.md (the 1M ceiling shrinks the prompt chunk 1536 -> 1024, so the read takes 16 PCIe passes instead of 11 = 1.46x). Fix that one thing; also take the review's nits if cheap.
+
 # REVIEW-RESULT — G6 GLM elastic-defaults + prefill fix round (review of a065bb515..HEAD: PLAN/REPORT/FIX-REPORT-g6-glm-elastic-default)
 
 MERGE-WITH-NITS
