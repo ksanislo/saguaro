@@ -3107,6 +3107,13 @@ struct Model::Impl {
         p = (T*) v;
         return true;
     }
+    // a pinned buffer given back during the run (an elastic stash page): hfree it, and drop it from host_allocs so
+    // the teardown does not free it a second time
+    void hdrop(void* p) {
+        const auto it = std::find(host_allocs.begin(), host_allocs.end(), p);
+        if (it != host_allocs.end()) host_allocs.erase(it);
+        hfree(p);
+    }
 
     // ---- weights
     bool upload(Dev& d, const Tensor& t, void* dst, std::string& err) {
@@ -10441,7 +10448,8 @@ struct Model::Impl {
     // ---- DS4_ELASTIC_TAKE (on unless =0, where the pool is the budget - DS4_ELASTIC_BUDGET_MB a card, 256): a card
     // whose budget runs short takes granules of its expert tail just below the prompt path's room (QFN's elastic slots:
     // [lo, top) given, lo down to the floor - one whole context's buffers past the budget), their experts to the CPU
-    // lane from the files (as lend_hold's), their bytes kept in the tail's pinned shadow (or a stash of its own) and
+    // lane from the files (as lend_hold's), their bytes kept in the tail's pinned shadow (or, without one, a page
+    // pinned per given granule and freed as it comes back - not the whole room at load) and
     // copied back when the conversations give the granules back.  Only on quiet cards (el_quiet): between the serve
     // loop's turns.  The expert cache leaves a taken expert alone (el_mark); a layer whose spare slot is taken parks it
     struct ElRec {
@@ -10452,7 +10460,9 @@ struct Model::Impl {
     struct ElTake {
         bool on = false;
         size_t top = 0, floor = 0, lo = 0;   // tail offsets: [lo, top) given, lo >= floor
-        uint8_t* stash = nullptr;            // pinned copy of [floor, top) when the tail has no shadow
+        std::vector<uint8_t*> spg;           // [(a - floor)/G] the given granules' pinned pages when the tail has no
+                                             // shadow: cudaHostAlloc'd as a granule is given (el_take), freed as it
+                                             // comes back (el_give_back) - the load pins nothing sized by the ceiling
         std::vector<ElRec> rec, park;        // taken experts; parked spare slots (e -1)
         std::vector<uint64_t> sum;           // DS4_CHECK_ELASTIC: [granule] the bytes' hash when given
         std::vector<size_t> bad;             // (granules whose bytes did not come back: their experts stay on the CPU lane)
@@ -10514,9 +10524,14 @@ struct Model::Impl {
         static const bool on = ds4_env("DS4_CHECK_ELASTIC") != nullptr && std::atoi(ds4_env("DS4_CHECK_ELASTIC")) != 0;
         return on;
     }
+    // where a given granule's bytes lie on the host: its slot in the tail's shadow, or the stash page pinned for it
+    // at the take (el_take); null when called for one not (or no longer) given
     uint8_t* el_stash_at(size_t di, size_t off) {
         Dev& d = devs[di];
-        return d.shadow != nullptr ? d.shadow + off : elt[di].stash + (off - elt[di].floor);
+        if (d.shadow != nullptr) return d.shadow + off;
+        ElTake& t = elt[di];
+        const size_t gi = (off - t.floor) / el->gran;
+        return gi < t.spg.size() ? t.spg[gi] : nullptr;
     }
     // every card quiet: a prompt's room handed back, the expert cache's moves landed, nothing in flight
     bool el_quiet() {
@@ -10738,7 +10753,21 @@ struct Model::Impl {
         const std::vector<uint64_t> kv0 = el_check() ? el_kv_sums() : std::vector<uint64_t>{};
         cudaSetDevice(d.id);
         while (got < n && t.lo >= t.floor + G) {
-            const size_t a = t.lo - G;
+            const size_t a = t.lo - G, gi = (a - t.floor) / G;
+            // the page the granule's bytes lie in while it is given: the tail's shadow's own, or one pinned for this
+            // granule alone (the host pins what was taken, not the ceiling's whole room; el_report pinned nothing)
+            if (d.shadow == nullptr) {
+                if (t.spg.size() < (t.top - t.floor) / G) t.spg.resize((t.top - t.floor) / G, nullptr);
+                if (t.spg[gi] == nullptr) {
+                    std::string e1;
+                    if (!halloc(t.spg[gi], G, e1)) {
+                        std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: no pinned page for a granule (%s) - the take stops\n",
+                                     d.id, e1.c_str());
+                        break;
+                    }
+                }
+            }
+            uint8_t* st = el_stash_at(di, a);
             for (Layer& l : L) {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
                 const size_t u = align256(unit(l)), base = (size_t) (l.xbase - d.tail);
@@ -10775,10 +10804,10 @@ struct Model::Impl {
                 }
             }
             cudaSetDevice(d.id);
-            uint8_t* st = el_stash_at(di, a);
             if (cudaMemcpy(st, d.tail + a, G, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 cudaGetLastError();
                 std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: saving a tail granule failed - it stays\n", d.id);
+                if (d.shadow == nullptr) hdrop(t.spg[gi]), t.spg[gi] = nullptr;   // (the bytes are still in the tail: unpin)
                 break;   // (its experts stay on the CPU lane, the granule mapped: harmless)
             }
             if (el_check()) {
@@ -10787,6 +10816,7 @@ struct Model::Impl {
             }
             if (!el->tail_give((int) di, a / G)) {
                 std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: unmapping a tail granule failed - it stays\n", d.id);
+                if (d.shadow == nullptr) hdrop(t.spg[gi]), t.spg[gi] = nullptr;   // (not given after all: unpin its page)
                 break;
             }
             t.lo = a;
@@ -10817,7 +10847,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         std::vector<uint8_t> chk;
         while (got < n && t.lo < t.top) {
-            const size_t a = t.lo;
+            const size_t a = t.lo, gi = (a - t.floor) / G;
             if (!el->tail_take_back((int) di, a / G)) break;
             if (cudaMemcpy(d.tail + a, el_stash_at(di, a), G, cudaMemcpyHostToDevice) != cudaSuccess) {
                 cudaGetLastError();
@@ -10832,6 +10862,9 @@ struct Model::Impl {
                     ++nbad;
                 }
             }
+            // the granule's page goes with it, bytes back or lost (its experts stay on the CPU lane; a re-take pins
+            // a fresh one): pinned RAM follows what is given now, never the room
+            if (d.shadow == nullptr && gi < t.spg.size() && t.spg[gi] != nullptr) hdrop(t.spg[gi]), t.spg[gi] = nullptr;
             t.lo = a + G;
             ++got;
         }
@@ -11039,15 +11072,10 @@ struct Model::Impl {
                 : std::to_string((long long) std::min<int64_t>(el_budget_tokens(), (int64_t) el->seqs.size() * o.max_context)) +
                       " positions + 2 granules a buffer a conversation";
         std::string tk;   // (DS4_ELASTIC_TAKE: each card's take room, or why it has none)
+        // (nothing is pinned here: a card without a tail shadow pins one granule page per granule it gives - el_take -
+        //  and unpins it as it comes back - el_give_back - so the load's RAM does not depend on --max-context)
         for (size_t di = 0; di < devs.size() && di < elt.size(); ++di) {
             ElTake& et = elt[di];
-            if (et.on && devs[di].shadow == nullptr) {   // (no shadow: a pinned stash of its own for the given bytes)
-                std::string e2;
-                if (!halloc(et.stash, et.top - et.floor, e2)) {
-                    et.on = false;
-                    et.why = "no pinned stash (" + e2 + ")";
-                }
-            }
             char b[160];
             if (et.on)
                 std::snprintf(b, sizeof b, "%sCUDA%d up to %.0f MB (tail %.0f..%.0f MB, its prompt room above)",
