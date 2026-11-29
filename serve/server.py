@@ -4104,12 +4104,8 @@ class Service:
     def _save_port(self, n: int):
         """"port" in the run config, and --port in Saguaro's start scripts beside it that start this config (setup writes
         run-saguaro-<model>.sh / .bat with the port then chosen; a script would otherwise move it back)."""
+        self._save_run_config({"port": int(n)})
         p = Path(self.config_path)
-        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-        cfg["port"] = int(n)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        os.replace(tmp, p)
         for script in list(p.parent.glob("run-*.bat")) + list(p.parent.glob("run-*.sh")):
             try:
                 raw = script.read_bytes()                # (bytes: a .bat keeps its CR LF line ends)
@@ -4120,6 +4116,68 @@ class Service:
                     script.write_bytes(new)
             except OSError as e:
                 print(f"[saguaro] could not change the port in {script.name}: {e}", flush=True)
+
+    def _save_run_config(self, patch: dict):
+        """Keys into the run config, the way the Port setting saves it: read, update, write beside, replace."""
+        p = Path(self.config_path)
+        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        cfg.update(patch)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+
+    def network_info(self) -> dict:
+        """The dashboard's Network: the client networks the server answers (the config's "allow", what
+        Server.verify_request holds right now) and the low-priority idle grace (SAGUARO_PRIORITY_IDLE_S)."""
+        httpd = getattr(self, "http_server", None)
+        if httpd is not None:
+            allow = [str(n) for n in httpd.allow]
+        elif self.config_path:
+            try:
+                allow = [str(n) for n in parse_allow(json.loads(
+                    Path(self.config_path).read_text(encoding="utf-8-sig")).get("allow"))]
+            except (OSError, ValueError):
+                allow = []                       # (a config a hand left broken: nothing shown, the page can fix it)
+        else:
+            allow = []
+        return {"allow": allow, "idle_s": priority_idle_seconds(), "saved": bool(self.config_path)}
+
+    def set_allow(self, value) -> dict:
+        """The dashboard's Network allow list: the client networks the server answers, others closed before a byte
+        is read.  Saved into the run config like the Port, and - the server checks every connection as it arrives -
+        new connections follow it from now; a restart is needed for nothing.  This PC (loopback) is always let in,
+        so this page cannot lock itself out.  parse_allow checks the entries and says which one is wrong."""
+        strings = [str(n) for n in parse_allow(value)]      # (ValueError names a bad entry, nothing saved)
+        if not self.config_path:
+            raise ValueError('this server runs without a config, so the allow list cannot be saved: start it with --allow')
+        self._save_run_config({"allow": strings})
+        httpd = getattr(self, "http_server", None)
+        if httpd is not None:
+            httpd.allow = parse_allow(strings)
+            httpd.__dict__.pop("_refused", None)           # (an address allowed again may tell about itself again)
+        print("[saguaro] \"allow\": " + (", ".join(strings) if strings else "every client the address reaches") +
+              " - saved, new connections follow it now", flush=True)
+        return {"allow": strings}
+
+    def set_priority_idle(self, value) -> dict:
+        """The dashboard's Network: the low-priority idle grace, SAGUARO_PRIORITY_IDLE_S (5 s; 0 = no grace).
+        The queue re-reads it on every grant check, so it applies at once; saved into the run config as
+        "priority_idle_s" and set in this server's environment, which is where it is read from."""
+        if isinstance(value, bool):
+            raise ValueError("the idle grace must be a number of seconds")
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("the idle grace must be a number of seconds") from None
+        if not 0 <= n <= 3600:                             # (NaN fails both sides of this)
+            raise ValueError("the idle grace must be 0 (no grace) to 3600 seconds")
+        if not self.config_path:
+            raise ValueError("this server runs without a config, so the idle grace cannot be saved: "
+                             "start it with SAGUARO_PRIORITY_IDLE_S")
+        self._save_run_config({"priority_idle_s": int(n) if n.is_integer() else n})
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = str(n)
+        print(f"[saguaro] low-priority idle grace: {n:g} s - saved, the queue follows it now", flush=True)
+        return {"idle_s": priority_idle_seconds()}
 
     # -------------------------------------------------------------- the Models page (serve/models.py)
     def models_root(self) -> Path:
@@ -8466,6 +8524,10 @@ def make_handler(svc: Service):
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
                     self._json(200, svc.port_info())
+            elif path == "/api/network":
+                # the dashboard's Network: the client networks answered, and the low-priority idle grace
+                if self._authorized():
+                    self._json(200, svc.network_info())
             elif path == "/api/turbo":
                 # the Turbo button (Settings > Chat defaults): on or off, and what it would change in the engine
                 if self._authorized():
@@ -8597,9 +8659,10 @@ def make_handler(svc: Service):
                     return
                 # under a supervisor (llama-swap: it starts, stops and switches the models, and owns their configs):
                 # what would restart this server, move it or rewrite a config is refused - said, not attempted
-                if svc.supervisor and path in ("/api/port", "/api/update", "/api/models/settings", "/api/models/switch",
-                                               "/api/models/delete", "/api/models/leftovers", "/api/context",
-                                               "/api/turbo", "/api/pull", "/api/delete", "/api/savings/live"):
+                if svc.supervisor and path in ("/api/port", "/api/network", "/api/update", "/api/models/settings",
+                                               "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
+                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete",
+                                               "/api/savings/live"):
                     self._body()
                     self._json(409, {"error": {"type": "invalid_request_error", "message":
                                      f"this server runs under {svc.supervisor}, which starts, stops and switches the "
@@ -8610,6 +8673,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/port":
                     self._port()
+                    return
+                if path == "/api/network":
+                    self._network()
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()
@@ -8807,6 +8873,28 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, out)
+
+        def _network(self):
+            # It changes which clients the server answers, for everyone: only the app's own page
+            body = self._body()
+            if not self._own_page("the network settings can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if "allow" not in req and "priority_idle_s" not in req:
+                    raise ValueError('send "allow" (the networks answered, [] for every client) '
+                                     'or "priority_idle_s" (the idle grace in seconds)')
+                out = {}
+                if "allow" in req:
+                    out.update(svc.set_allow(req.get("allow")))
+                if "priority_idle_s" in req:
+                    out.update(svc.set_priority_idle(req.get("priority_idle_s")))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
 
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page
@@ -9225,6 +9313,10 @@ def apply_server_env(cfg: dict) -> None:
         v = (cfg.get("env") or {}).get(k)
         if v is not None:
             os.environ[k] = str(v)
+    # Settings > Network's low-priority idle grace: its own config key, applied when nothing set the variable
+    # already (the environment or the config's "env" keep the lead, as they do over every server setting)
+    if cfg.get("priority_idle_s") is not None and not os.environ.get("SAGUARO_PRIORITY_IDLE_S"):
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = str(cfg["priority_idle_s"])
     ENGINE_STALL_S = _stall_seconds()
     REQUEST_QUIET_S = _quiet_seconds()
     DRAIN_S = _drain_seconds()
@@ -9290,6 +9382,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     httpd = Server((host, port), make_handler(svc))
     httpd.allow = list(allow)
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
+    svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
@@ -9760,6 +9853,7 @@ def take_over(httpd, svc) -> None:
     reads the handler class per connection, so the connection after this line gets the real handler."""
     svc.start_telemetry()
     svc.listen = (httpd.server_address[0], httpd.server_address[1])   # (the dashboard's Port setting starts from it)
+    svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
     httpd.RequestHandlerClass = make_handler(svc)
 
