@@ -3284,7 +3284,9 @@ class EngineEndTests(unittest.TestCase):
 
 
 class Inkling2Lines(unittest.TestCase):
-    """saguaro-ik2 reads temperature, top_p, top_k, seed and spec on a GEN line, and no PAUSE / WRAP: nothing else goes."""
+    """saguaro-ik2 reads temperature, top_p, top_k, seed and spec on a GEN line, and no WRAP: nothing else goes
+    there.  (G9: it says `pause` with its READY, so the fair slices cut its requests with PAUSE like GLM's -
+    that line rides beside the protocol, never on the GEN.)"""
     EVERY = {"temperature": 0.7, "top_p": 0.9, "top_k": 20, "min_p": 0.05, "seed": 7, "repetition_penalty": 1.1,
              "presence_penalty": 0.5, "_think_budget": 512, "_think_end": 9, "_think_soft": 400, "_think_stops": ",1,2",
              "turbo": {"drop": 2, "skip": "ram"}, "_gen_tail": 3, "logprobs": True, "top_logprobs": 3,
