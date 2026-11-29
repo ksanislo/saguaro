@@ -5,13 +5,15 @@ the X-Saguaro-Priority header, the config's default, a bad value a 400) and the 
 scripted engines that continue an answer or a half-read prompt from wherever the prompt says it got to, as the
 real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620; a
 batch slot drops a cancelled read, so a batch read is never cut) - and GLM pauses by its PAUSE. saguaro-hy4 keeps a
-stopped read solo too (hy4_main.cpp:1086, :1106-1110; P124i: the driver reports keeps_stopped_read for its INFO
+stopped read solo too (hy4_main.cpp:1096-1099, :1110-1114; P124i: the driver reports keeps_stopped_read for its INFO
 engine_kind=hy4, and a LOW read steps aside for a waiting NORMAL one as well; saguaro-mm3 the same by its INFO line,
 P124j - and from P124u any line engine can claim it itself: READY carrying `keepread`, what saguaro-ds4 says when it
 keeps a stopped read live, keeps the read at the point it stored); P125l gives it to saguaro-ik2 SOLO by its INFO engine_kind=ik2 line - its
 STOP lands between the prompt's chunk passes and (after the lost_read.sh fix) the engine keeps the read AT that
-boundary, snapshot and rows (ik2_main.cu:10821-10846, :10888-10900), while its --parallel line drops a cut read
-(:10494-10499), so only the solo driver is given it. Who steps aside
+boundary, snapshot and rows (ik2_main.cu:10860-10863,10881-10884, :10913-10936), while its --parallel line drops a
+cut read (:10516-10525), so only the solo driver is given it. The audit's shared/server gap (G2) closed that from the
+other side: mm3, ik2 and hy4 now say `keepread` in READY themselves, so the driver reads their words and keeps the
+engine_kind rules only as the fallback for a binary predating the word. Who steps aside
 (Ken's 11-25 block): a LOW answer gives its place up whenever a normal or high request runs or waits - even when
 a place is free, all running lows at once; a NORMAL one only for a waiting high one that does not fit; a HIGH one
 never.
@@ -1345,9 +1347,12 @@ class TheReadKeepDriver(Env):
     its stopped read keeps the conversation live at the chunk reached.  P124j did the same for mm3, and P124u let
     any engine claim it itself: READY carrying `keepread` (saguaro-ds4 says it with its keep on, P124k) - the word
     is the truth, not the engine's name.  P125l gave it to saguaro-ik2 SOLO (its STOP stops at a chunk boundary
-    and the engine keeps the read at its last snapshot, ik2_main.cu:10815-10841/:10870-10892); its --parallel
-    line slot_resets a stopped reader (:10494-10499), so the multi one is not given it.  An engine neither named
-    nor saying the word is not given it."""
+    and the engine keeps the read at its last snapshot, ik2_main.cu:10860-10863,10881-10884,10913-10930); its
+    --parallel line slot_resets a stopped reader (:10516-10525), so the multi one is not given it.  The audit's
+    shared/server gap (G2) closed it from the engines' side: mm3 (solo and --parallel), hy4 and ik2 SOLO now print
+    the word, so the driver reads their words too and its engine_kind rules are only the fallback for a binary
+    predating the word - the READY lines with no word below are those older shapes.  An engine neither named nor
+    saying the word is not given it."""
 
     def start(self, kind, ready="stop"):
         path = Path(tempfile.mkdtemp()) / "saguaro-x.py"
@@ -1359,21 +1364,57 @@ class TheReadKeepDriver(Env):
             shutil.rmtree(path.parent, ignore_errors=True)
 
     def test_the_hy4_driver_reports_keeps_stopped_read(self):
-        eng = self.start("hy4")
+        eng = self.start("hy4")                        # P124i's rule, the fallback for a binary predating the word
         try:
             self.assertEqual(eng.info.get("engine_kind"), "hy4")
-            self.assertTrue(eng.keeps_stopped_read)    # solo: READY ... stop - no PAUSE, no multi
+            self.assertTrue(eng.keeps_stopped_read)    # solo: READY ... stop - no PAUSE, no multi, no word
             self.assertFalse(eng.can_pause)
             self.assertEqual(eng.multi, 0)
         finally:
             eng.close()
 
     def test_the_mm3_driver_reports_keeps_stopped_read(self):
-        eng = self.start("mm3")                        # P124j: its INFO engine_kind=mm3 line gives it the flag
-        try:
+        eng = self.start("mm3")                        # P124j's rule, the fallback for a binary predating the word:
+        try:                                           #   mm3_main.cpp:605,1054 say the word, its READY here does not
             self.assertTrue(eng.keeps_stopped_read)
         finally:
             eng.close()
+
+    def test_the_engines_now_say_the_word_themselves(self):
+        # G2 (the audit's shared/server gap): the READY lines saguaro-mm3 (solo and --parallel), saguaro-hy4 and
+        # saguaro-ik2 SOLO print carry keepread, so these are those engines' shapes now - the word gives the flag,
+        # with nothing else needed of the driver; the tests above, READY with no word, are the older binaries
+        for kind, ready in (("mm3", "stop keepread"),                # mm3_main.cpp:605
+                            ("mm3", "stop multi=2 keepread"),        #  :1054 - a STOP <rid> keeps that sequence's read
+                            ("ik2", "stop keepread"),                # ik2_main.cu:10187-10188, its keep standing
+                            ("hy4", "stop keepread")):               # hy4_main.cpp:962
+            eng = self.start(kind, ready)
+            try:
+                self.assertTrue(eng.keeps_stopped_read, f"READY 4096 {ready}")
+                self.assertFalse(eng.can_pause)                     # none of the three cuts an answer mid-way
+            finally:
+                eng.close()
+        eng = self.start("ik2", "stop multi=2 keepread")             # an ik2 that starts keeping its parallel reads
+        try:                                                        #   says so there too, and the word beats the
+            self.assertEqual(eng.multi, 2)                          #   solo-only rule - as it does for saguaro-ds4
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+
+    def test_the_three_engines_print_the_word_the_driver_reads(self):
+        # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
+        # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line only, where its keep
+        # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP: ik2_main.cu:10923) - its --parallel READY
+        # says no word, since that loop slot_resets a stopped reader (:10516-10525)
+        mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
+        self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
+        self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
+        hy4 = (ROOT / "src/hy4/hy4_main.cpp").read_text(encoding="utf-8")
+        self.assertIn('"READY %lld stop keepread\\n"', hy4)          # (hy4_main.cpp:962)
+        ik2 = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
+        self.assertIn('"READY %d stop multi=%d\\n"', ik2)            # (ik2_main.cu:10186: no word, no keep there)
+        self.assertIn('"READY %d stop%s\\n"', ik2)                   # (:10187: solo, the word behind its keep's gate)
+        self.assertIn('keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread"', ik2)
 
     def test_the_keepread_word_gives_it_to_any_engine(self):
         # P124u: the word is the truth, not the engine's name - READY ... stop keepread (any engine's, DS4's with
@@ -1405,9 +1446,11 @@ class TheReadKeepDriver(Env):
             eng.close()
 
     def test_the_ik2_driver_is_given_it_solo_but_not_parallel(self):
-        # P125l: solo saguaro-ik2 keeps a cut read at its last snapshot (the STOP lands between chunk
-        # passes, ik2_main.cu:10815-10841) - its --parallel slot_resets a stopped reader (:10494-10499,
-        # audit 8.5), so ONLY the solo line gets the flag and its multi reads still run to their end
+        # P125l's rule, the fallback for an ik2 binary predating the word: solo saguaro-ik2 keeps a cut read at its
+        # last snapshot (the STOP lands between chunk passes, ik2_main.cu:10860-10863,10881-10884,10913-10930) - its
+        # --parallel slot_resets a stopped reader (:10516-10525, audit 8.5), so ONLY the solo line gets the flag and
+        # its multi reads still run to their end; a new one says `keepread` on its solo READY instead, where its keep
+        # stands (:10187-10188 - the test above)
         eng = self.start("ik2")                        # READY ... stop: solo
         try:
             self.assertEqual(eng.multi, 0)

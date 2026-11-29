@@ -7409,6 +7409,14 @@ void check_preview(int n_gpu, bool serve) {
     CU(cudaSetDevice(0));
 }
 
+// SAGUARO_IK2_DRAFT_SNAP: a drafter's windowed rings may hold rows of a dropped continuation, so a drafter's run keeps
+// a STOPped read only with it on.  READY's `keepread` word and the stopped read's keep ask the same question the same
+// way, so it is asked once here (the word is what serve/server.py gates its read preemption on, parity audit).
+bool draft_snap_on() {
+    static const bool on = getenv("SAGUARO_IK2_DRAFT_SNAP") && std::atoi(getenv("SAGUARO_IK2_DRAFT_SNAP"));
+    return on;
+}
+
 int main(int argc, char** argv) {
     // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
     maya::platform::install_fatal_trace();
@@ -10259,8 +10267,16 @@ int main(int argc, char** argv) {
             }
             use_dev(0);
             CU(cudaSetDevice(0));   // (GPU 1 was made current above without use_dev: g_cur still says 0)
+            // (parity audit, shared/server gap: READY says its own `keepread` where the keep is real. SOLO keeps a
+            //  STOPped read at the chunk boundary its passes had run to (read_pos: the cancelled branch below, P125l),
+            //  which needs the conversation keeping (keep_n > 0 - not with SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4)
+            //  and, with a drafter, SAGUARO_IK2_DRAFT_SNAP; --parallel slot_resets a stopped reader ("nothing of its
+            //  prompt is kept", the act loop below), so its line says no word.  serve/server.py reads the word; its
+            //  engine_kind=ik2 + solo rule is only the fallback for a binary predating the word.)
             if (g_par > 1) std::printf("READY %d stop multi=%d\n", ctx_s, g_par);
-            else std::printf("READY %d stop\n", g_kv_run);
+            else std::printf("READY %d stop%s
+", g_kv_run,
+                             (keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread" : "");
         } else {
             std::printf("@READY ctx %d\n", g_kv_run);
         }
@@ -10910,7 +10926,7 @@ int main(int argc, char** argv) {
             // (with the drafter only under SAGUARO_IK2_DRAFT_SNAP=1: after a restore its windowed layers' rings may
             //  hold rows of the dropped continuation - the drafts' context only, never an answer's; the gate arms
             //  the p_ms snapshot below and - P125l review nit - the stopped read's keep snapshot alike)
-            static const bool draft_snap = getenv("SAGUARO_IK2_DRAFT_SNAP") && std::atoi(getenv("SAGUARO_IK2_DRAFT_SNAP"));
+            static const bool draft_snap = draft_snap_on();   // (one definition: READY's keepread word asks the same thing)
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;

@@ -1572,6 +1572,7 @@ class StrataEngine:
         except (OSError, ValueError):
             self.info["version"] = None
         head = []                        # its other lines before READY (saguaro-ik2's start lines)
+        keepread_said = False            # its READY carried the word `keepread` (below: the words are the truth)
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
                 print("[saguaro] " + line[5:].strip(), flush=True)
@@ -1594,9 +1595,18 @@ class StrataEngine:
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 # P124h: GLM keeps a cancelled prompt read (#573), so solo reads can pause too; maya-metal drops one, so it does not
                 self.keeps_stopped_read = self.can_pause and Path(exe).name.lower() != "maya-metal"
-                if self.info.get("engine_kind") == "mm3":   # P124j: MM3 keeps a cancelled read too (solo and multi), so a cut read resumes
+                # P124u + the parity audit's shared/server gap: `keepread` is the engine's OWN word for "a STOPped
+                # prompt read keeps what it read" - saguaro-ds4 said it first (P124k) and saguaro-mm3 (solo and
+                # --parallel), saguaro-ik2 (solo, where its keep stands) and saguaro-hy4 say it now, so the driver
+                # reads the words and not the exe's name.  The engine_kind rules (this one and the ik2 / hy4 ones after
+                # the loop) are the fallback for a binary built before the word: mm3 and hy4 have no switch for their
+                # keep, so it cannot contradict the word, and an ik2 whose keep is off (keep_n 0: SAGUARO_IK2_KEEP=0,
+                # KV-streaming, KV-Q4) prints no word and keeps what P125l's rule always gave it - unchanged results
+                # for today's engines either way, the words being what a new engine is read by.
+                keepread_said = "keepread" in f[2:]
+                if keepread_said:
                     self.keeps_stopped_read = True
-                if "keepread" in f[2:]:   # P124u: an engine that says it keeps a stopped prompt read (DS4's READY word, P124k) gets the flag by its word, not its name
+                elif self.info.get("engine_kind") == "mm3":   # P124j: an older MM3 keeps a cancelled read too (solo and multi), so a cut read resumes
                     self.keeps_stopped_read = True
                 break
         loading.set()
@@ -1638,13 +1648,16 @@ class StrataEngine:
             for k, v in ik2_log_facts("".join(head), self.max_context).items():
                 self.info.setdefault(k, v)                # (an engine that says it itself, INFO: its own figure)
             self._ik2_log(head)
-            if not self.multi:   # P125l: SOLO saguaro-ik2 honours a STOP only between a prompt's chunk passes
-                self.keeps_stopped_read = True   #  (ik2_main.cu:10815-10841) and keeps the conversation at its last
-                #  snapshot then (the last turn's end, or the last message's start - :10870-10892), so a cut read
-                #  continues from where the engine kept it; --parallel slot_resets a stopped READER - "nothing of its
-                #  prompt is kept" (:10494-10499) - so the multi one is not given it and its reads run to their end.
-        if self.info.get("engine_kind") == "hy4":
-            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1086, :1106-1110)
+            if not self.multi and not keepread_said:   # P125l's rule, now the fallback for an ik2 predating the word
+                self.keeps_stopped_read = True   #  (an ik2 that keeps it says so itself: solo READY ... stop keepread,
+                #  ik2_main.cu:10187-10188, printed only where the keep is real).  SOLO saguaro-ik2 honours a STOP only
+                #  between a prompt's chunk passes (the two checks at ik2_main.cu:10860-10863,10881-10884) and keeps
+                #  the read and its conversation at that boundary, snapshotting there (:10913-10930: the last turn's
+                #  end, or the last message's start), so a cut read continues from where the engine kept it;
+                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (:10516-10525) - so the
+                #  multi one is not given it and its reads run to their end.
+        if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:962 says it)
+            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1096-1099, :1110-1114)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
