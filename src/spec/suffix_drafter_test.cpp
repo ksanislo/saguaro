@@ -103,6 +103,19 @@ void unit_tests() {
         const int n = d.propose(6, out);
         check(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
     }
+    {   // the growing table (PLAN-ds4-elastic): a history past the first table still finds its earlier passages
+        // (the table doubled and the replayed history left every trigram's positions as they were)
+        SuffixDrafter d(3, 32, 100000);   // first table 65536 slots: a 150K-token history doubles it
+        std::vector<int32_t> doc;
+        for (int32_t i = 0; i < 150000; ++i) doc.push_back(i);
+        d.append(doc.data(), doc.size());
+        const int32_t again[] = {100000, 100001, 100002};
+        d.append(again, 3);
+        int32_t out[4];
+        const int n = d.propose(4, out);
+        check(n >= 1 && out[0] == 100003, "the grown table still proposes the passage");
+        check(d.last_match() == 3, "the grown table's match length");
+    }
     {   // bounded memory: appending beyond the nominal capacity does not crash and still works
         SuffixDrafter d(3, 32, 1024);
         std::vector<int32_t> doc;
