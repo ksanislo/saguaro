@@ -585,6 +585,14 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     if (need <= g_kvc.used) return true;
     const size_t bytes = (size_t) need * g_kv_chunk_b;
     const size_t old = (size_t) g_kvc.used * g_kv_chunk_b;
+    // (the merge review 11-29 round 2's MEDIUM sub-case: the ranges stand in lockstep only after a give-back whose
+    //  every unmap landed; where the repair could not take the VRAM back too, a landed range waits below the count
+    //  until this call's commit remaps its [own mapped, old) span with fresh pages.  The zeroing below starts at
+    //  each range's own pre-commit mapping, not at the count, or a SAGUARO_IK2_DEPTH read of that span sees
+    //  garbage instead of zeros.  The figure equals `old` for every range that kept up - the usual case)
+    std::vector<std::pair<size_t, size_t>> was;   // (per range: k.mapped, v.mapped before any commit here)
+    was.reserve(g_kvvma.size());
+    for (auto& r : g_kvvma) was.push_back({r.k.mapped, r.v.mapped});
     const size_t need_b = (bytes - old) * (g_kvvma.size() * 2);   // (K and V, every full visit)
     const size_t floor_b = (size_t) 64 << 20;                     // (room kept between the tier's reach and zero)
     auto commit_all = [&]() {
@@ -632,10 +640,12 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     const size_t zero_hi = std::min(bytes, (size_t) g_kvc.n_total * g_kv_chunk_b);
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
-    for (auto& r : g_kvvma) {
+    for (size_t i = 0; i < g_kvvma.size(); ++i) {
+        auto& r = g_kvvma[i];
         if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);   // (the elastic start is one GPU's; belt and braces)
-        CU(cudaMemsetAsync(r.k.ptr() + old, 0, zero_hi - old, g_s));
-        CU(cudaMemsetAsync(r.v.ptr() + old, 0, zero_hi - old, g_s));
+        const size_t z0 = std::min(was[i].first, old), z1 = std::min(was[i].second, old);
+        CU(cudaMemsetAsync(r.k.ptr() + z0, 0, zero_hi - z0, g_s));
+        CU(cudaMemsetAsync(r.v.ptr() + z1, 0, zero_hi - z1, g_s));
     }
     cudaSetDevice(prev_dev);
     g_kvc.commit(need);   // (the chunks taken were the free list's; ik2_plan.hpp's arithmetic)
