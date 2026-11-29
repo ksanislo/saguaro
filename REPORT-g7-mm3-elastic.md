@@ -30,13 +30,17 @@ no longer holds a key) is no longer one `cudaHostAlloc` of the whole context. It
 `cudaHostRegister` pins **per conversation as its forwards reach them** - QFN's rule: the first
 grow pins ONE step (32768 positions by default, `SAGUARO_MM3_KV_HOST_ELASTIC=0` pins whole as
 before, `SAGUARO_MM3_KV_HOST_STEP` picks the step), a later grow doubles what is backed, and a
-trim gives whole steps back (unregister + `MADV_DONTNEED`). The arithmetic lives in
-`src/mm3/mm3_kv_host_growth.hpp` (mm3_kv_host_growth_test.cpp unit-tests it, registered in
-CMakeLists beside the other CPU mm3 tests).
+trim gives whole steps back (unregister + `MADV_DONTNEED`). A grow registers `[backed, target)` as
+ONE `cudaHostRegister` and its start goes on the conversation's `kvh_runs` list: `cudaHostUnregister`
+only takes a registration's base, so trims (and teardown) cut at a run start (`kvh_trim_bound`) and
+unregister each run at the base it was pinned at, releasing pages only after a successful unregister -
+a trim boundary is never an interior pointer of a registration, and the unit test asserts it. The
+arithmetic lives in `src/mm3/mm3_kv_host_growth.hpp` (mm3_kv_host_growth_test.cpp unit-tests it,
+registered in CMakeLists beside the other CPU mm3 tests).
 
 - New in `Model::Impl` (src/mm3/mm3_model.cu): the `KvSlab` records (one per layer x
   conversation: the K-codes / K-scales / V-codes / V-scales arrays and their bytes a position),
-  `kvh_backed` per conversation, `kvh_register/unregister`, `kvh_ensure`, `kvh_trim`, and
+  `kvh_backed` and `kvh_runs` per conversation, `kvh_register/unregister`, `kvh_ensure`, `kvh_trim`, and
   `kvh_host_wanted` (env, Linux, `max_ctx % 4096 == 0` so every carve offset and step boundary
   lands on a page border, and a load-time probe that a `cudaHostRegister`ed page's device address
   IS its host address on every card - what QFN proves before trusting pieces mode; refused,
@@ -50,7 +54,8 @@ CMakeLists beside the other CPU mm3 tests).
   (the NOTE gives the full-context GB the steps grow toward); with `=0`, today's clamp stays.
 - A grow that runs out of RAM fails that request with ERR (the same per-request path as an
   index-key refusal at src/mm3/mm3_main.cpp:1222); the engine runs on.
-- Teardown unregisters what stands and munmaps the range. `kv_ram_bytes` / the VRAM lines'
+- Teardown unregisters every live run at its own base (a single unregister at the slab base would free
+  only the first step) and munmaps the range. `kv_ram_bytes` / the VRAM lines'
   `kv_ram` stay the whole-cache figure - it is the context panel's *budget*, and that is what the
   elastic range reserves.
 - The `--tp` path (src/mm3/mm3_tp.cu) still pins its host cache whole - untouched, like the
@@ -128,7 +133,10 @@ nothing to run).
    (PLAN-vram-live books).
 5. **Trim**: after a long conversation ends, the next ctx_fit gives whole steps back - RSS drops
    by step-sized amounts and the conversation's next grow re-pins with a log line; no fault at
-   any point (the trim syncs, like ctx_trim).
+   any point (the trim syncs, like ctx_trim). Give-backs are whole registrations at their own
+   bases, so a trim whose step boundary falls *inside* a run (a deep prompt's step, then a trim to
+   mid-run) must still let the next grow re-pin: no `not registered (RAM?)` ERR and no
+   `HostMemoryAlreadyRegistered` on that slot afterwards.
 6. **Saved conversations** (`SAGUARO_MM3_SLOT_DIR`): save + restore a > step-position
    conversation - state_load pins its rows before writing them (no fault), the greedy answer
    after restore equals the cold read.

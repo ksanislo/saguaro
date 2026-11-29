@@ -8,10 +8,15 @@
 // backs at least that many and doubles what it holds when it has to act at all (O(log) registrations), a
 // conversation arriving with nothing backed asks for ONE step - the start --max-context must not buy - and
 // a trim gives whole steps back, never the last one.
+//
+// A grow registers the span [backed, target) as ONE cudaHostRegister, so a trim boundary is only legal where
+// a registration STARTS: cudaHostUnregister takes the base it was registered at, never a pointer inside one
+// (kvh_trim_bound snaps a trim to a run start, the same interval discipline QFN's layer.cpp keeps).
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
+#include <vector>
 
 namespace mm3 {
 
@@ -36,6 +41,17 @@ inline int kvh_grow_pos(int backed, int need, int max_pos, int step) {
 inline int kvh_trim_pos(int backed, int need, int step) {
     const int s = std::max(step, 1);
     return std::min(backed, std::max(kvh_step_up(need, s, backed), std::min(s, backed)));
+}
+
+/// Where a trim may actually cut.  A conversation's pinned span is a sequence of registrations ("runs"):
+/// `runs` are their starts, ascending, the first 0, the last one ending at `backed`.  cudaHostUnregister only
+/// takes a run's base, so the cut is the FIRST start at or past `keep` - [cut, backed) goes back run by run,
+/// each at its own base - and the run `keep` falls inside stays pinned whole.  `backed` itself when no whole
+/// run can be given back.  The answer is always a registration base (or `backed`, which needs no unregister).
+inline int kvh_trim_bound(int backed, int keep, const std::vector<int>& runs) {
+    for (const int b : runs)
+        if (b >= keep) return b;
+    return backed;
 }
 
 }  // namespace mm3

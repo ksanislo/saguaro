@@ -489,7 +489,10 @@ struct Model::Impl {
     // way QFN's streamed host copies do (kv_host_growth.hpp; the same grow / trim rule in mm3_kv_host_growth.hpp).
     // A registration never moves an address and never re-registers a live one, so the kernels' host pointers -
     // the whole cache's rows at position * row bytes, read over PCIe where the VRAM ring no longer holds a key -
-    // stay as carved.  Linux only (mmap / madvise); the pinned-whole allocation below stays every other case.
+    // stay as carved.  cudaHostUnregister only takes a base, so each grow registers ONE run [backed, target) and
+    // a trim can only give whole runs back at the starts they were registered at (kvh_runs, kvh_trim_bound) -
+    // the run a trim falls inside stays pinned whole.  Linux only (mmap / madvise); the pinned-whole allocation
+    // below stays every other case.
     bool kvh_elastic = false;
     size_t kv_host_span = 0;         // (elastic) the reserved range's bytes (munmap at the end)
     int kvh_step = 32768;            // positions a grow pins at once (SAGUARO_MM3_KV_HOST_STEP, a multiple of 4096)
@@ -500,6 +503,10 @@ struct Model::Impl {
     };
     std::vector<KvSlab> kv_slabs;
     std::vector<int> kvh_backed;     // each conversation's pinned positions so far
+    std::vector<std::vector<int>> kvh_runs;   // each conversation's registration STARTS (the grow-time `kvh_backed`
+                                     // values, ascending, first 0): cudaHostUnregister only takes a base (a run's
+                                     // end is the next start, the last run's the conversation's `kvh_backed`), so
+                                     // grows append their start and trims / teardown can only give whole runs back
     mutable int kvh_probe_ = -1;     // (kvh_probe_ok: -1 undecided, 0 refused, 1 a registered page keeps its address)
     bool kvh_host_wanted(int max_ctx) const {   // (env + the page-alignment + the address proof, once per load)
         if (const char* v = ::mm3::env("MM3_KV_HOST_ELASTIC"); v != nullptr && std::atoi(v) == 0) return false;
@@ -855,9 +862,12 @@ struct Model::Impl {
         return more;
     }
     // ---- the elastic host K/V's steps (mm3_kv_host_growth.hpp's rule): pin positions [from, to) of one slab's
-    // arrays (fresh pages only - a live registration is never touched, so no device wait and no pointer moves),
-    // and give [from, to) back (unregister, then release the pages - the device must be quiet: only ctx_trim,
-    // which syncs, runs between the requests)
+    // arrays as ONE registration at `from` (fresh pages only - a live registration is never touched, so no
+    // device wait and no pointer moves), and give a WHOLE registration back: unregister at the base it was
+    // made at, then release its pages (the device must be quiet: only ctx_trim, which syncs, runs a give-back
+    // between the requests).  p is ALWAYS a run's base - cudaHostUnregister unmaps "the memory range whose base
+    // address is specified by ptr", an interior pointer is InvalidValue, and pages must never be madvised away
+    // under a live registration; bytes is that run's size, what the madvise after a SUCCESSFUL unregister frees
     static bool kvh_register(uint8_t* p, size_t bytes, std::string& err) {
         if (bytes == 0) return true;
         if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
@@ -867,12 +877,13 @@ struct Model::Impl {
         }
         return true;
     }
-    static void kvh_unregister(uint8_t* p, size_t bytes) {
-        if (bytes == 0) return;
-        if (cudaHostUnregister(p) != cudaSuccess) cudaGetLastError();
+    static bool kvh_unregister(uint8_t* p, size_t bytes) {
+        if (bytes == 0) return true;
+        if (cudaHostUnregister(p) != cudaSuccess) { cudaGetLastError(); return false; }   // (still pinned: keep the pages)
 #if defined(__linux__)
         (void) ::madvise(p, bytes, MADV_DONTNEED);
 #endif
+        return true;
     }
     // conversation s's host rows for positions 0 .. n - 1 pinned, in whole steps: a conversation with nothing
     // pinned takes ONE step (the start --max-context must not buy), a deeper one doubles what it holds
@@ -882,47 +893,62 @@ struct Model::Impl {
         const int have = kvh_backed[(size_t) s];
         if (want <= have) return true;
         const int target = kvh_grow_pos(have, want, o.max_ctx, kvh_step);
-        size_t pinned = 0;
+        std::vector<std::pair<uint8_t*, size_t>> made;   // what THIS grow registered: the exact rollback,
+        size_t pinned = 0;                               // each run at the base it was made at
         for (KvSlab& sl : kv_slabs) {
             if (sl.seq != s) continue;
             for (int i = 0; i < 4; ++i) {
                 if (sl.a[i] == nullptr) continue;
-                if (kvh_register(sl.a[i] + (size_t) have * sl.bpp[i], (size_t) (target - have) * sl.bpp[i], err))
+                const size_t bytes = (size_t) (target - have) * sl.bpp[i];
+                if (kvh_register(sl.a[i] + (size_t) have * sl.bpp[i], bytes, err)) {
+                    made.push_back({sl.a[i] + (size_t) have * sl.bpp[i], bytes});
+                    pinned += bytes;
                     continue;
-                for (KvSlab& b : kv_slabs) {   // all or nothing: hand the pages of this step back
-                    if (b.seq != s) continue;
-                    for (int k = 0; k < 4; ++k)
-                        if (b.a[k] != nullptr) kvh_unregister(b.a[k] + (size_t) have * b.bpp[k],
-                                                             (size_t) (target - have) * b.bpp[k]);
+                }
+                while (!made.empty()) {   // all or nothing: hand back exactly this step's pages, nothing more
+                    kvh_unregister(made.back().first, made.back().second);
+                    made.pop_back();
                 }
                 return false;
             }
-            for (int i = 0; i < 4; ++i) pinned += (size_t) (target - have) * sl.bpp[i];
         }
         kvh_backed[(size_t) s] = target;
+        kvh_runs[(size_t) s].push_back(have);   // (the run's base: where its unregister must go)
         if (pinned > 0)
             std::fprintf(stderr, "saguaro mm3: KV streaming: conversation %d pinned %zu MB more host K / V "
                                  "(%d positions of %d)\n", s, pinned >> 20, target, o.max_ctx);
         return true;
     }
-    // conversation s shortened to n positions: whole steps past that unregistered and released (ctx_fit's pause,
-    // the device quiet like ctx_trim's)
+    // conversation s shortened to n positions: the whole REGISTRATIONS past that unregistered at their own
+    // bases and released, the run the boundary falls inside kept (ctx_fit's pause, the device quiet like
+    // ctx_trim's)
     void kvh_trim(int s, int n) {
         if (!kvh_elastic || s < 0 || s >= (int) kvh_backed.size()) return;
         const int keep = kvh_trim_pos(kvh_backed[(size_t) s], std::min(n, o.max_ctx), kvh_step);
         if (keep >= kvh_backed[(size_t) s]) return;
+        // only whole registrations go back: the boundary snaps to the first run start past `keep`
+        // (kvh_trim_bound), so every unregister lands on a base and the run `keep` falls inside stays whole
+        std::vector<int>& runs = kvh_runs[(size_t) s];
+        const int cut = kvh_trim_bound(kvh_backed[(size_t) s], keep, runs);
+        if (cut >= kvh_backed[(size_t) s]) return;   // (no whole run past `keep`: nothing can be given back)
         for (const Dev& d : D) {
             cudaSetDevice(d.id);
             cudaDeviceSynchronize();
         }
-        for (KvSlab& sl : kv_slabs) {
-            if (sl.seq != s) continue;
-            for (int i = 0; i < 4; ++i)
-                if (sl.a[i] != nullptr)
-                    kvh_unregister(sl.a[i] + (size_t) keep * sl.bpp[i],
-                                   (size_t) (kvh_backed[(size_t) s] - keep) * sl.bpp[i]);
+        size_t j = runs.size();
+        while (j > 0 && runs[j - 1] >= cut) {   // the topmost runs first, each unregistered at its own base
+            --j;
+            const size_t from = (size_t) runs[j], to = j + 1 < runs.size() ? (size_t) runs[j + 1]
+                                                                           : (size_t) kvh_backed[(size_t) s];
+            for (KvSlab& sl : kv_slabs) {
+                if (sl.seq != s) continue;
+                for (int i = 0; i < 4; ++i)
+                    if (sl.a[i] != nullptr)
+                        kvh_unregister(sl.a[i] + from * sl.bpp[i], (to - from) * sl.bpp[i]);
+            }
         }
-        kvh_backed[(size_t) s] = keep;
+        runs.resize(j);
+        kvh_backed[(size_t) s] = cut;
     }
     // (PLAN-vram-live) the Monitor's lines as the books stand now: the elastic index keys and a prompt's gather slots
     // hold what they have mapped (ctx_ensure / kvg_ensure keep `acct`'s KV term live), and ctx_take gives a resident
@@ -1181,11 +1207,18 @@ struct Model::Impl {
             cudaHostUnregister(np.first);
             numa_unmap(np.first, np.second);
         }
-        if (kvh_elastic) {   // (elastic: unregister what stands, then give the address range back)
+        if (kvh_elastic) {   // (elastic: unregister every run at its own base, then give the address range back)
             for (const KvSlab& sl : kv_slabs) {
+                if (sl.seq < 0 || sl.seq >= (int) kvh_runs.size()) continue;
+                const std::vector<int>& runs = kvh_runs[(size_t) sl.seq];
                 const int b = sl.seq < (int) kvh_backed.size() ? kvh_backed[(size_t) sl.seq] : 0;
-                for (int i = 0; i < 4; ++i)
-                    if (sl.a[i] != nullptr) kvh_unregister(sl.a[i], (size_t) b * sl.bpp[i]);
+                for (size_t j = 0; j < runs.size(); ++j) {   // (a single unregister at the base would free only
+                    const size_t from = (size_t) runs[j];    //  the first run and leak the rest of the steps)
+                    const size_t to = j + 1 < runs.size() ? (size_t) runs[j + 1] : (size_t) b;
+                    for (int i = 0; i < 4; ++i)
+                        if (sl.a[i] != nullptr)
+                            kvh_unregister(sl.a[i] + from * sl.bpp[i], (to - from) * sl.bpp[i]);
+                }
             }
 #if defined(__linux__)
             if (kv_host) ::munmap(kv_host, kv_host_span);
@@ -2193,6 +2226,7 @@ struct Model::Impl {
                     kvh_elastic = true;
                     kvh_step = kvh_host_step();
                     kvh_backed.assign((size_t) seqs_n, 0);
+                    kvh_runs.assign((size_t) seqs_n, {});   // (the registrations, per conversation)
                 } else
                     info.push_back("NOTE: SAGUARO_MM3_KV_HOST_ELASTIC: the " + std::to_string(total >> 20) +
                                    " MB address range is not there: the host K / V is pinned whole at the load");
