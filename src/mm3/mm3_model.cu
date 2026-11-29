@@ -45,6 +45,7 @@
 #include "mm3_gguf.cuh"
 #include "mm3_gguf_host.hpp"
 #include "mm3_kernels.cuh"
+#include "mm3_kv_host_growth.hpp"
 #include "mm3_lane_plan.hpp"
 #include "mm3_link.cuh"
 #include "mm3_os.hpp"
@@ -482,6 +483,87 @@ struct Model::Impl {
     std::map<int, std::array<size_t, kAN>> acct;
     std::map<int, size_t> acct_kvh;
     uint8_t* kv_host = nullptr;      // KV streaming: every layer's whole K / V cache (pinned, mapped)
+    // ---- elastic host K/V (SAGUARO_MM3_KV_HOST_ELASTIC, on by default; =0: pinned whole at the load as before):
+    // the streaming cache is ONE address range for the whole context (mmap, MAP_NORESERVE: no RAM until a page
+    // is pinned) and each conversation's rows are pinned with cudaHostRegister as it grows through them, the
+    // way QFN's streamed host copies do (kv_host_growth.hpp; the same grow / trim rule in mm3_kv_host_growth.hpp).
+    // A registration never moves an address and never re-registers a live one, so the kernels' host pointers -
+    // the whole cache's rows at position * row bytes, read over PCIe where the VRAM ring no longer holds a key -
+    // stay as carved.  Linux only (mmap / madvise); the pinned-whole allocation below stays every other case.
+    bool kvh_elastic = false;
+    size_t kv_host_span = 0;         // (elastic) the reserved range's bytes (munmap at the end)
+    int kvh_step = 32768;            // positions a grow pins at once (SAGUARO_MM3_KV_HOST_STEP, a multiple of 4096)
+    struct KvSlab {                  // one (layer, conversation)'s host arrays, its bytes inside kv_host
+        int seq = 0;
+        uint8_t* a[4] = {};          // K's codes, K's scales, V's codes, V's scales (null: an array that format lacks)
+        size_t bpp[4] = {};          // bytes a position of each costs (Hkv rows of that array's row bytes)
+    };
+    std::vector<KvSlab> kv_slabs;
+    std::vector<int> kvh_backed;     // each conversation's pinned positions so far
+    mutable int kvh_probe_ = -1;     // (kvh_probe_ok: -1 undecided, 0 refused, 1 a registered page keeps its address)
+    bool kvh_host_wanted(int max_ctx) const {   // (env + the page-alignment + the address proof, once per load)
+        if (const char* v = ::mm3::env("MM3_KV_HOST_ELASTIC"); v != nullptr && std::atoi(v) == 0) return false;
+#if !defined(__linux__)
+        return false;
+#else
+        return max_ctx % 4096 == 0 && kvh_probe_ok();   // (a ragged context, or no card to prove it, pins whole)
+#endif
+    }
+    // The kernels read the host rows through the host address itself (as they already read the whole-cache
+    // mapping today), so elastic steps need a registered page's device address to BE its host address - QFN's
+    // probe, the attribute's proof: one real page decides it (NVIDIA answers yes, so does HIP's flat VA).
+    static bool kvh_probe_same_addr() {
+#if defined(__linux__)
+        void* m = ::mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        uint8_t* a = (uint8_t*) (((uintptr_t) m + 4095) / 4096 * 4096);
+        bool ok = false;
+        if (cudaHostRegister(a, 4096, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+            void* d = nullptr;
+            ok = cudaHostGetDevicePointer(&d, a, 0) == cudaSuccess && d == (void*) a;
+            (void) cudaHostUnregister(a);
+        }
+        (void) cudaGetLastError();
+        (void) ::munmap(m, 8192);
+        return ok;
+#else
+        return false;
+#endif
+    }
+    bool kvh_probe_ok() const {   // (every GPU this model runs on must answer with its own address, like QFN:
+                                  //  a step on the card that answers differently would fault every grow)
+        if (kvh_probe_ < 0) {
+            kvh_probe_ = 0;
+#if defined(__linux__)
+            if (!D.empty()) {
+                int cur = 0;
+                if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                bool ok = true;
+                for (const Dev& d : D) {
+                    cudaSetDevice(d.id);
+                    if (!kvh_probe_same_addr()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                cudaSetDevice(cur);
+                kvh_probe_ = ok ? 1 : 0;
+            }
+#endif
+        }
+        return kvh_probe_ == 1;
+    }
+    static int kvh_host_step() {   // SAGUARO_MM3_KV_HOST_STEP positions at a grow (QFN's: one VRAM resident's worth)
+        static const int s = [] {
+            const char* v = ::mm3::env("MM3_KV_HOST_STEP");
+            const int n = v != nullptr ? std::atoi(v) : 0;
+            return std::max(4096, (n > 0 ? n : 32768) / 4096 * 4096);   // (whole 4 KB pages of every array)
+        }();
+        return s;
+    }
     uint8_t* ic_host = nullptr;      // (SAGUARO_MM3_IC_STREAM) the index cache's host tier
     // the index cache's VRAM rows a layer: all (o.max_ctx) unless SAGUARO_MM3_IC_STREAM=<positions> tiers it
     int ic_rows() const {
@@ -504,8 +586,10 @@ struct Model::Impl {
         return (int) std::min<size_t>((size_t) o.max_ctx, m / ic_row_bytes());
     }
     // sequence s's index keys mapped for positions 0 .. n - 1 (can_take: the GPUs idle between calls - experts may
-    // give their slots)
+    // give their slots).  Elastic host K/V first: its rows follow the same "positions 0 .. n - 1 are live" promise
+    // the forwards make here (a token's store writes both caches at its position).
     bool ctx_ensure(int s, int n, bool can_take, std::string& err) {
+        if (!kvh_ensure(s, n, err)) return false;
         if (el_pos <= 0 || L.empty() || s < 0 || s >= (int) L[0].sk.size()) return true;
         const size_t want = (size_t) std::min(n, o.max_ctx) * ic_row_bytes();
         for (Dev& d : D) {
@@ -547,6 +631,7 @@ struct Model::Impl {
     }
     // sequence s's index keys past position n (at least el_pos) unmapped: its rows there are not read again
     void ctx_trim(int s, int n) {
+        kvh_trim(s, n);
         if (el_pos <= 0 || L.empty() || s < 0 || s >= (int) L[0].sk.size()) return;
         const size_t keep = (size_t) std::max(n, el_pos) * ic_row_bytes();
         for (Dev& d : D) {
@@ -768,6 +853,76 @@ struct Model::Impl {
             if (more) break;
         }
         return more;
+    }
+    // ---- the elastic host K/V's steps (mm3_kv_host_growth.hpp's rule): pin positions [from, to) of one slab's
+    // arrays (fresh pages only - a live registration is never touched, so no device wait and no pointer moves),
+    // and give [from, to) back (unregister, then release the pages - the device must be quiet: only ctx_trim,
+    // which syncs, runs between the requests)
+    static bool kvh_register(uint8_t* p, size_t bytes, std::string& err) {
+        if (bytes == 0) return true;
+        if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            cudaGetLastError();
+            err = "KV streaming: " + std::to_string(bytes >> 20) + " MB of pinned host memory not registered (RAM?)";
+            return false;
+        }
+        return true;
+    }
+    static void kvh_unregister(uint8_t* p, size_t bytes) {
+        if (bytes == 0) return;
+        if (cudaHostUnregister(p) != cudaSuccess) cudaGetLastError();
+#if defined(__linux__)
+        (void) ::madvise(p, bytes, MADV_DONTNEED);
+#endif
+    }
+    // conversation s's host rows for positions 0 .. n - 1 pinned, in whole steps: a conversation with nothing
+    // pinned takes ONE step (the start --max-context must not buy), a deeper one doubles what it holds
+    bool kvh_ensure(int s, int n, std::string& err) {
+        if (!kvh_elastic || s < 0 || s >= (int) kvh_backed.size()) return true;
+        const int want = std::min(n, o.max_ctx);
+        const int have = kvh_backed[(size_t) s];
+        if (want <= have) return true;
+        const int target = kvh_grow_pos(have, want, o.max_ctx, kvh_step);
+        size_t pinned = 0;
+        for (KvSlab& sl : kv_slabs) {
+            if (sl.seq != s) continue;
+            for (int i = 0; i < 4; ++i) {
+                if (sl.a[i] == nullptr) continue;
+                if (kvh_register(sl.a[i] + (size_t) have * sl.bpp[i], (size_t) (target - have) * sl.bpp[i], err))
+                    continue;
+                for (KvSlab& b : kv_slabs) {   // all or nothing: hand the pages of this step back
+                    if (b.seq != s) continue;
+                    for (int k = 0; k < 4; ++k)
+                        if (b.a[k] != nullptr) kvh_unregister(b.a[k] + (size_t) have * b.bpp[k],
+                                                             (size_t) (target - have) * b.bpp[k]);
+                }
+                return false;
+            }
+            for (int i = 0; i < 4; ++i) pinned += (size_t) (target - have) * sl.bpp[i];
+        }
+        kvh_backed[(size_t) s] = target;
+        if (pinned > 0)
+            std::fprintf(stderr, "saguaro mm3: KV streaming: conversation %d pinned %zu MB more host K / V "
+                                 "(%d positions of %d)\n", s, pinned >> 20, target, o.max_ctx);
+        return true;
+    }
+    // conversation s shortened to n positions: whole steps past that unregistered and released (ctx_fit's pause,
+    // the device quiet like ctx_trim's)
+    void kvh_trim(int s, int n) {
+        if (!kvh_elastic || s < 0 || s >= (int) kvh_backed.size()) return;
+        const int keep = kvh_trim_pos(kvh_backed[(size_t) s], std::min(n, o.max_ctx), kvh_step);
+        if (keep >= kvh_backed[(size_t) s]) return;
+        for (const Dev& d : D) {
+            cudaSetDevice(d.id);
+            cudaDeviceSynchronize();
+        }
+        for (KvSlab& sl : kv_slabs) {
+            if (sl.seq != s) continue;
+            for (int i = 0; i < 4; ++i)
+                if (sl.a[i] != nullptr)
+                    kvh_unregister(sl.a[i] + (size_t) keep * sl.bpp[i],
+                                   (size_t) (kvh_backed[(size_t) s] - keep) * sl.bpp[i]);
+        }
+        kvh_backed[(size_t) s] = keep;
     }
     // (PLAN-vram-live) the Monitor's lines as the books stand now: the elastic index keys and a prompt's gather slots
     // hold what they have mapped (ctx_ensure / kvg_ensure keep `acct`'s KV term live), and ctx_take gives a resident
@@ -1026,7 +1181,16 @@ struct Model::Impl {
             cudaHostUnregister(np.first);
             numa_unmap(np.first, np.second);
         }
-        if (kv_host) cudaFreeHost(kv_host);
+        if (kvh_elastic) {   // (elastic: unregister what stands, then give the address range back)
+            for (const KvSlab& sl : kv_slabs) {
+                const int b = sl.seq < (int) kvh_backed.size() ? kvh_backed[(size_t) sl.seq] : 0;
+                for (int i = 0; i < 4; ++i)
+                    if (sl.a[i] != nullptr) kvh_unregister(sl.a[i], (size_t) b * sl.bpp[i]);
+            }
+#if defined(__linux__)
+            if (kv_host) ::munmap(kv_host, kv_host_span);
+#endif
+        } else if (kv_host) cudaFreeHost(kv_host);
         if (ic_host) cudaFreeHost(ic_host);
         for (auto& d : D) {
             cudaSetDevice(d.id);
@@ -1611,12 +1775,19 @@ struct Model::Impl {
                   "): more GPUs, or a smaller --chunk";
             return false;
         }
-        // KV streaming's host cache: every position of every layer, pinned
+        // KV streaming's host cache: every position of every layer pinned - or, elastic (the default), one address
+        // range whose RAM follows each conversation's use: no context cap from the RAM then, just a NOTE with the
+        // full-context figure the steps grow toward
         if (ring > 0) {
             const double per = (double) g.n_layers * (double) (kvpos + (::mm3::env("MM3_IC_STREAM") ? idxpos : 0)) *
                                (double) std::max(1, o.seqs);
             const double avail = (double) os::ram_avail() - ram_headroom();
-            if (os::ram_avail() > 0 && (double) ctx * per > avail) {
+            if (kvh_host_wanted(ctx)) {
+                info.push_back("KV streaming elastic: the host cache pins as a conversation grows (" +
+                               std::to_string(kvh_host_step()) + "-position steps, " +
+                               std::to_string((int) ((double) ctx * per / GB + 0.5)) + " GB at the full " +
+                               std::to_string(ctx) + "); SAGUARO_MM3_KV_HOST_ELASTIC=0 pins it whole at the load");
+            } else if (os::ram_avail() > 0 && (double) ctx * per > avail) {
                 int c2 = (int) std::max(0.0, std::floor(avail / per / 4096.0) * 4096.0);
                 if (c2 < 8192) {
                     err = "KV streaming: " + std::to_string((int) ((double) ctx * per / GB + 0.5)) + " GB of pinned RAM "
@@ -1997,15 +2168,37 @@ struct Model::Impl {
             if (!A(d.win_h, (size_t) kWin * 8 * g.ff) || !A(d.win_part, (size_t) kWin * 8 * g.dim)) return false;
             if (attn_splits > 1 && !A(d.attp, k::attn_part_floats(kWin, g.n_kv, attn_splits))) return false;
         }
-        // KV streaming: every layer's whole cache in host memory (one pinned, mapped allocation, carved), written as the
-        // VRAM ring is and read where the ring no longer holds a key
+        // KV streaming: every layer's whole cache in host memory (one mapped allocation, carved), written as the
+        // VRAM ring is and read where the ring no longer holds a key.  Elastic (the default, SAGUARO_MM3_KV_HOST_
+        // ELASTIC): the allocation is an address range for the whole context whose pages are pinned, per
+        // conversation, as its forwards reach them - a 1M context costs its first step, not its GB, at the load
         if (kv_ring > 0) {
             const size_t rows = (size_t) o.max_ctx * g.n_kv;
             const size_t nb = k::kv_bytes(o.kv_k, o.kv_v, rows);
             size_t total = 0;
             for (const Layer& l : L) total += l.kvh.ring > 0 ? nb * l.sk.size() : 0;
             CK(cudaSetDevice(D[0].id));
-            if (cudaHostAlloc((void**) &kv_host, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            const int seqs_n = (int) (L.empty() ? 1 : L[0].sk.size());
+            if (kvh_host_wanted(o.max_ctx)) {
+                // every carve offset is rows * (some row bytes) and every step a whole multiple of 4096
+                // positions, so all of them land on page borders whenever max_ctx does - what the switch checked
+#if defined(__linux__)   // (kvh_host_wanted already proved the registered address on every card of this model)
+                const size_t span = (total + 4095) / 4096 * 4096;
+                void* m = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (m != MAP_FAILED) {
+                    kv_host = (uint8_t*) m;
+                    kv_host_span = span;
+                    kvh_elastic = true;
+                    kvh_step = kvh_host_step();
+                    kvh_backed.assign((size_t) seqs_n, 0);
+                } else
+                    info.push_back("NOTE: SAGUARO_MM3_KV_HOST_ELASTIC: the " + std::to_string(total >> 20) +
+                                   " MB address range is not there: the host K / V is pinned whole at the load");
+#endif
+            }
+            if (!kvh_elastic &&
+                cudaHostAlloc((void**) &kv_host, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 kv_host = nullptr;
                 err = "KV streaming: " + std::to_string(total >> 20) + " MB of pinned host memory not allocated";
                 return false;
@@ -2015,6 +2208,27 @@ struct Model::Impl {
                 if (l.kvh.ring <= 0) continue;
                 for (Layer::SeqKv& c : l.sk) {
                     k::kv_carve(kv_host + off, rows, o.kv_k, o.kv_v, o.kv_rot ? 3 : 0, c.kvh.kc, c.kvh.vc, c.kvh.q);
+                    if (kvh_elastic) {   // (the same arrays, as grow / trim / teardown register and release their steps)
+                        const size_t cbK = k::kv_code_bytes(o.kv_k), sbK = k::kv_scale_bytes(o.kv_k);
+                        const size_t cbV = k::kv_code_bytes(o.kv_v), sbV = k::kv_scale_bytes(o.kv_v);
+                        KvSlab sl;
+                        sl.seq = (int) (&c - l.sk.data());
+                        const int f[2] = {o.kv_k, o.kv_v};
+                        uint8_t* b = kv_host + off;
+                        for (int r = 0; r < 2; ++r) {
+                            if (f[r] == k::kKvBf16) {
+                                sl.a[r * 2] = b;
+                                sl.bpp[r * 2] = (size_t) k::kv_code_bytes(f[r]) * (size_t) g.n_kv;
+                            } else {
+                                sl.a[r * 2] = b;
+                                sl.bpp[r * 2] = (size_t) k::kv_code_bytes(f[r]) * (size_t) g.n_kv;
+                                sl.a[r * 2 + 1] = b + rows * k::kv_code_bytes(f[r]);
+                                sl.bpp[r * 2 + 1] = (size_t) k::kv_scale_bytes(f[r]) * (size_t) g.n_kv;
+                            }
+                            b += rows * k::kv_row_bytes(f[r]);
+                        }
+                        kv_slabs.push_back(sl);
+                    }
                     off += nb;
                     acct_kvh[D[(size_t) l.dev].id] += nb;
                 }
@@ -2031,7 +2245,8 @@ struct Model::Impl {
                     if (!dalloc(d.id, d.kg_map, d.nblk, err) || !dalloc(d.id, d.kg_cnt, 1, err)) return false;
                 }
             st.kv_host_gb = (double) total / (1u << 30);
-            st.kv_host_bytes = (long long) total;   // (the INFO's kv_ram_bytes: pinned now, this load)
+            st.kv_host_bytes = (long long) total;   // (the INFO's kv_ram_bytes: pinned now, this load - elastic: the
+                                                    //  reserved range, what the steps grow toward: the budget either way)
         }
         if (ic_rows() < o.max_ctx) {   // the index cache's host tier: every position (rows below rv unused), pinned, mapped
             const size_t per = (size_t) o.max_ctx * g.ix_dim * 2;
@@ -2532,8 +2747,11 @@ struct Model::Impl {
                       std::to_string(o.max_ctx) + " positions each";
             if (st.kv_ring > 0)
                 kv += ", streamed: " + std::to_string(st.kv_ring) + " positions a layer in VRAM, all " +
-                      std::to_string(o.max_ctx) + " in host memory (" + std::to_string((int) (st.kv_host_gb + 0.5)) +
-                      " GB pinned)";
+                      std::to_string(o.max_ctx) + " in host memory (" +
+                      (kvh_elastic ? std::to_string(kvh_step) + "-position steps up to " +
+                                       std::to_string((int) (st.kv_host_gb + 0.5)) + " GB, pinned with use"
+                                   : std::to_string((int) (st.kv_host_gb + 0.5)) + " GB pinned") +
+                      ")";
             info.push_back(kv);
         }
         // the Monitor's map of each GPU: the dense weights, the KV caches, the scratch, the DSpark draft, the routed
