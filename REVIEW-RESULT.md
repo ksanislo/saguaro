@@ -1,100 +1,117 @@
-# P125x review - MERGE-WITH-NITS
+# P125x review - FIX-FIRST
 
-MERGE-WITH-NITS. The P125x fix (a parked paused read never counts as on-disk, never written,
-never evicted; the batch control reader parses RESUME) is correct, gated so the feature-OFF
-paths are untouched, lock- and thread-clean, and its tests really exercise it; the nits below
-are LOW/doc-level, none blocking.
+FIX-FIRST. The step-2 invariant (a parked paused read is never on-disk, never written, never evicted)
+and the step-3 RESUME branch are correct, dead-branch-for-dead-branch gated with the feature off,
+lock-, thread- and stdout-clean, generator-reproduced and really tested - but ONE path still breaks
+the invariant's own promise: a paused conversation whose RAM park is refused spills its session
+file AFTER the guard that forbids that file was cleared, persisting the half-written cells as
+complete - the exact corruption this branch exists to end. Nits are LOW/doc, none blocking.
 
-Scope: `git diff 463c09b26..HEAD`. The base predates the two merge tips the plan names
-(77b98a439 P125j, 75b11fefd P125k), so the net diff also carries their branches' already-reviewed
-P125m/P124v2/P125e work (verdicts recorded in those log commits). Reviewed in depth: the P125x
-steps 512d8ce08 / a6dd3a7ec / 05f114e5a / f377052d2 / 5c972d2e2 and the merges' resolution of the
-pause chain (arm, capture, keep, park, release, adopt, resume).
+Scope: `git diff 463c09b26..HEAD` - the two manager-resolved merges (77b98a439 P125j, 75b11fefd
+P125k, read first, their round-6/round-5 verdicts in the log) plus the P125x steps (512d8ce08,
+a6dd3a7ec, 05f114e5a, f377052d2, 5c972d2e2) and the round's card-test fix (fc02445be, 7c58799e3).
+The pause chain was re-verified in full at HEAD: arm, capture, keep, park, adopt, resume, release.
+
+## Findings
+
+1. FIX-FIRST - a refused park spills a paused read's file with half-written cells as complete.
+   park_body attaches the pause to the image and MOVES the rows into it (generate.cpp:11531-11546),
+   then clears the record at generate.cpp:11547 (`drop_read_pause()`) BEFORE `put` (11550). If the
+   RAM park is refused - `ConversationCache::put` says no when `n > budget_ - held` (the image now
+   carries ~550 MiB of rows over a pool-shrunk budget - mortar's shape) or `make_room` cannot free
+   enough (conversation_cache.hpp:432-454,463-477 - P125x made other paused parks immovable, which
+   WIDENS this refusal) - the `if (!stored) spill()` at generate.cpp:11559 runs with
+   `read_pause.pos < 0`, so spill_current's guard (generate.cpp:11285-11288, "never spill a
+   conversation whose read is paused") passes and spill_from captures `live` - tokens THROUGH the
+   paused chunk - from the session and writes it with `SessionDir::write_now`
+   (generate.cpp:11096-11138). `write_now` has no pause guard: the P125x backstop lives only in
+   `SessionDir::write` (session_dir.cpp:140), and a fresh capture can never carry a pause field
+   anyway (conversation_cache.hpp:186-189). The next request then restores a complete-looking
+   file whose cells above the pause hold only the layers below it - silently wrong decode, the
+   trust cap (generate.cpp:20964-20990, 21161-21190) cannot apply to a disk image that never says
+   it is paused. Introduced in this range (the P125j merge ordered the clear before the put);
+   P125x's never-write/never-evict rules make the refusal path more likely, and the claim that a
+   paused entry "leaves only UNSAVED, where nothing readable is pretended" (REPORT step 2) holds
+   for release but not for this spill. Fix: skip the spill for a paused park - `if (!stored &&
+   !parked_paused) spill();` (the read's rows are gone with the refused image either way; the
+   honest loss then matches the policy's word). No test covers it: park_policy_test is the header
+   alone and test_priority's fakes never reach the C++ park - worth a card note or a named case.
+2. LOW (carried) - an abandoned paused park pins RAM to the hard floor at the default settings:
+   the idle exit the policy documents (park_policy.hpp:166-175, 184-194) needs `lim.idle_s > 0`,
+   and `SAGUARO_PARK_IDLE_S` defaults to 0 (generate.cpp:10938, park_tick gate 19152); with
+   make_room/evict_oldest holding it (conversation_cache.hpp:438, 469) only the severe floor
+   frees it - and parking OTHER conversations fails beside it (make_room false -> spill).
+3. LOW - "never evicted" over-claims: drop_superseded still removes a paused entry (unchanged,
+   conversation_cache.hpp:504-520, reached from put at 537); the report keeps it as an open
+   question (genuinely superseded), which is defensible - but the invariant sentence should say
+   make_room/evict/release, as the previous round asked and the wording still does not.
+4. LOW - the batch driver's `reused` is one attribute shared by all slots: reset per request at
+   engines/qfn/serve/server.py:2330, written by whichever read's RESUME the control reader sees
+   (2001-2011); with batch_slots>1 concurrent reads the continued line's figure
+   (serve/server.py:6000-6009) can carry another read's number. Same shape as the pre-existing
+   `self.progress`; card and the new test are batch_slots=1, so unobserved.
+5. LOW - lost_read.sh:203/210: `kill -0 "$LOW_PID"` succeeds for a dead-but-unreaped child, so
+   the new instant bail can still spin the 90 s loop briefly; harmless for a card script.
+6. DOC - the report's citations drifted against the merged tree (content verified at HEAD):
+   the RESUME print is generate.cpp:21222 (report :21219), the park's `!parked_paused` write guard
+   is 11551 (report :11549, block 11531-11549 vs its 11527-11549), saved()'s same-head clause is
+   session_dir.cpp:196 (report :191), entries_of is park_release.hpp:19-29 (report :15-23 - the
+   pre-fix file), the solo RESUME branch is engines/qfn/serve/server.py:3050 (report :3039).
+7. DOC (carried) - report prose cites outside-repo paths (REPORT :118 the pinned ggml under
+   /data, the .venv interpreter :78/:120, FIX-REPORT :59); no secrets - the diff's api_key lines
+   all DROP the key from test copies, and the card scripts' /opt .venv default is the pre-existing
+   convention (already at the base in three scripts).
+8. DOC (carried) - serve/server.py:420-421 still says "a batch slot's read is never cut
+   (keeps_stopped_read and not batch)" - stale since this range's P125m gate (6054-6058 cuts
+   batch with pauses_batch_read). The carried P124v2 stale-stage_ms nit (:4644/:4830) also stands.
 
 ## What verifies
 
-- Generated file: `tools/saguaro/extract_qfn_engine.py` re-run reproduces `serve/qfn_engine.py`
-  byte-identically (sha256 7f4587be... before == after, tree clean); the WIP commit 05f114e5a
-  carries source + regen together, the same 11-line hunk in both. No hand-edit.
-- OFF path: every new branch is gated on a pause that only exists when SAGUARO_LAYER_PAUSE armed
-  it - prefill.cpp:3000-3001 (`lp_on` needs the hook AND `layer_pause_wanted()`), park's
-  `read_pause.pos >= 0` (generate.cpp:11532), `SavedConversation::paused()`
-  (conversation_cache.hpp:189). With the feature off: park_policy.hpp:156/165 conditions reduce
-  to the old ones, park_release.hpp:24-25 keeps the old short-circuit (and the old
-  null-image-into-saved() shape), conversation_cache.hpp:438/469, session_dir.cpp:140 are dead,
-  and the PauseArm hook (generate.cpp:21561-21565) is armed but never consulted. Byte-identical.
-- Locks/threads: the diff adds no mutex, lock_guard, thread or atomic (diff-scan empty). Cache has
-  no lock by design and everything new runs on the serve-loop thread (park_tick generate.cpp:19116,
-  entries_of/release park_release.hpp:19/42); `SessionDir::mu_` is taken only inside
-  saved()/write()/claim() with no nesting; `image->paused()` reads immutable parked fields.
-- Stdout: the RESUME branch (engines/qfn/serve/server.py:2001-2011, qfn_engine.py:1564+) prints
-  nothing and yields nothing - line cadence through `_control` is unchanged; the engine's
-  RESUME printf (generate.cpp:21222) is a whole-line printf from the serve-loop thread, as before.
-  `reused` (qfn_engine.py) has exactly one consumer, the continued line
-  (serve/server.py:6000-6009), gated by `resume_note` (set at :6232 from the cut's pos) - the
-  value an ordinary request now also carries is inert.
-- Invariant coverage: entries_of (park_release.hpp:22-26) reads the SHARED image's `paused()`, so
-  the same-head clause (session_dir.cpp:184-191) can no longer call a paused park on-disk beside
-  the stale leg-1 file; plan() skips it in the drop pass (:156) and the write_drop pass (:165-175,
-  hard floor only, unsaved) and in the idle pass (:187-192, unsaved); release() refuses its write
-  (:52-57); SessionDir::write refuses outright (session_dir.cpp:140); make_room/evict_oldest hold
-  it (conversation_cache.hpp:437-439, 468-470). Claim on the card shape: run 2 adopts the paused
-  image (generate.cpp:20964-20974), lands at the chunk end (70,400 = pause_pos+tokens) and go_on
-  re-enters the newest chunk (21161-21172) - reuse 70,400, not the stale 42,240.
-- Tests really exercise it: park_policy_test.cpp:157-186 - the stale (on_disk+paused) entry is
-  neither droppable under ordinary pressure nor written at idle, and leaves unsaved at the hard
-  floor - fails without the plan() changes; test_priority.py:1543-1564 drives the REAL
-  `_qfn_engine_class` driver (batch_slots=1 -> generate -> generate_batched -> _control,
-  qfn_engine.py:2522-2531/1872) against a fake engine whose RESUME precedes its first PP - fails
-  without the _control branch (the per-request reset, qfn_engine.py:1872-ish/1187, leaves 0).
-- Run here (one at a time, no GPU, no servers): `serve.test_priority` - 83 tests OK (122.6 s),
-  incl. the new batch RESUME case and IdleGraceDefault (grace back at 5, serve/server.py:420).
-  `park_policy_test.cpp` compiled clean standalone (g++ -std=c++20) - not run: the plan names
-  only serve.test_priority.
-- No secrets (diff-scan: only api_key-DROPPING lines in card scripts); code writes stay in-repo
-  (card scripts default to `scratch/...`); the two absolute paths in the diff are report prose
-  (nit 4).
+- Generated file: `tools/saguaro/extract_qfn_engine.py` re-run here reproduces serve/qfn_engine.py
+  byte-identically (sha256 7f4587be before == after, tree clean); 05f114e5a carries source + regen
+  together, the same 11-line hunk in both. No hand-edit.
+- OFF path: every step-2 branch keys off `SavedConversation::paused()` (conversation_cache.hpp:189,
+  immutable parked fields), true only after a captured layer pause - which needs
+  `stop_between_layers != nullptr && layer_pause_wanted()` (prefill.cpp:3000-3001) at the single
+  pause block (5546-5575). With that off, entries_of short-circuits to the old expression
+  (park_release.hpp:24-25), plan()'s conditions reduce pass-by-pass (park_policy.hpp:156,165,187-192
+  are no-ops for paused=false), the cache guards (438/469), the write refusal (session_dir.cpp:140)
+  and the release guard (park_release.hpp:56) are dead. The step-3 RESUME parse runs with the
+  feature off too, but `reused` has one consumer - the continued line, gated by `resume_note`
+  (serve/server.py:6000-6009, 6010 falls back to the numberless wording) - inert otherwise.
+- Locks/threads: the range's C++ diff adds no mutex/lock_guard/unique_lock/std::thread/std::atomic
+  (scan empty). The pause hook is armed per run on the thread that runs it (PauseArm
+  generate.cpp:21561-21565; the pipelined reader thread calls the SAME run lambda at 21838 and is
+  joined before the hook/`stop_at_chunk` drop, 21850-21859), `stop_between_layers` is consulted
+  only inside Prefill::run_impl (prefill.cpp:5549), and the stale-STOP risk is closed by the
+  per-request reset (generate.cpp:19683). entries_of/plan/release all run on the serve-loop thread
+  (park_tick 19116 <- 19513/19543/23514); the cache is lock-free by design; SessionDir::mu_ is
+  taken only inside saved()/write()/claim(), never nested.
+- Stdout: the RESUME branch prints nothing and yields nothing (line cadence through _control
+  unchanged); the engine's RESUME printf is a whole line before its first PP (21222), so the
+  continued line reads the engine's real figure at its exact moment - the shape fc02445be's
+  fix-report documents against the mortar log.
+- Tests real: park_policy_test.cpp's 8 new checks pin each new branch (stay under budget/pressure/
+  pool-full, unsaved only at the hard floor, stale file never droppable - including the paused+
+  on_disk pair - and idle unsaved with and without a folder); TheResumeLine's batch case drives the
+  REAL qfn driver at a fake batch_slots=1 engine and asserts `reused == 42240` at the first
+  heartbeat - red without the _control branch. fc02445be's card fixes check out: per-run session
+  folder, named FAIL on a non-empty folder at readiness, instant bail on a returned low request
+  (LOW_PID set at lost_read.sh:189, before the cuts), and the per-cut bar - each
+  "continued: M reused" reaching its "paused at P" position - fails the plan's lost shape by name;
+  the answer-pause line cannot match the pattern. bash -n clean.
+- Report fidelity: the step-1 trace holds at HEAD - DONE keep 23871-23900 (any lp_pos >= 0, no
+  first-pause special case), the mismatch guard 23961-23969, park capture + never-write 11531-11551,
+  turn/spill guards 11181/11288, adopt re-arm + trust cap 20964-20990, go_on clamp 21161-21190,
+  capture inline 21569-21573 / reader leg 21914-21943, periodic checkpoints 12007-12040, park_tick
+  19116-19202.
+- No secrets, no out-of-repo writes: code stays in-repo; configs drop api_key.
 
-## Findings (severity)
+## What ran here
 
-1. LOW - a parked paused read that is never resumed holds its RAM until the hard floor with the
-   defaults. evict_oldest/make_room hold it (conversation_cache.hpp:438/469) and plan() releases
-   it only `hard` (park_policy.hpp:166-174) or past the idle limit (:187-191) - but
-   SAGUARO_PARK_IDLE_S defaults to 0, so an abandoned cut read's park (client gone; "resumes
-   within seconds" then false) is evictable by nothing. Consequence: once budget/pool fills with
-   such parks, make_room returns false and the physical-RAM gate refuses new parks
-   (generate.cpp:11422-11427, 11466-11472 -> spill, no corruption), and park_tick re-plans every
-   second against an unreachable `need`. Accepted trade per the report ("stays under
-   budget/pressure/pool-full"); worth a SETTINGS.md sentence or an idle bound on paused parks.
-2. LOW - the commit-message/doc claim "never evicted" is broader than the code:
-   ConversationCache::drop() (conversation_cache.hpp:341-348) and drop_superseded() (:504-520)
-   still remove a paused entry - the first is what the severe/idle unsaved release needs, the
-   second is the report's open question 2. Traced the reachable paths: same-conversation matches
-   TAKE the entry (20550-20555) rather than supersede it, and borrows deeper than pause_pos are
-   refused (20531-20540), so drop_superseded's exposure is a lost (re-readable) read, never a
-   half-written one - consistent with leaving it, but park_policy.hpp:18-21 should say "never
-   evicted for another snapshot" (make_room/evict) rather than reading absolute.
-3. LOW (carried, not P125x) - the P124v2 round-3 nit ships in this diff's merged tip:
-   serve/server.py:4644 `_read_span_s` subtracts `stat.read_hb`'s stage_ms, and the read-restart
-   branch (:4828-4838) never clears `read_hb` (set only at :4734), so the first beats of a
-   retried/sliced read under-subtract by the previous leg's staging (rate slightly high for a
-   second). Recorded green-with-nits at 5c9551527; one-line clear at 4830 would close it.
-4. NIT - stale parenthetical: serve/server.py:420 says "a batch slot's read is never cut
-   (Service._sliced: keeps_stopped_read and not batch)", but _sliced since P125m also cuts a
-   batch engine's GEN-lane read via `pauses_batch_read` (serve/server.py:6056-6058, and the
-   QfnEngine docstring at 10039-10044 says so). The grace-5 decision itself stands (slot reads
-   are indeed never cut; the engine arms only where it captures, generate.cpp:21561-21565);
-   wording only.
-5. NIT - REPORT-p125x-resume-keep.md:117-120 quotes outside-repo paths (build's GGML dir, the
-   venv interpreter) in prose; same wording nit raised in earlier rounds - harmless, but the
-   report is the natural place to say "on the manager's box" instead.
-
-## Not re-litigated
-
-P125k's narrowed waits (conversation_copy.hpp:303-324, conversation_snapshot.cpp:404-448,
-conversation_state.cpp:47-57) and the P124v2/P125e hunks are the branches' reviewed states as
-resolved by the manager's merges; the merge-resolution spots that matter to P125x (keep
-23871-23901, park 11528-11551, adopt 20956-20989, borrow 20531-20540, resume 21161-21189, arm
-21559-21575, concurrent leg 21912-21946, resume H2D order prefill.cpp:3249-3259 with the
-stream-sync the BLOCKER round demanded) were re-checked line by line here and are coherent.
-The end-to-end proof stays what the plan says: lost_read.sh on mortar (manager's step).
+- serve.test_priority (the plan's module, alone): 83 tests OK (111.8 s),
+  /opt/llm/saguaro/.venv/bin/python -m unittest serve.test_priority.
+- park_policy_test.cpp: compile-checked (`g++ -std=c++20 -fsyntax-only -I engines/qfn/include`);
+  NOT run - the plan names only serve.test_priority. No build, no servers, no GPUs.
+- tools/saguaro/extract_qfn_engine.py (byte-identical regen, tree left clean);
+  bash -n tools/card_tests/lost_read.sh.
