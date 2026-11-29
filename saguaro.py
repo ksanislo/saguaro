@@ -7014,6 +7014,16 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
+    # (SAGUARO_DS4_SLOT_KEEP=0 turns that off).  The folder is the model's var/slots, like the QFN configs'
+    # --session-dir, so a repack does not drop what earlier runs kept; a folder the config before names wins.
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+        env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
+        ok(f"kept conversations: {slots} (SAGUARO_DS4_SLOT_DIR; SAGUARO_DS4_SLOT_KEEP=0 turns keeping off)")
+    except OSError as e:
+        warn(f"{slots}: {e} - the kept conversations go to the engine's own folder (<pack>/slots)")
     if env:
         cfg["env"] = env
     if a.host:

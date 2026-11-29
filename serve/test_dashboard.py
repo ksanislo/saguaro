@@ -1594,7 +1594,8 @@ const strs = (v, out = []) => {
 };"""
 
     def test_opening_settings_while_unloaded_asks_only_running(self):
-        # (the P2 review's L3: Settings' six asks - settings, mcp, api/context, api/port, api/thinking-budget,
+        # (the P2 review's L3: Settings' seven asks - settings, mcp, api/context, api/port, api/network,
+        # api/thinking-budget,
         # api/update - are upstream requests behind llama-swap too, and the dialog's open effect fired them all:
         # a click that wanted the dialog, not the model. Every loader now refuses while the gate is closed, the
         # server-backed rows say "unloaded - the next message loads it" (the browser's own settings show all
@@ -1615,6 +1616,7 @@ globalThis.fetch = async (u) => { log.push(u);
     : u === "mcp" ? {servers: [{status: "ready", name: "x", transport: "stdio", tools: [{tool: "t"}]}], tools: 1}
     : u === "api/context" ? {context: 32768, min: 4096, max: 262144}
     : u === "api/port" ? {port: 8080, restarts: false, saved: true}
+    : u === "api/network" ? {allow: ["192.168.40.0/22"], idle_s: 5, saved: true}
     : u === "api/thinking-budget" ? {budget: 0, supported: true, saved: true}
     : u === "api/update" ? {enabled: false, current: "9.9.9"}
     : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
@@ -1628,12 +1630,12 @@ await sv.poll();                                                // (back on the 
 await new Promise((ok) => setTimeout(ok, 100)); sv.stopPoll();
 console.log(JSON.stringify({unloaded,
   asked: log.filter((u) => !u.endsWith("/running") && u !== "health" && u !== "metrics"),
-  loaded: st.S.ctxInfo !== null && st.S.portInfo !== null && st.S.thinkBudget !== null && st.S.update !== null
-          && (st.S.mcp.servers || []).length === 1}));""")
+  loaded: st.S.ctxInfo !== null && st.S.portInfo !== null && st.S.netInfo !== null && st.S.thinkBudget !== null
+          && st.S.update !== null && (st.S.mcp.servers || []).length === 1}));""")
         self.assertEqual(got["unloaded"]["log"], ["/running"])   # (the open dialog asked nothing of the model)
         self.assertTrue(got["unloaded"]["note"])                 # (Tools says what stands in for the servers)
-        self.assertEqual(sorted(got["asked"]), sorted(["settings", "mcp", "api/context", "api/port",
-                                                       "api/thinking-budget", "api/update"]))   # (ready: all six once)
+        self.assertEqual(sorted(got["asked"]), sorted(["settings", "mcp", "api/context", "api/port", "api/network",
+                                                       "api/thinking-budget", "api/update"]))   # (ready: all seven once)
         self.assertTrue(got["loaded"])
 
     def test_the_meter_re_estimates_when_the_chat_changes_while_unloaded(self):
@@ -1819,6 +1821,49 @@ console.log(JSON.stringify({about: strs(aboutTree), head: strs(headTree), report
         self.assertIn("on this machine", " ".join(got["head"]))
         self.assertNotIn("9.9.9", got["report"])                       # (Copy report: the engine's INFO pairs are out)
         self.assertIn("Engine: arena_mib=70000 engine_kind=qfn experts=13824", got["report"])  # (... its facts stay)
+
+    def test_network_shows_the_allow_list_and_the_idle_grace(self):
+        # (S1: Settings > Network - the server's live allow list and the low-priority idle grace in the page's own
+        # words, a run without a config said instead of offered, and a supervised server pointing at its supervisor.
+        # The entry check is parse_allow's, told here: a bad entry names itself, good ones pass.)
+        got = self.node(self.WALK + """
+const se = await import(web + "/settings.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const shoot = async (f) => { let t; const c = () => { t = f(); return null; };
+                             render(html`<${c}/>`, el); await new Promise((ok) => setTimeout(ok, 50)); return strs(t); };
+st.S.netInfo = {allow: ["192.168.40.0/22", "10.0.0.5/32"], idle_s: 7.5, saved: true};
+const shown = await shoot(se.Network);
+st.S.netInfo = {allow: [], idle_s: 5, saved: false};
+const unsaved = await shoot(se.Network);
+st.S.netInfo = {allow: [], idle_s: 5, saved: true}; st.S.health.supervisor = "llama-swap";
+const under = await shoot(se.Network);
+const checks = {bad: sv.allowError("192.168.400.0/22"), mixed: sv.allowError("192.168.40.0/22, 10.0.0.5 ::1"),
+                scoped: sv.allowError("fe80::1%eth0"), pfxBig: sv.allowError("fe80::1/200"),
+                grace0: sv.idleError("0"), graceBig: sv.idleError("3601"),
+                list: sv.allowList("192.168.40.0/22, 10.0.0.5\\nfe80::1")};
+console.log(JSON.stringify({shown, unsaved, under, checks}));""")
+        shown = " ".join(got["shown"])
+        self.assertIn("Answer only these networks", shown)
+        self.assertIn("192.168.40.0/22, 10.0.0.5/32", shown)     # (the applied list, as the server holds it)
+        self.assertIn("Low-priority idle grace", shown)
+        self.assertIn("7.5", shown)                              # (the grace it reads now, not the default)
+        self.assertIn("no restart", shown)                       # (said: the change is followed at once)
+        unsaved = " ".join(got["unsaved"])
+        self.assertIn("Every client the listening address reaches", unsaved)
+        self.assertIn("without a config", unsaved)               # (nothing offered that could not be saved)
+        self.assertNotIn("Save", unsaved)
+        under = " ".join(got["under"])
+        self.assertIn("This server runs under", under)           # (llama-swap owns it: the row points there)
+        self.assertIn("llama-swap", under)
+        self.assertIn("192.168.400.0/22 is not a network", got["checks"]["bad"])   # (parse_allow's check, in words)
+        self.assertEqual(got["checks"]["mixed"], "")
+        self.assertEqual(got["checks"]["scoped"], "")            # (a scoped IPv6, as parse_allow takes it in)
+        self.assertIn("not a network", got["checks"]["pfxBig"])  # (the shape passes, parse_allow refuses the 200)
+        self.assertEqual(got["checks"]["grace0"], "")
+        self.assertIn("3600", got["checks"]["graceBig"])
+        self.assertEqual(got["checks"]["list"], ["192.168.40.0/22", "10.0.0.5", "fe80::1"])
 
 
 if __name__ == "__main__":

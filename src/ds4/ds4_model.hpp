@@ -311,7 +311,8 @@ public:
     size_t reader_check_notes() const;
     /// Engram lookups so far: decode's rows / hits / reads, then the background reads' (out[0..5])
     void reader_eg_counts(int64_t out[6]) const;   // (device-wide syncs / off-thread run calls counted while a run was in flight)
-    /// DS4_ELASTIC_CONV=1 (--parallel): every conversation's KV backed as it grows, out of one pool made at load.
+    /// elastic KV (PLAN-ds4-elastic; DS4_ELASTIC_CONV=1 forces it on, =0 off): every conversation's KV backed as it
+    /// grows, out of one pool made at load.
     /// seq_backed: the positions s holds now (max_context where not elastic);
     /// seq_can_back: whether the pool could back s to `tokens` now; seq_reserve: s backed to `tokens` (false: the pool
     /// is short, nothing taken); seq_release: s's backing back to the pool and its state cleared (set it aside first).

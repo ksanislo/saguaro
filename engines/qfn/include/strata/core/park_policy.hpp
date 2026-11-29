@@ -6,15 +6,23 @@
 //     be able to pin for live context anyway.  Their budget is what the live K/V does not hold right now, so a slot
 //     that grows or a new conversation shrinks it and the oldest parked entries leave.
 //   * They never take room from the weights or from live context: when the host's available RAM falls under the
-//     floor (the kernel reports memory stalls, or swap is already in use - P124x), they are released until it is
-//     back above it.  The engine's own pinned weights and K/V pool are credited back when judging that
+//     floor (the kernel reports memory stalls, or swap is MOVING - P124x, PLAN-p125y: a swap level that only
+//     sits there is the memory of a past storm), they are released until it is back above it.  The engine's own pinned weights and K/V pool are credited back when judging that
 //     (Memory::own_pinned) - down to the hard floor: a resident-RAM engine is meant to hold most of the host, and
 //     dropping parks cannot change that, but below the hard floor - or with the kernel already moving pages to
 //     swap - the raw reading decides and the releases fire anyway (PLAN-p124a, PLAN-p124x).
 //   * Otherwise they stay: nothing expires by age unless SAGUARO_PARK_IDLE_S says so.
 // An entry whose session file is written leaves at once.  One that is not yet on disk has its write started now (no
 // write delay) and its RAM goes back when the write ends; it is dropped unwritten only when the available RAM is
-// under the hard floor (--conversation-cache-min-free-mib), where pinned live context would be at risk.
+// under the hard floor (--conversation-cache-min-free-mib), where pinned live context would be at risk - and not
+// even then with Limits::keep_unsaved (PLAN-p125y: the expert RAM tier gives way first, and a conversation leaves
+// only with its file complete).  With keep_unsaved that last sentence is literal (c3 fix): the unwritten entry is
+// WRITTEN (Do::write: the write is queued and expedited, the entry KEEPS its RAM this tick) and only a later tick,
+// when the folder reports the file complete, may release it - a conversation never leaves RAM with "on disk: no".
+// P125x: an entry parked WITH a prompt read paused between two layers of a chunk has no file that could hold it
+// (the session file carries no pause rows, and its cells past the pause are written for the lower layers alone):
+// it is never dropped as if a file covered it and never written - it leaves unsaved only under the hard floor,
+// or past the idle limit where nobody is coming back for it.  The read that made it resumes within seconds.
 #pragma once
 
 #include <algorithm>
@@ -23,6 +31,7 @@
 #include <istream>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core::park {
@@ -40,6 +49,20 @@ struct Limits {
     // owners swap pages back in or exit, so the bar is deliberately above dust - it holds while swap holds,
     // which is exactly "the host moved working pages to disk and they are still there".  0: off.
     uint64_t swap_bytes = 256ull << 20;
+    // SAGUARO_PARK_SWAP_IO_MIB (PLAN-p125y c3): swap-in + swap-out bytes per sampling interval above this say
+    // the swap over the bar is MOVING - a storm. A resident-RAM engine's own 68 GiB load parks gigabytes in
+    // swap and the kernel keeps them there for hours: level alone voided the credit forever on mortar's card
+    // of 2026-11-29 (the tier gave back all 68 GiB for a raw reading that never left 12 GiB, and the parks
+    // went anyway). The default sits above a full host's file-thrashing leak (~30 MiB/s measured there) and
+    // under every real storm (GBs a minute, PLAN-p124x); 0: any movement is a storm. Only consulted when the
+    // caller supplies Memory::swap_recent (see swap_high).
+    uint64_t swap_io_bytes = 128ull << 20;
+    // PLAN-p125y: under RAM pressure a conversation leaves only once its session file is complete, so it can be
+    // restored from disk - never "dropped unsaved".  Set when there is a session folder to write to: past the hard
+    // floor an unwritten entry is written at once (its RAM comes back when the write ends) instead of dropped, the
+    // expert RAM tier's give-way having answered the pressure first.  Off (the old rule) without a folder: there
+    // an unwritten entry that must go is still dropped, as the cache always did - nothing can write it.
+    bool keep_unsaved = false;
 };
 
 struct Memory {
@@ -58,6 +81,11 @@ struct Memory {
     // raw reading decides again: on the mortar box the host ran 2-5 GiB of swap and 100k+ major faults while the
     // credited `available` still read calm, so the parks never gave back before the storm.
     std::optional<uint64_t> swap_used;
+    // PLAN-p125y c3: swap-in + swap-out bytes since the previous sample (the kernel's pswpin+pswpout): whether
+    // the swap is MOVING.  A level over the bar without movement is a past storm's residue - the resident mode's
+    // own load is what put it there, and no release drains it - so it does not void the credit (see swap_high).
+    // Nullopt (no counter, or the first sample): the level decides alone, exactly as P124x wrote it.
+    std::optional<uint64_t> swap_recent;
 };
 
 struct Entry {
@@ -65,10 +93,11 @@ struct Entry {
     double idle_s = 0.0;
     bool on_disk = false;   // its session file (or a newer one of the same conversation) is written
     bool keep = false;      // holds a pinned shared prefix, or is being borrowed from: never released
+    bool paused = false;    // P125x: parked with a prompt read paused mid-chunk: no file can hold it (park_release)
 };
 
 enum class Why { budget, pressure, severe, idle };
-enum class Do { drop, write_drop, drop_unsaved };
+enum class Do { drop, write_drop, drop_unsaved, write };
 struct Action {
     uint64_t serial = 0;
     Do what = Do::drop;
@@ -102,8 +131,16 @@ inline bool severe(const Memory& m, const Limits& l) { return m.available && *m.
 
 /// P124x: swap the kernel already holds above the limit - the host is out of RAM NOW, and the pinned tier is not
 /// "the resident mode working" any more: it is the reason the rest had to move to disk.  (0 swap limit: off.)
+/// P125y c3 (mortar's card of 2026-11-29): on a resident-RAM box the LEVEL alone rules forever - the engine's
+/// own 68 GiB load parked 1.3 GiB in swap (and it even DRAINED, 1.4 -> 1.3, between rounds), the bar voided the
+/// credit every tick from then on, the raw 12 GiB under the 16 GiB floor asked ~5 GiB back every tick, the tier
+/// gave all 68 GiB of it and `available` never moved, and the parks went anyway.  With the activity reading
+/// (`swap_recent`) the rule says what P124x meant: pages moving to or from disk NOW.  No activity reading: the
+/// level decides, as before.
 inline bool swap_high(const Memory& m, const Limits& l) {
-    return l.swap_bytes > 0 && m.swap_used && *m.swap_used > l.swap_bytes;
+    if (l.swap_bytes == 0 || !m.swap_used || *m.swap_used <= l.swap_bytes) return false;
+    if (m.swap_recent) return *m.swap_recent > l.swap_io_bytes;
+    return true;
 }
 
 /// The bytes pressure asks back: up to an eighth above the floor, so one release does not leave it at the edge.
@@ -147,29 +184,50 @@ inline std::vector<Action> plan(const std::vector<Entry>& entries, uint64_t park
     // on disk already: gone at once, oldest first
     for (size_t i = 0; i < entries.size() && more(); ++i) {
         const Entry& e = entries[i];
-        if (e.keep || !e.on_disk) continue;
+        if (e.keep || e.paused || !e.on_disk) continue;
         out.push_back({e.serial, Do::drop, stalls && need == 0 ? Why::pressure : why});
         taken[i] = 1;
         freed += e.bytes;
     }
     // not on disk: written now and freed when the write ends; unwritten only under the hard floor, or when there
-    // is no folder to write to and the budget itself is exceeded (the cache's own limit, as before)
+    // is no folder to write to and the budget itself is exceeded (the cache's own limit, as before).  PLAN-p125y
+    // c3 fix: with keep_unsaved the entry is only WRITTEN (Do::write) - its RAM stays with it and a later tick
+    // drops it once the file is complete: a conversation never leaves RAM "on disk: no".
     for (size_t i = 0; i < entries.size() && more(); ++i) {
         const Entry& e = entries[i];
-        if (e.keep || e.on_disk) continue;
-        Action a{e.serial, Do::write_drop, stalls && need == 0 ? Why::pressure : why};
-        if (hard && (why == Why::pressure || !can_write)) a = {e.serial, Do::drop_unsaved, Why::severe};
+        if (e.keep || (e.on_disk && !e.paused)) continue;
+        if (e.paused) {
+            // P125x: a file cannot carry this image (pause rows, half-written cells past the pause): the only
+            // release is an unsaved one, and only under the hard floor - otherwise it stays until the paused
+            // read comes back for it, which is seconds away at the latest (the priority resume grace)
+            if (!hard) continue;
+            out.push_back({e.serial, Do::drop_unsaved, Why::severe});
+            taken[i] = 1;
+            freed += e.bytes;
+            continue;
+        }
+        // P125y: with keep_unsaved an unwritten entry is WRITTEN first (it keeps its RAM this tick) - never dropped unsaved
+        Action a{e.serial, lim.keep_unsaved && can_write ? Do::write : Do::write_drop,
+                 stalls && need == 0 ? Why::pressure : why};
+        if (hard && !lim.keep_unsaved && (why == Why::pressure || !can_write)) a = {e.serial, Do::drop_unsaved, Why::severe};
         else if (!can_write && over > freed) a = {e.serial, Do::drop_unsaved, Why::budget};
         else if (!can_write) continue;
         out.push_back(a);
         taken[i] = 1;
-        freed += e.bytes;
+        freed += e.bytes;   // (write_drop: when its write ends; Do::write: when the file is complete and a later
+                            //  tick drops it - the shortfall stays covered until then, exactly as before)
     }
     if (lim.idle_s > 0.0)
         for (size_t i = 0; i < entries.size(); ++i) {
             const Entry& e = entries[i];
-            if (taken[i] || e.keep || e.idle_s <= lim.idle_s || (!e.on_disk && !can_write)) continue;
-            out.push_back({e.serial, e.on_disk ? Do::drop : Do::write_drop, Why::idle});
+            if (taken[i] || e.keep || e.idle_s <= lim.idle_s) continue;
+            // P125x: idle and paused (nobody came back for the read): unsaved - writing it would lose the
+            // pause's rows and persist the half-written chunk as complete, and "its file is written" is not
+            // true of a paused image however the folder's file of its conversation reads
+            if (e.paused) { out.push_back({e.serial, Do::drop_unsaved, Why::idle}); continue; }
+            if (!e.on_disk && !can_write) continue;
+            out.push_back({e.serial, e.on_disk ? Do::drop
+                              : lim.keep_unsaved && can_write ? Do::write : Do::write_drop, Why::idle});
         }
     return out;
 }
@@ -201,6 +259,22 @@ inline bool reuse_turn_state(bool captured, bool single_stage, bool nothing_ran,
 inline bool adopt_turn_capture(bool captured, bool single_stage, bool no_retained, bool nothing_ran,
                                bool same_tokens, bool no_images) {
     return no_retained && reuse_turn_state(captured, single_stage, nothing_ran, same_tokens, no_images);
+}
+
+/// PLAN-p125k: the streams a NARROWED park/restore wait waits for on device `dev`, out of a scope of
+/// (device, stream) pairs naming the streams THIS conversation's queued compute rides on: only the pairs
+/// that lie on `dev` - waiting on another device's stream would wait on the wrong card. Whether the sync
+/// narrows at all is the caller's term (no scope registered: the whole-device sync, as before); given a
+/// scope, a pair list naming no stream on `dev` selects nothing here and the wait is then this thread's
+/// own copy stream alone - the bytes its own copies queued - which is what the wait must be on a device
+/// where this conversation's compute ran elsewhere. `S` is the stream handle: the caller uses cudaStream_t,
+/// a test can use int tags - the wait-set decision is what is checked, without a device (as the rules above).
+template <class S>
+inline std::vector<S> wait_streams(const std::vector<std::pair<int, S>>& scope, int dev) {
+    std::vector<S> out;
+    for (const auto& p : scope)
+        if (p.first == dev) out.push_back(p.second);
+    return out;
 }
 
 }  // namespace strata::core::park

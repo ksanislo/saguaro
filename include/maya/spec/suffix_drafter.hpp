@@ -4,8 +4,12 @@
 // output quotes its input (edits, refactors, repeated code) the continuation is usually exact, and a verify pass
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
-// Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
-// fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
+// Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in an
+// open-addressing table, so memory is bounded (~20 bytes per history token at `capacity_tokens`) and appends are
+// O(1). The table starts small and doubles as the history fills it, up to the capacity: a drafter beside a short
+// conversation costs what that conversation writes, not what its ceiling could reach (PLAN-ds4-elastic, Ken's rule:
+// context not in use costs nothing). Rebuilding the table replays the history in order, so every slot holds the same
+// trigram with the same most-recent-first positions: the proposals are what the fixed table's would have been.
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 #pragma once
@@ -40,13 +44,16 @@ private:
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
-    Slot* find_slot(uint64_t key, bool insert);
+    Slot* find_slot(uint64_t key, bool insert, bool* fresh = nullptr);
     uint64_t key_at(size_t end) const;
+    void grow();   // (double the table toward the capacity and lay the whole history into it again)
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    size_t cap_ = 0;      // (the ceiling: the next power of two of twice capacity_tokens)
+    size_t filled_ = 0;   // (slots holding a key: at half the table the table doubles)
     int last_match_ = 0;
 };
 

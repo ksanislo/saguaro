@@ -1240,6 +1240,10 @@ public:
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
     bool prefill_finish(std::string& err);
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)
+    int prefill_keep_slots() const;                        // the main-slot keep that chunk was picked against -
+                                                           // pool_keep's number, or the pool's floor when a chunk
+                                                           // under glmfast::kPromptAmortChunk called for the deeper
+                                                           // lend (P125w, prompt_lend_keep; 0: no prompt path)
     /// Called (from any thread) when a chunk has gone through every layer: (positions done, total); false cancels
     /// the prompt (prefill then returns false with err "cancelled" and the sequence must be reset).
     std::function<bool(int64_t, int64_t)> prefill_progress;

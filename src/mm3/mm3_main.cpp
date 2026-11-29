@@ -2,7 +2,7 @@
 //
 //   maya-mm3 --pack <model>/maya-mm3 --serve [options]     Maya's engine protocol on stdin / stdout
 //
-// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
+// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop keepread`; per request
 // `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms> <tok/s> <reused>` while the prompt
 // is read, `T <id>` lines, `STAT ...` every 8 tokens and `DONE <generated> <prompt> <prompt ms> <decode ms>
 // <stop|length|cancel> 0 0 <reused> <hits> <lookups>` (the decode's routed experts in VRAM / all); `STOP` ends a
@@ -62,6 +62,7 @@
 #include "mm3_sample.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -598,7 +599,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         return e == nullptr || std::atoi(e) != 0;
     }();
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
-    std::printf("READY %d stop\n", m.max_ctx());
+    // (parity audit, shared/server gap: READY says its own `keepread` - P124j's keep of a STOPped read has no switch
+    //  here, so the word always rides: the tokens it read stand in the state, its cancel DONE reports how far it read
+    //  (the DONE's reused), and the next request of the same prompt reads only the rest.  serve/server.py takes
+    //  keeps_stopped_read from the word; its engine_kind=mm3 rule is only the fallback for a binary predating the word.)
+    std::printf("READY %d stop keepread\n", m.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "saguaro mm3 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, QUIT\n");
 #if defined(SIGPIPE)
@@ -1044,7 +1049,10 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         else SlotStore::note("conversations are saved with KV streaming only (SAGUARO_MM3_SLOT_DIR ignored)");
     }
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
-    std::printf("READY %d stop multi=%d\n", m.max_ctx(), N);
+    // (the same word as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
+    //  cancel DONE reports how far, release() hands the sequence back holding them, and the next request of that
+    //  prompt takes the sequence whose tokens it extends the most) - P124j)
+    std::printf("READY %d stop multi=%d keepread\n", m.max_ctx(), N);
     std::fflush(stdout);
     std::fprintf(stderr, "saguaro mm3 serve: %d conversations at once (--parallel); GEN <max_new> [keys] rid=<id> <ids>; "
                          "STOP <rid>, STOP, QUIT\n", N);
@@ -1999,6 +2007,8 @@ int usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     // cuBLAS gives the same bits run after run only with its workspace pinned (its notes on reproducibility): before
     // any handle; a setting the caller made stays
     if (std::getenv("CUBLAS_WORKSPACE_CONFIG") == nullptr) {

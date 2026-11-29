@@ -10,10 +10,10 @@
 // experts in VRAM / all); `STOP` ends a request early, `QUIT` the engine.  A prompt that
 // continues the state (the conversation so far) reuses it; one that only shares the last prompt's start goes back to
 // that prompt's end; anything else starts over.  `GENI <max_new> [keys] <file> <ids>` carries the prompt's pictures
-// (the file: see read_pics); the state is shared only where the same picture sits at the same place.  With
-// SAGUARO_DS4_SLOT_KEEP=1 the conversations are kept when another one takes the model (a slot each: the state, the
-// compressed KV included), and across runs in SAGUARO_DS4_SLOT_DIR - so a request that does not continue the state but
-// does continue a kept conversation reads only its new tokens.  A kept conversation holds its pictures' marks too (a
+// (the file: see read_pics); the state is shared only where the same picture sits at the same place.  The
+// conversations are kept when another one takes the model (a slot each: the state, the compressed KV included),
+// and across runs in SAGUARO_DS4_SLOT_DIR - so a request that does not continue the state but does continue a kept
+// conversation reads only its new tokens (on by default; SAGUARO_DS4_SLOT_KEEP=0 turns it off).  A kept conversation holds its pictures' marks too (a
 // span's start, its pixels' fingerprint, its length): it comes back only for a prompt whose pictures are the same at
 // the same places.  `marks=<pos>,...` and `shared=<pos>` on a GEN ask for restore points besides the end of the last
 // prompt (the server's SAGUARO_DS4_RESTORE_POINTS: the start of the last user message, a point near the prompt's tail,
@@ -31,6 +31,7 @@
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -832,7 +833,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (Model::slot_save: its window rings, the compressors' partial groups and every source's compressed KV and index
     // keys), then takes back the kept conversation this prompt does continue (slot_load) - chats, and an agent's side
     // requests, that interleave no longer re-read each other's prompts (70k and 185k tokens alternating: 75-200 s a
-    // switch at ~930 tok/s).  SAGUARO_DS4_SLOT_KEEP=1 turns them on and keeps them across runs, in SAGUARO_DS4_SLOT_DIR
+    // switch at ~930 tok/s).  They are on by default; SAGUARO_DS4_SLOT_KEEP=0 turns them off - with it they stay
+    // across runs too, in SAGUARO_DS4_SLOT_DIR
     // (default <pack>/slots): a slot is a .bin (the state) and a .meta (this model's identity, the conversation's
     // tokens and its size), both written under a temporary name first; a slot whose .meta is missing, foreign or does
     // not match its file, or unused for SAGUARO_DS4_SLOT_DAYS (7) days, is removed at start.  SAGUARO_DS4_SLOT_CAP (4) is
@@ -849,8 +851,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // rows did).  A conversation is taken back for a prompt whose pictures are the same at the same places; another
     // picture, or the same one elsewhere, shares no state past that place.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
-    const bool slot_keep =
-        std::getenv("SAGUARO_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_SLOT_KEEP")) != 0;
+    const char* slot_keep_env = std::getenv("SAGUARO_DS4_SLOT_KEEP");
+    const bool slot_keep = slot_keep_env == nullptr || std::atoi(slot_keep_env) != 0;   // (on unless told 0)
     int slot_max = slot_keep ? std::max(0, (int) env_num("SAGUARO_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("SAGUARO_DS4_SLOT_DAYS", 7);
@@ -1939,6 +1941,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return true;
     };
     const bool multi = m.seq_count() > 1;
+    // elastic KV (PLAN-ds4-elastic): back conversation 0 to `tokens` before its prompt is read - the pool's free
+    // granules first, then the cards give the pool expert slots (DS4_ELASTIC_TAKE; between requests, the cards quiet).
+    // One conversation: nobody else's backing to give up, so a prompt neither can back is refused, as one too long
+    // for the caches always was
+    const auto el_room = [&](int64_t tokens) -> bool {
+        if (!m.elastic() || m.seq_backed(0) >= tokens) return true;
+        std::string e;
+        bool took = false;
+        for (;;) {
+            if (m.seq_reserve(0, tokens + 8192, e) || m.seq_reserve(0, tokens, e)) return true;
+            if (!took) {
+                took = true;
+                if (m.el_take_for(0, tokens + 8192) || m.seq_can_back(0, tokens)) continue;
+            }
+            std::fprintf(stderr, "saguaro ds4 serve: %s\n", e.c_str());
+            return false;
+        }
+    };
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
         g_busy.store(false);   // (waiting for a request: no watchdog)
@@ -1964,6 +1984,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // a request's own seed: its draws from the start of its stream, so the same seed gives the same answer (the
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
         if (r.seed != 0) counter = 0;
+        if (!el_room((int64_t) r.ids.size() + 64)) {   // (elastic KV: its positions backed before the read)
+            std::printf("ERR the elastic KV cannot back a prompt of %zu tokens\n", r.ids.size());
+            end_note();
+            std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+            std::fflush(stdout);
+            continue;
+        }
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
         const double t0 = P.t0;
@@ -2035,6 +2062,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
+                if (!el_room(m.pos() + room + 64)) {   // (elastic KV: the answer ends where the pool can no longer grow)
+                    std::fprintf(stderr, "saguaro ds4 serve: the elastic pool can grow no further: the answer ends at %lld "
+                                         "positions (its DONE says length, but not for max_new_tokens)\n",
+                                 (long long) m.pos());
+                    finish = "length";
+                    break;
+                }
                 const bool close_think = in_think && (produced >= r.think_budget || r.soft_hit);
                 if (close_think) room = 1;
                 else if (in_think) room = (int) r.soft_room(std::min<long long>(room, r.think_budget - produced), produced);
@@ -2109,6 +2143,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "saguaro ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
         m.save_profile();
+        m.el_give_back_surplus(false);   // (elastic KV: the free granules past the budget back to the experts, cards quiet)
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every
     // line a request causes carries it after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid> ...);
@@ -4457,6 +4492,8 @@ std::string shipped_profile(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     // DS4_READ_HELP: every kernel loaded at CUDA's start - a lazy first launch on a card waits for the card while it
     // spins on a hand-off that waits for the launching thread (two threads in cuLaunchKernel, the read stopped; 11-09)
     if (const char* rh = std::getenv("DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && std::getenv("CUDA_MODULE_LOADING") == nullptr)
