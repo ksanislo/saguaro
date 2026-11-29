@@ -118,6 +118,27 @@ class Goldens(unittest.TestCase):
                     self.skipTest("updating goldens")
                 self.assertNotIn("\x1b", path.read_text(), path.name)
 
+    def test_visible_text_is_the_same_at_every_colour_level(self):
+        m, h = payload()
+        for payload_pair in (m, mutate(m)):
+            for (w, hh) in SIZES:
+                for graph in GRAPHS:
+                    base = [strip_ansi(s) for s in
+                            view.build(payload_pair, h, Renderer("none"), graph, w, hh)]
+                    for lvl in ("truecolor", "256", "16"):
+                        got = [strip_ansi(s) for s in
+                               view.build(payload_pair, h, Renderer(lvl), graph, w, hh)]
+                        self.assertEqual(base, got, f"{w}x{hh} {graph} {lvl}")
+
+    def test_no_dangling_escape_sequences(self):
+        m, h = payload()
+        for (w, hh) in SIZES:
+            for lvl in ("truecolor", "256", "16"):
+                for graph in GRAPHS:
+                    for i, s in enumerate(view.build(m, h, Renderer(lvl), graph, w, hh)):
+                        self.assertNotIn("\x1b", strip_ansi(s),
+                                         f"{w}x{hh} {lvl} {graph} line {i}")
+
     def test_colour_levels_do_carry_escapes(self):
         m, h = payload()
         lines = view.build(m, h, Renderer("truecolor"), "braille", 120, 40)
