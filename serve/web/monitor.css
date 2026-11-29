@@ -33,6 +33,14 @@
 .card__note { margin: 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .card__note--tip { padding: 10px 12px; border-radius: var(--st-r-row); background: var(--st-surface-2); color: var(--st-ink-soft); }
 
+/* stable numbers (PLAN-m1-monitor-numbers): a .slot is sized to the largest plausible value, so nothing resizes when
+   the value changes - with tnum one `ch` is exactly one digit. .lbl is the label above a value, .u its small unit. */
+.slot { display: inline-block; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.w4 { min-width: 4ch; } .w5 { min-width: 5ch; } .w6 { min-width: 6ch; } .w7 { min-width: 7ch; }
+.lbl { font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--st-ink-muted);
+       white-space: nowrap; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.u { margin-left: 3px; font-size: .78em; font-weight: 500; letter-spacing: 0; color: var(--st-ink-muted); }
+
 .mon__top { display: flex; flex-wrap: wrap; gap: 16px; }
 .card--wide { flex: 2 1 520px; gap: 14px; }
 .card--side { flex: 1 1 300px; }
