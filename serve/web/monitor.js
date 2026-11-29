@@ -262,44 +262,105 @@ function Now({m}) {
   </section>`;
 }
 
-// what QFN reports beside the bar (PLAN-t6b-stats-ui): the RAM its HMEM line pinned for the K/V host copies, the
-// context memory its KMEM line budgets on the cards, and each place's last turn save on disk (the engine's
-// sess_event=turn_saved) - from the /metrics fields the driver passes through (m.engine.context_ram,
-// m.engine.slot_memory, m.context.turn_saves).  Pure: a page-logic test can run it.
-export function contextFacts(eng = {}, C = {}) {
-  const out = [];
+// what QFN reports beside the Context bar (PLAN-t6b-stats-ui, a table since PROPOSAL change 6): the RAM its HMEM
+// line pinned for the K/V host copies, the context memory its KMEM line budgets on the cards, and each place's last
+// turn save on disk (the engine's sess_event=turn_saved) - from the /metrics fields the driver passes through
+// (m.engine.context_ram, m.engine.slot_memory, m.context.turn_saves).  ROWS, not sentences (the card lays them out
+// as a two-line <dl> and a fixed-layout save table; the wording lives in the markup and tooltips).
+// Pure: a page-logic test can run it.
+export function contextFacts(eng = {}, C = {}, now = Date.now() / 1000) {
+  const out = {pinned: null, budget: null, saves: []};
   const cr = eng.context_ram;
-  if (cr && +cr.pinned > 0) {
-    const whole = +cr.whole > +cr.pinned ? ` (${gb(+cr.whole)} GB if every slot were full)` : "";
-    out.push(`${gb(+cr.pinned)} GB of RAM pinned for the context's K/V${whole}`);
-  }
+  if (cr && +cr.pinned > 0) out.pinned = {pinned: +cr.pinned, whole: +cr.whole > +cr.pinned ? +cr.whole : 0};
   const sm = eng.slot_memory;
   if (Array.isArray(sm) && sm.length) {
     const lim = sm.reduce((a, c) => a + (+c.total || 0) + (+c.givable || 0), 0);
     const used = sm.reduce((a, c) => a + Math.max(0, (+c.total || 0) - (+c.free || 0)), 0);
-    if (lim > 0) out.push(`context memory: ${gb(used)} of ${gb(lim)} GB budgeted on its cards`);
+    if (lim > 0) out.budget = {used, lim};
   }
   const ts = C.turn_saves;
   if (ts && Object.keys(ts).length) {
-    const sz = (b) => (b >= GIB ? `${gb(b, 1)} GB` : `${fmt(b / (2 ** 20))} MB`);
-    out.push("last turn save on disk: " + Object.entries(ts)
-      .map(([p, s]) => `${p} ${kfmt(s.tokens)} tokens, ${sz(+s.bytes || 0)}${s.at ? ` ${ago(Date.now() / 1000 - s.at)} ago` : ""}`)
-      .join(" · "));
+    out.saves = Object.entries(ts)
+      .map(([place, s]) => ({place, tokens: +s.tokens || 0, bytes: +s.bytes || 0, ms: +s.ms || 0,
+                             at: +s.at || 0, age: s.at ? Math.max(0, now - (+s.at || 0)) : null}))
+      .sort((a, b) => (b.at || 0) - (a.at || 0));
   }
   return out;
 }
 
 // ------------------------------------------------------------------ the context: the ENGINE's context, aggregate in use over what it can hold
-// every chat in a slot (active or idle-in-slot) of its positions, split into VRAM (inside each chat's VRAM window),
-// RAM (positions streamed to pinned RAM), PARKED (conversations the engine parked in RAM outside a slot) and FREE to
-// the capacity - the BINDING limit, labelled with which one it is: "limit: 8 x 1M positions" or "limit: memory (RAM)"
-// (PLAN-context-panel; the server's m.context, from the conversations' rows and the engine's re-reported VRAM lines).
-// A conversation saved on disk is not counted. Without m.context (an engine printing no VRAM lines) the card keeps
-// following the newest request the way it did before; the per-chat rows below stay as they are either way.
+// The Context card (PROPOSAL change 6): a headline (used / capacity, compact, the share on the right), ONE 12px
+// segmented bar (every chat in a slot split into In VRAM | Streamed in RAM | Parked in RAM, and FREE to the
+// capacity - the BINDING limit, named in the sub), and a fixed four-column legend grid: swatch and label, the
+// tokens, the GB, and the parked conversations' count. Nothing comes or goes with the state - a zero shows as a
+// zero and a "–" GB. The explanations that used to be sentences beside the bar are the legend cells' tooltips, and
+// QFN's K/V facts (RAM pinned for the host copies, the context memory budgeted on the cards, each place's last turn
+// save) sit in a closed disclosure: a two-line <dl> and a fixed-layout table of the saves. Without m.context (an
+// engine printing no VRAM lines) the same shape follows the newest request, the VRAM window a marker on the bar.
+const pct1 = (p) => (p > 0 && p < 0.1 ? "< 0.1" : fmt(p, 1));   // (one precision for context percentages, PROPOSAL 2.3)
+const ctxHead = (used, capTok, pctv) => html`<div class="big"><span class="big__n">${compact(used)}<span class="u">/ ${compact(capTok)} tokens</span></span>
+  <span class="big__p">${pct1(pctv)}%</span></div>`;
+const ctxCell = (s) => html`<div class="lcell" key=${s.k} title=${s.tip}><span class="lbl"><i class=${`sw c-${s.k}`}></i>${s.label}</span>
+  <b class="num">${s.n == null ? "–" : compact(s.n)}</b>
+  <span class="dim">${[s.b ? `${gb(s.b, 1)} GB` : (s.k === "free" ? "\u00A0" : "–"),
+                       s.k === "parked" && s.chats ? `${fmt(s.chats)} chat${s.chats === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")}</span></div>`;
+const ctxFactsBlock = (f) => {
+  if (!f || (!f.pinned && !f.budget && !f.saves.length)) return null;
+  return html`<details><summary>K/V memory and turn saves</summary>
+    ${f.pinned || f.budget ? html`<dl class="dl">
+      ${f.pinned ? html`<dt>RAM pinned for the K/V host copies</dt>
+        <dd><span class="slot">${gb(f.pinned.pinned)}</span> GB${f.pinned.whole ? html`<span class="dim"> of ${gb(f.pinned.whole)} if every slot were full</span>` : null}</dd>` : null}
+      ${f.budget ? html`<dt>Context memory budgeted on the cards</dt>
+        <dd><span class="slot">${fmt(f.budget.used / GIB, 2)}</span><span class="dim"> of ${fmt(f.budget.lim / GIB, 1)} GB</span></dd>` : null}</dl>` : null}
+    ${f.saves.length ? html`<div class="twrap"><table class="t t-saves num">
+      <colgroup><col/><col style="width:70px"/><col style="width:80px"/><col style="width:66px"/><col style="width:84px"/></colgroup>
+      <thead><tr><th class="l" title="Where the engine saved it: the solo session, or a batch slot">Last save</th>
+        <th title="Positions its place held when it was saved">Tokens</th>
+        <th title="What its K/V weighed on disk">Size</th>
+        <th title="How long that save took">Took</th><th title="When it was saved">When</th></tr></thead>
+      <tbody>${f.saves.map((s) => html`<tr key=${s.place}><td class="l">${s.place}</td><td>${compact(s.tokens)}</td>
+        <td><span class="slot">${fmt(s.bytes / GIB, 2)}</span><span class="u">GB</span></td>
+        <td>${fmt(s.ms / 1000, 1)}<span class="u">s</span></td>
+        <td class="dim">${s.age == null ? "–" : `${agoShort(s.age)} ago`}</td></tr>`)}</tbody></table></div>` : null}
+  </details>`;
+}
 function ContextCard({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const max = eng.max_context || 0;
   if (!max) return null;
+  // what a chat's cache costs, live from its size: the engine's own bytes per token (QFN Q8: 12672 = 12 QSA
+  // layers x 1056 B); without that report no size is claimed (the load-time kv_ram_bytes is a snapshot, not live)
+  const kbt = +eng.kv_bytes_token || 0;
+  const facts = ctxFactsBlock(contextFacts(eng, m.context || {}));   // (QFN's HMEM/KMEM lines and the turn saves)
+  const C = m.context;
+  if (C && C.capacity) {   // ---------------- the engine's own bar: what every chat in a slot holds, of what it can hold
+    const cap = C.capacity, cu = C.used || {}, pk = C.parked || {}, free = C.free || 0;
+    const capTok = cap.tokens || 1, pctv = (100 * (cu.tokens || 0)) / capTok;
+    const limit = cap.kind === "memory" ? `limit memory (${cap.which})`
+                : `limit ${fmt(cap.slots)} × ${ctxfmt(cap.max_context)} positions`;
+    const segs = [
+      {k: "vram", label: "In VRAM", n: cu.vram_tokens || 0, b: cu.vram_bytes,
+       tip: "Positions every chat in a slot holds inside its VRAM window."},
+      {k: "ram", label: "Streamed in RAM", n: cu.ram_tokens || 0, b: cu.ram_bytes,
+       tip: "Positions past each chat's VRAM window, streamed in from the pinned RAM copies."},
+      {k: "parked", label: "Parked in RAM", n: pk.tokens, b: pk.bytes, chats: pk.conversations,
+       tip: "Conversations the engine parked in RAM outside its slots; a conversation saved on disk is not counted here."},
+      {k: "free", label: "Free", n: free, b: 0,
+       tip: cap.kind === "memory" ? `Positions still to fill under the engine's memory budget (${cap.which}).`
+          : `Positions still to fill: ${fmt(cap.slots)} chats of ${ctxfmt(cap.max_context)} each.`}];
+    // the bar's widths: positions where they are known, else a stand-in so a parked tier shows at all
+    const w = (s) => (s.n != null ? s.n : (pk.bytes && s.n == null ? Math.max(1, Math.round((cu.tokens || 0) / 40)) : 0));
+    const aria = `${fmt(cu.tokens || 0)} of ${fmt(cap.tokens)} tokens in use on the engine`
+      + segs.filter((s) => s.k !== "free" && s.n).map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}${s.b ? ` (${gb(s.b, 1)} GB)` : ""}`).join("")
+      + (free ? `, free ${fmt(free)}` : "");
+    return html`<section class="card" aria-label="Context">
+      <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${limit}</span></div>
+      ${ctxHead(cu.tokens || 0, cap.tokens || 0, pctv)}
+      <div class="sbar" role="img" aria-label=${aria}>
+        ${segs.map((s) => html`<i class=${`c-${s.k}`} style=${`width:${(100 * w(s)) / capTok}%`}></i>`)}</div>
+      <div class="lgrid">${segs.map(ctxCell)}</div>
+      ${facts}</section>`;
+  }
   const running = live.state === "reading" || live.state === "generating";
   let prompt = 0, reused = null, written = 0, what = "";
   if (running) {
@@ -309,103 +370,26 @@ function ContextCard({m}) {
     prompt = last.prompt_tokens || 0; reused = last.reused; written = last.output_tokens || 0; what = "the last request";
   }
   const r = reused == null ? null : Math.min(reused, prompt);
-  const segs = [...(r == null ? [] : [{k: "reused", label: "Reused from the cache", n: r}]),
-                {k: "fresh", label: r == null ? "Prompt" : "Read new", n: prompt - (r || 0)}, {k: "written", label: "Written", n: written}];
   const used = Math.min(max, prompt + written), free = Math.max(0, max - used), pct = (100 * used) / max;
   const win = +eng.kv_resident || 0, showWin = win > 0 && win < max;
-  // (the VRAM window is KV streaming's --kv-resident: Models > Engine settings > Prompts and cache, GLM and MiniMax alike -
-  // under a supervisor that menu is gone and the window lives in the model's config file)
-  const sup = S.health && S.health.supervisor;
-  // what a chat's cache costs, live from its size: the engine's own bytes per token (QFN Q8: 12672 = 12 QSA
-  // layers x 1056 B); without that report no size is claimed (the load-time kv_ram_bytes is a snapshot, not live)
-  const kbt = +eng.kv_bytes_token || 0;
-  const GBb = (b) => `${fmt(b / GIB, b >= 10 * GIB ? 1 : 2)} GB`;
-  const actChats = ((live.chats || []).filter((c) => c.state !== "queued"));
-  const manyChats = running && actChats.length > 1;
-  let cacheTot = null;
-  if (kbt && manyChats) {
-    const v = actChats.reduce((a, c) => a + (c.cache_vram_bytes || 0), 0);
-    const rm = actChats.reduce((a, c) => a + (c.cache_ram_bytes || 0), 0);
-    cacheTot = {n: actChats.length, all: GBb(v + rm), vram: GBb(v), ram: GBb(rm)};
-  }
-  const chatBar = (c) => {
-    const who = API_NAMES[c.label] || c.label || `chat ${c.conv != null ? c.conv : c.id != null ? c.id : ""}`;
-    const cv = c.cache_vram_bytes || 0, cr = c.cache_ram_bytes || 0, ctot = cv + cr;
-    return html`<div class="ctx__chat" title=${`${who}: ${fmt(c.context_used)} of ${fmt(max)} positions`}>
-      <span class="ctx__chat__who">${who}</span>
-      <span class="ctx__chat__bar" role="img" aria-label=${`${fmt(c.context_used)} tokens${kbt && ctot ? `, ${GBb(ctot)} of K/V: ${GBb(cv)} in VRAM, ${GBb(cr)} in RAM` : ""}`}>
-        <i class="ctx__chat__vram" style=${`flex-grow:${Math.max(ctot ? cv : (c.context_used || 0), 1)}`}></i>
-        ${ctot && cr ? html`<i class="ctx__chat__ram" style=${`flex-grow:${cr}`}></i>` : null}</span>
-      <span class="ctx__chat__nums num">${fmt(c.context_used)}${kbt && ctot ? ` · ${GBb(ctot)}` : ""}</span></div>`;
-  };
-  const C = m.context;
-  if (C && C.capacity) {   // ---------------- the engine's own bar: what every chat in a slot holds, of what it can hold
-    const cap = C.capacity, cu = C.used || {}, pk = C.parked || {}, free = C.free || 0;
-    const segs = [{k: "vram", label: "In VRAM", n: cu.vram_tokens || 0, b: cu.vram_bytes}];
-    if ((cu.ram_tokens || 0) > 0) segs.push({k: "ram", label: "Streamed in RAM", n: cu.ram_tokens, b: cu.ram_bytes});
-    if ((pk.bytes || 0) > 0) segs.push({k: "parked", label: "Parked in RAM", n: pk.tokens, b: pk.bytes});
-    // flex sizes the bar: positions where they are known, else a stand-in so the segment shows at all
-    const grow = (s) => (s.n != null && s.n > 0 ? s.n : (pk.bytes && s.n == null ? Math.max(1, Math.round((cu.tokens || 0) / 40)) : 0));
-    const nAt = (s) => s.n != null ? `${fmt(s.n)} tokens` : "";
-    const capTok = cap.tokens || 1, pctv = (100 * (cu.tokens || 0)) / capTok;
-    const limit = cap.kind === "memory" ? `limit: memory (${cap.which})`
-                : `limit: ${fmt(cap.slots)} x ${ctxfmt(cap.max_context)} positions`;
-    const aria = `${fmt(cu.tokens || 0)} of ${fmt(cap.tokens)} tokens in use on the engine`
-      + segs.map((s) => `, ${s.label.toLowerCase()} ${nAt(s)}${s.b ? `${s.n != null ? " " : ""}(${GBb(s.b)})` : ""}`).join("")
-      + (free ? `, free ${fmt(free)}` : "");
-    const facts = contextFacts(eng, C);   // (QFN's context RAM / slot memory / turn saves: lines beside the bar)
-    const enote = (cu.tokens || 0) === 0 && !(pk.bytes > 0)
-      ? "No conversation in a slot yet: the context fills as chats go on - every chat in a slot counts here, one that "
-        + "the engine parked in RAM apart from them, and one saved on disk not at all."
-      : `Every chat in a slot at once: ${segs.map((s) => `${s.label.toLowerCase()} ${nAt(s)}${s.b ? ` (${GBb(s.b)})` : ""}`).join(", ")}.`
-        + (pk.bytes > 0 ? " Conversations the engine parked in RAM sit outside its slots; a conversation saved on disk is not counted." : "");
-    return html`<section class="card" aria-label="Context">
-      <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${limit}</span></div>
-      <div class="ctx__nums"><span class="ctx__big num">${fmt(cu.tokens || 0)}<small>/ ${fmt(cap.tokens)} tokens</small></span>
-        <span class="ctx__pct num"><b>${pctv > 0 && pctv < 0.1 ? "< 0.1" : fmt(pctv, pctv > 0 && pctv < 10 ? 1 : 0)}%</b> used · ${fmt(free)} left</span></div>
-      <div class="ctx__track"><div class="ctxbar" role="img" aria-label=${aria}>
-        ${segs.map((s) => html`<span class=${`ctxbar__${s.k}`} style=${`flex-grow:${grow(s)}`}></span>`)}
-        ${free > 0 ? html`<span style=${`flex-grow:${free}`}></span>` : null}</div></div>
-      <div class="legend">${segs.map((s) => html`<span><i class=${`sw sw--${s.k}`}></i>${s.label}
-        <b class="num">${[nAt(s), s.b ? GBb(s.b) : "", s.k === "parked" && pk.conversations
-          ? `${fmt(pk.conversations)} conversation${pk.conversations === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")}</b></span>`)}
-        <span><i class="sw sw--free"></i>Free <b class="num">${fmt(free)}</b></span></div>
-      ${facts.length ? html`<p class="card__note">${facts.join(" · ")}</p>` : null}
-      ${cacheTot || manyChats ? html`<div class="ctx__chats">
-        ${cacheTot ? html`<p class="ctx__chats__tot num">${fmt(cacheTot.n)} chats: ${cacheTot.all} of K/V, ${cacheTot.vram} in VRAM, ${cacheTot.ram} in RAM</p>` : null}
-        ${actChats.map(chatBar)}
-        <p class="ctx__chats__lgd"><span><i class="ctx__chat__vram"></i>VRAM window</span><span><i class="ctx__chat__ram"></i>in RAM</span></p></div>` : null}
-      <p class="card__note card__note--tip">${enote}</p>
-    </section>`;
-  }
-  const W = ctxfmt(win), where = showWin
-    ? (sup ? `The window is a setting in this model's config file: ${sup} starts the engine with it.`
-           : "The window is a setting: Models › Engine settings › Prompts and cache › Positions each layer keeps in VRAM.")
-    : "The size is a setting: Settings › Model › Context size.";
-  const pastNote = used > win ? (kbt ? `This chat is past the ${W} VRAM window: about ${GBb(used * kbt)} of K/V, `
-                                       + `${GBb(win * kbt)} in GPU memory and ${GBb((used - win) * kbt)} kept in RAM.`
-                            : `This chat is past the ${W} VRAM window: its cache is kept in RAM, ${W} tokens of it in GPU memory and the rest copied in when needed.`)
-    : `VRAM window: a chat up to ${W} tokens keeps its whole cache in GPU memory. A longer one keeps it in RAM, ${W} tokens of it in GPU memory and the rest copied in when needed.`;
-  const note = !running && !last ? "No conversation yet: the context fills as a chat goes on, with every message, file and tool result in it."
-    : showWin ? pastNote
-    : "What the model holds at once: the chat, its files and tool results. A chat longer than this is refused: start a new one, or give the model a bigger context.";
-  const aria = `${fmt(used)} of ${fmt(max)} tokens in use` + segs.map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}`).join("");
+  const segs = [...(r == null ? [] : [{k: "reused", label: "Reused from the cache", n: r,
+                                       tip: "Prompt positions the conversation cache already held: not read again."}]),
+                {k: "fresh", label: r == null ? "Prompt" : "Read new", n: prompt - (r || 0),
+                 tip: "New prompt positions the engine read for it."},
+                {k: "written", label: "Written", n: written, tip: "Answer positions written on top of the prompt."},
+                {k: "free", label: "Free", n: free, b: 0, tip: `Of the model's ${ctxfmt(max)} context: a chat longer than this is refused.`}];
+  for (const s of segs) s.b = kbt && s.k !== "free" ? s.n * kbt : 0;
+  const aria = `${fmt(used)} of ${fmt(max)} tokens in use` + segs.map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n || 0)}`).join("");
   return html`<section class="card" aria-label="Context">
     <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${what || ""}</span></div>
-    <div class="ctx__nums"><span class="ctx__big num">${fmt(used)}<small>/ ${fmt(max)} tokens</small></span>
-      <span class="ctx__pct num"><b>${pct > 0 && pct < 0.1 ? "< 0.1" : fmt(pct, pct > 0 && pct < 10 ? 1 : 0)}%</b> used · ${fmt(free)} left</span></div>
+    ${ctxHead(used, max, pct)}
     <div class=${`ctx__track${showWin ? " ctx__track--win" : ""}`}>
-      ${showWin ? html`<span class="ctx__win" style=${`left:${(100 * win) / max}%`}><span>VRAM window · ${ctxfmt(win)}</span></span>` : null}
-      <div class="ctxbar" role="img" aria-label=${aria}>${segs.filter((s) => s.n > 0).map((s) => html`<span class=${`ctxbar__${s.k}`} style=${`flex-grow:${s.n}`}></span>`)}
-        <span style=${`flex-grow:${free}`}></span></div></div>
-    <div class="legend">${segs.map((s) => html`<span><i class=${`sw sw--${s.k}`}></i>${s.label} <b class="num">${fmt(s.n)}</b></span>`)}
-      <span><i class="sw sw--free"></i>Free <b class="num">${fmt(free)}</b></span></div>
-    ${cacheTot || manyChats ? html`<div class="ctx__chats">
-      ${cacheTot ? html`<p class="ctx__chats__tot num">${fmt(cacheTot.n)} chats: ${cacheTot.all} of K/V, ${cacheTot.vram} in VRAM, ${cacheTot.ram} in RAM</p>` : null}
-      ${actChats.map(chatBar)}
-      <p class="ctx__chats__lgd"><span><i class="ctx__chat__vram"></i>VRAM window</span><span><i class="ctx__chat__ram"></i>in RAM</span></p></div>` : null}
-    <p class="card__note card__note--tip">${note} ${where}</p>
-  </section>`;
+      ${showWin ? html`<span class="ctx__win" style=${`left:${(100 * win) / max}%`} title=${
+        "KV streaming's VRAM window: a chat keeps this many positions' K/V in GPU memory and the rest in RAM"}><span>VRAM window · ${ctxfmt(win)}</span></span>` : null}
+      <div class="sbar" role="img" aria-label=${aria}>
+        ${segs.map((s) => html`<i class=${`c-${s.k}`} style=${`width:${(100 * (s.n || 0)) / max}%`}></i>`)}</div></div>
+    <div class="lgrid">${segs.map(ctxCell)}</div>
+    ${facts}</section>`;
 }
 
 // ------------------------------------------------------------------ where the experts live (the engine's STAT lines)
