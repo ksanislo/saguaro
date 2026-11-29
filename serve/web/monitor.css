@@ -135,6 +135,10 @@
    <dl> lines and the fixed-layout table of the turn saves). GLM keeps its KV streaming window marker. (GLM: KV
    streaming's VRAM window marked) */
 .row2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+/* an engine with no expert tiers (dense: no STAT; ik2's drafts-only STAT; hy4 experts=0) renders no Experts
+   card, and the lone Context card would sit half-width with a column of nothing beside it - :only-child spans
+   the row (this rule is outside the 1020px fold, whose single column is what the span gives there anyway) */
+.row2 > :only-child { grid-column: 1 / -1; }
 .big { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; white-space: nowrap; }
 .big__n { font-size: 28px; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .big__n .u { font-size: var(--st-fs-base); margin-left: 6px; }
