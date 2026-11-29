@@ -2080,6 +2080,10 @@ console.log(JSON.stringify({
         # round-2 finding 4: the e-ram tooltip had spelled the same binary figure GB and GiB in one sentence;
         # it now says GiB throughout, as the engine's give-back line and ADDENDUM 6 spell it (and it names the
         # sum whenever it is above zero - round-1 finding 4 - even where the cell shows a plain GB).
+        # Round-3 finding 1 rides along: the cell shows "current / full" only on QFN, whose INFO and STAT
+        # ram_gb are the same tier before and after a give-back. Inkling 2's INFO figure (server.py) is the
+        # whole pinned expert set and its STAT's that minus the VRAM expert cache - a structural gap no
+        # give-back explains, so the offload page's cell must stay one figure with no "Full size" sentence.
         got = self.node("""
 const mo = await import(web + "/monitor.js");
 const {html, render} = await import(web + "/preact.js");
@@ -2094,25 +2098,36 @@ const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
     .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
   return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
 const now = Date.now() / 1000;
-const tips = {};
-for (const [k, [ram, gave]] of Object.entries({shrunk: [71.2, 4.25], extended: [96.0, 4.25], none: [71.7, 0]})) {
+const qfn = {engine_kind: "qfn", ram_gb: 96.0};
+const qs = (ram) => ({time: now, vram_used: 16677, ram_used: 7899, ram_gb: ram});   // (the mangonel STAT's shape)
+const pages = {shrunk: [qfn, qs(71.2), 4.25], extended: [qfn, qs(96.0), 4.25], none: [qfn, qs(71.7), 0],
+  ik2: [{engine_kind: "ik2", experts: 640, expert_slots: 480, cache_gb: 10.0, ram_gb: 14.7},     // (its INFO)
+        {time: now, vram_used: 480, ram_used: 160, vram_gb: 10.0, ram_gb: 4.7}, 0]};              // (and its STAT)
+const pgs = {};
+for (const [k, [eng, stNow, gave]] of Object.entries(pages)) {
   st.S.conn = "ok";
-  st.S.metrics = {engine: {engine_kind: "qfn", ram_gb: 96.0}, tiers: {now: {time: now, vram_used: 16677, ram_used: 7899, ram_gb: ram}, history: {}, ram_gaveback_gb: gave},
+  st.S.metrics = {engine: eng, tiers: {now: stNow, history: {}, ram_gaveback_gb: gave},
                   live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
                   totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
                            prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
                   loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
-  const cap = () => { tips[k] = renderAll(mo.MonitorPage()); return null; };   // (Tiers is not exported: the card via the page)
+  const cap = () => { pgs[k] = renderAll(mo.MonitorPage()); return null; };   // (Tiers is not exported: the card via the page)
   render(html`<${cap}/>`, el);
 }
-const tip = (s) => (s.match(/<div class="lcell" title="([^"]*)"><span class="lbl"><i class="sw e-ram">/) || ["", ""])[1];
-console.log(JSON.stringify({shrunk: tip(tips.shrunk), extended: tip(tips.extended), none: tip(tips.none)}));""")
-        self.assertIn("Full size 96.0 GiB at the start; 4.25 GiB given back to keep RAM free", got["shrunk"])
-        self.assertIn("4.25 GiB given back", got["extended"])           # (the sum is named even without "current / full")
-        self.assertNotIn("Full size", got["extended"])                  # (but the contrast only while the cell shows it)
-        self.assertNotIn("given back", got["none"])                     # (and only when there is one to name)
+const cell = (s) => { const m = s.match(/<div class="lcell" title="([^"]*)"><span class="lbl"><i class="sw e-ram"><\/i>[^<]*<\/span><b class="num">([^<]*)<\/b><span class="dim">([^<]*)<\/span>/);
+  return m ? [m[1], m[2], m[3]] : null; };   // (tooltip, expert count, GB text of the RAM legend cell)
+console.log(JSON.stringify({shrunk: cell(pgs.shrunk), extended: cell(pgs.extended), none: cell(pgs.none),
+                            ik2: cell(pgs.ik2), ik2Pair: pgs.ik2.includes("4.7 / 14.7")}));""")
+        self.assertIn("Full size 96.0 GiB at the start; 4.25 GiB given back to keep RAM free", got["shrunk"][0])
+        self.assertIn("4.25 GiB given back", got["extended"][0])           # (the sum is named even without "current / full")
+        self.assertNotIn("Full size", got["extended"][0])                  # (but the contrast only while the cell shows it)
+        self.assertNotIn("given back", got["none"][0])                     # (and only when there is one to name)
         for v in (got["shrunk"], got["extended"], got["none"]):
-            self.assertNotIn("GB", v)                                   # (the sentence's own unit, not both spellings)
+            self.assertNotIn("GB", v[0])                                   # (the sentence's own unit, not both spellings)
+        self.assertEqual(got["shrunk"][2], "71.2 / 96.0 GB")               # (QFN: the shrunk tier against its full size)
+        self.assertEqual(got["ik2"][1:], ["160", "4.7 GB"])                # (Inkling 2: one figure - INFO 14.7 and
+        self.assertNotIn("Full size", got["ik2"][0])                       #  STAT 4.7 are different quantities, and
+        self.assertFalse(got["ik2Pair"])                                   #  no give-back sentence may claim the gap)
 
     def test_tier_advice_never_prints_without_the_experts_card(self):
         # review finding 6: an Inkling 2 STAT carrying only the drafts' figures renders no Experts card at all

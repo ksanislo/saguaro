@@ -67,8 +67,9 @@ in `serve/server.py`, as the plan allows). Matched against `ref/mockup.html` rul
 `serve/web/monitor.js` (the RAM legend cell), `serve/server.py` (new pure `EXPERT_RAM_GAVEBACK` regex and
 `ExpertRamGaveback` tail, wired into `Service.metrics`).
 
-- **The card**: the RAM cell's GB reads the tier's CURRENT size (STAT `ram_gb`) against the FULL size its
-  INFO line claimed (`engine.ram_gb`) when they differ - `71.2 / 96.0 GB` - and when the sum of the
+- **The card**: on QFN (round-3 finding 1: the only engine whose INFO `ram_gb` IS the tier) the RAM cell's GB
+  reads the tier's CURRENT size (STAT `ram_gb`) against the FULL size its INFO line claimed (`engine.ram_gb`)
+  when they differ - `71.2 / 96.0 GB` - and when the sum of the
   engine's "the expert RAM tier gave X GiB back (%.2f asked)" lines is above zero the tooltip says
   "Full size 96.0 GiB at the start; 4.25 GiB given back to keep RAM free." (both figures are binary, so the
   sentence keeps one spelling - GiB, as this ADDENDUM and the engine's log line spell it).
@@ -149,5 +150,8 @@ From SSD 0.00 /tok` - the mockup's figures; the synthetic pressure page carries 
   (the mockup only ever shows three); four at 767px would be unreadably narrow.
 - **The give-back sum is per start**: like the engine's own tier, it resets when the engine restarts
   (`log_start`), not to zero at the page's start - a page opened after the event still shows the total.
-- **The RAM cell's "current / full" only appears when they differ** (the ADDENDUM's "vs" would otherwise
-  print `71.7 / 71.7 GB` on every page); mangonel today is equal, so its page shows the plain GB figure.
+- **The RAM cell's "current / full" appears only on QFN, and only when the two figures differ**: the pair is
+  the INFO tier against that same tier after a give-back only there - Inkling 2's INFO `ram_gb` is its whole
+  pinned expert set and its STAT's is that minus the VRAM expert cache (round-3 finding 1), a structural gap
+  no give-back explains, so its cell stays one figure; the "vs" would otherwise print `71.7 / 71.7 GB`, and
+  mangonel's pair is equal, so its page shows the plain GB figure.

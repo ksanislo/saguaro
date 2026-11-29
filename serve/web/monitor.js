@@ -479,9 +479,9 @@ export function tierAdvice(n = {}, eng = {}, now = Date.now() / 1000) {
 }
 // The Experts card (PROPOSAL change 7): a headline (the share of the routed experts in VRAM, and what the CPU
 // computes for the engines with a CPU lane), ONE segmented bar, a fixed three-column legend grid (count and GB -
-// the RAM cell reads current / full when the tier shrank, ADDENDUM 6), and the engine's per-token readings as mini
-// tiles without sub text: the sentence each tile used to print is its tooltip, and a zero dims its sparkline. The
-// advice is the Banners' (tierAdvice); nothing here appears or disappears with the readings.
+// on QFN the RAM cell reads current / full when the tier shrank, ADDENDUM 6), and the engine's per-token readings
+// as mini tiles without sub text: the sentence each tile used to print is its tooltip, and a zero dims its
+// sparkline. The advice is the Banners' (tierAdvice); nothing here appears or disappears with the readings.
 const ecell = (c) => html`<div class="lcell" key=${c.k} title=${c.tip}><span class="lbl"><i class=${`sw ${c.k}`}></i>${c.label}</span>
   <b class="num">${fmt(c.n)}</b><span class="dim">${c.gb == null ? "\u2013" : `${c.gb} GB`}</span></div>`;
 function Tiers({t, eng, now = Date.now() / 1000}) {
@@ -510,10 +510,17 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
   const pc = (x) => (100 * x) / total;
   // ADDENDUM 6: the RAM tier's CURRENT size (its STAT ram_gb) against the FULL size its INFO line claimed, and
-  // what the engine said it gave back to keep RAM free (tiers.ram_gaveback_gb, from its log lines)
+  // what the engine said it gave back to keep RAM free (tiers.ram_gaveback_gb, from its log lines). The contrast
+  // is only for QFN, the engine whose INFO ram_gb IS the tier and whose STAT is the same tier after a give-back
+  // (generate.cpp): Inkling 2's INFO figure is its whole pinned expert set and its STAT's that minus the VRAM
+  // expert cache (serve/server.py) - two different quantities, and the 10 GiB between them is no give-back to
+  // report; no other engine reports an INFO ram_gb at all, and the gate is safer than a gave > 0 gate because
+  // QFN's other relief route shrinks tiers with no line to sum
+  const ramPair = !!(eng && eng.engine_kind === "qfn");
   const ramCur = n.ram_gb != null ? +n.ram_gb : null, ramFull = +eng.ram_gb || 0;
   const gave = +(t && t.ram_gaveback_gb) || 0;
-  const ramDim = ramCur != null && ramFull > 0 && Math.abs(ramCur - ramFull) > 0.05 ? `${fmt(ramCur, 1)} / ${fmt(ramFull, 1)}`
+  const ramDim = ramPair && ramCur != null && ramFull > 0 && Math.abs(ramCur - ramFull) > 0.05
+               ? `${fmt(ramCur, 1)} / ${fmt(ramFull, 1)}`
                : ramGb == null ? null : fmt(ramGb, 1);
   // the RAM cell's tooltip: the full size it shows "current / full" against, and what the engine gave back - the
   // latter named whenever the log said so, not only while the cell still shows "current / full" (a tier re-
