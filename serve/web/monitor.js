@@ -1,7 +1,7 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
 import {html, useState} from "./preact.js";
-import {GIB, ago, agoShort, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, mbps, modelLabel, rate, store} from "./lib.js";
+import {GIB, ago, agoShort, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, mbps, modelLabel, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {turboBadge} from "./turbo-core.js";
 import {fetchReport, loadNow, reqAll, speculationView, tierShares, waking} from "./server.js";
@@ -749,52 +749,71 @@ function GpuMap({m}) {
   </section>`;
 }
 
-// ------------------------------------------------------------------ the hardware cards
-const METRICS = [
-  {key: "gpu", label: "GPU active", unit: "%", series: "gpu_util", max: 100,
+// ------------------------------------------------------------------ the machine: the six-tile System strip
+// (PROPOSAL change 8) GPU load, GPU power, PCIe to the GPUs, CPU, RAM, disk read - a label, a value with its unit
+// and a 24px sparkline, in six fixed tiles (6 across, 3 below 1020px, 2 on a phone), so no live value moves the
+// strip. VRAM and GPU temperature are gone: the GPU table shows both per card and in its totals row. The sub
+// lines the old hardware cards carried ("mean of 4 cards", cores and threads, "pinned for experts", the write
+// rate) became the tile's tooltip; one unit and one precision a tile (M1's slots and mbps, GB at 1 decimal),
+// and a reading the server does not send is a "–" in the slot.
+// the CPU's name as a tooltip says it: no "(R)", no "(C)", no "@ 2.20GHz", no vendor in front of the brand
+const cpuName = (name) => String(name || "").replace(/\((?:R|C)\)/gi, "").replace(/ ?\bCPU\b/i, "")
+  .replace(/^\s*(intel|amd)\s+/i, "").replace(/\s*@.*$/, "").replace(/\s+/g, " ").trim();
+const SYSTEM = [
+  {key: "load", label: "GPU load", series: "gpu_util", max: 100,
    tip: "NVIDIA's counter: the share of time any GPU kernel is running. While Saguaro answers it reads 100% - between bursts of work the GPU waits (inside a kernel) for experts from RAM and the CPU. Power shows how hard it really works."},
-  {key: "vram", label: "VRAM", series: "gpu_mem_used"},
-  {key: "power", label: "Power", unit: "W", series: "gpu_power"},
-  {key: "temp", label: "GPU temp", unit: "°C", series: "gpu_temp", tone: "warn"},
-  {key: "pcie", label: "PCIe", series: "gpu_pcie_rx_mb", tone: "info"},
-  {key: "cpu", label: "CPU", unit: "%", series: "cpu", max: 100},
-  {key: "ram", label: "System RAM", series: "ram_used", tone: "info"},
+  {key: "power", label: "GPU power", series: "gpu_power"},
+  {key: "pcie", label: "PCIe to GPUs", series: "gpu_pcie_rx_mb", tone: "info"},
+  {key: "cpu", label: "CPU", series: "cpu", max: 100},
+  {key: "ram", label: "RAM", series: "ram_used", tone: "info"},
   {key: "disk", label: "Disk read", series: "disk_read_mb", tone: "info"},
 ];
-function Hardware({m, gpuEach}) {
+function System({m}) {
   const hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
-  // the total (or the mean / the hottest) and its history; with several GPUs the line under it has every GPU's own value -
-  // unless the GPU card's rows have them (gpuEach), each figure shown once
-  const gpus = hw.gpus || [];
-  const multi = gpus.length > 1, each = multi && !gpuEach;
-  const per = (f) => gpus.map((g) => `GPU ${g.index} ${f(g)}`.replace(/ /g, " ")).join(" · ");
+  const gpus = hw.gpus || [], multi = gpus.length > 1;
+  const cards = multi ? `${fmt(gpus.length)} cards` : gpuModelsLine(m) || "the card";
   const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
-  const link = (g) => `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;
-  const sameLink = gpus.every((g) => link(g) === link(gpus[0]));
-  const big = hw.disk_read_mb != null && hw.disk_read_mb >= 1000;
+  const link = gpuLinkLine(m, gpus);
   const v = {
-    gpu: [hw.gpu_util == null ? null : fmt(hw.gpu_util), "%", each ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : multi ? `mean of ${gpus.length} cards` : st.gpu_name || ""],
-    vram: [hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
-           each ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`)) : (multi ? `${gpus.length} cards · ` : "") + (eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : "")],
-    temp: [hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C", each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : multi ? `hottest of ${gpus.length} cards` : ""],
-    power: [hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
-            each ? per((g) => (g.power == null ? "–" : `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`))
-                 : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit${multi ? ` (all ${gpus.length} cards)` : ""}` : ""],
-    pcie: [gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
-           each ? per((g) => `${sameLink ? "" : `${link(g)} `}${rate(g.pcie_rx_mb)}`)
-                : hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")],
-    cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
-    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""],
-    disk: hw.disk_read_mb == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
-      : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
-         hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
+    load: [hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
+           [multi ? `mean of ${cards}` : cards, SYSTEM[0].tip].filter(Boolean).join(" · ")],
+    power: [hw.gpu_power == null ? null : fmt(hw.gpu_power),
+            hw.gpu_power_limit != null ? ` / ${fmt(hw.gpu_power_limit)} W` : "W",
+            multi ? `all ${cards}` : cards],
+    pcie: [hw.gpu_pcie_rx_mb == null ? null : mbps(hw.gpu_pcie_rx_mb), "MB/s",
+           [link ? (multi ? `${link} on every card` : link) : "",
+            gen && hw.gpu_pcie_gen && hw.gpu_pcie_gen < gen ? `waiting at Gen${hw.gpu_pcie_gen} between requests` : ""].filter(Boolean).join(" · ")],
+    cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%",
+          [cpuName(st.cpu_name), st.cores ? `${fmt(st.cores)} cores` : "", st.threads ? `${fmt(st.threads)} threads` : ""].filter(Boolean).join(" · ")],
+    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total != null ? ` / ${gb(hw.ram_total, 0)} GB` : "GB",
+          eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""],
+    disk: [hw.disk_read_mb == null ? null : mbps(hw.disk_read_mb), "MB/s",
+           hw.disk_read_mb == null ? (st.psutil ? "" : "needs psutil (setup installs it)")
+             : hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
   };
-  const max = {vram: hw.gpu_mem_total, temp: 90, power: hw.gpu_power_limit, ram: hw.ram_total};
-  return html`<h2 class="mon__h2">Hardware</h2>
-    <div class="hw">${METRICS.map((x) => html`<div class="card hw__card" title=${x.tip}>
-      <span class="stat__label">${x.label}</span><${Num} v=${v[x.key][0]} unit=${v[x.key][1]}/>
-      <span class=${`hw__sub${each && ["gpu", "vram", "temp", "power", "pcie"].includes(x.key) ? " is-each" : ""}`}>${v[x.key][2]}</span>
-      <${Spark} values=${h[x.series]} max=${x.max || max[x.key]} tone=${x.tone || ""}/></div>`)}</div>`;
+  const maxFor = {power: hw.gpu_power_limit, ram: hw.ram_total};
+  return html`<h2 class="mon__h2">System</h2>
+    <div class="sys">${SYSTEM.map((x) => {
+      const [val, unit, tip] = v[x.key];
+      return html`<div class="sys__tile" key=${x.key} title=${tip || null}><span class="lbl">${x.label}</span>
+        <span class="tval"><span class="slot">${val == null ? "–" : val}</span>${unit ? html`<span class="u">${unit}</span>` : null}</span>
+        <${Spark} values=${h[x.series]} max=${maxFor[x.key] || x.max} tone=${x.tone || ""}/></div>`;
+    })}</div>`;
+}
+// the header's static model line (PROPOSAL change 8): "{model} · {quant} · {GPUs} · Saguaro {version}" - the
+// old subtitle ("The model, its experts and this machine, live.") said nothing a live page needed. Every part
+// is what the server reports; a part it does not report is left out, and while there are no metrics yet the
+// line just keeps its height (the header has no other live text: the state is the pill, the figures the cards).
+// Pure: a page-logic test can run it.
+export function monitorModelLine(m) {
+  const eng = (m || {}).engine || {};
+  const {name, quant} = modelLabel(eng);
+  const parts = [];
+  if (quant) parts.push(quant);
+  const gpus = gpuModelsLine(m);
+  if (gpus) parts.push(gpus);
+  if (eng.saguaro_version) parts.push(`Saguaro ${eng.saguaro_version}`);
+  return {name: name || "", parts};
 }
 
 // ------------------------------------------------------------------ recent requests
@@ -992,10 +1011,8 @@ export function MonitorPage() {
     try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Paste it into a GitHub issue - read it first."); }
     catch (e) { toast("error", "No report", e.message, 5000); }
   };
-  // the GPU card's rows carry each GPU's readings (several GPUs): the hardware cards then keep their totals
-  const reads = (m && (m.hardware || {}).gpus) || [];
-  const rowsN = (m && m.gpu_map && m.gpu_map.length) || (reads.length >= GPU_PLAIN_FROM ? reads.length : 0);
-  const gpuEach = rowsN > 1 && reads.length > 1;
+  // the header's static model line: what runs here, said once, and never rewritten by a tick
+  const ml = monitorModelLine(m);
   return html`<main class="mon">
     ${phone ? html`<header class="chat-head chat-head--float">
         <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
@@ -1006,7 +1023,7 @@ export function MonitorPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page">
       <div class="mon__head">
-        <div><h1>Monitor</h1><p>The model, its experts and this machine, live.</p></div>
+        <div><h1>Monitor</h1><p class="mon__model">${ml.name ? html`<b>${ml.name}</b>` : null}${ml.parts.length ? `${ml.name ? " · " : ""}${ml.parts.join(" · ")}` : ""}</p></div>
         <div class="mon__acts"><span class=${`pill pill--${st.tone}`} role="status"><i class="status__dot"></i>${st.text}</span>
           <button type="button" class="btn btn--secondary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button></div>
       </div>
@@ -1017,7 +1034,7 @@ export function MonitorPage() {
         <${ContextCard} m=${m}/>
         <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
         <${GpuMap} m=${m}/>
-        <${Hardware} m=${m} gpuEach=${gpuEach}/>
+        <${System} m=${m}/>
         <${Requests} m=${m}/>`
       : html`<div class="card mon__wait">${S.conn === "down" ? "The server is not reachable. It may be starting, or stopped."
                                         : S.conn === "key" ? "This server needs its API key: add it in Settings › Connect your tools."
