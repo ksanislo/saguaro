@@ -2067,7 +2067,9 @@ console.log(JSON.stringify({
         # review finding 6: an Inkling 2 STAT carrying only the drafts' figures renders no Experts card at all
         # (no vram_used, no ram_used), yet Banners printed its tier advice anyway. Banners now gates tierAdvice
         # on the card's own rule (hasExpertTiers): no card means no advice, and one expert-tier figure on the
-        # STAT brings both back.
+        # STAT brings both back. Round-2 finding 1 rides along: the Hy4-Flash page before its first STAT carries
+        # tiers: null on purpose (:498 lets it through to show its placement from the start), and the card's
+        # tiers-check read t.now unguarded - that page must render its card, not throw.
         got = self.node("""
 const mo = await import(web + "/monitor.js");
 const {html, render} = await import(web + "/preact.js");
@@ -2093,14 +2095,26 @@ for (const [k, now] of [["drafts", stat], ["tiers", {...stat, vram_used: 1000, r
   const cap = () => { pages[k] = renderAll(mo.MonitorPage()); return null; };
   render(html`<${cap}/>`, el);
 }
+st.S.metrics = {engine: {engine_kind: "hy4", experts: 128, vram_slots: 96}, tiers: null,
+                live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+                totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                         prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+                loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
+const capHy4 = () => { pages.hy4 = renderAll(mo.MonitorPage()); return null; };   // (throws before the guard fix)
+render(html`<${capHy4}/>`, el);
 console.log(JSON.stringify({
   advice: mo.tierAdvice(stat, {engine_kind: "ik2"}),
   drafts: [pages.drafts.includes("Most misses come from RAM over PCIe"), pages.drafts.includes('aria-label="Experts"')],
   tiers: [pages.tiers.includes("Most misses come from RAM over PCIe"), pages.tiers.includes('aria-label="Experts"')],
+  hy4: [pages.hy4.includes('aria-label="Experts"'), pages.hy4.includes("Most experts run on the CPU")],
 }));""")
         self.assertIn("Most misses come from RAM", got["advice"])       # (the readings do advise something)
         self.assertEqual(got["drafts"], [False, False])                 # (no expert tiers: no card, no advice)
         self.assertEqual(got["tiers"], [True, True])                    # (tiers reported: the card and its advice return)
+        self.assertEqual(got["hy4"], [True, False])                     # (Hy4 before its first STAT: its card from
+                                                                        #  the INFO placement, and no advice without
+                                                                        #  a STAT to advise from - pre-fix this
+                                                                        #  render threw instead)
 
     def test_the_context_card_is_a_headline_a_bar_a_legend_and_a_disclosure(self):
         # review finding 2: the rewritten ContextCard only ran crash-free inside the full-page renders. This pins

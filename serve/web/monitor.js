@@ -496,8 +496,9 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
   if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
-  // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (t.now && !hasExpertTiers(t, eng)) return null;
+  // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here; the null `t` the
+  //  hy4 page above is allowed to carry is the card shown from the start, not a tier line to reject)
+  if (t && t.now && !hasExpertTiers(t, eng)) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
