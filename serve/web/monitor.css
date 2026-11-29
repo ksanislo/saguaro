@@ -141,9 +141,12 @@
 .big__p { font-size: var(--st-fs-lg); font-weight: 600; color: var(--st-ink-soft); font-variant-numeric: tabular-nums; }
 .sbar { display: flex; gap: 2px; height: 12px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }
 .sbar i { display: block; height: 100%; min-width: 0; transition: width 400ms var(--st-ease); }
-.c-vram { background: var(--st-accent); } .c-ram { background: var(--st-info); }
-.c-parked { background: var(--st-warn); } .c-free { background: transparent; }
-.c-reused { background: var(--st-accent); } .c-fresh { background: var(--st-info); } .c-written { background: var(--st-ok); }
+/* every colour also on .sw.x: the legend swatches are <i class="sw c-vram">, and the base .sw rule (below, in
+   the legend block) sits after these at equal specificity - unprefixed, it would grey every new swatch out */
+.c-vram, .sw.c-vram { background: var(--st-accent); } .c-ram, .sw.c-ram { background: var(--st-info); }
+.c-parked, .sw.c-parked { background: var(--st-warn); } .c-free, .sw.c-free { background: transparent; }
+.c-reused, .sw.c-reused { background: var(--st-accent); } .c-fresh, .sw.c-fresh { background: var(--st-info); }
+.c-written, .sw.c-written { background: var(--st-ok); }
 .lgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .lgrid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .lgrid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -172,7 +175,8 @@
 /* the experts (PROPOSAL change 7): the same headline + sbar + legend grid shape as the Context card, and the
    per-token readings as mini tiles without sub text - the sentence each tile used to print is its tooltip, and a
    zero dims its sparkline */
-.e-vram { background: var(--st-accent); } .e-ram { background: var(--st-info); } .e-ssd { background: var(--st-warn); }
+.e-vram, .sw.e-vram { background: var(--st-accent); } .e-ram, .sw.e-ram { background: var(--st-info); }
+.e-ssd, .sw.e-ssd { background: var(--st-warn); }
 .big__p.dim { font-weight: 500; font-size: var(--st-fs-sm); }
 .mtiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .mtiles--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
