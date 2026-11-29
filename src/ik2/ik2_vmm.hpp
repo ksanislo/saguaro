@@ -201,6 +201,14 @@ struct Range {
     // for the freshly mapped span; a failure unmaps this call's granules (the earlier commit stands) and says
     // why with the driver's code.  (The card review 11-28's fee note stands - one allocation a UNIT, not the
     //  per-granule hundreds that row cost - and the batch 6's CUDA note: give-backs must be whole allocations)
+    // The invariant (the merge review 11-29 round 4's FIX-FIRST): `mapped` STANDS ON A UNIT LINE - the granules
+    //  of a unit are mapped under a local cursor and `mapped` steps by `unit` only when the unit's last granule
+    //  lands; any failure inside a unit unmaps this call's granules back down to the unit line and leaves
+    //  `mapped` on a unit line EVEN when the driver refuses one of those unmaps (the code is printed instead, as
+    //  shrink does it).  A mid-unit `mapped` is what poisoned the range: shrink indexes its walk at
+    //  mapped / unit - 1, and a later commit early-returns true on `mapped >= bytes` - both read the figure as a
+    //  unit line.  A rollback refusal leaves the range mapped BELOW its own figure by the leftover granules,
+    //  which the caller's least/used floor already accounts for
     bool commit(size_t bytes, std::string& err) {
         const Api& v = api();
         if (bytes >= cap) bytes = cap;
@@ -213,6 +221,7 @@ struct Range {
         }
         const CUmemAllocationProp p = prop_of(cd);
         const size_t from = mapped;
+        size_t next = mapped;   // (the granular cursor: the top of the granules this call has actually mapped)
         bool ok = true;
         for (size_t i = from / unit; i < bytes / unit; ++i) {
             const CUdeviceptr ub = base + i * unit;
@@ -226,39 +235,47 @@ struct Range {
                 ok = false;
                 break;
             }
-            bool mapped_unit = true;
+            bool unit_no = false;
             for (size_t o = 0; o < unit; o += gran) {
                 const CUresult rm = v.map(ub + o, gran, o, h, 0);
                 if (rm != CUDA_SUCCESS) {
                     err = "cuMemMap failed at offset " + std::to_string((i * unit + o) >> 20) + " MiB of unit " +
                           std::to_string(i) + " (cu " + std::to_string((int) rm) + ")";
-                    mapped_unit = false;
+                    unit_no = true;
                     break;
                 }
-                mapped += gran;
+                next += gran;
             }
             v.release(h);   // (the mappings hold the memory: unmapping gives it back)
-            if (!mapped_unit) {
+            if (unit_no) {
                 ok = false;
                 break;
             }
+            mapped = next;   // (the unit landed whole: `mapped` moves on a unit line, never mid-unit)
         }
         if (ok) {
-            const CUresult ra = v.access(base + from, mapped - from, acc.data(), acc.size());
+            const CUresult ra = v.access(base + from, next - from, acc.data(), acc.size());
             if (ra != CUDA_SUCCESS) {
-                err = "cuMemSetAccess failed for " + std::to_string((mapped - from) >> 20) + " MiB at offset " +
+                err = "cuMemSetAccess failed for " + std::to_string((next - from) >> 20) + " MiB at offset " +
                       std::to_string(from >> 20) + " MiB (cu " + std::to_string((int) ra) + ")";
                 std::fprintf(stderr, "saguaro ik2 vmm: CUDA%d commit refused at unit %zu: cuMemSetAccess (cu %d)\n",
                              dev, from / unit, (int) ra);
                 ok = false;
             }
         }
-        if (!ok)
-            while (mapped > from) {   // (this call's granules only, one by one; a refusal leaves mapped honest)
-                const size_t o = mapped - gran;
-                if (v.unmap(base + o, gran) != CUDA_SUCCESS) break;
-                mapped = o;
+        if (!ok) {   // (this call's granules only, one by one back down to the unit line `from` ...)
+            while (next > from) {
+                next -= gran;
+                const CUresult ru = v.unmap(base + next, gran);
+                if (ru != CUDA_SUCCESS) {   // (... and `mapped` goes back to `from` even when the driver refuses
+                                            //  one of these unmaps - the code is printed, as shrink does it
+                    std::fprintf(stderr, "saguaro ik2 vmm: CUDA%d commit rollback unmap refused at offset %zu MiB"
+                                         " (cu %d)\n", dev, next >> 20, (int) ru);
+                    break;
+                }
             }
+            mapped = from;
+        }
         cudaGetLastError();
         return ok;
     }
@@ -272,15 +289,21 @@ struct Range {
         if (bytes >= cap) return true;
         bytes = round_unit(bytes);
         const Api& v = api();
-        while (mapped > bytes) {
-            const size_t i = mapped / unit - 1, u0 = i * unit;
+        // (the merge review 11-29 round 4's FIX-FIRST, the pin: `mapped` stands on a UNIT line - commit advances
+        //  it by `unit` only and every refusal path leaves it there - so `i` below is the unit it means, never
+        //  the one under the give-back line, and it cannot underflow when mapped < unit.  The belt: the walk
+        //  starts at mapped's unit-aligned floor, so a stray mid-unit figure can point at nothing wrong - its
+        //  leftover granules stay mapped, which the caller's least/used floor already accounts for.  With
+        //  commit holding the invariant this floor is dead code: kept as the invariant's witness)
+        size_t top = mapped / unit * unit;
+        mapped = top;
+        while (top > bytes) {
+            const size_t i = top / unit - 1, u0 = i * unit;
             bool refused = false;
             for (size_t g = unit / gran; g > 0;) {   // (the unit's granules, top down; one round when unit == gran)
                 const size_t o = --g * gran;
-                mapped = u0 + o;   // (this granule's start: honest before the call, restored below if refused)
                 const CUresult r = v.unmap(base + u0 + o, gran);
                 if (r != CUDA_SUCCESS) {
-                    mapped = u0 + o + gran;   // (this granule is still mapped: say so)
                     if (code) *code = (int) r;
                     std::fprintf(stderr, "saguaro ik2 vmm: CUDA%d unmap refused at unit %zu (cu %d)\n",
                                  dev, i, (int) r);
@@ -289,10 +312,14 @@ struct Range {
                 }
             }
             if (refused) {
+                // (this unit's top granules are the driver's again and its bottom ones stayed mapped - and
+                //  `mapped` still does not leave a unit line: the caller floors least/used below this unit, so
+                //  no counted chunk stands over unmapped VA)
+                mapped = top = u0;
                 cudaGetLastError();
                 return false;
             }
-            mapped = u0;
+            mapped = top = u0;
             ++units_returned();
         }
         cudaGetLastError();
