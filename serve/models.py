@@ -45,7 +45,8 @@ import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each
 SWITCH_FILE = ".saguaro-switch.json"
 DELETE_FILE = ".saguaro-delete.json"
 LAST_GOOD = ".saguaro-last-good.json"       # what loaded successfully last: a failed load's page offers to start it
-CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
+CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # the setup's choices (a config's own size is
+                                                                   #  offered too; GLM's menu reaches 1M since 1.2.5)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (saguaro.py's DS4_CONTEXTS)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (saguaro.py's MM3_CONTEXTS)
 QFN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... and Qwen3.8-Flash-Next on saguaro-qfn
