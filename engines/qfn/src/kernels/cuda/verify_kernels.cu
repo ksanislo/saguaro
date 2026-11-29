@@ -982,13 +982,20 @@ bool argmax_rows_wanted() {
 #if defined(__HIPCC__)
     return false;
 #else
-    // sm_80 to sm_89, and sm_7x with SAGUARO_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
+    // sm_80 to sm_89, sm_7x with SAGUARO_ARGMAX_ROWS_SM70=1 and sm_6x with SAGUARO_ARGMAX_ROWS_SM61=1: sample_tokens' greedy pick
+    // there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
             return false;
         if (major == 7) {   // SAGUARO_ARGMAX_ROWS_SM70=1: opt-in on Volta (measured on sm_70 only)
             const char* e = std::getenv("SAGUARO_ARGMAX_ROWS_SM70");
+            return e != nullptr && std::atoi(e) != 0;
+        }
+        if (major == 6) {   // SAGUARO_ARGMAX_ROWS_SM61=1: the same opt-in on Pascal (the P40 audit's item 6), named for the card it is
+                            // measured on as SM70 is; the multi-block row argmax is plain FP32 SIMT, bitwise the one-block pick, so
+                            // nothing in it needs sm_70+ - there is no default, the P40 sweep decides (tools/card_tests/p40_sweep.sh)
+            const char* e = std::getenv("SAGUARO_ARGMAX_ROWS_SM61");
             return e != nullptr && std::atoi(e) != 0;
         }
         return major == 8;
