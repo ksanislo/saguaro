@@ -113,7 +113,13 @@ reference the `maya_quants` QUANTS/SHOWN ling family, `serve.models`' Models-pag
 `tools/test_maya_quants.py` (file restored to dev), the `maya-ling` refresh block in
 `tools/test_maya_refresh_targets.py` (file restored to dev), and the `serve.models` parity test in
 `tools/test_ling_fit.py` (that test and its import removed; the planner tests stay - `ling_fit.py`
-is here).
+is here).  `482ea7d2b` (#992) goes the same way: it changed `maya.py` + `setup.py` +
+`tools/test_setup_vswhere.py` together, and its `BAD_MSVC_CUDA` / `msvc_toolsets` / `vcvars_args`
+helpers (CUDA 13.3 vs MSVC 14.52) live only in upstream's `setup.py` - ours is kept at dev and
+defines none of them, so the merged `ToolsetChoice` class ERRORs all four tests under CI's
+`unittest discover -s tools`.  The append is dropped (file restored to dev, the parent's
+`VswhereDiscovery` unchanged); U84b takes the helpers and the `find_vcvars` call site as one
+decision, or not - same kept-ours-file question as the `4421340ec` / `57afec8b4` deferrals above.
 
 ## Half-ported upstream files no build names (a trap if U84b/U84c wire them)
 
@@ -189,9 +195,11 @@ Checked and good to stay (opt-in, off by default): `HY4_PSTREAM` (`src/hy4/hy4_m
   found failures in it, the merged ling hunks (set aside with the deferred pair above) and
   upstream's `GLM_LOG` / `LayoutFingerprint` / `SetupWording` block in `tools/test_bench.py`,
   which test `maya_bench.layout_facts` / `layout_diff` / `keep_log` and `saguaro.VISION_BUILD_TIME`
-  - helpers and wording upstream added to files this merge kept at ours.  All of it is set aside
-  to U84b now (`test_bench.py` back to dev); what the step covers beyond the four modules above is
-  verified by CI running it, not by a load in this sandbox.
+  - helpers and wording upstream added to files this merge kept at ours.  Round 3 caught one more
+  of the same class: `482ea7d2b`'s `ToolsetChoice` in `tools/test_setup_vswhere.py`, testing
+  `setup.msvc_toolsets` / `setup.vcvars_args` our kept-ours `setup.py` lacks.  All of it is set
+  aside to U84b now (the four restored files back to dev); what the step covers beyond the four modules
+  above is verified by CI running it, not by a load in this sandbox.
 
 ## Open questions
 
