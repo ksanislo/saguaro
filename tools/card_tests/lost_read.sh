@@ -161,6 +161,15 @@ serve_lines() { lines_from "$SERVE_LOG" "$1"; }      # the server's own lines: [
 engine_lines() { lines_from "$ELOG" "$1"; }          # the engine's stderr: its "reused + N read in M ms" figures
 maxpos() { serve_lines "$1" | tr -d ',' | grep -oE "reading the prompt: [0-9]+ of" | awk '{print $4}' | sort -n | tail -1; }
 count() { serve_lines "$1" | grep -cF "$2" || true; }
+# the engine writes a request's "N reused + M read in X ms" line AFTER its answer went out: wait for it before a
+# mark or a sum, or the figures shift by one request (card batch 4: a 4.5 s re-send was read as the 35 s control)
+settle() {   # until the engine log holds a summary line after byte offset $1 (and has been quiet 1 s), 30 s at most
+    for _ in $(seq 1 60); do
+        if engine_lines "$1" | grep -qE "tokens = [0-9]+ reused \+ [0-9]+( of [0-9]+)? read in"; then
+            local a; a=$(bytes_now "$ELOG"); sleep 1; [ "$(bytes_now "$ELOG")" = "$a" ] && return 0
+        else sleep 0.5; fi
+    done
+}
 read_ms() {   # the engine's own read milliseconds, summed over the legs logged since a byte offset
     engine_lines "$1" | grep -oE "reused \+ [0-9]+( of [0-9]+)? read in [0-9]+ ms" \
         | awk '{s += $(NF-1)} END {printf "%.0f", s + 0}'
@@ -207,6 +216,7 @@ for r in "${REUSED[@]}"; do
     [ "$r" -ge "$prev" ] || fail "the reuse did not grow across the cuts: ${REUSED[*]}"
     prev=$r
 done
+settle "$MARK_EL"                                   # (L's last leg's line lands after its answer)
 READ_L=$(read_ms "$MARK_EL")
 WALL_L=$(cat "$DIR/wall_L")
 echo "   reused per resume: ${REUSED[*]}   engine read ms (legs summed): $READ_L   wall: ${WALL_L}s"
@@ -218,6 +228,7 @@ MARK_EC=$(bytes_now "$ELOG")
 ask "$DIR/prompt_C.txt" C low || fail "the control request failed (see $DIR/resp_C.json)"
 grep -qE 'finish' "$DIR/resp_C.json" 2>/dev/null || fail "the control did not answer"
 [ "$(count "$MARK_C" 'prompt read paused')" -eq 0 ] || fail "the control was cut too (a request leaked from L?)"
+settle "$MARK_EC"                                   # (the control's line lands after its answer)
 READ_C=$(read_ms "$MARK_EC")
 WALL_C=$(cat "$DIR/wall_C")
 [ "$READ_C" -gt 0 ] || fail "no engine read figures for the control"
