@@ -2063,6 +2063,45 @@ console.log(JSON.stringify({
         self.assertIn("drops first", got["low"][1][1])                   # (and the parks one what the engine does)
         self.assertEqual(got["banners"], [True, True])                  # (both land on Banners, not on a card)
 
+    def test_tier_advice_never_prints_without_the_experts_card(self):
+        # review finding 6: an Inkling 2 STAT carrying only the drafts' figures renders no Experts card at all
+        # (no vram_used, no ram_used), yet Banners printed its tier advice anyway. Banners now gates tierAdvice
+        # on the card's own rule (hasExpertTiers): no card means no advice, and one expert-tier figure on the
+        # STAT brings both back.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const stat = {time: Date.now() / 1000, tok_s: 20.0, ram_fetch: 5.0, vram_hit: 0.4};   // (the drafts' figures alone)
+const pages = {};
+for (const [k, now] of [["drafts", stat], ["tiers", {...stat, vram_used: 1000, ram_used: 2000}]]) {
+  st.S.metrics = {engine: {engine_kind: "ik2"}, tiers: {now, history: {}},
+                  live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+                  totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                           prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+                  loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
+  st.S.conn = "ok";
+  const cap = () => { pages[k] = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+}
+console.log(JSON.stringify({
+  advice: mo.tierAdvice(stat, {engine_kind: "ik2"}),
+  drafts: [pages.drafts.includes("Most misses come from RAM over PCIe"), pages.drafts.includes('aria-label="Experts"')],
+  tiers: [pages.tiers.includes("Most misses come from RAM over PCIe"), pages.tiers.includes('aria-label="Experts"')],
+}));""")
+        self.assertIn("Most misses come from RAM", got["advice"])       # (the readings do advise something)
+        self.assertEqual(got["drafts"], [False, False])                 # (no expert tiers: no card, no advice)
+        self.assertEqual(got["tiers"], [True, True])                    # (tiers reported: the card and its advice return)
+
 
 if __name__ == "__main__":
     unittest.main()

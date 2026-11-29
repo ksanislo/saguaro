@@ -86,8 +86,10 @@ function Banners({m}) {
   // the Experts card's threshold advice too (change 7)
   const adv = gpuAdvice(m.engine || {}, m.gpu_map);
   if (adv) out.push(["info", adv]);
-  const ta = tierAdvice(((m.tiers || {}).now) || {}, m.engine || {});
-  if (ta) out.push(["info", ta]);
+  if (hasExpertTiers(m.tiers, eng)) {   // (never experts advice on a page whose Experts card shows no tiers)
+    const ta = tierAdvice(m.tiers.now, eng);
+    if (ta) out.push(["info", ta]);
+  }
   // the memory-pressure line (ADDENDUM 7): the machine below the free-RAM floor the engine parks against,
   // and the parked conversations over their budget
   for (const [k, t] of memoryPressure(m)) out.push([k, t]);
@@ -447,6 +449,11 @@ export function ik2Experts(eng) {
   return n > 1 ? `Every expert is in VRAM, split across ${n} GPUs.`
     : "On one 16 GB card part of the experts are streamed from RAM as they are routed; a second card (or a 24 GB one) holds them all.";
 }
+// whether the Experts card has tier readings to report: no STAT says no, and an Inkling 2 STAT carrying only its
+// drafting figures has no expert tiers (the card's own null rule, and the Banners gate on tierAdvice, so advice
+// never prints for a card that is not on the page). Pure: Banners, Tiers and a page-logic test can all run it.
+export const hasExpertTiers = (t, eng) => !!(t && t.now) &&
+  !(eng && eng.engine_kind === "ik2" && t.now.vram_used == null && t.now.ram_used == null);
 // the Experts card's threshold advice (PROPOSAL change 7: it left the card for the Banners, where advice belongs;
 // it fires only on a live reading, never on a stale one). Pure: Banners and a page-logic test can both run it.
 export function tierAdvice(n = {}, eng = {}, now = Date.now() / 1000) {
@@ -490,7 +497,7 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
   //  an answer's readings; the others' from their STAT lines)
   if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (eng && eng.engine_kind === "ik2" && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (t.now && !hasExpertTiers(t, eng)) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
