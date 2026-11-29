@@ -1633,6 +1633,8 @@ cudaError_t mem_info(size_t* fr, size_t* tot) {
 //  The first call baselines: every later one prints what the steps between took.)
 size_t g_load_fr = 0;
 void load_mem(const char* step, const std::string& extra = "") {
+    if (!g_kv_vmm) return;   // (the merge review's nit: these are the elastic start's measurement - an
+                             //  OFF-path load keeps its quiet log, the lines print where the feature runs)
     size_t fr = 0, tot = 0;
     if (mem_info(&fr, &tot) != cudaSuccess) {
         cudaGetLastError();
@@ -9400,7 +9402,10 @@ int main(int argc, char** argv) {
             const size_t est = draft_room(draft_path, g_kv_commit, chunk, c, head_rows, kv8 != 0);
             size_t fr_pre = 0, tot_pre = 0;
             CU(mem_info(&fr_pre, &tot_pre));
-            if (g_fast_want && keep + est > fr_pre + ((size_t) 64 << 20)) {
+            // (the merge review's MEDIUM: the estimate decides the skip only on the elastic start - where the
+            //  doomed tries were the five minutes - and never for a remote drafter, whose VRAM is GPU N's while
+            //  fr_pre is GPU 0's; everywhere else the measurement below is the decider, as it always was)
+            if (g_fast_want && g_kv_vmm && g_drem.dev < 0 && keep + est > fr_pre + ((size_t) 64 << 20)) {
                 short_b = keep + est - fr_pre;
                 std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: skipped, its ~%.2f GiB beside the"
                                      " experts' %.2f GiB does not fit in %.2f GiB free (%.2f GiB short)\n",
@@ -9409,9 +9414,10 @@ int main(int argc, char** argv) {
                 std::fflush(stderr);
                 continue;
             }
-            std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: loading ~%.2f GiB beside the experts'"
-                                 " %.2f GiB, %.2f GiB free\n", kv8, est / 1073741824.0,
-                         keep / 1073741824.0, fr_pre / 1073741824.0);
+            if (g_kv_vmm)   // (the same nit: the per-try line is the elastic start's instrumentation)
+                std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: loading ~%.2f GiB beside the experts'"
+                                     " %.2f GiB, %.2f GiB free\n", kv8, est / 1073741824.0,
+                             keep / 1073741824.0, fr_pre / 1073741824.0);
             std::fflush(stderr);
             ik2::draft::Drafter* dr = nullptr;
             try {
@@ -9442,10 +9448,11 @@ int main(int argc, char** argv) {
                 break;
             }
             short_b = keep - fr_now;
-            std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: left it out, %.2f GiB measured took the"
-                                 " room the experts' %.2f GiB needs (%.2f GiB free, %.2f GiB short)\n",
-                         kv8, (double) ik2::draft::bytes(dr) / 1073741824.0, keep / 1073741824.0,
-                         fr_now / 1073741824.0, short_b / 1073741824.0);
+            if (g_kv_vmm)   // (the same nit: the per-try line is the elastic start's instrumentation)
+                std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: left it out, %.2f GiB measured took the"
+                                     " room the experts' %.2f GiB needs (%.2f GiB free, %.2f GiB short)\n",
+                             kv8, (double) ik2::draft::bytes(dr) / 1073741824.0, keep / 1073741824.0,
+                             fr_now / 1073741824.0, short_b / 1073741824.0);
             std::fflush(stderr);
             ik2::draft::destroy(dr);
             CU(cudaFree(g_taps));
@@ -10544,7 +10551,9 @@ int main(int argc, char** argv) {
             }
             // (P125u a4: the elastic K / V's chunk map beside the VRAM one - the ceiling's range split into the
             //  committed prefix and the free rest.  A conversation ending gives its grown chunks back (each
-            //  give-back is a NOTE kv: line); the free rest at the load is the ceiling minus the start step.)
+            //  give-back is a NOTE kv: line).  The load commits the start step; by READY the committed count can
+            //  sit below it - the auto-drafting trial's give-back before READY returns even the start step's
+            //  chunks to the free list, and the first conversation's kv_grow takes them again.)
             if (g_kv_vmm && !g_kvvma.empty())
                 std::printf("KVVRAM dev=%d chunk_mib=%zu total=%zu committed=%zu free=%zu\n", g_kvvma.front().k.dev,
                             g_kv_chunk_b >> 20, (size_t) g_kvc.n_total, (size_t) g_kvc.used, (size_t) g_kvc.free());
