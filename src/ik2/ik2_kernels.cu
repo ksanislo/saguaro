@@ -7368,6 +7368,30 @@ int arch_class() {
     return cls[d];
 #endif
 }
+// (the mortar card 11-29 batch 8: a cudaMemcpy with a VMM reservation address at one end - the expert tier's
+//  give-way, ik2_main.cu's kv_take - is taken for a host-memory copy by this ROCm's runtime: a host-side
+//  memmove over a device-only VA, SIGSEGV.  The GPU moves these bytes instead - reading a range's slots and
+//  writing pinned host RAM are what the kernels already do on both stacks)
+__global__ void copy_span_kernel(uint8_t* dst, const uint8_t* src, size_t n) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    if (((uintptr_t) dst | (uintptr_t) src) & 15) {   // (the byte path: pool slots are 256-aligned today - the belt)
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) dst[i] = src[i];
+        return;
+    }
+    uint4* d = (uint4*) dst;
+    const uint4* s = (const uint4*) src;
+    const size_t n16 = n / 16;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride) d[i] = s[i];
+    if (blockIdx.x == gridDim.x - 1)
+        for (size_t i = n16 * 16 + threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+void copy_span(uint8_t* dst, const uint8_t* src, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    size_t blocks = (n / 16 + (size_t) kBlk - 1) / kBlk;
+    if (blocks == 0) blocks = 1;
+    if (blocks > 4096) blocks = 4096;
+    copy_span_kernel<<<(unsigned) blocks, kBlk, 0, s>>>(dst, src, n);
+}
 // (the kernels of Ampere's that a class below `cls` cannot run: the engine never launches them there - ik2_main's
 //  arch gates - and a launch anyway stops with this line instead of a trap)
 static void need_class(int cls, const char* what) {

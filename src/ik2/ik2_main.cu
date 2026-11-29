@@ -2191,8 +2191,12 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             for (size_t i = 0; i < plan.slots.size(); ++i) {
                 const int s = plan.slots[i];
                 EC.host_at[P.owner[s]] = hr + i * P.slot_bytes;
-                CU(cudaMemcpy(hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes, P.slot_bytes,
-                              cudaMemcpyDeviceToHost));
+                // (the mortar card 11-29 batch 8's SIGSEGV: a cudaMemcpyDeviceToHost with the pool's VMM address
+                //  as its source is taken for a host-memory copy by this ROCm's runtime - a memmove over a
+                //  device-only VA, signal 11 on the first demotion.  The GPU moves the slot instead: reading a
+                //  range's slots and writing pinned host RAM are what the kernels already do here; g_s is waited
+                //  out below, before this pool's shrink, so the RAM copy exists before the VRAM goes back)
+                k::copy_span(hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes, P.slot_bytes, g_s);
             }
             // 2. the demoted ones leave the index before the moves overwrite the slot metadata under them
             for (int s : plan.slots) ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1;
@@ -2207,8 +2211,10 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             for (size_t i = 0; i < above.size(); ++i) {
                 const int d = below[i], s = above[i];
                 const int idx = P.owner[s];
-                CU(cudaMemcpyAsync(P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes,
-                                   P.slot_bytes, cudaMemcpyDeviceToDevice, g_s));
+                // (the batch 8's same rule on this copy: both ends are the range's VA - the device moves the
+                //  slot, never the runtime's host-side copy path)
+                k::copy_span(P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes,
+                             P.slot_bytes, g_s);
                 EC.loc[idx] = d;
                 P.owner[d] = idx, P.used[d] = P.used[s], P.sseq[d] = P.sseq[s], P.freq[d] = P.freq[s];
                 P.owner[s] = -1, P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
