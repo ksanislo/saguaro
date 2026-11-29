@@ -1,97 +1,136 @@
-# Code review (round 2) - P125y expert RAM tier gives back before a conversation is dropped
+# Code review (round 3) - P125y expert RAM tier gives back before a conversation is dropped
 
-Reviewed `git diff 463c09b2682109c2e4ab6db1806a16e28c2bc31d..HEAD` in this worktree against
-`PLAN-p125y-expert-ram-giveback.md` and the coder's report the brief names,
-`REPORT-p125y-expert-ram-giveback.md` - which still does not exist.
+Reviewed `git diff 463c09b2682109c2e4ab6db1806a16e28c2bc31d..HEAD` (7 commits, steps 1-3 plus the
+card-batch-3 fixes 74aeecd34/1f81a2392/5f91ad6bb) against `PLAN-p125y-expert-ram-giveback.md`,
+`REPORT-p125y-expert-ram-giveback.md` and `FIX-REPORT.md`.
 
-**FIX-FIRST** - the plan's work is still not in the tree. The only commit since the base is the previous
-review's own report (`2ced907cd`, diff content: `REVIEW-RESULT.md | 78 +++`, nothing else); no code, test,
-build or REPORT for P125y exists anywhere. There is nothing to merge.
+**MERGE-WITH-NITS** - the give-way order is implemented as the plan states it and the brief's checks are
+green; one MEDIUM gap (the GPU registration never regrows after a deep give-away, so PLAN rung 3's
+"re-pins hot experts" is only half true after that round) and three LOW findings, none a proven
+correctness bug. The next card batch (mortar / Paul) is the gate for the runtime paths, as the plan says.
 
-## Blockers
+## Findings
 
-1. **The diff contains no implementation.** `git log 463c09b26..HEAD` lists exactly one commit, `2ced907cd`,
-   whose entire content is the prior review's `REVIEW-RESULT.md`. The branch reflog is two entries: branch
-   creation from `saguaro/qfn-first` at `463c09b26`, then that review commit. `git status` is clean
-   (`--ignored` shows only the four ignored inputs: PLAN, REVIEW-BRIEF, opencode.json,
-   `ref/park-card-mortar-20261128.log`), `git stash list` is empty, and `git fsck --unreachable` yields no
-   commit whose subject mentions p125y / giveback / "give back". The plan's "commit after each numbered
-   step" produced zero implementation commits, before or since the first review.
-2. **Step 1 (PLAN:15-17, the REPORT) is absent.** No `REPORT-p125y-expert-ram-giveback.md`, and no `REPORT*`
-   or `FIX-REPORT*` file of any name in the worktree or index.
-3. **Step 2 (PLAN:18-19, the give-way order 1)-3) + policy unit test) is absent.** `p125y|P125y` has zero hits
-   outside the PLAN and the two review reports. Neither log string the plan names ("expert RAM tier gives
-   back N GiB (coldest K experts) for RAM pressure", a "takes back" line) exists in `engines/ src/ include/
-   serve/ tools/`. No new knob exists either: the only host-expert-RAM env name is the pre-existing,
-   non-QFN-tree `SAGUARO_EXPERT_RAM_GB` (`src/core/expert_source.cpp:1852-1856`, mentioned as doing nothing
-   on the QFN path at `serve/models.py:18`, `:85`); the only `giveback` names are the older VRAM-side
-   `vram_floor_givebacks` counter (`serve/engine_stats.py:178`, `:293`). No unit test was added beside the
-   policy tests: `engines/qfn/src/core/park_policy_test.cpp` was last touched by `3b4cae905` (a base
-   ancestor) and still pins the OPPOSITE rule at `:125` - "the host is out of RAM, the pinned tier gives no
-   calm". That test was compiled standalone (`g++ 14.2 -std=c++20 -I engines/qfn/include`, binary in
-   `scratch/`) and run: 56 checks passed - the unchanged base rules are green, and the plan's new
-   give-way-order test simply is not there.
-4. **Step 3 (PLAN:20-21, HIP + CUDA) is absent.** Nothing changed, so nothing was built: `scratch/` holds
-   only `card-test-lost-read.sh`, a tracked P124b card test (`90e807a79`); no sm_75 build dir, no HIP
-   syntax check.
-5. **The defect the plan targets stands unchanged at HEAD** (all anchors re-verified this round):
-   - The ~1 Hz RAM-pressure tick `park_tick` (`engines/qfn/src/program/generate.cpp:19018-19104`) still runs
-     memory sample -> pooled park buffers back to the OS (`:19056-19065`) -> `pk::plan` / `pk::release`
-     dropping parked conversations (`:19067-19102`). The pinned expert tier is only ever CREDITED out of the
-     shortage, never given way (`:19031-19040`), and the drop's own line still self-diagnoses the card's
-     complaint - "P124x: the host is out of RAM, the engine's own pinned tier gives no calm"
-     (`:19083-19086`), followed by the card log's exact shape "dropped N tokens (...), on disk: no (...)"
-     at `:19095-19097`.
-   - PLAN rung 2's precondition (a parked conversation leaves RAM only once its session file is complete)
-     remains unenforced on the pressure path: a not-on-disk entry can be dropped unsaved - the `u`/disk
-     string "no - dropped unsaved: the next turn reads its prompt again" at `:19075`.
-   - PLAN rung 1's primitive exists but is wired only to the K/V host-grow caller: the coldest-first unpin
-     `FileExpertSource::relieve_ram` (`engines/qfn/src/core/expert_source.cpp:3507-3605`, API
-     `engines/qfn/include/strata/core/expert_source.hpp:231`, `:925`) with its "coldest experts handed back"
-     line at `:3600-3602` is reached only through the `host_relief` callback installed at
-     `engines/qfn/src/program/generate.cpp:6909-6922`, whose only call sites are
-     `engines/qfn/src/core/layer.cpp:1022` (`host_make_room`), `:1052` and `:1129` (the `qsa_host_grow`
-     retries) - a failed/forecast K/V pin, not RAM pressure. Nothing in `park_tick` calls it, no minimum
-     expert-tier floor exists, and nothing ever re-pins when RAM frees (rung 3): `pin_cache_complement` is
-     one-shot ("the cache complement is already pinned", `engines/qfn/src/core/expert_source.cpp:3614`).
+### MEDIUM
 
-## The brief's checks, against this diff
+1. **The GPU-registered prefix never grows back after a give-away that re-registered it smaller.**
+   The unpin step remembers the old prefix in `complement_pin_pref_` (expert_source.cpp:3628), re-registers
+   "the hottest share of what stays" - the trim frontier, which is below the old prefix once the trims have
+   eaten into the registered region (`want = min(high, complement_pin_pref_)`) - and then CLEARS the memory
+   of the old prefix on success (expert_source.cpp:3654-3666). The take-back's re-register only runs while
+   `complement_pin_pref_ > 0` (expert_source.cpp:3792-3802), i.e. only for the driver-refused case. So after
+   a deep give-away (exactly what the c3 card showed: the tier went to 0.00 GiB) a successful re-register
+   pins only the bytes kept; `restore_resident` re-reads the hot experts into the arena and re-takes the
+   working-set lock (expert_source.cpp:3757-3791) but nothing ever registers them again - a later give-away
+   only re-remembers the SMALLER `complement_pin_limit_` (expert_source.cpp:3628), and the original share is
+   not recorded anywhere. The machine runs with a permanently shrunken PCIe-read share (CPU-copied hot
+   experts, #1250 mode) until restart - the opposite of PLAN rung 3 "the tier grows back (re-pins hot
+   experts) when RAM is free again", and the same slow-decode symptom the card complained about. Reads stay
+   CORRECT (`pinned()` answers per slot off offset+limit, expert_source.cpp:4984-4995); this is a
+   performance regression. Fix shape: keep the ORIGINAL prefix (never overwrite the record until the tier is
+   back at it), or retry `re_register_prefix` toward the pin-time limit once `live` has grown past the
+   frontier. The card test on mortar will hit this path (its give-away reached the registered prefix).
 
-- **Feature OFF byte-identical**: the diff changes no code, so trivially true. For the redo it becomes
-  meaningful: rungs 1-3 must sit behind a default-off knob that leaves the `park_tick` path
-  (`generate.cpp:19018-19104`) byte-for-byte as it runs today.
-- **Locks / threads / stdout**: nothing to check now. For the redo: `park_tick` runs on the serve thread
-  about once a second (`generate.cpp:19013-19021`) and prints whole-line single writes only (the
-  `INFO sess_event=dropped` `printf`+`fflush` at `:19098-19101`); `relieve_ram` takes
-  `complement_mu_` for phase 1 and sleeps the grace window only AFTER releasing it
-  (`expert_source.cpp:3541-3583`, `:3590-3599`), and today runs serialized under `layer.cpp`'s
-  `g_host_mu` (`:1031`, `:1009-1012` comment). A pressure-tick caller must therefore call the relief
-  WITHOUT holding `g_host_mu` (nested acquisition of that non-reentrant mutex by a concurrent
-  `qsa_host_grow` would deadlock) and must not call it while any `complement_mu_` writer is in flight; the
-  two plan-mandated log lines stay single whole-line `fprintf`s.
-- **Generated file**: `serve/qfn_engine.py` and its source `engines/qfn/serve/server.py` are both untouched
-  (last commit `476ef3dc2`, an ancestor of the base) - `tools/saguaro/extract_qfn_engine.py` owed nothing.
-- **Tests that really exercise the change**: none exist (finding 3). Nothing runnable by the plan was
-  skipped: PLAN:19 describes the NEW test (not yet written), PLAN:22 forbids the full suite/servers/GPUs,
-  and `tools/card_tests/park.sh` (PLAN:23-24) is the manager's after-merge card test. The existing
-  `park_policy_test` was run only as a base sanity check (56 OK, finding 3).
-- **No paths outside the repo, no secrets**: the diff is one markdown report; no secrets in it.
+### LOW
+
+2. **The take-back has no quiet-engine guard, while its callee's contract says "engine quiet".**
+   The give-way branch checks `!conc_serving && !in_prompt_read && !share_live && cy_held_n == 0 &&
+   !adm_active && !pipe_inflight()` (generate.cpp:19164-19165); the take-back branch (generate.cpp:19119-
+   19140) checks only calm RAM - yet `park_tick` is also called with windows in flight
+   (`if (batch_on() || (piped && pipe_inflight())) ... park_tick();`, generate.cpp:19546-19548), and
+   `restore_resident`'s header comment promises "only ever from its own thread while the engine is quiet
+   (park_tick's quiet path): between windows" (expert_source.cpp:3720-3723). Current code makes it
+   survivable - restore writes only kNoComplement places (expert_source.cpp:3759-3777), and the
+   `cudaHostRegister` there can only fire in the unregistered state whose alias was nulled before any
+   current window started (expert_source.cpp:3629-3633, 3795) - but a GiB-scale `cudaHostRegister`/`mlock`
+   mid-pipeline is exactly what the give-way gate exists to avoid. Gate the re-register (or the whole
+   take-back) on the give-way's guards, or fix the comment to say what is actually guaranteed.
+
+3. **`complement_locked_` is grown with a plain `+=` in the take-back** (expert_source.cpp:3785) while the
+   file's own rule for that counter is the `atomic_ref` store, because `locked_bytes()` is read lock-free
+   ("the only writer ... the atomic_ref only makes the load-time/teardown reads race-free",
+   expert_source.cpp:3595-3598). Same-thread writers are serialised under `complement_mu_`, so it is benign
+   in practice, but it breaks the documented pattern; use the same `std::atomic_ref` store (or a plain store
+   of a read-modified value via `atomic_ref`).
+
+4. **Feature OFF: the knob pair disables the tier paths, but not all of P125y's behaviour changes.**
+   `SAGUARO_EXPERT_TIER_STEP_GIB=0` + `SAGUARO_EXPERT_TIER_TAKE_GIB=0` switch the give-way/take-back off
+   completely (`relieve_ram_floor(0)` returns at expert_source.cpp:3524; `tier_take_back_bytes` returns 0 on
+   `regrow_bytes == 0`, ram_giveback_policy.hpp:71-72; the unregister is only reachable through the give
+   loop), and with the tier not movable `park_tick` behaves as before. But two changes are not behind any
+   knob: the P124x swap rule now reads MOVEMENT where the kernel exposes pswpin/pswpout
+   (park_policy.hpp:134-138, sampled at generate.cpp:19084-19092 - the level-only P124x rule survives only
+   on the first sample and off Linux), and with a session folder an unwritten entry under the hard floor
+   stays as `Do::write` instead of ever being dropped unsaved (park_policy.hpp:193-198, set at
+   generate.cpp:19198). Both are demanded by the plan (PLAN:9-12 "never 'on disk: no'") and were the c3
+   FIX-FIRST asks, so this is a manager note, not a blocker: there is no env under which the tree behaves
+   byte-identically to the base, and `SAGUARO_PARK_SWAP_IO_MIB=0` means "any movement is a storm", not
+   "restore the level rule".
+
+### Nits
+
+- The startup line still advertises "unsaved ones only under %lld MiB" (generate.cpp:10944) - untrue with
+  a folder now, where an unsaved park never leaves RAM.
+- expert_source.cpp:3792-3794: the comment says the prefix goes back "once the tier has grown at least to
+  it (no hole below it)", but the test is the max live END (expert_source.cpp:3796-3800); a registration
+  over a still-trimmed hole pins zero pages - harmless (`pinned()` answers per slot) but the comment
+  promises more than the code checks.
+- The give-way log block has stray single-space indentation (generate.cpp:19182-19190).
+- Accounting asymmetry by design (recorded in FIX-REPORT "Not changed"): a give counts page-discarded
+  bytes (expert_source.cpp:3604), a take counts whole blobs (`got += t.len`, expert_source.cpp:3790), so
+  the log's "takes back N GiB" can exceed what the matching give logged for the same experts.
+
+## The brief's checks
+
+- **Correctness bugs**: none found in the new paths. The delicate ones were walked through: a relief
+  snapshot can never name a place the take-back is republishing (the publish is under `complement_mu_`,
+  expert_source.cpp:3770-3777, and a relief's phase-2 discards only runs it SNAPSHOT-ed live), so no
+  restored bytes can be zeroed; the adaptive tier only adopts LIVE places (`at != kNoComplement` under the
+  lock, expert_source.cpp:4684-4690, 4735-4743), which is the invariant `restore_resident`'s
+  copy-outside/flip-inside split relies on (expert_source.cpp:3728-3729); duplicate trim records are
+  impossible (give skips flipped slots, expert_source.cpp:3613); the unregister-failure path restores
+  registered/limit/partial/alias and keeps `close()` able to un-register (expert_source.cpp:3637-3652);
+  `close()` and a re-pin clear all new state (expert_source.cpp:1597-1600, 4474-4478); `plan()`'s
+  `Do::write` never appears in `Released`, so the drop-log loop and the `sess_event=dropped` INFO line are
+  unchanged (generate.cpp:19204-19209); with a folder "on disk: no" is unreachable (keep_unsaved set iff
+  can_write, generate.cpp:19198, park_policy.hpp:193-197).
+- **Behaviour with the feature OFF**: see LOW 4 - tier paths fully knob-off; the two plan-mandated rule
+  changes stay on by design.
+- **Locks / threads / stdout**: no nested acquisition anywhere new - `park_tick` runs on the serve thread
+  holding no mutex (call sites generate.cpp:19548, 19578, 23378; `g_host_mu` appears zero times in
+  generate.cpp), `complement_mu_` is taken in sequential single scopes (expert_source.cpp:3558-3667,
+  3743-3746, 3759-3765, 3770-3791, 3794-3801), `re_register_prefix`/`give`/`trim` take nothing (their
+  callers hold it), `ram_queued` (`ram_mu_`, expert_source.cpp:4777-4782) and `copy_from_files` are called
+  OUTSIDE the complement lock (expert_source.cpp:3768-3769), and the K/V-grow relief path is untouched
+  (still `relieve_ram` via the handler, generate.cpp:6910-6919). All new log lines are single whole-line
+  `fprintf(stderr,...)` writes (generate.cpp:19112-19115, 19133-19137, 19182-19187); the INFO/sess_event
+  stdout writer is byte-identical, and `ConvCacheLog`'s regexes (engines/qfn/serve/server.py:836-840)
+  cannot match the new stderr lines.
+- **Generated file**: `serve/qfn_engine.py` AND `engines/qfn/serve/server.py` are untouched across
+  `463c09b2..HEAD` (empty `git log` range), and the new lines are stderr-only - `tools/saguaro/extract_qfn_engine.py`
+  owed nothing. Verified by hand, not just by the report's claim.
+- **Tests that really exercise the change**: ran the plan's two modules, one at a time, fresh g++ 14.2
+  `-std=c++20 -I engines/qfn/include` builds in `scratch/`: **giveback_policy_test: 37 checks passed**,
+  **park_policy_test: 56 checks passed** (unchanged - its only edit is `said()` learning the `q` marker,
+  and `Do::write` is unreachable without the default-off flag, park_policy.hpp:193-205). They pin the new
+  arithmetic directly: the order end-to-end through `park::plan`, the hard-floor `Do::write` vs the old
+  `2u`, the mortar c3 figures behind the swap-MOVEMENT bar, and the quarter-of-a-claim answer bar. The
+  CMake+ctest registration is beside `park_policy_test` (engines/qfn/CMakeLists.txt:173-177), and the
+  coder's `scratch/p125y-c3-build` binaries re-run green too. The give-way/unregister/restore EXECUTION
+  paths stay card-test material per PLAN:23-24; no server or GPU was run here.
+- **HIP/CUDA (step 3)**: every CUDA name the diff adds is mapped in
+  `include/strata/platform/hip_compat/strata_hip.h` - `cudaHostRegister/cudaHostUnregister/
+  cudaHostGetDevicePointer` :128-130 (hipHostUnregister at :129), `cudaHostRegisterMapped|Portable` :59-60,
+  `cudaSuccess` :28, `cudaGetLastError` :82. The sm_75 build the report claims exists and is clean
+  (`scratch/p125y-c3-build.build.log` ends 180/180, `saguaro-qfn` linked). The clang HIP sweep could not
+  run on this host (no ROCm) - the plan's own recorded gap.
+- **No paths outside the repo, no secrets**: the code reads only `/proc/meminfo`, `/proc/vmstat`,
+  `/proc/pressure/memory`; the diff's only absolute paths are the pre-existing `/opt/rocm` tool default in
+  report prose; nothing secret.
+- **Process**: one commit per plan step/fix, each commit message carrying its own test record; REPORT and
+  FIX-REPORT match the diff (37/56 checks, 180/180 build, hip map) in every particular checked.
 
 ## Process note
 
-`REVIEW-RESULT.md` is gitignored (`info/exclude:42` in the common git dir); the previous round force-added
-it and this round's file is committed the same way, alone.
-
-## What the redo owes, in the plan's order
-
-Step 1's REPORT as a committed file with the file:line trace (anchors above re-verified: pressure check and
-drop decision `generate.cpp:19018-19104`; tier sizing/pin `expert_source.cpp:3607` `pin_cache_complement`
-with the `--resident-budget-gib` handling `:3671-:3819`, the ready line `:4276`; P125q's mlock tail
-`engines/qfn/src/platform/memory.cpp` `lock_resident`/`lock_resident_ranges` `:24`/`:63`, the note text
-`:189`, `:206`; runtime-safe unpin and its in-flight cautions `expert_source.cpp:3494-3605`); step 2's
-give-way order 1)-3) behind a default-off env, the two plan log lines, a configurable expert-RAM floor, a
-rate-limited regrow never while pressed, and a CPU-only policy unit test registered beside
-`park_policy_test` (which at `:125` must gain the new order, not keep asserting "gives no calm" for the
-pressure drop while a coldest-first rung stands unexercised); step 3's CUDA sm_75 build in a NEW `scratch/`
-dir plus the HIP syntax check; the extractor re-run only if `engines/qfn/serve/server.py` changes. Commit
-after each step - this branch needs its first real commits.
+`REVIEW-RESULT.md` is excluded via the common git dir's `info/exclude`; it is already tracked from the
+prior rounds, so this file is committed alone, as in `2ced907cd` / `3d87749a2`.
