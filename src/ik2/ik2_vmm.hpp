@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <numeric>   // (std::lcm: the unit % gran pin at each open, the round-4 NIT)
 #include <string>
 #include <vector>
 
@@ -185,6 +186,13 @@ struct Range {
         //  multiple of this device's rounding - granule-sized maps inside it at increasing offsets; shrink
         //  returns whole units, and a straddling unit's bytes stay mapped and count as given back nothing)
         unit = (std::max<size_t>(u == 0 ? align : u, 1) + align - 1) / align * align;
+        // (the round-4 NIT: commit walks a unit in `gran` steps and the "a chunk IS an allocation" identity
+        //  counts in `unit`, so the unit must be a multiple of the MINIMUM granule too, not only of the
+        //  reservation's alignment - on a driver reporting e.g. a 3 MiB granule against a 4 MiB alignment
+        //  (the plan's own test contemplates one) rounding to the alignment alone would map past the unit's
+        //  end and refuse every commit.  Powers of two divide each other on every driver today: this is a pin,
+        //  not a change of figure there.  lcm(unit, gran) stays a multiple of align, so the lines hold)
+        if (unit % gran != 0) unit = std::lcm(unit, gran);
         cap = (std::max<size_t>(bytes, 1) + unit - 1) / unit * unit;
         const CUresult rs = v.reserve(&base, cap, align, 0, 0);
         if (rs != CUDA_SUCCESS) {
@@ -404,6 +412,10 @@ struct Range {
         //  only and the reservation takes that same alignment until a refused SetAccess drops it to 0 below)
         const size_t rr = granule_rounding(d);
         unit = (std::max<size_t>(u == 0 ? rr : u, 1) + rr - 1) / rr * rr;
+        // (the round-4 NIT's same pin as the CUDA open: the unit is a multiple of the MINIMUM granule as well,
+        //  so one allocation really is a whole number of granules and the chunk == allocation identity the
+        //  callers print stands.  Here rr >= gran and both are powers of two on every driver today: a pin)
+        if (unit % gran != 0) unit = std::lcm(unit, gran);
         cap = (std::max<size_t>(bytes, 1) + unit - 1) / unit * unit;
         if (!reserve_span(rr, err)) return false;
         h.assign(cap / unit, 0);
