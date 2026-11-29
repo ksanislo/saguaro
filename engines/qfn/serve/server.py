@@ -2801,8 +2801,11 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                 elif phase in ("slot", "queued"):
                     self.slot_held[slot] = []
+                    # G10's queued-phase stream/wait ride on slot_keepread: an older engine's kept read does not
+                    #  exist, and there the consumer that left mid-read must return at once as before (no 2 s
+                    #  BRA 0 wait, no spill figure for a keep that never happens).
                     stream = (list(prompt) + out[gen0:] if phase == "slot" and gen0 is not None and len(out) > gen0
-                              else list(prompt) if phase == "queued" else None)
+                              else list(prompt) if phase == "queued" and self.slot_keepread else None)
                     # G10: a read the priority preemption cut (or a client that left mid-read): wait briefly for its
                     #  BRA 0 kept=<n> here - the cut request re-queues behind the one it stepped aside for and comes
                     #  back through pick_slot, which must find the slot free AND booked with what the read kept.
@@ -2810,7 +2813,7 @@ class StrataEngine:
                     after = self._release_slot_when_done(
                         slot, stream,
                         sync_s=10.0 if spill is not None and stream
-                        else 2.0 if phase == "queued" and cancel.is_set() else 0.0)
+                        else 2.0 if self.slot_keepread and phase == "queued" and cancel.is_set() else 0.0)
                     #  freed at its BDONE (or, queued: at its BRA 0)
                     if spill is not None and stream:
                         print(f"[strata] wrap spill: waited {(time.monotonic() - t_wait) * 1000:.0f} ms for slot {slot}'s "
