@@ -1984,8 +1984,15 @@ void kv_give_back(int live_pos, bool note = false) {
     const int keep = ik2plan::kv_chunks_for(std::max(live_pos, 0), g_kv_rpc);
     const int gave0 = g_kvc.give_back_to(keep);
     if (gave0 <= 0) return;
-    // (nothing in flight may read what is being unmapped: wait for every GPU's streams, as the row copies do)
-    for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+    // (nothing in flight may read what is being unmapped: wait for every GPU's streams - the request stream,
+    //  this device's copy stream, and the ring's.  The merge review 11-29 round 2's INFO: the comment said
+    //  every stream, cs was not among them; cs only carries load-time copies (warm / preload) and the elastic
+    //  start excludes the offload / streaming starts that queue them, so nothing is in flight there today -
+    //  the wait makes the stated rule true wherever a cs copy ever would be)
+    for (auto& D : g_dev) {
+        CU(cudaStreamSynchronize(D.s));
+        CU(cudaStreamSynchronize(D.cs));
+    }
     if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));   // (the copy stream: only streaming creates it - belt and braces)
     const size_t bytes = (size_t) g_kvc.used * g_kv_chunk_b;   // (after the give-back: what stands committed)
     // (the merge review's MEDIUM: the driver's unmap answer is not discarded - Range::shrink keeps its own
@@ -2073,7 +2080,11 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
         err = "the expert pools are not reclaimable on this start";
         return false;
     }
-    for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+    // (every stream waited for, the give-back's shape - cs included, the merge review 11-29 round 2's INFO)
+    for (auto& D : g_dev) {
+        CU(cudaStreamSynchronize(D.s));
+        CU(cudaStreamSynchronize(D.cs));
+    }
     if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
