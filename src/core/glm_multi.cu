@@ -445,7 +445,8 @@ static uint64_t el_layout_impl(const Glm5Geometry& g, bool lat_q8, int mtp_il, i
     return (uint64_t) floats * sizeof(float);
 }
 
-// SAGUARO_GLM_ELASTIC=1 (the fast path, CUDA): a reservation for ctx tokens with its fixed part backed and zeroed
+// SAGUARO_GLM_ELASTIC (the fast path, CUDA; on by default since 1.2.5, =0 off): a reservation for ctx tokens with its
+// fixed part backed and zeroed
 bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed) {
 #if defined(MAYA_USE_HIP)
     (void) ctx;

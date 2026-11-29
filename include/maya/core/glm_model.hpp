@@ -921,7 +921,8 @@ public:
         KvStream* kv = nullptr;   // KV streaming: its latent caches' host copy and maps (null: not streamed, or bound)
     };
     std::vector<SeqCtx> seq_;                              // empty: one sequence (the classic engine)
-    // ---- ELASTIC CONTEXTS (src/core/glm_multi.cu, SAGUARO_GLM_ELASTIC=1; CUDA virtual memory): every sequence's state
+    // ---- ELASTIC CONTEXTS (src/core/glm_multi.cu, SAGUARO_GLM_ELASTIC - on by default since 1.2.5, `0` off; CUDA
+    // virtual memory, none on HIP): every sequence's state
     // reserves address space for the whole context, its fixed part (KDA states, index rings) backed at once and its
     // context-sized DSA caches as positions are written, SAGUARO_GLM_ELASTIC_STEP tokens at a time, out of a budget per
     // card that every sequence shares (SAGUARO_GLM_ELASTIC_KV_GB; default: one whole context's).  Every sequence can

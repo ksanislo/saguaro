@@ -1738,7 +1738,15 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
     // is backed at load; the other sequences and every context-sized cache come out of the budget per card - with the
     // elastic pool a fixed amount, without it one whole context's (per DSA layer)
     double el_card = 0.0;
-    if (const char* ev = getenv("SAGUARO_GLM_ELASTIC"); fast && kv_cells == 0 && ev != nullptr && std::atoi(ev) != 0) {
+    // (load_pack lays the state out elastically unless SAGUARO_GLM_ELASTIC says off - CUDA only; on HIP the static
+    //  layout above is what loads whatever the environment says, so the split must price it)
+#if defined(MAYA_USE_HIP)
+    const bool el_plan = false;
+#else
+    const char* el_ev = getenv("SAGUARO_GLM_ELASTIC");
+    const bool el_plan = el_ev == nullptr || std::atoi(el_ev) != 0;
+#endif
+    if (fast && kv_cells == 0 && el_plan) {
         const double ring = (double) std::min<int64_t>(max_ctx, glmfast::kScoreGridPositions);
         const double grow = 4.0 * (lat + (double) g.idx_key * max_pools);
         const char* kv = getenv("SAGUARO_GLM_ELASTIC_KV_GB");
@@ -3675,12 +3683,18 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         }
     }
     state_bytes_ = (uint64_t) floats * sizeof(float);
-    // SAGUARO_GLM_ELASTIC=1: the state reserves the whole context and backs its context-sized caches as they fill
-    // (src/core/glm_multi.cu) - the layout above is replaced by the elastic one
+    // SAGUARO_GLM_ELASTIC (on by default since 1.2.5; 0 / false / no turns it off): the state reserves the whole
+    // context and backs its context-sized caches as they fill (src/core/glm_multi.cu) - the layout above is replaced
+    // by the elastic one.  CUDA only: HIP keeps the static state (el_create says so there), and an unset environment
+    // asks for nothing, so HIP stays quiet about it unless SAGUARO_GLM_ELASTIC names it explicitly
     const char* el_env = getenv("SAGUARO_GLM_ELASTIC");
     SeqCtx ec;
     std::string el_err;
+#if defined(MAYA_USE_HIP)
     const bool el_want = fast_mode_ && el_env != nullptr && std::atoi(el_env) != 0;
+#else
+    const bool el_want = fast_mode_ && (el_env == nullptr || std::atoi(el_env) != 0);
+#endif
     if (el_want && kv_cells > 0)   // (both look after the context caches' VRAM: --kv-streaming keeps its own)
         std::fprintf(stderr, "glm elastic: CUDA%d off with --kv-streaming\n", dev_);
     if (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err)) {
