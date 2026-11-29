@@ -2629,6 +2629,10 @@ class StrataEngine:
                         direct = True
                         if cont:
                             self.last = adm["figures"]
+                            # G10: the engine's own figure wins over the booked kept= (a slot taken over in the
+                            #  meantime or a prompt read again from 0 must not leave the continue line of
+                            #  Service._sliced logging the stale booking as "reused")
+                            self.reused = int(adm["figures"].get("reused") or 0)
                         elif adm.get("why") == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         elif adm.get("kept"):
