@@ -268,7 +268,8 @@ fi
 [ -n "$CFG_SRC" ] || { echo "CFG=/path/to/saguaro-<model>.json is required (see the header)"; exit 1; }
 [ -f "$CFG_SRC" ] || { echo "no config at $CFG_SRC"; exit 1; }
 
-RUN_SECONDS=$(( 300 + 30720 / 200 + 2 * READ_CTX / 200 + 3 * DECODE / 15 + 3 * ID_TOKENS / 15 + 30 ))   # the load, the reads at ~200 tok/s, the answers at ~15 tok/s
+MAXCTX=$(printf '%s\n' $CONTEXTS | sort -n | tail -1)   # the biggest read dominates the estimate (CONTEXTS= changes it)
+RUN_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 3 * DECODE / 15 + 3 * ID_TOKENS / 15 + 30 ))   # the load, the reads at ~200 tok/s, the answers at ~15 tok/s
 TOTAL=$(( ( ${#SW[@]} + 1 ) * 2 * PAIRS ))
 say "the plan"
 printf 'switches: %d + NOISE   pairs: %s   runs: %s   contexts: %s   decode: %s tok   port: %s   out: %s\n' \
