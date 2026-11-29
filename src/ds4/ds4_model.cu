@@ -1742,12 +1742,14 @@ struct Model::Impl {
         return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
     }
     // the layers el_take can move experts out of (its refusal, without the lending chunk's own flags): one-GPU GGUF
-    // MXFP4 layers, no tensor-parallel group, no mixed classes, the take on
+    // MXFP4 layers, no tensor-parallel group, no mixed classes, the take on.  (Not the mixed arenas' maddr as
+    // el_take_refusal checks: this runs at el_open, before place_experts ever fills one - the n_cls clause above
+    // rejects mixed layers here anyway)
     bool el_layers_ok() const {
         if (!el_take_env()) return false;
         for (const Layer& l : L) {
             if (l.mtp) continue;   // (the drafter's rings and rows are small and stay whole)
-            if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty()) return false;
+            if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return false;
         }
         return true;
     }
