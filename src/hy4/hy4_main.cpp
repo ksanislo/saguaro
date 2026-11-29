@@ -95,6 +95,8 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -751,6 +753,12 @@ struct Extra {
     }
 };
 
+// a picture in the caches: its first image token's position and its pixels' hash
+struct Held {
+    long long start;
+    uint64_t hash;
+};
+
 // ---- saved conversations (HY4_SLOT_DIR; Model::state_ok): the conversation in the caches is written to the folder
 // when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and when the engine
 // ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier point of it its
@@ -993,10 +1001,6 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     Lines& in = *new Lines;
     in.start();
     std::vector<int> state;   // the tokens in the caches, positions 0 ..
-    struct Held {
-        long long start;
-        uint64_t hash;
-    };
     std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
     struct Unpin {   // (a pinned buffer unpinned before its vector frees it)
         void* p;
@@ -1104,8 +1108,14 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         }();
         const bool alone = r.ids.size() - from > 1 && last_alone;
         const size_t body = alone ? r.ids.size() - 1 : r.ids.size();
-        for (size_t a = from; a < r.ids.size();) {
-            const int T = (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
+        // (HY4_PP: a body of more than a chunk that Model::forward would pipeline reads in one forward, its chunks
+        //  overlapped over the two GPUs, then the last token alone as before; cancel looked at before and after it -
+        //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
+        const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
+        if (pp_body && in.stop.load()) cancel = true;
+        for (size_t a = from; !cancel && a < r.ids.size();) {
+            const int T = pp_body && a == from ? (int) (body - from)
+                                               : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
             const bool last = a + (size_t) T == r.ids.size();
             if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
                 ok = false;
@@ -1943,6 +1953,7 @@ int main(int argc, char** argv) {
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--gpus") o.gpus = parse_list(next());
         else if (a == "--max-context") o.max_ctx = std::atoll(next().c_str());
+        else if (a == "--snap-every") o.snap_every = std::max(0, std::atoi(next().c_str()));   // (restore points)
         else if (a == "--layer-split") {   // (the server's "auto": each GPU filled in turn)
             const std::string v = next();
             o.layer_split = v == "auto" ? std::vector<int>{} : parse_list(v);
@@ -2136,6 +2147,7 @@ int main(int argc, char** argv) {
         extra.n_more = n_more;
         extra.need = need;
         double t_draft = 0, t_verify = 0;
+        const double eg0 = m.stats().engram_ms;
         // (a row's top: the GPUs' where they found it - Model::row_top - else the walk over its logits)
         auto top_of = [&](const float* row, int r) {
             const int t = m.row_top(r);
@@ -2186,9 +2198,10 @@ int main(int argc, char** argv) {
             if (!m.save_profile(perr)) std::fprintf(stderr, "saguaro hy4: the expert profile: %s\n", perr.c_str());
         }
         std::fprintf(stderr, "decode: %zu tokens in %.2f s (%.2f tok/s); %lld rounds, %s kept %lld of %lld drafts "
-                     "(%.1f tokens a round); a round: drafts %.1f ms, verify %.1f ms\n", out.size(), t2 - t1,
-                     out.size() / (t2 - t1), rounds, m.has_dfly2() ? "DFly2" : "MTP", acc, off, rounds ? (double) out.size() / rounds : 0.0,
-                     rounds ? 1e3 * t_draft / rounds : 0.0, rounds ? 1e3 * t_verify / rounds : 0.0);
+                     "(%.1f tokens a round); a round: drafts %.1f ms, verify %.1f ms (Engram lookups %.2f ms)\n",
+                     out.size(), t2 - t1, out.size() / (t2 - t1), rounds, m.has_dfly2() ? "DFly2" : "MTP", acc, off,
+                     rounds ? (double) out.size() / rounds : 0.0, rounds ? 1e3 * t_draft / rounds : 0.0,
+                     rounds ? 1e3 * t_verify / rounds : 0.0, rounds ? (m.stats().engram_ms - eg0) / rounds : 0.0);
         return 0;
     }
     for (int i = 0; i < gen; ++i) {
