@@ -13323,12 +13323,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
-                                        (slot_admit ? " slot_admit=1" : "") +
-                                        // G10 (audit A1 "QFN: S"): this build keeps a batch read that a priority cut
-                                        // stopped - the part read stays in its slot and its BRA 0 says kept=<n> (the
-                                        // old-school admission read has kept it in the main session since #1620) -
-                                        // the driver lets the server's read preemption cut batch reads on this word
-                                        " slot_keepread=1" +
+                                        // G10 (audit A1 "QFN: S"): slot_keepread=1 says this build keeps a batch read
+                                        // a priority cut stopped IN ITS SLOT - the slot-admit machine's shape: the
+                                        // part read stays in the slot, its BRA 0 says kept=<n>, and the next BGEN
+                                        // continues there; the driver lets the server's read preemption cut batch
+                                        // reads on this word.  It rides with slot_admit: the old-school admission
+                                        // read keeps a stopped read in the MAIN session (#1620), a shape the
+                                        // driver's slot bookkeeping does not follow, so those reads are not cut.
+                                        (slot_admit ? " slot_admit=1 slot_keepread=1" : "") +
                                         // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
                                         // conversation for its next turn (the server picks slots by what they hold)
                                         (piped_mtp ? " slot_keep=1" : "")).c_str() : "");
