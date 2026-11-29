@@ -9619,7 +9619,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        const auto* head_w = S.info("output.weight");
+        // (the merge review's INFO: the head lookup, the estimate and the free figure are the elastic start's
+        //  skip rule - off that start nothing is skipped by them and no line prints, so on the plain layout no
+        //  file-info lookup and no per-try measurement runs)
+        const auto* head_w = g_kv_vmm ? S.info("output.weight") : nullptr;
         const int head_rows = head_w ? (int) (head_w->elements() / c.C) : 201024;
         for (int kv8 = kv_want == "fp8" ? 1 : 0; kv8 <= (kv_want == "f16" ? 0 : 1) && !drafter; ++kv8) {
             // (the card review 11-28, its nit and its fail-fast: one log line per try, and a try that cannot
@@ -9628,9 +9631,12 @@ int main(int argc, char** argv) {
             //  fit by more than a 64 MiB tolerance is recorded short and skipped: the doomed file read, the
             //  fold, the destroy and the next one's are off a failing load's way (the 11-28 262144 row spent
             //  its five minutes on exactly those).  What runs is still decided by the measurement below)
-            const size_t est = draft_room(draft_path, g_kv_commit, chunk, c, head_rows, kv8 != 0);
+            size_t est = 0;
             size_t fr_pre = 0, tot_pre = 0;
-            CU(mem_info(&fr_pre, &tot_pre));
+            if (g_kv_vmm) {
+                est = draft_room(draft_path, g_kv_commit, chunk, c, head_rows, kv8 != 0);
+                CU(mem_info(&fr_pre, &tot_pre));
+            }
             // (the merge review's MEDIUM: the estimate decides the skip only on the elastic start - where the
             //  doomed tries were the five minutes - and never for a remote drafter, whose VRAM is GPU N's while
             //  fr_pre is GPU 0's; everywhere else the measurement below is the decider, as it always was)
@@ -11374,11 +11380,14 @@ int main(int argc, char** argv) {
                         // (a3: its rows needed a chunk the K / V could not commit - the request fails cleanly, the
                         //  engine and the kept conversation untouched (the cache holds nothing, the next request
                         //  reads from the start))
-                        std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
-                                    "the GPU ran out of memory taking back the kept conversation's context (a "
-                                    "smaller --max-context or fewer conversations kept; the engine stays up for "
-                                    "the next request)",
-                                    ids.size());
+                        if (serve_maya)
+                            std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                        "the GPU ran out of memory taking back the kept conversation's context (a "
+                                        "smaller --max-context or fewer conversations kept; the engine stays up for "
+                                        "the next request)",
+                                        ids.size());
+                        else
+                            std::printf("@END error out_of_memory %zu 0 0 0\n", ids.size());
                         std::fflush(stdout);
                         // (a4: the request is over and the cache holds nothing (the reset above) - what its
                         //  failed commit and the old conversation had grown go back; the next request commits
@@ -11812,7 +11821,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once, as maya-hy4 - the OS frees the pinned runs and the driver's state)
     }
-    if (g_depth + (int) prompt.size() + gen > g_kv_run) die("prompt + gen past the context");
+    if (g_depth + (int) prompt.size() + gen > g_kv_run) die("prompt + gen past --ctx");
     {   // (a3: the CLI run writes positions [0, depth + prompt + gen) - their chunks are committed now, before
         //  the prompt's first pass (at load, so a failure ends the run with the load's exit code).  The drafter
         //  drop below: only where the run can reach past the commit at all, this step's VMM-backed cards)
