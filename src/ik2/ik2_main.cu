@@ -2061,7 +2061,10 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
             const ik2plan::TakePlan plan = ik2plan::take_plan(
                 P.freq, P.used, P.owner, P.sseq, g_seq_done, P.slot_bytes, P.resv.gran, bytes - freed,
                 std::max(P.n_load / 4, 1));
-            if (plan.slots.empty()) continue;
+            if (plan.slots.empty()) continue;   // (at the floor, or too small to have one: init_packed's one-slot
+                                                //  packs keep their single slot - take_plan's floor is never below
+                                                //  one - so such a pool simply never gives way; the grow's error
+                                                //  then says the tier has nothing, which is the graceful case)
             const int n0 = P.n_slots, n1 = n0 - (int) plan.slots.size();
             // 1. the victims to pinned host RAM first, in the slot layout they hold: the table entry later
             //    points straight at the copy, so the bytes are read as they stand - no reassembly
