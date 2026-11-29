@@ -109,6 +109,7 @@
 #include "hy4_pack.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
+#include "maya/platform/fatal_trace.hpp"
 
 namespace {
 
@@ -1878,6 +1879,8 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
 }
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     hy4::Options o;
     std::string ids_arg, kld;
     int gen = 0, chunks = 0;
