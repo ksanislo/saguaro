@@ -3,7 +3,8 @@
 // start is taken (the mortar rows of ref/REPORT-p125b-ik2-vram.md: 32768 resident, 262144 with 0 of 3072 experts in
 // VRAM - and what a1 makes of the second row); the chunk arithmetic of the growable commit (P125o a2 / a3); the
 // give-back's high-water arithmetic and free-chunk list (P125u a4); and the expert tier's give-way - the take
-// plan's victim order and granule-rounded freed bytes for the grow short of VRAM (the card row 11-29, b4).
+// plan's victim order and whole-unit-rounded freed bytes for the grow short of VRAM (the card row 11-29, b4;
+// the batch 6: memory leaves in whole allocations - the 64 MiB unit, not the granule).
 #include "../src/ik2/ik2_plan.hpp"
 
 #include <cstdio>
@@ -62,6 +63,9 @@ int main() {
            "KV streaming holds the whole ceiling in host RAM: no elastic start");
     expect(!elastic_start(false, true, false, 262144, kKvStartDefault, true, false, false, false), "not two GPUs");
     expect(!elastic_start(false, true, false, 262144, kKvStartDefault, false, true, false, false), "not q4 rows");
+    expect(!elastic_start(false, true, false, 262144, kKvStartDefault, false, false, true, false),
+           "not --parallel");   // (the merge review round 3's NIT: de8a5d9bb dropped this case mid-a-commit;
+                                //  elastic_start's !parallel clause was unchanged - the gate is pinned again)
     expect(!elastic_start(false, true, false, 262144, kKvStartDefault, false, false, false, true), "not --tp");
 
     // P125o (a2 / a3): the chunked, growable commit.  Inkling's global visit: 4096 B a position in FP16 (2048 in
@@ -171,33 +175,36 @@ int main() {
     }
 
     // P125u card row 11-29 (b4): the expert tier gives way.  The pool's mapped figure is its slots' bytes rounded
-    // up to the granule - a demoted slot's parting granule, if the slots do not fill one, stays mapped.
-    const size_t MiB = (size_t) 1 << 20, gran2 = (size_t) 2 << 20;
-    expect(pool_mapped(0, 4 * MiB, gran2) == 0, "an empty pool maps nothing");
-    expect(pool_mapped(3, 3 * MiB, gran2) == 10 * MiB, "9 MiB of 3 MiB slots stand behind 10 MiB of granules");
-    expect(pool_mapped(1536, 3 * MiB, gran2) == 4608 * MiB, "the mortar's pool 0: 4.5 GiB, granule-aligned");
-    expect(pool_mapped(4, 3 * MiB, 0) == 12 * MiB, "no granule: the exact bytes");
-    // the 60K growth read of the card row (ref/card-mortar-c3): the free VRAM was ~0.7 GiB and the commit wanted
-    // ~1.2 - the experts of pool 0 (1536 slots of the card's 3.4 MiB, kept whole at 3) give way coldest-first
+    // up to what memory LEAVES IN - the range's unit (the batch 6: one 64 MiB allocation a unit, not a granule:
+    // a demotion frees nothing until the kept slots drop below a unit line, and the straddling unit stays mapped
+    // and counts as given back nothing - kv_take counts and unmaps whole units only, step 4).
+    const size_t MiB = (size_t) 1 << 20, gran2 = (size_t) 2 << 20, u64 = (size_t) 64 << 20;
+    expect(pool_mapped(0, 4 * MiB, u64) == 0, "an empty pool maps nothing");
+    expect(pool_mapped(10, 3 * MiB, u64) == 64 * MiB, "30 MiB of slots stand behind one mapped 64 MiB unit");
+    expect(pool_mapped(22, 3 * MiB, u64) == 128 * MiB, "66 MiB of slots need two units - the straddling one lands whole");
+    expect(pool_mapped(1536, 3 * MiB, u64) == 4608 * MiB, "the mortar's pool 0: 4.5 GiB, exactly 72 units");
+    expect(pool_mapped(4, 3 * MiB, 0) == 12 * MiB, "no unit: the exact bytes");
+    // the 60K growth read of the card row (ref/card-mortar-c3 / c6): the free VRAM was ~0.7 GiB and the commit
+    // wanted ~1.2 - the experts of pool 0 (1536 slots of 3 MiB) give way coldest-first, paying in whole units
     {
         const int n0 = 1536;
         std::vector<uint8_t> freq(n0, 1);
         std::vector<uint64_t> used(n0, 0), sseq(n0, 0);
         std::vector<int> owner(n0);
         for (int s = 0; s < n0; ++s) owner[s] = s;
-        TakePlan tp = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 1200 * MiB, n0 / 4);
-        expect(tp.enough, "a fully-owned pool covers the 60K read's 1.2 GiB from its coldest experts");
-        expect(tp.slots.size() == 400 && tp.freed == 1200 * MiB,
-               "400 whole-granule slots pay the need, no more");
-        TakePlan more = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 1201 * MiB, n0 / 4);
-        expect(more.slots.size() == 401 && more.freed == 1202 * MiB,
-               "a need past whole granules takes one more slot - the give-back is whole granules");
-        TakePlan all = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 6000 * MiB, n0 / 4);
+        TakePlan first = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 1 * MiB, n0 / 4);
+        expect(first.slots.size() == 22 && first.freed == 64 * MiB,
+               "one slot out frees nothing - the straddling unit stays mapped; it pays at 22 slots, the first unit line");
+        TakePlan tp = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 1200 * MiB, n0 / 4);
+        expect(tp.enough && tp.slots.size() == 406 && tp.freed == 1216 * MiB,
+               "406 slots pay the 60K read's 1.2 GiB in 19 whole units - the straddling unit counts for nothing");
+        TakePlan all = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 6000 * MiB, n0 / 4);
         expect(!all.enough && (int) all.slots.size() == n0 - n0 / 4,
                "a need past what the pool may give (a quarter stays) is not enough - the grow still fails, said why");
-        expect(all.freed == pool_mapped(n0, 3 * MiB, gran2) - pool_mapped(n0 / 4, 3 * MiB, gran2),
-               "at the floor the freed figure is what the tail unmap returns");
-        TakePlan none = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 0, n0 / 4);
+        expect(all.freed == pool_mapped(n0, 3 * MiB, u64) - pool_mapped(n0 / 4, 3 * MiB, u64),
+               "at the floor the freed figure is what the whole-unit tail unmap returns");
+        expect(all.freed == 3456 * MiB, "and that is 54 of the 72 units - the kept 384 slots' whole 1152 MiB stay");
+        TakePlan none = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 0, n0 / 4);
         expect(none.slots.empty() && none.enough, "no need: nothing gives way, and that is enough");
     }
     // the victim order on a small pool (8 slots of 3 MiB, the 2 MiB granule: one slot out gives 2 MiB, two give 6):
