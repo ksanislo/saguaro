@@ -7,7 +7,7 @@ now cuts QFN **batch** reads too - gated on an engine that actually keeps them.
 
 ## What changed
 
-### Step 1 - the engine (commit 3aaf14378, `engines/qfn/src/program/generate.cpp`)
+### Step 1 - the engine (commit b6c8946d1, `engines/qfn/src/program/generate.cpp`)
 
 * `keep_stopped_read(b, req, resume, kept, grid, msg, turn)` (generate.cpp:17355): the stopped read's committed
   position stays the slot's cached conversation - `sl.ids` = the part read, `sl.cached = true`, its checkpoints at or
