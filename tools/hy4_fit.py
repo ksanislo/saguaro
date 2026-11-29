@@ -21,6 +21,8 @@ AMD_ARCH = "gfx"                                    # AMD cards (the HIP backend
 def is_amd(card: dict) -> bool:
     """This card entry is an AMD GPU (setup's amd_gpus: its arch is a gfx name, not an sm_ number)."""
     return str(card.get("arch") or "").startswith(AMD_ARCH)
+
+
 T4_GROUP = 4
 T4_ARGS = ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]
 T4_ENV = {"HY4_HOT": "1", "HY4_VISION_F16": "1"}
