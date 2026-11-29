@@ -1,8 +1,9 @@
 // tests/ik2_plan_test.cpp - the elastic start step's sizing decision (src/ik2/ik2_plan.hpp), no GPU: the committed
 // K / V of the global layers, the engine's fits arithmetic at the ceiling and at the commit, and when the elastic
 // start is taken (the mortar rows of ref/REPORT-p125b-ik2-vram.md: 32768 resident, 262144 with 0 of 3072 experts in
-// VRAM - and what a1 makes of the second row); the chunk arithmetic of the growable commit (P125o a2 / a3); and the
-// give-back's high-water arithmetic and free-chunk list (P125u a4).
+// VRAM - and what a1 makes of the second row); the chunk arithmetic of the growable commit (P125o a2 / a3); the
+// give-back's high-water arithmetic and free-chunk list (P125u a4); and the expert tier's give-way - the take
+// plan's victim order and granule-rounded freed bytes for the grow short of VRAM (the card row 11-29, b4).
 #include "../src/ik2/ik2_plan.hpp"
 
 #include <cstdio>
@@ -167,6 +168,74 @@ int main() {
         expect(fl.give_back_to(kv_chunks_for(kv_high_water({0, -1, -1}), 4096)) == 15,
                "the next request finds a new conversation: reset leaves nothing live, all 15 go back");
         expect(fl.free() == 64, "and the grown VRAM is the driver's again");
+    }
+
+    // P125u card row 11-29 (b4): the expert tier gives way.  The pool's mapped figure is its slots' bytes rounded
+    // up to the granule - a demoted slot's parting granule, if the slots do not fill one, stays mapped.
+    const size_t MiB = (size_t) 1 << 20, gran2 = (size_t) 2 << 20;
+    expect(pool_mapped(0, 4 * MiB, gran2) == 0, "an empty pool maps nothing");
+    expect(pool_mapped(3, 3 * MiB, gran2) == 10 * MiB, "9 MiB of 3 MiB slots stand behind 10 MiB of granules");
+    expect(pool_mapped(1536, 3 * MiB, gran2) == 4608 * MiB, "the mortar's pool 0: 4.5 GiB, granule-aligned");
+    expect(pool_mapped(4, 3 * MiB, 0) == 12 * MiB, "no granule: the exact bytes");
+    // the 60K growth read of the card row (ref/card-mortar-c3): the free VRAM was ~0.7 GiB and the commit wanted
+    // ~1.2 - the experts of pool 0 (1536 slots of the card's 3.4 MiB, kept whole at 3) give way coldest-first
+    {
+        const int n0 = 1536;
+        std::vector<uint8_t> freq(n0, 1);
+        std::vector<uint64_t> used(n0, 0), sseq(n0, 0);
+        std::vector<int> owner(n0);
+        for (int s = 0; s < n0; ++s) owner[s] = s;
+        TakePlan tp = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 1200 * MiB, n0 / 4);
+        expect(tp.enough, "a fully-owned pool covers the 60K read's 1.2 GiB from its coldest experts");
+        expect(tp.slots.size() == 400 && tp.freed == 1200 * MiB,
+               "400 whole-granule slots pay the need, no more");
+        TakePlan more = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 1201 * MiB, n0 / 4);
+        expect(more.slots.size() == 401 && more.freed == 1202 * MiB,
+               "a need past whole granules takes one more slot - the give-back is whole granules");
+        TakePlan all = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 6000 * MiB, n0 / 4);
+        expect(!all.enough && (int) all.slots.size() == n0 - n0 / 4,
+               "a need past what the pool may give (a quarter stays) is not enough - the grow still fails, said why");
+        expect(all.freed == pool_mapped(n0, 3 * MiB, gran2) - pool_mapped(n0 / 4, 3 * MiB, gran2),
+               "at the floor the freed figure is what the tail unmap returns");
+        TakePlan none = take_plan(freq, used, owner, sseq, 0, 3 * MiB, gran2, 0, n0 / 4);
+        expect(none.slots.empty() && none.enough, "no need: nothing gives way, and that is enough");
+    }
+    // the victim order on a small pool (8 slots of 3 MiB, the 2 MiB granule: one slot out gives 2 MiB, two give 6):
+    // freq then used then slot ascending; a free slot (owner -1) and one with a lazy copy in flight
+    // (sseq past seq_done, the evict_from_main test) never give way; the last keep_floor slots never give way
+    {
+        std::vector<uint64_t> u0(8, 0), ss(8, 0);
+        std::vector<int> own(8);
+        for (int s = 0; s < 8; ++s) own[s] = s;
+        std::vector<uint8_t> f0(8, 1);
+        std::vector<uint8_t> f1 = f0;
+        f1[2] = 0, f1[6] = 2;
+        TakePlan byfreq = take_plan(f1, u0, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(byfreq.slots.size() == 2 && byfreq.slots[0] == 2 && byfreq.slots[1] == 0,
+               "the coldest expert (the lowest freq) gives way first, then slot order; freq 2 keeps its VRAM");
+        expect(byfreq.freed == 6 * MiB, "two slots of 3 MiB return the granule-rounded 6 MiB");
+        std::vector<uint64_t> u1 = u0;
+        u1[0] = 3, u1[3] = 9, u1[5] = 7, u1[7] = 1;
+        TakePlan byused = take_plan(f0, u1, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(byused.slots[0] == 1 && byused.slots[1] == 2, "same freq: the least-used slot gives way first");
+        ss[1] = 9;   // a lazy copy still in flight (g_seq_done has not caught up)
+        TakePlan busy = take_plan(f0, u1, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(busy.slots[0] == 2 && busy.slots[1] == 4, "a slot with a lazy copy in flight never gives way");
+        ss[1] = 8;   // the copy landed: seq_done reached it, the slot is eligible again
+        TakePlan landed = take_plan(f0, u1, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(landed.slots[0] == 1, "a landed lazy copy is no longer in flight");
+        ss[1] = 0;
+        std::vector<int> own2 = own;
+        own2[1] = -1;   // a free slot holds no expert to demote
+        TakePlan freeslot = take_plan(f0, u1, own2, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(freeslot.slots[0] == 2, "a free slot is not a victim");
+        TakePlan floor = take_plan(f0, u0, own, ss, 8, 3 * MiB, gran2, 8 * MiB, 6);
+        expect(floor.slots.size() == 2 && !floor.enough, "the keep floor stops the walk: a quarter of the pool stays");
+        expect(floor.freed == pool_mapped(8, 3 * MiB, gran2) - pool_mapped(6, 3 * MiB, gran2),
+               "the floor's freed figure is the tail unmap's");
+        std::vector<int> empty_own;
+        expect(take_plan(f0, u0, empty_own, ss, 0, 3 * MiB, gran2, 4 * MiB, 2).slots.empty(),
+               "no slots, no victims");
     }
 
     std::printf("ik2_plan_test: %s\n", fails ? "FAILED" : "ok");
