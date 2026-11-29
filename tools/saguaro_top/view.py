@@ -439,7 +439,7 @@ def _sec_system(rend, m, width, uni) -> list[str]:
     hard = m.get("hardware") or {}
     line = (f" {_txt(rend, 'SYSTEM', 'ink_soft')}"
             f" CPU {num(hard.get('cpu'), 0):>3}%"
-            f" \u00b7 RAM {gb(hard.get('ram_used')):>5}/{gb(hard.get('ram_total'), 1):<6} GB"
+            f" \u00b7 RAM {gb(hard.get('ram_used')):>5}/{gb(hard.get('ram_total'), 1):>6} GB"
             f" \u00b7 disk r {_m5(hard.get('disk_read_mb')):>5} w {_m5(hard.get('disk_write_mb')):>5} MB/s")
     return [_cut(line, width, uni)]
 
