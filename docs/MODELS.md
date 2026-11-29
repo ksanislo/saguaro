@@ -11,6 +11,7 @@ Two more models have a page of their own: [Hy4-Flash](HY4-FLASH.md) (four cards)
 This page has each one's files, what they need and what is special about it. Back to the [README](../README.md).
 
 - [How the quants are named](#how-the-quants-are-named)
+- [Quality](#quality)
 - [GLM-5.3-Flash](#glm-53-flash)
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
@@ -22,9 +23,13 @@ This page has each one's files, what they need and what is special about it. Bac
 ## How the quants are named
 
 Every Saguaro quant is named after its model first, then its tier - XS, S, M or L, by how many bits its experts keep - so
-"GLM-5.3 · Maya-S" and "MiniMax M3.1 · Maya-S" never get mixed up. The setup asks which one to download; to pick one
+"GLM-5.3 · Maya-S" and "MiniMax M3.1 · Maya-S" never get mixed up; community quants keep their own names. The setup asks which one to download; to pick one
 yourself, give its setup id: `./setup.sh --model glm-maya-s24`. The names used before (`--model Maya-S24`,
 `--ds4-quant maya-xs`, ...) keep working.
+
+Picking a quant: more bits keep more of the original and need more VRAM + RAM; the setup names what fits your PC.
+For Qwen3.8-Flash-Next, UD-Q4_K_XL is the default, Q8_0 is closest to the original, and the smaller GSQ-RCO and Coder
+quants suit one 16-24 GB card. GLM, DeepSeek and MiniMax come in Maya tiers from XS to L.
 
 ## GLM-5.3-Flash
 
@@ -116,9 +121,10 @@ All of these are optional; the details and every setting are in [SETTINGS.md](SE
   RAM, against the same questions one after another with the DSpark drafter
   ([how](SETTINGS.md#deepseek-v41-flash-several-requests-at-once)).
 - **Conversations kept:** the DeepSeek-V4.1-Flash-1017 engine holds one conversation: a prompt that continues it
-  reuses its state, anything else starts over. With `SAGUARO_DS4_SLOT_KEEP=1`, a conversation another request takes the
+  reuses its state, anything else starts over. A conversation another request takes the
   model from - a chat, or an agent's parent and workers - is set aside, and a request that continues it reads only its
-  new tokens: in RAM, or across a restart from the folder. Off by default. How many are kept in RAM, the folder, its
+  new tokens: in RAM, or across a restart from the folder (on by default; `SAGUARO_DS4_SLOT_KEEP=0` turns it off).
+  How many are kept in RAM, the folder, its
   size cap and how long a slot lives are settings too
   ([conversations kept](SETTINGS.md#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)).
 - **Loading the experts:** the engine reads the pack's expert regions into VRAM and RAM at start. Once a region's
@@ -255,3 +261,18 @@ These also run on Saguaro:
 | --- | ---: | --- | --- |
 | [EXL3 3.05 bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/3.05bpw) by turboderp | 125.3 GB | in the setup: `--model EXL3-3.05bpw` | NVIDIA, and AMD; tested on Linux, not measured against the FP8 model |
 | [EXL3 4.05 bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/4.05bpw) by turboderp | 165.2 GB | in the setup: `--model EXL3-4.05bpw` | NVIDIA, and AMD; not measured against the FP8 model |
+
+## Quality
+
+A quant trades size for how close it stays to the original model, and each one is measured by whoever made it:
+
+- **Qwen3.8-Flash-Next:** unsloth's UD-Q4_K_XL and Q8_0, the GSQ-RCO and Coder quants and CYBER-FROST are the community's own; their
+  model cards say how they were made. UD-Q4_K_XL is the default and Q8_0 the closest to the original. A ~250 GB
+  full-precision reference cannot run on these boxes, so each quant's number here is a task score on a fixed question
+  set: run [tools/quality_score.py](../tools/quality_score.py) against each quant's server with the same set (your own
+  file - no copyrighted question text ships) and the scores come out with a 95 % confidence interval.
+- **GLM, DeepSeek and MiniMax Maya quants** are Project Maya's: their numbers are on each model's
+  [card](https://huggingface.co/peasantsmith), the GLM ones in [MAYA-S](../bench/results/MAYA-S.md),
+  [MAYA-S24](../bench/results/MAYA-S24.md), [MAYA-M](../bench/results/MAYA-M.md) and [MAYA-L](../bench/results/MAYA-L.md).
+- **The engines:** a change that cannot be exact is checked against the model's own spread, where the engine can report
+  it ([docs/DIVERGENCE.md](DIVERGENCE.md) says which changes are exact and which are not).

@@ -1162,7 +1162,9 @@ public:
     bool prefill_calc(const CalcJob& job, std::string& err);
     bool prefill_setup(std::string& err);                  // in fast_setup: sizes, host buffers (no device memory)
     size_t prefill_borrow_bytes() const;                   // device bytes the prompt path borrows from the pool's tail
-    size_t prefill_fit_pool(int per);                      // fit prestage and Auto's chunk to the measured slots/layer
+    // fit prestage and Auto's chunk to the measured slots/layer, against the prompt's own keep - or the deeper
+    // prompt_lend_keep the caller passes (P125w; -1: keep what prefill_setup picked)
+    size_t prefill_fit_pool(int per, int lend_keep = -1);
     bool prefill_bind(uint8_t* region, size_t bytes, std::string& err);   // its buffers inside the borrowed region
     // ... laid out for chunks of T (the bytes it uses); end: the prompt's last position + 1, which the KV streaming stage
     // must hold (-1: the whole context)
@@ -1241,6 +1243,10 @@ public:
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
     bool prefill_finish(std::string& err);
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)
+    int prefill_keep_slots() const;                        // the main-slot keep that chunk was picked against -
+                                                           // pool_keep's number, or the pool's floor when a chunk
+                                                           // under glmfast::kPromptAmortChunk called for the deeper
+                                                           // lend (P125w, prompt_lend_keep; 0: no prompt path)
     /// Called (from any thread) when a chunk has gone through every layer: (positions done, total); false cancels
     /// the prompt (prefill then returns false with err "cancelled" and the sequence must be reset).
     std::function<bool(int64_t, int64_t)> prefill_progress;

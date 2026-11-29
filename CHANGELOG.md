@@ -19,6 +19,124 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.5 (unreleased - draft)
+
+Based on Project Maya v1.1.78. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
+the one item marked as such.
+
+**Reliability (Qwen3.8-Flash-Next)**
+- **A prompt read that pauses a second time keeps what it read since the first pause.** Under RAM pressure a paused
+  conversation could be dropped as already on disk because the stale session file of its previous pause said so (the
+  tokens read since the first pause went unwritten, and the next request read them all again - about 16 s lost on the
+  reference rig), and a paused conversation could be written to a session file, which silently records a half-read
+  chunk as complete. A paused read is now never dropped and never written while its pause is live - its rows ride
+  through RAM pressure through any number of pauses - and a read resumed inside its newest paused chunk runs that
+  chunk's layers from the saved layer with its own per-layer state: it no longer freezes there and loses the engine
+  (a resumed read froze 60 s, and the request came back with 0 tokens). *(changes answers where the bug hit: a
+  restored conversation could continue from a half-read chunk treated as read.)*
+- **A conversation read that RAM refuses keeps its file** (it was deleted as "unreadable"), answers the request from
+  the plain prompt instead of hanging, and is read back on the next turn with more RAM.
+- **A parked conversation whose session file is still being written keeps its RAM until that file is complete** -
+  the next request no longer reads straight back from disk the conversation it just dropped.
+
+**Reliability (every engine)**
+- **A fatal crash prints its stack to the engine's log on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash,
+  Hy4-Flash and Inkling 2 Mini too:** the stack print 1.2.4 shipped on Qwen3.8 is shared now, installed before the
+  model loads, so a crash can be found from the log instead of only from the fact that the engine died.
+
+**Request priority**
+- **Qwen3.8 prompt reads step aside at the next layer:** a read a normal request catches mid-chunk finishes the layer
+  it is on, keeps the chunk's rows, and the next request of the same prompt goes on at the saved layer - nothing read
+  again. This covers the pipelined and `--batch` reads too: the engine says `layer_pause=1` and only such reads are
+  cut; an engine without the word keeps its between-chunk stop and the 5 s grace (left at 5 until the pause covers
+  every lane). `SAGUARO_LAYER_PAUSE=0` is the old behaviour.
+- **The engines say keepread themselves, and the server believes the word:** MiniMax-M3.1-Flash (solo and
+  `--parallel`) and Hy4-Flash announce `keepread` in READY where a STOPPED prompt read keeps what it read, and solo
+  Inkling 2 Mini says it only where its keep really stands. The server follows the word instead of guessing by
+  engine: Inkling 2 Mini low reads now pause mid-read and resume without re-reading where the engine keeps, and
+  where it does not (keep off, KV streaming or Q4, `--parallel`) the server no longer assumes it.
+
+**Small machines (16 GB cards, 96 GB or less of RAM)**
+- **The expert RAM tier gives way before a conversation is dropped** (automatic; fixes 1.2.4's known issue): under
+  host-RAM pressure the engine first trims its own pinned expert tier - coldest experts first, in steps, down to its
+  floor, the PCIe registration also unpinned when the engine is idle - and only then, for the remaining shortfall,
+  releases parked conversations; never an unsaved one while there is a session folder (it is written first). When
+  the RAM is calm the engine takes the hottest trimmed experts back, rate-limited. The swap check now reads
+  movement, not the level: a pagefile full of an old storm's memory no longer talks a resident-RAM engine into
+  giving its tier away forever (a card run: a 68 GiB tier given away without the host ever improving).
+- **The memory-lock limit raises itself:** `./saguaro.sh` raises the soft `memlock` limit to the hard one at start,
+  and when even the hard limit is under 8 GiB (the smallest fit tier) it says once what to do about it - the
+  `limits.conf` line, or `LimitMEMLOCK=infinity`, now in the documented systemd unit too. The engine's lock-failure
+  line names the limit it hit (64 KiB / 8 GiB / unlimited) and how many GiB of experts stayed pageable, instead of
+  just "mlock failed (raise ulimit -l)".
+- A park, save or restore of a conversation waits only for the GPU work of its own streams (single-card shapes);
+  the whole-device wait stays only where the layout needs it.
+
+**Apple Silicon (Qwen3.8-Flash-Next)**
+- **Conversations keep on Metal:** the per-turn save, parking, the exit save and the restore on resume or a restart
+  use the decode window's own K/V buffers (1.2.4 saved from buffers Metal had already given back - a crash after
+  every reply). Measured on an M2 Max / 32 GB with IQ3_S: alternating conversations reuse 35 and 31 tokens from the
+  cache, and a restart restores 48 from disk.
+- **macOS memory is read for real** (the kernel's free percentage, swap, compressed bytes), so parking and session
+  save/restore - 1.2.4 refused them all ("the available RAM cannot be read") - work; swap counts as pressure only
+  when the kernel reports warning or critical, since macOS keeps swap files long after.
+- **The Metal window's K/V grows with the conversation** instead of allocating the whole context at load: at a 256K
+  ceiling on 32 GB, what was 3.7 GB resident before the first token is now backed page by page as cells are written
+  - after a short request the Metal buffers are 6.3 GB instead of 9.9 and the process footprint 14 GB instead of 18
+  (16 GB after a 21K-token conversation).
+- The Monitor's "What fills the GPU" counts the window's real parts on Metal: the `act` residual on a 32 GB Mac is
+  ~2.5 GB, not the whole 5.7 GB it showed before.
+
+**Inkling 2 Mini**
+- **A big ceiling no longer costs every expert:** where the full-attention cache for a 256K ceiling would crowd
+  every expert out of VRAM (one card, resident path), the cache is laid out for a start step (32K,
+  `SAGUARO_IK2_KV_START`) and the experts keep the freed VRAM; the conversation ceiling announced and enforced is
+  that start step until the cache can grow into the ceiling, and the setup says so ("the cache is laid out for 32K
+  of the 256K ceiling").
+- An offload-path start preloads its VRAM expert tier at the load, so the first requests no longer fetch every
+  cold expert from the host.
+
+**Server, Monitor and tools**
+- **The server answers only the networks you allow:** the new `"allow"` setting (config key, `--allow`,
+  `SAGUARO_ALLOW`) takes addresses or CIDR networks; every other client is closed before a byte is read and logged
+  once. Your own PC (loopback) is always let in; behind llama-swap on the same machine, filter at the proxy.
+- **Settings > Network** edits that list live - validated exactly as at start-up, applied to new connections at
+  once, saved into the run config, and it cannot lock the page out - together with the low-priority idle grace
+  (0-3600 s, default 5; the new config key `priority_idle_s`).
+- **The "where the experts live" card fills on every path and tells the true tiers:** the expert stats line now
+  prints in the pipelined solo decode loop too (the card stayed empty), RAM is what the resident tier holds *now*
+  (its trims and the adaptive tier's exchanges follow), and the SSD figure counts the experts that live in the
+  files - `--resident-budget-gib 11` over an 83.6 GB IQ3_S set says 11 GiB in RAM and the rest on the SSD instead
+  of "no SSD tier by design".
+- `"open_browser": false` in a config (or `SAGUARO_NO_BROWSER=1`) keeps the browser from opening on start.
+
+**Docs**
+- The README is a short front page (448 -> 242 lines): the speed tables, the long usage and troubleshooting walks,
+  and the quality/quant-picking guidance moved to `docs/BENCHMARKS.md`, `docs/USING.md`, `docs/TROUBLESHOOTING.md`
+  and `docs/MODELS.md`; stale links follow the `AMD_MAYA.md` -> `AMD_SAGUARO.md` rename.
+
+**Known issues**
+
+*Carried from 1.2.4 - fixed in this draft:* a parked conversation dropped before the expert RAM tier gives way (the
+tier gives way first now); Apple Silicon "builds but is not ready" for Qwen3.8-Flash-Next (sessions keep on Metal
+now, as above - GLM's experimental `maya-metal` Mac build is unchanged).
+
+*Still open from 1.2.4:*
+- A stop or restart during a long prompt read waits for the current chunk; on slower cards (Pascal) that can pass
+  the 15 s grace and the engine is then killed instead of quitting (the conversations are saved first).
+- On AMD (HIP), GLM-5.3's latent cache is still pinned whole at load (2.8 GB at 262K).
+- Under `--batch`, a follow-up that arrives while another conversation is answering can be read again in full.
+- A low-priority prompt read already in progress finishes its current chunk - on Qwen3.8, its current layer -
+  before stepping aside.
+
+*Open in this draft:*
+- After a give-away that trimmed deep, the GPU-registered expert prefix is not re-registered until a restart: the
+  PCIe share of the tier stays at the trim frontier until the engine is restarted.
+- Restoring a parked conversation can intermittently bring back the wrong pooled indexer rows (a restore-side race
+  in the elastic K/V pools, pre-existing); the conversation-snapshot test catches it intermittently.
+- The fatal-crash stack print is Linux-only, as it was on Qwen3.8; the Mac and Windows engines leave the default
+  behaviour.
+
 ### Saguaro 1.2.4 (2026-11-28)
 
 Based on Project Maya v1.1.78. Tested in real use for two days on three machines before release: 4 x Tesla T4

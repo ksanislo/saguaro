@@ -86,6 +86,11 @@ std::optional<uint64_t> conversation_swap_used(std::istream& meminfo);
 /// The same, read from /proc/meminfo now (nullopt off Linux or when the file cannot be read).
 std::optional<uint64_t> host_swap_used_bytes();
 
+/// pswpin + pswpout since boot, in bytes (PLAN-p125y c3): whether the swap is MOVING - a level above the bar
+/// that only sits there is the memory of a past storm, not pressure (park_policy.hpp, swap_high).  Reads
+/// /proc/vmstat on Linux; nullopt where the kernel has no such counters.
+std::optional<uint64_t> host_swap_io_bytes();
+
 inline bool conversation_memory_admit(std::optional<uint64_t> available,
                                       uint64_t allocation, uint64_t floor) {
     return available && *available >= floor && allocation <= *available - floor;

@@ -236,7 +236,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_VIDEO_MAX_FRAMES` | 240 | the server (GLM): the most frames a video may give (read at 4 a second, so 240 = a minute); a longer video is refused before it is decoded, with its length in the message. Every frame takes an image's share of the context. Videos need ffmpeg and ffprobe installed |
 | `SAGUARO_FAIR_READ_S`, `SAGUARO_FAIR_READ_YIELD_S` | 0 (off), 30 | the server, several conversations at once: a prompt the engine has been reading this many seconds while another request waits behind it (sent, nothing heard from it yet) is paused at the engine's next chunk - the engine keeps what it read - and goes on with the rest once the waiting requests have started (at most the yield seconds later). A short turn no longer waits for another chat's whole long read; the read loses a pipeline refill per pause. After upstream PR #144's design |
 | `SAGUARO_PRIORITY_AGE_S` | 0 (off) | the server: set above 0: a queued low request that has waited this many seconds counts as a normal one (see Request priority below). Off by default: a low request waits as long as a higher-priority one uses or waits for the model - it is never dropped or errored for waiting |
-| `SAGUARO_PRIORITY_IDLE_S` | 5 | the server: the idle rule for `low` requests (see Request priority below): a low request starts, or resumes after a pause, only when nothing normal or high runs or waits AND none finished in the last this many seconds - so a person's follow-up a few seconds after an answer finds the model where they left it. `0` = no grace |
+| `SAGUARO_PRIORITY_IDLE_S` | 5 | the server: the idle rule for `low` requests (see Request priority below): a low request starts, or resumes after a pause, only when nothing normal or high runs or waits AND none finished in the last this many seconds - so a person's follow-up a few seconds after an answer finds the model where they left it. `0` = no grace. 5 through 1.2.5: P125j briefly shipped 0 - a QFN prompt read steps aside at its next LAYER, not only at a chunk's end - but that cut works only on the SOLO read that keeps its rows (a batch slot's read is never cut, and the engine arms the layer pause only at the read that captures it), so the grace is back at 5 until the pause covers every lane; set it to 0 yourself only where those cuts actually happen; Settings > Network changes it at once and saves it as `"priority_idle_s"` in the run config |
 | `SAGUARO_WAIT_EVENT_S`, `SAGUARO_WAIT_SPACE_S` | 15, 20 | the server: how a request that had to wait - queued in the FIFO at least once, or paused for a higher priority - keeps its client, which sees nothing of it. Only a request that waited changes its framing; one that never queued and never paused streams and answers exactly as before, however slow it is. For one that waited: after the second many seconds without a real event its stream adds one empty event beside its keep-alive comments (chat completions a chunk whose delta is `{}`, `/v1/messages` an Anthropic `ping`, `/v1/responses` another `response.in_progress`; the ollama-style streams send nothing - an empty line would break them), never text in the answer; a non-streaming one gets its 200 and headers and a space every `SAGUARO_WAIT_EVENT_S` until the JSON - at once when it is paused, `SAGUARO_WAIT_SPACE_S` after its wait started when it only queued - spaces before a JSON body are valid, and from the headers out an error cannot change the status any more (it says so in the log once) |
 
 **Request priority** (`priority`). A request can say how long it may hold the queue: the body field `"priority"` -
@@ -248,7 +248,12 @@ and `"idle"` included - is a 400 that names the three values. Every API takes it
 nothing here.) The queue then hands the engine to the highest priority waiting - first come first served inside one
 priority - and nothing else changes while requests all have the same level. `high` goes before `normal` and `low`;
 and `low` means "only while idle": a low request starts, or resumes after a pause, only when nothing normal or high
-runs or waits AND none has finished in the last `SAGUARO_PRIORITY_IDLE_S` seconds (default 5 - long enough for an agent's tool-call gap, since a low prompt read steps aside only at the end of a chunk; `0` = no grace) - a
+runs or waits AND none has finished in the last `SAGUARO_PRIORITY_IDLE_S` seconds (default 5 until the layer pause passes its card test, then 0 - no grace: since P125j a
+low prompt read steps aside at the next LAYER of its chunk, not only at the chunk's end - and since P125m the same
+holds under `--batch`, where the read on the engine's concurrent reader thread takes that pause too (an engine
+that reports no batch `layer_pause` is never cut there) - so a waiting person no longer
+waits out a chunk and an agent's tool-call gap needs no grace to cover; 5 through 1.2.5; with `SAGUARO_LAYER_PAUSE=0`
+the read stops between chunks again and this grace is what keeps a follow-up's wait short - set it back to 5) - a
 person's follow-up a few seconds after an answer finds the model where they left it. While it waits out the grace
 its keep-alives go on as usual; it is never dropped for waiting.
 
@@ -621,7 +626,7 @@ context shares the memory beside the model among the N conversations.
   between two runs of one request.
 - **A new request** takes the idle conversation its prompt continues. If none fits, it takes an empty one, else the
   least recently used, which first goes to a [kept conversation](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)
-  with `SAGUARO_DS4_SLOT_KEEP=1`. Its pictures are read by the engine between two of the others' tokens: the vision tower
+  with `SAGUARO_DS4_SLOT_KEEP` on (the default). Its pictures are read by the engine between two of the others' tokens: the vision tower
   borrows its room and gives it back before the prompt.
 - **Prompts are read a piece at a time.** The prompts being read take turns, a piece each - a chunk per pipeline stage,
   so a split's GPUs all stay busy - and every running request writes a token between two pieces. A long prompt no
@@ -1767,17 +1772,18 @@ model is set aside when another one takes its place - its whole state: the posit
 ring, the compressors' partial groups and the four KV sources' compressed KV and index keys up to it - and a request
 that continues a kept conversation takes it back, reading only its new tokens (a 12k-token conversation back in ~0.1 s
 instead of ~12 s). A conversation with pictures is kept too: it holds each picture's place and fingerprint (not
-the pixels), and comes back only for a prompt with the same pictures at the same places. Off by default, so the
-engine is unchanged unless asked.
+the pixels), and comes back only for a prompt with the same pictures at the same places. On by default since 1.2.5;
+`SAGUARO_DS4_SLOT_KEEP=0` turns it off and every prompt that does not continue the conversation in the model reads it
+from token 0, as the engine always did.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `SAGUARO_DS4_SLOT_KEEP` | off | `1`: keep the conversation when another one takes the model, and across runs in the folder; `0`: every prompt that does not continue the conversation in the model reads it from token 0, as before |
+| `SAGUARO_DS4_SLOT_KEEP` | on | keep the conversation when another one takes the model, and across runs in the folder; `0`: every prompt that does not continue the conversation in the model reads it from token 0, as before |
 | `SAGUARO_DS4_KEEP_THINKING` | off | `1`: an earlier turn's reasoning (`reasoning_content`) stays in the prompt, where DeepSeek's own serving drops it at the next user turn. A tool-less chat needs this as well as `SAGUARO_DS4_SLOT_KEEP`: with thinking dropped, every turn renders a history that differs at each assistant turn, so its next turn continues no state at all (a Strix Halo, Ryzen AI Max: a 4,215-token follow-up behind a 4,197-token state read in 19.3 s; with both on, it reused 4,197 of 4,215 and read in 2.7 s). Requests that carry tools keep their thinking already (`serve/ds41_encoding.py`), so agent traffic is unchanged. The prompts are longer by the reasoning they carry - paid once as reuse, not as a read |
 | `SAGUARO_DS4_SLOT_CAP` | 4 | the conversations kept in RAM (one is tens to hundreds of MB, the context's compressed KV being the most); past it the least recently used is written to the folder - RAM first, the folder past the cap - and read back from there (reading a 185k-token state off an NVMe: ~0.5 s, against ~200 s of re-reading); `0` = no conversations kept |
 | `SAGUARO_DS4_SLOT_RAM_GB` | 0 | optional steady-state RAM byte budget for parked conversations (GB): the incoming state is serialized before eviction, so its allocation can temporarily exceed the cap, then the least recently used spills to the folder; one RAM conversation is kept even when it alone is over the cap; `0` = count-limited only; invalid/non-finite/negative values fall back to `0` with a diagnostic |
 | `SAGUARO_DS4_SLOT_GB` | 16 | the folder's conversations' total size (GB, over their `.bin` files): at start, and after every conversation written to it, the least recently used in the folder is removed while they are over it - never the one just written, so a conversation bigger than the cap stays |
-| `SAGUARO_DS4_SLOT_DIR` | `<pack>/slots` | the folder: a conversation is a `.bin` (its state) and a `.meta` (this model's identity, its tokens and its size), both written under a temporary name first |
+| `SAGUARO_DS4_SLOT_DIR` | `<pack>/slots` | the folder: a conversation is a `.bin` (its state) and a `.meta` (this model's identity, its tokens and its size), both written under a temporary name first. The DeepSeek setup names the model's `var/slots` in the config, so a repack does not drop what earlier runs kept |
 | `SAGUARO_DS4_SLOT_MIN` | 1024 | the shortest conversation set aside (tokens): a shorter one is read again in about the time its slot would take |
 | `SAGUARO_DS4_SLOT_DAYS` | 7 | a slot not used for this many days is removed at start; so is any file not this model's, another engine's, or incomplete. The engine's end (QUIT or the end of its input) writes the conversations in RAM to the folder, so a restart reads on from them (the server gives it `SAGUARO_ENGINE_QUIT_S`, 50 s, to do so) |
 
@@ -1973,10 +1979,14 @@ Setup and debugging variables:
 
 | Variable | Default | What it does |
 |---|---|---|
+| `SAGUARO_MM3_ELASTIC` | on from `32768` | elastic index keys: each conversation's index cache is a virtual-memory range, `32768` positions' rows mapped at the load and more taken from the coldest resident experts as it grows (a context not in use costs no VRAM; the same tokens); `=<positions>` asks for another start, `0`: the whole context's index rows are carved at the load (needs the virtual-memory API, no `SAGUARO_MM3_IC_STREAM`, no `--tp`; off silently where those do not hold). `SAGUARO_MM3_ELASTIC_MIN_FREE_MB` (256) is the VRAM left free, `SAGUARO_MM3_ELASTIC_SLACK_MB` (128) the slack of the free memory the keys may use first |
+| `SAGUARO_MM3_KV_HOST_ELASTIC` | on | KV streaming's host cache is one address range for the whole context whose pages are pinned per conversation as it grows (the start costs one step of RAM, not `--max-context`'s GB, and the RAM does not cap the context at the load; the same rows and the same answers); `0`: the whole cache is pinned at the load as before. Linux only; off silently without it or where the card will not use a registered address directly, off with a NOTE when the mmap of the range fails |
+| `SAGUARO_MM3_KV_HOST_STEP` | `32768` | positions of the host K / V a conversation pins at a grow (its second step doubles what it holds; a trim gives whole steps back) |
 | `SAGUARO_MM3_HOST_FREE` | `1` | decode: a layer whose routed experts are all in VRAM plans them on the GPU, so a token or a verify window runs without waiting for the host at each layer; `0`: the host plans every layer (the same tokens) |
 | `SAGUARO_MM3_PIPE` | `1` | `--parallel` on a layer split: the GPUs as a pipeline (each holds a different group of the running conversations, the same tokens); `0`: all of them through the GPUs together, one GPU at a time |
 | `SAGUARO_MM3_GRAPH` | `1` | decode on one GPU with every MoE layer host-free: a token's and a verify window's forward replayed as one graph (the same tokens); `0`: launched kernel by kernel |
-| `SAGUARO_MM3_HOST_STAGE` | `0` | several GPUs: `1` hands the activations between GPUs over through pinned host memory on every pair (by default a pair copies peer to peer only where the driver offers it, the IOMMU translates neither GPU and a test copy at load arrives intact; `SAGUARO_MM3_PEER=1` tries peer copies under a translating IOMMU too, still tested) |
+| `SAGUARO_MM3_HOST_STAGE` | `0` | several GPUs: `1` hands the activations between GPUs over through pinned host memory on every pair (by default a pair copies peer to peer only where the driver offers it, the IOMMU translates neither GPU and a test copy at load arrives intact, else the shorter wait of the driver's copy and this, timed at load - `SAGUARO_LINK_PICK`; `SAGUARO_MM3_PEER=1` tries peer copies under a translating IOMMU too, still tested) |
+| `SAGUARO_LINK_PICK` | measured | a pair without peer access (saguaro-ik2's two-GPU split, saguaro-mm3's layer split; the upstream `MAYA_LINK_PICK` name works as an alias): at load the driver's copy and pinned host memory are timed on a chain of copies the engine's own size, and the shorter wait is taken (an RTX 5080 + RTX 4060 Ti without P2P: 97-116 us a round trip against 120-170 us by the driver; saguaro-ik2 67.4 -> 73.2 tok/s after a 302-token prompt). `driver` (or `off`): the driver's copy wherever its test passed. `SAGUARO_LINK_PICK_MARGIN`: the percent ours has to be shorter by (5) |
 | `SAGUARO_MM3_WIN_SUBMIT` | `1` | Windows + AMD: each layer's queued work started as it is enqueued (the driver otherwise waits for the host); `0`: off |
 | `SAGUARO_MM3_ATTN_WIDE`, `SAGUARO_MM3_MSA_WIDE` | `1` | the sparse attention's decode kernel with more threads, the indexer's prompt scores in register tiles - each the same results as before; `0`: the earlier kernels |
 | `SAGUARO_MM3_LT_STORE` | the pack's `lt-picks.txt` | where hipBLASLt's measured kernels are kept |
@@ -2030,7 +2040,7 @@ states; other GPU architectures and broader workloads remain unvalidated.
 
 The HIP setup takes ROCm 7 or newer. A distribution's own ROCm 6.x packages (Debian's 6.4 under `/usr`, hipBLAS 2.x) are
 untested and refused unless this is set when the setup or `--check` runs (in the shell, not the config's `"env"`); see
-[AMD_MAYA.md](AMD_MAYA.md). With ROCm 7 the setting does nothing.
+[AMD_SAGUARO.md](AMD_SAGUARO.md). With ROCm 7 the setting does nothing.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -2094,6 +2104,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_PARK_FAST` | on | parking a conversation: the K/V buffer grows without the zero fill (the copy is the pages' first touch), the threaded host copies start at 4 MiB instead of 64 and wake on completion, and the prompt checkpoints copy on several threads; `0`: the pre-2026-11-19 path. The same bytes |
 | `SAGUARO_YARN_ELASTIC` | off | with `--rope-scaling yarn`, the native rope and indexer kernels and INT8/K8V4/FP16 K without a rotation: a conversation runs plain RoPE until a request of it passes `--yarn-orig-ctx` tokens (`SAGUARO_YARN_ELASTIC_THR` overrides), then reads the YaRN table - short chats never feel the extension, so their tokens differ from the always-YaRN run's by design |
 | `SAGUARO_API_KEY` | unset (no key; a warning on a network-reachable server) | the keys the server accepts, several comma-separated; the config's `"api_key"` is the same |
+| `SAGUARO_ALLOW` | unset (every client `--host` reaches) | the client networks the server answers (CIDR or addresses, comma-separated); the config's `"allow"` and `--allow` say the same. Loopback is always let in |
 | `SAGUARO_ALLOWED_HOSTS` | unset | extra `Host` names this server answers (the DNS-rebinding check); `"*"` answers any; the config's `"allowed_hosts"` is the same |
 | `SAGUARO_ENGINE_READY_S` | 900 | how long an engine start may take before the server ends it (the next request tries again); 0 waits for ever, as before. The config's `"engine_ready_s"` sets the same |
 | `SAGUARO_VISION_READY_S` / `SAGUARO_VISION_ENCODE_S` | 300 | the picture encoder's start wait and its wait for one picture, same rule |
@@ -2105,6 +2116,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_BATCH_TRACE` | off | the server's own trace: one more line per batch slot step, for reading a stall's queue |
 | `SAGUARO_BATCH_TELEMETRY` | off | the engine prints its per-window batch telemetry; the config's `"batch_telemetry"` is what normally sets this |
 | `SAGUARO_SLOT_KEEP` | on | a conversation with a batch slot keeps it when it goes solo - its next request is routed back to that slot instead of paying a re-read into the main context (the read-stall fix); `0`: solo means the main context again |
+| `SAGUARO_LAYER_PAUSE` | on | P125j: a QFN prompt read a priority cut (or a cancel) catches mid-chunk finishes the current LAYER, keeps that chunk's residual rows with the conversation and ends as a cut read; the next request of the same prompt goes on at the saved layer (its lower layers' K/V for the chunk is already written; the rows park with the conversation and never reach the session dir). Since P125m this covers `--batch` too: the read on the concurrent reader thread (and on a `--layer-split` pipe's head stage) takes the same pause, the DONE carries `paused_layer`/`paused_chunk`/`paused_at`, the INFO batch line says `layer_pause=1` and the server cuts batch reads with it. `0`: the plain between-chunk stop, exactly as before |
 | `SAGUARO_SLOT_SOLO` | on (with `SLOT_KEEP` and slot admit) | a request that is alone runs in the engine's main context and lets the free slot keep its conversation, so the other conversation's one stays put; `0`: off |
 | `SAGUARO_PARALLEL_SOLO` | on | a slot that finds itself alone goes back to the solo path with its MTP drafts (the engine continues it from the slot's cache); `0`: it finishes in the slot |
 | `SAGUARO_REPLY_REUSE` | off | the next turn's prompt keeps the reply's own token ids up to where its text differs, and a thinking budget's stop keeps the tokens generated past it, so neither re-reads the reply |
@@ -2224,6 +2236,8 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"allowed_hosts"` | unset | extra `Host` names answered beside the listening address; `"*"`: any (the Host check off) |
 | `"trusted_proxies"` | unset | the proxy networks whose `X-Forwarded-For` may name the client in the logs |
 | `"cors_origins"` | unset | origins allowed CORS on `/v1/*` (a wildcard is said as a warning without an API key) |
+| `"allow"` | unset: every client | the client networks the server answers, e.g. `"192.168.40.0/22"` (a list, or comma-separated; a bare address is one host). Others are closed before a byte is read and logged once; this PC (loopback) is always let in. Behind a proxy on the same PC (llama-swap) every client is loopback - filter there instead. Also `--allow` / `SAGUARO_ALLOW`. Settings > Network shows and saves it: a change is validated the same way and new connections follow it at once, no restart |
+| `"priority_idle_s"` | unset: 5 | the low-priority idle grace, seconds: the same as `SAGUARO_PRIORITY_IDLE_S` (see Request priority above; `0` = no grace). Settings > Network shows and saves it; it applies at once, and the environment variable or this config's `"env"` entry keep the lead at the next start |
 | `"trusted_origins"` | unset | origins counted as Strata's own page for `/settings` and the MCP tools (never a wildcard) |
 | `"max_queue"` | unset: no cap | requests waiting before new ones are refused (0..4096) |
 | `"queue_timeout"` | unset | the seconds a request may wait its turn before it is answered with a timeout |

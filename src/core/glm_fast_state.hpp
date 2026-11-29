@@ -1035,6 +1035,7 @@ struct Glm5Model::FastState {
 // state_ + dsa_lat_[il] (slots * page rows).  Since P125g the copy lives in a GranuleArena: the whole range is
 // reserved at the load and only the granules a conversation has written are pinned (host_bytes stays the ceiling).
 struct Glm5Model::KvStream {
+    int dev = 0;           // the part's device (P125w: the growth line names it; kv_pin is static, it has no dev_)
     int64_t slots = 0;     // VRAM pages a layer
     int page = 4;          // positions a page: one indexer pool
     int row_bytes = 0;     // one position's latent row: FP16 kv_lora, or an INT8 record (lat8_rec_bytes)
@@ -1048,8 +1049,9 @@ struct Glm5Model::KvStream {
     // address space at the load, a granule cudaHostRegister'ed when a position of it is first named (Glm5Model::
     // kv_pin) and given back when its conversation resets, parks or ends.  host_bytes pinned at load was 2.95 GB at
     // 262144 whether or not a conversation wrote a byte of it; pinned_bytes() is what it holds NOW.  Empty for the
-    // eager fallback (a machine where the device cannot use the host pointer of registered memory: one cudaHostAlloc
-    // as before).  pin_slabs: where each DSA layer's rows start in the arena; slab_bytes: one layer's length.
+    // eager fallback (a machine where the device cannot use the host pointer of registered memory - the attribute
+    // AND the P125w probe say so - one cudaHostAlloc as before; HIP passes the probe and is not such a machine).
+    // pin_slabs: where each DSA layer's rows start in the arena; slab_bytes: one layer's length.
     maya::core::GranuleArena arena;
     std::vector<uint64_t> pin_slabs;
     uint64_t slab_bytes = 0;

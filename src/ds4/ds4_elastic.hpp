@@ -1,7 +1,8 @@
-// src/ds4/ds4_elastic.hpp - DS4_ELASTIC_CONV=1 (--parallel): conversations 1..n-1's compressed KV and index keys are
-// virtual reservations of their whole context, backed from their start a granule at a time as the conversation grows,
-// out of a pool of granules made at load (before the experts take the rest of VRAM).  Conversation 0 keeps its whole
-// context in plain memory.  The driver's virtual memory calls come from the runtime (no link to libcuda), as GLM's.
+// src/ds4/ds4_elastic.hpp - elastic KV (PLAN-ds4-elastic; on by default where the cards can take, DS4_ELASTIC_CONV
+// forces either way): every conversation's compressed KV and index keys are virtual reservations of their whole
+// context, backed from their start a granule at a time as the conversation writes it, out of a pool of granules made
+// at load (before the experts take the rest of VRAM) and grown with the tail slots the cards give back
+// (DS4_ELASTIC_TAKE).  The driver's virtual memory calls come from the runtime (no link to libcuda), as GLM's.
 #pragma once
 
 #include <cuda_runtime.h>

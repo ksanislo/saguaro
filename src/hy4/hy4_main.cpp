@@ -56,9 +56,13 @@
 // two; off / mtp / dfly2 (--mtp, --dfly2): by hand, not measured.
 //
 // --serve speaks what serve/server.py's StrataEngine expects (maya-mm3's protocol, one conversation): INFO lines, then
-// `READY <context> stop`; per request `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms>
+// `READY <context> stop pause keepread`; per request `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms>
 // <tok/s> <reused>` while the prompt is read, `T <id>` lines, `STAT ...` every 8 tokens and `DONE <generated> <prompt>
-// <prompt ms> <decode ms> <stop|length|cancel> 0 0 <reused> 0 0`; `STOP` ends a request early, `WRAP` closes a
+// <prompt ms> <decode ms> <stop|length|cancel> 0 0 <reused> 0 0`; `STOP` ends a request early, `PAUSE` / `PAUSE keep`
+// end it keeping the state with what it read or wrote (the answer stops there and the conversation's next request
+// continues from it - the same keep a STOP already gives here, said as its own word so the server's fair slices and
+// priority preemptions send PAUSE as they do to GLM; `keep` is GLM's first-slice form, nothing extra to do on one
+// conversation whose state holds the prompt as its own prefix), `WRAP` closes a
 // thinking block still open, `QUIT` the engine.  A prompt that shares a start with the state (the last conversation)
 // reads only the rest, when the sliding-window caches still hold the window before it (else all of it).  Keys:
 // temperature, top_p, top_k, min_p, seed, penalty_last_n / _repeat / _freq / _present, think_budget + think_end.
@@ -111,6 +115,7 @@
 #include "hy4_pack.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
+#include "maya/platform/fatal_trace.hpp"
 
 namespace {
 
@@ -417,6 +422,13 @@ struct Lines {
     std::deque<std::string> q;
     bool eof = false;
     std::atomic<bool> stop{false}, wrap{false};
+    // PAUSE (the server's fair slices and priority preemptions, as GLM's): the request ends at its next step AND the
+    // state is kept with what it read or wrote.  On this solo engine a STOP already keeps the state (the read's chunk
+    // gate and the decode's cancel clear nothing), so PAUSE arms the same stop and says, by its own flag, that the
+    // pause - not a plain cut - ended the request; `keep` (the request's first slice, GLM's form) needs nothing extra
+    // here: the one conversation's state holds the prompt as its own prefix, so the chat's next turn re-reads only
+    // what diverges.
+    std::atomic<bool> pause_req{false}, pause_keep{false};
     void start() {
         std::thread([this] {
             std::string buf;
@@ -431,6 +443,12 @@ struct Lines {
                     if (!l.empty() && l.back() == '\r') l.pop_back();
                     if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
                         stop.store(true);
+                        continue;
+                    }
+                    if (l == "PAUSE" || l == "PAUSE keep") {   // (GLM's wire, generate.cpp:1318-1322: the state is kept)
+                        pause_keep.store(l == "PAUSE keep");
+                        pause_req.store(true);
+                        stop.store(true);   // (the read's chunk gate and the decode's checks below take it there)
                         continue;
                     }
                     if (l == "WRAP") {
@@ -963,10 +981,18 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
-    std::printf("READY %lld stop\n", (long long) m.max_ctx());
+    // (parity audit, shared/server gap: READY says its own `keepread` - R122's keep: a STOP lands between the read's
+    //  chunks (the `!last` gate below), the tokens it read stand in the state, the cancel DONE reports how far it read
+    //  as its reused, and the next request of the same prompt reads only the rest.  serve/server.py takes
+    //  keeps_stopped_read from the word; its engine_kind=hy4 rule is only the fallback for a binary predating the word.)
+    // (the audit's Hy4 gap "PAUSE wire for solo": `pause` too, as GLM's READY says (generate.cpp:5017-5018) - the
+    //  server's fair slices and priority preemptions then send PAUSE / PAUSE keep instead of a bare STOP, and the
+    //  answer or read stops at its next step with the state kept (the STOP's keep above is the same keep: the cancel
+    //  paths clear nothing).  serve/server.py takes can_pause from the word, solo as multi.)
+    std::printf("READY %lld stop pause keepread\n", (long long) m.max_ctx());
     std::fflush(stdout);
-    std::fprintf(stderr, "saguaro hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
-                         "QUIT\n");
+    std::fprintf(stderr, "saguaro hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, PAUSE, "
+                         "WRAP, QUIT\n");
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -997,7 +1023,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, WRAP and QUIT)\n",
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE, WRAP and QUIT)\n",
                         line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
@@ -1005,6 +1031,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
         in.stop.store(false);
         in.wrap.store(false);
+        in.pause_req.store(false);
+        in.pause_keep.store(false);
         Req r;
         if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
@@ -1114,6 +1142,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         if (cancel) {
+            if (in.pause_req.load())
+                std::fprintf(stderr, "hy4 serve: paused at %zu of %zu prompt tokens: the conversation is kept there\n",
+                             state.size(), r.ids.size());
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), t1 - t0, from);
             std::fflush(stdout);
             m.set_images({});
@@ -1276,6 +1307,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             held.clear();
         }
         if (spec && d_off > 0) std::fprintf(stderr, "saguaro hy4 serve: %s kept %lld of %lld drafts\n", m.has_dfly2() ? "DFly2" : "MTP", d_acc, d_off);
+        if (std::strcmp(finish, "cancel") == 0 && in.pause_req.load() && fail.empty())
+            std::fprintf(stderr, "hy4 serve: paused at %lld answer tokens: the state is kept there\n", produced);
         stat_line();
         const double t2 = now() * 1e3;
         // (its last two: the routed experts the answer ran in VRAM, of all it ran - the web app's VRAM hit)
@@ -1888,6 +1921,8 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
 }
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     hy4::Options o;
     std::string ids_arg, kld;
     int gen = 0, chunks = 0;

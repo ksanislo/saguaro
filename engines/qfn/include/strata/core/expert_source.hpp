@@ -923,6 +923,26 @@ public:
     /// P124e: give the resident complement's coldest experts back to the OS (madvise, and their working-set lock
     /// undone) so a growing conversation's K/V can be pinned; reads of a trimmed expert go back to the files.
     uint64_t relieve_ram(uint64_t bytes) override;
+    /// P125y: relieve_ram with the give-way order's knobs.  The copy never drops under `floor_live_bytes` of held
+    /// experts (its resident_expert_stats figure - a configurable floor beside the GPU-registered prefix), and
+    /// `experts_given`, when set, counts the trimmed experts.  `allow_unpin` is the serve tick's, with the engine
+    /// idle and the cards synced: when the bytes above the registered prefix cannot answer the ask, the
+    /// registration is undone so the coldest REGISTERED experts can go too (pinned()/device_alias()/pcie_layer()
+    /// answer false first, so no new window reads the dying alias), and the hottest share of what stays is
+    /// re-registered if the driver takes it back.  The K/V grow path never passes it: a verify window may still be
+    /// reading the registered pages over PCIe there.  The trimmed places are remembered for restore_resident.
+    uint64_t relieve_ram_floor(uint64_t bytes, uint64_t floor_live_bytes, int64_t* experts_given = nullptr,
+                               bool allow_unpin = false);
+    /// P125y 3): take back what the give-way handed over - the HOTTEST trimmed experts first, re-read from the
+    /// files into their places (`bytes` of them), the offsets re-published, the working-set lock and the GPU
+    /// registration retaken best-effort.  A place the adaptive tier gave another expert since is left alone, and
+    /// so is one the staged promotions queue holds.  The caller's thread, between windows, with no relief or
+    /// exchange in flight (park_tick's quiet path).  Returns the bytes taken back; `experts_taken` counts them.
+    uint64_t restore_resident(uint64_t bytes, int64_t* experts_taken = nullptr);
+    /// Whether the give-way holds trimmed experts a take-back could restore.
+    bool has_trims() const { return complement_trim_n_.load(std::memory_order_relaxed) > 0; }
+    /// The tier's size as the pin built it: the figure a take-back grows back toward (0 without a copy).
+    uint64_t tier_target_bytes() const { return complement_ready_ ? complement_bytes_ : 0; }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
@@ -1227,6 +1247,18 @@ private:
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
+    // PLAN-p125y: the give-way's trimmed slots (relieve_ram_floor) and the take-back's memory of them
+    // (restore_resident).  `complement_trims_` is under complement_mu_; the atomic count is the lock-free
+    // mirror has_trims() reads, as complement_ready_ is for the other readers.
+    struct Trim { size_t index; uint64_t off, len; };
+    std::vector<Trim> complement_trims_;                  ///< coldest first (a take-back walks it from the back)
+    std::atomic<int64_t> complement_trim_n_{0};
+    uint64_t complement_pin_pref_ = 0;                    ///< the registered prefix a give-way unregistered
+    uint64_t complement_lock_end_ = 0;                    ///< the working-set lock was asked over [lock_off, end)
+    /// (re-)register the hottest `want` bytes of the complement, cut at an expert boundary (the #1250 rule: a
+    /// blob may not straddle the registration), and set the pinned/registered flags on success.  Under
+    /// complement_mu_; used by pin_cache_complement's paced path, give-way's re-register and the take-back's.
+    bool re_register_prefix(uint64_t want);
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     std::vector<const uint8_t*> override_;    ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };

@@ -18,6 +18,8 @@ deepseek-maya-xs, minimax-maya-xs ... (tools/maya_quants.py); every name used be
     ./saguaro.sh --setup         set up again (other GPUs, another context length, another model folder)
     ./saguaro.sh --check         only check this PC
     ./saguaro.sh --backend hip --gpu 0 --check    check an RX 7900 XT / XTX with system ROCm 7
+    ./saguaro.sh top         the live Monitor in the terminal: the dashboard's Monitor figures
+                             without a browser, read from the engine's own port (docs/MONITOR.md)
 
 On Windows START-SAGUARO.bat takes the same options.  Both make the private Python environment (.venv) and run this
 file.  Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
@@ -7014,6 +7016,16 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
+    # (SAGUARO_DS4_SLOT_KEEP=0 turns that off).  The folder is the model's var/slots, like the QFN configs'
+    # --session-dir, so a repack does not drop what earlier runs kept; a folder the config before names wins.
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+        env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
+        ok(f"kept conversations: {slots} (SAGUARO_DS4_SLOT_DIR; SAGUARO_DS4_SLOT_KEEP=0 turns keeping off)")
+    except OSError as e:
+        warn(f"{slots}: {e} - the kept conversations go to the engine's own folder (<pack>/slots)")
     if env:
         cfg["env"] = env
     if a.host:
@@ -10009,7 +10021,28 @@ def cyber_pack_pending(cfg: dict):
     return pack
 
 
+def top_view(argv: list) -> int:
+    """`./saguaro.sh top` / `START-SAGUARO.bat top` / `saguaro.py --top` (CLI3): the dashboard's
+    Monitor figures in the terminal - a live view of the running model (tools/saguaro_top,
+    docs/MONITOR.md).  It reads the server's own GET /health and GET /metrics, so it never wakes
+    an unloaded model, and it is stdlib only: no setup, no config question, no venv packages -
+    the model is never started by it, so this runs before everything else in main().
+    Its options: --config (the run config: its port and key), --url, --key, --once, --plain,
+    --interval, --colors, --graph, --vt100 - `top --help` lists them; on a llama-swap host,
+    --url wants the engine's own port, not the swap's.  Keys: q, c, g, p, ?."""
+    from tools.saguaro_top import main as top_main     # (the module: its main(argv) runs it)
+    args = list(argv)
+    if args and args[0] == "top":
+        del args[0]
+    while "--top" in args:
+        args.remove("--top")
+    return top_main.main(args)
+
+
 def main() -> int:
+    argv = sys.argv[1:]
+    if (argv and argv[0] == "top") or "--top" in argv:
+        return top_view(argv)              # (the terminal Monitor: set up nothing, start nothing)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal"],
