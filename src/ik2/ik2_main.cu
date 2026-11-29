@@ -37,6 +37,7 @@
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "maya/kernels/cpu/pool.hpp"
+#include "maya/platform/fatal_trace.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -7399,6 +7400,8 @@ void check_preview(int n_gpu, bool serve) {
 }
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     std::string model, toks, dump, draft_path, drafting;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int chunk_set = 0;   // (--chunk: 1 a number, 2 auto; not given: auto on Pascal)
