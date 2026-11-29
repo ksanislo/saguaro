@@ -108,8 +108,13 @@ v1.1.6x-v1.1.7x intake), so of the audit's three sites only two needed changes:
    VRAM INFO and `--reserve-gb` behaviour on the 16 GB card (the expert fill must not overcommit).
 8. Before anyone believes Hy4 pictures on an RDNA 2 PC (review finding 4): one vision run on gfx1030 - it is a
    supported HIP arch and the only real card where the FP16 vision auto turns the new path on
-   (`hy4_vision.cu:392` matches gfx906/gfx10xx, the 9070 XT keeps BF16); if hipBLAS `GemmEx` with 16F operands /
-   32F output is not supported there the tower stops at the `VB` check with no third fallback.
+    (`hy4_vision.cu:392` matches gfx906/gfx10xx, the 9070 XT keeps BF16); if hipBLAS `GemmEx` with 16F operands /
+    32F output is not supported there the tower stops at the `VB` check with no third fallback.
+9. A gfx908 box (CDNA 1, MI100 - a supported HIP arch in `HIP_ARCHS_WAVE64`, saguaro.py:127, and a measured card row
+   of this repo's at README.md:128/:206) is a second gfx1030-style GemmEx question for the vision tower (round-2
+   finding 3): #1153's auto at `hy4_vision.cu:392` is scoped gfx906/gfx10xx, so a gfx908 tower keeps the BF16
+   `GemmEx` and its support there is open Q1's unproven point - if anyone has one, the same item-8 vision run answers
+   it, and the same `VB` stop is the failure mode.
 
 ## Open questions
 
