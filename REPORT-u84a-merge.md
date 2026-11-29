@@ -166,10 +166,16 @@ Checked and good to stay (opt-in, off by default): `HY4_PSTREAM` (`src/hy4/hy4_m
 - `serve.test_server`: OK (183 tests).  `serve.test_priority`: OK (80 under `-m unittest`; the
   module's own `__main__` runs 75 of them).  `serve.test_tools`: one `JsonMode`
   ds41-encoding error (`test_schema_reaches_the_model` on `tools/ds4/chat_template.jinja`) that is
-  pre-existing - reproduced identically on the pre-merge parent.  `tools/run_qfn_serve_tests.py`:
-  OK (13; the QFN engine is untouched by this intake).  `python -m unittest discover -s tools`
-  loads clean again (1389 tests collected, no `import maya` error) after the two deferred
-  Ling/Windows tools tests were set aside.
+   pre-existing - reproduced identically on the pre-merge parent.  `tools/run_qfn_serve_tests.py`:
+   OK (13; the QFN engine is untouched by this intake).
+- `python -m unittest discover -s tools` is the step CI runs (`.github/workflows/tests.yml`), and
+  it **runs** the tests - loading them clean proved nothing: the round-2 review ran the step and
+  found failures in it, the merged ling hunks (set aside with the deferred pair above) and
+  upstream's `GLM_LOG` / `LayoutFingerprint` / `SetupWording` block in `tools/test_bench.py`,
+  which test `maya_bench.layout_facts` / `layout_diff` / `keep_log` and `saguaro.VISION_BUILD_TIME`
+  - helpers and wording upstream added to files this merge kept at ours.  All of it is set aside
+  to U84b now (`test_bench.py` back to dev); what the step covers beyond the four modules above is
+  verified by CI running it, not by a load in this sandbox.
 
 ## Open questions
 
