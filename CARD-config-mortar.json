@@ -1,0 +1,51 @@
+{
+ "_": "worktree-local copy of configs/Hy4-Flash-Maya-S-IQ2_S.json (the fast settings)",
+ "exe": "/storage/llm/sag-cardtest/build-hip/saguaro-hy4",
+ "args": [
+  "--pack",
+  "/storage/llm/saguaro/Hy4-Flash-Maya-S-IQ2_S/pack",
+  "--max-context",
+  "131072",
+  "--chunk",
+  "2048",
+  "--kv",
+  "q8",
+  "--reserve-gb",
+  "0.5"
+ ],
+ "env": {
+  "HY4_Q4X": "0",
+  "HY4_Q4X_FILE": "/storage/llm/sag-cardtest/var-test/hy4/hy4-cpu-lane.txt",
+  "HY4_ROUTE_FILE": "/storage/llm/sag-cardtest/var-test/hy4/hy4-prompt-route.txt",
+  "HY4_DRAFT_FILE": "/storage/llm/sag-cardtest/var-test/hy4/hy4-drafting.txt",
+  "HY4_HOT_FILE": "/storage/llm/sag-cardtest/var-test/hy4/expert-hot-learned.bin",
+  "HY4_MEASURE": "0",
+  "HY4_MEASURE_IDS": "",
+  "HY4_HOT": "1",
+  "HY4_SLOT_DIR": "/storage/llm/sag-cardtest/var-test/hy4/sessions",
+  "SAGUARO_PCIE_SAFE": "1"
+ },
+ "cwd": "/storage/llm/sag-cardtest",
+ "tokenizer": "/storage/llm/saguaro/Hy4-Flash-Maya-S-IQ2_S/pack/tokenizer",
+ "model_name": "Hy4-Flash-Maya-S-IQ2_S",
+ "gpu": [
+  0
+ ],
+ "sampling": {
+  "temperature": 0.9,
+  "top_p": 1.0
+ },
+ "reasoning_effort": "high",
+ "host": "127.0.0.1",
+ "log": "/storage/llm/sag-cardtest/var-test/hy4/engine.log",
+ "installer": {
+  "family": "hy4",
+  "quant": "Hy4-Flash-Maya-S",
+  "hy4_quant": "maya-s",
+  "model_dir": "/opt/llm/models/Hy4-Flash-Maya-S-IQ2_S"
+ },
+ "backend": "hip",
+ "lib_dirs": [
+  "/opt/rocm-7.1.0/lib"
+ ]
+}

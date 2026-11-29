@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager, card batch 8): see CARD-RESULT-batch8.md - the HIP load dies with a hipBLASLt OOM in 9 s on mortar.
+
 # G11 code review (local agent) - Hy4-Flash on AMD (HIP)
 
 MERGE-WITH-NITS
