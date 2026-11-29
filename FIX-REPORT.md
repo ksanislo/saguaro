@@ -1,4 +1,46 @@
-# G11 fix round (local agent) - REVIEW-RESULT.md + the manager's FIX-FIRST (CARD-RESULT-batch8.md)
+# G11 fix reports (local agent) - round 1 (review round 1 + the manager's FIX-FIRST) and round 2 (review round 2)
+
+## Round 2 (REVIEW-RESULT.md, MERGE-WITH-NITS) - finding -> fix
+
+The review opens with its FIX-FIRST already closed (its line 1: the code side in 797b0f838, re-verified in the review;
+the mortar rerun stays the manager's - no AMD card on this box). Round 2 therefore starts with no blocking finding;
+the four listed items, in the review's order:
+
+1. **NIT** (src/hy4/hy4_model.cu:1995 - the HIP branch's `pr.name != nullptr` on a `char name[256]`: the address of
+   an array is never null, so the test was always true) - **FIXED (4d9dd5ccf)**: the HIP branch now uses the CUDA
+   branch's `pr.name[0] != '\0'` (both spellings at :1995/:2000), exactly the form the review names. The behaviour
+   was already right as written (the `have &&` short-circuit was the guard that mattered, and a properties read that
+   failed printed "GPU"); after the fix a read that *succeeds with an empty name* prints "GPU" in both branches too.
+2. **INFO** (the "GPU opened" line prints on CUDA starts too, hy4_model.cu:1983-2004) - **NOT CHANGED, as read**:
+   it is the card's own ask (CARD-RESULT-batch8.md:15, "Print the device name + free VRAM at the start") - one
+   `fprintf(stderr)` + `fflush`, nothing on the READY/GEN stdout, no `serve/server.py` parsing, the CUDA compute path
+   byte-identical apart from the log line. The review logs it as asked-for, not as a defect; left as-is.
+3. **INFO** (card-test scope - gfx908 keeps the BF16 vision `GemmEx`, outside the FP16 auto at hy4_vision.cu:392) -
+   **FIXED as card-test item 9 (3753d5b9c)**: `REPORT-g11-hy4-hip.md:113-117` carries the review's line - a gfx908
+   box (CDNA 1 / MI100, a supported HIP arch at saguaro.py:127, a measured card row of this repo's at README.md:128/
+   :206) is a second gfx1030-style GemmEx question for the tower, with the `VB` stop named as the failure mode. No
+   code change: the other half of the review's option ("one `need` clause") would move gfx908 to FP16 on an arch
+   whose GemmEx behaviour is exactly what open Q1 says nobody has proved, and the scoping is inherited verbatim from
+   #1153 - the card list is the safe half on a box without the card.
+4. **INFO** (test coverage - nothing automated reaches `ds4_lt::prepare` or the GPU-opened line; only the CUDA stub
+   build, the gfx1201 syntax compiles and the no-GPU unit tests run here) - **NOT CHANGED, not fixable here**: no
+   AMD GPU and no ROCm runtime on this box, so the mortar rerun (the same box that caught the OOM) is their first
+   real run; the report's card-test items 1 and 8-9 pin what that log must show.
+
+### Round 2 runs (the plan's modules, one at a time; no servers, no GPUs)
+
+- `ninja -C scratch/build-g11-hy4 saguaro-hy4` - recompiled `hy4_model.cu` and linked clean (the pre-existing nvcc
+  warnings only).
+- HIP syntax check gfx1201, the changed file: `tools/hip_syntax_check.py --rocm ../toolchains/rocm-7.1-syntax
+  --ggml ../toolchains/llama.cpp-3cf03257 src/hy4/hy4_model.cu` -> **1 of 1 clean**.
+- `hy4_plan_test: ok`; `hy4_populate_test: ok`; `hy4_ring_test: ok`; `hy4_kernels_test` and `hy4_experts_test` under
+  `CUDA_VISIBLE_DEVICES=` - "no GPU, skipped", rc 0 (the five test targets were ninja-up to date: their objects were
+  already current against the rebuilt tree).
+- `serve.test_server` - Ran 197 tests, OK.
+- House: `serve/qfn_engine.py` / `engines/qfn/` untouched (nothing to extract), the two round-2 commits carry no
+  Co-Authored-By / Claude-Session / Assisted-by lines, relative paths only.
+
+## Round 1 - REVIEW-RESULT.md (5c568daf5) + the manager's FIX-FIRST (CARD-RESULT-batch8.md)
 
 One commit per finding, in the review's order; the manager's card result first. House: `serve/qfn_engine.py` and
 `engines/qfn/` untouched (nothing extracted); tests only the plan's modules, one at a time; no Co-Authored-By /
