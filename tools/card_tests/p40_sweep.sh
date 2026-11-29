@@ -157,6 +157,8 @@ PY
 
 report() {   # the table out of runs.jsonl (also what a FAIL leaves behind)
     [ -s "$RUNS" ] || { echo "(no runs yet in ${RUNS:-unset})"; return 0; }
+    "$PYTHON" -c "" 2>/dev/null || { echo "(cannot print the table: '$PYTHON' does not run - the raw lines are in $RUNS)"
+                                     return 0; }   # so a FAIL is never the last word: its message and this note remain
     "$PYTHON" - "$RUNS" "$CONTEXTS" "$READ_CTX" <<'PY'
 import json, sys
 runs_path, contexts, read_ctx = sys.argv[1], sys.argv[2].split(), sys.argv[3]
