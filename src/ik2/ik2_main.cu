@@ -1152,7 +1152,9 @@ struct ExpertCache {
     std::vector<int> loc;              // l * E + e -> slot in pools[pool_of(l * E + e)], or -1
     // (the card row 11-29, b4: set before init on an elastic VMM start: the pools stand on growable address
     //  ranges and give their tails to a conversation that grows past the committed start step (kv_take);
-    //  host_at: a demoted expert -> its pinned host RAM, null while it is in VRAM or never demoted)
+    //  host_at: a demoted expert -> its pinned host RAM, null while it is in VRAM or never demoted.  The batch
+    //  6: a pool whose range would not open now falls back ALONE (resv.base stays 0) instead of clearing this
+    //  for the whole tier - kv_take's guard is "some pool has resv.base")
     bool pools_vmm = false;
     std::vector<uint8_t*> host_at;
     std::vector<int> xpool;            // l * E + e -> its pool where the experts' sizes differ (init_packed); empty: the layer's
@@ -1334,12 +1336,23 @@ struct ExpertCache {
         for (auto& P : pools) {
             P.prob_cap = std::max(1, P.n_slots / 5);
             P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
-            if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc)
+            if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc.
+                               //  The batch 6's step 5 / root cause A: ONE failed open used to clear pools_vmm
+                               //  for every pool and drop verr unheard - now only THAT pool falls back (its
+                               //  resv.base stays 0, the per-pool loop in kv_take skips it) and both outcomes
+                               //  get their line)
                 std::string verr;
                 int pd = 0;
                 cudaGetDevice(&pd);
-                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) P.data = P.resv.ptr();
-                else pools_vmm = false;   // (the tier is not reclaimable after all: the plain allocation, as before)
+                const size_t pi = (size_t) (&P - pools.data());
+                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) {
+                    P.data = P.resv.ptr();
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB"
+                                         " (reclaimable)\n",
+                                 pi, P.resv.cap >> 20, P.resv.cap / P.resv.unit, P.resv.unit >> 20);
+                } else
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu not reclaimable (%s): plain allocation\n",
+                                 pi, verr.c_str());
             }
             if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
             P.owner.assign(P.n_slots, -1);
@@ -1499,12 +1512,20 @@ struct ExpertCache {
             Pool& P = pools[p];
             P.prob_cap = std::max(1, P.n_slots / 5);
             P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
-            if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc)
+            if (pools_vmm) {   // (b4 / the batch 6's step 5: as in init_packed - a failed open falls back this
+                               //  pool alone (resv.base stays 0), says so with the driver's verr, and leaves the
+                               //  rest of the tier reclaimable)
                 std::string verr;
                 int pd = 0;
                 cudaGetDevice(&pd);
-                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) P.data = P.resv.ptr();
-                else pools_vmm = false;   // (the tier is not reclaimable after all: the plain allocation, as before)
+                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) {
+                    P.data = P.resv.ptr();
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB"
+                                         " (reclaimable)\n",
+                                 p, P.resv.cap >> 20, P.resv.cap / P.resv.unit, P.resv.unit >> 20);
+                } else
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu not reclaimable (%s): plain allocation\n",
+                                 p, verr.c_str());
             }
             if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
             P.owner.assign(P.n_slots, -1);
@@ -2094,7 +2115,13 @@ void kv_give_back(int live_pos, bool note = false) {
 bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
     if (!g_kv_vmm || bytes == 0) return false;
     ExpertCache& EC = g_dev[0].EC;
-    if (!EC.pools_vmm || EC.pools.empty()) {
+    // (the batch 6's step 5: pools_vmm says this start PUT its pools on ranges, not that every pool landed -
+    //  a pool whose open failed keeps resv.base 0 and is skipped below.  The tier is out of reach only when
+    //  no pool has a range at all)
+    bool any_range = false;
+    for (const auto& P : EC.pools)
+        if (P.resv.base != 0) { any_range = true; break; }
+    if (!EC.pools_vmm || EC.pools.empty() || !any_range) {
         err = "the expert pools are not reclaimable on this start";
         return false;
     }
@@ -2115,7 +2142,8 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
         progress = false;
         for (auto& P : EC.pools) {
             if (freed >= bytes || !hterr.empty()) break;
-            if (P.resv.base == 0) continue;   // (a plain cudaMalloc pool: nothing here can unmap it)
+            if (P.resv.base == 0) continue;   // (a plain cudaMalloc pool - whole tier or just this one after a
+                                              //  failed open (batch 6): nothing here can unmap its bytes)
             // (the merge review 11-29's MEDIUM: the floor is the load-time quarter, not n_slots / 4 - n_slots
             //  steps down with every pass, so a recomputed floor slid geometrically toward zero and one kv_take
             //  call demoted past the documented quarter (the demotion is one-way: there is no reload path)).
