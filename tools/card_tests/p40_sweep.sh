@@ -539,7 +539,7 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
         sleep 5
     done
     [ "$(health_status "$PORT")" = ready ] || fail "$sw pair $pair $arm: no /health after $READY_S s; see $slog"
-    measure "$sw" "$pair" "$arm" || fail "$sw pair $pair $arm: the measurement failed (partial runs stay in runs.jsonl)"
+    measure "$sw" "$pair" "$arm" || fail "$sw pair $pair $arm: the measurement failed (a line goes to runs.jsonl only on success, so a finished run is kept and this one is simply redone on the next start)"
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
