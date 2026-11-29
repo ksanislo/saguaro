@@ -21484,9 +21484,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                         int64_t qe = strata::core::read_piece_end(r, solo_backed_cells(), staged);
                         if (qe <= q) {
                             if (staged <= q && staged < r) {   // the loan's staging ends before the piece does
-                                e = "the K/V staging ends at cell " + std::to_string(staged) + ", the read reaches " +
-                                    std::to_string(r) + " (out of memory: the slots it can lend stay shorter than " +
-                                    "the read)";
+                                e = std::string(strata::core::kRefusalStagingEnds) + " " + std::to_string(staged) +
+                                    ", the read reaches " + std::to_string(r) +
+                                    " (out of memory: the slots it can lend stay shorter than the read)";
                                 return false;
                             }
                             const int64_t req_end = std::min<int64_t>(o.max_context, n + max_new + 64);
@@ -21494,7 +21494,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                                                                          req_end),
                                                                            q + 1));
                             if (want <= q) {
-                                e = "the read reaches past the cells this conversation can back (out of memory)";
+                                e = std::string(strata::core::kRefusalBackLimit) + " (out of memory)";
                                 return false;
                             }
                             if (!solo_host_fit_r(want)) {
@@ -21510,7 +21510,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             }
                             qe = strata::core::read_piece_end(r, solo_backed_cells(), staged);
                             if (qe <= q) {
-                                e = "the read reaches past the cells this conversation can back (out of memory)";
+                                e = std::string(strata::core::kRefusalBackLimit) + " (out of memory)";
                                 return false;
                             }
                         }
