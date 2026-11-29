@@ -1728,18 +1728,30 @@ struct Model::Impl {
             d.free0 = fr;
             D.push_back(std::move(d));
         }
-        if (const char* ev = ::mm3::env("MM3_ELASTIC"); ev != nullptr && std::atoi(ev) > 0) {
-            const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
-            const int step = gr > 0 && gr % rb == 0 ? (int) (gr / rb) : 0;
-            if (step == 0 || ::mm3::env("MM3_IC_STREAM") || o.tp > 0) {
-                info.push_back("NOTE: SAGUARO_MM3_ELASTIC: off (no virtual memory API, SAGUARO_MM3_IC_STREAM or --tp)");
-            } else {
-                el_pos = (std::atoi(ev) + step - 1) / step * step;
-                if (const char* mv = ::mm3::env("MM3_ELASTIC_MIN_FREE_MB")) el_min = (size_t) std::max(0, std::atoi(mv)) << 20;
-                if (el_pos >= o.max_ctx) el_pos = 0;
-                else
-                    info.push_back("elastic context: index keys for " + std::to_string(el_pos) + " positions a "
-                                   "conversation at the load, more taken from the coldest resident experts as one grows");
+        // (G7) elastic index keys on by default: a conversation starts with 32768 positions' index rows mapped and
+        // takes the rest from the coldest resident experts as it grows - context not in use costs no VRAM.
+        // SAGUARO_MM3_ELASTIC=<positions> asks for another start, =0 keeps the whole context's index rows carved
+        // at the load.  "Where it fits": it needs the virtual-memory API, no tiered index cache, no --tp, and a
+        // context longer than the start step (a silent no on those, a NOTE when the switch itself was asked for)
+        {
+            const char* ev = ::mm3::env("MM3_ELASTIC");
+            const bool ask = ev != nullptr && std::atoi(ev) > 0;
+            const bool off = ev != nullptr && std::atoi(ev) <= 0;
+            const int want = ask ? std::atoi(ev) : 32768;
+            if (!off) {
+                const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
+                const int step = gr > 0 && gr % rb == 0 ? (int) (gr / rb) : 0;
+                if (step == 0 || ::mm3::env("MM3_IC_STREAM") || o.tp > 0) {
+                    if (ask)
+                        info.push_back("NOTE: SAGUARO_MM3_ELASTIC: off (no virtual memory API, SAGUARO_MM3_IC_STREAM or --tp)");
+                } else {
+                    el_pos = (want + step - 1) / step * step;
+                    if (const char* mv = ::mm3::env("MM3_ELASTIC_MIN_FREE_MB")) el_min = (size_t) std::max(0, std::atoi(mv)) << 20;
+                    if (el_pos >= o.max_ctx) el_pos = 0;
+                    else
+                        info.push_back("elastic context: index keys for " + std::to_string(el_pos) + " positions a "
+                                       "conversation at the load, more taken from the coldest resident experts as one grows");
+                }
             }
         }
         // the layers over the GPUs by what each needs against each GPU's free memory: a layer's dense weights, its routed
