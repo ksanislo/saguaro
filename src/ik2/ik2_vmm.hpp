@@ -117,6 +117,20 @@ inline std::vector<CUmemAccessDesc> access_list(int dev) {
     return d;
 }
 
+// the granularity a chunk's bytes round to: the RECOMMENDED one where the driver reports it (the merge review's
+// INFO: a chunk rounding finer than the alignment a reservation is asked to keep can land a commit on a VA the
+// backing pages disagree with), else the minimum
+inline size_t granule_rounding(int dev) {
+    const Api& v = api();
+    CUdevice cd = 0;
+    if (!v.ok || v.dev_get(&cd, dev) != CUDA_SUCCESS) return 0;
+    const CUmemAllocationProp p = prop_of(cd);
+    size_t g = 0;
+    if (v.gran(&g, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || g == 0)
+        if (v.gran(&g, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return 0;
+    return g;
+}
+
 struct Range {
     int dev = -1;
     size_t gran = 0, cap = 0, mapped = 0;   // bytes: a granule, the reserved range, what holds VRAM from its start
@@ -192,15 +206,27 @@ struct Range {
         cudaGetLastError();
         return ok;
     }
-    // give back the VRAM past round(bytes) (a4: sessions ending, chunks going back); the GPU must not use it then
-    void shrink(size_t bytes) {
-        if (bytes >= cap) return;
+    // give back the VRAM past round(bytes) (a4: sessions ending, chunks going back); the GPU must not use it then.
+    // The merge review 11-28 (the MEDIUM): the driver's answer is not discarded - a refused unmap stops the walk,
+    // `mapped` steps back only over what actually went, and the caller gets the driver's code to print: a give-back
+    // that did not land must not read as one in the stats.  The failure rollback's unmaps in commit() stay as they
+    // were (that path is already dying, and its maps are the freshest in the range)
+    bool shrink(size_t bytes, int* code = nullptr) {
+        if (bytes >= cap) return true;
         bytes = round(bytes);
+        const Api& v = api();
         while (mapped > bytes) {
             mapped -= gran;
-            api().unmap(base + mapped, gran);
+            const CUresult r = v.unmap(base + mapped, gran);
+            if (r != CUDA_SUCCESS) {
+                mapped += gran;   // (this granule is still mapped: say so)
+                if (code) *code = (int) r;
+                cudaGetLastError();
+                return false;
+            }
         }
         cudaGetLastError();
+        return true;
     }
     void close() {
         if (base == 0) return;
@@ -232,6 +258,20 @@ inline size_t granule(int dev) {
     return g;
 }
 
+// the granularity a chunk's bytes round to: the RECOMMENDED one where the driver reports a usable one (the merge
+// review's INFO: a reservation aligned to the recommended granularity and commits rounded to the minimum split on
+// a driver that prefers the coarser backing - the very whole-allocation-map failure d443fd23f is about), else the
+// minimum.  The same rule Range::open's reservation alignment uses
+inline size_t granule_rounding(int dev) {
+    const size_t g = granule(dev);
+    if (g == 0) return 0;
+    const hipMemAllocationProp p = prop_of(dev);
+    size_t rec = 0;
+    if (hipMemGetAllocationGranularity(&rec, &p, hipMemAllocationGranularityRecommended) == hipSuccess &&
+        rec >= g && (rec & (rec - 1)) == 0) return rec;
+    return g;
+}
+
 struct Range {
     int dev = -1;
     size_t gran = 0, cap = 0, mapped = 0;
@@ -249,13 +289,16 @@ struct Range {
         }
         // (the card row 11-28 round 2: the reservation is aligned to the RECOMMENDED granularity where the
         //  driver reports one - the minimum can be finer than the pages an allocation is backed with, and a
-        //  whole allocation lands only on a VA those pages agree with; the maps below are whole allocations)
+        //  whole allocation lands only on a VA those pages agree with; the maps below are whole allocations.
+        //  The merge review's INFO: and the cap itself rounds to that same alignment, so every chunk boundary
+        //  a commit or a give-back works at (rounded to the same figure by granule_rounding at the callers)
+        //  sits on a VA the backing pages agree with)
         size_t align = gran;
         const hipMemAllocationProp pp = prop_of(d);
         size_t rec = 0;
         if (hipMemGetAllocationGranularity(&rec, &pp, hipMemAllocationGranularityRecommended) == hipSuccess &&
             rec >= gran && (rec & (rec - 1)) == 0) align = rec;
-        cap = round(std::max<size_t>(bytes, 1));
+        cap = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
         hipDeviceptr_t p = 0;
         if (hipMemAddressReserve(&p, cap, align, 0, 0) != hipSuccess) {
             err = "HIP" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) + " MiB not reserved";
@@ -312,16 +355,25 @@ struct Range {
         hipGetLastError();
         return ok;
     }
-    void shrink(size_t bytes) {
-        if (bytes >= cap) return;
+    // (the merge review 11-28 MEDIUM: the unmap's answer is the give-back's proof - a refused unmap keeps
+    //  `mapped` where it stands and reports the driver's code, so a silent no-op cannot read as a give-back;
+    //  the card row must see the free VRAM come back, not only the chunk counts move)
+    bool shrink(size_t bytes, int* code = nullptr) {
+        if (bytes >= cap) return true;
         bytes = round(bytes);
         if (mapped > bytes) {
             // (one unmap for the whole given-back span: it is chunk-aligned, and granule-by-granule unmaps
             //  would cost a driver call per granule for the same pages)
-            hipMemUnmap((hipDeviceptr_t) (base + bytes), mapped - bytes);
+            const int r = hipMemUnmap((hipDeviceptr_t) (base + bytes), mapped - bytes);
+            if (r != hipSuccess) {
+                if (code) *code = r;
+                hipGetLastError();
+                return false;
+            }
             mapped = bytes;
         }
         hipGetLastError();
+        return true;
     }
     void close() {
         if (base == 0) return;
@@ -336,6 +388,7 @@ struct Range {
 
 inline const char* api_name() { return "virtual memory"; }
 inline size_t granule(int) { return 0; }
+inline size_t granule_rounding(int) { return 0; }
 
 struct Range {
     int dev = -1;
@@ -349,7 +402,7 @@ struct Range {
         err = "a HIP build without the virtual memory API";
         return false;
     }
-    void shrink(size_t) {}
+    bool shrink(size_t, int* = nullptr) { return true; }
     void close() {}
 };
 

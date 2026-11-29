@@ -1886,32 +1886,53 @@ void use_dev(int d) {
 void kv_give_back(int live_pos, bool note = false) {
     if (!g_kv_vmm) return;
     const int keep = ik2plan::kv_chunks_for(std::max(live_pos, 0), g_kv_rpc);
-    const int gave = g_kvc.give_back_to(keep);
-    if (gave <= 0) return;
+    const int gave0 = g_kvc.give_back_to(keep);
+    if (gave0 <= 0) return;
     // (nothing in flight may read what is being unmapped: wait for every GPU's streams, as the row copies do)
     for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
     if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));   // (the copy stream: only streaming creates it - belt and braces)
     const size_t bytes = (size_t) g_kvc.used * g_kv_chunk_b;   // (after the give-back: what stands committed)
+    // (the merge review's MEDIUM: the driver's unmap answer is not discarded - Range::shrink keeps its own
+    //  `mapped` honest, a refused buffer keeps this counter honest (what any buffer still stands behind stays
+    //  counted), and both lines print the card's measured free VRAM: a give-back the driver refused must not
+    //  read as one that landed, and the next card row must show the VRAM actually returning, not only the
+    //  chunk counts moving)
+    int refused = 0, rcode = 0;
+    size_t still = 0;
+    const size_t nbuf = g_kvvma.size() * 2;
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     for (auto& r : g_kvvma) {
         if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);
-        r.k.shrink(bytes), r.v.shrink(bytes);
+        int code = 0;
+        if (!r.k.shrink(bytes, &code)) ++refused, rcode = code;
+        code = 0;
+        if (!r.v.shrink(bytes, &code)) ++refused, rcode = code;
+        still = std::max(still, std::max(r.k.mapped, r.v.mapped));
     }
     cudaSetDevice(prev_dev);
     cudaGetLastError();
+    if (still > bytes)   // (a driver refused somewhere: the chunks it still maps stay committed in the count)
+        g_kvc.used = (int) ((still + g_kv_chunk_b - 1) / g_kv_chunk_b);
+    const int gave = gave0 - (g_kvc.used - keep);
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
     g_kv_given += gave;
+    if (refused)
+        std::fprintf(stderr, "saguaro ik2 kv: the driver refused the give-back on %d of %zu buffers (code %d): "
+                             "%d of %d chunks stay counted as mapped (free %.2f GiB)\n",
+                     refused, nbuf, rcode, g_kvc.used, g_kvc.n_total, fr / 1073741824.0);
     // (the line, as the kept-conversation notes: always the log, and a NOTE for the server's Monitor - the
-    //  @-protocol reader gets its lines only)
+    //  @-protocol reader gets its lines only; the free field is the give-back's witness on the card row)
     std::fprintf(stderr, "saguaro ik2 kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d"
-                         " committed, %d free (%d given back since the load)\n",
+                         " committed, %d free (%d given back since the load, free %.2f GiB)\n",
                  gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used, g_kvc.n_total,
-                 g_kvc.free(), g_kv_given);
+                 g_kvc.free(), g_kv_given, fr / 1073741824.0);
     if (note) {
         std::printf("NOTE kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d committed, %d free"
-                    " (%d given back since the load)\n",
+                    " (%d given back since the load, free %.2f GiB)\n",
                     gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used,
-                    g_kvc.n_total, g_kvc.free(), g_kv_given);
+                    g_kvc.n_total, g_kvc.free(), g_kv_given, fr / 1073741824.0);
         std::fflush(stdout);
     }
 }
@@ -8713,7 +8734,9 @@ int main(int argc, char** argv) {
                                                 //  only the DEPTH memset below sizes itself by the commit)
             const size_t row_b = KD * (g_kv_fp8 ? 1 : 2);
             if (g_kv_rpc == 0) {
-                const size_t gran = ik2::vmm::granule(Ly.dev);
+                // (the merge review's INFO: the chunk rounds to the granularity the reservation aligns to
+                //  (the recommended one where the driver reports it) - not the minimum it may be finer than)
+                const size_t gran = ik2::vmm::granule_rounding(Ly.dev);
                 g_kv_rpc = ik2plan::kv_rows_per_chunk(ik2plan::kKvChunkPos, row_b, gran);
                 g_kv_chunk_b = (size_t) g_kv_rpc * row_b;
                 g_kvc.n_total = ik2plan::kv_chunks_for(ctx, g_kv_rpc);
