@@ -153,8 +153,8 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
     setup's own rules): {(family, key or None): {"needs", "fit", "recommended"}}.  "fit" is "" where no card was read."""
     import hy4_fit as HY4F
     import ik2_fit as IK2F
-    out = {("hy4", None): {"needs": "Made for four 16 GB NVIDIA cards (Linux), the engine built for AMD (HIP) too; "
-                                    "Maya-S takes about 68 GB of VRAM and RAM together. One conversation at a time.",
+    out = {("hy4", None): {"needs": "Made for four 16 GB NVIDIA cards (Linux), but its engine builds for AMD (HIP) "
+                                    "too; Maya-S takes about 68 GB of VRAM and RAM together. One conversation at a time.",
                            "fit": "", "recommended": False},
            ("ik2", None): {"needs": "Linux: one or two NVIDIA cards with 8 GB or more (V100 / Tesla T4 / RTX 20 and "
                                     "newer; Pascal - a Tesla P40 - second-class), or one AMD RDNA 3 / 4 GPU with 12 GB or more; the experts a card does not "
