@@ -435,10 +435,19 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
+// SAGUARO_ATTN_V3 is the only way onto the v3 kernel below Turing: =1 takes it on ANY CUDA card - the pre-sm_75 ones
+// too, where it replaces PR #540's attn_chunk_kernel_pre75, which is bit for bit attn_chunk_kernel's like this kernel
+// is (the P40 audit's item 4: the kernel is pure SIMT FP32, no mma, so nothing about it is sm_75-dependent).  There is
+// deliberately no sm_61 default: a P40 sweep decides (tools/card_tests/p40_sweep.sh), and the identity gate checks it.
 bool attn_v3_on() {
     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
     static const int env = [] { const char* v = std::getenv("SAGUARO_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
-    if (env >= 0) return env == 1;
+    if (env == 1) {   // named, so a sweep can see from the engine log that the switch took effect on this card
+        static const bool said = [] { std::fprintf(stderr, "saguaro attn-v3: int8 decode attention on the v3 kernel (SAGUARO_ATTN_V3=1)\n"); return true; }();
+        (void) said;
+        return true;
+    }
+    if (env == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     if (on[dev] == 0) {
