@@ -2102,6 +2102,67 @@ console.log(JSON.stringify({
         self.assertEqual(got["drafts"], [False, False])                 # (no expert tiers: no card, no advice)
         self.assertEqual(got["tiers"], [True, True])                    # (tiers reported: the card and its advice return)
 
+    def test_the_context_card_is_a_headline_a_bar_a_legend_and_a_disclosure(self):
+        # review finding 2: the rewritten ContextCard only ran crash-free inside the full-page renders. This pins
+        # its page logic over the real mangonel payload: the used / capacity headline with its share, the one
+        # bar's four widths, the four fixed legend cells with the swatch classes the CSS colours (finding 1), the
+        # K/V facts behind a closed details with the nine turn saves - and the no-VRAM-lines fallback (no
+        # m.context): the same shape on the newest answer, the VRAM window a marker on the bar, the engine's
+        # facts without the save table.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../../ref/metrics-mangonel.json", "utf8"));
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const card = (mm) => { st.S.conn = "ok"; st.S.metrics = mm; let page = "";
+  const cap = () => { page = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+  const a = page.indexOf('aria-label="Context"');
+  return page.slice(page.lastIndexOf("<", a), page.indexOf("</section>", a)); };
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const n = (s, sub) => s.split(sub).length - 1;
+const full = card(m), fb = card({...m, context: null});
+console.log(JSON.stringify({
+  full: has(full, '<span class="card__sub">limit 8 × 1M positions</span>',
+             '>1.62M<span class="u">/ 8.39M tokens</span>', '<span class="big__p">19.3%</span>',
+             'aria-label="1,615,791 of 8,388,608 tokens in use on the engine, in vram 300,169 (3.5 GB), '
+             + 'streamed in ram 1,315,622 (15.5 GB), parked in ram 2,215,558 (26.1 GB), free 4,557,259"',
+             '<i class="c-vram" style="width:3.5782933235168457%">', '<i class="c-ram" style="width:15.683436393737793%">',
+             '<i class="c-parked" style="width:26.41150951385498%">', '<i class="c-free" style="width:54.32676076889038%">',
+             '<i class="sw c-vram"></i>In VRAM</span><b class="num">300k</b><span class="dim">3.5 GB</span>',
+             '<i class="sw c-ram"></i>Streamed in RAM</span><b class="num">1.32M</b><span class="dim">15.5 GB</span>',
+             '<i class="sw c-parked"></i>Parked in RAM</span><b class="num">2.22M</b><span class="dim">26.1 GB · 9 chats</span>',
+             '<i class="sw c-free"></i>Free</span><b class="num">4.56M</b>',
+             '<details><summary>K/V memory and turn saves</summary>',
+             '<dt>RAM pinned for the K/V host copies</dt>', '<dt>Context memory budgeted on the cards</dt>'),
+  fullN: [n(full, 'class="lcell"'), n(full, '<td class="l">slot'), n(full, ">main<"), n(full, "<details>")],
+  fb: has(fb, '<span class="card__sub">the newest of 2 answers being written</span>',
+          '>106k<span class="u">/ 1.05M tokens</span>', '<span class="big__p">10.1%</span>',
+          'class="ctx__track ctx__track--win"', '<span>VRAM window · 32K</span>', 'style="left:3.125%"',
+          '<i class="c-fresh" style="width:10.056018829345703%">',
+          '<i class="c-written" style="width:0.01735687255859375%">',
+          '<i class="sw c-fresh"></i>Prompt</span><b class="num">105k</b><span class="dim">1.2 GB</span>',
+          '<details><summary>K/V memory and turn saves</summary>'),
+  fbN: [n(fb, 'class="lcell"'), n(fb, "c-vram"), n(fb, "Last save")],
+}));""")
+        self.assertEqual(got["full"], [True] * len(got["full"]), [i for i, x in enumerate(got["full"]) if not x])
+        self.assertEqual(got["fullN"], [4, 8, 1, 1])        # (four fixed legend cells; the nine saves, newest
+                                                            # first, main among them; one closed disclosure)
+        self.assertEqual(got["fb"], [True] * len(got["fb"]), [i for i, x in enumerate(got["fb"]) if not x])
+        self.assertEqual(got["fbN"], [3, 0, 0])             # (fallback: three cells, no VRAM segment anywhere,
+                                                            # the engine facts without the save table)
+
 
 if __name__ == "__main__":
     unittest.main()
