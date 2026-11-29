@@ -49,7 +49,7 @@ against the GB-scale caches above, under mem_vs_ctx's max(2%, 256 MiB) rule.
 | # | what | file:line | formula | 262144 | 1048576 |
 |---|------|-----------|---------|--------|---------|
 | 9 | suffix-draft lookup table + history (`Lookup(m.verify_max(), max_context+4096)`) | `ds4_main.cpp:4745`, `src/spec/suffix_drafter.cpp:18-25` | table = pow2 >= 2(C+4096) slots x 32 B + hist 4 B/token | 32.0 MiB + 1.0 MB | 64.0 MiB + 4.0 MB |
-| 10 | take stash: pinned copy of the tail bytes the pool took - **one granule page per granule given**, pinned as `el_take` gives it (`ds4_model.cu:10766`) and unpinned as `el_give_back` takes it back (`:10870`); the load pins none of it (the former `el_report` halloc of the whole `top - floor` room is gone) | `el_take`/`el_give_back`, `ds4_model.cu:10755-10770, 10851-10872` | bytes pinned = granules actually given (what a conversation took), not the room | 0 at load; grows with what the conversation takes | 0 at load, same (the room was `~ C x kv rate - budget` when it was pinned whole) |
+| 10 | take stash: pinned copy of the tail bytes the pool took - **one granule page per granule given**, pinned as `el_take` gives it (`ds4_model.cu:10766`) and unpinned as `el_give_back` takes it back (`:10870`); the load pins none of it (the former `el_report` halloc of the whole `top - floor` room is gone) | `el_take`/`el_give_back`, `ds4_model.cu:10759-10772, 10852-10870` | bytes pinned = granules actually given (what a conversation took), not the room | 0 at load; grows with what the conversation takes | 0 at load, same (the room was `~ C x kv rate - budget` when it was pinned whole) |
 | 11 | `DS4_LEND_SHADOW` tail shadows (opt-in) | `ds4_model.cu:1330-1355` | pinned `d.tail_bytes` = prompt room + take room (`:8452-8454`) | grows with take room (C) | 4x |
 | 12 | restore points (checkpoints, marks) | `snap_into`/`check_bytes` `ds4_model.cu:11214-11236,11322-11326` | per point `sum_layers g.win x win_rb + (c_kv ? 2 x ratio x hd x 4)`; at most 3 + `DS4_RESTORE_POINTS` (4) | NOT context-sized: `g.win` is the sliding window | same |
 | 13 | `toks`/`ctoks` per conversation | `ds4_model.cu` SeqState / `Impl::toks` | 8 B x pos | grows with use | grows with use |
@@ -120,8 +120,8 @@ per-AI slab the same granule way).
 
 **10 (take stash) - now granule-incremental; 11 (lend shadows): opt-in, said.** The pinned copy of
 expert bytes the pool took is **a page per given granule**: `el_take` cudaHostAllocs one granule
-page as it gives each granule (`ds4_model.cu:10755-10770`) and `el_give_back` unpins it as the
-granule comes back (`:10851-10872`, `hdrop` `:3112`). Nothing pins it at load - the earlier claim
+page as it gives each granule (`ds4_model.cu:10759-10772`) and `el_give_back` unpins it as the
+granule comes back (`:10852-10870`, `hdrop` `:3114`). Nothing pins it at load - the earlier claim
 that the whole `top - floor` room "is allocated at the first take, not at load" was not what the
 code did: `el_report`, called at load, cudaHostAlloc'd the whole room on every default lending
 load, sizing pinned RAM by `--max-context` (the review's finding 1). Pinned RAM now costs what a
