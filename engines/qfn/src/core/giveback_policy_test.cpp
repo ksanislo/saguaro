@@ -25,7 +25,10 @@ park::Entry entry(uint64_t serial, uint64_t gib, bool on_disk) {
 std::string said(const std::vector<park::Action>& a) {
     std::string s;
     for (const park::Action& x : a)
-        s += std::to_string(x.serial) + (x.what == park::Do::drop ? "d" : x.what == park::Do::write_drop ? "w" : "u") +
+        s += std::to_string(x.serial) +
+             (x.what == park::Do::drop ? "d"
+              : x.what == park::Do::write_drop ? "w"
+              : x.what == park::Do::write ? "q" : "u") +
              ":" + park::why_name(x.why) + " ";
     return s;
 }
@@ -69,17 +72,40 @@ int main() {
     }
     // 2): a conversation leaves RAM only with its session file complete: with a folder to write to an unwritten
     // entry is written at once even under the hard floor - never the card's "on disk: no - dropped unsaved".
+    // PLAN-p125y c3 made it literal: the write is queued (Do::write) and the entry KEEPS its RAM until a later
+    // tick sees the file complete - the c3 card released five parks while "its session file is written now".
     {
         park::Memory dire{1 * G, 0.0};
         park::Limits keep = lim;
         keep.keep_unsaved = true;   // the tick sets it whenever there is a session folder
-        check(said(park::plan(four, parked, 90 * G, 0, dire, keep, true, true)) == "1d:pressure 3d:pressure 2w:pressure ",
-              "hard floor with keep_unsaved: on disk first, the unwritten one WRITTEN, not dropped unsaved");
+        check(said(park::plan(four, parked, 90 * G, 0, dire, keep, true, true)) == "1d:pressure 3d:pressure 2q:pressure ",
+              "hard floor with keep_unsaved: on disk first, the unwritten one WRITTEN (q) - never dropped, never "
+              "released before its file is complete");
         check(said(park::plan(four, parked, 90 * G, 0, dire, lim, true, true)) == "1d:pressure 3d:pressure 2u:unsaved ",
               "without the flag the old P124 rule stands (no folder: nothing can write it)");
         check(said(park::plan(four, parked, 90 * G, 0, dire, keep, false, true)) == "1d:pressure 3d:pressure ",
               "with the flag and no folder an unwritten entry stays rather than leave unsaved (the tick sets the "
               "flag only when there IS a folder; this is its meaning, not its setting)");
+        check(said(park::plan(four, parked, 14 * G, 0, park::Memory{64 * G, 0.0}, keep, true, true)) ==
+                  "1d:budget 3d:budget 2q:budget ",
+              "a shrinking budget with the flag: the unwritten one is queued, not written-and-dropped");
+        {   // the later tick, with the file complete: the drop goes through as an ordinary on-disk release
+            std::vector<park::Entry> done = four;
+            for (park::Entry& x : done) x.on_disk = true;
+            check(said(park::plan(done, parked, 90 * G, 0, dire, keep, true, true)) ==
+                      "1d:pressure 2d:pressure 3d:pressure ",
+                  "the file complete: the same shortfall now releases it, on disk: yes, oldest first to cover it");
+        }
+        {   // the idle rule keeps the same order with the flag
+            park::Limits idle_keep = lim;
+            idle_keep.idle_s = 1800;
+            idle_keep.keep_unsaved = true;
+            const std::vector<park::Entry> aged{park::Entry{1, 4 * G, 320000, 1830.0, true, false},
+                                                park::Entry{2, 12 * G, 960000, 2000.0, false, false}};
+            check(said(park::plan(aged, 16 * G, 90 * G, 0, park::Memory{64 * G, 0.0}, idle_keep, true, true)) ==
+                      "1d:idle 2q:idle ",
+                  "idle with the flag: written now, released by a later tick once the file is complete");
+        }
     }
     // 3): the tier grows back HOTTEST-first, rate-limited, and never while the host is under pressure
     const park::Memory calm{64 * G, 0.0};

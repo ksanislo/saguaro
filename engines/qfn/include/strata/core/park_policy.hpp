@@ -16,7 +16,9 @@
 // write delay) and its RAM goes back when the write ends; it is dropped unwritten only when the available RAM is
 // under the hard floor (--conversation-cache-min-free-mib), where pinned live context would be at risk - and not
 // even then with Limits::keep_unsaved (PLAN-p125y: the expert RAM tier gives way first, and a conversation leaves
-// only with its file complete).
+// only with its file complete).  With keep_unsaved that last sentence is literal (c3 fix): the unwritten entry is
+// WRITTEN (Do::write: the write is queued and expedited, the entry KEEPS its RAM this tick) and only a later tick,
+// when the folder reports the file complete, may release it - a conversation never leaves RAM with "on disk: no".
 #pragma once
 
 #include <algorithm>
@@ -89,7 +91,7 @@ struct Entry {
 };
 
 enum class Why { budget, pressure, severe, idle };
-enum class Do { drop, write_drop, drop_unsaved };
+enum class Do { drop, write_drop, drop_unsaved, write };
 struct Action {
     uint64_t serial = 0;
     Do what = Do::drop;
@@ -182,23 +184,28 @@ inline std::vector<Action> plan(const std::vector<Entry>& entries, uint64_t park
         freed += e.bytes;
     }
     // not on disk: written now and freed when the write ends; unwritten only under the hard floor, or when there
-    // is no folder to write to and the budget itself is exceeded (the cache's own limit, as before)
+    // is no folder to write to and the budget itself is exceeded (the cache's own limit, as before).  PLAN-p125y
+    // c3 fix: with keep_unsaved the entry is only WRITTEN (Do::write) - its RAM stays with it and a later tick
+    // drops it once the file is complete: a conversation never leaves RAM "on disk: no".
     for (size_t i = 0; i < entries.size() && more(); ++i) {
         const Entry& e = entries[i];
         if (e.keep || e.on_disk) continue;
-        Action a{e.serial, Do::write_drop, stalls && need == 0 ? Why::pressure : why};
+        Action a{e.serial, lim.keep_unsaved && can_write ? Do::write : Do::write_drop,
+                 stalls && need == 0 ? Why::pressure : why};
         if (hard && !lim.keep_unsaved && (why == Why::pressure || !can_write)) a = {e.serial, Do::drop_unsaved, Why::severe};
         else if (!can_write && over > freed) a = {e.serial, Do::drop_unsaved, Why::budget};
         else if (!can_write) continue;
         out.push_back(a);
         taken[i] = 1;
-        freed += e.bytes;
+        freed += e.bytes;   // (write_drop: when its write ends; Do::write: when the file is complete and a later
+                            //  tick drops it - the shortfall stays covered until then, exactly as before)
     }
     if (lim.idle_s > 0.0)
         for (size_t i = 0; i < entries.size(); ++i) {
             const Entry& e = entries[i];
             if (taken[i] || e.keep || e.idle_s <= lim.idle_s || (!e.on_disk && !can_write)) continue;
-            out.push_back({e.serial, e.on_disk ? Do::drop : Do::write_drop, Why::idle});
+            out.push_back({e.serial, e.on_disk ? Do::drop
+                              : lim.keep_unsaved && can_write ? Do::write : Do::write_drop, Why::idle});
         }
     return out;
 }

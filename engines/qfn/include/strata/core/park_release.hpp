@@ -33,6 +33,9 @@ struct Released {
 ///                 the image lives on in the writer's queue (a request can still take it back from there) and its
 ///                 RAM is freed when the write ends.
 ///   drop_unsaved  a queued or running write of it is stopped and the entry leaves: its RAM is free now.
+///   write         PLAN-p125y c3: the entry KEEPS its RAM.  Its session write is queued if it is not and moved
+///                 up; nothing is released now, and a later tick - when entries_of sees the file complete - is
+///                 the one whose drop takes it ("never on disk: no", PLAN-p125y 2).
 inline std::vector<Released> release(ConversationCache& cache, SessionDir* dir, const std::vector<Entry>& entries,
                                      const std::vector<Action>& actions) {
     std::vector<Released> out;
@@ -43,6 +46,12 @@ inline std::vector<Released> release(ConversationCache& cache, SessionDir* dir, 
             if (x.serial == a.serial) e = &x;
         auto image = cache.shared_serial(a.serial);
         if (e == nullptr || !image || e->keep) continue;
+        if (a.what == Do::write) {
+            if (dir == nullptr) continue;   // (plan only asks for this with a folder; the guard is the rule)
+            if (dir->saved(image) == SessionDir::Saved::no) dir->write(image);   // (or its earlier write failed)
+            dir->expedite(image.get());   // (the file sooner: the RAM it holds comes back sooner)
+            continue;                     // (the entry stays parked; a later tick may drop it)
+        }
         if (a.what == Do::write_drop) {
             if (dir == nullptr) continue;
             if (dir->saved(image) == SessionDir::Saved::no) dir->write(image);   // (never queued, or its write failed)
