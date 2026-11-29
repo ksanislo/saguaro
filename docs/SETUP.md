@@ -129,13 +129,19 @@ GLM-5.3-Flash's first run takes 20-40 minutes plus the download:
 6. builds the *pack* - the engine's index of the model files, about 1 GB, written into the model folder. A Saguaro
    model's files that were already there are checked against their sha256 first (once each); the pack records the
    files, and a start refuses it if they change afterwards (`--repack` builds it again);
-7. **pictures**: compiles the image encoder (a few minutes, once) and fetches its files (1.1 GB, shown and asked
+7. **pictures**: compiles the image encoder (1 to 6 minutes, up to about 10 minutes on a small PC; once) and fetches its files (1.1 GB, shown and asked
    first); `--no-vision` skips it;
 8. writes `saguaro-<model>.json` and `run-saguaro-<model>.sh` (a 1.2.1 install keeps its
    `maya-` config name until the next start renames it; Saguaro finds either); with DFlash2 it runs the
    [speed calibration](SETTINGS.md#the-speed-calibration) (5-20 minutes: DFlash2 stays only if it is faster on your
    PC); then the settings [tuned for this PC](SETTINGS.md) earlier, or it offers the tuning (about 10-15 minutes;
    `./saguaro.sh --calibrate` any time) - and starts the dashboard.
+
+When you rerun setup for GLM-5.3-Flash on CUDA with the same native pack and GPUs in the same order, it keeps your
+layer split, expert RAM-resident flag and RAM headroom. It also keeps `--spec` and `--spec-min-p` when you use the same
+drafter (including MTP). If you explicitly pinned the expert CPU pool, the old lane count is reused with the same CPU
+mask. A saved calibration or a new `--env SAGUARO_GLM_CPU_LANE=...` takes priority. A normal restart reads the existing
+configuration directly.
 
 > **The start takes a few minutes**: the engine pins most of the free RAM (all but about 6 GB) for its expert tier
 > and warms its caches. Other programs get little RAM while Saguaro runs.

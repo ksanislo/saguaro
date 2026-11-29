@@ -326,6 +326,8 @@ public:
     /// window's tokens, nullptr for a lone pick; n0: the drafts before row 0, a pipelined window's token).  So a draft
     /// stands only where it is the penalized pick: drafting counts exactly the history plain decode counts.  Without
     /// penalties it is exactly the sample_tokens call the sites made before.
+    /// SAGUARO_GLM_DUMP_LOGITS (a test): the rows a pick is about to read, appended to the dump
+    void dump_logits(const float* logits, int T, cudaStream_t s);
     void pick_tokens(const float* logits, int T, const maya::kernels::SamplerParams& sp, const int32_t* win, int n0,
                      int* out, cudaStream_t s);
     /// Zeroes R, every KDA state and every DSA cache: the next `forward` starts a fresh sequence.
@@ -1160,8 +1162,9 @@ public:
     bool prefill_calc(const CalcJob& job, std::string& err);
     bool prefill_setup(std::string& err);                  // in fast_setup: sizes, host buffers (no device memory)
     size_t prefill_borrow_bytes() const;                   // device bytes the prompt path borrows from the pool's tail
-    size_t prefill_trim_prestage(size_t max_borrow);       // ... at most this many: a smaller prestage buffer (the new bytes)
-    size_t prefill_trim_chunk(size_t max_borrow);          // ... and then a smaller chunk (down to 64 tokens)
+    // fit prestage and Auto's chunk to the measured slots/layer, against the prompt's own keep - or the deeper
+    // prompt_lend_keep the caller passes (P125w; -1: keep what prefill_setup picked)
+    size_t prefill_fit_pool(int per, int lend_keep = -1);
     bool prefill_bind(uint8_t* region, size_t bytes, std::string& err);   // its buffers inside the borrowed region
     // ... laid out for chunks of T (the bytes it uses); end: the prompt's last position + 1, which the KV streaming stage
     // must hold (-1: the whole context)

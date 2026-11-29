@@ -243,6 +243,30 @@ Based on Project Maya v1.1.78.
 - Project Maya v1.1.76 - v1.1.78 taken in (the Maya Qwen path dropped: QFN runs on saguaro-qfn).
 - **Not run on a card in this release:** the Hy4-Flash engine (built and syntax-checked; not run on a card).
 
+### Upstream Project Maya v1.1.79 - v1.1.84 taken in (2026-11-28)
+
+- **Faster matrix-vector kernels (#1292 - #1315), the same answers**: Q6_K / Q8_0 GEMVs with 2 rows a warp, the
+  aligned-word Q6_K reads and the double-buffered k-steps of the prompt set kernels. The heads-rows kernel stays
+  on by default on AMD gfx1100 only (`SAGUARO_IQ_MV_RW`; upstream's Volta default came in nowhere here).
+  Saguaro's own multi-activation GEMVs (`DS4_MV_ROWS`,
+  `DS4_MV_PACK`) stay what DeepSeek's engine dispatches; the upstream kernels come in beside them.
+- **Hy4-Flash**: `HY4_PSTREAM` (a prompt's streamed experts read from pinned RAM) and `HY4_STREAM_PIPE` (two halves in
+  flight) stay opt-in, off by default, as upstream left them at v1.1.84; the FP16 picture GEMMs on gfx906 / gfx10 are
+  automatic there (`HY4_VISION_FP16=0|1`, `HY4_VISION_F32`), as is Saguaro's `HY4_VISION_F16` on NVIDIA.
+- **DeepSeek**: `--tp` pairs identical GPUs even when the boot card reports a few MiB less (#1276); the AVX-without-
+  AVX2 CPU rows are Saguaro's own and stay selectable (`DS4_IQ_OWN`); `SAGUARO_PREFILL_FAST_DEQUANT` becomes opt-in
+  like upstream's `MAYA_PREFILL_FAST_DEQUANT` (#1225) until its same-answers check has passed on every card family.
+- **GLM**: `--prefill auto` retries against the measured expert pool (#1254); a GPU too small for the dense weights
+  is said plainly by the setup and the engine (#1169); repeated CUDA setups keep manual Flash tuning (#1125's rule).
+- **Server**: nothing new this time - the loop guard tripping past 12 tool calls (#1220) already was ours,
+  a POST without `messages` staying a 400 on every API (#1290) stays out against our preload semantics
+  (manager to confirm), and the per-conversation prompt-progress line in a parallel read (#1271) is U84b.
+- **Ling-3.2-air**: the engine's files (`src/ling`, `maya-ling`) arrive with this intake; its Saguaro wiring (setup,
+  Models page, names) is U84b.
+- Not taken: Inkling 2 Mini's changes (upstream v1.1.79 - v1.1.84's `src/ik2`, `tools/ik2` and Inkling setup/serve
+  pieces) - reconciled separately as U84c against our 1.2.5 elastic work - and glm-dsa's new hunks (the glm-dsa path
+  is dropped by path, as with M1).
+
 ### Upstream Project Maya v1.1.76 - v1.1.78 taken in (2026-11-24)
 
 - **VRAM reserve (#1026, #1156):** the measured extra kept free on top of a reserve never refuses a model, is capped
