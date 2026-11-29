@@ -28,8 +28,10 @@
 #   SAGUARO_QSA_ROWS=1  SAGUARO_ATTN_V3=1  SAGUARO_ARGMAX_ROWS_SM61=1  SAGUARO_SM61_Q8ROWS1=1
 #   SAGUARO_PATTN_SM60=1    SAGUARO_GDN_CHUNK=1    SAGUARO_GDN_CHUNK=2
 #
-# The identity gate, by switch: a bitwise switch is identical when its greedy tokens equal the baseline's (the engine
-# also names itself in the log when a twin took effect, e.g. "saguaro attn-v3:"); SAGUARO_PATTN_SM60's target is the
+# The identity gate, by switch: a bitwise switch is identical when its greedy tokens equal the baseline's (and each of
+# the three sm_61 twins names itself in the engine log when it took effect - "saguaro attn-v3:",
+# "saguaro argmax-rows-sm61:", "saguaro q8rows1 sm61:" - the sweep FAILS an on-arm run whose line is missing, so a
+# no-op can never pose as a measured result); SAGUARO_PATTN_SM60's target is the
 # kernel-level `qsa_pattn_parity` instead, so its row says `parity` and the sweep runs that target first when
 # QFN_BUILD=<dir> names a build that has it; SAGUARO_GDN_CHUNK changes the summation order, so its row says `KL` and
 # the verdict belongs to tools/qfn/kl.py - an exact table never takes it.  SAGUARO_SM61_Q8ROWS1 only bites where the
@@ -455,6 +457,18 @@ fig = {}
 ask("P40 sweep warm-up.", 16)                    # the first launches, the routers' first reads
 wait_summary(0, "warm-up")                       # its own line, before the measured requests' offsets
 time.sleep(2)
+# a twin that never fired measures the OFF path and prints a quiet off==on row, so the on arm of these three must see
+# the engine name the switch in its log (a typo in the switch name, or for SAGUARO_SM61_Q8ROWS1 a model whose Q8_0
+# matrices the packed q8_sm60 kernel already covers - see the header - fails here instead of posing as a result):
+MARK = {"SAGUARO_ATTN_V3": "saguaro attn-v3:",
+        "SAGUARO_ARGMAX_ROWS_SM61": "saguaro argmax-rows-sm61:",
+        "SAGUARO_SM61_Q8ROWS1": "saguaro q8rows1 sm61:"}
+if arm == "on" and sw in MARK:
+    with open(elog, "r", encoding="utf-8", errors="replace") as f:
+        if MARK[sw] not in f.read():
+            sys.exit(f"the engine log has no '{MARK[sw]}' line: this on arm never took effect, so the run would measure "
+                     f"the off path - check the switch name, and for SAGUARO_SM61_Q8ROWS1 that SAGUARO_Q8_SM60=0 joins "
+                     f"the A/B (the packed Pascal kernel otherwise covers the same Q8_0 matrices)")
 for c in contexts:
     text = open(os.path.join(probes, f"ctx{c}.txt"), encoding="utf-8").read()
     off = size(elog)

@@ -25,7 +25,9 @@ honours **`SAGUARO_ARGMAX_ROWS_SM61=1`**, mirroring `SAGUARO_ARGMAX_ROWS_SM70` f
 per generation, named after the card it is measured on, and honoured for the whole major family (6.x here, 7.x there).
 A generalised `SAGUARO_ARGMAX_ROWS_SM6X`/`..._SMALL`-style switch was considered and rejected: the house convention is
 one named opt-in per measured card, and the plan asked for the SM70 pattern. Bit-exact by construction (the
-multi-block row argmax is the one-block pick's same sums), so the sweep's identity gate decides. The stale comment in
+multi-block row argmax is the one-block pick's same sums), so the sweep's identity gate decides. The opt-in prints
+`saguaro argmax-rows-sm61: ...` once, like `saguaro attn-v3:` does, and the sweep fails an on-arm run whose log lacks
+the line, so a typo'd switch cannot come back as a quiet off==on row. The stale comment in
 `engines/qfn/src/core/verify.cpp:2443` now says "sm_7x / sm_6x opt-in".
 
 **Step 3 - audit item 7: `SAGUARO_SM75_Q8ROWS1`'s row mapping on Pascal.**
@@ -34,7 +36,9 @@ multi-block row argmax is the one-block pick's same sums), so the sweep's identi
 keeping its own partials and reduction - the same bits). The comment records the **overlap** the audit asks about:
 the setup writes `SAGUARO_Q8_SM60=1` for all-sm_6x PCs, and with it every eligible Q8_0 matrix gets packed planes and
 runs `q8sm60::kernel`, which never reaches this mapping - so the twin only bites where the GGUF-layout exact kernels
-run (`SAGUARO_Q8_SM60=0`, or a shape the packed path declines), and the two must be benched together.
+run (`SAGUARO_Q8_SM60=0`, or a shape the packed path declines), and the two must be benched together. The opt-in prints
+`saguaro q8rows1 sm61: ...` once (the same once-per-process idiom), and the sweep fails an on-arm run that never sees
+it - including the case this overlap creates, an on arm whose matrices all went to the packed kernel.
 
 **Step 4 - audit item 1 scaffolding: the sm_61 defaults table.**
 `engines/qfn/src/core/nv_defaults.cpp`: an `else if (mj == 6 && mn == 1)` branch in `nv_default_env()`, **empty**

@@ -1280,7 +1280,15 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 // only where the GGUF-layout exact kernels run (SAGUARO_Q8_SM60=0, or a shape the packed path declines), and the two must be
 // benched together (q8_gemv_bench, or the sweep with SAGUARO_Q8_SM60=0/1 x SAGUARO_SM61_Q8ROWS1=0/1).
 bool sm75_q8rows1_env() { const char* v = std::getenv("SAGUARO_SM75_Q8ROWS1"); return v != nullptr && v[0] == '1'; }
-bool sm61_q8rows1_env() { const char* v = std::getenv("SAGUARO_SM61_Q8ROWS1"); return v != nullptr && v[0] == '1'; }
+bool sm61_q8rows1_env() {   // named once (as "saguaro q8 sm60:"), so a sweep can see the switch took effect on this card
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_SM61_Q8ROWS1");
+        const bool yes = v != nullptr && v[0] == '1';
+        if (yes) std::fprintf(stderr, "saguaro q8rows1 sm61: dense Q8_0 GEMVs one row per block (SAGUARO_SM61_Q8ROWS1=1)\n");
+        return yes;
+    }();
+    return on;
+}
 int dev_class() {   // 1 = gfx12, 2 = sm_86 (or sm_75 / sm_6x with their Q8ROWS1 opt-in), 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;

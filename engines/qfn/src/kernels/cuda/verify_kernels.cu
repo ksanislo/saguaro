@@ -996,7 +996,12 @@ bool argmax_rows_wanted() {
                             // measured on as SM70 is; the multi-block row argmax is plain FP32 SIMT, bitwise the one-block pick, so
                             // nothing in it needs sm_70+ - there is no default, the P40 sweep decides (tools/card_tests/p40_sweep.sh)
             const char* e = std::getenv("SAGUARO_ARGMAX_ROWS_SM61");
-            return e != nullptr && std::atoi(e) != 0;
+            const bool on = e != nullptr && std::atoi(e) != 0;
+            if (on) {   // named, so a sweep can see from the engine log that the switch took effect (as "saguaro attn-v3:")
+                static const bool said = [] { std::fprintf(stderr, "saguaro argmax-rows-sm61: greedy row argmax over several blocks (SAGUARO_ARGMAX_ROWS_SM61=1)\n"); return true; }();
+                (void) said;
+            }
+            return on;
         }
         return major == 8;
     }();
