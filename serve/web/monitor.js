@@ -61,10 +61,9 @@ export function flagList(x) {
 const FlagsCell = ({x}) => { const f = flagList(x);
   return f.length ? html`<span class="flags">${f.map((y) => html`<span class=${`flag${y.cls ? ` ${y.cls}` : ""}`}
     title=${y.tip}><${Icon} name=${y.icon}/>${y.n ? html`<b>${y.n}</b>` : null}</span>`)}</span>` : html`<span class="muted">–</span>`; };
-// the Turbo a request ran with (PLAN-turbo-live): its options on the chat's row, nothing when it was exact
-// (until the Requests table's flags column lands with the next change, its badge still sits in the status cell)
-const TurboBadge = ({turbo}) => { const b = turboBadge(turbo); return b ? html`<span class="badge badge--warn"
-  title=${"Turbo (this request): " + b}>Turbo ${b}</span>` : null; };
+// the Turbo a request ran with (PLAN-turbo-live): its options are a flags-column icon with the tooltip
+// (the TurboBadge pill this replaces came and went with the answer and moved the status cell; flagList
+// carries the same text now)
 
 // ------------------------------------------------------------------ problems worth a line at the top
 function Banners({m}) {
@@ -746,9 +745,24 @@ function Hardware({m, gpuEach}) {
 // ------------------------------------------------------------------ recent requests
 const API_NAMES = {web: "Chat", openai: "OpenAI", anthropic: "Anthropic"};
 const FINISH = {stop: ["ok", "Done"], length: ["ok", "Max tokens"], cancel: ["warn", "Stopped"], disconnect: ["warn", "Closed"], error: ["danger", "Error"]};
-function totalsLine(t, lg = {}) {
-  if (!t || !t.requests) return "";
-  // the loop guard: the loops it saw and what it did about them (/metrics' maya:loop_guard_* counters, here only; the
+// the card's footer strip (PROPOSAL change 4): fixed label/value pairs replacing the one long sentence -
+// "Since Sat 15:31 MST · Read 798k at 241 tok/s · Reused 115M · Written 441k at 51.0 tok/s · Loop guard 1
+// repeated tool call"; the loop guard's full story (what it did about each loop) lives in that item's tooltip.
+// Each item is {parts: [[text, bold], ...], title}; empty without a server history.  Pure: a page-logic test can run it.
+export function totalsStrip(t, lg = {}) {
+  if (!t || !t.requests) return [];
+  const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
+  const read = t.prompt_tokens - t.reused;
+  // the wall seconds during which at least one prompt was read / one answer written (read_s, decode_s): under
+  // overlap the summed prompt_ms / decode_ms would add the same wall second once per chat (an older server: ms only)
+  const readS = t.read_s != null ? t.read_s : t.prompt_ms / 1000, writeS = t.decode_s != null ? t.decode_s : t.decode_ms / 1000;
+  const out = [{parts: [["Since ", 0], [since, 1]]},
+               {parts: [["Read ", 0], [compact(read), 1]]
+                .concat(readS > 0 && read > 0 ? [[" at ", 0], [fmt(read / readS), 1], [" tok/s", 0]] : [])},
+               {parts: [["Reused ", 0], [compact(t.reused), 1]]},
+               {parts: [["Written ", 0], [compact(t.output_tokens), 1]]
+                .concat(writeS > 0 && t.output_tokens > 0 ? [[" at ", 0], [fmt(t.output_tokens / writeS, 1), 1], [" tok/s", 0]] : [])}];
+  // the loop guard: the loops it saw and what it did about them (/metrics' loop_guard_* counters, here only; the
   // request rows say where), or that it is off
   const did = [[lg.penalised, "cut with a short penalty"], [lg.thinking_closed, "closed the thinking"],
                [lg.stopped, "ended the answer"]].filter(([n]) => n > 0).map(([n, s]) => `${fmt(n)} ${s}`);
@@ -758,47 +772,61 @@ function totalsLine(t, lg = {}) {
                  lg.kept_going ? `${fmt(lg.kept_going)} kept going` : "",
                  lg.collapsed ? `${fmt(lg.collapsed)} prompt${lg.collapsed === 1 ? "" : "s"} without the repeats` : ""]
     .filter(Boolean).join(", ");
-  const loops = lg.detected ? ` · loop guard: ${fmt(lg.detected)} loop${lg.detected === 1 ? "" : "s"} seen${did.length ? ` (${did.join(", ")})` : ""}${tools ? `, ${tools}` : ""}`
-              : tools ? ` · loop guard: ${tools}` : lg.on === false ? " · loop guard off" : "";
-  const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
-  // the wall seconds during which at least one prompt was read / one answer written (read_s, decode_s): under
-  // overlap the summed prompt_ms / decode_ms would add the same wall second once per chat (an older server: ms only)
-  const read = t.prompt_tokens - t.reused;
-  const readS = t.read_s != null ? t.read_s : t.prompt_ms / 1000, writeS = t.decode_s != null ? t.decode_s : t.decode_ms / 1000;
-  const pSpeed = readS > 0 && read > 0 ? ` at ${fmt(read / readS)} tok/s` : "";
-  const oSpeed = writeS > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / writeS, 1)} tok/s` : "";
-  // (the requests' count is the hero's Requests served)
-  return `Since ${since}: ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ${fmt(t.output_tokens)} written${oSpeed}${loops}`;
+  const detail = [did.length ? `what it did: ${did.join(", ")}` : "", tools].filter(Boolean).join(" · ");
+  if (lg.detected) out.push({parts: [["Loop guard ", 0], [fmt(lg.detected), 1], [lg.detected === 1 ? " loop seen" : " loops seen", 0]],
+                             title: detail || "it watched every answer and cut nothing"});
+  else if (lg.tool_repeats) out.push({parts: [["Loop guard ", 0], [fmt(lg.tool_repeats), 1], [" repeated tool call", 0]], title: detail || null});
+  else if (tools) out.push({parts: [["Loop guard ", 0], [tools, 1]], title: detail || null});
+  else if (lg.on === false) out.push({parts: [["Loop guard ", 0], ["off", 1]], title: "no answer is watched for repeated text"});
+  return out;
 }
+const TotalsStrip = ({items}) => items.length ? html`<div class="foot">${items.map((it) => html`<span title=${it.title}>
+  ${it.parts.map(([s, b]) => (b ? html`<b>${s}</b>` : s))}</span>`)}</div>` : null;
+// the fixed Requests table (PROPOSAL change 4 + ADDENDUM 1/3): Prio | Time | Status | API | Prompt | Reused |
+// Prefill | Output | Decode | VRAM hit | Took | Flags.  Status is a dot plus a word with no pill for a finished
+// answer (the pill stays for the states that are not "Done"), API has its muted column, Reused is the share of
+// the prompt the cache held (shorter and more telling than the count), Took is m:ss; the old Loop guard and
+// Turbo badges moved into the fixed flags column.
 function Requests({m}) {
   const requests = m.requests || [], kept = m.requests_kept == null ? requests.length : m.requests_kept;
   const rows = requests.slice(0, reqAll.on ? requests.length : 12);
   return html`<section class="card" aria-label="Recent requests">
     <div class="card__head"><span class="card__title">Recent requests</span>
       ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
-        ${reqAll.on ? "Show fewer" : `Show all ${kept}`}</button>` : null}</div>
-    <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
-      <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
-        <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
-        <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
+        ${reqAll.on ? "Show fewer" : `Show all ${fmt(kept)}`}</button>` : null}</div>
+    <div class=${`twrap${reqAll.on ? " is-all" : ""}`}><table class="t t-req num">
+      <colgroup><col style="width:28px"/><col style="width:88px"/><col style="width:96px"/><col style="width:76px"/><col/>
+        <col style="width:76px"/><col style="width:76px"/><col style="width:70px"/><col style="width:70px"/><col style="width:76px"/><col style="width:64px"/><col style="width:56px"/></colgroup>
+      <thead><tr><th title="The queue level it answered at: H high, N normal, L low">P</th><th class="l">Time</th><th class="l">Status</th>
+        <th class="l">API</th><th title="Prompt tokens the request sent">Prompt</th>
+        <th title="Share of the prompt the conversation cache already held">Reused</th>
+        <th title="New prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
+        <th title="Answer tokens written per second">Decode</th>
+        <th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th>
+        <th title="Wall time from the request arriving to its last token">Took</th><th class="l">Flags</th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
         const pre = r.prefill_tok_s != null ? r.prefill_tok_s
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
-        return html`<tr><td class="l">${t}</td><td class="l nowrap"><span class=${`badge badge--${tone}`}>${text}</span>
-            ${r.api ? html` <span class="muted small">${API_NAMES[r.api] || r.api}</span>` : null}
-            ${r.loop_guard && r.loop_guard.length   /* (what the loop guard did in this answer: on hover) */
-              ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>Loop guard</span>` : null}
-            <${TurboBadge} turbo=${r.turbo}/></td>
-          <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td>
+        return html`<tr key=${`${r.time}-${r.api || ""}-${r.output_tokens}`}>
+          <td><${PrioBadge} p=${r.priority}/></td>
+          <td class="l">${t}</td>
+          <td class="l">${r.finish === "stop" ? html`<span class="dot d-ok"></span>${text}`
+            : r.finish == null ? html`<span class="dot d-muted"></span>${text}`
+            : html`<span class=${`badge badge--${tone}`}>${text}</span>`}</td>
+          <td class="l muted">${API_NAMES[r.api] || r.api || "–"}</td>
+          <td>${fmt(r.prompt_tokens)}</td>
+          <td>${r.reused != null && r.prompt_tokens ? html`<span class="slot">${fmt((100 * r.reused) / r.prompt_tokens, 1)}</span><span class="u">%</span>` : "–"}</td>
           <td title="New prompt tokens read per second: its own wall time from the engine taking it to its first token (other chats reading at the same time slow it, and that shows here)">${fmt(pre)}</td>
           <td>${fmt(r.output_tokens)}</td>
-          <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
-          <td>${fmt(r.duration_s, 1)} s</td></tr>`;
-      }) : html`<tr><td colspan="9" class="l muted">No requests yet</td></tr>`}</tbody>
+          <td class="strong">${fmt(r.decode_tok_s, 1)}</td>
+          <td>${r.hit_rate == null ? "–" : html`<span class="slot">${fmt(100 * r.hit_rate, 1)}</span><span class="u">%</span>`}</td>
+          <td>${clock(r.duration_s)}</td>
+          <td class="l"><${FlagsCell} x=${r}/></td></tr>`;
+      }) : html`<tr><td colspan="12" class="l muted">No requests yet</td></tr>`}</tbody>
     </table></div>
-    ${m.totals && m.totals.requests ? html`<p class="card__note">${totalsLine(m.totals, m.loop_guard || {})}</p>` : null}
+    <${TotalsStrip} items=${totalsStrip(m.totals, m.loop_guard || {})}/>
   </section>`;
 }
 

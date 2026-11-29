@@ -254,7 +254,8 @@ table.t { width: 100%; table-layout: fixed; border-collapse: collapse; font-size
 .is-idle .cid { color: var(--st-ink-soft); font-weight: 500; }
 .cprog { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; max-width: 100%; }
 .cprog .nmeter { flex: 1; max-width: 64px; }
-.t-conv { min-width: 820px; }
+.t-conv { min-width: 820px; } .t-req { min-width: 900px; }
+.twrap.is-all { max-height: 560px; overflow-y: auto; }   /* "Show all": the fixed rows scroll inside the card */
 .more { align-self: flex-start; }
 .more-rows { display: none; } .show-more .more-rows { display: table-row-group; }
 /* the priority badge (ADDENDUM 1): H / N / L in one narrow fixed slot, "–" when the row carries no priority */
@@ -268,10 +269,17 @@ table.t { width: 100%; table-layout: fixed; border-collapse: collapse; font-size
 .flag .st-icon { width: 13px; height: 13px; }
 .flag.is-warn { color: var(--st-warn-text); }
 .flag b { font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-soft); }
+/* a finished request's status: a dot plus a word, no pill (the pill stays for the states that are not "Done") */
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; vertical-align: 1px; }
+.d-ok { background: var(--st-ok); } .d-warn { background: var(--st-warn); }
+.d-danger { background: var(--st-danger); } .d-muted { background: var(--st-ink-muted); }
+/* the totals footer strip: fixed label/value pairs, the loop guard's full story in its tooltip */
+.foot { display: flex; flex-wrap: wrap; gap: 6px 28px; padding-top: 12px; border-top: 1px solid var(--st-line);
+        font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.foot b { color: var(--st-ink-soft); font-weight: 600; }
 
 /* the recent requests */
 .table-wrap { overflow-x: auto; }
-.table-wrap.is-all { max-height: 560px; overflow-y: auto; }
 .table { width: 100%; min-width: 820px; border-collapse: collapse; font-size: var(--st-fs-md); color: var(--st-ink-soft); }
 .table th { position: sticky; top: 0; background: var(--st-surface); padding: 8px 10px; border-bottom: 1px solid var(--st-line);
             font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); text-align: right; white-space: nowrap; }
