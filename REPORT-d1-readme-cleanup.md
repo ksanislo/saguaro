@@ -85,4 +85,64 @@ Step 2 will run a small link checker (scratch/) over README.md and the touched d
 
 ## 3. Results
 
-(filled in as steps 2-3 complete)
+### The README now (after)
+
+`README.md`, 448 -> 242 lines. Nav line added; front page = intro, nine tightened bullets, Quick start, the
+6 x hardware model table + recommendation paragraph, Quality (3 lines + link), How fast is it? (headline
+numbers + link), What you need table, short Install, short Updating, short Using it, short Something went wrong?,
+Where to go next, Support, Credits (verbatim, 50 lines, MIT + NOTICE lines kept).
+
+### Where the moved text went
+
+| Old section | New home |
+| --- | --- |
+| How fast is it? - 5 `<details>` tables, Measured on Saguaro, several-chats table (README 99-296) | **docs/BENCHMARKS.md** (new, 200 lines), verbatim; headings `# How fast is it?` + `## Measured on Saguaro` keep the `#how-fast-is-it` / `#measured-on-saguaro` anchors |
+| Using it (298-327) | **docs/USING.md** (new, 32 lines), verbatim; its three `<a name="deepseek-*">` anchors ride along; `docs/` link prefixes fixed for its new depth |
+| Something went wrong? - the full fix list (371-389) | **docs/TROUBLESHOOTING.md** (new, 21 lines), verbatim, `docs/` prefixes fixed; the README keeps `#report` + the two most common fixes and the `#something-went-wrong` anchor (docs/WINDOWS.md links it) |
+| Quality (84-97) | **docs/MODELS.md** `## Quality` (added at the end + TOC entry); `tools/` and `bench/` links re-pathed to `../` |
+| Picking-a-quant prose (79-82) + "community quants keep their own names" | **docs/MODELS.md** `## How the quants are named` |
+| Install / Updating prose | stayed short in the README; their detail already lives in **docs/SETUP.md** (first run, `--import-model`, the RAM note, "Next time, and updating"), which the README now links |
+
+The verbatim moves were done from `git show HEAD:README.md` with a scratch script; a diff of the old section
+against docs/BENCHMARKS.md is empty (only the heading level changed).
+
+### Files changed (both commits)
+
+- `README.md` - rewritten to the new outline.
+- `docs/BENCHMARKS.md`, `docs/USING.md`, `docs/TROUBLESHOOTING.md` - new.
+- `docs/MODELS.md` - Quality section + picking-a-quant facts + TOC entry.
+- `CONTRIBUTING.md`, `docs/DGX_SPARK.md`, `docs/DGX_SPARK_BUILD.md` - the five `README.md#how-fast-is-it` links
+  repointed to `BENCHMARKS.md#how-fast-is-it` ("the README's speed tables" -> "the speed tables").
+
+### Link check
+
+`scratch/check_links.py` (scratch, not committed): resolves every relative `](path)` and `](path#anchor)` in
+README.md, the three moved docs, docs/MODELS.md, docs/SETUP.md, docs/WINDOWS.md, docs/DGX_SPARK(_BUILD).md,
+docs/RESPONSES.md, docs/SETTINGS.md and docs/AMD_SAGUARO.md - files exist, and every `#anchor` matches a heading
+slug or an `<a name=...>` of the target: **177 links checked, 1 broken** - and that one (`docs/SETTINGS.md:2034 ->
+AMD_MAYA.md`) was already broken before this change (`git show HEAD:docs/SETTINGS.md` has it too), is in a file
+this task did not touch, and is left as an open question.
+
+One anchor fixed on the way: the README's old link to
+`SETTINGS.md#live-api-prices-live_prices-saguaro_live_prices--off-by-default` had two hyphens where the heading
+slug has three (`...---off-by-default`); the moved docs/USING.md copy now resolves.
+
+### Checks run (no test module - the plan names none; no builds, no servers)
+
+- `scratch/check_links.py` as above.
+- The README's facts kept reachable: `tools/test_docs_new_engines.py`'s README assertions verified by grep -
+  the ids `hy4-flash-maya-s/-xs/-m/-l` + `inkling-2-mini`, the speed forms `~32` / `~40` / `~51` (matching
+  hy4_fit's 32 and ik2_fit's 40 / 51), the phrases "one AMD RDNA 3 / 4 GPU of 12 GB or more" and
+  "16-23 GB AMD RDNA 3 / 4 GPU" - all present; `Credits` and `Quick start` sections and the model table verified
+  identical to the old ones by diff; the recommendation paragraph word-identical; What-you-need differs only in
+  the "17.8 tok/s above" row, whose "above" no longer made sense (it now links
+  docs/BENCHMARKS.md#measured-on-saguaro).
+- No code touched; `serve/`, `tools/`, `engines/` untouched; grep found no code referencing the moved README
+  anchors (only the `HY4_MEASURE_DOCS` path "README.md", still valid).
+
+### Open questions
+
+- `docs/SETTINGS.md:2034` links to `AMD_MAYA.md`, which does not exist (pre-existing). Probably meant
+  `AMD_SAGUARO.md`; left untouched as outside this task's scope - confirm and fix separately?
+- REPORT-*.md is listed in this clone's `.git/info/exclude`, so this report is committed with `git add -f`.
+
