@@ -102,7 +102,17 @@ in `serve/server.py`, as the plan allows). Matched against `ref/mockup.html` rul
   rendered Banner rather than in the card.
 - `serve/test_dashboard.py`: `sysNone`'s old `>VRAM<` absence check became tile-specific (the Experts
   legend legitimately says "VRAM" now); new `PageLogic.test_memory_pressure_gets_a_banner` (real page:
-  no line; synthetic page under the park floor and over the budget: both lines, `warn`, on Banners).
+  no line; synthetic page under the park floor and over the budget: both lines, `warn`, on Banners;
+  parking off: both silent), `PageLogic.test_the_context_card_is_a_headline_a_bar_a_legend_and_a_disclosure`
+  (the mangonel card: the headline and share, the one bar's four widths and their aria reading, the four
+  fixed legend cells, the closed disclosure's `<dl>` lines and save rows newest-first, and the
+  no-VRAM-lines fallback's same shape with three cells),
+  `PageLogic.test_tier_advice_never_prints_without_the_experts_card` (the drafts-only ik2 STAT: no card
+  and no advice, one tier figure brings both back; the hy4 page before its first STAT renders its card
+  from the INFO placement instead of throwing), and
+  `PageLogic.test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit` (the give-back sentence named
+  once, above zero only, in GiB throughout; and the ik2 INFO/STAT pair never contrasts - the cell stays
+  one figure).
 - `serve/test_server.py`: `ExpertRamGiveback` - feeds the engine's real line format (pinned against
   `engines/qfn/src/core/layer.cpp`) and pins that an earlier start's line is not this run's, a half line
   waits for its newline, each line counts once, and another start sums from zero.
@@ -124,7 +134,7 @@ at phone width. `serve/qfn_engine.py`, `engines/qfn/serve/server.py`: not touche
 | `tools/test_helper_dashboard.mjs`, `serve.test_dashboard` (93) | after step 2 (Experts card) | PASS, OK |
 | `serve.test_server` (186 + 2 new) | after step 3 (give-back) | OK |
 | `serve.test_dashboard` (93 + 1 new), `tools/test_helper_dashboard.mjs` | after step 4 (banner) | OK, PASS |
-| `serve.test_dashboard` (94), `serve.test_server` (188), `serve.test_new_engines_ui` (38), `serve.test_conversations` (14), `serve.test_read_heartbeat` (19), `serve.test_right_now` (7), `tools/test_helper_dashboard.mjs` | final (after the phone CSS) | OK ×6, PASS |
+| `serve.test_dashboard` (97), `serve.test_server` (188), `serve.test_new_engines_ui` (38), `serve.test_conversations` (14), `serve.test_read_heartbeat` (19), `serve.test_right_now` (7), `tools/test_helper_dashboard.mjs` | final (after the review-fix rounds: 94 plus the three page-logic tests listed above) | OK ×6, PASS |
 
 Rendering verified in Node (then pinned by the tests): over the mangonel payload the Context card reads
 `limit 8 × 1M positions`, `1.62M / 8.39M tokens` `19.3%` with the four legend cells (`300k · 3.5 GB` In
