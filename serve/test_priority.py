@@ -927,6 +927,26 @@ class TheReadKeepDriver(Env):
         finally:
             eng.close()
 
+    def test_the_pause_word_gives_the_cut_and_the_keep(self):
+        # G9: saguaro-ik2's READY says `stop pause` (solo, and `stop pause multi=n` with --parallel) as GLM's does -
+        # the driver gives can_pause from the word and can_pause carries the keep (server.py:1522), so the fair
+        # slices and R122 preemptions cut this engine's requests with PAUSE: an answer keeps its conversation at
+        # the token reached, a multi read keeps what it read (ik2_main.cu takes PAUSE / PAUSE keep / PAUSE <rid>)
+        eng = self.start("ik2", "stop pause")
+        try:
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
+            self.assertEqual(eng.multi, 0)
+        finally:
+            eng.close()
+        eng = self.start("ik2", "stop pause multi=4")  # the read preemption there gates on can_pause and multi
+        try:
+            self.assertEqual(eng.multi, 4)
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+
     def test_an_engine_without_the_word_is_not_given_it(self):
         eng = self.start("ds4")                        # SAGUARO_DS4_KEEP_READ=0 (P124k): its READY says no keepread,
         try:                                           #   it drops a stopped read - the name alone must not decide
