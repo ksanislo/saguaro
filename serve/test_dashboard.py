@@ -1910,6 +1910,116 @@ console.log(JSON.stringify({
         self.assertEqual(got["synth"], [True] * len(got["synth"]), [x for x in got["synth"] if not x])
         self.assertEqual(got["mg"], [True] * len(got["mg"]), [x for x in got["mg"] if not x])
 
+    def test_the_gpu_table_and_the_system_strip_are_fixed(self):
+        # PLAN-m4-monitor-gpus (PROPOSAL changes 5 and 8, ADDENDUM 8): the GPU table over the real mangonel
+        # payload - a header row of labels, fixed rows of numbers with mini meters, the "All" row, the card
+        # model said once in the sub, the split age in the row's tooltip - over a page whose cards report less:
+        # Apple's unified memory without PCIe, power or temperature, a Pascal card without PCIe. The readings
+        # they do not have are a "–" in the same slot and the rows keep their geometry. The System strip: six
+        # tiles, no VRAM and no GPU-temperature tile; the header's static model line; the pool-lending note on
+        # the hatched segment; the restart advice as a Banner.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../../ref/metrics-mangonel.json", "utf8"));
+// ADDENDUM 8: three different cards - Apple's unified memory reports no power, temperature or PCIe; the AMD
+// one everything (sysfs); the Pascal one no PCIe - and no gpu_* aggregate either, only the per-card rows
+const gc = (i, name, mem) => ({index: i, dev: i, name, total: mem, free: Math.round(mem * 0.4),
+  parts: {weights: Math.round(mem * 0.3), kv: Math.round(mem * 0.1), rest: Math.round(mem * 0.05)}, slots: 0, split_age: 4});
+const odd = {live: {chats: [], conversations: []}, requests: [],
+  engine: {engine_kind: "qfn", model_name_pretty: "Qwen3.8 Flash Next", model_quant: "Q4_K_M",
+           saguaro_version: "1.2.5", experts: 27, vram_slots: 27},
+  hardware_static: {gpu_name: "Apple M4 + AMD Radeon RX 9070 XT + NVIDIA Tesla P4", gpu_count: 3,
+                    cpu_name: "Apple M4", cores: 10, threads: 10, psutil: true},
+  hardware: {cpu: 12.4, ram_used: 16106127360, ram_total: 34359738368, disk_read_mb: 3.2, gpus: [
+    {index: 0, util: 33, mem_used: 10737418240, mem_total: 25769803776,
+     temp: null, power: null, power_limit: null, pcie_rx_mb: null},
+    {index: 1, util: 77, mem_used: 5368709120, mem_total: 17179869184, temp: 66, power: 141.4, power_limit: 315,
+     pcie_rx_mb: 120.5, pcie_gen: 4, pcie_gen_max: 4, pcie_width: 16},
+    {index: 2, util: 5, mem_used: 1073741824, mem_total: 8589934592, temp: 83, power: 38.1, power_limit: 75,
+     pcie_rx_mb: null}]},
+  gpu_map: [gc(0, "Apple M4", 25769803776), gc(1, "AMD Radeon RX 9070 XT", 17179869184),
+            gc(2, "NVIDIA Tesla P4", 8589934592)]};
+// the same three cards with a prompt being read: GPU 1's pool lends its tail (the hatched segment)
+const lend = JSON.parse(JSON.stringify(odd));
+lend.live = {state: "reading", chats: [], conversations: []};
+lend.gpu_map[1].parts.pool = 10737418240; lend.gpu_map[1].slots = 2000; lend.gpu_map[1].borrow = 1073741824;
+// one card with 2 GB held by other programs: the restart advice is a Banner now, not a note under the rows
+const held = {live: {}, requests: [], engine: {}, hardware: {gpus: []}, hardware_static: {},
+  gpu_map: [{index: 0, dev: 0, name: "Tesla T4", total: 25769803776, free: 536870912,
+             parts: {pool: 17179869184, other: 2147483648}, slots: 1000}]};
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+let pg = "", od = "", ld = "", hd = "";
+const cap = () => { st.S.conn = "ok";
+  st.S.metrics = m; pg = renderAll(mo.MonitorPage());
+  st.S.metrics = odd; od = renderAll(mo.MonitorPage());
+  st.S.metrics = lend; ld = renderAll(mo.MonitorPage());
+  st.S.metrics = held; hd = renderAll(mo.MonitorPage()); return null; };   // (hooks run inside)
+render(html`<${cap}/>`, el);
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const n = (s, sub) => s.split(sub).length - 1;
+console.log(JSON.stringify({
+  models: [mo.gpuModelsLine(m), mo.gpuModelsLine(odd), mo.gpuModelsLine({}),
+           mo.monitorModelLine(m), mo.monitorModelLine(null)],
+  advice: [mo.gpuAdvice(m.engine, m.gpu_map), mo.gpuAdvice({}, held.gpu_map), mo.gpuAdvice({}, null),
+           mo.gpuAdvice({experts: 10, expert_slots: 40}, held.gpu_map)],
+  mg: has(pg, "<b>Qwen3.8 Flash Next</b> · UD-Q4_K_XL · 4 × Tesla T4 · Saguaro 1.2.4-pre",
+          'aria-label="GPUs"', 'class="card__sub">4 × Tesla T4 · PCIe Gen3 x16',
+          'class="ghead"', ">Used GB<", ">PCIe in<", '>GPU 0</b><span class="dim">L 0–10<',
+          '>15.7</b><span class="dim"> / 16', "split as of 11 s ago", "71 W of a 70 W limit",
+          '>58<span class="u">°C', '<span>2</span><span class="u">MB/s',
+          ">All</b>", '>62.9</b><span class="dim"> / 64', '<span>45</span><span class="u">%',
+          '<span>233</span><span class="u"> / 280 W', "hottest card",
+          '<span>293</span><span class="u">MB/s'),
+  mgCount: [n(pg, 'class="mini"'), n(pg, ">Tesla T4<"), n(pg, "The model, its experts"), n(pg, "Hardware</h2>")],
+  sys: has(pg, ">System<", ">GPU load<", ">GPU power<", ">PCIe to GPUs<", ">CPU<", ">RAM<", ">Disk read<",
+           "mean of 4 cards", "all 4 cards", "PCIe Gen3 x16 on every card",
+           "Xeon E5-2660 v2 · 20 cores · 40 threads", "71.7 GB pinned for experts", "write 0.5 MB/s"),
+  sysNone: [pg.includes(">VRAM<"), pg.includes(">GPU temp<"), pg.includes("GPU active")],
+  odd: has(od, "Apple M4 + RX 9070 XT + Tesla P4", ">Apple M4</span>", ">Tesla P4</span>",
+           'class="is-warm"', " / 390 W", "mean of 3 cards"),
+  oddCount: [n(od, '<span class="muted">–</span>'), n(od, 'class="mini"'),
+             n(od, 'class="grow" aria-expanded'), n(od, 'class="grow grow--tot"'), n(od, "PCIe Gen")],
+  lend: has(ld, "Reading a prompt: the pool lends it up to 1.0 GB (hatched)",
+            'class="gbar__lent" style="width:10%'),
+  held: has(hd, "callout callout--info", "Other programs hold 2.0 GB on this GPU", "about 125 more experts")}));""")
+        # the card model, once, for the sub and the header line (and nothing when nothing is known)
+        self.assertEqual(got["models"][0], "4 × Tesla T4")
+        self.assertEqual(got["models"][1], "Apple M4 + RX 9070 XT + Tesla P4")
+        self.assertEqual(got["models"][2], "")
+        self.assertEqual(got["models"][3], {"name": "Qwen3.8 Flash Next",
+                                            "parts": ["UD-Q4_K_XL", "4 × Tesla T4", "Saguaro 1.2.4-pre"]})
+        self.assertEqual(got["models"][4], {"name": "", "parts": []})   # (no metrics yet: an empty, reserved line)
+        # the advice: only for what is really held back, and it is a Banner now
+        self.assertEqual(got["advice"][0], "")
+        self.assertEqual(got["advice"][1], "Other programs hold 2.0 GB on this GPU: with them closed, "
+                                           "a restart gives the expert pool about 125 more experts.")
+        self.assertEqual(got["advice"][2], "")                          # (no engine split: no advice)
+        self.assertEqual(got["advice"][3], "")                          # (a complete pool: nothing to gain)
+        self.assertEqual(got["mg"], [True] * len(got["mg"]), [x for x in got["mg"] if not x])
+        self.assertEqual(got["mgCount"], [8, 0, 0, 0])   # 4 rows x 2 mini meters; no per-row card name,
+                                                         # no old subtitle, no "Hardware" heading left
+        self.assertEqual(got["sys"], [True] * len(got["sys"]), [x for x in got["sys"] if not x])
+        self.assertEqual(got["sysNone"], [False, False, False])         # (VRAM and temperature live in the GPU table)
+        self.assertEqual(got["odd"], [True] * len(got["odd"]), [x for x in got["odd"] if not x])
+        self.assertEqual(got["oddCount"], [3, 6, 3, 1, 1])              # (the 3 readings Apple and Pascal do not
+                                                                        # report are "–" IN their slots: 3 rows
+                                                                        # x 2 meters, 3 openable rows, one totals
+                                                                        # row, the link named once - the geometry)
+        self.assertEqual(got["lend"], [True, True])                     # (the note on the hatched segment)
+        self.assertEqual(got["held"], [True, True, True])               # (the advice, in the Banners slot)
+
 
 if __name__ == "__main__":
     unittest.main()
