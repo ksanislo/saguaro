@@ -32,8 +32,8 @@ TERM = mock.patch("shutil.get_terminal_size",
 
 
 def payload():
-    m = json.loads((ROOT / "ref" / "metrics-mangonel.json").read_text())
-    h = json.loads((ROOT / "ref" / "health-mangonel.json").read_text())
+    m = json.loads((HERE / "fixtures" / "metrics-mangonel.json").read_text())
+    h = json.loads((HERE / "fixtures" / "health-mangonel.json").read_text())
     return m, h
 
 

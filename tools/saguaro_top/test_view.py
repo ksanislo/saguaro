@@ -37,8 +37,8 @@ BLOCKS = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
 
 
 def payload():
-    m = json.loads((ROOT / "ref" / "metrics-mangonel.json").read_text())
-    h = json.loads((ROOT / "ref" / "health-mangonel.json").read_text())
+    m = json.loads((HERE / "fixtures" / "metrics-mangonel.json").read_text())
+    h = json.loads((HERE / "fixtures" / "health-mangonel.json").read_text())
     return m, h
 
 
