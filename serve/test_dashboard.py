@@ -1820,6 +1820,96 @@ console.log(JSON.stringify({about: strs(aboutTree), head: strs(headTree), report
         self.assertNotIn("9.9.9", got["report"])                       # (Copy report: the engine's INFO pairs are out)
         self.assertIn("Engine: arena_mib=70000 engine_kind=qfn experts=13824", got["report"])  # (... its facts stay)
 
+    def test_the_conversation_and_request_tables_are_fixed(self):
+        # PLAN-m3-monitor-tables (PROPOSAL change 4, ADDENDUM 1/3/5): Conversations and Requests as fixed
+        # tables over the real mangonel payload - a colgroup, the priority badge, the flags column, the
+        # "On disk" conversation state, five rows with the idle rest behind "Show N more idle"; a status dot
+        # with no pill for a finished answer, Reused as a percentage, Took m:ss; and totalsStrip's footer
+        # strip with the loop guard's story in its tooltip.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../../ref/metrics-mangonel.json", "utf8"));
+const fold = mo.convFold(m.live.conversations);
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+// synthetic: two running turns (one Turbo, one stepped aside), an On disk row, three idle rows to fold,
+// a Done request with flags and priority, an Error without - and totals whose loop guard did things
+const sm = {live: {conversations: [
+  {id: 3, api: "web", words: "run the tests", turns: 2, context_used: 5000,
+   turn: {state: "writing", tok_s: 30.0, generated: 10, max_tokens: 200, elapsed_s: 4, turbo: {drop: 1}}},
+  {id: 4, api: "openai", words: "paused chat", turns: 1, context_used: 3000,
+   turn: {state: "writing", paused_for_priority: true, generated: 5, elapsed_s: 9}},
+  {id: 5, api: "web", turns: 3, state: "on_disk", context_used: 2200},
+  {id: 6, api: "web", turns: 1, state: "idle", idle_s: 125, out_last: 40, context_used: 900},
+  {id: 7, api: "web", turns: 1, state: "idle", idle_s: 7000, out_last: 20, context_used: 800},
+  {id: 8, api: "web", turns: 1, state: "idle", idle_s: 30, out_last: 5, context_used: 100}], chats: []},
+ requests: [
+  {time: 1795913942.99, finish: "stop", api: "openai", prompt_tokens: 1000, reused: 950, prefill_tok_s: 180,
+   output_tokens: 42, decode_tok_s: 29.2, hit_rate: 0.95, duration_s: 12.4, priority: "high",
+   loop_guard: "a tool call repeated", spec_off: true, turbo: {drop: 1, skip: "ssd"}},
+  {time: 1795913900.0, finish: "error", api: "web", prompt_tokens: 900, reused: null, output_tokens: 0,
+   decode_tok_s: null, hit_rate: null, duration_s: 375.2, priority: "low"}],
+ requests_kept: 2,
+ totals: {since: 1795905112.18, requests: 3, prompt_tokens: 1900, reused: 950, output_tokens: 42,
+          prompt_ms: 8000, decode_ms: 20000, read_s: 4, decode_s: 10},
+ loop_guard: {detected: 2, penalised: 1, stopped: 1, tool_repeats: 3, on: true},
+ engine: {}, hardware: {gpus: []}, hardware_static: {},
+ context: {capacity: {tokens: 8388608, slots: 8, kind: "positional", max_context: 1048576}}};
+let page = "", mg = "";
+const cap = () => { st.S.conn = "ok"; st.S.metrics = sm; page = renderAll(mo.MonitorPage());
+                    st.S.metrics = m; mg = renderAll(mo.MonitorPage()); return null; };   // (hooks run inside)
+render(html`<${cap}/>`, el);
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+console.log(JSON.stringify({
+  foldShown: fold.shown.map((c) => c.id), foldMore: fold.more.map((c) => c.id),
+  disk: mo.convState({state: "on_disk"}), paused: mo.convState({turn: {paused_for_priority: true, state: "writing"}}),
+  reading: mo.convState({turn: {state: "reading"}}), idle: mo.convState({state: "idle"}),
+  tags: [mo.priorityTag("high"), mo.priorityTag("normal"), mo.priorityTag("low"), mo.priorityTag(undefined)],
+  flags: mo.flagList({turbo: {drop: 2}, images: 2, tools: 3, loop_guard: ["x"], spec_off: true, thinking: "low"})
+          .map((f) => [f.icon, f.n || null, f.tip]),
+  strip: mo.totalsStrip(sm.totals, sm.loop_guard).map((i) => [i.parts.map((p) => p[0]).join(""), i.title || null]),
+  stripOff: mo.totalsStrip({since: 1, requests: 1, prompt_tokens: 10, reused: 5, output_tokens: 1,
+                            prompt_ms: 10, decode_ms: 10}, {on: false}).map((i) => i.parts.map((p) => p[0]).join("")),
+  stripNone: mo.totalsStrip(null, {}),
+  synth: has(page, 'aria-label="Conversations"', 'class="t t-conv num"', ">On disk<", ">Paused<", "Show 1 more idle",
+             'class="t t-req num"', 'class="dot d-ok"></span>Done', 'class="badge badge--danger">Error', ">95.0<",
+             ">0:12<", ">6:15<", 'class="prio prio--high"', 'class="prio prio--low"', ">Loop guard <",
+             "Read <b>950</b> at <b>238</b> tok/s", "Written <b>42</b>", ">Writing<", "i-layers", "i-bolt", "i-warning"),
+  mg: has(mg, "Show 5 more idle", ">334k<", ">0:11<", ">Thinking<", ">2m<", 'class="dot d-ok"></span>Done',
+          ">99.2<", ">0:57<", 'class="prio prio--normal"', "Read <b>798k</b> at <b>241</b> tok/s",
+          "Reused <b>115M</b>", "Written <b>441k</b> at <b>51.0</b> tok/s", "Loop guard <b>1</b> repeated tool call")}));""")
+        # the fold over the real payload: five rows, active first, the five idle ones behind the button
+        self.assertEqual(got["foldShown"], [11, 10, 5, 4, 9])
+        self.assertEqual(got["foldMore"], [8, 3, 7, 6, 1])
+        self.assertEqual(got["disk"][:2], ["warn", "On disk"])             # (ADDENDUM 5: visible, not gone)
+        self.assertTrue(got["disk"][2].startswith("written out to disk"))
+        self.assertEqual(got["paused"][:2], ["warn", "Paused"])            # (ADDENDUM 2)
+        self.assertEqual(got["reading"], ["info", "Reading"])
+        self.assertEqual(got["idle"], ["muted", "Idle", None])
+        self.assertEqual([t[1] for t in got["tags"][:3]], ["H", "N", "L"])  # (ADDENDUM 1: the letters)
+        self.assertIsNone(got["tags"][3])                                  # (… and nothing else is a priority)
+        self.assertEqual([f[0] for f in got["flags"]], ["bolt", "image", "tool"])   # (ADDENDUM 3: three at most)
+        self.assertEqual(got["flags"][2][1], "3")                          # (tool calls show their count)
+        self.assertEqual([s[0] for s in got["strip"]][1:4],
+                         ["Read 950 at 238 tok/s", "Reused 950", "Written 42 at 4.2 tok/s"])
+        self.assertEqual(got["strip"][4][0], "Loop guard 2 loops seen")    # (the strip, not the one long sentence)
+        self.assertIn("3 repeated tool calls noted", got["strip"][4][1])   # (... the full story in its tooltip)
+        self.assertEqual(got["stripOff"][-1], "Loop guard off")
+        self.assertEqual(got["stripNone"], [])                             # (a server with no history: no strip)
+        self.assertEqual(got["synth"], [True] * len(got["synth"]), [x for x in got["synth"] if not x])
+        self.assertEqual(got["mg"], [True] * len(got["mg"]), [x for x in got["mg"] if not x])
+
 
 if __name__ == "__main__":
     unittest.main()
