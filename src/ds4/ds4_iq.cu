@@ -2,6 +2,7 @@
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
 #include "ds4_iq.cuh"
 #include "ds4_iq1_codes.hpp"
+#include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
@@ -824,8 +825,8 @@ __device__ __forceinline__ float swigluoai(float gv, float uv, float limit) {
 template <int EPI>
 constexpr bool kBoth = EPI < 2;   // (gate and up in this pass)
 template <int EPI>
-__device__ __forceinline__ float act_out(float gv, float uv, float limit) {
-    if constexpr (EPI == 0) return swiglu(gv, uv, limit);
+__device__ __forceinline__ float act_out(float gv, float uv, float limit, int pexp = 0) {
+    if constexpr (EPI == 0) return pexp ? maya::ds4::par::swiglu_portable(gv, uv, limit) : swiglu(gv, uv, limit);
     else return swigluoai(gv, uv, limit);
 }
 // EPI 3's h: the gate's sums (EPI 2's) with the up's, the one pass's epilogue for the layer's activation (act: Args /
@@ -1044,7 +1045,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                         float* hp = &a.h[(size_t) es[i] * a.n_ff + row];
                         if constexpr (TWO) {
                             const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
-                            if (lane == 0) *hp = act_out<EPI>(gv, uv, a.limit);
+                            if (lane == 0) *hp = act_out<EPI>(gv, uv, a.limit, a.pexp);
                         } else {
                             const float v = lanes_sum<RW>(ag[i]);   // (EPI 2: the gate's sums; 3: the up's)
                             if (lane == 0) *hp = EPI == 2 ? v : act_split(*hp, v, a.limit, a.act, a.pexp);
@@ -1618,6 +1619,14 @@ bool tc_ok() {
         case kQ8_0: F(kQ8_0); break;       \
         default: DS4_IQ_SWITCH(t, F)       \
     }
+// ... and the experts' roles with the clamped SwiGLU (kActSwiglu), which also take Q6_K and Q8_0: the Q4_K_M quants'
+// recipe gives Q6_K to some layers' down, and maya-hy4 rounds Hy4-flash's BF16 MTP experts to Q8_0 (expert_supported)
+#define DS4_IQ_SWITCH_EXP(t, F)            \
+    switch (t) {                           \
+        case kQ6_K: F(kQ6_K); break;       \
+        case kQ8_0: F(kQ8_0); break;       \
+        default: DS4_IQ_SWITCH(t, F)       \
+    }
 
 // IQ1's token / window kernels: RP rows passes a block (1 or 4), AH the loads a step ahead - measured per platform
 // (ds4_gguf_test --bench-q), the defaults below; DS4_IQ_RP=1|4 and DS4_IQ_AHEAD=0|1 choose (the same sums either way)
@@ -1945,6 +1954,8 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
 }  // namespace
 
 bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
+bool down_supported(int t) { return expert_supported(t); }
+bool expert_supported(int t) { return t == kQ6_K || t == kQ8_0 || supported(t); }
 bool mv_supported(int t) { return block_bytes(t) > 0; }
 
 int block_bytes(int t) {

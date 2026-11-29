@@ -39,10 +39,8 @@
 #endif
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_AVX2 __attribute__((target("avx2,fma")))
-#define IQ_AVX1 __attribute__((target("avx,sse4.1,ssse3")))
 #else
 #define IQ_AVX2
-#define IQ_AVX1
 #endif
 
 namespace maya::ds4::gguf {
@@ -70,7 +68,7 @@ kc::NativeFmt native(const IqCpu& f) {   // (the fields the rows read; no lookup
 
 // ---- what this CPU runs: AVX2 + FMA (the OS saving the YMM state), and AVX-512 F / BW + VBMI with BMI2 (the ZMM state);
 // x512: AVX-512 F / BW / VL / DQ with BMI2 (no VBMI: Skylake-SP Xeons too), pop512: and VPOPCNTDQ; avx1: AVX with
-// SSSE3 and SSE4.1 and the YMM state, without AVX2 / FMA (Sandy / Ivy Bridge: iq_rows_avx1)
+// SSSE3 and SSE4.1 and the YMM state, without AVX2 / FMA (Sandy / Ivy Bridge: the AVX1 rows of iq_avx1_kern.inc)
 struct IqCpuIsa {
     bool avx2 = false, w512 = false, bmi2 = false, x512 = false, pop512 = false;
     bool avx1 = false;   // AVX (the OS saving the YMM state) without AVX2 + FMA: the AVX1 rows (iq_avx1_kern.inc)
@@ -256,22 +254,6 @@ bool g_gather18 = false, g_gather21 = false;   // the IQ3_XXS / IQ3_S grids by v
 // (vpmaddubsw takes u8 x s8), the same integers as ggml's |grid| x signed q8
 alignas(64) uint64_t g_ct2x[256 * 128];
 bool g_ct16 = false;   // (own(): if faster here)
-// the AVX1 rows' constants as table loads (Ivy Bridge issues its vector shuffles on one port only; a broadcast is a
-// vmovd and two of them, a sign expansion a broadcast and a pshufb): a scale's 8 int16 lanes 2 s + 1, and an explicit
-// 8-bit sign mask's 8 bytes of -1 / +1 (IQ2_S, IQ3_S).  The rows' integer products and sums are unchanged, so are the
-// bits.  One thread on a Xeon E5-2697 v2, ns a row and token at 1 / 2 / 4 tokens: IQ2_S -10% / -9% / -8%, IQ3_S
-// -3% / -5% / -3%, IQ2_XXS and IQ3_XXS -1% to -3%
-alignas(16) int16_t g_c16[16][8];
-alignas(64) uint64_t g_sg8[256];
-void build_avx1_tabs() {
-    for (int c = 0; c < 16; ++c)
-        for (int j = 0; j < 8; ++j) g_c16[c][j] = (int16_t) (2 * c + 1);
-    for (int m = 0; m < 256; ++m) {
-        uint64_t v = 0;
-        for (int j = 0; j < 8; ++j) v |= (uint64_t) (((m >> j) & 1) ? 0xFFu : 0x01u) << (8 * j);
-        g_sg8[m] = v;
-    }
-}
 void build_ct2x() {
     for (int g = 0; g < 256; ++g)
         for (int i = 0; i < 128; ++i) {
@@ -758,15 +740,6 @@ void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int n
                 }
                 continue;
             }
-        }
-        if (!isa().avx2) {   // (AVX without AVX2: own() takes these rows only on such a CPU)
-            switch (c) {
-                case 1: iq_rows_avx1<TY, 1>(w, rb, nb, y, o, r0, r1); break;
-                case 2: iq_rows_avx1<TY, 2>(w, rb, nb, y, o, r0, r1); break;
-                case 3: iq_rows_avx1<TY, 3>(w, rb, nb, y, o, r0, r1); break;
-                default: iq_rows_avx1<TY, 4>(w, rb, nb, y, o, r0, r1); break;
-            }
-            continue;
         }
         switch (c) {
             case 1: iq_rows_avx2<TY, 1>(w, rb, nb, y, o, r0, r1); break;

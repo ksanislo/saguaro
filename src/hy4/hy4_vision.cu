@@ -742,7 +742,7 @@ struct Vision::Impl {
             (void) W, (void) n;
 #endif
         };
-        auto xr = [&](const bf16_t* X, size_t n) { w16((const uint8_t*) X, n); };
+        auto xr = [&](const void* X, size_t n) { w16((const uint8_t*) X, n); };
         // the patch embedding (F32) onto the resampled positions, + its bias: the residual stream
         VB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, P, &one, pv(o_wpatch), P, px, P, &one, h, D));
         const size_t ND = (size_t) N * D;
