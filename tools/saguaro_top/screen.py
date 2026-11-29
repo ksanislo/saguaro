@@ -45,7 +45,7 @@ class Screen:
         self.active = False
         if not self.vt100:
             self._write("\x1b[?25h\x1b[?1049l")  # cursor back, leave the alternate screen
-        self._write("\x1b[0m")                   # attributes off before handing the terminal back
+        self._write("\x1b[m" if self.vt100 else "\x1b[0m")   # attributes off, back to the owner
         self._flush()
         if self._old_winch is not None and hasattr(signal, "SIGWINCH"):
             signal.signal(signal.SIGWINCH, self._old_winch)
