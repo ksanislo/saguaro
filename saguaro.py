@@ -10343,7 +10343,9 @@ def main() -> int:
                     else f"--gpu {pc['gpus'][0]['index']}")
             say("Models with an engine for AMD here: " +
                 ", ".join(FAMILY_SHOWN[f] for f in FAMILIES if not family_unavailable(f, "hip")) +
-                "; not yet: " + ", ".join(FAMILY_SHOWN[f] for f in FAMILIES if family_unavailable(f, "hip")) +
+                # (hy4 was the last NO_ENGINE["hip"] entry: with nothing left not yet offered, no clause - review finding 1)
+                ("; not yet: " + ", ".join(FAMILY_SHOWN[f] for f in FAMILIES if family_unavailable(f, "hip"))
+                 if any(family_unavailable(f, "hip") for f in FAMILIES) else "") +
                 " (docs/AMD_SAGUARO.md).")
             say(f"HIP prerequisites found. Run {ME} --backend hip {pick} to set Saguaro up on AMD.")
         else:
