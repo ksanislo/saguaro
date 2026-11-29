@@ -83,8 +83,11 @@ whatever the ceiling. Commit `4d1fba6c1`:
   caches are allocated whole, exactly as before, and the load says why
   ("elastic KV: no card's expert tail can give the pool granules ..."). That fallback is a
   correctness choice, not laziness: a conversation that outgrew a pool nothing could grow would
-  fail its next write with nowhere to go. `DS4_ELASTIC_CONV=1` forces elastic everywhere (the old
-  opt-in behavior, bounded pool included), `=0` forces whole.
+   fail its next write with nowhere to go. `DS4_ELASTIC_CONV=1` forces elastic everywhere, bounded
+   pool included, `=0` forces whole. It is **not** exactly the old opt-in: the base code required
+   `--parallel >= 2` (with one conversation `=1` did nothing), and on a rig where no card can lend
+   the base still allocated whole - forced `=1` now keeps a bounded pool there silently (a longer
+   prompt is refused instead of served off bigger caches; open question 1). `=0` is unchanged.
 * Growth path, same results: identical FP4 rows, only *when* granules map changes. Backing happens
   before every write that needs it (`el_cover` on feed / step / multi step / slot load, unchanged)
   and, between turns, the serve loop reserves ahead and takes expert slots when the pool is short
@@ -184,7 +187,12 @@ design until the follow-ups below.
 1. **Maya/EXL3 and --tp packs:** the default cannot make their caches elastic because their VRAM
    experts have no take-able tail (`el_take_refusal`). Options for the follow-up: a VMM tail over
    their expert pool too (their cache moves differ), or a host-stash growth source. Which does Ken
-   want before the card test matters for those packs?
+   want before the card test matters for those packs? Note for forced runs on such rigs: with the
+   default the fallback above allocates whole, but `DS4_ELASTIC_CONV=1` says "elastic by name" and
+   takes the bounded pool anyway - where no card can lend it, a conversation that outgrows the
+   pool is refused (`ERR the elastic KV cannot back a prompt...`) instead of served off the whole
+   caches, as the base's `=1` effectively was (it needed `--parallel >= 2`); should forced `=1`
+   without a lending tail warn or refuse to start instead?
 2. **Lend-shadow pinned RAM** (§2, item 11): the take stash is now a page per given granule
    (finding 1 fixed). The opt-in `DS4_LEND_SHADOW` shadows still pin `d.tail_bytes` whole at load,
    take room included - keep them out of the default path's memory story as they are, or size
