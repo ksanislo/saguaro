@@ -6170,13 +6170,16 @@ class Service:
                         # no timer, and only for engines that keep a stopped read: GLM by its PAUSE, a multi
                         # conversation engine or solo with keeps_stopped_read (the line engine keeps a cancelled
                         # read, generate.cpp #573; maya-metal drops one, so it never claims it), and QFN by its
-                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - a QFN
-                        # BATCH slot's cancelled read is dropped, nothing of it reaches the next BGEN, so its
-                        # read runs on; every other engine's read runs to its end rather than lose what it read.
+                        # cut - SOLO (the conversation stays live at the token reached, keeps_stopped_read) and,
+                        # since G10, in its batch slots too (the stopped read keeps its part in the slot and the
+                        # next BGEN continues there - the engine says slot_keepread=1, the driver answers it with
+                        # keeps_stopped_batch_read; an older QFN engine's batch reads still drop a stopped read,
+                        # so they run on); every other engine's read runs to its end rather than lose what it read.
                         if (prio < PRIORITY_HIGH and t0 is None and not pausing and not emb and not self.stopping
                                 and ((getattr(self.engine, "can_pause", False) and getattr(self.engine, "multi", 0))
                                      or (getattr(self.engine, "keeps_stopped_read", False)
-                                         and not getattr(self.engine, "batch", 0)))):
+                                         and (not getattr(self.engine, "batch", 0)
+                                              or getattr(self.engine, "keeps_stopped_batch_read", False))))):
                             pos = self._read_position()
                             if pos and pos[0] < pos[1] and self.fifo.step_aside(prio):
                                 # (the decision held; the last waiter can still have left the line by now -
@@ -10189,18 +10192,27 @@ def _qfn_engine_class():
         the fair-slice PAUSE of the GLM engine does not apply (QFN admits and yields slots itself).  A STOP is its
         cut: SOLO, a stopped request keeps its conversation, so an answer or a half-read prompt continues from the
         token it reached (see keeps_stopped_read) - which is what lets a priority preemption cut a solo QFN read.
-        In a batch slot a stopped request's conversation is kept for the answer, but its half-read prompt is not:
-        a stopped batch read runs again from 0 on its next BGEN, so the preemption never cuts a batch read."""
+        G10 (audit A1 "QFN: S"): so does a BATCH slot's read - "a read that failed keeps none" is gone: a read a
+        BSTOP stops keeps its part in the slot (BRA 0 cancel kept=<n>; keep_stopped_read in generate.cpp), the
+        driver books it as what the slot holds, and the same prompt's next BGEN continues the read from there.
+        On `slot_keepread=1` engines (see keeps_stopped_batch_read) the preemption therefore cuts batch reads too;
+        a stopped ANSWER still keeps its conversation live at the token it reached, as before."""
         can_pause = False
         keeps_stopped_read = True      # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
-        #  the SOLO GEN path only: engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ...
+        #  the SOLO GEN path: engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ...
         #  it stays the live conversation", printed as "cancelled request keeps its conversation: N tokens live").
-        #  A BATCH slot's cancelled read is dropped, not kept: "a read that failed keeps none" - the BRA 0 cancel
-        #  and the BSTOP path clear the slot's read and ids and hand every checkpoint back to the pool
-        #  (generate.cpp, the cancelled-read and BSTOP branches), and the driver frees the slot with nothing held
-        #  for the next BGEN (leaving "queued" it drops its held tokens) - which is why Service._sliced fires the
-        #  read preemption for this engine only while it runs solo (`not engine.batch`).
+        #  G10 added the batch side: the BRA/BSTOP paths now keep the part read in the slot (keep_stopped_read,
+        #  BRA 0 cancel kept=<n>) instead of clearing it, and the read preemption of Service._sliced fires for
+        #  this engine with or without batch - the batch half only once the engine says slot_keepread=1 (below).
+
+        @property
+        def keeps_stopped_batch_read(self) -> bool:
+            """G10: this engine's build keeps a stopped BATCH-slot read (INFO slot_keepread=1, paired with the
+            engine's keep_stopped_read): its BRA 0 cancel carries kept=<n>, the driver books the slot as holding
+            that part and the same prompt's next BGEN continues the read there.  An older engine says nothing:
+            its batch reads still drop a stopped read, so _sliced leaves them run to their end."""
+            return bool(getattr(self, "slot_keepread", False))
         vram_reserve = QE.StrataEngine.vram   # the VRAM give-back command; self.vram (below) is the Monitor's lines
 
         def __init__(self, *a, **kw):

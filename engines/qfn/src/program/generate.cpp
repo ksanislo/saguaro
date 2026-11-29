@@ -13323,10 +13323,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
-                                       (slot_admit ? " slot_admit=1" : "") +
-                                       // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
-                                       // conversation for its next turn (the server picks slots by what they hold)
-                                       (piped_mtp ? " slot_keep=1" : "")).c_str() : "");
+                                        (slot_admit ? " slot_admit=1" : "") +
+                                        // G10 (audit A1 "QFN: S"): this build keeps a batch read that a priority cut
+                                        // stopped - the part read stays in its slot and its BRA 0 says kept=<n> (the
+                                        // old-school admission read has kept it in the main session since #1620) -
+                                        // the driver lets the server's read preemption cut batch reads on this word
+                                        " slot_keepread=1" +
+                                        // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
+                                        // conversation for its next turn (the server picks slots by what they hold)
+                                        (piped_mtp ? " slot_keep=1" : "")).c_str() : "");
             // the Monitor's "Where the experts live" layout (parity with the maya engines' Qwen path, which names
             // itself the same way): engine_kind=qfn picks TIER_SETS.qfn (serve/web/monitor.js), and tierShares()
             // (serve/web/server.js) reads experts / vram_slots / vram_gb / ram_slots / ram_gb from here and
