@@ -10,10 +10,10 @@
 // experts in VRAM / all); `STOP` ends a request early, `QUIT` the engine.  A prompt that
 // continues the state (the conversation so far) reuses it; one that only shares the last prompt's start goes back to
 // that prompt's end; anything else starts over.  `GENI <max_new> [keys] <file> <ids>` carries the prompt's pictures
-// (the file: see read_pics); the state is shared only where the same picture sits at the same place.  With
-// SAGUARO_DS4_SLOT_KEEP=1 the conversations are kept when another one takes the model (a slot each: the state, the
-// compressed KV included), and across runs in SAGUARO_DS4_SLOT_DIR - so a request that does not continue the state but
-// does continue a kept conversation reads only its new tokens.  A kept conversation holds its pictures' marks too (a
+// (the file: see read_pics); the state is shared only where the same picture sits at the same place.  The
+// conversations are kept when another one takes the model (a slot each: the state, the compressed KV included),
+// and across runs in SAGUARO_DS4_SLOT_DIR - so a request that does not continue the state but does continue a kept
+// conversation reads only its new tokens (on by default; SAGUARO_DS4_SLOT_KEEP=0 turns it off).  A kept conversation holds its pictures' marks too (a
 // span's start, its pixels' fingerprint, its length): it comes back only for a prompt whose pictures are the same at
 // the same places.  `marks=<pos>,...` and `shared=<pos>` on a GEN ask for restore points besides the end of the last
 // prompt (the server's SAGUARO_DS4_RESTORE_POINTS: the start of the last user message, a point near the prompt's tail,
@@ -833,7 +833,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (Model::slot_save: its window rings, the compressors' partial groups and every source's compressed KV and index
     // keys), then takes back the kept conversation this prompt does continue (slot_load) - chats, and an agent's side
     // requests, that interleave no longer re-read each other's prompts (70k and 185k tokens alternating: 75-200 s a
-    // switch at ~930 tok/s).  SAGUARO_DS4_SLOT_KEEP=1 turns them on and keeps them across runs, in SAGUARO_DS4_SLOT_DIR
+    // switch at ~930 tok/s).  They are on by default; SAGUARO_DS4_SLOT_KEEP=0 turns them off - with it they stay
+    // across runs too, in SAGUARO_DS4_SLOT_DIR
     // (default <pack>/slots): a slot is a .bin (the state) and a .meta (this model's identity, the conversation's
     // tokens and its size), both written under a temporary name first; a slot whose .meta is missing, foreign or does
     // not match its file, or unused for SAGUARO_DS4_SLOT_DAYS (7) days, is removed at start.  SAGUARO_DS4_SLOT_CAP (4) is
@@ -850,8 +851,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // rows did).  A conversation is taken back for a prompt whose pictures are the same at the same places; another
     // picture, or the same one elsewhere, shares no state past that place.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
-    const bool slot_keep =
-        std::getenv("SAGUARO_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_SLOT_KEEP")) != 0;
+    const char* slot_keep_env = std::getenv("SAGUARO_DS4_SLOT_KEEP");
+    const bool slot_keep = slot_keep_env == nullptr || std::atoi(slot_keep_env) != 0;   // (on unless told 0)
     int slot_max = slot_keep ? std::max(0, (int) env_num("SAGUARO_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("SAGUARO_DS4_SLOT_DAYS", 7);

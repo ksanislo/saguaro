@@ -152,9 +152,10 @@ write the bare form. Biggest first.
    74-83 s (ref/PERF-LEDGER.md:556-562). Exact with no concurrency; reads are not bit-repeatable even alone (KV hash).
 3. **Elastic conversations, and idle conversation memory taken back by the experts on demand.**
    Where: `alloc_seqs()` and the elastic block in `src/ds4/ds4_model.cu` (`el_take_env()` at :10384, `el_take()` at
-   :10630), `src/ds4/ds4_elastic.hpp`. Switch and default: `DS4_ELASTIC_CONV=1` (off; the pool sizes to
-   `DS4_ELASTIC_CONV_TOKENS`, 1048576 positions), `DS4_ELASTIC_TAKE` on unless `=0` (`DS4_ELASTIC_BUDGET_MB`, 256 a
-   card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
+    :10630), `src/ds4/ds4_elastic.hpp`. Switch and default: `DS4_ELASTIC_CONV` (off before 1.2.5, on by default since:
+    every conversation on a layout whose cards can back it past the pool; `=1` forces, `=0` off; the pool sizes by
+    `DS4_ELASTIC_BUDGET_MB`, `DS4_ELASTIC_CONV_TOKENS` (1048576 positions) or `_MB` overruling it), `DS4_ELASTIC_TAKE`
+    on unless `=0` (256 MiB a card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
    +10.9 % vs pre-elastic, reads +0.4 %, experts 4.30 -> 4.93 GB (ref/PERF-LEDGER.md:45). Exact (a memory-layout
    change).
 4. **NUMA staging: every card's pinned hand-off and staging buffers on its own NUMA node.**
@@ -209,8 +210,9 @@ write the bare form. Biggest first.
     ref/ROLLBACK.md:14-18, 48). Gain: not measured as a speed number (an edited message re-reads from a point instead
     of the whole conversation). Exact.
 13. **Conversations kept across requests and across runs.** Where: the slot store read in
-    `src/ds4/ds4_main.cpp:836`. Switch and default: `SAGUARO_DS4_SLOT_KEEP=1` with `SAGUARO_DS4_SLOT_GB` (live 64)
-    and `SAGUARO_DS4_SLOT_DIR` (ref/ROLLBACK.md:19). Gain: not measured (a behaviour change: a slot each per
+     `src/ds4/ds4_main.cpp:836`. Switch and default: `SAGUARO_DS4_SLOT_KEEP` (off before 1.2.5, on by default since;
+     `=0` off) with `SAGUARO_DS4_SLOT_GB` (live 64)
+     and `SAGUARO_DS4_SLOT_DIR` (ref/ROLLBACK.md:19). Gain: not measured (a behaviour change: a slot each per
     conversation instead of one). Exact.
 14. **The DSpark drafter loaded always, with a VRAM cap and a cost knob.** Where: `vram_cap()` in
     `src/ds4/ds4_model.cu`, the load-time defaults in `src/ds4/ds4_main.cpp:2010`. Switch and default:

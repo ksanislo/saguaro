@@ -622,7 +622,7 @@ context shares the memory beside the model among the N conversations.
   between two runs of one request.
 - **A new request** takes the idle conversation its prompt continues. If none fits, it takes an empty one, else the
   least recently used, which first goes to a [kept conversation](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)
-  with `SAGUARO_DS4_SLOT_KEEP=1`. Its pictures are read by the engine between two of the others' tokens: the vision tower
+  with `SAGUARO_DS4_SLOT_KEEP` on (the default). Its pictures are read by the engine between two of the others' tokens: the vision tower
   borrows its room and gives it back before the prompt.
 - **Prompts are read a piece at a time.** The prompts being read take turns, a piece each - a chunk per pipeline stage,
   so a split's GPUs all stay busy - and every running request writes a token between two pieces. A long prompt no
@@ -1768,17 +1768,18 @@ model is set aside when another one takes its place - its whole state: the posit
 ring, the compressors' partial groups and the four KV sources' compressed KV and index keys up to it - and a request
 that continues a kept conversation takes it back, reading only its new tokens (a 12k-token conversation back in ~0.1 s
 instead of ~12 s). A conversation with pictures is kept too: it holds each picture's place and fingerprint (not
-the pixels), and comes back only for a prompt with the same pictures at the same places. Off by default, so the
-engine is unchanged unless asked.
+the pixels), and comes back only for a prompt with the same pictures at the same places. On by default since 1.2.5;
+`SAGUARO_DS4_SLOT_KEEP=0` turns it off and every prompt that does not continue the conversation in the model reads it
+from token 0, as the engine always did.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `SAGUARO_DS4_SLOT_KEEP` | off | `1`: keep the conversation when another one takes the model, and across runs in the folder; `0`: every prompt that does not continue the conversation in the model reads it from token 0, as before |
+| `SAGUARO_DS4_SLOT_KEEP` | on | keep the conversation when another one takes the model, and across runs in the folder; `0`: every prompt that does not continue the conversation in the model reads it from token 0, as before |
 | `SAGUARO_DS4_KEEP_THINKING` | off | `1`: an earlier turn's reasoning (`reasoning_content`) stays in the prompt, where DeepSeek's own serving drops it at the next user turn. A tool-less chat needs this as well as `SAGUARO_DS4_SLOT_KEEP`: with thinking dropped, every turn renders a history that differs at each assistant turn, so its next turn continues no state at all (a Strix Halo, Ryzen AI Max: a 4,215-token follow-up behind a 4,197-token state read in 19.3 s; with both on, it reused 4,197 of 4,215 and read in 2.7 s). Requests that carry tools keep their thinking already (`serve/ds41_encoding.py`), so agent traffic is unchanged. The prompts are longer by the reasoning they carry - paid once as reuse, not as a read |
 | `SAGUARO_DS4_SLOT_CAP` | 4 | the conversations kept in RAM (one is tens to hundreds of MB, the context's compressed KV being the most); past it the least recently used is written to the folder - RAM first, the folder past the cap - and read back from there (reading a 185k-token state off an NVMe: ~0.5 s, against ~200 s of re-reading); `0` = no conversations kept |
 | `SAGUARO_DS4_SLOT_RAM_GB` | 0 | optional steady-state RAM byte budget for parked conversations (GB): the incoming state is serialized before eviction, so its allocation can temporarily exceed the cap, then the least recently used spills to the folder; one RAM conversation is kept even when it alone is over the cap; `0` = count-limited only; invalid/non-finite/negative values fall back to `0` with a diagnostic |
 | `SAGUARO_DS4_SLOT_GB` | 16 | the folder's conversations' total size (GB, over their `.bin` files): at start, and after every conversation written to it, the least recently used in the folder is removed while they are over it - never the one just written, so a conversation bigger than the cap stays |
-| `SAGUARO_DS4_SLOT_DIR` | `<pack>/slots` | the folder: a conversation is a `.bin` (its state) and a `.meta` (this model's identity, its tokens and its size), both written under a temporary name first |
+| `SAGUARO_DS4_SLOT_DIR` | `<pack>/slots` | the folder: a conversation is a `.bin` (its state) and a `.meta` (this model's identity, its tokens and its size), both written under a temporary name first. The DeepSeek setup names the model's `var/slots` in the config, so a repack does not drop what earlier runs kept |
 | `SAGUARO_DS4_SLOT_MIN` | 1024 | the shortest conversation set aside (tokens): a shorter one is read again in about the time its slot would take |
 | `SAGUARO_DS4_SLOT_DAYS` | 7 | a slot not used for this many days is removed at start; so is any file not this model's, another engine's, or incomplete. The engine's end (QUIT or the end of its input) writes the conversations in RAM to the folder, so a restart reads on from them (the server gives it `SAGUARO_ENGINE_QUIT_S`, 50 s, to do so) |
 
