@@ -1,0 +1,113 @@
+// saguaro-hy4's elastic K/V arithmetic (src/hy4/hy4_elastic.hpp; no GPU): the pin step the streamed host rows grow
+// in, the byte spans a forward's rows and a spill read's slots name in the arena, and the backing regions the
+// whole-context VRAM rows take as a conversation writes.  Checked against hand-computed spans over small numbers of
+// positions and rows, and against the rules the header states (a step at a time on the host, doubling on the VRAM,
+// nothing past the reservation, nothing to do when what is backed already covers the ask).
+#include "../src/hy4/hy4_elastic.hpp"
+
+#include <cstdint>
+#include <cstdio>
+
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+namespace {
+
+int run() {
+    using namespace hy4::el;
+
+    // the step: 32768 cells unset or silly, HY4_KV_HOST_STEP's value taken, at most a 1M of them
+    CHECK(host_step_cells(0) == 32768);
+    CHECK(host_step_cells(-5) == 32768);
+    CHECK(host_step_cells(8192) == 8192);
+    CHECK(host_step_cells(40000) == 40000);          // (40000: taken as it is, below the cap)
+    CHECK(host_step_cells(1048576) == 1048576);
+    CHECK(host_step_cells(1 << 24) == 1048576);
+
+    // the granule: one step of rows, page rounded, at least a page
+    CHECK(host_granule(32768, 672) == 32768 * 672);          // (22020096: a step of 8-bit rows)
+    CHECK(host_granule(32768, 1152) == 32768 * 1152);        // (37748736: a step of F16 rows)
+    CHECK(host_granule(4, 1) == kPage);                      // (4 bytes: a page at least)
+    CHECK(host_granule(1, 100) % kPage == 0);
+
+    // the streamed host rows without spill: a prefix of the arena, [0, end x row_bytes), capped at the arena
+    const uint64_t total = 8 * 1024;   // (8 KiB: 16 rows of 512 bytes)
+    CHECK(host_store_bytes(0, 512, total) == 0);
+    CHECK(host_store_bytes(-3, 512, total) == 0);
+    CHECK(host_store_bytes(1, 512, total) == 512);
+    CHECK(host_store_bytes(16, 512, total) == total);
+    CHECK(host_store_bytes(17, 512, total) == total);        // (never past the arena)
+    CHECK(host_store_bytes(1000000, 512, total) == total);
+
+    // with spill: the newest tier's ring slots p % tier - writes of positions below end touch slots
+    // [0, min(end, tier)) and nothing further
+    CHECK(host_store_bytes_ring(0, 4, 512, total) == 0);
+    CHECK(host_store_bytes_ring(3, 4, 512, total) == 3 * 512);
+    CHECK(host_store_bytes_ring(4, 4, 512, total) == 4 * 512);
+    CHECK(host_store_bytes_ring(9, 4, 512, total) == 4 * 512);    // (the ring has wrapped: still only 4 slots)
+    CHECK(host_store_bytes_ring(1000000, 4, 512, total) == 4 * 512);
+    // a tier as large as the arena is the no-spill prefix again
+    CHECK(host_store_bytes_ring(5, 16, 512, total) == 5 * 512);
+
+    // a spill read's slots [lo, hi): the byte span to pin before the drive's rows are copied into them
+    uint64_t off = 0, len = 0;
+    CHECK(host_slot_span(4, 7, 512, total, off, len));
+    CHECK(off == 4 * 512 && len == 3 * 512);
+    CHECK(host_slot_span(0, 16, 512, total, off, len));
+    CHECK(off == 0 && len == total);
+    CHECK(!host_slot_span(7, 7, 512, total, off, len));      // (empty)
+    CHECK(!host_slot_span(7, 6, 512, total, off, len));      // (backwards)
+    CHECK(!host_slot_span(-1, 3, 512, total, off, len));
+    CHECK(!host_slot_span(4, 17, 512, total, off, len));     // (past the arena)
+    CHECK(off == 0 && len == 0);                             // (refused spans name nothing)
+
+    // the VRAM reservation: the rows' bytes rounded up to whole granules (2 MiB), so every grow maps granules
+    CHECK(vram_reserve_bytes(10 * 1024 * 1024, 2 * 1024 * 1024) == 10 * 1024 * 1024);
+    CHECK(vram_reserve_bytes(9 * 1024 * 1024 + 1, 2 * 1024 * 1024) == 10 * 1024 * 1024);
+    CHECK(vram_reserve_bytes(1, 0) == kPage);                // (no granule: a page at least)
+
+    // the VRAM backing: nothing asked backs nothing; the first grow rounds the ask to a granule and takes at least
+    // one; a grow with something backed doubles; nothing past the cap; covering needs no work
+    const uint64_t g = 2 * 1024 * 1024, cap = 128 * 1024 * 1024;   // (a 64-granule reservation)
+    CHECK(vram_backed(0, 0, cap, g) == 0);
+    CHECK(vram_backed(0, g + 1, cap, g) == 2 * g);           // (the ask, rounded up)
+    CHECK(vram_backed(0, 1, cap, g) == g);                   // (one granule at least)
+    CHECK(vram_backed(2 * g, 2 * g, cap, g) == 2 * g);       // (already backed)
+    CHECK(vram_backed(2 * g, 3 * g, cap, g) == 4 * g);       // (doubled, past the ask)
+    CHECK(vram_backed(4 * g, 5 * g, cap, g) == 8 * g);
+    CHECK(vram_backed(3 * g, 7 * g, cap, g) == 7 * g);       // (the ask past the double: the ask is taken)
+    CHECK(vram_backed(32 * g, 40 * g, cap, g) == 64 * g);    // (the cap taken whole)
+    CHECK(vram_backed(33 * g, 40 * g, cap, g) == cap);       // (the double past it)
+    // O(log): a conversation walking a 64-granule context crosses at most log2 doublings
+    int maps = 0;
+    for (uint64_t b = 0, p = 0; p < cap; p += g, ++maps) b = vram_backed(b, p + 1, cap, g);
+    CHECK(maps == 64);                                       // (positions ask one by one)
+    int grows = 0;
+    for (uint64_t b = 0, p = 0; p < cap; p += g) {
+        const uint64_t n = vram_backed(b, p + 1, cap, g);
+        if (n != b) ++grows;
+        b = n;
+    }
+    CHECK(grows == 7);                                       // (1, 2, 4, 8, 16, 32, 64 granules)
+
+    // the map call's bytes: the not-yet-backed tail of the region
+    CHECK(vram_map_bytes(0, 3 * g) == 3 * g);
+    CHECK(vram_map_bytes(3 * g, 3 * g) == 0);
+    CHECK(vram_map_bytes(5 * g, 3 * g) == 0);
+    CHECK(vram_map_bytes(3 * g, 6 * g) == 3 * g);
+
+    // the house rule at the sizes that matter: a conversation of `cells` positions pins ceil(cells / step) steps of
+    // host rows and backs the doubling regions of VRAM - a start with no conversation pins and backs nothing
+    CHECK(host_store_bytes(0, 1152, 1048576ull * 1152) == 0);
+    CHECK(vram_backed(0, 0, 1048576ull * 1152, g) == 0);
+    CHECK(host_store_bytes(32768, 1152, 1048576ull * 1152) == host_granule(32768, 1152));   // (one step)
+    CHECK(host_store_bytes(1048576, 1152, 1048576ull * 1152) == 1048576ull * 1152);         // (the whole context)
+    return 0;
+}
+
+}  // namespace
+
+int main() {
+    const int rc = run();
+    std::printf("hy4_elastic_test: %s\n", rc ? "FAILED" : "ok");
+    return rc;
+}
