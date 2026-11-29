@@ -70,7 +70,8 @@ in `serve/server.py`, as the plan allows). Matched against `ref/mockup.html` rul
 - **The card**: the RAM cell's GB reads the tier's CURRENT size (STAT `ram_gb`) against the FULL size its
   INFO line claimed (`engine.ram_gb`) when they differ - `71.2 / 96.0 GB` - and when the sum of the
   engine's "the expert RAM tier gave X GiB back (%.2f asked)" lines is above zero the tooltip says
-  "Full size 96.0 GB at the start; 4.25 GiB given back to keep RAM free."
+  "Full size 96.0 GiB at the start; 4.25 GiB given back to keep RAM free." (both figures are binary, so the
+  sentence keeps one spelling - GiB, as this ADDENDUM and the engine's log line spell it).
 - **The server**: `ExpertRamGaveback` reads the engine's log incrementally from where its current start
   began (`log_path`/`log_start`, whole lines only, each line once, the newest MiB when the log grows
   faster than the Monitor polls - the same tail the QFN driver uses for its conversation-cache lines,

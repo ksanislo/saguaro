@@ -2076,6 +2076,44 @@ console.log(JSON.stringify({
                                                                         #  the page keeps quiet about it)
         self.assertEqual(got["offBanners"], [False, False])             # (nothing on Banners either)
 
+    def test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit(self):
+        # round-2 finding 4: the e-ram tooltip had spelled the same binary figure GB and GiB in one sentence;
+        # it now says GiB throughout, as the engine's give-back line and ADDENDUM 6 spell it (and it names the
+        # sum whenever it is above zero - round-1 finding 4 - even where the cell shows a plain GB).
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const now = Date.now() / 1000;
+const tips = {};
+for (const [k, [ram, gave]] of Object.entries({shrunk: [71.2, 4.25], extended: [96.0, 4.25], none: [71.7, 0]})) {
+  st.S.conn = "ok";
+  st.S.metrics = {engine: {engine_kind: "qfn", ram_gb: 96.0}, tiers: {now: {time: now, vram_used: 16677, ram_used: 7899, ram_gb: ram}, history: {}, ram_gaveback_gb: gave},
+                  live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+                  totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                           prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+                  loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
+  const cap = () => { tips[k] = renderAll(mo.MonitorPage()); return null; };   // (Tiers is not exported: the card via the page)
+  render(html`<${cap}/>`, el);
+}
+const tip = (s) => (s.match(/<div class="lcell" title="([^"]*)"><span class="lbl"><i class="sw e-ram">/) || ["", ""])[1];
+console.log(JSON.stringify({shrunk: tip(tips.shrunk), extended: tip(tips.extended), none: tip(tips.none)}));""")
+        self.assertIn("Full size 96.0 GiB at the start; 4.25 GiB given back to keep RAM free", got["shrunk"])
+        self.assertIn("4.25 GiB given back", got["extended"])           # (the sum is named even without "current / full")
+        self.assertNotIn("Full size", got["extended"])                  # (but the contrast only while the cell shows it)
+        self.assertNotIn("given back", got["none"])                     # (and only when there is one to name)
+        for v in (got["shrunk"], got["extended"], got["none"]):
+            self.assertNotIn("GB", v)                                   # (the sentence's own unit, not both spellings)
+
     def test_tier_advice_never_prints_without_the_experts_card(self):
         # review finding 6: an Inkling 2 STAT carrying only the drafts' figures renders no Experts card at all
         # (no vram_used, no ram_used), yet Banners printed its tier advice anyway. Banners now gates tierAdvice

@@ -517,8 +517,9 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
                : ramGb == null ? null : fmt(ramGb, 1);
   // the RAM cell's tooltip: the full size it shows "current / full" against, and what the engine gave back - the
   // latter named whenever the log said so, not only while the cell still shows "current / full" (a tier re-
-  // extended to its full size keeps its history), at the two decimals /metrics rounds the sum to
-  const ramTips = [(ramDim != null && ramDim.includes("/")) ? `Full size ${fmt(ramFull, 1)} GB at the start` : "",
+  // extended to its full size keeps its history), at the two decimals /metrics rounds the sum to, and in one
+  // unit throughout: GiB, as the engine's give-back line and ADDENDUM 6 spell it (both figures are binary)
+  const ramTips = [(ramDim != null && ramDim.includes("/")) ? `Full size ${fmt(ramFull, 1)} GiB at the start` : "",
                    gave > 0 ? `${fmt(gave, 2)} GiB given back to keep RAM free` : ""].filter(Boolean);
   const cells = [
     {k: "e-vram", label: helper ? "Primary VRAM" : "VRAM", n: vu, gb: vramGb == null ? null : fmt(vramGb, 1),
