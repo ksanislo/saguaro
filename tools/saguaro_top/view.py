@@ -21,7 +21,7 @@ line; the minimum 80x24 layout still shows header, Throughput, Now and GPUs.
 from __future__ import annotations
 
 from . import graphs
-from .render import Renderer, visible_width
+from .render import ANSI_RE, Renderer, visible_width
 
 PRIO = {"high": ("H", "accent"), "normal": ("N", "ink_soft"), "low": ("L", "ink_muted")}
 
@@ -114,13 +114,36 @@ def _lbl(rend: Renderer, s: str) -> str:
     return rend.text(s, "ink_muted")
 
 
-def _cut(s: str, n: int, uni: bool) -> str:
-    """Plain text to at most n cells, with an ellipsis when it was cut."""
-    if len(s) <= n:
+def _cut(rend: Renderer, s: str, n: int, uni: bool) -> str:
+    """At most n visible cells, with an ellipsis when it was cut: ANSI escapes never count
+    towards the width, and a cut that lands inside a styled run keeps the ellipsis in that
+    style and closes it with the renderer's reset (never a half-written escape)."""
+    if visible_width(s) <= n:
         return s
     if n <= 1:
-        return s[:max(n, 0)]
-    return s[: n - 1] + ("\u2026" if uni else ">")
+        return ("\u2026" if uni else ">") if n == 1 else ""
+    out: list[str] = []
+    styled = False
+    vis = 0
+    i = 0
+    while i < len(s):
+        m = ANSI_RE.match(s, i)
+        if m:
+            seq = m.group()
+            if seq.endswith("m"):
+                styled = seq not in ("\x1b[0m", "\x1b[m")
+            out.append(seq)
+            i = m.end()
+            continue
+        if vis == n - 1:
+            break
+        out.append(s[i])
+        vis += 1
+        i += 1
+    out.append("\u2026" if uni else ">")
+    if styled:
+        out.append(rend.reset)
+    return "".join(out)
 
 
 def _seg_bar(items, total, width: int, rend: Renderer, graph: str) -> str:
@@ -205,12 +228,12 @@ def _sec_head(rend, m, health, width, gone, error) -> list[str]:
     room = width - 17 - 1                                   # the pill is a fixed 17 cells
     title, rest = "saguaro-top", f" Saguaro {sv}"
     if len(title) + len(rest) > room:
-        rest = _cut(rest, max(room - len(title) - 1, 0), True)
+        rest = _cut(rend, rest, max(room - len(title) - 1, 0), True)
     left = _txt(rend, title, "accent", True) + _lbl(rend, rest)
     gap = max(width - len(title) - len(rest) - 17, 1)
     line1 = left + " " * gap + pill
     model_line = " \u00b7 ".join(p for p in (model, quant, parts, pcie) if p and p != "-")
-    return [line1, _lbl(rend, _cut(model_line, width, True))]
+    return [line1, _lbl(rend, _cut(rend, model_line, width, True))]
 
 
 def _sec_throughput(rend, m, graph, width, uni) -> list[str]:
@@ -228,13 +251,15 @@ def _sec_throughput(rend, m, graph, width, uni) -> list[str]:
     peak_p = (totals.get("peak_prefill_engine") or {}).get("tok_s")
     chats_n = live.get("writing") or live.get("active") or 0
     lines = [
-        _lbl(rend, _cut(f"DECODE \u00b7 TOK/S".ljust(half) + "PREFILL \u00b7 TOK/S", width, uni)),
-        " " + _txt(rend, _cut(num(dec, 1), half - 1, uni).ljust(half - 1), "accent", True)
-        + _txt(rend, _cut(num(pf, 1), 11, uni).ljust(11), "info", True),
-        _lbl(rend, _cut(f"{chats_n:>2} chats \u00b7 peak {compact(peak_d):>5} \u00b7 all chats "
-                        f"{_rate(hard.get('tok_s_mean')):>6}".ljust(half)
-                        + f"last {_rate(live.get('prefill_tok_s_mean')):>6} \u00b7 peak "
-                          f"{compact(peak_p):>5}", width, uni)),
+        _lbl(rend, _cut(rend, f"DECODE \u00b7 TOK/S".ljust(half) + "PREFILL \u00b7 TOK/S",
+                        width, uni)),
+        " " + _txt(rend, _cut(rend, num(dec, 1), half - 1, uni).ljust(half - 1), "accent", True)
+        + _txt(rend, _cut(rend, num(pf, 1), 11, uni).ljust(11), "info", True),
+        _lbl(rend, _cut(rend, f"{chats_n:>2} chats \u00b7 peak {compact(peak_d):>5} \u00b7 "
+                              f"all chats "
+                              f"{_rate(hard.get('tok_s_mean')):>6}".ljust(half)
+                              + f"last {_rate(live.get('prefill_tok_s_mean')):>6} \u00b7 peak "
+                                f"{compact(peak_p):>5}", width, uni)),
     ]
     drafter = (eng.get("drafting") or "mtp").upper()
     kpi = (f" {_lbl(rend, 'Time/token')} {num(now.get('ms_tok'), 1):>6}"
@@ -247,7 +272,7 @@ def _sec_throughput(rend, m, graph, width, uni) -> list[str]:
     chart_p = graphs.spark(hist.get("prefill_tok_s") or [], cols, graph)
     return lines + [" " + _txt(rend, chart_d, "accent"),
                     " " + _txt(rend, chart_p, "info"),
-                    _cut(kpi, width, True)]
+                    _cut(rend, kpi, width, True)]
 
 
 def _state_badge(rend: Renderer, word: str) -> str:
@@ -264,7 +289,7 @@ def _sec_now(rend, m, graph, width, cap, uni) -> list[str]:
     nq = live.get("queued") or 0
     counters = (f" {_lbl(rend, 'NOW')}   {_lbl(rend, 'Writing')} {nw:>2}"
                 f"  {_lbl(rend, 'Reading')} {nr:>2}  {_lbl(rend, 'Queued')} {nq:>2}")
-    lines = [_cut(counters, width, True)]
+    lines = [_cut(rend, counters, width, True)]
     shown = chats[:cap] if cap < len(chats) else chats
     for c in shown:
         word = "paused" if c.get("paused_for_priority") else (c.get("state") or "idle")
@@ -279,21 +304,21 @@ def _sec_now(rend, m, graph, width, cap, uni) -> list[str]:
         fixed = 1 + 8 + 1 + 1 + 1 + 5 + 1 + 6 + 1 + 10 + 1 + 5 + 1 + 5 + 1 + 7 + 1
         vw = max(width - fixed, 4)
         row = (f" {_state_badge(rend, word)} {rend.text(pr[0], pr[1])}"
-               f" #{_cut(str(conv) if conv is not None else '-', 4, uni):<4} "
-               + _cut(words, vw, uni).ljust(vw) + " "
+         f" #{_cut(rend, str(conv) if conv is not None else '-', 4, uni):<4} "
+         + _cut(rend, words, vw, uni).ljust(vw) + " "
                + _txt(rend, _rate(speed).rjust(6), bar_role) + " "
                + graphs.bar(done, 0, whole or 0, 10, graph) + " "
-               + f"{_cut(compact(done), 5, uni):>5}/{_cut(compact(whole), 5, uni):<5}"
-               f" {_cut(clock(c.get('elapsed_s')), 7, uni):>7}")
+               + f"{_cut(rend, compact(done), 5, uni):>5}/{_cut(rend, compact(whole), 5, uni):<5}"
+               f" {_cut(rend, clock(c.get('elapsed_s')), 7, uni):>7}")
         lines.append(row)
     if len(chats) > cap:
         lines.append(_lbl(rend, f"  +{len(chats) - cap} more"))
     elif not chats:
         last = (live.get("ended") or [{}])[0]
-        lines.append(_lbl(rend, _cut(f"  Nothing running \u00b7 last answer "
-                                     f"{compact(last.get('generated'))} tok \u00b7 "
-                                     f"{_rate(last.get('tok_s'))} tok/s \u00b7 "
-                                     f"{clock(last.get('elapsed_s'))}", width, uni)))
+        lines.append(_lbl(rend, _cut(rend, f"  Nothing running \u00b7 last answer "
+                                           f"{compact(last.get('generated'))} tok \u00b7 "
+                                           f"{_rate(last.get('tok_s'))} tok/s \u00b7 "
+                                           f"{clock(last.get('elapsed_s'))}", width, uni)))
     return lines
 
 
@@ -314,15 +339,16 @@ def _conv_row(rend, c, vw, uni) -> str:
     cache = "-" if (v is None and r is None) else f"{gb(v or 0)}+{gb(r or 0)}"
     role = {"writing": "accent", "thinking": "accent", "reading": "info",
             "paused": "warn"}.get(word, "ink_muted")
+    turns_s = str(c.get("turns")) if c.get("turns") is not None else "-"
     return (f" {_txt(rend, f'{word:<8}', role)} {prio} "
-            f"#{_cut(str(c.get('id', '-')), 4, uni):<4} "
-            + _cut(c.get("words") or "", vw, uni).ljust(vw) + " "
-            + f"{_cut(str(c.get('turns') if c.get('turns') is not None else '-'), 5, uni):>5}"
-            + f" {_cut(compact(c.get('context_used')), 6, uni):>6}"
-            + f" {_cut(cache, 9, uni):>9}"
-            + f" {_cut(compact(out), 5, uni):>5}"
+            f"#{_cut(rend, str(c.get('id', '-')), 4, uni):<4} "
+            + _cut(rend, c.get("words") or "", vw, uni).ljust(vw) + " "
+            + f"{_cut(rend, turns_s, 5, uni):>5}"
+            + f" {_cut(rend, compact(c.get('context_used')), 6, uni):>6}"
+            + f" {_cut(rend, cache, 9, uni):>9}"
+            + f" {_cut(rend, compact(out), 5, uni):>5}"
             + f" {_txt(rend, _rate(speed).rjust(6), role if active else 'ink_muted')}"
-            + f" {_cut(time_s, 6, uni):>6}")
+            + f" {_cut(rend, time_s, 6, uni):>6}")
 
 
 def _sec_convs(rend, m, width, uni) -> list[str]:
@@ -332,9 +358,9 @@ def _sec_convs(rend, m, width, uni) -> list[str]:
                   key=lambda c: c.get("idle_s") if c.get("idle_s") is not None else 1e18)
     rows = act + idle
     vw = max(width - 61, 4)
-    head = _lbl(rend, _cut(f" {'STATE':<8} {'P'} {'#ID':<5} {'CONVERSATION':<{vw}}"
-                           f" {'TURNS':>5} {'CTX':>6} {'CACHE':>9} {'OUT':>5} {'TOK/S':>6}"
-                           f" {'TIME':>6}", width, uni))
+    head = _lbl(rend, _cut(rend, f" {'STATE':<8} {'P'} {'#ID':<5} {'CONVERSATION':<{vw}}"
+                                 f" {'TURNS':>5} {'CTX':>6} {'CACHE':>9} {'OUT':>5} {'TOK/S':>6}"
+                                 f" {'TIME':>6}", width, uni))
     out = [head]
     for c in rows[:MAX_CONV_ROWS]:
         out.append(_conv_row(rend, c, vw, uni))
@@ -353,9 +379,9 @@ def _sec_gpus(rend, m, graph, width, cap, uni) -> list[str]:
     layers_by_dev = {g.get("dev") or g.get("index"): g.get("layers") or []
                      for g in m.get("gpu_map") or []}
     deg = "\u00b0C" if uni else "C"
-    head = _lbl(rend, _cut(f" GPU   {'LAYERS':<6} {'MEMORY':<16} {'USED GB':>9}"
-                           f" {'LOAD':>4} {'POWER W':>8} {'TEMP':>6} {'PCIe MB/s':>9}",
-                           width, uni))
+    head = _lbl(rend, _cut(rend, f" GPU   {'LAYERS':<6} {'MEMORY':<16} {'USED GB':>9}"
+                                 f" {'LOAD':>4} {'POWER W':>8} {'TEMP':>6} {'PCIe MB/s':>9}",
+                                 width, uni))
     lines = [head] if gpus else []
     shown = gpus[:cap] if cap < len(gpus) else gpus
     for gpu in shown:
@@ -370,10 +396,10 @@ def _sec_gpus(rend, m, graph, width, cap, uni) -> list[str]:
         temp_s = "-" if temp is None else f"{temp}{deg}"
         temp_role = "danger" if (temp is not None and temp >= 80) else "ink"
         lines.append(
-            f" {_txt(rend, f'GPU {i:<2}', 'ink_soft')} {_cut(lay_s, 6, uni):<6}"
+            f" {_txt(rend, f'GPU {i:<2}', 'ink_soft')} {_cut(rend, lay_s, 6, uni):<6}"
             + " " + _seg_bar([(parts.get(k), role) for k, role in GPU_PARTS], tot, bar_w,
                              rend, graph)
-            + f" {_cut(gb(mu), 4, uni):>4}/{_cut(gb(tot), 4, uni):<4}"
+            + f" {_cut(rend, gb(mu), 4, uni):>4}/{_cut(rend, gb(tot), 4, uni):<4}"
             + f" {('-' if util is None else f'{util:>3}%'):>4}"
             + f" {num(pw, 1):>4}/{num(lim, 0):<3}"
             + f" {_txt(rend, f'{temp_s:>6}', temp_role)}"
@@ -432,7 +458,7 @@ def _sec_memory(rend, m, graph, width, uni) -> list[str]:
                 + _seg_bar([(vram_t, "gm_pool"), (ram_t, "info"),
                             (parked.get("tokens"), "warn")], cap or None, bw2, rend, graph)
                 + tail)
-    return [_cut(experts_line, width, uni), _cut(ctx_line, width, uni)]
+    return [_cut(rend, experts_line, width, uni), _cut(rend, ctx_line, width, uni)]
 
 
 def _sec_system(rend, m, width, uni) -> list[str]:
@@ -441,7 +467,7 @@ def _sec_system(rend, m, width, uni) -> list[str]:
             f" CPU {num(hard.get('cpu'), 0):>3}%"
             f" \u00b7 RAM {gb(hard.get('ram_used')):>5}/{gb(hard.get('ram_total'), 1):>6} GB"
             f" \u00b7 disk r {_m5(hard.get('disk_read_mb')):>5} w {_m5(hard.get('disk_write_mb')):>5} MB/s")
-    return [_cut(line, width, uni)]
+    return [_cut(rend, line, width, uni)]
 
 
 # ---- the frame -----------------------------------------------------------------------------------
