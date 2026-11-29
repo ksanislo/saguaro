@@ -1,5 +1,5 @@
-"""tools/test_ling_fit.py - Unit tests for the unified Ling-3.2-air planner (tools/ling_fit.py)
-and its parity with serve/models.py.
+"""tools/test_ling_fit.py - Unit tests for the unified Ling-3.2-air planner (tools/ling_fit.py).
+The serve/models.py parity test is set aside to U84b with the Models-page ling entry it tests.
 """
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 import ling_fit as LINGF  # noqa: E402
-from serve import models  # noqa: E402
 
 
 class TestLingFit(unittest.TestCase):
@@ -92,24 +91,6 @@ class TestLingFit(unittest.TestCase):
         self.assertIn("AVX2", LINGF.unsupported("hip", False, [apu], 187, False))
         # (no NVIDIA rule reaches an AMD card: it has no compute capability)
         self.assertIsNone(LINGF.unsupported("hip", False, [dict(card, cc=11)], 64, True))
-
-    def test_models_py_uses_same_planner_and_defaults(self):
-        cfg = {
-            "exe": str(ROOT / "build" / "maya-ling"),
-            "backend": "cuda",
-            "gpu": [0],
-            "args": ["--serve", "--gguf", "/tmp/Ling-3.2-air.gguf", "--max-context", "32768"],
-            "installer": {"family": "ling", "quant": "local"},
-        }
-        shown = models.shown_settings(cfg)
-        self.assertEqual(shown["kv"], "f16")
-        self.assertEqual(shown["parallel"], 1)
-        with self.assertRaises(ValueError) as ctx:
-            models.apply(cfg, {"parallel": 2})
-        self.assertIn("one request at a time", str(ctx.exception))
-        applied = models.apply(cfg, {"parallel": 1, "kv": "q8"})
-        self.assertIn("--kv", applied["args"])
-        self.assertEqual(applied["args"][applied["args"].index("--kv") + 1], "q8")
 
 
 if __name__ == "__main__":

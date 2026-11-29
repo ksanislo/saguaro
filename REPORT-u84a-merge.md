@@ -107,6 +107,13 @@ Set aside with the U84b/U84c wiring they test (not Inkling, same list for comple
 `tools/test_setup_ling.py` (`0962546bb`, re-taken in U84b) and `tools/test_win_cpu_guard.py`
 (`f8639370a`); upstream's two CI steps compiling `tests/glm_dsa/*` are dropped here for good - the
 glm-dsa tree is M1's path-drop and its tests came in with it.
+The ling hunks that rode in whole files otherwise taken from upstream go to U84b the same way (they
+reference the `maya_quants` QUANTS/SHOWN ling family, `serve.models`' Models-page entry and
+`saguaro.LING_EXE`, none of which is here): the three `ling-3.2-air-maya-*` IDS and their loops in
+`tools/test_maya_quants.py` (file restored to dev), the `maya-ling` refresh block in
+`tools/test_maya_refresh_targets.py` (file restored to dev), and the `serve.models` parity test in
+`tools/test_ling_fit.py` (that test and its import removed; the planner tests stay - `ling_fit.py`
+is here).
 
 ## Half-ported upstream files no build names (a trap if U84b/U84c wire them)
 
