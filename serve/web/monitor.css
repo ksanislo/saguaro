@@ -347,4 +347,10 @@ table.t { width: 100%; table-layout: fixed; border-collapse: collapse; font-size
   .grow > :nth-child(4), .grow > :nth-child(5) { display: none; }
   .grow--tot { grid-template-rows: auto; }
   .grow--tot .gbar { display: none; }
+  /* the two cards' legend grids on a phone (PROPOSAL "Phone"): the Context legend folds to 2x2, the Experts
+     three stay three, the mini tiles keep their three (tighter); four of them (DeepSeek) go to two */
+  .lgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lgrid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mtiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .mtiles--4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
