@@ -62,6 +62,7 @@
 #include "mm3_sample.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -1999,6 +2000,8 @@ int usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     // cuBLAS gives the same bits run after run only with its workspace pinned (its notes on reproducibility): before
     // any handle; a setting the caller made stays
     if (std::getenv("CUBLAS_WORKSPACE_CONFIG") == nullptr) {
