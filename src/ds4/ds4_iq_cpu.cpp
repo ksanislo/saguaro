@@ -39,8 +39,10 @@
 #endif
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_AVX2 __attribute__((target("avx2,fma")))
+#define IQ_AVX1 __attribute__((target("avx,sse4.1,ssse3")))
 #else
 #define IQ_AVX2
+#define IQ_AVX1
 #endif
 
 namespace maya::ds4::gguf {
@@ -67,7 +69,8 @@ kc::NativeFmt native(const IqCpu& f) {   // (the fields the rows read; no lookup
 }
 
 // ---- what this CPU runs: AVX2 + FMA (the OS saving the YMM state), and AVX-512 F / BW + VBMI with BMI2 (the ZMM state);
-// x512: AVX-512 F / BW / VL / DQ with BMI2 (no VBMI: Skylake-SP Xeons too), pop512: and VPOPCNTDQ
+// x512: AVX-512 F / BW / VL / DQ with BMI2 (no VBMI: Skylake-SP Xeons too), pop512: and VPOPCNTDQ; avx1: AVX with
+// SSSE3 and SSE4.1 and the YMM state, without AVX2 / FMA (Sandy / Ivy Bridge: iq_rows_avx1)
 struct IqCpuIsa {
     bool avx2 = false, w512 = false, bmi2 = false, x512 = false, pop512 = false;
     bool avx1 = false;   // AVX (the OS saving the YMM state) without AVX2 + FMA: the AVX1 rows (iq_avx1_kern.inc)
@@ -253,6 +256,22 @@ bool g_gather18 = false, g_gather21 = false;   // the IQ3_XXS / IQ3_S grids by v
 // (vpmaddubsw takes u8 x s8), the same integers as ggml's |grid| x signed q8
 alignas(64) uint64_t g_ct2x[256 * 128];
 bool g_ct16 = false;   // (own(): if faster here)
+// the AVX1 rows' constants as table loads (Ivy Bridge issues its vector shuffles on one port only; a broadcast is a
+// vmovd and two of them, a sign expansion a broadcast and a pshufb): a scale's 8 int16 lanes 2 s + 1, and an explicit
+// 8-bit sign mask's 8 bytes of -1 / +1 (IQ2_S, IQ3_S).  The rows' integer products and sums are unchanged, so are the
+// bits.  One thread on a Xeon E5-2697 v2, ns a row and token at 1 / 2 / 4 tokens: IQ2_S -10% / -9% / -8%, IQ3_S
+// -3% / -5% / -3%, IQ2_XXS and IQ3_XXS -1% to -3%
+alignas(16) int16_t g_c16[16][8];
+alignas(64) uint64_t g_sg8[256];
+void build_avx1_tabs() {
+    for (int c = 0; c < 16; ++c)
+        for (int j = 0; j < 8; ++j) g_c16[c][j] = (int16_t) (2 * c + 1);
+    for (int m = 0; m < 256; ++m) {
+        uint64_t v = 0;
+        for (int j = 0; j < 8; ++j) v |= (uint64_t) (((m >> j) & 1) ? 0xFFu : 0x01u) << (8 * j);
+        g_sg8[m] = v;
+    }
+}
 void build_ct2x() {
     for (int g = 0; g < 256; ++g)
         for (int i = 0; i < 128; ++i) {
@@ -740,6 +759,15 @@ void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int n
                 continue;
             }
         }
+        if (!isa().avx2) {   // (AVX without AVX2: own() takes these rows only on such a CPU)
+            switch (c) {
+                case 1: iq_rows_avx1<TY, 1>(w, rb, nb, y, o, r0, r1); break;
+                case 2: iq_rows_avx1<TY, 2>(w, rb, nb, y, o, r0, r1); break;
+                case 3: iq_rows_avx1<TY, 3>(w, rb, nb, y, o, r0, r1); break;
+                default: iq_rows_avx1<TY, 4>(w, rb, nb, y, o, r0, r1); break;
+            }
+            continue;
+        }
         switch (c) {
             case 1: iq_rows_avx2<TY, 1>(w, rb, nb, y, o, r0, r1); break;
             case 2: iq_rows_avx2<TY, 2>(w, rb, nb, y, o, r0, r1); break;
@@ -1084,6 +1112,39 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst) {
     kc::native_quant_act(n, x, dst);
 }
 
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: a negative limit = the post-SiLU clamp; no other engine builds this)
+// native_gu_rows_split has no post-SiLU clamp (and the shared kernel file stays as every other engine has it), so the
+// gate rows and the up rows are taken as plain dot products - native_down_rows_split on a copy of the format whose
+// "down" type, row bytes and length are the gate/up ones: the same exact rows (or ggml-cpu's dot) the split gate/up
+// reads - and the clamped epilogue runs here on the same values.
+static void gu_rows_post_clamp(const kc::NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                        float* const* ff, int r0, int r1, float limit) {
+    if (r1 <= r0) return;
+    kc::NativeFmt d = f;
+    d.d_type = f.gu_type;
+    d.d_row = f.gu_row;
+    d.n_ff = f.n_embd;
+    const int nr = r1 - r0;
+    thread_local std::vector<float> buf;
+    thread_local std::vector<float*> go, uo;
+    buf.resize((size_t) 2 * nt * nr);
+    go.resize((size_t) nt);
+    uo.resize((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        go[(size_t) t] = buf.data() + (size_t) t * nr;
+        uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
+    }
+    kc::native_down_rows_split(d, gate + (size_t) r0 * f.gu_row, act, nt, go.data(), 0, nr);
+    kc::native_down_rows_split(d, up + (size_t) r0 * f.gu_row, act, nt, uo.data(), 0, nr);
+    const float L = -limit;
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < nr; ++r) {
+            const float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+            ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+        }
+}
+#endif
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
     if (r1 > r0 && own_nt(f.tg, nt)) {   // (native_gu_rows_split's epilogue, on the same values)
@@ -1102,6 +1163,13 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < nr; ++r) {
                 float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
+                if (limit < 0.0f) {
+                    const float L = -limit;
+                    ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+                    continue;
+                }
+#endif
                 if (limit > 0.0f) {
                     g = std::fmin(g, limit);
                     u = std::fmin(std::fmax(u, -limit), limit);
@@ -1110,6 +1178,12 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             }
         return;
     }
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only)
+    if (limit < 0.0f) {
+        gu_rows_post_clamp(native(f), gate, up, act, nt, ff, r0, r1, limit);
+        return;
+    }
+#endif
     kc::native_gu_rows_split(native(f), gate, up, act, nt, ff, r0, r1,
                              limit > 0.0f ? limit : std::numeric_limits<float>::infinity());
 }
