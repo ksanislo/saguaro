@@ -119,3 +119,96 @@ committed chunk counts rise, and the give-back lines now ending in their `free X
 fails after the tier is at its floor, the NOTE says so in those words. The demotion is one-way until the
 model reloads (b4 as scoped) - a long session of growth reads keeps the demoted share; decode tokens of later
 requests pay the bus only when they route to demoted experts.
+
+---
+
+# FIX-REPORT - P125u merge review 11-29 (FIX-FIRST) - kv_take's race, the floor slide, the parity nits
+
+The review (`REVIEW-RESULT.md`, local, no GPU, diff `d210adc7..10d7cdebd`): FIX-FIRST - one CRITICAL and one
+MEDIUM in `kv_take`, three nits. Every finding below to its own commit; nothing else touched. No GPU (none on
+this box), no server; `serve/qfn_engine.py` and `engines/qfn/` appear nowhere in the diff - no Python changed,
+so `extract_qfn_engine.py` had nothing to regenerate.
+
+## CRITICAL 1 -> fixed (`4a4f4ad80`): the unmap waits for the copies kv_take itself queued
+
+`kv_take` queued the survivors' compaction D2D copies on `g_s` (their sources: the slots at or above the keep
+line) and unmapped exactly that tail in the same iteration - the opening all-streams sync covered only work
+that predated `kv_take`, and the `g_s` wait sat after every pool. A queued copy running after
+`cuMemUnmap` / `hipMemUnmap` reads unmapped VA: engine fault or corrupted survivor experts - the manager's
+no-unmap-while-reading rule, the 1.2.4-pre trim crash's class. Fix: `CU(cudaStreamSynchronize(g_s))` per pool,
+between the compaction and that pool's `shrink` - mm3's `ctx_take` shape (it waits `d.s` at
+`mm3_model.cu:630` before its shrink loop; ik2 had copied everything but that line). The final `g_s` wait
+stays as belt and braces. It fires on the card row's own bar (victims are coldest-first, so survivors
+routinely sit above `n1` and get moved) - the next card row is the witness that it never faults.
+
+## MEDIUM 2 -> fixed (`990b112e2`): the floor is the load-time quarter; progress means bytes back
+
+Two slides, one walk: (a) `keep_floor` was `P.n_slots / 4` re-read per pass while `n_slots` steps down to
+`n1` - every pass honest inside its own shrinking floor, the call as a whole not: a need past ~3/4 of a pool
+demoted geometrically toward zero, one-way, no reload path, past the documented quarter. (b) On a refused
+unmap `freed += before - mapped` added 0 but `progress = true` held - the loop re-entered, demoted another
+3/4 of what was left while zero VRAM returned, until the final error claimed "every pool is at its floor",
+which was not what happened. Fix: `Pool::n_load` (the slot count at the load, set on both init paths) is the
+floor's base; `progress = got > 0` where `got = before - P.resv.mapped`; a refusal stops the walk (break +
+the `while` refuses to re-enter once one happened); and `freed == 0` now says which stopped it - the driver
+refused the give-back, or the floor did. The request-top NOTE in `kv_grow` dropped its fixed "at its keep
+floor" clause for the same reason: the err string carries the real reason now. The card script's greps
+("kv: gave back" / "expert tier gave way") are untouched.
+
+## NIT 1 -> fixed (`c40a3a970`): g_kv_taken_experts gets its print
+
+`4ab4bb71a` added the counter "for the stats" and never printed it. The KVVRAM map line carries an
+`experts_demoted=%d` field (the b4 counter beside the a4 chunk map, where the plan wanted its stats line),
+and the "the expert tier gave way" log line closes with the running since-the-load total - the pre-READY
+drafting trials can already have demoted experts by READY, and every later take reports its own.
+
+## NIT 2 -> fixed (`8e2e299ed`): the take's NOTE rides a caller flag, as give_back's
+
+The take printed its NOTE to stdout unconditionally - serve and CLI/measure alike - while `kv_give_back`
+gates its NOTE on the caller's flag. `kv_take` takes `note` (default false), `kv_grow` forwards its own
+`note` to both takes, and `decode_greedy` passes a `kv_note` through to the trial's commit; the serve-side
+grows (kept-conversation rows, the drafting trial, the request-top commit) pass `serve_maya`, the CLI /
+measure grows keep the default. The stderr log line stays the always-on witness; the @-reader and the OFF
+path see exactly what they saw before.
+
+## NIT 3 -> fixed (`22c8cf7e8`): the CUDA branch takes the HIP branch's half-pairings
+
+`granule_rounding`'s CUDA branch lacked the HIP branch's `rec >= g && power-of-two` sanity check (and now
+starts from `granule()`, so it carries the VMM-support gate too), and `Range::open` still called
+`reserve(cap, 0, ...)` unaligned while the chunk bytes round coarser - 076260270's recommended-alignment
+pairing stopped at HIP. Both now match the HIP branch: recommended when usable, cap rounded to the same
+alignment, reservation asked to keep it. On NVIDIA drivers recommended is a multiple of minimum (usually
+equal), so a working driver sees the shape it saw before - parity taken, as the review's note asked.
+
+## INFO 1 -> the one line of awareness taken (`5766ea3da`)
+
+`init_packed`'s one-slot packs can never give way (`take_plan`'s floor is never below one) - said now where
+it happens, at `plan.slots.empty()` in the walk. Graceful as the review judged it.
+
+## INFO 2, INFO 3 -> not changed, as reviewed
+
+* The give-back's max-across-buffers refusal count: conservative by design (one refused buffer keeps the
+  shared count up although siblings returned; self-heals on the next commit remap). Left as stated.
+* The kv_grow rollback unmaps stay fire-and-forget - accepted by the last round ("that path is already
+  dying"), and the next commit's `mapped >= bytes` short-circuit absorbs a refused rollback. Left.
+
+## Verification (plan's named test, one module at a time; no GPU)
+
+* `g++ -std=c++17 -Wall -O1 -o scratch/ik2_plan_test_fix4 tests/ik2_plan_test.cpp && ./scratch/ik2_plan_test_fix4`
+  -> `ik2_plan_test: ok`, exit 0 (the a4 high-water / free-list and b4 arithmetic cases; unchanged here -
+  `take_plan`'s floor is a parameter, its walk untouched).
+* Fresh `scratch/build-ik2-elastic-3g` (CUDA 13.1.115, `sm_75`, Release),
+  `cmake --build ... --target saguaro-ik2` -> clean, exit 0, only the three pre-existing warnings
+  (`kFaRawQ4`, `Shards::num`, `g_apu`); recompiled once more after the last comment-only commit, clean.
+* Both HIP branches of `ik2_vmm.hpp` syntax-checked against the stub (`scratch/tx/stub`, MAYA_USE_HIP with
+  and without `SAGUARO_IK2_HIP_VMM`), with `open` / `commit` / `shrink(bytes, &code)` / the default-arg
+  rollback call / `granule_rounding` / `close` instantiated -> both clean.
+* No GPU, no server, no generated file touched; the card probe script untouched.
+
+## For the next card row
+
+The 60K read should answer as before, and the take's NOTE now arrives only through the maya protocol's
+Monitor. The CRITICAL 1 sync is one the card row can prove negatively: no faults, no corrupted answers on
+262144 while survivors above the keep line move (the row's shape - coldest victims - guarantees they do).
+If a driver ever refuses a pool's tail, the row now sees the refusal printed, the walk stopped at the first
+one, and the grow's error naming the refusal instead of the floor.
