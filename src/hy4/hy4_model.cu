@@ -2482,47 +2482,47 @@ struct Model::Impl {
                 for (double& f : free_b) f -= pb;
                 const KvPick sp = do_pick();
                 bool ram_ok = sp.fits;
-                    if (sp.fits) {
-                        const bool was = kv_q8;
-                        kv_q8 = sp.q8;
-                        const double host = kv_host_bytes();
-                        double left = 0;
-                        // (G4) the pin is elastic (G3): what the load needs is ONE STEP of rows, not the context's -
-                        // a conversation pins a granule as it writes and a deeper one can end with the pin's error.
-                        // The whole figure still decides --kv-spill (the tier keeps the RAM's ceiling honest).
-                        ram_ok = kv_ram_holds(kv_host_step_bytes(), left);
-                        const bool whole = kv_ram_holds(host, left);
-                        // (--kv-spill auto: the RAM short of the context's rows - the newest positions' in RAM, the
-                        //  others on the drive; VRAM: a position's slot number a layer)
-                        if (!whole && o.kv_spill != 0 && sp_plan(left, 1)) {
-                            const double hb = (double) sp_nreg * ((double) o.max_ctx + (double) sp_res) * 4;
-                            for (double& f : free_b) f -= hb;
-                            if (do_pick().fits) {
-                                ram_ok = true;
-                                sp_tried = true;
-                            } else {
-                                for (double& f : free_b) f += hb;
-                                sp_res = 0;
-                            }
-                        }
-                        kv_q8 = was;
-                        if (!ram_ok) {
-                            char nb[320];
-                            std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: one step of the rows pins %.1f GB "
-                                          "of RAM at once and %.1f GB are available beside the system's headroom "
-                                          "(a smaller HY4_KV_HOST_STEP, more RAM, or --kv-spill)",
-                                          kv_host_step_bytes() / 1e9, left / 1e9);
-                            info.push_back(nb);
-                        } else if (!whole && !spill()) {
-                            char nb[320];
-                            std::snprintf(nb, sizeof nb, "NOTE KV streaming: the rows pin one step of positions at a "
-                                          "time; a conversation at this context would pin up to %.1f GB of RAM, %.1f GB "
-                                          "are free beside the headroom - a deeper one can end with the pin's error "
-                                          "(--kv-spill keeps the newest rows in RAM and the rest on the drive)",
-                                          host / 1e9, left / 1e9);
-                            info.push_back(nb);
+                if (sp.fits) {
+                    const bool was = kv_q8;
+                    kv_q8 = sp.q8;
+                    const double host = kv_host_bytes();
+                    double left = 0;
+                    // (G4) the pin is elastic (G3): what the load needs is ONE STEP of rows, not the context's -
+                    // a conversation pins a granule as it writes and a deeper one can end with the pin's error.
+                    // The whole figure still decides --kv-spill (the tier keeps the RAM's ceiling honest).
+                    ram_ok = kv_ram_holds(kv_host_step_bytes(), left);
+                    const bool whole = kv_ram_holds(host, left);
+                    // (--kv-spill auto: the RAM short of the context's rows - the newest positions' in RAM, the
+                    //  others on the drive; VRAM: a position's slot number a layer)
+                    if (!whole && o.kv_spill != 0 && sp_plan(left, 1)) {
+                        const double hb = (double) sp_nreg * ((double) o.max_ctx + (double) sp_res) * 4;
+                        for (double& f : free_b) f -= hb;
+                        if (do_pick().fits) {
+                            ram_ok = true;
+                            sp_tried = true;
+                        } else {
+                            for (double& f : free_b) f += hb;
+                            sp_res = 0;
                         }
                     }
+                    kv_q8 = was;
+                    if (!ram_ok) {
+                        char nb[320];
+                        std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: one step of the rows pins %.1f GB "
+                                      "of RAM at once and %.1f GB are available beside the system's headroom "
+                                      "(a smaller HY4_KV_HOST_STEP, more RAM, or --kv-spill)",
+                                      kv_host_step_bytes() / 1e9, left / 1e9);
+                        info.push_back(nb);
+                    } else if (!whole && !spill()) {
+                        char nb[320];
+                        std::snprintf(nb, sizeof nb, "NOTE KV streaming: the rows pin one step of positions at a "
+                                      "time; a conversation at this context would pin up to %.1f GB of RAM, %.1f GB "
+                                      "are free beside the headroom - a deeper one can end with the pin's error "
+                                      "(--kv-spill keeps the newest rows in RAM and the rest on the drive)",
+                                      host / 1e9, left / 1e9);
+                        info.push_back(nb);
+                    }
+                }
                 if (ram_ok) {
                     pick = sp;
                     kv_auto_set = true;
