@@ -942,15 +942,16 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         add_executable(mm3_lane_plan_test tests/mm3_lane_plan_test.cpp)
         target_include_directories(mm3_lane_plan_test PRIVATE src/mm3)
         add_test(NAME mm3_lane_plan_test COMMAND mm3_lane_plan_test)
-      # --parallel's choice of conversation (mm3_slots.hpp): a short shared start never takes a long one's cache
-      add_executable(mm3_slots_test tests/mm3_slots_test.cpp)
-      target_include_directories(mm3_slots_test PRIVATE src/mm3)
-      add_test(NAME mm3_slots_test COMMAND mm3_slots_test)
-      # the streamed host K / V's growth rule (mm3_kv_host_growth.hpp): a conversation pays for the positions
-      # it reached - one step at the start, doubling, whole steps back at a trim (CPU-only arithmetic)
-      add_executable(mm3_kv_host_growth_test tests/mm3_kv_host_growth_test.cpp)
-      target_include_directories(mm3_kv_host_growth_test PRIVATE src/mm3)
-      add_test(NAME mm3_kv_host_growth_test COMMAND mm3_kv_host_growth_test)
+        # --parallel's choice of conversation (mm3_slots.hpp): a short shared start never takes a long one's cache
+        add_executable(mm3_slots_test tests/mm3_slots_test.cpp)
+        target_include_directories(mm3_slots_test PRIVATE src/mm3)
+        add_test(NAME mm3_slots_test COMMAND mm3_slots_test)
+        # the streamed host K / V's growth rule (mm3_kv_host_growth.hpp): a conversation pays for the positions
+        # it reached - one step at the start, doubling, whole registrations back at a trim, every trim boundary
+        # a registration base (CPU-only arithmetic)
+        add_executable(mm3_kv_host_growth_test tests/mm3_kv_host_growth_test.cpp)
+        target_include_directories(mm3_kv_host_growth_test PRIVATE src/mm3)
+        add_test(NAME mm3_kv_host_growth_test COMMAND mm3_kv_host_growth_test)
       endif()
     endif()
     if(_mm3_filter)
