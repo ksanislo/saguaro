@@ -208,7 +208,7 @@ function Now({m}) {
       <${StateBadge} tone=${tone} text=${text} title=${btitle}/>
       <span class="nrow__who" title=${tip}>${c.conv != null ? html`<b>#${c.conv}</b> ` : ""}${words || API_NAMES[c.label] || c.label || ""}</span>
       <span class="slot w5">${rate != null ? rate : "–"}</span>
-      <span class="nrow__bar"><span class=${`meter${reading ? " meter--info" : ""}`} role="progressbar"
+      <span class="nrow__bar"><span class=${`nmeter${reading ? " nmeter--info" : ""}`} role="progressbar"
         aria-valuenow=${pct == null ? null : Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
         aria-label=${`${who}${words ? ` ${words}` : ""}: ${text}`}><i style=${`width:${pct || 0}%`}></i></span></span>
       <span class="nrow__meta"><span class="slot w6">${meta}</span>${metaDim ? html`<span class="muted">${metaDim}</span>` : null}</span>

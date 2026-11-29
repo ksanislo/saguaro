@@ -116,9 +116,10 @@
 .nrow__bar { grid-area: 2 / 1 / 3 / 3; }
 .nrow__meta { grid-area: 2 / 3; font-size: var(--st-fs-xs); white-space: nowrap; }
 .nrow > :nth-child(6) { grid-area: 2 / 4; font-size: var(--st-fs-xs); }
-.meter { display: block; height: 4px; border-radius: var(--st-r-pill); background: var(--st-surface-3); overflow: hidden; }
-.meter i { display: block; height: 100%; background: var(--st-accent); border-radius: inherit; transition: width .4s cubic-bezier(.2, .7, .2, 1); }
-.meter--info i { background: var(--st-info); }
+/* the mockup's .meter, named .nmeter here: app.css already spends .meter on the chat header's context meter */
+.nmeter { display: block; height: 4px; border-radius: var(--st-r-pill); background: var(--st-surface-3); overflow: hidden; }
+.nmeter i { display: block; height: 100%; background: var(--st-accent); border-radius: inherit; transition: width .4s cubic-bezier(.2, .7, .2, 1); }
+.nmeter--info i { background: var(--st-info); }
 .nempty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
           color: var(--st-ink-muted); font-size: var(--st-fs-sm); text-align: center; }
 .nempty b { color: var(--st-ink-soft); font-weight: 600; }
@@ -253,6 +254,7 @@ button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var
   .hval--big .slot { font-size: 38px; }
   .hval--mid { padding-top: 8px; }
   .hval--mid .slot { font-size: 26px; }
+  .mon__acts .pill { min-width: 0; }          /* (the state slot gives its width back to the tight header) */
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0 -16px -16px; }
   .kpi { padding: 10px 16px 12px; }
   .kpi:nth-child(3) { border-left: 0; } .kpi:nth-child(n+3) { border-top: 1px solid var(--st-line); }
