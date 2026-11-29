@@ -44,30 +44,41 @@
 .mon__top { display: flex; flex-wrap: wrap; gap: 16px; }
 .card--wide { flex: 2 1 520px; gap: 14px; }
 .card--side { flex: 1 1 300px; }
-.speeds { display: flex; align-items: flex-end; gap: 36px; flex-wrap: wrap; }
-.speed { display: flex; flex-direction: column; gap: 2px; }
-.speed__label { display: flex; align-items: center; gap: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+/* the Throughput card (PLAN-m1 2): fixed hero tracks, the unit in the label, a slot-sized figure and one fixed
+   18px sub-line a hero - nothing wraps or moves when the state or a number changes */
+.speeds { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 24px; }
+.speed { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .key { display: inline-block; width: 10px; flex: none; }
 .key--line { height: 3px; border-radius: 2px; background: var(--st-accent); }
 .key--dash { height: 0; border-top: 2px dashed var(--st-info); }
-.speed small, .stat__value small { margin-left: 6px; font-size: var(--st-fs-base); font-weight: 500; letter-spacing: 0; color: var(--st-ink-muted); }
-.speed__big { font-size: var(--st-fs-hero); font-weight: 600; letter-spacing: -.03em; line-height: 1.05; }
-.speed__mid { font-size: 30px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; }
-.speed__mid small { font-size: var(--st-fs-md); }
-.speed__row { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; }
-.speed__peak { font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; }
-.spark-wrap { position: relative; height: 72px; }
-.spark-wrap__empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
-.spark-wrap.is-empty .spark-wrap__empty { display: flex; }
+.stat__value small { margin-left: 6px; font-size: var(--st-fs-base); font-weight: 500; letter-spacing: 0; color: var(--st-ink-muted); }
+.hval { display: flex; align-items: baseline; white-space: nowrap; line-height: 1.05; }
+.hval .slot { font-weight: 600; letter-spacing: -.025em; text-align: left; }
+.hval--big .slot { font-size: var(--st-fs-hero); min-width: 4.1ch; }
+.hval--mid { padding-top: 12px; }
+.hval--mid .slot { font-size: var(--st-fs-display); min-width: 4.6ch; }
+.hsub { height: 18px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hsub b { color: var(--st-ink-soft); font-weight: 600; }
+.chart-wrap { position: relative; }
+.chart { position: relative; height: 84px; border-bottom: 1px solid var(--st-line); }
+.chart::before { content: ""; position: absolute; inset: 0; opacity: .55;
+                 background: repeating-linear-gradient(to bottom, transparent 0 27px, var(--st-line) 27px 28px); }
+.chart__empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.chart-wrap.is-empty .chart__empty { display: flex; }
+.chart__ax { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--st-ink-muted); }
 .spark { display: block; width: 100%; height: 32px; color: var(--st-accent); overflow: visible; }
-.spark--hero { height: 72px; }
+.spark--hero { position: absolute; inset: 4px 0 0; width: 100%; height: calc(100% - 4px); }
 .spark__area { fill: currentColor; opacity: .12; }
 .spark__line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
 .spark__line--dash { stroke: var(--st-info); stroke-dasharray: 3 2; }
 .spark[data-tone="warn"] { color: var(--st-warn); }
 .spark[data-tone="info"] { color: var(--st-info); }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); gap: 12px; padding-top: 14px; border-top: 1px solid var(--st-line); }
-.stat { display: flex; flex-direction: column; gap: 2px; }
+/* the KPI strip: four fixed tiles with dividers, the same slots - on a phone 2x2 */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--st-line); margin: 0 -22px -20px; }
+.kpi { padding: 12px 22px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.kpi + .kpi { border-left: 1px solid var(--st-line); }
+.kval { font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
+.kval .slot { min-width: 3.6ch; }
 .stat__label { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .stat__value--text { white-space: normal; overflow-wrap: anywhere; }
 .stat__note { font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
@@ -217,15 +228,13 @@ button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var
 @media (max-width: 767px) {
   .mon__page { padding: calc(78px + max(10px, env(safe-area-inset-top))) 16px 40px; gap: 16px; }
   .card { padding: 16px; }
-  .speed__big { font-size: 40px; }
-  .speeds { row-gap: 14px; flex-wrap: nowrap; justify-content: space-between; gap: 16px; }
-  /* Decode and Prefill side by side; the peak a small line under Decode */
-  .speed__row { flex-direction: column; align-items: flex-start; gap: 2px; }
-  .speed__mid { font-size: 26px; }
-  /* the three one-line figures side by side, the taller Speculation on its own row: no blank under a short one */
-  .stats { grid-template-columns: repeat(3, auto); justify-content: space-between; column-gap: 8px; }
-  .stats .stat__label { white-space: nowrap; }
-  .stat--spec { grid-column: 1 / -1; }
+  .speeds { gap: 12px; }                       /* (Decode and Prefill side by side, sub-lines ellipsised) */
+  .hval--big .slot { font-size: 38px; }
+  .hval--mid { padding-top: 8px; }
+  .hval--mid .slot { font-size: 26px; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0 -16px -16px; }
+  .kpi { padding: 10px 16px 12px; }
+  .kpi:nth-child(3) { border-left: 0; } .kpi:nth-child(n+3) { border-top: 1px solid var(--st-line); }
   .gpurow__line { grid-template-columns: minmax(0, 1fr) auto; }
   .gpurow__track { grid-column: 1 / -1; grid-row: 2; }
 }

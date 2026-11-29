@@ -5276,8 +5276,8 @@ class Service:
                 live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
         # U5 read heartbeat (PLAN-u5-read-heartbeat): what the reads in flight report about once a second -
         # stage (staging the reused prefix from RAM, or reading new tokens), done/new (new tokens done of the
-        # total) and reused.  With most of a prompt reused the Monitor shows "restoring N cached · reading M
-        # new" (and the stage) by these instead of a bare 0 rate while nothing has been read yet.
+        # total) and reused.  A mostly-reused read shows its stage and done/new on the Now card's row by these,
+        # and keeps the Throughput card's Prefill slot at "–" while nothing has been read yet (M1: fixed labels).
         live["read_states"] = [{"stage": c["read_stage"], "done": c.get("read_done"), "new": c.get("read_new"),
                                 "reused": c.get("read_reused")}
                                for c in chats if c["state"] == "reading" and c.get("read_stage")]

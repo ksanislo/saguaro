@@ -6,6 +6,7 @@ const root=process.argv[2] || fileURLToPath(new URL('..',import.meta.url)), out=
 globalThis.document={addEventListener:()=>{},hidden:false};
 globalThis.matchMedia=()=>({matches:false,addEventListener:()=>{}});
 globalThis.localStorage={getItem:()=>null,setItem:()=>{}};
+globalThis.navigator={platform:"",userAgent:"node"};
 const {S}=await import(pathToFileURL(root+'/serve/web/state.js'));
 const {MonitorPage}=await import(pathToFileURL(root+'/serve/web/monitor.js'));
 function find(v,name) {

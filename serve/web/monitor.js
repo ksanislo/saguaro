@@ -51,25 +51,26 @@ function Banners({m}) {
 }
 
 // ------------------------------------------------------------------ the speed, and what is happening now
+// The fixed Throughput card (PLAN-m1-monitor-numbers 2): the labels never change ("Decode · tok/s" - the unit sits in
+// the label, so the big figure needs nothing after it), and under each number one fixed-height sub-line of one
+// template: Decode "{n} chats · peak {x} · all chats {y}" / "last {z} · peak {x} · all chats {y}", Prefill
+// "{n} chats · peak {x}" / "last {z} · peak {x}". A value that does not apply is a "–" in its own slot; nothing here
+// ever wraps, grows or changes its wording with the state. The state wording lives in the header pill and the Now
+// card; a mostly-cached read's stage and done/new sit on its row there (the U5 read heartbeat).
 function Throughput({m}) {
   const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], eng = m.engine || {}, tn = m.tiers && m.tiers.now;
   const gen = live.state === "generating";
   const many = live.active > 1;                  // several answers at once (--parallel): their total, the graph's newest point
   const speed = many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
   // prefill: live is the engine's TOTAL over the prompt tokens read now (not the reused prefix), every chat reading;
-  // while only writing, this request's own figure as before, and when idle the last request's
+  // a read mostly staging its K/V from RAM has no rate yet: the slot shows "–" (U5 read heartbeat, live.read_states)
   const readingN = live.reading_n || 0;
-  // U5 read heartbeat (PLAN-u5-read-heartbeat): every chat reading reports itself about once a second
-  // (live.read_states): its stage and where its read stands.  When most of the prompt is reused the card shows
-  // "restoring N cached · reading M new" (and the staging stage) instead of a bare rate, so a read mostly busy
-  // staging its K/V from RAM is not a frozen 0 tok/s until it ends.
   const rstates = live.read_states || [];
   const rReused = rstates.reduce((s, r) => s + (r.reused || 0), 0);
   const rNew = rstates.reduce((s, r) => s + (r.new || 0), 0);
   const rStaging = rstates.some((r) => r.stage === "stage");
   const mostlyCached = rstates.length > 0 && rReused > rNew;
-  const prefill = readingN ? (mostlyCached && (rStaging || !live.prefill_tok_s) ? null : (live.prefill_tok_s || 0))
-    : null;                       // (nothing reads now: no live figure - the last read's rate goes in the label)
+  const prefill = readingN ? (mostlyCached && (rStaging || !live.prefill_tok_s) ? null : (live.prefill_tok_s || 0)) : null;
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
   const ms = gen && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
   const hit = fresh && tn.vram_hit != null ? 100 * tn.vram_hit : last && last.hit_rate != null ? 100 * last.hit_rate : null;
@@ -79,46 +80,52 @@ function Throughput({m}) {
   // P124v: the highest ONE ANSWER's / ONE READ's speed since Saguaro started (the server's peak_decode /
   // peak_prefill: a live reading or a finished answer's own figures, 5 s and PEAK_MIN tokens or more), with the
   // separate engine-total peaks (peak_decode_engine / peak_prefill_engine: the summed rate over several chats
-  // at once) labelled as what they are - a reference, not a second headline.  Ken (11-26): the old figures
+  // at once) in the tooltip as what they are - a reference, not a second headline.  Ken (11-26): the old figures
   // added several chats up (94.7 tok/s over two answers of ~64) and counted a restored prefix as read
   // (171,860 tok/s for tokens the engine never read).
   const peak = m.totals && m.totals.peak_decode, ppeak = m.totals && m.totals.peak_prefill;
   const epeak = m.totals && m.totals.peak_decode_engine, eppeak = m.totals && m.totals.peak_prefill_engine;
   const at = (p) => (p ? new Date(p.time * 1000).toLocaleString([], new Date(p.time * 1000).toDateString() === new Date().toDateString()
     ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : "");
-  const eNote = (e) => (e && e.tok_s > 0 && (!peak || e.tok_s > peak.tok_s) ? ` · all chats together ${fmt(e.tok_s, 1)}` : "");
-  const peNote = (e, p) => (e && e.tok_s > 0 && (!p || e.tok_s > p.tok_s) ? ` · all reads together ${fmt(e.tok_s, 1)}` : "");
+  const dTitle = (peak ? `The fastest single answer's decode since Saguaro started: ${fmt(peak.tok_s, 1)} tok/s at ${at(peak)}, ${fmt(peak.tokens)} tokens into the answer - one answer's own speed over a window of 5 s or more, from 32 tokens on.`
+    : "The fastest single answer's decode since Saguaro started: one answer's own speed, from 32 tokens on.")
+    + (epeak && epeak.tok_s > 0 ? ` All chats decoding at once peaked at ${fmt(epeak.tok_s, 1)} tok/s (a sum, not one answer's speed).` : "");
+  const pTitle = "Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. "
+    + (ppeak ? `The fastest single prompt read since Saguaro started: ${fmt(ppeak.tok_s, 1)} tok/s at ${at(ppeak)}, a read of ${fmt(ppeak.tokens)} tokens actually READ - never a reused / restored one - measured over 5 s or more, from 512 tokens on.`
+             : "The fastest single prompt read since Saguaro started: the tokens actually read, from 512 tokens on.")
+    + (eppeak && eppeak.tok_s > 0 ? ` All reads at once peaked at ${fmt(eppeak.tok_s, 1)} tok/s (a sum, not one read's speed).` : "");
+  const writing = gen || many;
+  const dSub = writing ? `${fmt(live.writing != null ? live.writing : live.active || 0)} chats` : `last ${speed == null ? "–" : fmt(speed, 1)}`;
+  const pSub = readingN ? `${fmt(readingN)} chat${readingN === 1 ? "" : "s"}` : `last ${last && last.prefill_tok_s != null ? fmt(last.prefill_tok_s) : "–"}`;
+  const dn = spec.state === "none" || !spec.name || spec.name === "off" ? "" : drafterName(spec.name);
+  const specVal = spec.state === "kept" ? fmt(spec.pct, 0) : spec.state === "off" ? "off" : "–";
+  const specTip = spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
+    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
   return html`<section class="card card--wide" aria-label="Throughput">
     <div class="speeds">
-      <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `engine total, ${live.writing} chats writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
-        <div class="speed__row"><span class="speed__big num">${speed == null ? "–" : fmt(speed, 1)}<small>tok/s</small></span>
-          ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
-          <span class="speed__peak num" title=${peak ? `The fastest single answer's decode since Saguaro started: ${fmt(peak.tok_s, 1)} tok/s at ${at(peak)}, ${fmt(peak.tokens)} tokens into the answer - one answer's own speed over a window of 5 s or more, from 32 tokens on.${epeak ? ` All chats decoding at once peaked at ${fmt(epeak.tok_s, 1)} tok/s (a sum, not one answer's speed).` : ""}`
-              : "The fastest single answer's decode since Saguaro started: one answer's own speed, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}${eNote(epeak)}</span></div></div>
-      <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache">
-        <span class="speed__label"><i class="key key--dash"></i>Prefill · ${readingN ? (mostlyCached ? `restoring ${fmt(rReused)} cached · reading ${fmt(rNew)} new${rStaging ? " · staging" : ""}` : readingN > 1 ? `engine total, ${readingN} chats reading` : "reading now") : last && last.prefill_tok_s != null ? `not reading · last read ${fmt(last.prefill_tok_s)} tok/s` : "not reading"}</span>
-        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span>
-          ${/* the peak read beside it, like Decode's: the server keeps it, from 512 tokens read on */ ""}
-          <span class="speed__peak num" title=${ppeak ? `The fastest single prompt read since Saguaro started: ${fmt(ppeak.tok_s, 1)} tok/s at ${at(ppeak)}, a read of ${fmt(ppeak.tokens)} tokens actually READ - never a reused / restored one - measured over 5 s or more, from 512 tokens on.${eppeak ? ` All reads at once peaked at ${fmt(eppeak.tok_s, 1)} tok/s (a sum, not one read's speed).` : ""}`
-              : "The fastest single prompt read since Saguaro started: the tokens actually read, from 512 tokens on."}>Peak ${ppeak ? `${fmt(ppeak.tok_s, 1)} tok/s` : "–"}${peNote(eppeak, ppeak)}</span></div></div>
+      <div class="speed" title=${dTitle}><span class="lbl"><i class="key key--line"></i>Decode · tok/s</span>
+        <span class="hval hval--big"><span class="slot">${speed == null ? "–" : fmt(speed, 1)}</span></span>
+        <span class="hsub">${dSub} · peak <b>${peak ? fmt(peak.tok_s, 1) : "–"}</b> · all chats <b>${epeak && epeak.tok_s > 0 ? fmt(epeak.tok_s, 1) : "–"}</b></span></div>
+      <div class="speed" title=${pTitle}><span class="lbl"><i class="key key--dash"></i>Prefill · tok/s</span>
+        <span class="hval hval--mid"><span class="slot">${prefill == null ? "–" : fmt(prefill)}</span></span>
+        <span class="hsub">${pSub} · peak <b>${ppeak ? fmt(ppeak.tok_s) : "–"}</b></span></div>
     </div>
-    <div class=${`spark-wrap${a || b ? "" : " is-empty"}`}>
-      <svg class="spark spark--hero" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+    <div class=${`chart-wrap${a || b ? "" : " is-empty"}`}>
+      <div class="chart"><svg class="spark spark--hero" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
         ${a ? html`<path class="spark__area" d=${a.area}/><path class="spark__line" d=${a.line} vector-effect="non-scaling-stroke"/>` : null}
         ${b ? html`<path class="spark__line spark__line--dash" d=${b.line} vector-effect="non-scaling-stroke"/>` : null}</svg>
-      <span class="spark-wrap__empty">No activity in the last minute</span>
+        <span class="chart__empty">No activity in the last minute</span></div>
+      <div class="chart__ax"><span>60 s ago</span><span>now</span></div>
     </div>
-    <div class="stats">
-      <div class="stat"><span class="stat__label">Time per token</span><${Num} v=${ms == null ? null : fmt(ms, 1)} unit="ms"/></div>
-      <div class="stat"><span class="stat__label">VRAM hit</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>
-      <div class="stat"><span class="stat__label">Requests served</span><${Num} v=${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : null}/></div>
-      <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-          : "Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet."}>
-        <span class="stat__label">Speculation</span>
-        ${/* the share kept is the figure; the drafter (DSpark / MTP / DFlash2 - the prompt lookup beside it is not named) the note */ ""}
-        <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
-        ${spec.state === "none" || spec.state === "off" ? null : html`<span class="stat__note">${drafterName(spec.name)}${spec.state === "kept" ? " · drafts kept" : ""}</span>`}
-        ${spec.state === "kept" && spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
+    <div class="kpis">
+      <div class="kpi" title="Milliseconds per decoded token, from the engine's STAT line while an answer is written"><span class="lbl">Time / token</span>
+        <span class="kval"><span class="slot">${ms == null ? "–" : fmt(ms, 1)}</span><span class="u">ms</span></span></div>
+      <div class="kpi" title="Share of the routed experts already in VRAM while the answer is written, live from the engine's STAT line, else the last answer's"><span class="lbl">VRAM hit</span>
+        <span class="kval"><span class="slot">${hit == null ? "–" : fmt(hit, 1)}</span><span class="u">%</span></span></div>
+      <div class="kpi" title=${specTip}><span class="lbl">Drafts kept${dn ? ` · ${dn}` : ""}</span>
+        <span class="kval"><span class="slot">${specVal}</span>${spec.state === "kept" ? html`<span class="u">%</span>` : null}</span></div>
+      <div class="kpi" title="Requests this server has answered since it started"><span class="lbl">Requests</span>
+        <span class="kval"><span class="slot">${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : "–"}</span></span></div>
     </div>
   </section>`;
 }

@@ -445,7 +445,10 @@ class EngineSideContract(unittest.TestCase):
             self.assertIn(f'"{field}"', text)
         js = (ROOT / "serve" / "web" / "monitor.js").read_text(encoding="utf-8")
         self.assertIn("read_states", js)
-        self.assertIn("cached · reading", js)
+        # M1 (the Monitor redesign): the stage no longer builds a sentence in the Throughput label - the read's
+        # row in the Now card says "staging" and shows its done/new, and the Prefill slot keeps a "–" until it reads
+        self.assertIn("staging · ", js)
+        self.assertNotIn("cached · reading", js)
 
 
 if __name__ == "__main__":
