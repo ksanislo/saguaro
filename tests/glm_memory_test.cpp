@@ -123,10 +123,35 @@ static void check_lend_keep_floor() {
     assert(lend_keep_floor(14, 11, 12) == 11);   // (a keep under the floor is not deepened past it)
 }
 
+// P125w (review, card test batch 3): the keep's floor also answers "the keep affords only chunks that re-stage the
+// experts per token" (glmfast::prompt_lend_keep): 768-token chunks cost that card 8.29 ms a token against 1536's
+// 5.86, and a pool one slot over its keep would otherwise land between the two with 256..512-token chunks.
+static void check_prompt_lend_keep() {
+    using maya::core::glmfast::prompt_lend_keep;
+    using maya::core::glmfast::kPromptAmortChunk;
+    assert(kPromptAmortChunk == 1536);
+    // the zero-lend case keeps lend_keep_floor's answer exactly
+    assert(prompt_lend_keep(14, 14, 12, -1) == 12);
+    assert(prompt_lend_keep(13, 14, 12, 2048) == 12);
+    assert(prompt_lend_keep(15, 14, 12, -1) == 14);   // (no chunk given: only the zero case deepens)
+    // card-test-batch-3's pool, one slot over its keep: the keep affords 1 slot a layer - a chunk of 256..768
+    // tokens - so the floor (a route's experts and the spares) is what the prompt may leave
+    assert(prompt_lend_keep(16, 15, 13, 768) == 13);
+    assert(prompt_lend_keep(16, 15, 13, 512) == 13);
+    assert(prompt_lend_keep(16, 15, 13, 0) == 13);    // (no chunk at all is the most starved case)
+    // a keep that affords the amortizing chunk keeps everything above the floor it was given
+    assert(prompt_lend_keep(16, 15, 13, 1536) == 15);
+    assert(prompt_lend_keep(288, 14, 12, 32768) == 14);
+    // a keep already at (or under) the floor is never deepened past it, whatever the chunk
+    assert(prompt_lend_keep(15, 13, 13, 768) == 13);
+    assert(prompt_lend_keep(14, 11, 12, 256) == 11);
+}
+
 int main() {
     check_ram_plan();
     check_score_rows();
     check_lend_keep_floor();
+    check_prompt_lend_keep();
     using maya::core::glmfast::expert_pool_budget;
     using maya::core::glmfast::minimal_ram_tier;
     using maya::core::glmfast::full_unified_pool;
