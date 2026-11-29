@@ -88,6 +88,9 @@ function Banners({m}) {
   if (adv) out.push(["info", adv]);
   const ta = tierAdvice(((m.tiers || {}).now) || {}, m.engine || {});
   if (ta) out.push(["info", ta]);
+  // the memory-pressure line (ADDENDUM 7): the machine below the free-RAM floor the engine parks against,
+  // and the parked conversations over their budget
+  for (const [k, t] of memoryPressure(m)) out.push([k, t]);
   if (!out.length) return null;
   return html`<div class="banners">${out.map(([k, t]) => html`<div class=${`callout callout--${k}`} role=${k === "danger" ? "alert" : "status"}>
     <${Icon} name=${k === "info" ? "info" : k === "danger" ? "error" : "warning"} sm/><span>${t}</span></div>`)}</div>`;
@@ -631,6 +634,21 @@ export function gpuAdvice(eng = {}, map) {
     return `${gb(b)} GB of ${where(frees)} are free: a restart gives ${pools(frees)} about ${fmt(n)} more experts.`;
   }
   return "";
+}
+// memory pressure worth a line at the top (ADDENDUM 7), from readings the page already has: free RAM under the
+// floor this engine keeps free for parking conversations (engine.park_free_mib), and the conversations parked in
+// RAM grown over their budget. "Swapping" is deliberately not here: /metrics carries no swap reading (the engine's
+// park_swap_mib is a threshold, not a reading) - noted in the report. Pure: a page-logic test can run it.
+export function memoryPressure(m = {}) {
+  const out = [], hw = m.hardware || {}, eng = m.engine || {}, pk = ((m.context || {}).parked) || {};
+  const total = +hw.ram_total || 0, used = +hw.ram_used || 0, floor = (+eng.park_free_mib || 0) * (1 << 20);
+  if (total && floor && total - used < floor)
+    out.push(["warn", `RAM is nearly full: ${gb(Math.max(0, total - used))} GB free, under the ${gb(floor)} GB this `
+      + "engine keeps free for parking conversations. Close other programs: as RAM runs short the engine parks more chats and streams more K/V, and answers slow down."]);
+  if (+pk.budget_bytes > 0 && +pk.bytes > +pk.budget_bytes)
+    out.push(["warn", `The conversations parked in RAM are over their budget: ${gb(+pk.bytes)} of ${gb(+pk.budget_bytes)} GB. `
+      + "When RAM runs short, the parked conversations are what the engine drops first."]);
+  return out;
 }
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);

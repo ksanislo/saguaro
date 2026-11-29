@@ -2020,6 +2020,49 @@ console.log(JSON.stringify({
         self.assertEqual(got["lend"], [True, True])                     # (the note on the hatched segment)
         self.assertEqual(got["held"], [True, True, True])               # (the advice, in the Banners slot)
 
+    def test_memory_pressure_gets_a_banner(self):
+        # ADDENDUM 7: the memory-pressure line. The real mangonel page has 93 GB free (over the 16 GB park
+        # floor) and parked chats at a third of their budget: no line. A synthetic page under the park floor
+        # and over the parked budget brings both lines, in the existing Banner style.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../../ref/metrics-mangonel.json", "utf8"));
+const GB = 1073741824;
+const pm = {engine: {park_free_mib: 16384},
+            hardware: {gpus: [], ram_total: 64 * GB, ram_used: 56 * GB},
+            context: {parked: {bytes: 20 * GB, budget_bytes: 16 * GB, conversations: 4}},
+            live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+            totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                     prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+            loop_guard: {on: false}, hardware_static: {}};
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+let page = "";
+const cap = () => { st.S.conn = "ok"; st.S.metrics = pm; page = renderAll(mo.MonitorPage()); return null; };
+render(html`<${cap}/>`, el);
+console.log(JSON.stringify({
+  none: mo.memoryPressure(m),
+  low: mo.memoryPressure(pm),
+  banners: [page.includes("RAM is nearly full: 8.0 GB free"),
+            page.includes("over their budget: 20.0 of 16.0 GB")],
+}));""")
+        self.assertEqual(got["none"], [])                               # (the real page: pressure-free, no line)
+        self.assertEqual([tone for tone, _ in got["low"]], ["warn", "warn"])
+        self.assertIn("Close other programs", got["low"][0][1])         # (the low-RAM line says what to do)
+        self.assertIn("drops first", got["low"][1][1])                   # (and the parks one what the engine does)
+        self.assertEqual(got["banners"], [True, True])                  # (both land on Banners, not on a card)
+
 
 if __name__ == "__main__":
     unittest.main()
