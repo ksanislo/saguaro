@@ -24,6 +24,13 @@ const Spark = ({values, max, tone = "", cls = ""}) => {
 };
 const Num = ({v, unit}) => html`<span class="stat__value">${v == null ? "–" : v}${v != null && unit ? html`<small>${unit}</small>` : null}</span>`;
 const Badge = ({tone, children}) => html`<span class=${`badge badge--${tone}`}><i class="badge__dot"></i>${children}</span>`;
+// the state badge of a live row (Monitor redesign 3): always the same 84px slot (css .badge.st), so the word
+// inside - Thinking, Writing, Reading, Queued, Idle, Paused - never moves the row's columns
+const StateBadge = ({tone, text, title}) => html`<span class=${`badge badge--${tone} st`} title=${title}><i class="badge__dot"></i><span class="badge__t">${text}</span></span>`;
+// a chat that stepped aside for a request above it (R122) reads "Paused" where its own state would stand
+// (ADDENDUM 2; the idle rule's own seconds are the server's setting, so the tooltip leaves N out)
+const PAUSED_TIP = "paused for a normal request · resumes after the model goes idle";
+const pausedBadge = (c) => (c.paused_for_priority ? ["warn", "Paused", PAUSED_TIP] : null);
 // the Turbo a request ran with (PLAN-turbo-live): its options on the chat's row, nothing when it was exact
 const TurboBadge = ({turbo}) => { const b = turboBadge(turbo); return b ? html`<span class="badge badge--warn"
   title=${"Turbo (this request): " + b}>Turbo ${b}</span>` : null; };
@@ -165,7 +172,7 @@ function RightNow({m}) {
   const model = S.reload ? null : chatsModel(m);     // several chats: a row each; one chat: exactly as before
   if (model) {
     const chatRow = (c) => {
-      const [tone, text] = CHAT_STATES[c.state] || ["muted", c.state];
+      const [tone, text, btitle] = pausedBadge(c) || CHAT_STATES[c.state] || ["muted", c.state];
       // the conversation id when the server gives one: a resumed turn keeps its chat's label across turns
       const who = API_NAMES[c.label] || c.label || `chat ${c.conv != null ? c.conv : c.id != null ? c.id : ""}`.trim();
       let pct = null, ptone = "accent", detail;
@@ -183,9 +190,8 @@ function RightNow({m}) {
         detail = `${fmt(c.generated || 0)}${c.max_tokens ? ` / ${fmt(c.max_tokens)}` : ""} tokens` +
                  `${c.tok_s ? ` · ${fmt(c.tok_s, 1)} tok/s` : ""}${took(c.elapsed_s)}`;
       }
-      if (c.paused_for_priority) detail = `paused for a higher-priority request${detail ? ` · ${detail}` : ""}`;
       return html`<div class=${`now__chat${turboBadge(c.turbo) ? " now__chat--turbo" : ""}`} title=${null}>
-        <span class="now__tags"><${Badge} tone=${tone}>${text}<//><${PriorityTag} p=${c.priority}/><${TurboBadge} turbo=${c.turbo}/></span>
+        <span class="now__tags"><${StateBadge} tone=${tone} text=${text} title=${btitle}/><${PriorityTag} p=${c.priority}/><${TurboBadge} turbo=${c.turbo}/></span>
         <div class="now__chat__body">
           ${pct != null ? html`<div class="bar bar--sm" role="progressbar" data-tone=${ptone} aria-valuenow=${Math.round(pct)}
             aria-valuemin="0" aria-valuemax="100" aria-label=${who}><span style=${`width:${pct}%`}></span></div>` : null}
@@ -219,10 +225,10 @@ function RightNow({m}) {
   }
   const running = live.state !== "idle";
   const one = (live.chats || [])[0];   // one chat: its own Turbo, when it asked for any
-  if (live.paused_for_priority) detail = `paused for a higher-priority request${detail ? ` · ${detail}` : ""}`;
+  if (live.paused_for_priority) { label = "Paused"; tone = "warn"; }   // the fixed badge says it in one word now
   return html`<section class="card card--side" aria-label="Right now">
     <span class="card__title">Right now</span>
-    <div class="now"><${Badge} tone=${tone}>${label}<//><${PriorityTag} p=${one && one.priority}/>${one && one.turbo ? html` <${TurboBadge} turbo=${one.turbo}/>` : null}<span class="now__detail num">${detail}</span></div>
+    <div class="now"><${StateBadge} tone=${tone} text=${label} title=${live.paused_for_priority ? PAUSED_TIP : null}/><${PriorityTag} p=${one && one.priority}/>${one && one.turbo ? html` <${TurboBadge} turbo=${one.turbo}/>` : null}<span class="now__detail num">${detail}</span></div>
     ${pct != null ? html`<div class="bar" data-tone=${ptone} role="progressbar" aria-valuenow=${Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
       aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}
     <dl class="kv">
@@ -818,10 +824,30 @@ function Conversations({m}) {
   </section>`;
 }
 
+// the header pill (Monitor redesign 3): a state word and a count only, in a fixed-width slot (css .mon__acts
+// .pill) - "Writing · 2 chats" / "Reading · 1 chat" / "Paused" / "Queued · 3" / "Idle" - the dot pulsing only
+// while the engine works; the connection states keep sidebar.js's status wording. The wording never changes the
+// header's geometry, and the state's own figures live in the Throughput and Now cards, once each.
+function monitorPill(m) {
+  const live = (m || {}).live || {};
+  if (m && S.conn === "ok" && !S.reload && !S.switching && !S.updateWatch) {
+    const chats = (n) => `${fmt(n || 1)} chat${(n || 1) === 1 ? "" : "s"}`;   // (a state this second old: never "0 chats")
+    if (live.reading_n > 0 || live.state === "reading") return {tone: "info", text: `Reading · ${chats(live.reading_n)}`};
+    if (live.state === "generating") {
+      if (live.paused_for_priority && !live.writing) return {tone: "warn", text: "Paused"};
+      return {tone: "accent", text: `Writing · ${chats(live.writing || live.active)}`};
+    }
+    if (live.paused_for_priority) return {tone: "warn", text: "Paused"};   // (an answer sat out: its turn is not up)
+    if (live.queued > 0) return {tone: "warn", text: `Queued · ${fmt(live.queued)}`};
+    if (live.state === "idle") return {tone: "muted", text: "Idle"};
+  }
+  return status(true);
+}
+
 // ------------------------------------------------------------------ the page
 export function MonitorPage() {
   const m = S.metrics;
-  const st = status(true), phone = isPhone();
+  const st = monitorPill(m), phone = isPhone();
   const copy = async () => {
     try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Paste it into a GitHub issue - read it first."); }
     catch (e) { toast("error", "No report", e.message, 5000); }

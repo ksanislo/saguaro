@@ -20,6 +20,10 @@
 .pill--danger .status__dot { background: var(--st-danger); }
 .pill--ok { background: var(--st-ok-tint); color: var(--st-ok-text); }
 .pill--ok .status__dot { background: var(--st-ok); }
+/* the header's state pill (Monitor redesign 3): a fixed-width slot - a state word and a count never move the
+   header - with the dot pulsing only while the engine works (Writing / Reading); a phone gives the width back */
+.mon__acts .pill { min-width: 156px; }
+.mon__acts .pill--accent .status__dot, .mon__acts .pill--info .status__dot { animation: pulse 1.6s infinite; }
 .mon__wait { color: var(--st-ink-muted); }
 .banners { display: flex; flex-direction: column; gap: 8px; }
 .mon__h2 { margin: 8px 0 -4px; font-size: var(--st-fs-base); font-weight: 600; }
