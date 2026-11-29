@@ -432,11 +432,8 @@ def wait_summary(off, what, limit=1800):
     """the engine writes its summary line AFTER the answer went out: wait for it, or the figures shift by one request"""
     until = time.time() + limit
     while time.time() < until:
-        try:
-            size = os.path.getsize(elog)
-        except OSError:
-            size = 0
-        if size > off:
+        sz = size(elog)
+        if sz > off:
             with open(elog, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(off)
                 m = SUMMARY.search(f.read())
@@ -446,12 +443,6 @@ def wait_summary(off, what, limit=1800):
         time.sleep(0.5)
     sys.exit(f"no engine summary line for the {what} request: its log line does not match the expected shape "
              f"(the figures would be read from the wrong request, so the run stops)")
-
-def size(path):
-    try:
-        return os.path.getsize(path)
-    except OSError:
-        return 0
 
 fig = {}
 ask("P40 sweep warm-up.", 16)                    # the first launches, the routers' first reads
