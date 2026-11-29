@@ -502,10 +502,10 @@ def build(metrics: dict | None, health: dict | None, rend: Renderer, graph: str,
             lines += system
         return lines
 
-    for _ in range(len(head) + len(thru) + 64):            # a fixed drop order, then row trims
-        lines = assemble()
-        if len(lines) <= height:
-            break
+    while True:                                            # a fixed drop order, then row trims:
+        lines = assemble()                                 #  every pass drops or trims one row,
+        if len(lines) <= height:                           #  so it ends even with hundreds of
+            break                                          #  chats - no silent hard truncation
         if inc_sys:
             inc_sys = False
         elif inc_mem:

@@ -195,6 +195,19 @@ class Drops(unittest.TestCase):
         self.assertIn("GPU 0", text)
         self.assertIn("Queued", text)
 
+    def test_hundreds_of_requests_still_keep_the_gpu_section(self):
+        m, h = payload()
+        m["live"]["chats"] = m["live"]["chats"] * 40
+        m["live"]["writing"] = 80
+        lines = view.build(m, h, Renderer("none"), "ascii", 80, 24)
+        self.assertEqual(len(lines), 24)
+        text = "\n".join(lines)
+        self.assertIn("NOW", text)
+        self.assertIn("Queued", text)
+        self.assertIn("more", text)                       # the Now rows trimmed, with +N more
+        self.assertIn("GPU 0", text)                      # the GPU section never hard-truncates
+        self.assertIn("All", text)
+
 
 class NothingJumps(unittest.TestCase):
     def test_same_layout_for_changing_payloads(self):
