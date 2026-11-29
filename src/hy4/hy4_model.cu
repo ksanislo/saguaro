@@ -35,6 +35,9 @@
 #include <sys/mman.h>
 #endif
 #include <cuda_runtime.h>
+#if !defined(MAYA_USE_HIP)
+#include <cuda.h>   // (G3: the elastic VRAM rows' virtual memory calls - the loader below takes them from the runtime)
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -307,6 +310,63 @@ maya::core::Pinner& kv_pinner() {
     return p;
 }
 
+#if !defined(MAYA_USE_HIP)
+// The elastic VRAM rows' driver calls, taken from the runtime (no link to libcuda) - the same loader GLM's
+// elastic contexts use (src/core/glm_multi.cu).  A device without virtual memory management (or HIP, which has
+// no equivalent the engine calls) keeps the whole-context cudaMalloc: the reservation, not the arithmetic, is
+// what becomes lazy.
+struct Vmm {
+    decltype(&::cuMemAddressReserve) reserve = nullptr;
+    decltype(&::cuMemAddressFree) addr_free = nullptr;
+    decltype(&::cuMemCreate) create = nullptr;
+    decltype(&::cuMemRelease) release = nullptr;
+    decltype(&::cuMemMap) map = nullptr;
+    decltype(&::cuMemUnmap) unmap = nullptr;
+    decltype(&::cuMemSetAccess) access = nullptr;
+    decltype(&::cuMemGetAllocationGranularity) granularity = nullptr;
+    decltype(&::cuDeviceGetAttribute) attribute = nullptr;
+    bool ok = false;
+};
+const Vmm& vmm() {
+    static const Vmm v = [] {
+        Vmm r;
+        const auto get = [](const char* name, void** fn) {
+            cudaDriverEntryPointQueryResult q{};
+#if CUDART_VERSION >= 12050
+            return cudaGetDriverEntryPointByVersion(name, fn, 12050, cudaEnableDefault, &q) == cudaSuccess &&
+                   q == cudaDriverEntryPointSuccess && *fn != nullptr;
+#else
+            return cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q) == cudaSuccess &&
+                   q == cudaDriverEntryPointSuccess && *fn != nullptr;
+#endif
+        };
+        r.ok = get("cuMemAddressReserve", (void**) &r.reserve) && get("cuMemAddressFree", (void**) &r.addr_free) &&
+               get("cuMemCreate", (void**) &r.create) && get("cuMemRelease", (void**) &r.release) &&
+               get("cuMemMap", (void**) &r.map) && get("cuMemUnmap", (void**) &r.unmap) &&
+               get("cuMemSetAccess", (void**) &r.access) &&
+               get("cuMemGetAllocationGranularity", (void**) &r.granularity) &&
+               get("cuDeviceGetAttribute", (void**) &r.attribute);
+        return r;
+    }();
+    return v;
+}
+// 0: this GPU cannot do it (no VMM support, or the driver's calls are not there)
+size_t vmm_granule(int dev) {
+    const Vmm& v = vmm();
+    int sup = 0;
+    if (!v.ok || v.attribute(&sup, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) != CUDA_SUCCESS ||
+        !sup)
+        return 0;
+    CUmemAllocationProp p{};
+    p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    p.location.id = dev;
+    size_t gr = 0;
+    if (v.granularity(&gr, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || gr == 0) return 0;
+    return gr;
+}
+#endif  // !MAYA_USE_HIP
+
 }  // namespace
 
 #define CK(x)                                                                              \
@@ -384,6 +444,8 @@ struct Layer {
     float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr;
     Mat eh_proj;
     uint16_t* kv = nullptr;      // the latent cache: rows of kv_lora + rope F16
+    void* kvv = nullptr;         // (G3) the elastic VRAM reservation behind kv when a row a position (caches' off-
+                                 //  streaming branch); null: an ordinary cudaMalloc; a DFly2 layer names its trunk's
     int ring = 0;                // its rows (0: a row a position)
     // KV streaming (an indexed layer, Options::kv_resident): kv a ring of res rows with a tag a slot, every position's
     // row in the host's rows as well; hi: one past the last position ever stored (hi <= res: the ring has not wrapped,
@@ -1028,6 +1090,7 @@ struct Model::Impl {
             if (gp.s) cudaStreamSynchronize(gp.s);
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
         }
+        kv_vmm_free();   // (G3: the elastic rows' reservations, with the devices idle; the cudaMalloc'd ones are freed below)
         for (size_t i = 0; i < fx.mem.size(); ++i) {
             if (fx.pinned[i]) cudaHostUnregister(fx.mem[i]);
             ram_free(fx.mem[i], fx.bytes[i]);
@@ -3640,6 +3703,120 @@ struct Model::Impl {
         for (auto& ar : kv_arena)
             if (ar) ar->release(kv_pinner());
     }
+#if !defined(MAYA_USE_HIP)
+    // (G3) one whole-context latent cache living as a virtual reservation: the address range is taken at the load
+    // and a granule of physical VRAM is mapped under it the first time a conversation writes a position of it
+    // (kv_grow_rows).  The address never moves, so every kernel reads and writes an ordinary array - and the
+    // VRAM stays charged to the plan exactly as the cudaMalloc was (the layout, the VRAM lines and the room
+    // report do not move; only what the GPU physically spends follows the conversation).
+    struct KvVmm {
+        void* base = nullptr;
+        int dev = 0;
+        uint64_t va = 0, cap = 0, gran = 0, row_bytes = 0, max_rows = 0;
+        std::atomic<uint64_t> backed{0};        // bytes of [base, base + va) mapped so far (a growing prefix)
+        std::vector<unsigned long long> handles;   // (CUmemGenericAllocationHandle, one a grow)
+        std::mutex mu;
+    };
+    std::vector<std::unique_ptr<KvVmm>> kv_vmms;
+    // back [off, off + bytes) of the reservation (a whole number of granules) with one new handle
+    static bool kv_vmm_back(KvVmm& r, uint64_t off, uint64_t bytes) {
+        const Vmm& v = vmm();
+        CUmemAllocationProp p{};
+        p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        p.location.id = r.dev;
+        CUmemGenericAllocationHandle h = 0;
+        if (v.create(&h, (size_t) bytes, &p, 0) != CUDA_SUCCESS) return false;
+        if (v.map((CUdeviceptr) r.base + off, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
+            v.release(h);
+            return false;
+        }
+        CUmemAccessDesc ad{};
+        ad.location = p.location;
+        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (v.access((CUdeviceptr) r.base + off, (size_t) bytes, &ad, 1) != CUDA_SUCCESS) {
+            v.unmap((CUdeviceptr) r.base + off, (size_t) bytes);
+            v.release(h);
+            return false;
+        }
+        r.handles.push_back((unsigned long long) h);
+        return true;
+    }
+    // the whole-context rows: reserve instead of cudaMalloc where HY4_KV_VRAM_ELASTIC is on (default) and the GPU
+    // manages virtual memory; the reservation or the driver's calls failing keep the plain allocation, as before
+    bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
+        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+        if (!(e && *e && std::atoi(e) == 0)) {
+            const size_t gran = vmm_granule(gp.dev);
+            if (gran != 0) {
+                const uint64_t rb = kv_rb(), bytes = (uint64_t) rows * rb;
+                const uint64_t va = el::vram_reserve_bytes(bytes, gran);
+                const Vmm& v = vmm();
+                CUdeviceptr p = 0;
+                if (v.reserve(&p, (size_t) va, gran, 0, 0) == CUDA_SUCCESS && p != 0) {
+                    auto rec = std::make_unique<KvVmm>();
+                    rec->base = (void*) p;
+                    rec->dev = gp.dev;
+                    rec->va = va, rec->cap = va, rec->gran = gran;
+                    rec->row_bytes = rb, rec->max_rows = rows;
+                    l.kv = (uint16_t*) p;
+                    l.kvv = rec.get();
+                    kv_vmms.push_back(std::move(rec));
+                    gp.used += bytes;               // (charged as gp.alloc would: the plan and the reports do not move)
+                    gp.vbytes[t_vpart] += bytes;
+                    return true;
+                }
+                if (p != 0) v.addr_free(p, (size_t) va);
+                cudaGetLastError();
+            }
+        }
+        return gp.alloc(l.kv, rows * kv_rb() / 2, err);
+    }
+    // map the granules holding the rows of the positions below end_pos, before any kernel names them: the first
+    // grow backs the ask (a prompt chunk backs whole), after that each grow at least doubles what is backed -
+    // O(log) maps across the context, none at all for a start that writes nothing
+    bool kv_grow_rows(Layer& l, int64_t end_pos, std::string& err) {
+        if (l.kvv == nullptr) return true;
+        KvVmm& r = *(KvVmm*) l.kvv;
+        const uint64_t need = std::min<uint64_t>((uint64_t) std::max<int64_t>(end_pos, 0), r.max_rows) * r.row_bytes;
+        if (need == 0 || need <= r.backed.load(std::memory_order_relaxed)) return true;
+        std::lock_guard<std::mutex> lk(r.mu);
+        const uint64_t to = el::vram_backed(r.backed.load(), need, r.cap, r.gran);
+        const uint64_t off = r.backed.load(), len = el::vram_map_bytes(off, to);
+        if (len == 0) return true;
+        if (!kv_vmm_back(r, off, len)) {
+            char eb[256];
+            std::snprintf(eb, sizeof eb, "elastic KV rows: GPU %d cannot back %llu MiB more of layer %d's cache at "
+                          "position %lld (the VRAM is full: HY4_KV_VRAM_ELASTIC=0 pins it whole at the load instead)",
+                          r.dev, (unsigned long long) (len >> 20), l.il, (long long) end_pos);
+            err = eb;
+            return false;
+        }
+        r.backed.store(to, std::memory_order_relaxed);
+        return true;
+    }
+    // every reservation given back: the mapped prefix unmapped, the handles released, the range returned (at the
+    // teardown, with the device idle)
+    void kv_vmm_free() {
+        const Vmm& v = vmm();
+        for (auto& rec : kv_vmms) {
+            if (!rec || rec->base == nullptr) continue;
+            cudaSetDevice(rec->dev);
+            const uint64_t bk = rec->backed.load();
+            if (bk != 0) v.unmap((CUdeviceptr) rec->base, (size_t) bk);
+            for (unsigned long long h : rec->handles) v.release((CUmemGenericAllocationHandle) h);
+            v.addr_free((CUdeviceptr) rec->base, (size_t) rec->va);
+        }
+        kv_vmms.clear();
+    }
+#else
+    // (HIP keeps the whole-context cudaMalloc: GLM's elastic VRAM is CUDA-only too; the host rows still grow)
+    bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
+        return gp.alloc(l.kv, rows * kv_rb() / 2, err);
+    }
+    bool kv_grow_rows(Layer&, int64_t, std::string&) { return true; }
+    void kv_vmm_free() {}
+#endif
     bool caches(Layer& l, Gpu& gp, std::string& err) {
         VPart vpart(l.mtp ? kVDrafter : kVKv);
         if (l.swa) {
@@ -3680,7 +3857,7 @@ struct Model::Impl {
             }
         } else {
             l.ring = 0;
-            if (!gp.alloc(l.kv, (size_t) o.max_ctx * kv_rb() / 2, err) ||
+            if (!kv_reserve_rows(l, gp, (size_t) o.max_ctx, err) ||   // (G3: reserved here, backed as the conversation writes)
                 !gp.alloc(l.pooled, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() / 4, err) ||
                 !gp.alloc(l.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
                 return false;
@@ -5234,10 +5411,11 @@ struct Model::Impl {
                    bool cache_only = false, bool xa_pre = false) {
         const int E = g.n_embd, H = l.H, KL = g.kv_lora, R = g.rope, KR = g.kv_row(), nope = g.nope();
         cudaStream_t s = gp.s;
-        // (G3) the streamed rows this window stores and reads must be registered before the kernels name them:
-        // the granules of the positions below p0 + T (a no-op where the rows were pinned whole, or the arena
-        // already backs the prefix - the check is a handful of byte compares)
-        if (l.res > 0 && !kv_host_grow(l, p0 + T, err)) return false;
+        // (G3) the rows this window stores and reads must be there before the kernels name them: the host arena's
+        // granules of the positions below p0 + T, and the granules of the elastic whole-context rows - a no-op
+        // where they were pinned or allocated in full, or the reservation already backs the prefix (the check is
+        // a handful of byte compares)
+        if ((l.res > 0 && !kv_host_grow(l, p0 + T, err)) || !kv_grow_rows(l, p0 + T, err)) return false;
         part0(gp);
         if (cache_only) {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
@@ -7853,6 +8031,7 @@ struct Model::Impl {
             l.ext = l.dense = true;
             l.base = L[(size_t) df.tgt[(size_t) i]].base;   // (its trunk layer's RoPE: its rows sit in that cache)
             l.kv = L[(size_t) df.tgt[(size_t) i]].kv;
+            l.kvv = L[(size_t) df.tgt[(size_t) i]].kvv;     // (G3: and its elastic reservation, so its draft rows back too)
             l.ring = 0;
             if (!f32(hg, p + "input_layernorm.weight", l.attn_norm, err, E) ||
                 !f32(hg, p + "post_attention_layernorm.weight", l.ffn_norm, err, E) ||
@@ -9799,6 +9978,12 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
             (void) cudaGetLastError();
             err = "GPU " + std::to_string(gp.dev);
             return false;
+        }
+    // (G3) the elastic whole-context rows back the range the file lands in before any copy names it
+    for (int j = 0; j < copies; ++j)
+        for (int il = 0; il < x.g.n_layer; ++il) {
+            Layer& l = x.tp > 1 ? x.TL[(size_t) j][(size_t) il] : x.L[(size_t) il];
+            if (!l.swa && !x.kv_grow_rows(l, n, err)) return false;
         }
     // `bytes` of the file into every copy's rows at off (dst(j): copy j's base), then `skip` bytes passed over
     auto get = [&](const std::function<uint8_t*(int)>& dst, size_t off, size_t bytes, int il) -> bool {
