@@ -1,7 +1,7 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
 import {html, useRef, useState} from "./preact.js";
-import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
+import {GIB, ago, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {turboBadge} from "./turbo-core.js";
 import {fetchReport, loadNow, reqAll, speculationView, tierShares, waking} from "./server.js";
@@ -23,7 +23,6 @@ const Spark = ({values, max, tone = "", cls = ""}) => {
     ${p ? html`<path class="spark__area" d=${p.area}/><path class="spark__line" d=${p.line} vector-effect="non-scaling-stroke"/>` : null}</svg>`;
 };
 const Num = ({v, unit}) => html`<span class="stat__value">${v == null ? "–" : v}${v != null && unit ? html`<small>${unit}</small>` : null}</span>`;
-const Badge = ({tone, children}) => html`<span class=${`badge badge--${tone}`}><i class="badge__dot"></i>${children}</span>`;
 // the state badge of a live row (Monitor redesign 3): always the same 84px slot (css .badge.st), so the word
 // inside - Thinking, Writing, Reading, Queued, Idle, Paused - never moves the row's columns
 const StateBadge = ({tone, text, title}) => html`<span class=${`badge badge--${tone} st`} title=${title}><i class="badge__dot"></i><span class="badge__t">${text}</span></span>`;
@@ -146,97 +145,85 @@ function drafterName(name) {
 const CHAT_STATES = {queued: ["muted", "Queued"], reading: ["info", "Reading"], thinking: ["accent", "Thinking"],
                      writing: ["accent", "Writing"], tool: ["warn", "Tool call"]};
 
-// the request's queue priority (R122): a small tag on its row - high and low only, normal is the run
-// of the mill; a paused one says what it waits for in its detail line ("paused for a higher-priority request")
-const PriorityTag = ({p}) => (p === "high" || p === "low")
-  ? html`<span class=${`badge badge--${p === "high" ? "warn" : "muted"}`}><i class="badge__dot"></i>${p}</span>`
-  : null;
-
-// the "Right now" rows from /metrics' live.chats, pure (a page-logic test can run it): newest-queued first, a
-// summary like "3 writing, 1 reading, 2 waiting", and the first six with the rest counted (+N more)
+// the Now rows from /metrics' live.chats, pure (a page-logic test can run it): oldest start first (a stable
+// order - it shifts only when a chat starts or ends, never on a tick), one row for every chat queued or with
+// the engine whether there are 0, 1 or N of them, and the state counts the counter strip shows (the card
+// renders live's own, whose Queued also counts the requests stepped aside for a priority above them)
 export function chatsModel(m) {
   const chats = ((m && m.live) || {}).chats || [];
-  if (chats.length < 2) return null;
   const rows = [...chats].sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
   const n = {writing: 0, reading: 0, queued: 0};
   for (const c of rows) n[c.state === "queued" ? "queued" : c.state === "reading" ? "reading" : "writing"]++;
-  const summary = [[n.writing, "writing"], [n.reading, "reading"], [n.queued, "waiting"]]
-    .filter(([k]) => k).map(([k, w]) => `${k} ${w}`).join(", ");
-  return {rows, summary, shown: rows.slice(0, 6), more: Math.max(0, rows.length - 6)};
+  return {rows, n};
 }
 
-function RightNow({m}) {
-  const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
-  const [open, setOpen] = useState(false);            // the "+N more" chats of a busy batch expanded
-  const took = (s) => (s == null ? "" : s < 90 ? ` · ${fmt(s, s < 10 ? 1 : 0)} s` : ` · ${fmt(Math.floor(s / 60))} min ${fmt(s % 60)} s`);
-  const model = S.reload ? null : chatsModel(m);     // several chats: a row each; one chat: exactly as before
-  if (model) {
-    const chatRow = (c) => {
-      const [tone, text, btitle] = pausedBadge(c) || CHAT_STATES[c.state] || ["muted", c.state];
-      // the conversation id when the server gives one: a resumed turn keeps its chat's label across turns
-      const who = API_NAMES[c.label] || c.label || `chat ${c.conv != null ? c.conv : c.id != null ? c.id : ""}`.trim();
-      let pct = null, ptone = "accent", detail;
-      if (c.state === "reading") {
-        ptone = "info";
-        if (c.prompt_total) pct = Math.min(100, (100 * (c.prompt_read || 0)) / c.prompt_total);
-        // U5 read heartbeat: what the engine reports about once a second - the stage and done/new of this read
-        const hb = c.read_new != null ? ` · ${c.read_stage === "stage" ? "staging · " : ""}${fmt(c.read_done || 0)} / ${fmt(c.read_new)} new` : "";
-        detail = (c.prompt_total ? `${fmt(c.prompt_read)} / ${fmt(c.prompt_total)} prompt tokens`
-                : `${fmt(c.prompt_tokens)} prompt tokens`) + hb + (c.prefill_tok_s ? ` · ${fmt(c.prefill_tok_s)} tok/s` : "") + took(c.elapsed_s);
-      } else if (c.state === "queued") {
-        detail = `waiting${took(c.elapsed_s)}${c.prompt_tokens ? ` · ${fmt(c.prompt_tokens)} prompt tokens` : ""}`;
-      } else {
-        pct = c.max_tokens ? Math.min(100, (100 * (c.generated || 0)) / c.max_tokens) : null;
-        detail = `${fmt(c.generated || 0)}${c.max_tokens ? ` / ${fmt(c.max_tokens)}` : ""} tokens` +
-                 `${c.tok_s ? ` · ${fmt(c.tok_s, 1)} tok/s` : ""}${took(c.elapsed_s)}`;
-      }
-      return html`<div class=${`now__chat${turboBadge(c.turbo) ? " now__chat--turbo" : ""}`} title=${null}>
-        <span class="now__tags"><${StateBadge} tone=${tone} text=${text} title=${btitle}/><${PriorityTag} p=${c.priority}/><${TurboBadge} turbo=${c.turbo}/></span>
-        <div class="now__chat__body">
-          ${pct != null ? html`<div class="bar bar--sm" role="progressbar" data-tone=${ptone} aria-valuenow=${Math.round(pct)}
-            aria-valuemin="0" aria-valuemax="100" aria-label=${who}><span style=${`width:${pct}%`}></span></div>` : null}
-          <span class="now__chat__row"><span class="muted small">${who}</span><span class="now__detail num">${detail}</span></span>
-        </div></div>`;
-    };
-    const vis = open ? model.rows : model.shown;
-    return html`<section class="card card--side" aria-label="Right now">
-      <span class="card__title">Right now</span>
-      <span class="now__summary num">${model.summary}</span>
-      ${vis.map(chatRow)}
-      ${model.more ? html`<button type="button" class="btn btn--secondary btn--sm now__more" onClick=${() => setOpen(!open)}>
-        ${open ? "Show fewer" : `+${model.more} more`}</button>` : null}
-    </section>`;
-  }
-  let label = "Idle", tone = "muted", detail = "waiting for a request", pct = null, ptone = "accent";
-  if (S.reload) {
-    label = "Reloading"; tone = "info"; ptone = "info"; detail = `a ${ctxfmt(S.reload.to)} context`;
-  } else if (live.state === "reading") {
-    label = "Reading"; tone = "info"; ptone = "info";
-    if (live.prompt_total) { pct = (100 * live.prompt_read) / live.prompt_total; detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} prompt tokens`; }
-    else detail = `${fmt(live.prompt_tokens)} prompt tokens`;
-    const rs = (live.read_states || [])[0];   // U5 read heartbeat: the stage and done/new, updated every second
-    if (rs && rs.new != null) detail += ` · ${rs.stage === "stage" ? "staging · " : ""}${fmt(rs.done || 0)} / ${fmt(rs.new)} new`;
-  } else if (live.state === "generating") {
-    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Writing"; tone = "accent";
-    pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : null;
-    detail = `${fmt(live.generated)} tokens${took(live.elapsed_s)}`;
-  } else if (last) {
-    detail = `last answer: ${fmt(last.output_tokens)} tokens${took(last.duration_s)}`;
-  }
-  const running = live.state !== "idle";
-  const one = (live.chats || [])[0];   // one chat: its own Turbo, when it asked for any
-  if (live.paused_for_priority) { label = "Paused"; tone = "warn"; }   // the fixed badge says it in one word now
-  return html`<section class="card card--side" aria-label="Right now">
-    <span class="card__title">Right now</span>
-    <div class="now"><${StateBadge} tone=${tone} text=${label} title=${live.paused_for_priority ? PAUSED_TIP : null}/><${PriorityTag} p=${one && one.priority}/>${one && one.turbo ? html` <${TurboBadge} turbo=${one.turbo}/>` : null}<span class="now__detail num">${detail}</span></div>
-    ${pct != null ? html`<div class="bar" data-tone=${ptone} role="progressbar" aria-valuenow=${Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
-      aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}
-    <dl class="kv">
-      ${running && live.prompt_total ? html`<dt>Prompt read</dt><dd class="num">${fmt(live.prompt_read)} of ${fmt(live.prompt_total)}</dd>`
-        : last ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
-      <dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}</dd>
-      <dt>Waiting</dt><dd class="num">${live.queued > 0 ? fmt(live.queued) : "none"}</dd>
-    </dl>
+// The Now card (PLAN-m2-monitor-now): ONE layout for 0, 1 or N chats. A three-cell counter strip - Writing /
+// Reading / Queued, a zero muted, Queued counting the requests stepped aside for a priority too (live.queued
+// counts those) - and below it a list of fixed-height rows that SCROLL INSIDE the card: .nlist flexes to the box
+// the Throughput card sets (.mon__top stretches both to one height, contain:size keeps the list off the card's
+// size), so the top row of the page never changes height, more chats scroll instead of growing it, and the
+// "+N more" fold and the kv list are gone. A row, in fixed grid tracks: state badge (84px, a stepped-aside one
+// reads "Paused"), #conv plus its first words (ellipsised) and tok/s; then the progress meter, generated / max
+// compact and the elapsed clock. A value that does not apply is a "–" in its own slot - nothing is inserted or
+// removed as the state changes. The U5 read heartbeat lives here: a mostly-cached read shows "staging · done /
+// new" in the meta slot, and its per-request figures (the Throughput card once shows the engine's total alone).
+function Now({m}) {
+  const live = m.live || {}, last = (m.requests || [])[0], cap = (m.context || {}).capacity || {};
+  const model = chatsModel(m);
+  const convs = Object.fromEntries((live.conversations || []).map((c) => [c.id, c]));
+  const cnt = {writing: live.writing != null ? live.writing : model.n.writing,
+               reading: live.reading_n != null ? live.reading_n : model.n.reading,
+               queued: live.queued != null ? live.queued : model.n.queued};
+  const row = (c) => {
+    // the conversation id when the server gives one: a resumed turn keeps its chat's label across turns
+    const who = c.conv != null ? `#${c.conv}` : (API_NAMES[c.label] || c.label || `chat ${c.id != null ? c.id : ""}`).trim();
+    const conv = convs[c.conv];
+    const words = conv && conv.words ? conv.words.replace(/^"/, "") : "";
+    const [tone, text, btitle] = pausedBadge(c) || CHAT_STATES[c.state] || ["muted", c.state];
+    const reading = c.state === "reading";
+    let pct = null, rate = null, meta, metaDim = "";
+    if (reading) {
+      if (c.prompt_total) pct = Math.min(100, (100 * (c.prompt_read || 0)) / c.prompt_total);
+      rate = c.prefill_tok_s ? fmt(c.prefill_tok_s) : null;
+      if (c.read_new != null) {   // U5 read heartbeat: the stage and done/new of the new tokens, every second
+        meta = `${c.read_stage === "stage" ? "staging · " : ""}${compact(c.read_done || 0)}`;
+        metaDim = ` / ${compact(c.read_new)}`;
+      } else if (c.prompt_total) { meta = compact(c.prompt_read || 0); metaDim = ` / ${compact(c.prompt_total)}`; }
+      else meta = compact(c.prompt_tokens);
+    } else if (c.state === "queued") {
+      meta = c.prompt_tokens ? compact(c.prompt_tokens) : "–";
+      if (c.prompt_tokens) metaDim = " in line";
+    } else {
+      pct = c.max_tokens ? Math.min(100, (100 * (c.generated || 0)) / c.max_tokens) : null;
+      rate = c.tok_s ? fmt(c.tok_s, 1) : null;
+      meta = compact(c.generated || 0);
+      if (c.max_tokens) metaDim = ` / ${compact(c.max_tokens)}`;
+    }
+    if (c.paused_for_priority) rate = null;    // (a stepped-aside answer decodes nothing: the slot holds "–")
+    // the tags a fixed row has no column for (until the priority/flags columns come): what they said, in the tooltip
+    const tip = [`${who}${words ? ` ${words}` : ""}`,
+                 c.priority && c.priority !== "normal" ? `${c.priority} priority` : null,
+                 turboBadge(c.turbo) ? `Turbo ${turboBadge(c.turbo)}` : null].filter(Boolean).join(" · ");
+    return html`<div class="nrow">
+      <${StateBadge} tone=${tone} text=${text} title=${btitle}/>
+      <span class="nrow__who" title=${tip}>${c.conv != null ? html`<b>#${c.conv}</b> ` : ""}${words || API_NAMES[c.label] || c.label || ""}</span>
+      <span class="slot w5">${rate != null ? rate : "–"}</span>
+      <span class="nrow__bar"><span class=${`meter${reading ? " meter--info" : ""}`} role="progressbar"
+        aria-valuenow=${pct == null ? null : Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
+        aria-label=${`${who}${words ? ` ${words}` : ""}: ${text}`}><i style=${`width:${pct || 0}%`}></i></span></span>
+      <span class="nrow__meta"><span class="slot w6">${meta}</span>${metaDim ? html`<span class="muted">${metaDim}</span>` : null}</span>
+      <span class="slot w5 muted">${clock(c.elapsed_s)}</span></div>`;
+  };
+  return html`<section class="card nowc" aria-label="Now">
+    <div class="card__head"><span class="card__title">Now</span><span class="card__sub">${cap.slots ? `${fmt(cap.slots)} slots` : ""}</span></div>
+    <div class="counters">${[["Writing", cnt.writing], ["Reading", cnt.reading], ["Queued", cnt.queued]].map(
+      ([k, v]) => html`<div class=${`counter${v ? "" : " is-zero"}`}><span class="lbl">${k}</span><b>${fmt(v)}</b></div>`)}</div>
+    <div class="nlist">${S.reload ? html`<div class="nempty"><span>Reloading the model</span>
+        <span>a ${ctxfmt(S.reload.to)} context - requests wait until it is back</span></div>`
+      : model.rows.length ? model.rows.map(row)
+      : html`<div class="nempty"><span>Nothing running</span>${last ? html`<span>last answer <b>${fmt(last.output_tokens)}</b>
+          tokens · <b>${fmt(last.decode_tok_s, 1)}</b> tok/s · <b>${clock(last.duration_s)}</b></span>`
+          : html`<span>no request yet</span>`}</div>`}</div>
   </section>`;
 }
 
@@ -872,7 +859,7 @@ export function MonitorPage() {
       </div>
       ${m ? html`
         <${Banners} m=${m}/>
-        <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
+        <div class="mon__top"><${Throughput} m=${m}/><${Now} m=${m}/></div>
         <${Conversations} m=${m}/>
         <${ContextCard} m=${m}/>
         <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
