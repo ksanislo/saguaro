@@ -46,7 +46,10 @@
 # Production comes first: the box's llama-swap /running (SWAP_URL=, default http://127.0.0.1:8080) is checked before
 # the sweep and before EVERY run.  It must answer, and no model may be serving a request; a model merely LOADED also
 # stops it, since starting a second engine on the P40 would evict it (unload it, or IDLE_OK=1 if the card is really
-# free).  SWAP_URL= (empty) skips the check, for a box with no llama-swap, and says so loudly.
+# free).  The request counts are read from EXACT field names (busy_check's ACTIVE set, nested descriptors included), so
+# a config limit like max_queue_size is not mistaken for work and a row of an unknown shape still lands in the refuse
+# arm; --check-only against the live llama-swap once before the first window pins the real /running shape.
+# SWAP_URL= (empty) skips the check, for a box with no llama-swap, and says so loudly.
 #
 # Needs curl, nvidia-smi and a python (the install's .venv by default); the model already set up.  Table output last,
 # plus runs.jsonl (one line per run) - a run already in it is skipped, so an interrupted sweep resumes (FRESH=1 starts
@@ -209,23 +212,39 @@ try:
 except Exception:
     sys.exit("the /running answer is not JSON: refusing to start on a box whose production state cannot be read")
 rows = d.get("running") if isinstance(d, dict) else d
+# EXACT field names that mean "requests in flight / waiting".  A substring scan reads a config limit such as
+# max_queue_size or max_requests as busy work (the sweep would never start), and misses a count NESTED in the row's
+# model descriptor; this set matches whole lowercase keys and descends into nested dicts, so an unrecognised row
+# falls to the loaded arm, which refuses too - the gate stays fail-closed whichever way the schema turns out.
+# Run --check-only against the live llama-swap once before the first window to see the real /running shape.
+ACTIVE = {"active", "active_requests", "activerequests", "inflight", "in_flight", "inflight_requests",
+          "in_flight_requests", "requests_in_flight", "current_requests", "current", "processing",
+          "processing_requests", "processing_count", "active_count", "pending", "pending_requests",
+          "waiting", "waiting_requests", "queued", "queued_requests", "queue",
+          "num_active", "num_in_flight", "num_inflight", "num_processing", "num_pending", "num_waiting", "num_queued"}
+def inflight(obj):
+    n = 0
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, bool):
+                continue
+            if str(k).lower() in ACTIVE:
+                if isinstance(v, int):
+                    n = max(n, v)
+                elif isinstance(v, (list, dict)):
+                    n = max(n, len(v))
+            elif isinstance(v, dict):              # the nested model descriptor can carry the counters
+                n = max(n, inflight(v))
+    return n
 busy, loaded = [], []
 for r in rows or []:
     if not isinstance(r, dict):
         r = {"model": str(r)}
     m = r.get("model") or r.get("name") or "?"
     if isinstance(m, dict):                        # llama-swap nests the model descriptor
-        m = m.get("name") or m.get("id") or m
+        m = m.get("name") or m.get("id") or "?"
     name = str(m)
-    n = 0
-    for k, v in r.items():
-        lk = str(k).lower()
-        if isinstance(v, bool) or not any(t in lk for t in ("active", "request", "processing", "queue", "inflight")):
-            continue
-        if isinstance(v, int):
-            n = max(n, v)
-        elif isinstance(v, (list, dict)):
-            n = max(n, len(v))
+    n = inflight(r)
     if n > 0:
         busy.append("%s (%d in flight)" % (name, n))
     else:

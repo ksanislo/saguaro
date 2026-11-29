@@ -62,7 +62,10 @@ P40 (`ALLOW_OTHER_GPU=1` for another sm_6x box) - a second GPU is never selected
 llama-swap `/running` (`SWAP_URL`, default `http://127.0.0.1:8080`) is checked before the sweep **and before every
 run**, so a job that starts mid-night stops it at once; an unreachable endpoint, a non-JSON answer or a model with
 requests in flight all refuse, and a model merely *loaded* refuses too (a second engine on the card would evict it;
-`IDLE_OK=1` overrides, `SWAP_URL=` skips with a loud note). Other knobs: `--only`, `--pairs`, `CONTEXTS`, `DECODE`,
+`IDLE_OK=1` overrides, `SWAP_URL=` skips with a loud note). The in-flight counts are read from **exact** field names
+(`busy_check`'s `ACTIVE` set, scanned through nested model descriptors too), so a config limit like `max_queue_size`
+is never mistaken for work and a row of an unrecognised shape still lands in the refusing arm - `--check-only` once
+against the live llama-swap pins the real `/running` schema before the first window. Other knobs: `--only`, `--pairs`, `CONTEXTS`, `DECODE`,
 `--dry-run` (the plan and a wall estimate), `--report-only`, `--check-only`, `FRESH=1`, and `TABLE=1` to keep a future
 filled sm_61 table as the baseline (drop-one style) instead of forcing `SAGUARO_SM61_DEFAULTS=0`; runs land in
 `runs.jsonl` and a run already in it is skipped, so an interrupted sweep resumes.
