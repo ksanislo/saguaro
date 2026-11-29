@@ -116,9 +116,10 @@ All of these are optional; the details and every setting are in [SETTINGS.md](SE
   RAM, against the same questions one after another with the DSpark drafter
   ([how](SETTINGS.md#deepseek-v41-flash-several-requests-at-once)).
 - **Conversations kept:** the DeepSeek-V4.1-Flash-1017 engine holds one conversation: a prompt that continues it
-  reuses its state, anything else starts over. With `SAGUARO_DS4_SLOT_KEEP=1`, a conversation another request takes the
+  reuses its state, anything else starts over. A conversation another request takes the
   model from - a chat, or an agent's parent and workers - is set aside, and a request that continues it reads only its
-  new tokens: in RAM, or across a restart from the folder. Off by default. How many are kept in RAM, the folder, its
+  new tokens: in RAM, or across a restart from the folder (on by default; `SAGUARO_DS4_SLOT_KEEP=0` turns it off).
+  How many are kept in RAM, the folder, its
   size cap and how long a slot lives are settings too
   ([conversations kept](SETTINGS.md#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)).
 - **Loading the experts:** the engine reads the pack's expert regions into VRAM and RAM at start. Once a region's
