@@ -1,71 +1,69 @@
-# Fix report - REVIEW-RESULT.md (round 2) against the M5 branch (PROPOSAL 6/7, ADDENDUM 6/7)
+# Fix report - REVIEW-RESULT.md (round 3) against the M5 branch (PROPOSAL 6/7, ADDENDUM 6/7)
 
-The round-2 review: one FIX-FIRST finding and three nits - all four fixed, one commit each, every behavioural
-one verified by running the pre-fix code as well as the fixed (the review's own range `f7339a90..HEAD` untouched;
-the round-1 report is history, `5d3790fa2`). Fix range `e0ffdb9bc..40afa6339`.
+The round-3 review: one FIX-FIRST finding and two nits - all three fixed, one commit each, the behavioural one
+verified by running the pre-fix file as well as the fixed. Fix range `f2743f44e..2a556279f` (69b74f0c5,
+26f2f201f, 2a556279f); the round-2 report is history, `78989b149`.
 
-## Finding 1 (FIX) - the Experts card throws for Hy4-Flash before its first answer - fixed (78659207d)
+## Finding 1 (FIX) - the Pinned RAM cell claims a give-back that never happened on Inkling 2 - fixed (69b74f0c5)
 
-`serve/web/monitor.js`: `Tiers`' tiers-check reads `t && t.now` before `t.now`, the shape its two neighbours
-at :488 and :498 already use - :498 lets a hy4 page through with `tiers: null` on purpose (its card is the
-start's INFO placement, shown before an answer's readings) and `serve/server.py` leaves `tiers` null until the
-first STAT, so the line `e46f48e58` put there threw on every Hy4-Flash start and restart. Verified by running
-both files in Node over four pre-STAT pages (scratch script after `scratch/hy4-check.mjs`): HEAD throws
-`TypeError: Cannot read properties of null (reading 'now')` on `hy4NoStat` and renders the card with one STAT;
-the fixed file renders the card in both and changes nothing else (ik2's words-only card, glm's no card).
-The test: no page rendered an hy4 page before, so the hy4-before-first-STAT page went into
-`test_tier_advice_never_prints_without_the_experts_card` (the test the same window's finding 6 created) - its
-card is present (`aria-label="Experts"`, from the INFO placement) and no tier advice prints without a STAT to
-advise from; pre-fix that render throws, so the node run exits non-zero and the test fails before and passes
-after. `hasExpertTiers` (:455) was checked, not changed - it guards `t` itself, as the review said of :89.
+`serve/web/monitor.js`: the current / full contrast is gated on `engine_kind === "qfn"` (one `ramPair` in the
+cell's rule). The review's engine gate, not the `gave > 0` gate, for its stated reason: QFN's other relief route
+(`layer.cpp:1129`) shrinks tiers with no line to sum, so a sum gate can hide a real shrink; the engine gate is
+exact, because the pair is only two views of one tier where the INFO figure *is* the tier (QFN's `generate.cpp`
+INFO and STAT), no other engine reports an INFO `ram_gb` at all, and Inkling 2's pair is structurally apart
+(server.py's `ik2_log_facts` whole pinned set against `ik2_stat`'s that minus the VRAM cache - the 14.7 against
+4.7 its own `test_server.py:3416/:3424` pin). The give-back sentence needs no second gate: its line is QFN's own
+and `ExpertRamGaveback.poll` returns 0.0 for drivers without `log_path`/`log_start`, which is every ik2 run's.
 
-## Finding 2 (NIT) - dead CSS the rewrite left, and a report line that says it was deleted - fixed (6fbec445a)
+Verified by running both files through one render (scratch script after `ram-check.mjs`, over `serve/web` and a
+copy of `f2743f44e`'s `monitor.js` in `scratch/w-r3/pre|post`): pre-fix the offload page's cell reads
+`160 · 4.7 / 14.7 GB` with "Full size 14.7 GiB at the start.", and with every expert in VRAM `0 · 0.0 / 14.7 GB`
+with the same sentence - a claimed 14.7 GiB give-back on a tier holding nothing; the fixed file shows `4.7 GB`
+and `0.0 GB` with no "Full size" and no other change, and QFN's cell is untouched (`71.2 / 96.0 GB`, the full
+give-back sentence).
 
-`serve/web/monitor.css`: `.tiles`, `.tiles--4`, `.tile`, `.tile__sub` and `.tile .spark` deleted. Producer check
-over `serve/web/*.js` and `tools/*.mjs`: nothing emits those classes (the only name hit is `mtiles--4`, a
-different rule), and no remaining CSS references them - the phone fold only restyles `.mtiles`/`.mtiles--4`,
-and `.mtile .spark`/`.sys__tile .spark` are the sparkline rules in use; `.sw--free` stays. That makes
-`REPORT-m5-monitor-context.md`'s line true rather than editing it: those rules have now actually gone with the
-old card (`.tierbar` had already gone, `.tile .spark` and `.tiles--4` are part of the named families). No test
-reads the stylesheet, so there is nothing to run this out of; `serve.test_dashboard` re-run anyway: OK.
+The test: `test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit` (the review's second option) now
+renders a fourth page - the ik2 INFO (`ram_gb 14.7`, `cache_gb 10.0`) with the STAT its `ik2_stat` derives
+(`vram_gb 10.0`, `ram_gb 4.7`) - and pins the cell to one figure three ways: the legend cell's GB text is
+`4.7 GB`, its tooltip carries no "Full size", and the page has no `4.7 / 14.7` anywhere; the QFN page now also
+pins its pair text `71.2 / 96.0 GB` (the extraction regex was widened from the title to the whole cell, the
+round-2 assertions keep working on `[0]`). Pre-fix that test fails (the cell text is the pair, verified over the
+`pre` copy), after it passes. `REPORT-m5-monitor-context.md` follows in the same commit: the ADDENDUM bullet
+says the contrast is on QFN, and the open-question line now states the gate and why the ik2 pair can never
+contrast.
 
-## Finding 3 (NIT) - the low-RAM banner reads a floor the engine prints even when it parks nothing - fixed (b5ad3278c)
+## Finding 2 (NIT) - the two-card row shows an empty column when one card is absent - fixed (26f2f201f)
 
-`serve/web/monitor.js` `memoryPressure`: the low-RAM line takes the gate the parked-budget rule already had,
-hoisted to one `budget = +pk.budget_bytes > 0` both rules use. The review's first option; the reason it is the
-right one here: `generate.cpp` sets `free_bytes` from `SAGUARO_PARK_FREE_MIB` (16384 default) and prints
-`park_free_mib` on every serve whatever the cache is, while `park_budget`/`budget_bytes` is the engine's
-`budget_live()` and reads 0 with `--conversation-cache-mib 0` - so the gate says nothing exactly when the
-"close other programs" advice would describe a mechanism that cannot run. (`park_free_mib` appears in no other
-engine's INFO either, so the other engines' floors were already 0; `eng.park_pool` was rejected as the gate -
-it is the pool switch, not the budget, and the budget is the figure the sibling rule already trusts.) The
-doc comment now says why. Test: `test_memory_pressure_gets_a_banner` gains the cache-off page (the synthetic
-under-floor page with `budget_bytes: 0`) - pure call returns `[]`, and the rendered Banners carry neither line
-(verified in Node: the pre-fix file nags it with the one line, the fixed one is silent, and the legitimate
-under-floor/over-budget page keeps both lines). `REPORT-m5-monitor-context.md`'s ADDENDUM 7 bullet now tells
-the gate too. No report open-questions line was needed since the rule itself changed.
+`serve/web/monitor.css`: `.row2 > :only-child { grid-column: 1 / -1; }` - the review's rule - so the lone
+Context card spans the row when the engine reports no expert tiers (dense: no STAT; the ik2 drafts-only STAT
+this branch renders at `test_dashboard.py:2117`; hy4 `experts=0`), while two cards keep the 1fr/1fr pair. The
+review's parenthetical asked for the same rule at the 1020px fold; it is deliberately not repeated there:
+`.row2` itself sits outside the media query, so the new rule already applies at the fold, where one column makes
+the span what auto-placement gives anyway - a duplicate would be a rule with no effect, the kind round-2
+finding 2 flagged. The reverse case (no `max_context`, the review calls it theoretical) needs nothing: the lone
+Experts card auto-places in the first track, and the half-width complaint was the Context card's. No test reads
+the stylesheet and no render asserts CSS, so there was nothing to pin; the page-logic renders keep passing.
 
-## Finding 4 (NIT) - one tooltip sentence spells the same unit two ways - fixed (40afa6339)
+## Finding 3 (NIT) - the task report trails the branch it describes - fixed (2a556279f)
 
-`serve/web/monitor.js`: `Full size 96.0 GB at the start; 4.25 GiB given back...` became all-GiB - the review's
-"the ADDENDUM's own wording should win" (`ref/ADDENDUM.md` item 6: "gave back N GiB"), which is also how the
-engine's own log line spells it; both figures are binary sums, so nothing of the number changes. The cell's
-`71.2 / 96.0 GB` label is `gb()`'s card-wide "GB" convention and stays (the tooltip explains the log's figure,
-which is a GiB sum). Pinned by a new page-logic test
-`test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit`, which renders the page three ways and slices
-the RAM cell's tooltip out of the markup (htm strips `key`, so the anchor is the cell's `sw e-ram` swatch):
-shrunk (full sentence, one GiB spelling), re-extended (sum named, no "Full size"), and no give-back (sum
-silent) - and asserts no tooltip carries a `GB` spelling at all (verified: HEAD's file prints `96.0 GB` there,
-the fixed one `96.0 GiB`). `REPORT-m5-monitor-context.md`'s quoted tooltip follows, with a parenthetical that
-both figures are binary.
+`REPORT-m5-monitor-context.md`: the tests-run table's final row reads `serve.test_dashboard` (97) with the note
+that that is 94 plus the three page-logic tests the fix rounds added (the review's count, verified here), and
+the "Tests updated and added" bullet names all four new `serve/test_dashboard.py` tests with what each pins -
+`test_memory_pressure_gets_a_banner` (plus its parking-off half, true since b5ad3278c),
+`test_the_context_card_is_a_headline_a_bar_a_legend_and_a_disclosure`,
+`test_tier_advice_never_prints_without_the_experts_card` (with the round-2 hy4 page) and
+`test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit` (with this round's ik2 pair) - as the plan
+asks of the report, rather than leaving them to this file alone.
 
 ## Tests run (the plan's modules, one at a time, this checkout)
 
-`serve.test_dashboard` 97 OK (96 + the new tooltip test; run after each of the four fixes, and the touched
-test alone before and after) · `serve.test_server` 188 OK (final, after all four) ·
-`tools/test_helper_dashboard.mjs` PASS (renders the Tiers card and Banners this branch touched).
-Pre-fix checks ran from `git show HEAD:<file>` copies under `scratch/` (`hy4-check.mjs`, `mp-check.mjs`,
-`tip-check.mjs`); no repository file was touched for them.
+`serve.test_dashboard` 97 OK (after finding 1 and at the tip; the touched test alone first, and the extended
+test over the pre-fix file in `scratch/` as described above) · `serve.test_server` 188 OK ·
+`tools/test_helper_dashboard.mjs` PASS (it renders the Tiers card and Banners the finding touched). One note:
+run as `python -m serve.test_server` that module reports "Ran 185" - the same gap reproduces at the branch base
+`f7339a90c` (185 that way, 188 as `python -m unittest serve.test_server`, checked in a scratch worktree), so it
+is a pre-existing quirk of loading that module as `__main__`, not this branch's; the review's 188 is the
+`unittest` form, which is what is quoted here.
 
-No change to `serve/qfn_engine.py` or `engines/qfn/serve/server.py`: all four fixes live in the shared
-`serve/web/`, its tests and the report, so nothing was owed to `tools/saguaro/extract_qfn_engine.py`.
+No change to `serve/qfn_engine.py` or `engines/qfn/serve/server.py`: all three fixes live in `serve/web/`, its
+test and the report, so nothing was owed to `tools/saguaro/extract_qfn_engine.py`.
