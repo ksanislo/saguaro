@@ -232,8 +232,9 @@ inline size_t yarn_plain_reuse_min() {
     }();
     return v;
 }
-/// Whether a request that stays plain passes over a checkpoint of `tokens` at `rope_level`, `deepest` being the longest
-/// of its conversation (the deepest one is that conversation going on, which it always may take).
+/// Whether a request that stays plain passes over a checkpoint of `tokens` at `rope_level`, `deepest` being the deepest
+/// of that conversation's CHECKPOINTS (the convention every caller passes - the live/whole state is checked by the
+/// caller outside this rule, never skipped; the deepest checkpoint is that conversation going on, which it always may take).
 inline bool yarn_plain_skips(int rope_level, size_t tokens, size_t deepest) {
     if (rope_level == 0 || tokens >= deepest) return false;
     const size_t min = yarn_plain_reuse_min();
