@@ -1,127 +1,121 @@
-# P125x fix report (review f61d10d44, FIX-FIRST): finding -> what changed or why not
+# P125x fix report (card test batch 3 review, REVIEW-RESULT.md committed as fb3f629f2, FIX-FIRST 1): finding -> what changed or why not
 
-Branch saguaro/q1-p125x-resume-keep at REVIEW-RESULT.md's "P125x review - FIX-FIRST". One FIX-FIRST
-finding and six nits; four nits taken, two left with reasons. Each fix is its own commit; no file was
-handed to a sub-agent and serve/qfn_engine.py was only ever produced by tools/saguaro/extract_qfn_engine.py.
+Branch saguaro/q1-p125x-resume-keep. One FIX-FIRST finding, no nit section this round; the finding is
+fixed in the engine (3e9d81676). No file was handed to a sub-agent; serve/qfn_engine.py was
+only ever produced by tools/saguaro/extract_qfn_engine.py (and was not due for change).
 
-## 1. FIX-FIRST - a refused park spilled a paused read's file with half-written cells as complete - FIXED (acad11587, engines/qfn/src/program/generate.cpp only)
+## 1. FIX-FIRST 1 - "the low read ended before position 60000 (cut 3)" - the read ERRORED: it froze inside the second in-chunk resume until the stall watchdog stopped the engine - FIXED (prefill.cpp + layer_pause.hpp + layer_pause_test.cpp)
 
-The finding as written: park_body attaches the pause to the image and MOVES the rows into it
-(generate.cpp:11531-11548), then clears the live record (drop_read_pause at 11547) BEFORE put (11550);
-if the RAM park is refused - `put` says no when `n > budget_ - held` (conversation_cache.hpp:536) or
-make_room cannot free enough (its 432-455 / evict_oldest 463-477, where P125x made the OTHER paused parks
-immovable, widening this very refusal) - the `if (!stored) spill()` ran with `read_pause.pos < 0` already,
-spill_current's guard (11288) passed, and spill_from filed `live` THROUGH the paused chunk with
-`SessionDir::write_now`, which carries no pause guard (write()'s backstop, session_dir.cpp:140, is not on
-that path, and a fresh capture never carries a pause field) - a file that looks complete while its cells
-above the pause hold only the layers below it, untrustable by the trust cap because a disk image never
-says it is paused.
+### The review's first question, answered from the log
 
-Fix exactly as the review words it: `if (!stored && !parked_paused) spill();` (generate.cpp:11564), with
-a comment naming the reason. The read's rows left with the refused image either way (put only moves the
-image into the cache on success), so skipping the spill leaves the honest UNSAVED the policy promises:
-the next request re-reads, exactly like the drop_unsaved releases. The other spill in that park - the
-RAM-floor path at 11525 - sits BEFORE the clear, where spill_current's own guard still holds, and was
-left alone.
+ref/card-mortar-c3/engine.log after 00:21:58 - the read neither finished nor passed a cut quietly:
 
-Why `!parked_paused` and not a pre-clear "was paused" flag: the record at 11532 can only be armed while
-`sp` holds the rows (the DONE keep needs `sp.pause_rows_bytes() > 0`, 23876; the restore arms only when
-give_pause took the rows back, 20969-20978; drop_read_pause is the only clear of both), so the guarded
-`if (!pause_rows.empty())` cannot see a paused record with empty rows - `parked_paused` is exactly
-"this park cleared a live pause".
+- `:291` 00:21:58.964 `priority: the low prompt read continued: 56,320 of 80,198 tokens reused` - the
+  P125x keep held (PROGRESS's 42,240 / 56,320 figures are the engine's own `RESUME`, and both reached
+  their pause positions: the reuse bar itself is satisfied).
+- `:292-297` the read heartbeat then repeats `reading the prompt: 42,240 of 80,198 tokens` at 40, 50,
+  60, 70, 80 and 90 s - the position never moved again.
+- `:298` 00:22:49.565 `no progress for 60 s during a request (reading the prompt (batched): layer 13 of
+  the prompt chunk from token 42240) - stopping the engine ... (issue #29)`, `:299` `0 layers served
+  since the last finished step`.
+- `:301-311` the stall report: every expert-pool worker parked/sleeping, `host idle for 64743 ms`
+  (since ~00:21:46, i.e. before the resume even ran its first layer), `threads waiting on the disk: 0`.
+- `:312-322` the watchdog released the verify window's GPU waits (the GPU had finished - nothing was
+  stuck on the card) and the engine exited the stop with FATAL signal 6 - that abort is the stop's own
+  exit (#29's restart mechanic), not a second bug.
+- `:323` the low request returned `done: 0 tokens in 93 s`.
 
-Test: none added, per the review's own note - park_policy_test.cpp tests the header alone and
-test_priority's fakes never reach the C++ park. CARD NOTE for the manager's lost_read.sh run: the
-refusal path needs the parked pause (~550 MiB of rows) to exceed the budget a pool-shrink left - the
-mortar shape that produced this round's refusals - and its observable is the invariant, not a printed
-line: a lost_read PASS whose "continued: M" figures never exceed their "paused at P" positions and whose
-final pass reuses the whole prompt says nothing was filed mid-pause; a FAIL whose REUSED figure exceeds
-the last pause's position after a RAM-pressure release is this spill.
+So: **ended with an error** - the resumed read froze at layer 13 of the chunk from 42,240 and the
+60 s stall watchdog killed the engine, which is why no position >= 60000 ever appeared and cut 3
+FAILed. The review's alternative branch - "the read is simply faster now and passes 60000 between the
+test's polls" - is ruled out by exactly these lines (a faster read would have MOVED the heartbeat and
+finished `done: N tokens`, not frozen for 90 s at the pause position). The test's cut-3 position is
+therefore NOT made to come from what the read reached: with the engine fixed, the fixed 60,000 cut is
+legitimate, and the bar stays strict as written (each `continued: M reused` must reach its `paused at
+P` position - already true in this run - and the read must finish - this fix is what makes it).
 
-## 2. LOW (carried) - an abandoned paused park pins RAM to the hard floor at the default SAGUARO_PARK_IDLE_S = 0 - NOT CHANGED
+### The cause - Prefill::run_impl, three sites that knew nothing about l_from
 
-No fix is asked and none is cheap and local: the only knobs are the default (generate.cpp:10938) or a
-new pause-only idle rule. The default applies to EVERY parked conversation, not just paused ones -
-raising it silently changes the release policy of the whole cache (an active conversation's parked
-prefix could start leaving after N idle seconds on boxes that never asked for it), and the last time a
-pause story changed this default (P125j's 0) the manager round reverted it. With make_room/evict holding
-the park (the review agrees that hold is wanted - it is step 2's own hole-1e fix) the severe floor frees
-it, which is the documented last resort; the idle exit is a documented option, not the only door.
-Default policy is the manager's call (a SAGUARO_PARK_IDLE_S set in the card config already exercises the
-idle pass) - left for that decision rather than decided inside a fix round.
+P125j added the in-chunk resume: a restored pause feeds its rows back and the chunk's layer loop starts
+at the saved layer (`l_from`, prefill.cpp:3250-3260). But c3 is the FIRST time a resumed read ever ran
+that path a second time: before P125x the second resume always fell back to the stale checkpoint (the
+11-28 card run's engine lines `42240 reused + 28160 read` / `... + 37953 read`,
+ref/lost-read-engine-mortar-20261128.log:231/:285 - every later run re-read from a full chunk boundary,
+l_from == LB everywhere). With the keep fixed, resume 2 entered the paused chunk at layer 13 - and:
 
-## 3. LOW - "never evicted" over-claimed (drop_superseded still removes a genuinely superseded paused entry) - FIXED as the wording (fe2b6d1a3, report only)
+1. **The stream-ring deadlock (the freeze itself).** The chunk's expert stream is built over EVERY
+   layer `[LB, LE)` (`seq`, old prefill.cpp:3493-3531), but the layer loop walks from
+   `seq_start[l_from]` (the fused walk :4326 and the streamed walk :5374 both start there). The entries
+   of the SKIPPED layers are never consumed, so `give_back` (:3632) never advances `a_consumed` across
+   them, while the threaded issuer (:3594-3623) is throttled to `a_consumed + ring` (:3600; the ring is
+   96 on this WMMA card, ring_slots() :329). Once `seq_start[l_from]` stands past the ring, the
+   consumer spins in `wait_issued(k)` (:3628) for copies the issuer may never issue, and the issuer
+   spins waiting for a consumption that never comes. These two spins are the only host-side waits
+   before layer 13's first kernel - exactly the report's shape: stage frozen at layer 13, expert pool
+   and its host idle, no disk wait, GPU finished. (Resume 1 survived only because that chunk's
+   skipped-layer entries fitted under the ring - :243-244 show its layers-13..47 pass completing; the
+   second chunk's skipped set, after two park/restore cycles and two RAM-tier give-backs, exceeded it.)
+2. **The ordinal corruption behind it.** `qsa_index`/`gdn_index` (the per-layer state indexes feeding
+   `qsa_states[qsa_index]`, :3863, and `gdn_state + gdn_index`, :3827) were seeded under `LB` only. A
+   chunk resumed at 13 counted passes from zero, so every running layer addressed the session state
+   one ordinal short, per skipped QSA/GDN layer, of the layer it actually was: it read the reused
+   prefix from, and wrote the chunk's cells into, ANOTHER layer's state. The read would have COMPLETED
+   with silently wrong K/V - so fixing only the deadlock would have made the card pass while corrupting
+   the conversation.
+3. The chunk's first `kv_prefetch_after(LB, qsa_index)` (:3446) scanned for the first streamed-QSA layer
+   from the stage's first layer instead of the resumed chunk's.
 
-Behaviour left exactly as the review grades it ("genuinely superseded ... defensible"): the new park
-holds everything the removed one did plus more. The invariant sentence in REPORT-p125x-resume-keep.md
-step 2 now reads what the code does: NEVER on disk, never written, and NEVER evicted by
-make_room/evict_oldest nor released by park::release - with drop_superseded's genuine-supersede case
-named beside it and kept in the open questions, as both rounds asked.
+### What changed (engine only; generate.cpp, serve and the wire untouched)
 
-## 4. LOW - the batch driver's `reused` is one attribute shared by all slots - NOT CHANGED
+- `engines/qfn/include/strata/program/layer_pause.hpp:70-74` - new pure
+  `ordinals(first_layer, is_qsa, qsa, gdn)`: the QSA/GDN layer counts below the first layer a chunk runs.
+- `engines/qfn/src/prefill/prefill.cpp:3397-3407` - the ordinals seed at `l_from` through that helper
+  (the layers the resume skipped hold this chunk's cells from the read's FIRST pass, at their own
+  ordinals); `:3446` - the first KV prefetch scans from `l_from`; `:3504-3513` - the stream build skips
+  `l < l_from`: a resumed chunk queues no ring slots and no stager jobs for layers it does not run
+  (their blobs were read in the first pass anyway - the entries were pure SSD/PCIe waste when they did
+  not deadlock). `seq_start[l] < l_from` stays a consistent empty range for both walks and the peer ring.
+- `engines/qfn/src/program/layer_pause_test.cpp` - 17 new checks for `ordinals`: the card's 48-layer
+  every-4th-QSA shape at the exact c3 resume (13 -> qsa 4 / gdn 9), one-past-the-model (12 / 36), a
+  layer-split stage `[20,41)` read whole (seed == the old 0..LB loop: 5 / 15) and resumed at 21 / 23,
+  all-QSA and no-QSA models, and a negative first layer.
 
-Same shape as the pre-existing `self.progress` the review itself names: the QFN protocol's RESUME line
-carries no slot id on the solo-GEN leg and the server's continued line (serve/server.py:6006-6016) reads
-the driver attribute without knowing which slot served the request, so a per-slot figure needs a protocol
-plumbing (slot-tag the RESUME, key `reused` per slot, route it to the waiting request's own read) across
-generate.cpp's batch printf, the _control reader and the Service line - not a cheap nit, with zero
-observable effect at the batch_slots=1 the card and both TheResumeLine cases use. The corruption risk
-here is a wrong DISPLAYED figure beside slot interleaving; the engine's own reuse (the thing step 2
-protects) is per-request in the engine and untouched. Left as an open plumbing item.
+Non-resumed reads are untouched by construction: `l_from == LB` unless a pause was adopted, so the
+seed is the identical count, the prefetch argument is the identical value, and the skip condition is
+never true - dead-branch-for-dead-branch as every P125 round has required.
 
-## 5. LOW - kill -0 succeeds for the dead-but-unreaped child, so the instant bail could still spin - FIXED (9f780abf7, tools/card_tests/lost_read.sh only)
+Test coverage: no committed test can reach the GPU run (test_priority's fakes never build `seq`; the
+ring handshake is prefill-internal threads), so the pure part was detached and checked (the 17 checks pin the
+seed rule - the card's resume at 13 needs qsa 4 / gdn 9, exactly what the old seed at `LB` = 0, hence
+(0, 0), could never produce; there is no red/green demonstration to show, the function is new). The
+card is the observable: after this fix a second resume prints its `continued` figure,
+the heartbeat MOVES again (56,320 at the resumed chunk's end, then past 60,000), cut 3 pauses the read
+inside the chunk from 70,400 (the shape the 11-28 run reached from full-chunk resumes:
+`the read paused at chunk 0 (the chunk from token 70400) ... 382 MiB`), the last resume reuses ~80,193,
+and the low request answers - with no `no progress for 60 s` line.
 
-Added a `low_running` helper - kill -0 plus the ps state, a Z child has ended the read too, with no ps
-answer it believes kill -0 as before - and the three LOW_PID bails (the position wait and both new
-instant bails) use it, so a returned-but-unreaped low request fails its wait at once instead of spinning
-toward the 90 s give-up. bash -n clean.
+## 2. Nits - none this round
 
-## 6. DOC - report citations drifted against the merged tree - FIXED (fe2b6d1a3, REPORT-p125x-resume-keep.md only)
-
-Every cited line re-grepped at the final tree of this round (which is where the review's own numbers
-must move again after the fix commit's +5 at generate.cpp:11559): captures 21574-21578 / 21919-21948,
-DONE keep 23876-23905, park block 11531-11548 with the guard at 11551, adopt 20969-20995, go_on clamp
-21167-21195, RESUME print 21227, periodic checkpoints 12012-12045, park_tick 19121-19207;
-session_dir's same-head clause 196 (was 191 - the pre-fix file), entries_of 19-29, release()'s
-write_drop branch with its refusal at 52-58, plan()'s drop pass 154-160, SavedConversation's comment
-180-190, make_room/evict_oldest 432-477; serve/server.py's own line driver at 2249-2251 solo / 2488-2491
-route / property 1944-1960 (was ":1523+"), continued line 6006-6016 with resume_note at 6238, engines
-solo RESUME 3050 (was 3039-3041), _control 1955-2036 generated into qfn_engine.py 1510-1591, per-request
-reset 1885 (was 1874). Passages that describe the PRE-fix hole say pre-fix instead of citing a line the
-fix no longer has.
-
-## 7. DOC (carried) - report prose cites outside-repo paths - FIXED in this round's prose (fe2b6d1a3; this file)
-
-REPORT-p125x-resume-keep.md's build/test section now names "the pinned ggml checkout (third_party/
-llama.cpp at 3cf03257f, outside this repo)" and "the install's venv interpreter" instead of the /data
-and /opt paths; this fix report likewise carries no absolute out-of-repo path. The old FIX-REPORT.md
-line the review cited is gone with this file's replacement (its content stands in git history). No
-secrets anywhere, as the review verified; the card scripts' /opt .venv DEFAULT line is the pre-existing
-convention the review excuses, so it stays.
-
-## 8. DOC - serve/server.py:420 stale comment + the carried P124v2 stale-stage_ms nit - FIXED (2987b4dc9, serve/server.py only)
-
-(1) The SAGUARO_PRIORITY_IDLE_S comment still said a batch slot's read is NEVER cut (keeps_stopped_read
-and not batch) - the range's own P125m gate cut that claim: the comment now states the shipped rule
-(a --batch read is cut while the engine pauses it, pauses_batch_read; an engine without the pause still
-runs its cut read on). (2) The stale-stage_ms nit: _read_span_s subtracts stat.read_hb's stage_ms, and
-this tree's merges never took the P124v2 round-3 fix - the read_hb clears at _read_start and the restart
-branch live on c10ddb6a3, which is NOT an ancestor of this branch (verified with git merge-base), so a
-PREVIOUS read's last beat shrank a new read's span and gated the stall check with an old beat. Both
-clears restored at both sites (under status_lock like their neighbours), comments kept short and named
-for the round. engines/qfn/serve/server.py untouched; extract_qfn_engine.py run and it reproduces
-serve/qfn_engine.py byte-identical (sha256 7f4587be, same as the review's, tree left clean).
+The review is the single FIX-FIRST; it carries no nit section, so nothing else was changed. The round-3
+carried items stay as previously reasoned (the belt/cumulative-readout merge reminder is a merge note,
+not this diff's debt; LOWs 2 and 4 stand with their stated reasons).
 
 ## What ran here
 
-- serve.test_priority (the plan's module, ALONE, once after all code edits): 83 tests OK in 115.2 s.
-- engines/qfn/src/program/generate.cpp: g++ -fsyntax-only with scratch/build-p125x-card's own
-  DEFINES/INCLUDES/FLAGS: RC 0, one warning, pre-existing (unused variable, far from the change).
-- serve/server.py: py_compile OK; engines/qfn/serve/server.py untouched, the extractor reproduces
-  serve/qfn_engine.py byte-identically (7f4587be unchanged).
-- tools/card_tests/lost_read.sh: bash -n OK; the low_running shape was reasoned through (kill -0 true +
-  state Z -> bail; no ps -> kill -0's verdict), no card run.
-- park_policy_test.cpp NOT built or run (the plan names only serve.test_priority; the C++ change is the
-  one park-path line above, syntax-checked). No builds, no servers, no GPUs.
+- QFN sm_75 BUILD OK in the NEW `scratch/build-p125x-c3` (`tools/qfn/build.sh`, CUDA 13.1, the pinned
+  ggml 3cf03257f; 180 targets, the pre-existing nvcc warnings only; `saguaro-qfn` links).
+- `engines/qfn/src/prefill/prefill.cpp`: `g++ -fsyntax-only` with scratch/build-p125x-card's own
+  DEFINES/INCLUDES/FLAGS - RC 0, no warnings.
+- `engines/qfn/src/program/layer_pause_test.cpp`: compile-checked with g++ -std=c++20 (not run: the
+  plan names serve.test_priority alone).
+- serve.test_priority (the plan's module, ALONE, once after all code edits): 83 tests OK in 114.1 s.
+- The extractor reproduces serve/qfn_engine.py byte-identically (sha256 prefix 7f4587be, tree clean);
+  engines/qfn/serve/server.py was not touched this round.
+- HIP syntax check: `tools/hip_syntax_check.py` needs a ROCm clang install (`--rocm`), which this box
+  lacks (same note as the card-test rounds before). The change adds no `cuda*`/`hip*` name at all
+  (pure C++ seeds and loop bounds), so `engines/qfn/include/strata/strata_hip.h` needs no new shim and
+  the HIP compile surface is unchanged - the card's own HIP build is the real check.
+- No servers, no GPUs, no sub-agents.
 
-Commits: acad11587 (1), 9f780abf7 (5), 2987b4dc9 (8), fe2b6d1a3 (3/6/7), this file (the report).
+Commits: fb3f629f2 (the round's review text), 3e9d81676 (the fix: prefill.cpp, layer_pause.hpp,
+layer_pause_test.cpp), this file.
