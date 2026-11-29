@@ -3311,7 +3311,7 @@ class RequestStat:
         self.read_cur = None        # its read interval in Service.reads while one runs (closed when the answer starts)
         self.at_engine = False                            # it holds an engine place now (a fair slice lets it go)
         self.engine_t0 = None                             # when the engine took it (the real read time starts here)
-        # who this request is in the Monitor's "Right now": a stable id, the client it came from and when it queued
+        # who this request is in the Monitor's "Now": a stable id, the client it came from and when it queued
         self.id, self.api, self.queued_at = None, None, None
         self.conv = None                                # the Conversation its opening names (its row in the card)
         # shared with other answers (several at once): the most decoding beside it, and the engine's total rate
@@ -3394,7 +3394,7 @@ class Service:
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.running: set[RequestStat] = set()          # every request with the engine now, reading or writing
-        self.waiting: set[RequestStat] = set()          # requests in the FIFO for their first turn (the "Right now" rows)
+        self.waiting: set[RequestStat] = set()          # requests in the FIFO for their first turn (the "Now" rows)
         self._req_ids = itertools.count(1)              # stable per-request ids for the Monitor (live.chats)
         self.ended = collections.deque(maxlen=6)        # the last few that ended (kept for older readers of /metrics)
         # the Monitor's Conversations rows: recent conversations by their last turn (LRU, idle CONV_IDLE_S on gone;
@@ -5006,7 +5006,7 @@ class Service:
         return round(read_s, 3), round(decode_s, 3)
 
     def _chats_list(self, now):
-        """The Monitor's "Right now": one row per request queued or with the engine, built from the per-request
+        """The Monitor's "Now": one row per request queued or with the engine, built from the per-request
         state (not the single shared status), both drivers - ids stable for the request's life.  Each row: its
         own read/write progress and rates, and - when the engine reports kv_bytes_token - the cache its context
         costs now, split VRAM / RAM where the cache streams (kv_resident positions in VRAM, the rest pinned RAM)."""
@@ -5118,7 +5118,7 @@ class Service:
     def _convs_list(self, now) -> list:
         """(status_lock held) /metrics' live.conversations: one entry per conversation - the ones with a turn queued
         or in the engine first (their `turn` holds the per-request fields a row showed today), the idle ones after,
-        most recently used first.  The cache split is the "Right now" rows' (kv_bytes_token, VRAM window)."""
+        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window)."""
         info = getattr(self.engine, "info", None) or {}
         kbt = info.get("kv_bytes_token")
         kbt = float(kbt) if isinstance(kbt, (int, float)) and not isinstance(kbt, bool) and kbt > 0 else None
@@ -5163,7 +5163,7 @@ class Service:
 
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): every chat in a slot - active or
-        idle-in-slot, the "Right now" and idle conversation rows - summed over the positions the engine can hold at
+        idle-in-slot, the "Now" and idle conversation rows - summed over the positions the engine can hold at
         once.  Used splits into VRAM (each chat's positions inside its KV window), RAM (its positions streamed to
         pinned RAM) and PARKED (conversations the engine parked in RAM outside its slots - its VRAM lines' `parked=`,
         their positions only as its own bytes per position says); a conversation saved on disk is in neither.
@@ -5197,7 +5197,7 @@ class Service:
         else:                                              # 8 x 1M positions bind (or no budget figures to compare)
             kind, which, cap = "positional", "", pos_cap
         win = info.get("kv_resident") if isinstance(info.get("kv_resident"), (int, float)) else 0
-        stream = 0 < win < max_ctx                         # (the "Right now" rows' split, the same rule)
+        stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
         for e in convs:
             n = int(e.get("context_used") or 0)
@@ -5265,7 +5265,7 @@ class Service:
                 # Prefill figure and its label - the mean above stays what one chat's engine reported (as before)
                 "prefill_tok_s": round(pre_rate, 1) if s.get("busy") else None,
                 "reading_n": reading_n,
-                "chats": chats,                         # (every chat queued or with the engine: the "Right now" rows)
+                "chats": chats,                         # (every chat queued or with the engine: the "Now" rows)
                 "tok_s_window_s": RATE_WINDOW_S if s.get("busy") and writing else None}
         progress = getattr(self.engine, "progress", None)
         if state == "reading":
@@ -6481,7 +6481,7 @@ class Service:
         with self.status_lock:
             stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail)
             self.status["queued"] += 1
-            self.waiting.add(stat)                      # (the Monitor's "Right now": queued until its turn comes)
+            self.waiting.add(stat)                      # (the Monitor's "Now": queued until its turn comes)
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
