@@ -1491,6 +1491,45 @@ def engine_log_tail(log: str | None, offset: int = 0, n: int = 20) -> list:
     return [x.rstrip()[:500] for x in text.splitlines() if x.strip()][-n:]
 
 
+# ADDENDUM 6: when KV streaming needs more RAM for a K/V host copy than is free, the engine shrinks the expert
+# RAM tier and says so - "the expert RAM tier gave %.2f GiB back (%.2f asked)" (engines/qfn/src/core/layer.cpp).
+# What those lines add up to since this start is the Monitor's Experts RAM cell ("current / full GB", its tooltip
+# naming the sum): read from the engine's log as they are written, each line once, the same incremental tail the
+# QFN driver uses for its conversation-cache lines (engines/qfn/serve/server.py, ConvCacheLog).
+EXPERT_RAM_GAVEBACK = re.compile(r"the expert RAM tier gave (\d+(?:\.\d+)?) GiB back")
+
+
+class ExpertRamGaveback:
+    """GiB the expert RAM tier has given back since the engine's current start, summed from its log lines."""
+    READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+
+    def __init__(self):
+        self.key, self.pos, self.gb = None, 0, 0.0
+
+    def poll(self, path, start) -> float:
+        """The sum after the log's new lines; `start` is where the engine's current run began in it."""
+        if not path or start is None:
+            return self.gb if self.key == (path, start) else 0.0
+        if self.key != (path, start):                   # another start of the engine: its sum starts empty
+            self.key, self.pos, self.gb = (path, start), start, 0.0
+        try:
+            size = os.path.getsize(path)
+            if size < self.pos:                         # the log was emptied or replaced
+                self.pos = 0
+            if size - self.pos > self.READ_MAX:         # grew faster than the Monitor polls: the newest window
+                self.pos = size - self.READ_MAX
+            with open(path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read(size - self.pos)
+        except OSError:
+            return self.gb
+        end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
+        self.pos += end
+        for m in EXPERT_RAM_GAVEBACK.finditer(data[:end].decode("utf-8", "replace")):
+            self.gb += float(m.group(1))
+        return self.gb
+
+
 # Windows NTSTATUS codes of a process the system ended (a crash, not an exit the engine chose): the same table the
 # batch driver keeps (engines/qfn/serve/server.py), so both engines' crashes say the same thing on the page.
 _WIN_CRASH = {0xC0000135: "a DLL the program needs was not found", 0xC00000FD: "stack overflow",
@@ -3423,6 +3462,8 @@ class Service:
         self.loop_guard = True
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
+        # ADDENDUM 6: what the expert RAM tier has given back since this start, from the engine's log lines
+        self._gaveback = ExpertRamGaveback()
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -5307,6 +5348,10 @@ class Service:
             tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
                                               ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo",
                                                "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
+            gb = self._gaveback.poll(getattr(self.engine, "log_path", None),
+                                     getattr(self.engine, "log_start", None))   # (ADDENDUM 6, from its log lines)
+            if gb > 0:
+                tiers["ram_gaveback_gb"] = round(gb, 2)
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),

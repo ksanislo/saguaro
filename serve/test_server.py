@@ -11,6 +11,7 @@ import random
 import string
 import sys
 import io
+import tempfile
 import threading
 import time
 import unittest
@@ -866,6 +867,46 @@ class PrometheusMetrics(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class ExpertRamGiveback(unittest.TestCase):
+    """ADDENDUM 6: the Monitor's Experts RAM cell reads the tier's current size against the full one its INFO
+    line claimed, and "gave back N GiB" - summed from the engine log's "the expert RAM tier gave X GiB back"
+    lines (engines/qfn/src/core/layer.cpp), read once each from where the engine's current start began."""
+
+    LINE = ("saguaro: KV streaming: the host copy grows by 2.00 GiB with 1.50 GiB of RAM available: "
+            "the expert RAM tier gave {} GiB back (2.50 asked)\n")
+
+    def test_summed_once_per_line_since_this_start(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "</think>\n\nok", max_context=CTX)
+        eng.stat = {"tok_s": 21.5, "vram_hit": 0.95, "ram_gb": 58.0, "time": 1.0}
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])     # (no log at all: no figure, not a zero)
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text(self.LINE.format("3.00"), encoding="utf-8")   # a line from an EARLIER start
+            eng.log_start = log.stat().st_size
+            eng.log_path = str(log)
+            self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])   # (what precedes the start is not this run's)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("saguaro: KV streaming: the host copy is pinned with cudaHostRegister\n")
+                f.write(self.LINE.format("1.25"))
+                f.write(self.LINE.format("1.75"))
+                f.write("half a line, read whole next time")             # (not a line end yet: not read)
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.0)
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.0)   # (each line read once)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(" ... and here it ends\n")                        # the half line completes: 1.25 + 1.75
+                f.write(self.LINE.format("0.50"))
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.5)
+            eng.log_start = log.stat().st_size                            # another start: its sum starts empty
+            self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])
+
+    def test_the_line_is_the_one_the_engine_prints(self):
+        """The line fed above is the format of the one the engine writes (engines/qfn/src/core/layer.cpp)."""
+        src = (ROOT / "engines/qfn" / "src" / "core" / "layer.cpp").read_text(encoding="utf-8")
+        self.assertIn('"expert RAM tier gave %.2f GiB back (%.2f asked)\\n"', src)
 
 
 class ReplyOpening(unittest.TestCase):
