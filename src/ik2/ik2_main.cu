@@ -2161,8 +2161,9 @@ bool kv_take(Model& M, size_t bytes, std::string& err) {
     mem_info(&fr2, &tot2);
     g_kv_taken_experts += n_taken;
     std::fprintf(stderr, "saguaro ik2 kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB of VRAM"
-                         " returned to the card (free now %.2f GiB, %d slots left in VRAM since the load)\n",
-                 n_taken, freed / 1073741824.0, fr2 / 1073741824.0, EC.total_slots());
+                         " returned to the card (free now %.2f GiB, %d slots left in VRAM, %d experts demoted since"
+                         " the load)\n",
+                 n_taken, freed / 1073741824.0, fr2 / 1073741824.0, EC.total_slots(), g_kv_taken_experts);
     std::printf("NOTE kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB returned to the card"
                 " (free now %.2f GiB); their picks read through the bus until the tier is reloaded\n",
                 n_taken, freed / 1073741824.0, fr2 / 1073741824.0);
@@ -10822,8 +10823,11 @@ int main(int argc, char** argv) {
             //  sit below it - the auto-drafting trial's give-back before READY returns even the start step's
             //  chunks to the free list, and the first conversation's kv_grow takes them again.)
             if (g_kv_vmm && !g_kvvma.empty())
-                std::printf("KVVRAM dev=%d chunk_mib=%zu total=%zu committed=%zu free=%zu\n", g_kvvma.front().k.dev,
-                            g_kv_chunk_b >> 20, (size_t) g_kvc.n_total, (size_t) g_kvc.used, (size_t) g_kvc.free());
+                std::printf("KVVRAM dev=%d chunk_mib=%zu total=%zu committed=%zu free=%zu experts_demoted=%d\n",
+                            g_kvvma.front().k.dev, g_kv_chunk_b >> 20, (size_t) g_kvc.n_total, (size_t) g_kvc.used,
+                            (size_t) g_kvc.free(), g_kv_taken_experts);   // (the merge review 11-29's NIT: g_kv_taken_experts
+                            //  was a stat with no print - the b4 counter stands on the map line now, as g_kv_given
+                            //  rides its give-back line)
             use_dev(0);
             CU(cudaSetDevice(0));   // (GPU 1 was made current above without use_dev: g_cur still says 0)
             if (g_par > 1) std::printf("READY %d stop multi=%d\n", ctx_s, g_par);
