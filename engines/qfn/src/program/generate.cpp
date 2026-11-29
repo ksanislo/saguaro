@@ -17361,8 +17361,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      ConvCheckpoint* turn) -> int64_t {
             BSlot& sl = bs[(size_t) b];
             const int64_t n = (int64_t) r.ids.size();
-            if (kept <= 0 || kept > n - 1 || r.img || sl.tainted || sl.active) return 0;   // (a picture is never
-            //  reused from the slot; #879's tainted state may have seeded the read; a decoding slot has other work)
+            if (kept <= 0 || kept > n - 1 || r.img || sl.tainted || sl.active) {   // (a picture is never
+                //  reused from the slot; #879's tainted state may have seeded the read; a decoding slot has other work)
+                if (ckpt_pool.on()) {   // (what the caller moved in goes back to the pool, not just freed)
+                    for (ConvCheckpoint& c : grid) ckpt_pool.give(std::move(c));
+                    if (msg != nullptr && !msg->ids.empty()) ckpt_pool.give(std::move(*msg));
+                    if (turn != nullptr && !turn->ids.empty()) ckpt_pool.give(std::move(*turn));
+                }
+                return 0;
+            }
             std::vector<ConvCheckpoint> checks = slot_grid_settle(sl.checks, std::min(resume, kept), r.ids, grid);
             if (msg != nullptr && !msg->ids.empty() && (int64_t) msg->ids.size() <= kept) checks.push_back(std::move(*msg));
             if (turn != nullptr && !turn->ids.empty() && (int64_t) turn->ids.size() <= kept) checks.push_back(std::move(*turn));
@@ -17371,10 +17378,16 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.ids.assign(r.ids.begin(), r.ids.begin() + (size_t) kept);
             sl.cached = true;
             sl.partial = false;
-            sl.img = r.img;   // (false: the slot holds this text conversation now, not the picture one it may have held)
+            sl.img = false;   // (the slot holds this TEXT conversation now, not the picture one it may have held
+                              //  before this read - adm_prepare never cleared the slot's own flag, and a slot marked
+                              //  for pictures is never matched by a text prompt again)
             sl.cvec = cvec_cached;
             turn_slot[(size_t) b].reset();          // PLAN-p124a2: what the slot holds now is its file's next whole write
             turn_slot[(size_t) b].adopt_clear();
+            if (ckpt_pool.on()) {                   // (a message/turn checkpoint above `kept` was not taken along)
+                if (msg != nullptr && !msg->ids.empty()) ckpt_pool.give(std::move(*msg));
+                if (turn != nullptr && !turn->ids.empty()) ckpt_pool.give(std::move(*turn));
+            }
             return kept;
         };
         // the whole checkpoints a multi read had taken above `resume` and at or below `kept`: its stage parts
