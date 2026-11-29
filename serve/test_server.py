@@ -3611,3 +3611,133 @@ class AllowNetworks(unittest.TestCase):
             self.assertEqual(out.getvalue().count("refused a connection from 10.1.2.3"), 1)
         finally:
             httpd.server_close()
+
+
+class NetworkSettings(unittest.TestCase):
+    """Settings > Network (GET/POST /api/network): the client networks the server answers (the config's "allow")
+    and the low-priority idle grace (SAGUARO_PRIORITY_IDLE_S, default 5).  Both saved into the run config like the
+    port - the entries checked like parse_allow does - and followed at once, no restart.  The refusing of a client
+    itself is AllowNetworks'; here it is the settings API."""
+
+    def setUp(self):
+        import tempfile
+        from serve.server import parse_allow
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = Path(self.tmp.name) / "maya-test.json"
+        self.cfg.write_text(json.dumps({"exe": "strata", "args": ["--max-context", "32768"],
+                                        "allow": ["192.168.40.0/22"]}, indent=1))
+        os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.config_path = str(self.cfg)
+        self.httpd = serve(self.svc, port=0, allow=parse_allow(json.loads(self.cfg.read_text())["allow"]))
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+        os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
+
+    def req(self, method, path="/api/network", body=None, headers=None):
+        h = {"Content-Type": "application/json"} if body is not None else {}
+        h.update(headers or {})
+        r = urllib.request.Request(self.base + path, method=method, headers=h,
+                                   data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def saved(self):
+        return json.loads(self.cfg.read_text())
+
+    def test_get_reports_the_applied_list_the_grace_and_a_config(self):
+        code, b = self.req("GET")
+        self.assertEqual((code, b["allow"], b["saved"]), (200, ["192.168.40.0/22"], True))
+        self.assertEqual(b["idle_s"], 5.0)                    # (SAGUARO_PRIORITY_IDLE_S unset: the default 5)
+
+    def test_allow_saved_to_the_config_and_followed_at_once(self):
+        code, b = self.req("POST", body={"allow": ["192.168.41.7/22", "10.0.0.5"]})
+        # (as parse_allow reads them: a host address carries /32)
+        self.assertEqual((code, b), (200, {"allow": ["192.168.40.0/22", "10.0.0.5/32"]}))
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22", "10.0.0.5/32"])
+        self.assertEqual(self.saved()["args"], ["--max-context", "32768"])     # (the rest kept)
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertTrue(self.httpd.verify_request(None, ("192.168.41.1", 5000)))    # (inside the /22)
+            self.assertFalse(self.httpd.verify_request(None, ("203.0.113.9", 5000)))    # (outside it, from now)
+
+    def test_allow_emptied_back_to_every_client(self):
+        code, b = self.req("POST", body={"allow": []})
+        self.assertEqual((code, b), (200, {"allow": []}))
+        self.assertEqual(self.saved()["allow"], [])
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertTrue(self.httpd.verify_request(None, ("203.0.113.9", 5000)))
+
+    def test_a_bad_entry_is_refused_with_nothing_saved(self):
+        for value in (["192.168.400.0/22"], ["192.168.40.0/22", "not-a-network"], "everything", {"x": 1}):
+            code, b = self.req("POST", body={"allow": value})
+            self.assertEqual(code, 400, value)
+            self.assertIn("allow", b["error"]["message"])
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22"])            # (as it was)
+
+    def test_grace_saved_and_followed_at_once(self):
+        from serve.server import priority_idle_seconds
+        code, b = self.req("POST", body={"priority_idle_s": 2.5})
+        self.assertEqual((code, b), (200, {"idle_s": 2.5}))
+        self.assertEqual(self.saved()["priority_idle_s"], 2.5)
+        self.assertEqual(priority_idle_seconds(), 2.5)          # (the queue re-reads it on every grant check)
+        code, _ = self.req("POST", body={"priority_idle_s": 0})               # (0 = no grace)
+        self.assertEqual((self.saved()["priority_idle_s"], priority_idle_seconds()), (0, 0.0))
+
+    def test_a_bad_grace_is_refused_with_nothing_saved(self):
+        for value in ("x", -1, 3601, None, True):
+            code, _ = self.req("POST", body={"priority_idle_s": value})
+            self.assertEqual(code, 400, value)
+        self.assertNotIn("priority_idle_s", self.saved())
+        self.assertIsNone(os.environ.get("SAGUARO_PRIORITY_IDLE_S"))
+
+    def test_both_fields_or_one(self):
+        code, b = self.req("POST", body={"port": 8080})
+        self.assertEqual(code, 400)
+        self.assertIn("priority_idle_s", b["error"]["message"])
+        code, b = self.req("POST", body={"allow": [], "priority_idle_s": 1})
+        self.assertEqual((code, b), (200, {"allow": [], "idle_s": 1.0}))
+
+    def test_only_the_apps_own_page_may_change_it(self):
+        code, _ = self.req("POST", body={"allow": []}, headers={"Origin": "http://elsewhere.example"})
+        self.assertEqual(code, 403)
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22"])
+
+    def test_without_a_config_nothing_can_be_saved(self):
+        self.svc.config_path = None
+        for body in ({"allow": []}, {"priority_idle_s": 5}):
+            code, b = self.req("POST", body=body)
+            self.assertEqual(code, 400, body)
+            self.assertIn("without a config", b["error"]["message"])
+
+    def test_under_a_supervisor_the_supervisor_owns_the_server(self):
+        self.svc.supervisor = "llama-swap"
+        code, b = self.req("POST", body={"allow": []})
+        self.assertEqual(code, 409)
+        self.assertIn("llama-swap", b["error"]["message"])
+
+    def test_the_config_key_starts_where_the_page_left_it(self):
+        from serve.server import apply_server_env, priority_idle_seconds
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({"priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 7.5)
+        with unittest.mock.patch.dict(os.environ, {"SAGUARO_PRIORITY_IDLE_S": "1"}, clear=True):
+            apply_server_env({"priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 1.0)      # (the environment keeps the lead)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({"env": {"SAGUARO_PRIORITY_IDLE_S": "1.5"}, "priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 1.5)      # (as over every server setting, the config's env leads)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({})
+            self.assertEqual(priority_idle_seconds(), 5.0)      # (and the default stays 5)

@@ -1,5 +1,6 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
-// second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
+// second, the MCP servers, the context size and port (each a restart), the network (the allow list and the low-
+// priority idle grace, both followed at once), the update, the shared settings and the report.
 import {api, ctxfmt, esc, fmt, headers, modelLabel} from "./lib.js";
 import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
 
@@ -528,6 +529,59 @@ export async function confirmPort(n) {
   S.hint = "";
   emit();
   toast("error", "Saguaro is not back yet", `Open ${url} when it is.`, 30000);
+  return true;
+}
+
+// ------------------------------------------------------------------ Network: the allow list and the low-priority idle grace
+export async function loadNetInfo() {
+  if (unloaded()) return S.netInfo;              // (behind llama-swap api/network would load the model)
+  try { S.netInfo = await api("api/network"); } catch (e) { S.netInfo = null; }
+  emit();
+  return S.netInfo;
+}
+// the allow list as the page holds it: words separated by commas and spaces, [] = every client
+export const allowList = (text) => String(text || "").split(/[,\s]+/).filter(Boolean);
+// the entry check parse_allow does, told in the page's own words: an address, or one with /a prefix length
+// (IPv6 by its shape; parse_allow still has the last word when the list is saved)
+export const allowError = (text) => {
+  const pfxOk = (pfx, max) => pfx == null || /^\d{1,3}$/.test(pfx) && +pfx <= max;
+  const bad = allowList(text).find((t) => {
+    const [addr, pfx] = t.split("/");
+    if (addr.includes(":")) {
+      const [ip, scope] = addr.split("%");   // (a scoped address, as parse_allow takes it in)
+      return !/^[0-9a-fA-F:.]+$/.test(ip) || (scope != null && !/^[a-zA-Z0-9._-]+$/.test(scope)) || !pfxOk(pfx, 128);
+    }
+    const oct = addr.split(".");
+    return oct.length !== 4 || !oct.every((x) => /^\d{1,3}$/.test(x) && +x <= 255 && String(+x) === x)
+      || !pfxOk(pfx, 32);
+  });
+  return bad ? `${bad} is not a network like "192.168.40.0/22" or an address.` : "";
+};
+export const idleError = (text) => (/^\d+(\.\d+)?$/.test(String(text).trim()) && +text <= 3600
+  ? "" : "Use a number of seconds from 0 (no grace) to 3600.");
+const postNetwork = async (body, fail) => {
+  try {
+    S.netInfo = await api("api/network", {method: "POST", body});
+    emit();
+    return true;
+  } catch (e) { toast("error", fail, e.message, 6000); return false; }
+};
+export async function saveAllow(text) {
+  const bad = allowError(text);
+  if (bad) { toast("error", "The allow list did not change", bad, 6000); return false; }
+  if (!await postNetwork({allow: allowList(text)}, "The allow list did not change")) return false;
+  toast("success", "Allow list saved", allowList(text).length
+    ? "New connections from those networks (and from this PC) are answered; others are closed. The list is in the run config."
+    : "Every client the listening address reaches is answered again. The run config says so.", 6000);
+  return true;
+}
+export async function saveIdleGrace(text) {
+  const bad = idleError(text);
+  if (bad) { toast("error", "The idle grace did not change", bad, 6000); return false; }
+  if (!await postNetwork({priority_idle_s: +String(text).trim()}, "The idle grace did not change")) return false;
+  toast("success", "Idle grace saved", +text
+    ? `Low requests wait ${String(text).trim()} s after an answer before they start again.`
+    : "Low requests start as soon as the model is idle.", 6000);
   return true;
 }
 
