@@ -417,7 +417,7 @@ def priority_idle_seconds() -> float:
     """SAGUARO_PRIORITY_IDLE_S (5): the idle rule (R122) - a low request starts, or resumes after a pause, only
     when nothing normal or high runs or waits AND none finished in the last this many seconds (0 = no grace):
     a person's follow-up a few seconds after an answer finds the model where they left it."""
-    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4: parks are fast now; 0 once a read can pause between layers)
+    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch slot's read is cut only while its engine pauses it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read, the P125m gate; an engine without it drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
 
 
 class FairLock:
@@ -6229,13 +6229,19 @@ class Service:
                         # no timer, and only for engines that keep a stopped read: GLM by its PAUSE, a multi
                         # conversation engine or solo with keeps_stopped_read (the line engine keeps a cancelled
                         # read, generate.cpp #573; maya-metal drops one, so it never claims it), and QFN by its
-                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - a QFN
-                        # BATCH slot's cancelled read is dropped, nothing of it reaches the next BGEN, so its
-                        # read runs on; every other engine's read runs to its end rather than lose what it read.
+                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - and
+                        # since P125m by its cut under --batch too: the read on the engine's own reader thread
+                        # pauses between two LAYERS of its chunk and is kept with the conversation (generate.cpp
+                        # captures the pause on that leg; the engine's INFO batch line says layer_pause=1 while
+                        # SAGUARO_LAYER_PAUSE is on - its pauses_batch_read), so the cut lands within one layer
+                        # pass. A batch engine without that pause still drops a cut read (nothing of it reaches
+                        # the next BGEN), so its read runs on, as before; every other engine's read runs to its
+                        # end rather than lose what it read.
                         if (prio < PRIORITY_HIGH and t0 is None and not pausing and not emb and not self.stopping
                                 and ((getattr(self.engine, "can_pause", False) and getattr(self.engine, "multi", 0))
                                      or (getattr(self.engine, "keeps_stopped_read", False)
-                                         and not getattr(self.engine, "batch", 0)))):
+                                         and (not getattr(self.engine, "batch", 0)
+                                              or getattr(self.engine, "pauses_batch_read", False))))):
                             pos = self._read_position()
                             if pos and pos[0] < pos[1] and self.fifo.step_aside(prio):
                                 # (the decision held; the last waiter can still have left the line by now -
@@ -6368,9 +6374,19 @@ class Service:
             hold[0] = False
             if preempt:
                 stat.paused_for_priority = True
+                if produced:
+                    where = f"answer paused at {len(produced)} tokens"
+                else:
+                    where = f"prompt read paused at {pos[0]:,} of {pos[1]:,} prompt tokens"
+                    # P125j: a QFN solo read cut BETWEEN two layers of a chunk says where on its DONE
+                    # (paused_layer/paused_chunk/paused_at) - name it: the chunk's lower layers were read,
+                    # and the next call of this prompt goes on at that layer, not at the chunk's end.
+                    lp = fresh if fresh is not last0 and isinstance(fresh, dict) else None
+                    if lp is not None and isinstance(lp.get("paused_layer"), int):
+                        where += (f", inside chunk {lp.get('paused_chunk', -1)} at layer {lp['paused_layer']}"
+                                  f" (the chunk from token {lp.get('paused_at', -1):,})")
                 print(f"[saguaro] priority: a {PRIORITY_NAMES[prio]} "
-                      f"{f'answer paused at {len(produced)} tokens' if produced else f'prompt read paused at {pos[0]:,} of {pos[1]:,} prompt tokens'}"
-                      f" for a {preempt}-priority request ({waiting} waiting)", flush=True)
+                      f"{where} for a {preempt}-priority request ({waiting} waiting)", flush=True)
             else:
                 print(f"[saguaro] fair slice: {len(produced)} tokens written, the engine goes to the next request "
                       f"({waiting} waiting); this one continues after it", flush=True)
@@ -10284,18 +10300,31 @@ def _qfn_engine_class():
         the fair-slice PAUSE of the GLM engine does not apply (QFN admits and yields slots itself).  A STOP is its
         cut: SOLO, a stopped request keeps its conversation, so an answer or a half-read prompt continues from the
         token it reached (see keeps_stopped_read) - which is what lets a priority preemption cut a solo QFN read.
-        In a batch slot a stopped request's conversation is kept for the answer, but its half-read prompt is not:
-        a stopped batch read runs again from 0 on its next BGEN, so the preemption never cuts a batch read."""
+        Under --batch the READS still run on the control lines (one at a time, the slots decoding beside them);
+        since P125m a stopped batch read is kept too - the engine pauses it between two LAYERS of its chunk and the
+        next request continues at that layer (the P125j pause, generate.cpp's concurrent reader leg) - and the
+        engine says so on its INFO batch line (`layer_pause=1`, off with SAGUARO_LAYER_PAUSE=0), which is what
+        pauses_batch_read reads.  A batch SLOT's cancelled read is still dropped ("a read that failed keeps
+        none"): those reads report no read position, so the preemption does not see them anyway."""
         can_pause = False
         keeps_stopped_read = True      # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
-        #  the SOLO GEN path only: engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ...
-        #  it stays the live conversation", printed as "cancelled request keeps its conversation: N tokens live").
-        #  A BATCH slot's cancelled read is dropped, not kept: "a read that failed keeps none" - the BRA 0 cancel
-        #  and the BSTOP path clear the slot's read and ids and hand every checkpoint back to the pool
-        #  (generate.cpp, the cancelled-read and BSTOP branches), and the driver frees the slot with nothing held
-        #  for the next BGEN (leaving "queued" it drops its held tokens) - which is why Service._sliced fires the
-        #  read preemption for this engine only while it runs solo (`not engine.batch`).
+        #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
+        #  conversation", printed as "cancelled request keeps its conversation: N tokens live") and, for a read cut
+        #  BETWEEN two layers, the P125j keep ("the read paused at chunk c, layer l: ... MiB of chunk rows stay
+        #  with it").  P125m: that keep arms on the --batch concurrent-reader leg too, so the read preemption cuts
+        #  a batch read as well - but only while the engine reports the layer pause (pauses_batch_read below):
+        #  an older engine, or SAGUARO_LAYER_PAUSE=0, drops a cut batch read ("a read that failed keeps none" -
+        #  the BRA 0 cancel and the BSTOP path clear the slot's read and hand the checkpoints back), and such a
+        #  read must run on rather than lose what it read.
+
+        @property
+        def pauses_batch_read(self) -> bool:
+            """The engine stops a --batch prompt read at a LAYER boundary and keeps what it read: its INFO batch
+            line says `layer_pause=1` (generate.cpp, while Prefill::layer_pause_wanted() - SAGUARO_LAYER_PAUSE,
+            default on).  Service._sliced's read preemption cuts a batch read only with this; without it the old
+            rule holds and the read runs to its end rather than lose what it read."""
+            return bool(self.batch) and str(self.info.get("layer_pause") or "") == "1"
         vram_reserve = QE.StrataEngine.vram   # the VRAM give-back command; self.vram (below) is the Monitor's lines
 
         def __init__(self, *a, **kw):

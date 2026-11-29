@@ -1725,7 +1725,8 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            if eq and key in ("chunk", "experts_streamed",
+                              "paused_layer", "paused_chunk", "paused_at"):   # P125j: where a layer pause cut it
                 try:
                     self.last[key] = int(value)
                 except ValueError:
@@ -2040,6 +2041,17 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("RESUME "):          # P125x: the reused tokens of the read on these lines (the
+                #  same figure the solo generator parses at its RESUME branch, and the one the engine's DONE
+                #  carries): the engine prints it before its first PP line, so when the shared server's cut read
+                #  comes back and logs "the <prio> prompt read continued: N of M tokens reused" (serve/server.py,
+                #  P124b) the first item this generator yields already carries the engine's REAL figure -
+                #  without this branch the batch driver left self.reused at the per-request 0 and the line said
+                #  0 reused for a read that reused 42,240 (mortar lost_read.sh, 2026-11-28)
+                try:
+                    self.reused = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
             elif line.startswith("RHB "):                # U5 read heartbeat: the pump kept read_live current; a
                 yield None                               #  per-second heartbeat for whoever watches the read
             elif line.startswith("RDONE "):               # the read on the control lines ended (per-request stats)
