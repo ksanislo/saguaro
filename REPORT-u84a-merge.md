@@ -121,9 +121,13 @@ is here).
   they include `glmd_arch.cuh`, `glmd_had.cuh`, `glmd_rope.cuh`, `glmd_f16_guard.hpp`,
   `glmd_route.hpp` and `maya/core/glm_env.hpp`, none of which is in HEAD (upstream ships 17
   `glmd_*` files; Saguaro's glm-dsa drop took only these).  Nothing compiles them; if U84c ever
-  serves GLM-DSA again the siblings must come with them.
+  serves GLM-DSA again the siblings must come with them.  Their knobs (`MAYA_GLMD_MLA_DEC`,
+  `MAYA_GLMD_PF_RDNA`) came in under upstream's names; the intake rename has moved them to
+  `SAGUARO_GLMD_*` (getenv reads and comments alike) - nothing is documented or wired yet.
 - `src/ds4/ds4_lane_parity.cpp`: includes `ds4_par_exp.h`, which this tree now has (`src/ds4/ds4_par_exp.h`,
   taken from upstream in the fix round); no target names the file today (DS4_LANE_PARITY is unwired).
+  Its `MAYA_DS4_LANE_PARITY_SCALAR` read and its `ds4:` log prefix arrived in upstream's form; the
+  rename has made them `SAGUARO_DS4_LANE_PARITY_SCALAR` and `saguaro ds4:` as everywhere here.
 - `src/hy4/ds4/ds4_par_exp.h` is the hy4 fork's byte-identical copy of the same header.
 
 ## Changes that can alter answers (KL check on the card - the manager runs it)

@@ -235,7 +235,7 @@ constexpr size_t kMlaH64Smem = 97088;
 /// HIP (S7): B9.5's arithmetic on RDNA 3 / 3.5 / 4's wave32 WMMA (gfx1100-1102, gfx1150-1151, gfx1200-1201) in ~27 KiB
 /// of LDS - a block per (16 heads, query row), Q in registers, 16-cell tiles, O in WMMA accumulators.  kv_lora 512,
 /// qk_rope in {0, 64}, n_head % 16 == 0, T <= 65535.  False (nothing launched; the caller runs mla_prompt_f32) for any
-/// other call, any other device, a CUDA build, or MAYA_GLMD_PF_RDNA=0.
+/// other call, any other device, a CUDA build, or SAGUARO_GLMD_PF_RDNA=0.
 bool mla_prompt_rdna(const MlaPrompt& a, void* stream);
 /// Whether the current device takes mla_prompt_rdna (cached per device; false on CUDA builds).
 bool mla_prompt_rdna_ok();

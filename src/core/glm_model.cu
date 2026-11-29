@@ -1302,8 +1302,9 @@ void Glm5Model::pen_free() {   // (on this part's device)
 
 void Glm5Model::dump_logits(const float* logits, int T, cudaStream_t s) {
     // SAGUARO_GLM_DUMP_LOGITS=<file> (a test, off unless set): every logit row a token is picked from (sampled picks and the greedy argmax sites), in call order - int32
-    // n_vocab, int32 0, then the rows as float32 (harness/glm/oracle.sh hashes them: GLM's logit-level check, the
-    // counterpart of maya-ds4's --dump-logits).  The rows are read back before the pick: slow, a test's.
+    // n_vocab, int32 0, then the rows as float32 (upstream's harness/glm/oracle.sh - not in this tree - hashes
+    // them: GLM's logit-level check, the counterpart of maya-ds4's --dump-logits).  The rows are read back before
+    // the pick: slow, a test's.
     {
         const int V = (int) g_.n_vocab;
         static std::FILE* const dump = [] {

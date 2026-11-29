@@ -10920,7 +10920,7 @@ bool Model::resumable(int64_t pos) const {
 int64_t Model::end() const { return m->end; }
 int64_t Model::restore(const int* ids, int64_t upto, std::string& err) { return m->snap_restore(ids, upto, err); }
 
-// ---- conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
+// ---- conversations kept aside (hy4_main.cpp's HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
 // position (u64 little endian but the tokens, int32): "HY4SLOT1", the identity's length and bytes, n, keep, the MTP
 // cache's valid rows, the n tokens; then each layer of the trunk in order and the MTP block, a block each - its byte
 // count, then (an indexed layer) its latent rows of positions [0, n), its pooled keys of the n / kpool complete groups,

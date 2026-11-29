@@ -36,7 +36,7 @@ def _probe_gguf():
         return gguf
     except ImportError:
         pass
-    for d in (os.environ.get("GGUF_PY", ""), os.environ.get("MAYA_GGUF_PY", "")):
+    for d in (os.environ.get("GGUF_PY", ""), os.environ.get("SAGUARO_GGUF_PY", "")):
         if d and (pathlib.Path(d) / "gguf").is_dir():
             sys.path.insert(0, d)
     try:

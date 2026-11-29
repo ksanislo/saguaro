@@ -690,7 +690,7 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_pa
                 static std::atomic<bool> nb_warned{false};
                 if (!nb_warned.load(std::memory_order_relaxed) && maya::core::glmnuma::proc_numa_balancing_enabled() &&
                     !nb_warned.exchange(true, std::memory_order_relaxed)) {
-                    std::fprintf(stderr, "glm fast: note - kernel.numa_balancing=1 is active while MAYA_GLM_ROW_HALVES=1 "
+                    std::fprintf(stderr, "glm fast: note - kernel.numa_balancing=1 is active while SAGUARO_GLM_ROW_HALVES=1 "
                                          "pins row halves across NUMA nodes (auto-migration can erode node-local placement; "
                                          "consider sysctl kernel.numa_balancing=0)\n");
                 }
@@ -3948,7 +3948,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
             cal_all.push_back(R.slot((size_t) s));
     const size_t cal_primary = cal_all.size();
     if (cal_primary > 0 && (int) cal_all.size() < 4 * kCalSets &&
-        getenv("MAYA_GLM_CPU_LANE_CHECK") == nullptr && !F->L[(size_t) il_cal].exl3) {
+        getenv("SAGUARO_GLM_CPU_LANE_CHECK") == nullptr && !F->L[(size_t) il_cal].exl3) {
         const auto& L0 = F->L[(size_t) il_cal];
         const auto& F0 = F->cpu_fmt[(size_t) il_cal];
         for (int s = 0; s < R.n && (int) cal_all.size() < 4 * kCalSets; ++s) {

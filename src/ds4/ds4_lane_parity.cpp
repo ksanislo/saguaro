@@ -467,7 +467,7 @@ bool cpu_avx2() {   // (AVX2 + FMA, the OS saving the YMM state: ds4_iq_cpu.cpp'
 #endif
 
 // ---- the form: AVX2 where the CPU runs it and it gives the scalar form's bits on random rows of every type (checked
-// once); DS4_LANE_PARITY_SCALAR=1 (MAYA_DS4_LANE_PARITY_SCALAR): the scalar form
+// once); DS4_LANE_PARITY_SCALAR=1 (SAGUARO_DS4_LANE_PARITY_SCALAR): the scalar form
 // (the last argument: the rows' stride in bytes, 0: k's own - a tensor-parallel member's FF band, down_band)
 using RowsFn = void (*)(int, const uint8_t*, int, const void* const*, int, int, int, int, float (*)[kMaxT], size_t);
 RowsFn g_rows = rows_scalar;
@@ -495,7 +495,7 @@ std::vector<uint8_t> rand_rows(int type, int n, int k, std::mt19937& rng) {
 void pick_form() {
 #if defined(PAR_X86)
     init_ksx();
-    const char* f = std::getenv("MAYA_DS4_LANE_PARITY_SCALAR");
+    const char* f = std::getenv("SAGUARO_DS4_LANE_PARITY_SCALAR");
     if (f == nullptr) f = std::getenv("DS4_LANE_PARITY_SCALAR");
     if ((f != nullptr && std::atoi(f) != 0) || !cpu_avx2()) return;
     std::mt19937 rng(0x644u);
@@ -535,7 +535,7 @@ void pick_form() {
     }
 #endif
     if (!same) {
-        std::fprintf(stderr, "ds4: lane parity: the AVX2 rows differ from the scalar ones; the scalar rows are used\n");
+        std::fprintf(stderr, "saguaro ds4: lane parity: the AVX2 rows differ from the scalar ones; the scalar rows are used\n");
         return;
     }
     g_rows = rows_avx2;
