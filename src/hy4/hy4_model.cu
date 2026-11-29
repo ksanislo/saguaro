@@ -1900,6 +1900,11 @@ struct Model::Impl {
                 CK(cudaSetDevice(devs[i]));
                 CK(cudaStreamCreateWithFlags(&G[i].s, cudaStreamNonBlocking));
                 CK(cudaEventCreateWithFlags(&G[i].ev, cudaEventDisableTiming | cudaEventBlockingSync));
+                // (AMD: hipBLASLt's handle and workspace are reserved here, before the free VRAM is read and the plan
+                //  is sized on it - the first hipBLASLt call allocates, and a card the plan has since filled cannot
+                //  give it (gfx1201, card batch 8: the load died with a hipBLASLt OOM 9 s in); a device without it
+                //  says so once here and its prompt products run on hipBLAS)
+                if (lt::available()) lt::prepare(devs[i]);
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
 #if !defined(_WIN32)
@@ -1975,6 +1980,28 @@ struct Model::Impl {
                     }
                 }
 #endif
+                // the card the engine opened, printed as the other engines print theirs at the start: which of a PC's
+                // HIP devices a start runs on belongs in the log of a start that fails (card batch 8)
+                {
+                    cudaDeviceProp pr{};
+                    const bool have = cudaGetDeviceProperties(&pr, devs[i]) == cudaSuccess;
+                    if (!have) (void) cudaGetLastError();
+                    char archb[64] = "";
+#ifdef MAYA_USE_HIP
+                    if (have && pr.gcnArchName != nullptr)
+                        std::snprintf(archb, sizeof archb, ", %s",
+                                      std::string(pr.gcnArchName).substr(0, std::string(pr.gcnArchName).find(':')).c_str());
+                    std::fprintf(stderr, "saguaro hy4: GPU%zu opened: %s%s, %.1f GB total, %.1f GB free\n", i,
+                                 have && pr.name != nullptr ? pr.name : "GPU", archb, (double) tot / 1e9,
+                                 (double) fr / 1e9);
+#else
+                    if (have) std::snprintf(archb, sizeof archb, ", sm_%d%d", pr.major, pr.minor);
+                    std::fprintf(stderr, "saguaro hy4: GPU%zu opened: %s%s, %.1f GB total, %.1f GB free\n", i,
+                                 have && pr.name[0] != '\0' ? pr.name : "GPU", archb, (double) tot / 1e9,
+                                 (double) fr / 1e9);
+#endif
+                    std::fflush(stderr);
+                }
                 free0[i] = (double) fr;
                 G[i].bw = measure_bw(err);
                 if (G[i].bw <= 0) return false;
