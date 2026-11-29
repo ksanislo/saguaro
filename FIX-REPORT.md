@@ -455,3 +455,121 @@ N chunks ... after the tier gave ... GiB`, and `experts_demoted > 0` / `units_re
 line at the next READY. If a driver still refuses anything, the refusal lines carry the hip code and string
 so the next diagnosis starts from a number, not a sentence.
 
+
+# FIX-REPORT - P125u merge review 11-29 round 4 (FIX-FIRST) + card batch 8 (the manager's addendum) - CUDA's mapped holds its unit line, and the give-way's bytes move on the GPU
+
+Reviewed: `REVIEW-RESULT.md` (round 4, verdict FIX-FIRST: one MEDIUM CUDA-only, two nits, four infos) and the
+manager's line at its top, 13:05 - `CARD-RESULT-batch8.md` is ALSO FIX-FIRST, the same round: SIGSEGV in
+kv_take's HIP copy on the 60K grow. Four commits, one per finding that needed code: `b64c96b10` (round-4
+FIX-FIRST 1), `e9225cc7e` (batch 8), `b918f74b8` (round-4 NIT 1), `700f9c053` (round-4 NIT 2). Everything the
+review verified - the eight steps of batch 6, the manager's seven standing checks - was left alone.
+
+## Round-4 FIX-FIRST 1 -> fixed (`b64c96b10`): CUDA `mapped` never leaves a unit line
+
+Where (ik2_vmm.hpp, CUDA branch): `shrink` indexed its walk at `mapped / unit - 1` while `commit` advanced
+`mapped` one GRANULE per map, and a refused unmap inside `shrink` left it at `u0 + o + gran` - mid-unit. From
+there the next give-back's shrink unmaps the whole unit BELOW its own target (a counted chunk a live
+conversation reads - the 1.2.4-pre trim's class, from the index side), `mapped` then sits below the truth and
+every later `commit` early-returns true on `mapped >= bytes`; with `0 < mapped < unit` the index underflows to
+SIZE_MAX and `close()` frees VA that still holds mappings.
+
+Changed (CUDA branch only, HIP untouched - it moves whole units and was immune):
+- `commit`: a unit's granules are mapped under a LOCAL cursor (`next`); `mapped` steps by `unit` only when the
+  unit's last granule lands. Any failure inside a unit unmaps this call's granules back down to the unit line
+  and `mapped` goes back to it even when the driver refuses one of those unmaps - the code is printed instead,
+  as `shrink` does it. Leftover granules then leave the range mapped BELOW its own figure, which the caller's
+  `least`/`used` floor already accounts for.
+- `shrink`: the walk starts at `mapped`'s unit-aligned floor (`top = mapped / unit * unit`, `mapped = top`
+  first), so a stray mid-unit figure can neither point at the unit under the line nor underflow. With the
+  commit fix this floor is dead code - kept as the invariant's witness, per the review. A refused granule unmap
+  now lands `mapped` on the unit line (the code still prints) instead of mid-unit.
+- The invariant rides `commit`'s doc comment and the pin comment at `shrink`'s walk. The arming test needs a
+  driver, so the CUDA header check (`scratch/tx/vmm_tx.cpp`, `-fsyntax-only`) keeps instantiating
+  open/commit/shrink/close; both HIP stub branches stay clean.
+
+Why no test: exactly the review's ruling - arming this needs a refusal from a real driver. What the next card
+row proves instead: on NVIDIA a refusal never moves `mapped` off a unit line, so a partly failed CUDA
+give-back shows `still > bytes` plus its refusal line and stays up.
+
+## Card batch 8 -> fixed (`e9225cc7e`): the give-way's copies move on the GPU, not through the runtime
+
+Where (ik2_main.cu, kv_take): the 60K growth read died signal 11 with `libc memmove` under nine
+`libamdhip64` frames - the HIP runtime ran a demotion copy on the CPU, and the host-side access to its
+RANGE-SIDE operand - the pool's device-only VA from hipMemAddressReserve/hipMemMap, which no cudaMalloc table
+knows - faulted. The card's reading (the copy's host side is the bad pointer) is the same fact from the stack.
+kv_take was the first code in this build to cudaMemcpy FROM a range's VA: every pattern this ROCm had proven
+either WRITES one (the load's 3072 HtoD copies into the pools land - c6 and c8 loaded and the 20K read
+answered) or READS one with a KERNEL (the resident path, 100% hit); the mm3 sibling whose give-way shipped
+never copies out of a range at all - it drops experts and re-reads them from the mmap.
+
+Changed: `ik2::k::copy_span` (ik2_kernels.cuh / .cu) - a GPU copy, grid-stride uint4 with a byte tail and a
+byte-loop belt for an unaligned end. kv_take step 1 (victims -> pinned host RAM: the crashing DtoH) and step 3
+(the survivors' compaction: a DtoD with the range's VA on BOTH ends - the same misroute one step later) launch
+it on `g_s` instead. The stream's wait that already stands before each pool's shrink is what makes the card's
+second check true - the RAM copy exists before the VRAM is unmapped. The step-6 tables' HtoD stays a runtime
+copy: host end a fresh vector, device end a plain cudaMalloc - the shape the load proves every start.
+
+Not the unit layout: `hr` was sized and indexed correctly against the round-4 unit figures (rb =
+slots x slot_bytes, one unit line per slot, the RAM copy before the unmap) - the check the card asked for
+holds unchanged; what was wrong was WHO moves the bytes. The kernel uses this file's own idioms (uint4, <<< >>>
+launches, its kBlk), so the HIP TU needs nothing special.
+
+## Round-4 NIT 1 -> fixed (`b918f74b8`): `unit % gran == 0` is pinned at each `open`
+
+Nothing pinned the figure the CUDA commit's per-granule walk inside a unit and the "a chunk IS an allocation"
+identity both lean on: open rounds the unit to the RECOMMENDED granularity, commit maps in MINIMUM-granularity
+steps - the plan's own 3 MiB granule case (tests/ik2_plan_test.cpp) would map past the unit's end and refuse
+every commit. Both branches now say `if (unit % gran) unit = std::lcm(unit, gran)` (an lcm of a multiple of
+align stays a multiple of align, so the unit lines, the reservation's alignment and the granule steps all
+hold); a pin, not a change of figure on any driver today. Needs <numeric>.
+
+## Round-4 NIT 2 -> fixed (`700f9c053`): header hygiene
+
+`<algorithm>` added (std::max at both opens was on a transitive include); the dead `Range::round()` dropped
+with a comment where it stood (`.round(` in the tree is only mm3's own Range); the HIP branch's per-unit `h`
+vector dropped - written at open/map/unmap, never read, the mapped state is `mapped` alone. No behaviour
+change; CUDA header and both HIP stub branches clean, full CUDA build clean.
+
+## Round-4 INFOs 1-4 -> not changed
+
+All four are notes on cost or wording, not defects, and the review priced them the same way ("cheap but
+pointless", "a note or a smaller unit ... closes it", "would read true", "the card row will want"):
+- INFO 1 (kv_take pays a one-way demotion for `got == 0` near a pool's unit floor): a `plan.freed == 0` skip
+  is a policy change one driver observation away - what the unit-floor pools actually do on the card is exactly
+  what the next mortar row shows, and this round already changes what happens inside those pools (the copies).
+  Better one card row from evidence than two guesses now.
+- INFO 2 (the 64 MiB pool unit rounds each pool's committed bytes up): the give-way arithmetic is consistent
+  today (take_plan and the shrink round on the SAME figure - step 4, and the step-8 tests pin it); shrinking
+  the unit for small pools is the sizing decision the fit page and `tools/ik2_fit.py` mirror - it wants its own
+  card figure, not a side-door here.
+- INFO 3 (the repair's wording hides a cuMemMap refusal): the same root as FIX-FIRST 1 - a repair refused on
+  VA the driver never gave back should now be impossible (a refused unmap leaves `mapped` on the unit line, so
+  the repair re-maps only units it really lost); if it still happens it is honest wording already. Left for a
+  row that sees one.
+- INFO 4 (KVVRAM per device; the card script parses none of the new figures): card-tooling work - the script's
+  greps are the NEXT row's pass/fail bar (the batch-8 card itself reads them by eye), and the KVVRAM loop's
+  shape predates this diff's findings. Noted for the next card row, as the review filed it.
+
+## Verification (this round's changes, one module at a time; no GPU)
+
+- `tests/ik2_plan_test.cpp` alone (`g++ -std=c++17 -Wall -Wextra -O1`) -> `ik2_plan_test: ok`, exit 0 - before
+  and after every commit that could touch it; the batch-8 fix changes no plan arithmetic, and it stays ok.
+- CUDA header `g++ -std=c++17 -Wall -Wextra -fsyntax-only -I. -I/usr/local/cuda/include scratch/tx/vmm_tx.cpp`
+  and both HIP stub branches (`-I scratch/tx/stub`, the unit shape's open/commit/shrink/close instantiated) ->
+  all clean after each ik2_vmm.hpp commit.
+- FRESH `scratch/build-ik2-elastic-3l` (CUDA 13.1, sm_75, Release, `-DMAYA_ENABLE_CUDA=ON` - this host's nvcc
+  is not on PATH: `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`), `cmake --build ... --target
+  saguaro-ik2 -j 8` -> exit 0, `saguaro-ik2` linked, only the three standing warnings (`kFaRawQ4`,
+  `Shards::num`, `g_apu`). Build3l.log, build3l-b8fix.log, build3l-configure.log in scratch/.
+- serve/qfn_engine.py and engines/qfn/: still untouched by every commit of this round - no Python changed,
+  nothing for extract_qfn_engine.py to regenerate.
+
+## For the next card row (mortar rerun of the batch-8 test)
+
+`test/p125-card8`, CONTEXTS="32768 262144" READ=20000 GROW=60000: the 60K read must ANSWER `alpha`,
+`experts_demoted > 0` and free VRAM rise at the next READY, and the log should now carry
+`pool N gave ... free X -> Y GiB` (Y > X), `the expert tier gave way: ... (asked ...)` and the grow's
+`... after the tier gave ... GiB` - the demotion's slot bytes move on the GPU now, so nothing should reach
+the runtime's copy path over a range VA at all. If anything still refuses, the line carries the driver's code;
+and after FIX-FIRST 1, a CUDA give-back that partly fails must show `still > bytes` plus its refusal line and
+stay up - never a wrong unit unmapped.
