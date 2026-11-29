@@ -137,6 +137,24 @@ CFG_SRC=${CFG:-}
 say() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; report; exit 1; }
 
+already_ran() {   # already_ran <switch> <pair> <arm>: is this run already in runs.jsonl?  The line is PARSED, not
+    [ -s "$RUNS" ] || return 1   # grepped: matching "switch": "..." with spaces would silently stop resuming the day
+    "$PYTHON" - "$RUNS" "$1" "$2" "$3" <<'PY' 2>/dev/null || return 1   # json.dumps is ever written with other separators
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        r = json.loads(line)
+    except Exception:
+        continue
+    if r.get("switch") == sys.argv[2] and str(r.get("pair")) == sys.argv[3] and r.get("arm") == sys.argv[4]:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 report() {   # the table out of runs.jsonl (also what a FAIL leaves behind)
     [ -s "$RUNS" ] || { echo "(no runs yet in ${RUNS:-unset})"; return 0; }
     "$PYTHON" - "$RUNS" "$CONTEXTS" "$READ_CTX" <<'PY'
@@ -493,7 +511,7 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     local name=${spec%%=*} val=${spec#*=} sw=$spec
     [ "$val" = "$spec" ] && val=1
     [ "$sw" = "NOISE" ] && { name="-"; val="-"; }      # the noise arm: neither arm sets anything
-    if [ -s "$RUNS" ] && grep -q "\"switch\": \"$sw\", \"pair\": $pair, \"arm\": \"$arm\"" "$RUNS"; then
+    if already_ran "$sw" "$pair" "$arm"; then
         echo "-- $sw pair $pair $arm: already in runs.jsonl, kept (FRESH=1 to redo)"
         return 0
     fi
