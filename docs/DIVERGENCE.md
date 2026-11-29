@@ -533,6 +533,11 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     Gain: reads +4.9 % (10.5K) / +1.9 % (33.9K) with DENSE_F32 on a P40 (ref/reports/REPORT-p40-batch.md:45-46).
     Bit-exact: `gemm_f32_parity` 5,201 sizes all bitwise against that cuBLAS 12.0
     (ref/reports/REPORT-p40-batch.md:34) - re-run it if CUDA changes.
+    The P40 (sm_61) has no defaults table of its own yet: `nv_default_env()` has the empty `mj == 6 && mn == 1` entry
+    (its off switch `SAGUARO_SM61_DEFAULTS=0`) and `tools/card_tests/p40_sweep.sh` is the sweep that fills it; the
+    bit-exact Turing-side switches that work on Pascal got sm_61 twins behind their own opt-ins
+    (`SAGUARO_ATTN_V3` on cc 6.x, `SAGUARO_ARGMAX_ROWS_SM61`, `SAGUARO_SM61_Q8ROWS1` - see the Pascal rows of
+    `docs/SETTINGS.md`), all off by default until that sweep says otherwise.
  15. **Turbo: drop and skip, per request.** Why: the request-level Turbo (the chat's bolt, Settings > Turbo, live)
      is a GLM feature; the QFN engine applies both since its s1 skip. Where: `turbo_drop_apply`
      (`src/core/verify.cpp`) for drop; for skip the wire value is translated to the kernel bar once in
