@@ -1,14 +1,19 @@
-"""tools/saguaro_top/main.py - the run loop (CLI1 step 4).
+"""tools/saguaro_top/main.py - the run loop (CLI1 step 4; CLI3 the entry points).
 
-    python3 -m tools.saguaro_top [--host 127.0.0.1] [--port 8080 | --url http://host:port]
-                                 [--key K | --config run.json | $SAGUARO_API_KEY]
-                                 [--interval 1] [--colors truecolor|256|16|none]
-                                 [--graph braille|block|ascii] [--vt100] [--once]
+    ./saguaro.sh top    saguaro.py --top    python3 -m tools.saguaro_top
+    [--config saguaro-<model>.json | --url http://host:port]
+    [--host 127.0.0.1] [--port 8080] [--key K | $SAGUARO_API_KEY]
+    [--interval 1] [--colors truecolor|256|16|none]
+    [--graph braille|block|ascii] [--vt100] [--once]
 
 Every tick: GET /health then GET /metrics on the engine's own port - the server's bookkeeping
 answers, the model is never woken.  A failed fetch keeps the last frame and marks it
 "disconnected" in the state pill; the loop never crashes on a bad fetch.  Ctrl+C (or SIGTERM)
 restores the terminal cleanly.
+
+--config is the installed run config (saguaro-<model>.json): it gives the port and the key.
+On a llama-swap host point --url at the engine's own port, not the swap's - /metrics is the
+engine's, and the swap answers for every model without it.
 """
 from __future__ import annotations
 
@@ -20,14 +25,18 @@ from . import caps, fetch, render, screen, view
 
 
 def parse_args(argv=None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(prog="saguaro-top",
-                                 description="a btop-style terminal view of the Saguaro engine's "
-                                             "Monitor figures, read from its own port")
+    ap = argparse.ArgumentParser(
+        prog="saguaro-top",
+        description="a btop-style terminal view of the Saguaro engine's Monitor figures, read "
+                    "from its own port (the run config gives the port and the key; on a "
+                    "llama-swap host, point --url at the engine's own port, not the swap's)")
     ap.add_argument("--url", help="the engine's base URL (default http://HOST:PORT)")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--port", type=int,
+                    help="the engine's port (default: the --config's \"port\", else 8080)")
     ap.add_argument("--key", help="the server's API key; beats --config and $SAGUARO_API_KEY")
-    ap.add_argument("--config", help="the run config JSON to read its \"api_key\" from")
+    ap.add_argument("--config", help="the run config JSON (saguaro-<model>.json): its \"port\" and "
+                                     "\"api_key\" are used for the connection")
     ap.add_argument("--interval", type=float, default=1.0, help="refresh seconds (default 1)")
     ap.add_argument("--timeout", type=float, default=4.0, help="fetch timeout seconds")
     ap.add_argument("--colors", choices=caps.COLOR_LEVELS, help="force a colour level")
@@ -39,7 +48,9 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> int:
-    base = (args.url or f"http://{args.host}:{args.port}").rstrip("/")
+    cfg = fetch.pick_config(args.config)          # the run config gives the port and the key
+    port = args.port or (cfg.get("port") if isinstance(cfg.get("port"), int) else None) or 8080
+    base = (args.url or f"http://{args.host}:{port}").rstrip("/")
     key = fetch.pick_key(args.key, args.config)
     c = caps.detect(colors=args.colors, graph=args.graph, vt100=args.vt100)
     rend = render.Renderer(c.color_level, vt100=c.vt100)

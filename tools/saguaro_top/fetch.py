@@ -40,15 +40,25 @@ def get_json(url: str, api_key: str | None = None, timeout: float = 4.0) -> dict
         raise FetchError(f"{url}: not JSON") from e
 
 
+def pick_config(config_path: str | None) -> dict:
+    """The run config JSON (the installed saguaro-<model>.json) as a dict: it carries "port"
+    and "api_key".  {} when there is no --config or the file cannot be read - the same quiet
+    rule pick_key has always had."""
+    if not config_path:
+        return {}
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def pick_key(explicit: str | None, config_path: str | None, env: dict | None = None) -> str | None:
     env = os.environ if env is None else env
     raw: object = explicit
     if not raw and config_path:
-        try:
-            with open(config_path, encoding="utf-8") as fh:
-                raw = json.load(fh).get("api_key", "")
-        except (OSError, ValueError):
-            raw = ""
+        raw = pick_config(config_path).get("api_key", "")
     if not raw:
         raw = env.get("SAGUARO_API_KEY", "")
     if isinstance(raw, list):
