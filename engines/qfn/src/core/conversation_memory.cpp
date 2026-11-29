@@ -19,6 +19,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace strata::core {
 
@@ -287,6 +290,36 @@ std::optional<uint64_t> host_swap_used_bytes() {
     uint64_t used = 0;
     if (!strata::platform::mac_swap_used(used)) return {};
     return strata::platform::mac_memory_pressure() >= 2 ? used : 0;
+#else
+    return {};
+#endif
+}
+
+std::optional<uint64_t> host_swap_io_bytes() {
+#if defined(__linux__)
+    // PLAN-p125y c3: pswpin + pswpout (pages since boot) - the swap's MOVEMENT, which the meminfo level hides.
+    // macOS gates its swap reading on its memory-pressure level (above), which already says NOW; Windows has
+    // no swap-in/out counter: off those the caller keeps the level-only rule (park::Memory::swap_recent unset).
+    std::ifstream vmstat("/proc/vmstat");
+    if (!vmstat) return {};
+    uint64_t pages = 0;
+    bool found = false;
+    std::string line;
+    while (std::getline(vmstat, line)) {
+        std::istringstream fields(line);
+        std::string key, value;
+        if (!(fields >> key >> value) || (key != "pswpin" && key != "pswpout")) continue;
+        uint64_t n = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return {};
+        pages += n;
+        found = true;
+    }
+    if (!found) return {};   // a kernel that does not export the counters: unknown, not zero
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uint64_t page = ps > 0 ? (uint64_t) ps : 4096;
+    if (pages > std::numeric_limits<uint64_t>::max() / page) return {};
+    return pages * page;
 #else
     return {};
 #endif

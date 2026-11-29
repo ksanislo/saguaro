@@ -22,8 +22,8 @@ Entry entry(uint64_t serial, uint64_t gib, bool on_disk, double idle = 100.0, bo
 std::string said(const std::vector<Action>& a) {
     std::string s;
     for (const Action& x : a)
-        s += std::to_string(x.serial) + (x.what == Do::drop ? "d" : x.what == Do::write_drop ? "w" : "u") + ":" +
-             why_name(x.why) + " ";
+        s += std::to_string(x.serial) + (x.what == Do::drop ? "d" : x.what == Do::write_drop ? "w"
+                                        : x.what == Do::write ? "q" : "u") + ":" + why_name(x.why) + " ";
     return s;
 }
 }  // namespace
