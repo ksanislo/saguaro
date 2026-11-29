@@ -16,11 +16,15 @@ On a llama-swap host point --url at the engine's own port, not the swap's - /met
 engine's, and the swap answers for every model without it.
 
 Keys (keys.py): q quit, c the colour level, g the graph mode, p pause the refresh, ? a help
-line pinned to the bottom; the current levels show in it.  --once prints one frame and exits.
+line pinned to the bottom; the current levels show in it.  --once prints one frame and exits
+(exit 1 when the fetch failed - for scripts, tests and logs); --plain pins the colours to none
+and writes one plain frame per interval without ever touching the screen driver, so the output
+holds no escape code at all (for logs).
 """
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import time
 
@@ -46,7 +50,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--graph", choices=caps.GRAPH_MODES, help="force a graph mode")
     ap.add_argument("--vt100", action="store_true",
                     help="vintage terminal: no colour, ascii graphs, VT100 escape codes only")
-    ap.add_argument("--once", action="store_true", help="print one frame and exit (for scripts)")
+    ap.add_argument("--once", action="store_true",
+                    help="print one frame and exit (for scripts, tests and logs)")
+    ap.add_argument("--plain", action="store_true",
+                    help="no escape codes at all: one plain frame per interval (for logs)")
     return ap.parse_args(argv)
 
 
@@ -75,10 +82,26 @@ def run(args: argparse.Namespace) -> int:
 
     if args.once:
         fetch_tick()
-        import shutil
-        cur = {"color": c.color_level, "graph": c.graph}
+        # --plain wins over --colors here too: a single frame with no escape code at all
+        cur = {"color": "none" if args.plain else c.color_level, "graph": c.graph}
         sys.stdout.write("\n".join(frame(cur, shutil.get_terminal_size((80, 24)))) + "\n")
         return 1 if state["error"] else 0
+
+    if args.plain:
+        # --plain: no escape codes at all - the colours are pinned to none, the screen driver
+        # never runs, and every interval appends one frame to the stream (a log)
+        cur = {"color": "none", "graph": c.graph}
+        try:
+            while True:
+                started = time.monotonic()
+                fetch_tick()
+                sys.stdout.write("\n".join(frame(cur, shutil.get_terminal_size((80, 24)))) + "\n")
+                sys.stdout.flush()
+                nap = args.interval - (time.monotonic() - started)
+                if nap > 0:
+                    time.sleep(nap)
+        except KeyboardInterrupt:
+            return 0
 
     cur = {"color": c.color_level, "graph": c.graph, "paused": False, "help": False}
     scr = screen.Screen(sys.stdout, vt100=c.vt100)
