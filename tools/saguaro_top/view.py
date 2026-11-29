@@ -106,6 +106,21 @@ def _m5(v) -> str:
     return s if len(s) <= 5 else compact(v)
 
 
+def _slot(v, digits: int, cells: int, sep: bool = False) -> str:
+    """A figure in at most `cells`, never overflowing the slot and shifting the columns:
+    drop the decimals, then go compact."""
+    if v is None:
+        return "-"
+    s = f"{v:,.{digits}f}" if sep else f"{v:.{digits}f}"
+    if len(s) <= cells:
+        return s
+    s = f"{v:,.0f}" if sep else f"{v:.0f}"
+    if len(s) <= cells:
+        return s
+    s = compact(v)
+    return s if len(s) <= cells else s[:cells]
+
+
 def _txt(rend: Renderer, s: str, role: str | None = None, bold: bool = False) -> str:
     return rend.text(s, role, bold)
 
@@ -400,10 +415,10 @@ def _sec_gpus(rend, m, graph, width, cap, uni) -> list[str]:
             + " " + _seg_bar([(parts.get(k), role) for k, role in GPU_PARTS], tot, bar_w,
                              rend, graph)
             + f" {_cut(rend, gb(mu), 4, uni):>4}/{_cut(rend, gb(tot), 4, uni):<4}"
-            + f" {('-' if util is None else f'{util:>3}%'):>4}"
-            + f" {num(pw, 1):>4}/{num(lim, 0):<3}"
+            + f" {('-' if util is None else f'{_slot(util, 0, 3)}%'):>4}"
+            + f" {_slot(pw, 1, 4):>4}/{_slot(lim, 0, 3):<3}"
             + f" {_txt(rend, f'{temp_s:>6}', temp_role)}"
-            + f" {mbps(gpu.get('pcie_rx_mb')):>9}")
+            + f" {_slot(gpu.get('pcie_rx_mb'), 0, 9, sep=True):>9}")
     if len(gpus) > cap:
         lines.append(_lbl(rend, f"  +{len(gpus) - cap} more GPUs"))
     elif gpus:
@@ -416,10 +431,11 @@ def _sec_gpus(rend, m, graph, width, cap, uni) -> list[str]:
             + " " + _seg_bar([(sums.get(k), role) for k, role in GPU_PARTS], tot_all,
                              min(16, max(6, width - 60)), rend, graph)
             + f" {gb(hard.get('gpu_mem_used')):>4}/{gb(tot_all):<4}"
-            + f" {num(hard.get('gpu_util'), 0):>4}%"
-            + f" {num(hard.get('gpu_power'), 0):>4}/{num(hard.get('gpu_power_limit'), 0):<3}"
+            + f" {_slot(hard.get('gpu_util'), 0, 4):>4}%"
+            + f" {_slot(hard.get('gpu_power'), 0, 4):>4}"
+            + f"/{_slot(hard.get('gpu_power_limit'), 0, 3):<3}"
             + f" {(f'{t_all}{deg}' if t_all is not None else '-'):>6}"
-            + f" {mbps(hard.get('gpu_pcie_rx_mb')):>9}")
+            + f" {_slot(hard.get('gpu_pcie_rx_mb'), 0, 9, sep=True):>9}")
     return lines
 
 

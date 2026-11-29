@@ -66,10 +66,12 @@ def mutate(m: dict) -> dict:
     b["context"]["parked"]["conversations"] = 1
     b["tiers"]["now"].update(vram_used=999.5, ram_used=0.0, tok_s=5.55,
                              ram_fetch=999.9, disk=8888.0)
-    b["hardware"].update(cpu=5.0, ram_used=1024, ram_total=2748779069440, gpu_power=999.9,
-                         gpu_temp=None, gpu_util=None, gpu_power_limit=None,
-                         gpu_pcie_rx_mb=None)
-    for g in b["hardware"]["gpus"]:
+    b["hardware"].update(cpu=5.0, ram_used=1024, ram_total=2748779069440, gpu_power=12345.0,
+                         gpu_temp=None, gpu_util=1000.0, gpu_power_limit=None,
+                         gpu_pcie_rx_mb=123456789.0)
+    g0 = b["hardware"]["gpus"][0]
+    g0.update(util=37.0, power=1234.5, power_limit=1200.0, temp=101, pcie_rx_mb=12345678.0)
+    for g in b["hardware"]["gpus"][1:]:
         g.update(util=None, power=None, power_limit=None, temp=None, pcie_rx_mb=None)
     b["gpu_map"] = []
     b["totals"]["requests"] = 9999999
