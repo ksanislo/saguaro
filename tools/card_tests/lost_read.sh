@@ -180,6 +180,13 @@ read_ms() {   # the engine's own read milliseconds, summed over the legs logged 
     engine_lines "$1" | grep -oE "reused \+ [0-9]+( of [0-9]+)? read in [0-9]+ ms" \
         | awk '{s += $(NF-1)} END {printf "%.0f", s + 0}'
 }
+low_running() {   # the low request still in flight? kill -0 ALSO succeeds for a dead-but-unreaped child (bash has
+                  # not collected it yet), so the instant bails below would keep spinning the loop until that reap:
+                  # a Z state is an ended read too.  No answer (no ps): believe kill -0, as before.
+    kill -0 "$LOW_PID" 2>/dev/null || return 1
+    state=$(ps -o state= -p "$LOW_PID" 2>/dev/null | tr -d '[:space:]')
+    [ "$state" != Z ]
+}
 
 # ---- phase L: the fresh low read, cut three times -----------------------------------------------------------
 echo "== phase L: a fresh ${TOKENS}-token-ish low read, ${CUT_N} normal interruptions =="
@@ -193,21 +200,21 @@ for target in $CUTS; do
     while :; do
         p=$(maxpos "$MARK_L"); p=${p:-0}
         [ "$p" -ge "$target" ] && break
-        kill -0 "$LOW_PID" 2>/dev/null || fail "the low read ended before position $target (cut $i)"
+        low_running || fail "the low read ended before position $target (cut $i)"
         sleep 1
     done
     echo "-- cut $i at read position ${p} >= ${target}: running a short normal request"
     short || fail "the short normal request (cut $i) failed"
     for _ in $(seq 1 90); do         # PLAN-p124t2: a log-line wait gives up at ~90 s, not 180
         [ "$(count "$MARK_L" 'prompt read paused')" -ge "$i" ] && break
-        kill -0 "$LOW_PID" 2>/dev/null \
+        low_running \
             || fail "the low read ended before it paused (cut $i): it was not in flight when the short request ran (a reused prefix? a stale session folder?)"
         sleep 1
     done
     [ "$(count "$MARK_L" 'prompt read paused')" -ge "$i" ] || fail "no 'prompt read paused' line for cut $i"
     for _ in $(seq 1 90); do         # the resume waits out SAGUARO_PRIORITY_IDLE_S; the line then carries M
         [ "$(count "$MARK_L" 'prompt read continued')" -ge "$i" ] && break
-        kill -0 "$LOW_PID" 2>/dev/null \
+        low_running \
             || fail "the low read ended before it resumed (cut $i): no 'prompt read continued' line while its request already returned"
         sleep 1
     done
