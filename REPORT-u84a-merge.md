@@ -141,6 +141,14 @@ is here).
 - `SAGUARO_PREFILL_FAST_DEQUANT` flipped from default-on (this repo had it on) to **opt-in**
   (`src/prefill/moe_mmq.cu:300-303`, upstream #1225: a V100 run gave other tokens with the fast
   IQ2 dequant).  GLM prompts dequantize IQ2 through ggml's path again unless the variable is set.
+  This is a **default change vs dev**: an upgraded box runs IQ2 prompt dequant differently with
+  nobody touching a switch - a KL card diffing this intake against dev reads a dequant-path
+  change here, not a regression.
+- `--prefill auto`'s retry against the measured pool (#1254): `prefill_pool_fit`
+  (`include/maya/core/prefill_chunks.hpp:52`, called at `src/core/glm_prefill.cu:1263`) trims the
+  prestage ring first and only then lets auto take a smaller chunk when the pool is short - which
+  chunk/prestage actually runs can differ from dev.  Batched prefill is meant to be chunk-stable;
+  this card is where that gets checked (host-tested by the prefill_pieces test, CTest only).
 - `split_gu` now allows the two-pass gate/up for **swiglu** layers, not only `kActOai` ones
   (`src/ds4/ds4_iq.cu:1859`; before: `a.act == kActOai && a.tu != 0 && a.tu != a.tg`).
 - The engine's always-on `DP` line before every DONE (#590): protocol, not arithmetic - our parser
@@ -166,6 +174,10 @@ Checked and good to stay (opt-in, off by default): `HY4_PSTREAM` (`src/hy4/hy4_m
   `MAYA_ENABLE_CUDA=OFF` and never built an engine.
 - The Ling CPU unit test the merged CI step compiles (`tests/ling_unit_test.cpp`) builds with
   `-Wall -Wextra -Werror` and passes all 12 checks after the `ds4_os.hpp` #1076 port.
+- The new host tests (`ds4_tp_kind`, `hy4_pstream`, `hy4_snap`, the prefill pieces and the AVX1
+  rows) are wired into CTest (`CMakeLists.txt:228,272,276,623,731`), but `tests.yml` has no ctest
+  step (same as before the merge; its HIP parity ctest runs on an AMD card elsewhere): these run
+  on the maintainers' boxes - they are not CI gates and must not be counted as such here.
 - The HIP syntax check (gfx1201/gfx1100) could not run here: no ROCm in this sandbox - CI gate.
 - `serve.test_server`: OK (183 tests).  `serve.test_priority`: OK (80 under `-m unittest`; the
   module's own `__main__` runs 75 of them).  `serve.test_tools`: one `JsonMode`
