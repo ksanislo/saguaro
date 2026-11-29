@@ -542,9 +542,19 @@ export async function loadNetInfo() {
 // the allow list as the page holds it: words separated by commas and spaces, [] = every client
 export const allowList = (text) => String(text || "").split(/[,\s]+/).filter(Boolean);
 // the entry check parse_allow does, told in the page's own words: an address, or one with /a prefix length
+// (IPv6 by its shape; parse_allow still has the last word when the list is saved)
 export const allowError = (text) => {
-  const bad = allowList(text).find((t) => !(t.includes(":") ? /^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(t)
-    : /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(t)));
+  const pfxOk = (pfx, max) => pfx == null || /^\d{1,3}$/.test(pfx) && +pfx <= max;
+  const bad = allowList(text).find((t) => {
+    const [addr, pfx] = t.split("/");
+    if (addr.includes(":")) {
+      const [ip, scope] = addr.split("%");   // (a scoped address, as parse_allow takes it in)
+      return !/^[0-9a-fA-F:.]+$/.test(ip) || (scope != null && !/^[a-zA-Z0-9._-]+$/.test(scope)) || !pfxOk(pfx, 128);
+    }
+    const oct = addr.split(".");
+    return oct.length !== 4 || !oct.every((x) => /^\d{1,3}$/.test(x) && +x <= 255 && String(+x) === x)
+      || !pfxOk(pfx, 32);
+  });
   return bad ? `${bad} is not a network like "192.168.40.0/22" or an address.` : "";
 };
 export const idleError = (text) => (/^\d+(\.\d+)?$/.test(String(text).trim()) && +text <= 3600
