@@ -417,7 +417,7 @@ def priority_idle_seconds() -> float:
     """SAGUARO_PRIORITY_IDLE_S (5): the idle rule (R122) - a low request starts, or resumes after a pause, only
     when nothing normal or high runs or waits AND none finished in the last this many seconds (0 = no grace):
     a person's follow-up a few seconds after an answer finds the model where they left it."""
-    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only on the SOLO read that keeps its rows - a batch slot's read is never cut (Service._sliced: keeps_stopped_read and not batch) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short; set 0 by hand where the cut read works)
+    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch slot's read is cut only while its engine pauses it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read, the P125m gate; an engine without it drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
 
 
 class FairLock:
@@ -4699,6 +4699,9 @@ class Service:
         with self.status_lock:
             self._read_close(stat, now)
             stat.engine_t0 = now
+            stat.read_hb = None                         # (P124v2 round-3 nit, the merge here never took it: the
+            #  previous read's last beat is not this read's - _read_span_s subtracts read_hb's stage_ms from the
+            #  span, and that staging belongs to the interval that just closed)
             self._read_open(stat, now)
 
     def _note_read_safe(self, *a):
@@ -4830,6 +4833,9 @@ class Service:
                 stat.read_pos, stat.read_avg, stat.read_last, stat.read_prev_t = 0, None, None, None
                 stat.read_eng_n, stat.read_eng_ms = 0, None   # (the engine's live pair restarts with the read)
                 stat.read_leg_ms = 0.0                  # (P124v2: and so does its own elapsed span)
+                stat.read_hb = None                     # (P124v2 round-3 nit, the merge here never took it: its
+                #  last beat goes with the read too - _read_span_s subtracts read_hb's stage_ms, and the
+                #  PREVIOUS read's stale staging figure would shrink this read's span)
                 if stat.engine_t0 is not None:
                     # (P124v2 review nit 3: the open leg's start re-baselines too - _read_span_s adds
                     #  now - engine_t0 to the span, and the counter going backwards mid-admission would
