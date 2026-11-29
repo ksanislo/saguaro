@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review round 4 below).
+
 # Code review - U84a upstream intake v1.1.79..v1.1.84 (diff ab28e4d4a..30fe793b0, round 4)
 
 **MERGE**
