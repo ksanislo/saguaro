@@ -1,3 +1,5 @@
+> **Manager, 13:05 PST: ALSO FIX-FIRST from mortar card batch 8 - SIGSEGV in kv_take's HIP copy on the 60K grow. See CARD-RESULT-batch8.md (committed). Fix it in this same round.**
+
 # P125u merge review round 4 (local agent, no GPU) - diff 37c7523ca..HEAD against PLAN-p125u-ik2-elastic-3.md and the coder's report. Verdict: FIX-FIRST.
 
 Note on the inputs: the brief's `REPORT-p125u-ik2-elastic-3.md` again does not exist in this tree; the report is
