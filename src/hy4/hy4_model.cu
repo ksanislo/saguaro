@@ -446,6 +446,8 @@ struct Layer {
     uint16_t* kv = nullptr;      // the latent cache: rows of kv_lora + rope F16
     void* kvv = nullptr;         // (G3) the elastic VRAM reservation behind kv when a row a position (caches' off-
                                  //  streaming branch); null: an ordinary cudaMalloc; a DFly2 layer names its trunk's
+    void* poolv = nullptr;       // (G4) ... and behind the indexer's pooled keys: the same reservation rule on the
+                                 //  group scale (ix_kpool positions a row), charged one step, grown as pools complete
     int ring = 0;                // its rows (0: a row a position)
     // KV streaming (an indexed layer, Options::kv_resident): kv a ring of res rows with a tag a slot, every position's
     // row in the host's rows as well; hi: one past the last position ever stored (hi <= res: the ring has not wrapped,
@@ -1400,8 +1402,10 @@ struct Model::Impl {
     }
     size_t ix_rows_bytes(size_t rb) const {
         const int r = kv_res();
+        // (G4) off streaming the rows live in VRAM: the elastic reservation charges one step of them at the load
+        // (kv_reserve_rows), not the context - a larger ceiling does not move the experts
         return r > 0 ? (size_t) r * (rb + 4) + (sp_res > 0 ? ((size_t) o.max_ctx + (size_t) sp_res) * 4 : 0)
-                     : (size_t) o.max_ctx * rb;
+                     : (size_t) std::min<int64_t>(o.max_ctx, kv_charge_cells()) * rb;
     }
     size_t ix_rows_bytes() const { return ix_rows_bytes(kv_rb()); }
     // ... and the picked rows' buffer of a sub-batch (scratch)
@@ -1707,6 +1711,34 @@ struct Model::Impl {
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
         return (double) nix * (double) o.max_ctx * (double) kv_rb();
     }
+    // (G4) whether the whole-context VRAM rows live as an elastic reservation this build and run: the plan then
+    // charges one step of rows, not the context (el::charged_rows).  HIP keeps the plain cudaMalloc (G3), so its
+    // plan charges the whole thing, as that allocation really costs.
+    bool vram_lazy() const {
+#ifdef MAYA_USE_HIP
+        return false;
+#else
+        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+        return !(e && *e && std::atoi(e) == 0);
+#endif
+    }
+    // (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the
+    // host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows
+    // and kv_host_grow back / pin the rest as a conversation writes, one step at a time)
+    int64_t kv_charge_cells() const {
+        const char* e = std::getenv("HY4_KV_HOST_STEP");
+        return el::charged_rows(o.max_ctx, vram_lazy(), e && *e ? std::atoll(e) : 0);
+    }
+    // (G4) what the streamed rows need in RAM at the load where the pin is elastic: one step of them; the whole
+    // context's figure is kv_host_bytes() - what a conversation reaching this context pins in the end
+    double kv_host_step_bytes() {
+        if (!host_elastic()) return kv_host_bytes();
+        int nix = 1;
+        for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
+        const char* e = std::getenv("HY4_KV_HOST_STEP");
+        const double cells = (double) std::min<int64_t>(o.max_ctx, el::host_step_cells(e && *e ? std::atoll(e) : 0));
+        return (double) nix * cells * (double) kv_rb();
+    }
     // (--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of
     // 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them
     static bool kv_ram_holds(double host, double& left) {
@@ -1726,6 +1758,12 @@ struct Model::Impl {
     // (the indexer's pooled keys and its value | gate ring: F16 with 8-bit rows - the reference's own cache type -,
     //  else F32)
     size_t pool_b() const { return kv_q8 ? 2 : 4; }
+    // (G4) the pooled keys a start charges: one elastic step of positions grouped (kv_reserve_pool), not the
+    // context - the same rule as the rows' (ix_rows_bytes), on the ix_kpool scale
+    size_t ix_pool_bytes(size_t pb) const {
+        return (size_t) (std::min<int64_t>(o.max_ctx, kv_charge_cells()) / g.ix_kpool + 1) * g.ix_dim * pb;
+    }
+    size_t ix_pool_bytes() const { return ix_pool_bytes(pool_b()); }
     // (the 8-bit rows' kernels take a latent of 512 + 64 values)
     bool kv_q8_rows() const { return g.kv_lora == 512 && g.rope == 64; }
     // every layer's caches at this context, in GB, in 8-bit rows or F16 (the plan's INFO line)
@@ -1734,7 +1772,7 @@ struct Model::Impl {
         double b = 0;
         for (int il = 0; il < g.n_layer; ++il)
             b += g.swa[(size_t) il] ? ring * rb
-                                    : (double) ix_rows_bytes((size_t) rb) + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pb +
+                                    : (double) ix_rows_bytes((size_t) rb) + (double) ix_pool_bytes((size_t) pb) +
                                           (double) ring * 2 * g.ix_dim * pb;
         return b / 1e9;
     }
@@ -1747,7 +1785,7 @@ struct Model::Impl {
                 b += t.bytes + 256 + (il < g.n_layer && t.type == "BF16" ? t.bytes : 0);   // (BF16: F32 in VRAM, mat())
         if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
         else
-            b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+            b += ix_rows_bytes() + ix_pool_bytes() +
                  (size_t) ring * 2 * g.ix_dim * pool_b();
         return b;
     }
@@ -1770,7 +1808,7 @@ struct Model::Impl {
         // caches
         if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
         else
-            b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+            b += ix_rows_bytes() + ix_pool_bytes() +
                  (size_t) ring * 2 * g.ix_dim * pool_b();
         return b;
     }
@@ -2293,7 +2331,7 @@ struct Model::Impl {
                         o.kv_resident = kv_auto_n;
                         double left = 0;
                         bool took = false;
-                        if (kv_res() > 0 && kv_ram_holds(kv_host_bytes(), left)) {
+                        if (kv_res() > 0 && kv_ram_holds(kv_host_step_bytes(), left)) {   // (G4) a step, not the context
                             const double pb = (double) pick_bytes();
                             undo();
                             std::vector<double> fs = free_b;
@@ -2449,10 +2487,14 @@ struct Model::Impl {
                     kv_q8 = sp.q8;
                     const double host = kv_host_bytes();
                     double left = 0;
-                    ram_ok = kv_ram_holds(host, left);
-                    // (--kv-spill auto: the RAM short of the rows - the newest positions' in RAM, the others on the
-                    //  drive; VRAM: a position's slot number a layer)
-                    if (!ram_ok && o.kv_spill != 0 && sp_plan(left, 1)) {
+                    // (G4) the pin is elastic (G3): what the load needs is ONE STEP of rows, not the context's -
+                    // a conversation pins a granule as it writes and a deeper one can end with the pin's error.
+                    // The whole figure still decides --kv-spill (the tier keeps the RAM's ceiling honest).
+                    ram_ok = kv_ram_holds(kv_host_step_bytes(), left);
+                    const bool whole = kv_ram_holds(host, left);
+                    // (--kv-spill auto: the RAM short of the context's rows - the newest positions' in RAM, the
+                    //  others on the drive; VRAM: a position's slot number a layer)
+                    if (!whole && o.kv_spill != 0 && sp_plan(left, 1)) {
                         const double hb = (double) sp_nreg * ((double) o.max_ctx + (double) sp_res) * 4;
                         for (double& f : free_b) f -= hb;
                         if (do_pick().fits) {
@@ -2466,9 +2508,18 @@ struct Model::Impl {
                     kv_q8 = was;
                     if (!ram_ok) {
                         char nb[320];
-                        std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: the rows of a context of %lld tokens "
-                                      "need %.1f GB of RAM, %.1f GB are available beside the system's headroom",
-                                      (long long) o.max_ctx, host / 1e9, left / 1e9);
+                        std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: one step of the rows pins %.1f GB "
+                                      "of RAM at once and %.1f GB are available beside the system's headroom "
+                                      "(a smaller HY4_KV_HOST_STEP, more RAM, or --kv-spill)",
+                                      kv_host_step_bytes() / 1e9, left / 1e9);
+                        info.push_back(nb);
+                    } else if (!whole && !spill()) {
+                        char nb[320];
+                        std::snprintf(nb, sizeof nb, "NOTE KV streaming: the rows pin one step of positions at a "
+                                      "time; a conversation at this context would pin up to %.1f GB of RAM, %.1f GB "
+                                      "are free beside the headroom - a deeper one can end with the pin's error "
+                                      "(--kv-spill keeps the newest rows in RAM and the rest on the drive)",
+                                      host / 1e9, left / 1e9);
                         info.push_back(nb);
                     }
                 }
@@ -2550,7 +2601,7 @@ struct Model::Impl {
                 const int ns = rs < 0 ? -1 : (int) std::floor(rs * g.n_expert);
                 double left = 0;
                 const double host = kv_host_bytes();
-                if (ns > na && kv_ram_holds(host, left)) {
+                if (ns > na && kv_ram_holds(std::min(host, kv_host_step_bytes()), left)) {   // (G4) a step, not the context
                     kv_auto_set = true;
                     char sb[400];
                     std::snprintf(sb, sizeof sb, "INFO KV streaming (auto): the indexed layers' rows beyond the newest %d "
@@ -2719,7 +2770,7 @@ struct Model::Impl {
             }
             if (g.swa[(size_t) il]) b += (double) ring * kv_rb();
             else
-                b += (double) ix_rows_bytes() + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+                b += (double) ix_rows_bytes() + (double) ix_pool_bytes() +
                      (double) ring * 2 * g.ix_dim * pool_b();
             return b;
         };
@@ -3762,8 +3813,11 @@ struct Model::Impl {
                     l.kv = (uint16_t*) p;
                     l.kvv = rec.get();
                     kv_vmms.push_back(std::move(rec));
-                    gp.used += bytes;               // (charged as gp.alloc would: the plan and the reports do not move)
-                    gp.vbytes[t_vpart] += bytes;
+                    // (G4) charged one elastic step of rows, not the reservation: a large --max-context must not
+                    // change the expert placement at the load; what a conversation backs follows it (kv_grow_rows)
+                    const uint64_t charge = (uint64_t) std::min<uint64_t>(rows, (uint64_t) kv_charge_cells()) * rb;
+                    gp.used += charge;               // (as gp.alloc would, for what the start really spends)
+                    gp.vbytes[t_vpart] += charge;
                     return true;
                 }
                 if (p != 0) v.addr_free(p, (size_t) va);
@@ -3772,13 +3826,49 @@ struct Model::Impl {
         }
         return gp.alloc(l.kv, rows * kv_rb() / 2, err);
     }
-    // map the granules holding the rows of the positions below end_pos, before any kernel names them: the first
-    // grow backs the ask (a prompt chunk backs whole), after that each grow at least doubles what is backed -
-    // O(log) maps across the context, none at all for a start that writes nothing
-    bool kv_grow_rows(Layer& l, int64_t end_pos, std::string& err) {
-        if (l.kvv == nullptr) return true;
-        KvVmm& r = *(KvVmm*) l.kvv;
-        const uint64_t need = std::min<uint64_t>((uint64_t) std::max<int64_t>(end_pos, 0), r.max_rows) * r.row_bytes;
+    // (G4) the indexer's pooled keys: the same elastic reservation on the group scale (a row of ix_dim x pool_b
+    // per completed group of ix_kpool positions).  The indexer scores every pool below a token, so these rows
+    // live in VRAM and must grow with the conversation rather than go to the host tier like the K/V rows; the
+    // charge is one step of groups, like the rows' (kv_reserve_rows) - the pools a conversation completes back
+    // behind them (kv_grow_pool)
+    bool kv_reserve_pool(Layer& l, Gpu& gp, size_t rows, std::string& err) {
+        const size_t rb = (size_t) g.ix_dim * pool_b();
+        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+        if (!(e && *e && std::atoi(e) == 0)) {
+            const size_t gran = vmm_granule(gp.dev);
+            if (gran != 0) {
+                const uint64_t bytes = (uint64_t) rows * rb;
+                const uint64_t va = el::vram_reserve_bytes(bytes, gran);
+                const Vmm& v = vmm();
+                CUdeviceptr p = 0;
+                if (v.reserve(&p, (size_t) va, gran, 0, 0) == CUDA_SUCCESS && p != 0) {
+                    auto rec = std::make_unique<KvVmm>();
+                    rec->base = (void*) p;
+                    rec->dev = gp.dev;
+                    rec->va = va, rec->cap = va, rec->gran = gran;
+                    rec->row_bytes = rb, rec->max_rows = rows;
+                    l.pooled = (float*) p;
+                    l.poolv = rec.get();
+                    kv_vmms.push_back(std::move(rec));
+                    const uint64_t charge = std::min<uint64_t>((uint64_t) rows, el::pool_charge_rows(kv_charge_cells(),
+                                                                                                     g.ix_kpool)) * rb;
+                    gp.used += charge;
+                    gp.vbytes[t_vpart] += charge;
+                    return true;
+                }
+                if (p != 0) v.addr_free(p, (size_t) va);
+                cudaGetLastError();
+            }
+        }
+        return gp.alloc(l.pooled, rows * rb / 4, err);   // (floats, as the plain alloc was)
+    }
+    // map the granules of a reservation holding the bytes the positions below end_pos name, before any kernel
+    // names them: the first grow backs the ask (a prompt chunk backs whole), after that each grow at least
+    // doubles what is backed - O(log) maps across the context, none at all for a start that writes nothing
+    bool kv_grow_vmm(Layer& l, void* v, uint64_t need, int64_t end_pos, std::string& err) {
+        if (v == nullptr) return true;
+        KvVmm& r = *(KvVmm*) v;
+        need = std::min(need, r.cap);
         if (need == 0 || need <= r.backed.load(std::memory_order_relaxed)) return true;
         std::lock_guard<std::mutex> lk(r.mu);
         const uint64_t to = el::vram_backed(r.backed.load(), need, r.cap, r.gran);
@@ -3794,6 +3884,20 @@ struct Model::Impl {
         }
         r.backed.store(to, std::memory_order_relaxed);
         return true;
+    }
+    bool kv_grow_rows(Layer& l, int64_t end_pos, std::string& err) {
+        const uint64_t need = l.kvv == nullptr ? 0
+            : std::min<uint64_t>((uint64_t) std::max<int64_t>(end_pos, 0), ((KvVmm*) l.kvv)->max_rows) *
+                  ((KvVmm*) l.kvv)->row_bytes;
+        return kv_grow_vmm(l, l.kvv, need, end_pos, err);
+    }
+    // (G4) the pools the positions below end_pos complete (and one row of margin the score kernels' bounds
+    // round against) - nothing for a start that writes nothing; no reservation: a no-op like the rows'
+    bool kv_grow_pool(Layer& l, int64_t end_pos, std::string& err) {
+        if (l.poolv == nullptr) return true;
+        const uint64_t need = std::min<uint64_t>(el::pool_grown_rows(end_pos, g.ix_kpool),
+                                                 ((KvVmm*) l.poolv)->max_rows) * ((KvVmm*) l.poolv)->row_bytes;
+        return kv_grow_vmm(l, l.poolv, need, end_pos, err);
     }
     // every reservation given back: the mapped prefix unmapped, the handles released, the range returned (at the
     // teardown, with the device idle)
@@ -3814,7 +3918,11 @@ struct Model::Impl {
     bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
         return gp.alloc(l.kv, rows * kv_rb() / 2, err);
     }
+    bool kv_reserve_pool(Layer& l, Gpu& gp, size_t rows, std::string& err) {
+        return gp.alloc(l.pooled, rows * (size_t) g.ix_dim * pool_b() / 4, err);
+    }
     bool kv_grow_rows(Layer&, int64_t, std::string&) { return true; }
+    bool kv_grow_pool(Layer&, int64_t, std::string&) { return true; }
     void kv_vmm_free() {}
 #endif
     bool caches(Layer& l, Gpu& gp, std::string& err) {
@@ -3827,12 +3935,13 @@ struct Model::Impl {
             l.res = kv_res();
             l.hi = 0;
             if (!gp.alloc(l.kv, (size_t) l.res * kv_rb() / 2, err) || !gp.alloc(l.tag, (size_t) l.res, err) ||
-                !gp.alloc(l.pooled, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() / 4, err) ||
+                !kv_reserve_pool(l, gp, el::pool_rows(o.max_ctx, g.ix_kpool), err) ||   // (G4: reserved here too)
                 !gp.alloc(l.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err) || !kv_spill_on_plan(err) ||
                 !kv_host_rows(l, err) || (spill() && !spill_layer(l, gp, std::min(l.il, g.n_layer + 1), err)))
                 return false;
             CK(cudaMemset(l.tag, 0xff, sizeof(int) * (size_t) l.res));
-            CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
+            if (l.poolv == nullptr)   // (an elastic reservation backs whole granules, and those are born zeroed)
+                CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
             if (!kv_said) {
                 kv_said = true;
                 int nix = 1;   // (the MTP block's rows with the trunk's indexed layers')
@@ -3858,10 +3967,11 @@ struct Model::Impl {
         } else {
             l.ring = 0;
             if (!kv_reserve_rows(l, gp, (size_t) o.max_ctx, err) ||   // (G3: reserved here, backed as the conversation writes)
-                !gp.alloc(l.pooled, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() / 4, err) ||
+                !kv_reserve_pool(l, gp, el::pool_rows(o.max_ctx, g.ix_kpool), err) ||   // (G4: same rule, group scale)
                 !gp.alloc(l.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
                 return false;
-            CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
+            if (l.poolv == nullptr)
+                CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
         }
         return true;
     }
@@ -5414,8 +5524,9 @@ struct Model::Impl {
         // (G3) the rows this window stores and reads must be there before the kernels name them: the host arena's
         // granules of the positions below p0 + T, and the granules of the elastic whole-context rows - a no-op
         // where they were pinned or allocated in full, or the reservation already backs the prefix (the check is
-        // a handful of byte compares)
-        if ((l.res > 0 && !kv_host_grow(l, p0 + T, err)) || !kv_grow_rows(l, p0 + T, err)) return false;
+        // a handful of byte compares).  (G4) the indexer's pooled keys grow the same way on their group scale
+        if ((l.res > 0 && !kv_host_grow(l, p0 + T, err)) || !kv_grow_rows(l, p0 + T, err) ||
+            (l.ix && !kv_grow_pool(l, p0 + T, err))) return false;
         part0(gp);
         if (cache_only) {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
@@ -9931,6 +10042,18 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
         return true;
     };
     const size_t rb = x.kv_rb(), D = (size_t) x.g.ix_dim, pb = x.pool_b();
+    const size_t pool_n = (size_t) (n / x.g.ix_kpool) * D * pb;   // (the groups completed below n)
+    auto put_zeros = [&](size_t bytes) -> bool {
+        std::memset(buf.data(), 0, std::min(kStateChunk, bytes));
+        for (size_t a = 0; a < bytes; a += kStateChunk) {
+            const size_t c = std::min(kStateChunk, bytes - a);
+            if (std::fwrite(buf.data(), 1, c, f) != c) {
+                err = "the file";
+                return false;
+            }
+        }
+        return true;
+    };
     const std::vector<Layer>& Ls = x.tp > 1 ? x.TL[0] : x.L;
     for (int il = 0; il < x.g.n_layer; ++il) {
         const Layer& l = Ls[(size_t) il];
@@ -9942,7 +10065,10 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
         }
         if (l.swa) {
             if (!put_ring(l.kv, rb, x.ring)) return false;
-        } else if (!put(l.kv, (size_t) n * rb) || !put(l.pooled, (size_t) (n / x.g.ix_kpool) * D * pb) ||
+        } else if (!put(l.kv, (size_t) n * rb) ||
+                   !((l.ix || l.poolv == nullptr) ? put(l.pooled, pool_n) : put_zeros(pool_n)) ||
+                   // (G4) a layer whose pooled keys live in an elastic reservation but never wrote one (no
+                   // indexer) has nothing to read: its file's zeros are written without naming those bytes
                    !put_ring(l.ivg, 2 * D * pb, x.ring)) {
             return false;
         }
@@ -9979,11 +10105,14 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
             err = "GPU " + std::to_string(gp.dev);
             return false;
         }
-    // (G3) the elastic whole-context rows back the range the file lands in before any copy names it
+    // (G3) the elastic whole-context rows back the range the file lands in before any copy names it; (G4) the
+    // indexer's pooled keys the same way, on their group scale - a layer with no indexer reads nothing into its
+    // pools (their file section is skipped below), so its reservation needs nothing backed
     for (int j = 0; j < copies; ++j)
         for (int il = 0; il < x.g.n_layer; ++il) {
             Layer& l = x.tp > 1 ? x.TL[(size_t) j][(size_t) il] : x.L[(size_t) il];
             if (!l.swa && !x.kv_grow_rows(l, n, err)) return false;
+            if (!l.swa && l.ix && !x.kv_grow_pool(l, n, err)) return false;
         }
     // `bytes` of the file into every copy's rows at off (dst(j): copy j's base), then `skip` bytes passed over
     auto get = [&](const std::function<uint8_t*(int)>& dst, size_t off, size_t bytes, int il) -> bool {
@@ -10034,7 +10163,11 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
         if (lay(0).swa) {
             if (!get_ring(kv, rb, x.ring, il)) return false;
         } else if (!get(kv, 0, (size_t) n * rb, il) || !skip((size_t) (N - n) * rb) ||
-                   !get(pooled, 0, (size_t) (n / KP) * D * pb, il) || !skip((size_t) (N / KP - n / KP) * D * pb) ||
+                   !((lay(0).ix || lay(0).poolv == nullptr) ? get(pooled, 0, (size_t) (n / KP) * D * pb, il)
+                                                             : skip((size_t) (n / KP) * D * pb)) ||
+                   // (G4) an indexer-less layer's elastic pools hold zeros in an eager alloc; the reservation is
+                   // never named: the file's zeros are passed over, the conversation reads the same bits
+                   !skip((size_t) (N / KP - n / KP) * D * pb) ||
                    !get_ring(ivg, 2 * D * pb, x.ring, il)) {
             return false;
         }

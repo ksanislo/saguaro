@@ -101,6 +101,37 @@ int run() {
     CHECK(vram_backed(0, 0, 1048576ull * 1152, g) == 0);
     CHECK(host_store_bytes(32768, 1152, 1048576ull * 1152) == host_granule(32768, 1152));   // (one step)
     CHECK(host_store_bytes(1048576, 1152, 1048576ull * 1152) == 1048576ull * 1152);         // (the whole context)
+
+    // (G4) what a start charges: one elastic step of rows, not the context - 131072 and 1048576 charge the same,
+    // so a large ceiling moves no expert placement; the eager path (elastic off) charges the whole context
+    CHECK(charged_rows(1048576, true, 0) == 32768);
+    CHECK(charged_rows(131072, true, 0) == 32768);           // (the same as 1M: the ceiling changes nothing)
+    CHECK(charged_rows(16384, true, 0) == 16384);            // (a short context: all of it, it is below a step)
+    CHECK(charged_rows(1048576, true, 65536) == 65536);      // (HY4_KV_HOST_STEP's own value)
+    CHECK(charged_rows(1048576, true, 1 << 24) == 1048576);  // (a step at the 1M cap: the whole context, as before)
+    CHECK(charged_rows(1048576, false, 0) == 1048576);       // (HY4_KV_VRAM_ELASTIC=0 / HIP: the eager alloc's cost)
+    CHECK(charged_rows(131072, false, 0) == 131072);
+    // the same step both sides: the rows a start charges equals the rows its first host granule pins
+    CHECK((uint64_t) charged_rows(1048576, true, 0) == host_step_cells(0));
+
+    // (G4) the indexer's pooled keys on their group scale: the reservation spans a row a group of kpool
+    // positions plus one; a forward below end_pos names the groups it completes plus the reading margin; the
+    // charge follows the same step as the rows - and a start that writes nothing grows nothing
+    CHECK(pool_rows(0, 4) == 1);
+    CHECK(pool_rows(4, 4) == 2);
+    CHECK(pool_rows(1048576, 4) == 1048576 / 4 + 1);
+    CHECK(pool_grown_rows(0, 4) == 0);             // (a start with no conversation: nothing to back)
+    CHECK(pool_grown_rows(-7, 4) == 0);
+    CHECK(pool_grown_rows(1, 4) == 1);             // (the group its position completes... plus the margin)
+    CHECK(pool_grown_rows(4, 4) == 2);             // (group 0 complete, group 1 opened: two rows named)
+    CHECK(pool_grown_rows(9, 4) == 3);
+    CHECK(pool_grown_rows(1048576, 4) == pool_rows(1048576, 4));   // (never past the reservation)
+    CHECK(pool_charge_rows(32768, 4) == 32768 / 4 + 1);
+    CHECK(pool_charge_rows(16384, 4) == 16384 / 4 + 1);
+    CHECK(pool_charge_rows(charged_rows(131072, true, 0), 4) ==
+          pool_charge_rows(charged_rows(1048576, true, 0), 4));    // (131K and 1M charge the same pools)
+    // the pools a 200K-token conversation writes, on the pack's 672-byte-row shape of a group of 4
+    CHECK(pool_grown_rows(200000, 4) * (128ull * 2) == (200000 / 4 + 1) * 256);
     return 0;
 }
 
