@@ -247,9 +247,17 @@ struct Range {
             err = "HIP" + std::to_string(d) + ": no virtual memory management";
             return false;
         }
+        // (the card row 11-28 round 2: the reservation is aligned to the RECOMMENDED granularity where the
+        //  driver reports one - the minimum can be finer than the pages an allocation is backed with, and a
+        //  whole allocation lands only on a VA those pages agree with; the maps below are whole allocations)
+        size_t align = gran;
+        const hipMemAllocationProp pp = prop_of(d);
+        size_t rec = 0;
+        if (hipMemGetAllocationGranularity(&rec, &pp, hipMemAllocationGranularityRecommended) == hipSuccess &&
+            rec >= gran && (rec & (rec - 1)) == 0) align = rec;
         cap = round(std::max<size_t>(bytes, 1));
         hipDeviceptr_t p = 0;
-        if (hipMemAddressReserve(&p, cap, gran, 0, 0) != hipSuccess) {
+        if (hipMemAddressReserve(&p, cap, align, 0, 0) != hipSuccess) {
             err = "HIP" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) + " MiB not reserved";
             base = 0;
             return false;
@@ -257,10 +265,10 @@ struct Range {
         base = (uintptr_t) p;
         return true;
     }
-    // put VRAM behind [mapped, round(bytes)): ONE physical allocation for the span, granule-sized maps with an
-    // offset into it (so shrink() can unmap a chunk at a time), one access grant for the span; a failure gives
-    // back what this call mapped (the earlier commit stands) and says why.  The elastic K / V is one GPU's
-    // (--parallel, --tp and two GPUs keep their own layouts), so the grant is that device's alone.
+    // put VRAM behind [mapped, round(bytes)): ONE physical allocation for the span, mapped WHOLE at offset 0,
+    // one access grant for the span; a failure gives back what this call mapped (the earlier commit stands)
+    // and says why.  The elastic K / V is one GPU's (--parallel, --tp and two GPUs keep their own layouts),
+    // so the grant is that device's alone.
     bool commit(size_t bytes, std::string& err) {
         if (bytes >= cap) bytes = cap;
         else bytes = round(bytes);
@@ -274,23 +282,23 @@ struct Range {
         bool ok = true;
         // (the card review 11-28: one hipMemCreate PER GRANULE made the elastic start's commit hundreds of
         //  physical allocations on this driver - the 262144 row spent its five minutes and its free VRAM on
-        //  them (ref/card-20261128). One allocation for the committed span; the maps stay one a granule, at
-        //  increasing offsets into it, because unmap removes a whole mapping and shrink() / a4's give-back
-        //  must keep returning chunks one at a time. The maps and the grant are unchanged otherwise)
+        //  them (ref/card-20261128). One allocation for the committed span - but ONE map for it too, at
+        //  offset 0: the round-1 fix kept the maps one a granule at increasing offsets into the allocation,
+        //  and this ROCm's hipMemMap failed there (ref/card-mortar-c2 engine-262144.log: "hipMemMap failed"
+        //  on the first range's 64 MiB commit, where the same card had landed every offset-0 map of the old
+        //  per-granule row). A chunk stays individually unmappable because hipMemUnmap takes a granule-aligned
+        //  range, not a whole mapping: shrink() / a4's give-back unmap chunk-aligned spans of the mapping)
         hipMemGenericAllocationHandle_t h = 0;
-        if (hipMemCreate(&h, bytes - from, &p, 0) != hipSuccess) {
-            err = "HIP" + std::to_string(dev) + ": out of device memory (hipMemCreate)";
+        const int rc = hipMemCreate(&h, bytes - from, &p, 0);
+        if (rc != hipSuccess) {
+            err = "hipMemCreate failed (" + std::to_string(rc) + ")" +
+                  (rc == hipErrorOutOfMemory ? ": HIP" + std::to_string(dev) + " out of device memory" : "");
             ok = false;
         } else {
-            while (mapped < bytes) {
-                const bool m = hipMemMap((hipDeviceptr_t) (base + mapped), gran, mapped - from, h, 0) == hipSuccess;
-                if (!m) {
-                    err = "hipMemMap failed";
-                    ok = false;
-                    break;
-                }
-                mapped += gran;
-            }
+            if (hipMemMap((hipDeviceptr_t) (base + from), bytes - from, 0, h, 0) != hipSuccess) {
+                err = "hipMemMap failed for " + std::to_string((bytes - from) >> 20) + " MiB at offset 0";
+                ok = false;
+            } else mapped = bytes;
             hipMemRelease(h);   // (the mapping holds the memory: unmapping gives it back)
         }
         if (mapped > from && hipMemSetAccess((hipDeviceptr_t) (base + from), mapped - from, &a, 1) != hipSuccess) {
@@ -298,7 +306,7 @@ struct Range {
             ok = false;
         }
         if (!ok) {
-            for (size_t o = from; o < mapped; o += gran) hipMemUnmap((hipDeviceptr_t) (base + o), gran);
+            if (mapped > from) hipMemUnmap((hipDeviceptr_t) (base + from), mapped - from);
             mapped = from;
         }
         hipGetLastError();
@@ -307,9 +315,11 @@ struct Range {
     void shrink(size_t bytes) {
         if (bytes >= cap) return;
         bytes = round(bytes);
-        while (mapped > bytes) {
-            mapped -= gran;
-            hipMemUnmap((hipDeviceptr_t) (base + mapped), gran);
+        if (mapped > bytes) {
+            // (one unmap for the whole given-back span: it is chunk-aligned, and granule-by-granule unmaps
+            //  would cost a driver call per granule for the same pages)
+            hipMemUnmap((hipDeviceptr_t) (base + bytes), mapped - bytes);
+            mapped = bytes;
         }
         hipGetLastError();
     }
