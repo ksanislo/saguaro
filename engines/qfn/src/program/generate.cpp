@@ -15679,7 +15679,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // SAGUARO_FAST_LANE: slot b's lane window of `rows` rows from window row i (all kept, the commit queued): the slot
         // moves on; at the prompt's last token its read is done (BRA) and that row's pick is its first token.  A BSTOP or
-        // non-finite logits during the read end it with BRA 0.  `next`: the tokens its drafter's catch-up pairs the rows with
+        // non-finite logits during the read end it with BRA 0.  G10's keep of a stopped read is on the prompt path's reads:
+        // a lane read is at most SAGUARO_FAST_LANE_MAX tokens (the server's read preemption cuts far longer reads), and a
+        // lane row mid-window is not a position the slot's sessions can be claimed at, so the lane still drops its part.
+        // `next`: the tokens its drafter's catch-up pairs the rows with
         auto fl_verdict = [&](int b, int rows, int i, const int32_t* outb, const int32_t* tok, strata::core::Verifier& vk,
                               int32_t* next) -> bool {
             BSlot& sl = bs[(size_t) b];
@@ -15693,7 +15696,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.draft_ready = false;
                 sl.ids.clear();
                 sl.lane_ids.clear();
-                for (ConvCheckpoint& c : sl.checks)   // (as before the lane kept them: a read that failed keeps none)
+                for (ConvCheckpoint& c : sl.checks)   // (the lane's reads stay droppable: see the fl_verdict note above)
                     if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
             };
@@ -17099,7 +17102,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             return d;
         };
         // BSTOP <slot>: ends a decoding slot at its next window, a read beside the slots at its next chunk, a queued
-        // admission before it starts
+        // admission before it starts.  G10: a read beside the slots that had read something keeps its part in its slot
+        // (keep_stopped_read, like the solo read's #1620) and its BRA 0 cancel line carries kept=<tokens kept>; a read
+        // that stopped before reading anything, and the fast lane, keep nothing
         auto adm_bstop = [&](int b) {
             if (b < 0 || b >= (int) bs.size()) return;
             if (adm_stop_of[(size_t) b] != nullptr) adm_stop_of[(size_t) b]->store(true);
@@ -17334,6 +17339,66 @@ vs.d_skip_usage = gs.d_skip_usage;
             });
             return out;
         };
+        // G10 (audit A1 "QFN: S", "a read that failed keeps none"): a batch read a BSTOP stopped keeps what it read
+        // the way the SOLO read does (#1620, P124b): the slot's sessions sit exactly at `kept` and the slot stays a
+        // cached holder of `ids` up to there - the checkpoints at or below it come along - so the same prompt's next
+        // BGEN is routed back to this slot (the driver books BRA 0's kept= figure into slot_held, pick_slot prefers
+        // the holder) and adm_prepare continues the read from the slot's ids: only the rest is read again.  The
+        // caller has drained everything the stopped read left in flight and hands the read's grid checkpoints at or
+        // below `kept` in `grid`, plus its message / turn checkpoint when it holds one.  0: nothing kept (the caller
+        // drops the read as before).
+        auto keep_stopped_read = [&](int b, const AdmReq& r, int64_t resume, int64_t kept,
+                                     std::vector<ConvCheckpoint>& grid, ConvCheckpoint* msg,
+                                     ConvCheckpoint* turn) -> int64_t {
+            BSlot& sl = bs[(size_t) b];
+            const int64_t n = (int64_t) r.ids.size();
+            if (kept <= 0 || kept > n - 1 || r.img || sl.tainted || sl.active) return 0;   // (a picture is never
+            //  reused from the slot; #879's tainted state may have seeded the read; a decoding slot has other work)
+            std::vector<ConvCheckpoint> checks = slot_grid_settle(sl.checks, std::min(resume, kept), r.ids, grid);
+            if (msg != nullptr && !msg->ids.empty() && (int64_t) msg->ids.size() <= kept) checks.push_back(std::move(*msg));
+            if (turn != nullptr && !turn->ids.empty() && (int64_t) turn->ids.size() <= kept) checks.push_back(std::move(*turn));
+            sl.checks = std::move(checks);
+            sl.reading = false;
+            sl.ids.assign(r.ids.begin(), r.ids.begin() + (size_t) kept);
+            sl.cached = true;
+            sl.partial = false;
+            sl.img = r.img;   // (false: the slot holds this text conversation now, not the picture one it may have held)
+            sl.cvec = cvec_cached;
+            turn_slot[(size_t) b].reset();          // PLAN-p124a2: what the slot holds now is its file's next whole write
+            turn_slot[(size_t) b].adopt_clear();
+            return kept;
+        };
+        // the whole checkpoints a multi read had taken above `resume` and at or below `kept`: its stage parts
+        // assembled the way finish() would, so a kept stopped read carries the same chain a finished read gets
+        auto adm_keep_checkpoints = [&](AdmJob& j, int64_t kept, std::vector<ConvCheckpoint>& grid,
+                                        ConvCheckpoint& msg, ConvCheckpoint& turn) {
+            const size_t ns = stages.size() + 1;
+            for (auto& [gp, gparts] : j.gparts) {
+                const std::vector<char>& okv = j.gpart_ok[gp];
+                bool all = gp > j.resume && gp <= kept && gparts.size() == ns && okv.size() == ns;
+                for (size_t k = 0; k < ns && all; ++k) all = okv[k] != 0;
+                if (!all) continue;   // an incomplete set: no checkpoint there
+                ConvCheckpoint gc = std::move(gparts[0]);
+                for (size_t k = 1; k < ns; ++k) gc.stage_parts.push_back(std::move(gparts[k]));
+                grid.push_back(std::move(gc));
+            }
+            bool have_msg = j.msg_at > j.resume && j.msg_at <= kept && j.mparts.size() == ns && j.mpart_ok.size() == ns;
+            for (size_t k = 0; k < ns && have_msg; ++k) have_msg = j.mpart_ok[k] != 0;
+            if (have_msg) {
+                msg = std::move(j.mparts[0]);
+                msg.msg_tail = true;
+                for (size_t k = 1; k < ns; ++k) msg.stage_parts.push_back(std::move(j.mparts[k]));
+            }
+            bool have_turn = j.turn_at > j.resume && j.turn_at <= kept && j.parts.size() == ns && j.part_ok.size() == ns;
+            for (size_t k = 0; k < ns && have_turn; ++k) have_turn = j.part_ok[k] != 0;
+            if (have_turn) {
+                turn = std::move(j.parts[0]);
+                for (size_t k = 1; k < ns; ++k) turn.stage_parts.push_back(std::move(j.parts[k]));
+            }
+        };
+        // the BRA 0 suffix of a read that kept its part: `kept=<tokens>` for the driver (a read that kept nothing
+        // says none, exactly as before)
+        auto bra_kept = [](int64_t kept) { return kept > 0 ? " kept=" + std::to_string(kept) : std::string(); };
         // a held read a BSTOP reached: it ends there (nothing of it is in flight), before its slot is admitted again
         auto cy_drop_stopped = [&] {
             for (auto it = cy_held.begin(); it != cy_held.end();) {
@@ -17343,14 +17408,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                 BSlot& sl = bs[(size_t) b];
                 adm_stop_of[(size_t) b] = nullptr;
                 bslot_ss[0][(size_t) b]->ple = strata::core::PleRun{};
-                sl.reading = false;
-                sl.ids.clear();
-                if (ckpt_pool.on())
-                    for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-                sl.checks.clear();
-                std::fprintf(stderr, "saguaro batch: slot %d: its held read was cancelled at %lld of %lld tokens\n", b,
-                             (long long) j.at, (long long) j.n);
-                std::printf("BRA %d 0 cancel\n", b);
+                // G10: the read stands at a piece boundary with nothing of it in flight (held reads are only held
+                // once their fed pieces landed and their queued ones were taken back): keep its part read.
+                std::vector<ConvCheckpoint> grid;
+                ConvCheckpoint msg, turn;
+                adm_keep_checkpoints(j, j.at, grid, msg, turn);
+                const int64_t kept = keep_stopped_read(b, j.r, j.resume, j.at, grid, &msg, &turn);
+                if (kept == 0) {
+                    sl.reading = false;
+                    sl.ids.clear();
+                    if (ckpt_pool.on())
+                        for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    sl.checks.clear();
+                }
+                std::fprintf(stderr, "saguaro batch: slot %d: its held read was cancelled at %lld of %lld tokens%s\n", b,
+                             (long long) j.at, (long long) j.n,
+                             kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
+                std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                 std::fflush(stdout);
                 it = cy_held.erase(it);
             }
@@ -17537,8 +17611,31 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             if (adm_cancel[(size_t) b]) {   // BSTOP while it waited paused
                 adm_cancel[(size_t) b] = 0;
-                end_slot();
-                std::printf("BRA %d 0 cancel\n", b);
+                // G10: the read stopped at a chunk boundary, but chunks it handed to the later stages may still
+                // stand on their streams (P124q's pair): the pipeline drains and the stages sync before the slot
+                // may claim its sessions sit exactly where the read stopped - then its part read is kept (the
+                // solo read's #1620, batch side) and the BRA line says so; the driver sends the next BGEN back.
+                int64_t kept = 0;
+                if (pipe_drain()) {
+                    bool synced = true;
+                    for (size_t k = 0; k < stages.size() + 1 && synced; ++k) {
+                        const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
+                        synced = strata::core::device_sync() == cudaSuccess;
+                    }
+                    if (synced) {
+                        std::vector<ConvCheckpoint> grid;
+                        for (ConvCheckpoint& c : j.grid_ck)
+                            if (!c.ids.empty() && (int64_t) c.ids.size() <= j.at) grid.push_back(std::move(c));
+                        kept = keep_stopped_read(b, j.r, j.resume, j.at, grid,
+                                                 j.have_msg && (int64_t) j.msg_ck.ids.size() <= j.at ? &j.msg_ck : nullptr,
+                                                 j.have_ck && (int64_t) j.turn_ck.ids.size() <= j.at ? &j.turn_ck : nullptr);
+                    }
+                }
+                if (kept == 0) end_slot();
+                std::fprintf(stderr, "saguaro batch: slot %d: its paused read was cancelled at %lld of %lld tokens%s\n", b,
+                             (long long) j.at, (long long) j.n,
+                             kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
+                std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                 std::fflush(stdout);
                 return AdmEnd::done;
             }
@@ -17852,14 +17949,33 @@ vs.d_skip_usage = gs.d_skip_usage;
             j.rows += pipe_rows - rows0;
             if (!pump_ok) return AdmEnd::fatal;   // (pump said ERR)
             if (!read_ok) {
-                end_slot();
                 if (adm_stop.load()) {
-                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)\n",
-                                 b, j.read_ms);
-                    std::printf("BRA %d 0 cancel\n", b);
+                    // G10: the stop ended the run at a chunk boundary; the run's earlier chunks stand in flight on
+                    // the stages' streams (P124q's pair again): the pipeline drains and the stages sync before the
+                    // slot may claim its sessions sit at the read's position - then the part read is kept (the solo
+                    // read's #1620, batch side) and the BRA line says so.  `j.at` is where the last run COMPLETED:
+                    // the stopped run's chunks stay unclaimed, the next read reads them again.
+                    if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
+                    if (!sync_stages()) {
+                        std::printf("ERR a device sync after the cancelled read failed\n");
+                        std::fflush(stdout);
+                        return AdmEnd::fatal;
+                    }
+                    std::vector<ConvCheckpoint> grid;
+                    for (ConvCheckpoint& c : j.grid_ck)
+                        if (!c.ids.empty() && (int64_t) c.ids.size() <= j.at) grid.push_back(std::move(c));
+                    const int64_t kept = keep_stopped_read(b, j.r, j.resume, j.at, grid,
+                                                           j.have_msg && (int64_t) j.msg_ck.ids.size() <= j.at ? &j.msg_ck : nullptr,
+                                                           j.have_ck && (int64_t) j.turn_ck.ids.size() <= j.at ? &j.turn_ck : nullptr);
+                    if (kept == 0) end_slot();
+                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
+                                 b, j.read_ms,
+                                 kept > 0 ? (" (keeps " + std::to_string(j.at) + " read: G10)").c_str() : "");
+                    std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                     std::fflush(stdout);
                     return AdmEnd::done;
                 }
+                end_slot();
                 std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, read_err.c_str());
                 // P124q (mangonel, 11-28): a read the staging / backing gate REFUSED (163840 cells held, 165888
                 // reached) fails THIS request - the BRE below is the server's request error (engine_refusal) - and
@@ -18630,10 +18746,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.checks.clear();
                 };
                 if (j.stop.load()) {
-                    end_slot();
-                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)\n",
-                                 b, j.read_ms);
-                    std::printf("BRA %d 0 cancel\n", b);
+                    // G10: every piece of it landed or was taken back (inflight is 0 here, and a piece's last-stage
+                    // chunk has run before its inflight clears) - `done_at` is what the read really committed: keep
+                    // it as the slot's cached conversation, the way a finished read leaves its slot (the solo read's
+                    // #1620, batch side), and say so on the BRA line for the driver.
+                    const int64_t done_at = std::max(j.resume, j.done_at.load());
+                    std::vector<ConvCheckpoint> grid;
+                    ConvCheckpoint msg, turn;
+                    adm_keep_checkpoints(j, done_at, grid, msg, turn);
+                    const int64_t kept = keep_stopped_read(b, j.r, j.resume, done_at, grid, &msg, &turn);
+                    if (kept == 0) end_slot();
+                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
+                                 b, j.read_ms,
+                                 kept > 0 ? (" (keeps " + std::to_string(done_at) + " read: G10)").c_str() : "");
+                    std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                     std::fflush(stdout);
                     return true;
                 }
