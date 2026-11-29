@@ -1400,8 +1400,10 @@ struct Model::Impl {
     }
     size_t ix_rows_bytes(size_t rb) const {
         const int r = kv_res();
+        // (G4) off streaming the rows live in VRAM: the elastic reservation charges one step of them at the load
+        // (kv_reserve_rows), not the context - a larger ceiling does not move the experts
         return r > 0 ? (size_t) r * (rb + 4) + (sp_res > 0 ? ((size_t) o.max_ctx + (size_t) sp_res) * 4 : 0)
-                     : (size_t) o.max_ctx * rb;
+                     : (size_t) std::min<int64_t>(o.max_ctx, kv_charge_cells()) * rb;
     }
     size_t ix_rows_bytes() const { return ix_rows_bytes(kv_rb()); }
     // ... and the picked rows' buffer of a sub-batch (scratch)
@@ -1706,6 +1708,34 @@ struct Model::Impl {
         int nix = 1;
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
         return (double) nix * (double) o.max_ctx * (double) kv_rb();
+    }
+    // (G4) whether the whole-context VRAM rows live as an elastic reservation this build and run: the plan then
+    // charges one step of rows, not the context (el::charged_rows).  HIP keeps the plain cudaMalloc (G3), so its
+    // plan charges the whole thing, as that allocation really costs.
+    bool vram_lazy() const {
+#ifdef MAYA_USE_HIP
+        return false;
+#else
+        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+        return !(e && *e && std::atoi(e) == 0);
+#endif
+    }
+    // (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the
+    // host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows
+    // and kv_host_grow back / pin the rest as a conversation writes, one step at a time)
+    int64_t kv_charge_cells() const {
+        const char* e = std::getenv("HY4_KV_HOST_STEP");
+        return el::charged_rows(o.max_ctx, vram_lazy(), e && *e ? std::atoll(e) : 0);
+    }
+    // (G4) what the streamed rows need in RAM at the load where the pin is elastic: one step of them; the whole
+    // context's figure is kv_host_bytes() - what a conversation reaching this context pins in the end
+    double kv_host_step_bytes() {
+        if (!host_elastic()) return kv_host_bytes();
+        int nix = 1;
+        for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
+        const char* e = std::getenv("HY4_KV_HOST_STEP");
+        const double cells = (double) std::min<int64_t>(o.max_ctx, el::host_step_cells(e && *e ? std::atoll(e) : 0));
+        return (double) nix * cells * (double) kv_rb();
     }
     // (--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of
     // 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them
@@ -2293,7 +2323,7 @@ struct Model::Impl {
                         o.kv_resident = kv_auto_n;
                         double left = 0;
                         bool took = false;
-                        if (kv_res() > 0 && kv_ram_holds(kv_host_bytes(), left)) {
+                        if (kv_res() > 0 && kv_ram_holds(kv_host_step_bytes(), left)) {   // (G4) a step, not the context
                             const double pb = (double) pick_bytes();
                             undo();
                             std::vector<double> fs = free_b;
@@ -2444,34 +2474,47 @@ struct Model::Impl {
                 for (double& f : free_b) f -= pb;
                 const KvPick sp = do_pick();
                 bool ram_ok = sp.fits;
-                if (sp.fits) {
-                    const bool was = kv_q8;
-                    kv_q8 = sp.q8;
-                    const double host = kv_host_bytes();
-                    double left = 0;
-                    ram_ok = kv_ram_holds(host, left);
-                    // (--kv-spill auto: the RAM short of the rows - the newest positions' in RAM, the others on the
-                    //  drive; VRAM: a position's slot number a layer)
-                    if (!ram_ok && o.kv_spill != 0 && sp_plan(left, 1)) {
-                        const double hb = (double) sp_nreg * ((double) o.max_ctx + (double) sp_res) * 4;
-                        for (double& f : free_b) f -= hb;
-                        if (do_pick().fits) {
-                            ram_ok = true;
-                            sp_tried = true;
-                        } else {
-                            for (double& f : free_b) f += hb;
-                            sp_res = 0;
+                    if (sp.fits) {
+                        const bool was = kv_q8;
+                        kv_q8 = sp.q8;
+                        const double host = kv_host_bytes();
+                        double left = 0;
+                        // (G4) the pin is elastic (G3): what the load needs is ONE STEP of rows, not the context's -
+                        // a conversation pins a granule as it writes and a deeper one can end with the pin's error.
+                        // The whole figure still decides --kv-spill (the tier keeps the RAM's ceiling honest).
+                        ram_ok = kv_ram_holds(kv_host_step_bytes(), left);
+                        const bool whole = kv_ram_holds(host, left);
+                        // (--kv-spill auto: the RAM short of the context's rows - the newest positions' in RAM, the
+                        //  others on the drive; VRAM: a position's slot number a layer)
+                        if (!whole && o.kv_spill != 0 && sp_plan(left, 1)) {
+                            const double hb = (double) sp_nreg * ((double) o.max_ctx + (double) sp_res) * 4;
+                            for (double& f : free_b) f -= hb;
+                            if (do_pick().fits) {
+                                ram_ok = true;
+                                sp_tried = true;
+                            } else {
+                                for (double& f : free_b) f += hb;
+                                sp_res = 0;
+                            }
+                        }
+                        kv_q8 = was;
+                        if (!ram_ok) {
+                            char nb[320];
+                            std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: one step of the rows pins %.1f GB "
+                                          "of RAM at once and %.1f GB are available beside the system's headroom "
+                                          "(a smaller HY4_KV_HOST_STEP, more RAM, or --kv-spill)",
+                                          kv_host_step_bytes() / 1e9, left / 1e9);
+                            info.push_back(nb);
+                        } else if (!whole && !spill()) {
+                            char nb[320];
+                            std::snprintf(nb, sizeof nb, "NOTE KV streaming: the rows pin one step of positions at a "
+                                          "time; a conversation at this context would pin up to %.1f GB of RAM, %.1f GB "
+                                          "are free beside the headroom - a deeper one can end with the pin's error "
+                                          "(--kv-spill keeps the newest rows in RAM and the rest on the drive)",
+                                          host / 1e9, left / 1e9);
+                            info.push_back(nb);
                         }
                     }
-                    kv_q8 = was;
-                    if (!ram_ok) {
-                        char nb[320];
-                        std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: the rows of a context of %lld tokens "
-                                      "need %.1f GB of RAM, %.1f GB are available beside the system's headroom",
-                                      (long long) o.max_ctx, host / 1e9, left / 1e9);
-                        info.push_back(nb);
-                    }
-                }
                 if (ram_ok) {
                     pick = sp;
                     kv_auto_set = true;
@@ -2550,7 +2593,7 @@ struct Model::Impl {
                 const int ns = rs < 0 ? -1 : (int) std::floor(rs * g.n_expert);
                 double left = 0;
                 const double host = kv_host_bytes();
-                if (ns > na && kv_ram_holds(host, left)) {
+                if (ns > na && kv_ram_holds(std::min(host, kv_host_step_bytes()), left)) {   // (G4) a step, not the context
                     kv_auto_set = true;
                     char sb[400];
                     std::snprintf(sb, sizeof sb, "INFO KV streaming (auto): the indexed layers' rows beyond the newest %d "
@@ -3762,8 +3805,11 @@ struct Model::Impl {
                     l.kv = (uint16_t*) p;
                     l.kvv = rec.get();
                     kv_vmms.push_back(std::move(rec));
-                    gp.used += bytes;               // (charged as gp.alloc would: the plan and the reports do not move)
-                    gp.vbytes[t_vpart] += bytes;
+                    // (G4) charged one elastic step of rows, not the reservation: a large --max-context must not
+                    // change the expert placement at the load; what a conversation backs follows it (kv_grow_rows)
+                    const uint64_t charge = (uint64_t) std::min<uint64_t>(rows, (uint64_t) kv_charge_cells()) * rb;
+                    gp.used += charge;               // (as gp.alloc would, for what the start really spends)
+                    gp.vbytes[t_vpart] += charge;
                     return true;
                 }
                 if (p != 0) v.addr_free(p, (size_t) va);

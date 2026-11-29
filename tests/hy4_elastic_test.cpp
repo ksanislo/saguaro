@@ -101,6 +101,18 @@ int run() {
     CHECK(vram_backed(0, 0, 1048576ull * 1152, g) == 0);
     CHECK(host_store_bytes(32768, 1152, 1048576ull * 1152) == host_granule(32768, 1152));   // (one step)
     CHECK(host_store_bytes(1048576, 1152, 1048576ull * 1152) == 1048576ull * 1152);         // (the whole context)
+
+    // (G4) what a start charges: one elastic step of rows, not the context - 131072 and 1048576 charge the same,
+    // so a large ceiling moves no expert placement; the eager path (elastic off) charges the whole context
+    CHECK(charged_rows(1048576, true, 0) == 32768);
+    CHECK(charged_rows(131072, true, 0) == 32768);           // (the same as 1M: the ceiling changes nothing)
+    CHECK(charged_rows(16384, true, 0) == 16384);            // (a short context: all of it, it is below a step)
+    CHECK(charged_rows(1048576, true, 65536) == 65536);      // (HY4_KV_HOST_STEP's own value)
+    CHECK(charged_rows(1048576, true, 1 << 24) == 1048576);  // (a step at the 1M cap: the whole context, as before)
+    CHECK(charged_rows(1048576, false, 0) == 1048576);       // (HY4_KV_VRAM_ELASTIC=0 / HIP: the eager alloc's cost)
+    CHECK(charged_rows(131072, false, 0) == 131072);
+    // the same step both sides: the rows a start charges equals the rows its first host granule pins
+    CHECK((uint64_t) charged_rows(1048576, true, 0) == host_step_cells(0));
     return 0;
 }
 

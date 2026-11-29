@@ -56,7 +56,10 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 # the largest context the dashboard offers without an "untested" warning, by engine: maya-ds4 its model's own 1M; the
 # GLM engine's 256K, and maya-mm3's 256K (MiniMax-M3.1 is offered up to its 1M; past 256K it has not been run end to
 # end yet)
-HY4_CONTEXTS = [8192, 32768, 65536, 131072]                       # ... Hy4-Flash (tools/hy4_fit.py's CONTEXTS)
+HY4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # ... Hy4-Flash (tools/hy4_fit.py's CONTEXTS:
+                                                                  #  past 131072 the model's own 1M - the GGUF's
+                                                                  #  context_length; the elastic K/V costs nothing
+                                                                  #  at the load, G4 - untested past 131K so far)
 IK2_CONTEXTS = [32768, 65536, 131072, 262144]                     # ... and Inkling 2 Mini (tools/ik2_fit.py's)
 # (hy4, ik2: the largest context their measured Tesla T4 layouts ran at)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 131072, "ik2": 131072,

@@ -33,6 +33,16 @@ inline int64_t host_step_cells(int64_t step) {
     return std::min<int64_t>(step, 1048576);
 }
 
+// The rows a start CHARGES for the whole-context caches (the VRAM rows, the indexer's pooled keys and the RAM
+// gate beside them): one elastic step of positions, not --max-context (G4).  A large ceiling must not change the
+// expert placement at the load: what a conversation reaches is backed / pinned a step at a time after that
+// (kv_grow_rows, kv_grow_pool, kv_host_grow), and a machine that runs out says so per request, as GLM's elastic
+// contexts do.  `elastic` false (HY4_KV_VRAM_ELASTIC=0, a HIP build) charges the whole context, as the eager
+// allocation costs.
+inline int64_t charged_rows(int64_t max_ctx, bool elastic, int64_t step) {
+    return elastic ? std::min<int64_t>(max_ctx, host_step_cells(step)) : max_ctx;
+}
+
 // The granule a layer's row arena divides into: one step of `row_bytes` rows, page rounded (at least one page).
 inline uint64_t host_granule(int64_t step_cells, uint64_t row_bytes) {
     return std::max<uint64_t>(round_up((uint64_t) host_step_cells(step_cells) * row_bytes, kPage), kPage);
