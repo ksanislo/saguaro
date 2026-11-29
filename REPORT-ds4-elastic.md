@@ -10,7 +10,7 @@ The geometry keys named below (`hd`, `ix_hd`, `ratio`, `cand_blk`, `ix_topk`, `g
 model's own config numbers, read from the pack's `ds4.txt` at `ds4_model.cu:549-577` (the checkout
 carries no model pack, so the per-model byte rows give the exact formula; the engine prints the
 measured rate itself: the `INFO ... kv_bytes_token=N` line counts the compressed-KV bytes of one
-position summed over the cards holding a copy, `ds4_model.cu:24263-24266`). Constants from the
+position summed over the cards holding a copy, `ds4_model.cu:24294-24297`). Constants from the
 engine: `kWin = 16` (window rows, `ds4_kernels.cuh:22`), float scratch rows, cache row bytes
 `kv_row_bytes()` (`ds4_kernels.cuh:33-38`): ckv row = align16(hd/2 + hd/16), ik row =
 align16(ix_hd/2 + ix_hd/32). Byte columns are 262144 vs 1048576, per the units stated.
@@ -19,8 +19,8 @@ align16(ix_hd/2 + ix_hd/32). Byte columns are 262144 vs 1048576, per the units s
 
 | # | what | file:line | formula | 262144 | 1048576 |
 |---|------|-----------|---------|--------|---------|
-| 1 | compressed KV `s.ckv[di]` | `ds4_model.cu:4787` (alloc), rows `s.cap` from `:4377` | `(ceil(C/ratio)+1) x align16(hd/2+hd/16)` per source x card holding a copy x conversation | `C x kv_bytes_token`, linear: the two-card test load held `caches 4.20 GB` a card (`serve/testdata/load-ds4.log`) | 4x that (~16.8 GB a card on the same setup) |
-| 2 | index keys `s.ik[di]` | `ds4_model.cu:4789`, same rows | `(ceil(C/ratio)+1) x align16(ix_hd/2+ix_hd/32)` per ix source x card x conversation | linear in C, same scaling | 4x |
+| 1 | compressed KV `s.ckv[di]` | `ds4_model.cu:4796` (alloc), rows `s.cap` from `:4386` | `(ceil(C/ratio)+1) x align16(hd/2+hd/16)` per source x card holding a copy x conversation | `C x kv_bytes_token`, linear: the two-card test load held `caches 4.20 GB` a card (`serve/testdata/load-ds4.log`) | 4x that (~16.8 GB a card on the same setup) |
+| 2 | index keys `s.ik[di]` | `ds4_model.cu:4798`, same rows | `(ceil(C/ratio)+1) x align16(ix_hd/2+ix_hd/32)` per ix source x card x conversation | linear in C, same scaling | 4x |
 
 Both were already elastic behind `DS4_ELASTIC_CONV=1` **and `--parallel` only, conversations 1..n-1**
 (conversation 0 and every single-conversation run allocated whole).
@@ -29,11 +29,11 @@ Both were already elastic behind `DS4_ELASTIC_CONV=1` **and `--parallel` only, c
 
 | # | what | file:line | formula | 262144 | 1048576 |
 |---|------|-----------|---------|--------|---------|
-| 3 | decode-path indexer scores `d.scores` | `ds4_model.cu:4710`, `cap` at `:4704` | `kWin x (C+64) x 4 B` | 16.0 MiB | 64.0 MiB |
-| 4 | chunk-path scores `c.scores` | `ds4_model.cu:5619` (AI from `:5736`) | `AI x (C+64) x 4 B`, `AI = clamp(64 MiB/((C+64)x4) floor32, 32, 128)` | 32 x 262208 x 4 = 32.0 MiB | 32 x 1048640 x 4 = 128.0 MiB (AI floors at 32) |
-| 5 | candidate-block maxima `d.bm` | `ds4_model.cu:4714`, stride `:11933` | `kWin x ((C+64)/cand_blk + 64) x 4 B` | 260 KiB (cand_blk 64) | 1.03 MiB |
-| 6 | chunk `c.bm` | `ds4_model.cu:5620` | `AI x ((C+64)/cand_blk + 64) x 4 B` | 512 KiB | 2.0 MiB |
-| 7 | top-k segment scratch `d.tks` | `ds4_model.cu:4711-4714`, `tks_p()` `:20101`, caps `kTopkSeg=16384, kTopkSegMax=64` (`ds4_kernels.cuh:226`) | `8 x P x ix_topk x 4 B` (val+idx) + `8 x P x 8 B`, `P = min(64, ceil((C+64)/16384))` | P=17: ~2.1 MiB (ix_topk 2048) | P=64: ~8.0 MiB (capped) |
+| 3 | decode-path indexer scores `d.scores` | `ds4_model.cu:4719`, `cap` at `:4713` | `kWin x (C+64) x 4 B` | 16.0 MiB | 64.0 MiB |
+| 4 | chunk-path scores `c.scores` | `ds4_model.cu:5629` (AI from `:5746`) | `AI x (C+64) x 4 B`, `AI = clamp(64 MiB/((C+64)x4) floor32, 32, 128)` | 32 x 262208 x 4 = 32.0 MiB | 32 x 1048640 x 4 = 128.0 MiB (AI floors at 32) |
+| 5 | candidate-block maxima `d.bm` | `ds4_model.cu:4723`, stride `:11964` | `kWin x ((C+64)/cand_blk + 64) x 4 B` | 260 KiB (cand_blk 64) | 1.03 MiB |
+| 6 | chunk `c.bm` | `ds4_model.cu:5630` | `AI x ((C+64)/cand_blk + 64) x 4 B` | 512 KiB | 2.0 MiB |
+| 7 | top-k segment scratch `d.tks` | `ds4_model.cu:4720-4723`, `tks_p()` `:20132`, caps `kTopkSeg=16384, kTopkSegMax=64` (`ds4_kernels.cuh:226`) | `8 x P x ix_topk x 4 B` (val+idx) + `8 x P x 8 B`, `P = min(64, ceil((C+64)/16384))` | P=17: ~2.1 MiB (ix_topk 2048) | P=64: ~8.0 MiB (capped) |
 
 Not elastic (see §2 reasons); combined 262144 -> 1048576 growth ~55 MiB + ~96 MiB + ~4 MiB per card
 against the GB-scale caches above, under mem_vs_ctx's max(2%, 256 MiB) rule.
@@ -42,19 +42,19 @@ against the GB-scale caches above, under mem_vs_ctx's max(2%, 256 MiB) rule.
 
 | # | what | file:line | formula | at both ceilings |
 |---|------|-----------|---------|------------------|
-| 8 | pool granules + reservations | `el_fill` `ds4_model.cu:10966`, budget `:10477` | pool = `DS4_ELASTIC_BUDGET_MB` a card (256) + 2 granules slack per buffer; address space per buffer = its whole context (address space costs nothing unmapped) | 256 MiB a card, unchanged by C (default budget mode; `DS4_ELASTIC_CONV_TOKENS` / `_MB` size it differently, as before) |
+| 8 | pool granules + reservations | `el_fill` `ds4_model.cu:11002`, budget `:10490` | pool = `DS4_ELASTIC_BUDGET_MB` a card (256) + 2 granules slack per buffer; address space per buffer = its whole context (address space costs nothing unmapped) | 256 MiB a card, unchanged by C (default budget mode; `DS4_ELASTIC_CONV_TOKENS` / `_MB` size it differently, as before) |
 
 ### Host / pinned RAM and files
 
 | # | what | file:line | formula | 262144 | 1048576 |
 |---|------|-----------|---------|--------|---------|
-| 9 | suffix-draft lookup table + history (`Lookup(m.verify_max(), max_context+4096)`) | `ds4_main.cpp:4745`, `src/spec/suffix_drafter.cpp:18-25` | table = pow2 >= 2(C+4096) slots x 32 B + hist 4 B/token | 32.0 MiB + 1.0 MB | 64.0 MiB + 4.0 MB |
+| 9 | suffix-draft lookup table + history (`Lookup(m.verify_max(), max_context+4096)`) | `ds4_main.cpp:4748`, `src/spec/suffix_drafter.cpp:18-25` | table = pow2 >= 2(C+4096) slots x 32 B + hist 4 B/token | 32.0 MiB + 1.0 MB | 64.0 MiB + 4.0 MB |
 | 10 | take stash: pinned copy of the tail bytes the pool took - **one granule page per granule given**, pinned as `el_take` gives it (`ds4_model.cu:10766`) and unpinned as `el_give_back` takes it back (`:10870`); the load pins none of it (the former `el_report` halloc of the whole `top - floor` room is gone) | `el_take`/`el_give_back`, `ds4_model.cu:10759-10772, 10852-10870` | bytes pinned = granules actually given (what a conversation took), not the room | 0 at load; grows with what the conversation takes | 0 at load, same (the room was `~ C x kv rate - budget` when it was pinned whole) |
-| 11 | `DS4_LEND_SHADOW` tail shadows (opt-in) | `ds4_model.cu:1330-1355` | pinned `d.tail_bytes` = prompt room + take room (`:8452-8454`) | grows with take room (C) | 4x |
-| 12 | restore points (checkpoints, marks) | `snap_into`/`check_bytes` `ds4_model.cu:11214-11236,11322-11326` | per point `sum_layers g.win x win_rb + (c_kv ? 2 x ratio x hd x 4)`; at most 3 + `DS4_RESTORE_POINTS` (4) | NOT context-sized: `g.win` is the sliding window | same |
+| 11 | `DS4_LEND_SHADOW` tail shadows (opt-in) | `ds4_model.cu:1330-1355` | pinned `d.tail_bytes` = prompt room + take room (`:8462-8464`) | grows with take room (C) | 4x |
+| 12 | restore points (checkpoints, marks) | `snap_into`/`check_bytes` `ds4_model.cu:11245-11267,11353-11357` | per point `sum_layers g.win x win_rb + (c_kv ? 2 x ratio x hd x 4)`; at most 3 + `DS4_RESTORE_POINTS` (4) | NOT context-sized: `g.win` is the sliding window | same |
 | 13 | `toks`/`ctoks` per conversation | `ds4_model.cu` SeqState / `Impl::toks` | 8 B x pos | grows with use | grows with use |
-| 14 | slot / session files | `src_rows()` `ds4_model.cu:11514`, writer `:11505-11640` | rows written = `pos/ratio` (what the conversation wrote), not `s.cap` | usage | usage |
-| 15 | window-row hand-offs: `h_ckv`/`h_ik` (kWin rows), `x_stage` (chunk+2 rows), `rw_scr` (chunk rows) | `ds4_model.cu:4772, 4795, 11389` | kWin / chunk sized; the chunk is sized by VRAM, not C | independent | independent |
+| 14 | slot / session files | `src_rows()` `ds4_model.cu:11545`, writer `:11536-11671` | rows written = `pos/ratio` (what the conversation wrote), not `s.cap` | usage | usage |
+| 15 | window-row hand-offs: `h_ckv`/`h_ik` (kWin rows), `x_stage` (chunk+2 rows), `rw_scr` (chunk rows) | `ds4_model.cu:4781, 4804, 11420` | kWin / chunk sized; the chunk is sized by VRAM, not C | independent | independent |
 | 16 | session restore (`nt` check only, no allocation) | `ds4_main.cpp:935` | validates against max_context, allocates nothing | - | - |
 
 The serve driver itself (`serve/server.py`) keeps `max_context` only for capacity/limits/reports
@@ -67,17 +67,17 @@ P125g's pattern on the device side) backs every conversation's compressed KV and
 granule at a time out of a load-time pool (`DS4_ELASTIC_BUDGET_MB` a card, default 256 MiB),
 whatever the ceiling. Commit `4d1fba6c1`:
 
-* `el_open()` (`ds4_model.cu:1736-1772`): default ON when nothing is said (was: off unless
+* `el_open()` (`ds4_model.cu:1736-1774`): default ON when nothing is said (was: off unless
   `DS4_ELASTIC_CONV=1`, and only with `--parallel >= 2`); conversation 0 and a single-conversation
   run are backed like the others (the `--parallel` case is unchanged in behavior).
-* Load ordering (`:5119-5154`): for one conversation the pool is now made right after the chunk
+* Load ordering (`:5128-5164`): for one conversation the pool is now made right after the chunk
   path is known and **before** the experts' plan, so the plan charges the pool - not the ceiling -
   for the caches (this also fixes `--parallel`: `el_fill` there already ran before the plan, but
   the DS4_ELASTIC_TAKE room the tail reserves comes from the pool's `el_rmax`, which for a single
   conversation previously never existed).
 * Default gating: elastic only where a conversation can still be backed past the pool - CUDA
-  virtual memory, one-GPU GGUF MXFP4 layers (`el_layers_ok` `:1742-1750`), and a lending expert
-  tail `el_take` can draw granules from (`:5123-5127`). Where the run took only the default and
+  virtual memory, one-GPU GGUF MXFP4 layers (`el_layers_ok` `:1742-1752`), and a lending expert
+  tail `el_take` can draw granules from (`:5132-5136`). Where the run took only the default and
   none does - **HIP** (no VMM: `Pool::init` refuses), a **Maya/EXL3-trellis pack** or **EXL3
   lend**, **tensor parallel**, **DS4_ELASTIC_TAKE=0**, or a device set that lends no tail - the
   caches are allocated whole, exactly as before, and the load says why
@@ -93,8 +93,8 @@ whatever the ceiling. Commit `4d1fba6c1`:
   and, between turns, the serve loop reserves ahead and takes expert slots when the pool is short
   (`el_take`, `DS4_ELASTIC_TAKE`, on by default): the single-conversation loop now does the same
   admission back (`ds4_main.cpp:1946-1964, 1985-1991`), grows between decode rounds
-  (`:2063-2066`, mirroring the `--parallel` loop's `pos+128` room), and returns the surplus past
-  the budget to the experts when a request ends (`:2141`). Idle conversations giving their backing
+  (`:2063-2069`, mirroring the `--parallel` loop's `pos+128` room), and returns the surplus past
+  the budget to the experts when a request ends (`:2144`). Idle conversations giving their backing
   up remains a `--parallel` concept (there is only one conversation without it).
 * The experts gain exactly what the caches no longer pin: the load prints the old/new expert
   counts (`el_report`, "experts in VRAM a card: N (~M without)").
@@ -173,10 +173,10 @@ design until the follow-ups below.
 ## 5. Files changed
 
 * `src/ds4/ds4_elastic.hpp` - header comment (default, conversation 0, single conversation).
-* `src/ds4/ds4_model.cu` - `el_env`/`el_layers_ok`/`el_open` (`:1736-1772`), load-time pool-or-whole
-  decision (`:5119-5154`), stale comments and the address-space error text.
+* `src/ds4/ds4_model.cu` - `el_env`/`el_layers_ok`/`el_open` (`:1736-1774`), load-time pool-or-whole
+  decision (`:5128-5164`), stale comments and the address-space error text.
 * `src/ds4/ds4_main.cpp` - single-conversation `el_room` (`:1946`), admission back (`:1985`),
-  decode-round room (`:2063`), surplus give-back (`:2141`).
+  decode-round room (`:2063`), surplus give-back (`:2144`).
 * `src/ds4/ds4_model.hpp` - elastic API comment.
 * `include/maya/spec/suffix_drafter.hpp`, `src/spec/suffix_drafter.cpp`,
   `src/spec/suffix_drafter_test.cpp` - the doubling table + growth test.
