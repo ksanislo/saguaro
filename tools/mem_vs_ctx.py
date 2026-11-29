@@ -76,6 +76,8 @@ MEMINFO_KEYS = ("Mlocked", "Unevictable", "Shmem")  # host-wide: where pinned/un
 #   Inkling  "resident: every expert in VRAM (N copied in ...)" / "offload: N of M experts in VRAM" (ik2_main.cu)
 #   MM3      "saguaro mm3: loaded in ..., N of M experts in VRAM, X GB pinned pool" (mm3_main.cpp)
 #   Hy4      "INFO CPU lane: N of M routed experts in VRAM (..%)" (hy4_model.cu)
+#   Hy4      "the rows' pin grows with use, 0 MiB of pinned RAM at start, up to X GB" - G3's elastic host rows
+#            (the ceiling is the declared pin, as GLM's; the eager whole-context line states none, as it always did)
 #   DS4      "... experts X GB (N of M in VRAM), caches ..." / "N routed experts on the CPU lane (X GB ...)" (ds4_model.cu)
 EXPERT_VRAM_RES = (                          # counts: summed over the matches (DS4 prints one line a card)
     re.compile(r"(\d[\d,]*) of \d[\d,]* (?:routed )?experts in VRAM"),
@@ -97,7 +99,10 @@ PINNED_DECLARED_RES = (re.compile(r"([\d.]+) Gi?B of pinned RAM"),
                        # 0 for a fresh arena, which no Gi?B pattern sees) and the ceiling after "up to" - that is
                        # the declared pin, what the pre-P125g line gave as one cudaHostAlloc's size.  The eager
                        # fallback's whole-cache figure sits before "of pinned RAM" and matches the pattern above.
-                       re.compile(r"pinned latent cache grows with use: .*up to ([\d.]+) GB"))
+                       # G3 gave saguaro-hy4's streamed rows the same lazy line ("the rows' pin grows with use,
+                       # 0 MiB of pinned RAM at start, up to X GB"), so the pattern names the engine's phrase,
+                       # not GLM's cache: any engine that pins granules on first write says it this way.
+                       re.compile(r"grows with use: .*up to ([\d.]+) GB"))
 PLACEMENT_FIGURES = (("experts_vram", "experts in VRAM"), ("experts_ram_gib", "experts in RAM"),
                      ("expert_pool_gb", "expert pool (GB)"), ("pinned_declared_gib", "pinned RAM declared (GB)"))
 

@@ -3847,7 +3847,7 @@ struct Model::Impl {
                 if (lazy)
                     std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=0.00 (the indexed "
                                   "layers' rows: the newest %d positions in VRAM, every position in pinned memory: "
-                                  "the rows' pin grows with use, 0 MiB of pinned RAM at start, up to %.2f GB)",
+                                  "the rows' pin grows with use: 0 MiB of pinned RAM at start, up to %.2f GB)",
                                   l.res, l.res, (double) nix * o.max_ctx * kv_rb() / 1e9);
                 else
                     std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=%.2f (the indexed "
