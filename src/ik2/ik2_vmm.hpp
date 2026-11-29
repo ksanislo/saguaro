@@ -146,14 +146,18 @@ inline size_t granule_rounding(int dev) {
 
 struct Range {
     int dev = -1;
-    size_t gran = 0, cap = 0, mapped = 0;   // bytes: a granule, the reserved range, what holds VRAM from its start
+    size_t gran = 0, cap = 0, mapped = 0, unit = 0;   // bytes: a granule, the reserved range, what holds VRAM
+                                                      //  from its start, the allocation step (a unit)
     CUdeviceptr base = 0;
     std::vector<CUmemAccessDesc> acc;
+    size_t align = 0;
 
     uint8_t* ptr() const { return (uint8_t*) (uintptr_t) base; }
     size_t round(size_t b) const { return (b + gran - 1) / gran * gran; }
+    size_t round_unit(size_t b) const { return (b + unit - 1) / unit * unit; }
 
-    bool open(int d, size_t bytes, std::string& err) {
+    bool open(int d, size_t bytes, std::string& err) { return open(d, bytes, 0, err); }
+    bool open(int d, size_t bytes, size_t u, std::string& err) {
         dev = d;
         gran = granule(d);
         if (gran == 0) {
@@ -166,16 +170,23 @@ struct Range {
         //  chunk boundary a commit or a give-back works at sits on a VA the reservation and the backing pages
         //  agree with.  On NVIDIA drivers recommended is a multiple of the minimum - usually the same figure -
         //  so this is parity and a tightening, not a change of shape on a working driver)
-        size_t align = gran;
+        size_t align_to = gran;
         const Api& v = api();
         CUdevice cd = 0;
         if (v.dev_get(&cd, d) == CUDA_SUCCESS) {
             const CUmemAllocationProp pp = prop_of(cd);
             size_t rec = 0;
             if (v.gran(&rec, &pp, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS &&
-                rec >= gran && (rec & (rec - 1)) == 0) align = rec;
+                rec >= gran && (rec & (rec - 1)) == 0) align_to = rec;
         }
-        cap = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
+        align = align_to;
+        // (the card row 11-29 batch 6's CUDA note: physical memory frees only when every mapping of a handle is
+        //  gone, so a span-sized allocation whose give-back stops partway returns no VRAM while its unmaps
+        //  "succeed".  One allocation a unit - the caller's figure (the K / V chunk, 64 MiB for the pools), a
+        //  multiple of this device's rounding - granule-sized maps inside it at increasing offsets; shrink
+        //  returns whole units, and a straddling unit's bytes stay mapped and count as given back nothing)
+        unit = (std::max<size_t>(u == 0 ? align : u, 1) + align - 1) / align * align;
+        cap = (std::max<size_t>(bytes, 1) + unit - 1) / unit * unit;
         const CUresult rs = v.reserve(&base, cap, align, 0, 0);
         if (rs != CUDA_SUCCESS) {
             err = "CUDA" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) +
@@ -186,13 +197,15 @@ struct Range {
         acc = access_list(d);
         return true;
     }
-    // put VRAM behind [mapped, round(bytes)): ONE physical allocation for the span, granule-sized maps with an
-    // offset into it so shrink() can still unmap a chunk at a time; one access grant for the span; a failure
-    // gives back what this call mapped (the earlier commit stands) and says why
+    // put VRAM behind [mapped, round_up(bytes, unit)): ONE physical allocation PER UNIT with its granules
+    // mapped inside it (the unit's handle released at the maps: the mappings hold the memory), one access grant
+    // for the freshly mapped span; a failure unmaps this call's granules (the earlier commit stands) and says
+    // why with the driver's code.  (The card review 11-28's fee note stands - one allocation a UNIT, not the
+    //  per-granule hundreds that row cost - and the batch 6's CUDA note: give-backs must be whole allocations)
     bool commit(size_t bytes, std::string& err) {
         const Api& v = api();
         if (bytes >= cap) bytes = cap;
-        else bytes = round(bytes);
+        else bytes = round_unit(bytes);
         if (mapped >= bytes) return true;
         CUdevice cd = 0;
         if (v.dev_get(&cd, dev) != CUDA_SUCCESS) {
@@ -202,64 +215,86 @@ struct Range {
         const CUmemAllocationProp p = prop_of(cd);
         const size_t from = mapped;
         bool ok = true;
-        // (the card review 11-28: one cuMemCreate / hipMemCreate PER GRANULE made the elastic start's commit
-        //  hundreds of physical allocations - and on the tested driver each object cost its own fee of time
-        //  and of VRAM above the bytes mapped. One allocation for the committed span, the driver told its
-        //  size once; the maps stay one a granule, at increasing offsets into this allocation, because
-        //  shrink() / a4's give-back unmaps whole mappings and must keep returning chunks one at a time)
-        CUmemGenericAllocationHandle h{};
-        const CUresult r = v.create(&h, bytes - from, &p, 0);
-        if (r != CUDA_SUCCESS) {
-            err = r == CUDA_ERROR_OUT_OF_MEMORY ? "CUDA" + std::to_string(dev) + ": out of device memory"
-                                                : "cuMemCreate failed (" + std::to_string((int) r) + ")";
-            ok = false;
-        } else {
-            CUresult rm = CUDA_SUCCESS;
-            while (mapped < bytes) {
-                rm = v.map(base + mapped, gran, mapped - from, h, 0);
+        for (size_t i = from / unit; i < bytes / unit; ++i) {
+            const CUdeviceptr ub = base + i * unit;
+            CUmemGenericAllocationHandle h{};
+            const CUresult r = v.create(&h, unit, &p, 0);
+            if (r != CUDA_SUCCESS) {
+                err = r == CUDA_ERROR_OUT_OF_MEMORY
+                          ? "CUDA" + std::to_string(dev) + ": out of device memory"
+                          : "cuMemCreate failed for the " + std::to_string(unit >> 20) + " MiB unit " +
+                                std::to_string(i) + " (cu " + std::to_string((int) r) + ")";
+                ok = false;
+                break;
+            }
+            bool mapped_unit = true;
+            for (size_t o = 0; o < unit; o += gran) {
+                const CUresult rm = v.map(ub + o, gran, o, h, 0);
                 if (rm != CUDA_SUCCESS) {
-                    err = "cuMemMap failed at offset " + std::to_string(mapped >> 20) + " MiB (cu " +
-                          std::to_string((int) rm) + ")";
-                    ok = false;
+                    err = "cuMemMap failed at offset " + std::to_string((i * unit + o) >> 20) + " MiB of unit " +
+                          std::to_string(i) + " (cu " + std::to_string((int) rm) + ")";
+                    mapped_unit = false;
                     break;
                 }
                 mapped += gran;
             }
-            v.release(h);   // (the mapping holds the memory: unmapping gives it back)
+            v.release(h);   // (the mappings hold the memory: unmapping gives it back)
+            if (!mapped_unit) {
+                ok = false;
+                break;
+            }
         }
-        if (mapped > from) {
+        if (ok) {
             const CUresult ra = v.access(base + from, mapped - from, acc.data(), acc.size());
             if (ra != CUDA_SUCCESS) {
                 err = "cuMemSetAccess failed for " + std::to_string((mapped - from) >> 20) + " MiB at offset " +
                       std::to_string(from >> 20) + " MiB (cu " + std::to_string((int) ra) + ")";
+                std::fprintf(stderr, "saguaro ik2 vmm: CUDA%d commit refused at unit %zu: cuMemSetAccess (cu %d)\n",
+                             dev, from / unit, (int) ra);
                 ok = false;
             }
         }
-        if (!ok) {
-            for (size_t o = from; o < mapped; o += gran) v.unmap(base + o, gran);
-            mapped = from;
-        }
+        if (!ok)
+            while (mapped > from) {   // (this call's granules only, one by one; a refusal leaves mapped honest)
+                const size_t o = mapped - gran;
+                if (v.unmap(base + o, gran) != CUDA_SUCCESS) break;
+                mapped = o;
+            }
         cudaGetLastError();
         return ok;
     }
-    // give back the VRAM past round(bytes) (a4: sessions ending, chunks going back); the GPU must not use it then.
-    // The merge review 11-28 (the MEDIUM): the driver's answer is not discarded - a refused unmap stops the walk,
-    // `mapped` steps back only over what actually went, and the caller gets the driver's code to print: a give-back
-    // that did not land must not read as one in the stats.  The failure rollback's unmaps in commit() stay as they
-    // were (that path is already dying, and its maps are the freshest in the range)
+    // give back the VRAM past round_up(bytes, unit) (a4: sessions ending, chunks going back); the GPU must not
+    // use it then.  The merge review 11-28 (the MEDIUM): the driver's answer is not discarded - a refused unmap
+    // stops the walk, `mapped` steps back only over what actually went, and the caller gets the driver's code to
+    // print.  The batch 6: the walk works at UNIT lines (rounded UP, so it never gives back a straddling unit's
+    // part) and a unit's granules go one by one - once the last mapping of a unit's allocation is gone its
+    // physical memory is the driver's again, which is what the give-back is for
     bool shrink(size_t bytes, int* code = nullptr) {
         if (bytes >= cap) return true;
-        bytes = round(bytes);
+        bytes = round_unit(bytes);
         const Api& v = api();
         while (mapped > bytes) {
-            mapped -= gran;
-            const CUresult r = v.unmap(base + mapped, gran);
-            if (r != CUDA_SUCCESS) {
-                mapped += gran;   // (this granule is still mapped: say so)
-                if (code) *code = (int) r;
+            const size_t i = mapped / unit - 1, u0 = i * unit;
+            bool refused = false;
+            for (size_t g = unit / gran; g > 0;) {   // (the unit's granules, top down; one round when unit == gran)
+                const size_t o = --g * gran;
+                mapped = u0 + o;   // (this granule's start: honest before the call, restored below if refused)
+                const CUresult r = v.unmap(base + u0 + o, gran);
+                if (r != CUDA_SUCCESS) {
+                    mapped = u0 + o + gran;   // (this granule is still mapped: say so)
+                    if (code) *code = (int) r;
+                    std::fprintf(stderr, "saguaro ik2 vmm: CUDA%d unmap refused at unit %zu (cu %d)\n",
+                                 dev, i, (int) r);
+                    refused = true;
+                    break;
+                }
+            }
+            if (refused) {
                 cudaGetLastError();
                 return false;
             }
+            mapped = u0;
+            ++units_returned();
         }
         cudaGetLastError();
         return true;
@@ -268,7 +303,7 @@ struct Range {
         if (base == 0) return;
         shrink(0);
         api().addr_free(base, cap);
-        base = 0, cap = 0, mapped = 0;
+        base = 0, cap = 0, mapped = 0, unit = 0;
     }
 };
 
