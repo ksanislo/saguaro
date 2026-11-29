@@ -581,6 +581,10 @@ struct Glm5Model::PrefillState {
     std::function<std::pair<int64_t, int>(int64_t)> choose;
     int64_t lend_pct = 90;
     bool lend_pct_fixed = false;
+    // P125w (review, card test batch 3): the main-slot keep this chunk was picked against - pool_keep's number, or
+    // the pool's floor when the keep could not afford a chunk worth its staging (glmfast::prompt_lend_keep; the
+    // choose lambda reads this at call time, and fast_setup's lend keeps it as its own keep)
+    int64_t keep_slots = 0;
     std::string mode;
     int sub_env = 0;                 // SAGUARO_GLM_PREFILL_SUB: every sub-batch (0: mixer_sub, the shared expert kSub)
     int sh_sub() const { return shexp_sub(sub_env); }   // the shared expert's sub-batch
@@ -990,6 +994,7 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
 }
 
 int Glm5Model::prefill_chunk() const { return pf_ ? pf_->T : 0; }
+int Glm5Model::prefill_keep_slots() const { return pf_ ? (int) pf_->keep_slots : 0; }
 
 // --prefill as the engine reads it: SAGUARO_GLM_PREFILL (generate sets it from the config's args), unset = auto;
 // SAGUARO_GLM_PREFILL_CHUNK=N (the older knob) is --prefill N
@@ -1240,6 +1245,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
         }
     }
     // the chunk and its prestage slots for a lend cap of `pct`% of the pool's slots ({0, 0}: no chunk fits)
+    S->keep_slots = keep;   // (the choose lambda reads it at call time; the starved-chunk deepening below moves it)
     S->choose = [=, this](int64_t pct) -> std::pair<int64_t, int> {
         size_t lendable = 0;   // the bytes the pool can lend the prompt path
         if (mb_env != nullptr) {
@@ -1247,7 +1253,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
         } else if (stride_sum == 0) {
             lendable = avail;
         } else {
-            int64_t k = std::max<int64_t>(0, per - keep);
+            int64_t k = std::max<int64_t>(0, per - S->keep_slots);
             if (is_auto) k = std::min<int64_t>(k, pct * per / 100);
             lendable = (size_t) k * stride_sum;
         }
@@ -1309,7 +1315,22 @@ bool Glm5Model::prefill_setup(std::string& err) {
     S->lend_pct = pct_env != nullptr ? (int64_t) std::atoi(pct_env) : 90;
     S->lend_pct_fixed = pct_env != nullptr || mb_env != nullptr || !is_auto;
     S->mode = is_auto ? "auto, up to " + std::to_string(auto_max) : mode;
-    const auto pick = S->choose(S->lend_pct);
+    auto pick = S->choose(S->lend_pct);
+    // P125w (review, card test batch 3): a chunk under kPromptAmortChunk stages nearly the whole routing set per
+    // token all over again (mortar c3: 768-token chunks 8.29 ms a token, 1536-token chunks 5.86, the same card) -
+    // when the pool's keep affords no chunk worth that, the prompt's keep drops to the pool's floor, the same rule
+    // fast_setup's lend applies (glmfast::prompt_lend_keep).  A prompt runs alone, and fast_setup's `need` holds the
+    // floor in the main slots whatever this says.
+    const int64_t keep_floor = (int64_t) g.n_exp_used + gf::kSpares;
+    if (is_auto && (pick.first == 0 || pick.first < glmfast::kPromptAmortChunk) && keep > keep_floor) {
+        std::fprintf(stderr, "glm prefill: CUDA%d the prompt keeps %lld slots a layer, not %lld: at the keep the pool "
+                             "lends no chunk of %d tokens, what a chunk needs to amortize the experts it stages (a "
+                             "prompt runs alone; %lld is the pool's floor, SAGUARO_GLM_PREFILL_KEEP's clamp)\n",
+                     dev_, (long long) keep_floor, (long long) keep, glmfast::kPromptAmortChunk,
+                     (long long) keep_floor);
+        S->keep_slots = keep_floor;
+        pick = S->choose(S->lend_pct);
+    }
     const int64_t T = pick.first;
     if (T == 0) {
         std::fprintf(stderr, "glm prefill: CUDA%d the expert pool (%lld slots a layer) can lend no prompt chunk "
