@@ -117,17 +117,21 @@ inline std::vector<CUmemAccessDesc> access_list(int dev) {
     return d;
 }
 
-// the granularity a chunk's bytes round to: the RECOMMENDED one where the driver reports it (the merge review's
-// INFO: a chunk rounding finer than the alignment a reservation is asked to keep can land a commit on a VA the
-// backing pages disagree with), else the minimum
+// the granularity a chunk's bytes round to: the RECOMMENDED one where the driver reports a usable one (the merge
+// review's INFO: a chunk rounding finer than the alignment a reservation is asked to keep can land a commit on a
+// VA the backing pages disagree with), else the minimum.  The same rule Range::open's reservation alignment uses -
+// and the same sanity check the HIP branch has (the merge review 11-29's NIT: recommended only counts when it is
+// at least the minimum and a power of two)
 inline size_t granule_rounding(int dev) {
+    const size_t g = granule(dev);   // (granule(): the API present, the device, and VMM support on it)
+    if (g == 0) return 0;
     const Api& v = api();
     CUdevice cd = 0;
-    if (!v.ok || v.dev_get(&cd, dev) != CUDA_SUCCESS) return 0;
+    if (v.dev_get(&cd, dev) != CUDA_SUCCESS) return g;
     const CUmemAllocationProp p = prop_of(cd);
-    size_t g = 0;
-    if (v.gran(&g, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || g == 0)
-        if (v.gran(&g, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return 0;
+    size_t rec = 0;
+    if (v.gran(&rec, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS &&
+        rec >= g && (rec & (rec - 1)) == 0) return rec;
     return g;
 }
 
@@ -147,8 +151,23 @@ struct Range {
             err = "CUDA" + std::to_string(d) + ": no virtual memory management";
             return false;
         }
-        cap = round(std::max<size_t>(bytes, 1));
-        if (api().reserve(&base, cap, 0, 0, 0) != CUDA_SUCCESS) {
+        // (the HIP branch's pairing, now on CUDA too (the merge review 11-29's NIT: 076260270 made the
+        //  recommended-alignment reservation HIP-only): the reservation is aligned to the RECOMMENDED
+        //  granularity where the driver reports a usable one and the cap rounds to the same alignment, so every
+        //  chunk boundary a commit or a give-back works at sits on a VA the reservation and the backing pages
+        //  agree with.  On NVIDIA drivers recommended is a multiple of the minimum - usually the same figure -
+        //  so this is parity and a tightening, not a change of shape on a working driver)
+        size_t align = gran;
+        const Api& v = api();
+        CUdevice cd = 0;
+        if (v.dev_get(&cd, d) == CUDA_SUCCESS) {
+            const CUmemAllocationProp pp = prop_of(cd);
+            size_t rec = 0;
+            if (v.gran(&rec, &pp, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS &&
+                rec >= gran && (rec & (rec - 1)) == 0) align = rec;
+        }
+        cap = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
+        if (v.reserve(&base, cap, align, 0, 0) != CUDA_SUCCESS) {
             err = "CUDA" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) + " MiB not reserved";
             base = 0;
             return false;
