@@ -2096,6 +2096,12 @@ bool kv_take(Model& M, size_t bytes, std::string& err) {
             P.owner.resize(n1, -1), P.used.resize(n1, 0), P.sseq.resize(n1, 0), P.qid.resize(n1, 0);
             P.freq.resize(n1, 0), P.prev.resize(n1, -1), P.next.resize(n1, -1);   // (take_plan reads owner.size())
             ExpertCache::rebuild_free(P);
+            // (the merge review 11-29's CRITICAL: the step-3 copies are queued on g_s and read the survivors' old
+            //  slots at or above the keep line - the very tail this shrink unmaps.  The all-streams sync at the top
+            //  waited for what existed before kv_take, not for copies kv_take itself queued: wait this pool's stream
+            //  out before its give-back, the way mm3's ctx_take waits d.s before its shrink loop (mm3_model.cu:630) -
+            //  no unmap while a queued copy can still read the chunk, the manager's rule and the 1.2.4-pre trim's class)
+            CU(cudaStreamSynchronize(g_s));
             // 5. the tail goes back to the driver; a refused unmap leaves the bytes mapped (the experts stand
             //    where the table says, either way) but says so in the log
             const size_t before = P.resv.mapped;
