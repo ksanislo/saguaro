@@ -61,6 +61,18 @@ inline bool resumes(const Point& p, int64_t c0, int64_t n, int64_t C) {
     return p.tokens == want;
 }
 
+/// The layer-state ordinals of the FIRST layer a chunk runs: the number of QSA layers and of the other
+/// (GDN) layers BELOW `first_layer`, walked with the model's own predicate.  A chunk read whole passes the
+/// stage's first layer and gets the seed it always had; a chunk that RESUMES between two layers passes
+/// that layer: the ones its resume skipped hold this chunk's K/V cells and state rows from the read's
+/// first pass, and the running loop increments the ordinals from here, so every layer it runs reads and
+/// writes its OWN session state.  Pure: `is_qsa(l)` says whether layer l is a QSA (attention) layer.
+template <class IsQsa>
+inline void ordinals(int64_t first_layer, IsQsa is_qsa, int64_t& qsa, int64_t& gdn) {
+    qsa = 0; gdn = 0;
+    for (int64_t l = 0; l < first_layer; ++l) (is_qsa(l) ? qsa : gdn) += 1;
+}
+
 /// The size of a paused chunk's saved rows: `tokens` rows of `row_floats` FP32 floats (D = hc x n_embd:
 /// 10240 = 40 KiB a token, so an 8192-token chunk is 320 MiB - the figure the park's budget and the
 /// "X MiB of chunk rows kept" line show).  Saturates instead of wrapping.  Pure.

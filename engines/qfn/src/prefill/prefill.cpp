@@ -3394,8 +3394,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
 
+        // P125x (card c3): seed the state ordinals at the first layer this chunk RUNS, not at the stage's
+        // first.  A chunk that resumes at layer l_from runs from there: counting its passes from zero would
+        // drive `qsa_states[qsa_index]` / `gdn_state + gdn_index` from an ordinal short by every QSA/GDN
+        // layer the resume skipped - each running layer would read the chunk's reused prefix from, and
+        // write its K/V cells into, ANOTHER layer's state (the layers below the pause hold this chunk's
+        // cells from the read's first pass, addressed by their own ordinals).  l_from == LB whenever the
+        // chunk is not a resume, and then this is exactly the seed the loop below already had.
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        strata::program::layer_pause::ordinals(l_from, [&](int64_t l) { return core::is_qsa_layer(g, l); },
+                                               qsa_index, gdn_index);
         int64_t kv_pending = -1, kv_pending_from = 0;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
             if (!kv_prefetch || p0 <= 0) return true;
@@ -3435,7 +3443,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             return true;
         };
-        if (!kv_prefetch_after(LB, qsa_index)) return false;
+        if (!kv_prefetch_after(l_from, qsa_index)) return false;   // P125x: from the first layer the chunk RUNS (l_from == LB unless resumed)
         // step 3: this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -3493,6 +3501,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t l = LB; l < LE; ++l) {
                 seq_start[(size_t) l] = seq.size();
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
+                // P125x (card c3): the layers BELOW a resumed chunk's start stream NOTHING.  Entries for
+                // them would take ring slots and stager jobs this chunk's walk (which starts at
+                // seq_start[l_from]) never gives back: the threaded issuer is throttled to
+                // a_consumed + ring and a_consumed stays 0 across the skipped entries, so once
+                // seq_start[l_from] stands past the ring the consumer waits for copies the issuer may
+                // never issue and the issuer waits for a consumption that never comes - the card's read
+                // froze at "layer 13 of the prompt chunk from token 42240" (engine 00:22) until the
+                // 60 s stall watchdog stopped it.  Their blobs are not needed either: those layers'
+                // experts were computed in the read's first pass of this chunk.
+                if (l < l_from) continue;
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer

@@ -3,9 +3,10 @@
 #include <cstdio>
 #include <cstdint>
 
-// P125j (PLAN-p125j-layer-pause): the three pure figures of a prompt read whose STOP lands BETWEEN the
-// layers of a chunk - where it pauses (pause_point), which later run goes on with it (resumes), and what
-// its saved rows cost (state_bytes).  Expected values computed by hand from the rules in the header: no
+// P125j (PLAN-p125j-layer-pause): the pure figures of a prompt read whose STOP lands BETWEEN the
+// layers of a chunk - where it pauses (pause_point), which later run goes on with it (resumes), what
+// its saved rows cost (state_bytes), and the state ordinals the run that goes on seeds (ordinals, P125x).
+// Expected values computed by hand from the rules in the header: no
 // pause after the stage's last layer or before its first, the last chunk keeps its short token count, a
 // one-layer stage has no between-layers at all, a resume is the whole-chunk check at the run's own c0
 // (the paused run's chunk label takes no part - a continuation starts inside that grid), and the byte
@@ -142,6 +143,46 @@ int main() {
         eq((long long) wide, -1 /* (long long) UINT64_MAX */, "a 2^62-float row: saturates, no wrapped per_row");
         const uint64_t maxrow = strata::program::layer_pause::state_bytes(1, (1LL << 62) - 1);  // 4 x (2^62 - 1)
         eq((long long) maxrow, (long long) (((uint64_t) (1LL << 62) - 1) * 4), "the widest countable row: exact");
+    }
+
+    // ---- ordinals: the state indexes a chunk seeds for the FIRST layer it RUNS (P125x, card c3) ----------
+    {   // the card's shape: a 48-layer model with a QSA (attention) layer every fourth (0, 4, 8, ...), the rest GDN
+        const auto qsa48 = [](int64_t l) { return l % 4 == 0; };
+        int64_t q = -1, d = -1;
+        strata::program::layer_pause::ordinals(0, qsa48, q, d);
+        eq(q, 0, "full stage from layer 0: the QSA seed is zero (the loop counts its own passes)");
+        eq(d, 0, "full stage from layer 0: the GDN seed is zero");
+        strata::program::layer_pause::ordinals(13, qsa48, q, d);   // the card's resume: paused at layer 13
+        eq(q, 4, "resume at 13: 4 QSA layers below (0, 4, 8, 12) ran in the first pass - seed, don't restart");
+        eq(d, 9, "resume at 13: the other 9 layers below are GDN");
+        strata::program::layer_pause::ordinals(48, qsa48, q, d);
+        eq(q, 12, "one past the model: 12 QSA, so the LAST QSA layer walks to ordinal 11");
+        eq(d, 36, "one past the model: 48 - 12 GDN");
+    }
+    {   // a layer split's stage [20, 41): the seed counts from layer 0, never from the stage's own first -
+        //  a chunk read whole seeds with LB (the old loop), a resume of it with its saved layer
+        const auto qsa48 = [](int64_t l) { return l % 4 == 0; };
+        int64_t q = -1, d = -1;
+        strata::program::layer_pause::ordinals(20, qsa48, q, d);
+        eq(q, 5, "stage [20,41) read whole: the seed at LB matches the old 0..LB loop (0, 4, 8, 12, 16)");
+        eq(d, 15, "stage [20,41) read whole: the GDN seed matches too");
+        strata::program::layer_pause::ordinals(21, qsa48, q, d);
+        eq(q, 6, "a stage resumed at 21: layer 20 (a QSA layer) ran once already, so the seed is 6");
+        strata::program::layer_pause::ordinals(23, qsa48, q, d);
+        eq(q, 6, "a stage resumed at 23: layers 21, 22 are GDN - the QSA seed stays 6");
+        eq(d, 17, "and the GDN seed took those two");
+    }
+    {   // the other extremes: all-QSA and no-QSA models seed every pass into one index
+        int64_t q = -1, d = -1;
+        strata::program::layer_pause::ordinals(13, [](int64_t) { return true; }, q, d);
+        eq(q, 13, "all-QSA model, resume at 13: 13 layers below");
+        eq(d, 0, "all-QSA model: no GDN layers");
+        strata::program::layer_pause::ordinals(13, [](int64_t) { return false; }, q, d);
+        eq(q, 0, "no-QSA model, resume at 13: no QSA layers");
+        eq(d, 13, "no-QSA model: all 13 below are GDN");
+        strata::program::layer_pause::ordinals(-5, [](int64_t) { return true; }, q, d);
+        eq(q, 0, "a negative first layer seeds zero (it never runs below 0)");
+        eq(d, 0, "and zero on both indexes");
     }
 
     std::printf("%s: %d checks, %d bad\n", bad ? "FAILED" : "ok", checks, bad);
