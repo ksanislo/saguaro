@@ -182,6 +182,8 @@ run a token, an n-gram table read from the SSD; the [Tencent Hy License](../LICE
 | Maya-XS, Maya-M, Maya-L (`hy4-flash-maya-xs` / `-m` / `-l`) | 44.8 / 68.4 / 89.5 GB + the same table | the same engine; not measured here yet |
 
 One conversation at a time, no saved conversations yet, no drafter set up, pictures not measured on Tesla T4s yet.
+The Context menu offers the model's own **1M** (the pack's `context_length`): the K/V rows and the indexer's pooled
+keys are elastic - a 1M context starts with the same memory as a 32K one and costs only what a conversation writes.
 What it needs, the install on four cards, the clock lock for Tesla T4s and the measurements:
 **[HY4-FLASH.md](HY4-FLASH.md)**.
 
