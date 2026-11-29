@@ -263,15 +263,28 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    query read its kept host blocks over PCIe, so a 4096-chunk went 7.7 s at 33K to 23.3 s at 57K.
    Where: `kv_gather_mode()` and the gather in `src/mm3/mm3_model.cu`, given back in `Model::read_end`
    (`src/mm3/mm3_model.cu:681`). Switch and default: `SAGUARO_MM3_KV_GATHER` = 1, on by default with
-   `SAGUARO_MM3_ELASTIC` (`SAGUARO_MM3_KV_GATHER_CHECK` compares). Gain: attention flat 8.0-8.3 s to 72K (was climbing
+   `SAGUARO_MM3_ELASTIC` (`SAGUARO_MM3_KV_GATHER_CHECK` compares) - and since item 3 made the elastic keys the
+   default the gather runs by default too, so the default config exercises both (the load says so). Gain:
+   attention flat 8.0-8.3 s to 72K (was climbing
    to 23.3 s). Bit-identical (ref/PERF-LEDGER.md:178-187).
-3. **Elastic index keys: each conversation's index cache is a virtual-memory range grown in 2 MB granules, taking the
-   coldest resident experts when VRAM is short.** Where: the `SAGUARO_MM3_ELASTIC` block in `src/mm3/mm3_model.cu`
-   (`ctx_take()`, `ic_rows()`). Switch and default: `SAGUARO_MM3_ELASTIC=32768` (off by default; without it the planner
-   sizes the index for the whole context and 1468 experts stay in VRAM instead of 1929),
+3. **Elastic context: index keys and the streamed host K/V grow, they are not carved for --max-context.**
+   Index keys: each conversation's index cache is a virtual-memory range grown in 2 MB granules, taking the
+   coldest resident experts when VRAM is short. Where: the `SAGUARO_MM3_ELASTIC` block in `src/mm3/mm3_model.cu`
+   (`ctx_take()`, `ic_rows()`). Switch and default: on by default from 32768 positions where it fits (the
+   virtual-memory API, no tiered index cache, no `--tp`, a context longer than the start - G7, the house rule of
+   elastic context everywhere; `SAGUARO_MM3_ELASTIC=<positions>` asks for another start, `=0` carves the whole
+   context's index rows at the load as before, which takes 1468 resident experts instead of 1929),
    `SAGUARO_MM3_ELASTIC_MIN_FREE_MB` (256 MB always free). Gain: solo 7.5 -> 7.9 tok/s (+5 %), two at once +10 %
    (ref/PERF-LEDGER.md:159-168). Exact (the kernels are unchanged); a taken expert has no pinned copy, so long
    conversations read it from the SSD mapping.
+   Host K/V: the streaming cache is one `MAP_NORESERVE` address range for the whole context whose pages are
+   pinned per conversation as its forwards reach them (one 32768-position step at the start, doubling, whole
+   steps back at a trim - QFN's `kv_host_growth.hpp` rule, the arithmetic unit-tested in
+   `mm3_kv_host_growth.hpp`), so a 1M context costs its first step of RAM, not its GB, and the RAM no longer
+   caps --max-context at the load. Where: the elastic block and `kvh_ensure()` / `kvh_trim()` in
+   `src/mm3/mm3_model.cu`. Switch and default: `SAGUARO_MM3_KV_HOST_ELASTIC` on (Linux, `=0` pins the whole
+   cache at the load as before), `SAGUARO_MM3_KV_HOST_STEP` 32768 positions. Exact (the kernels see the same
+   rows at the same addresses; registration only decides when a page exists).
 4. **The read helper on the partner card, and staging overlap on the copy stream.** Why: a prompt pass copied,
    computed, then waited on the host. Where: `experts()` in `src/mm3/mm3_model.cu` (`SAGUARO_MM3_READ_HELP`,
    `SAGUARO_MM3_STAGE_OVERLAP`). Switch and default: both =1 in the live config (off in the engine), `--chunk 4096`.
