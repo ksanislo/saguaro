@@ -37,7 +37,7 @@ struct PrefillPoolFit {
     size_t bytes = 0, loan = 0;
 };
 
-// MAYA_GLM_PREFILL_MB takes precedence over the percentage. Both still leave the pool its slot floor.
+// SAGUARO_GLM_PREFILL_MB takes precedence over the percentage. Both still leave the pool its slot floor.
 inline size_t prefill_pool_loan(int64_t per, int64_t keep, size_t row, int64_t pct, size_t fixed_bytes) {
     const int64_t rows = std::max<int64_t>(0, per - keep);
     if (fixed_bytes != SIZE_MAX) return std::min((size_t) rows * row, fixed_bytes);
