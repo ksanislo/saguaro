@@ -735,6 +735,12 @@ struct Extra {
     }
 };
 
+// a picture in the caches: its first image token's position and its pixels' hash
+struct Held {
+    long long start;
+    uint64_t hash;
+};
+
 // ---- saved conversations (HY4_SLOT_DIR; Model::state_ok): the conversation in the caches is written to the folder
 // when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and when the engine
 // ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier point of it its
