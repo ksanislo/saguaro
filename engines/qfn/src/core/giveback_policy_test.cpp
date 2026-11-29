@@ -146,6 +146,19 @@ int main() {
         strict.swap_io_bytes = 0;   // SAGUARO_PARK_SWAP_IO_MIB=0: any movement is a storm
         check(park::swap_high(c3, strict), "the io bar can be set to treat any movement as a storm");
     }
+    // 1b) the give-way measured against the HOST (giveback::give_was_answered): the c3 tick believed 5 GiB a
+    // round had come back for 15 rounds while `available` never left 12-15 GiB.  A quarter of the claim has to
+    // show up on the next sample: the tier stops being asked before a lie strips it to its floor.
+    check(giveback::give_was_answered(0, 5 * G, 5 * G), "nothing claimed, nothing to verify");
+    check(giveback::give_was_answered(5 * G, 13 * G, 13 * G + 2 * G), "a round whose RAM came back is answered");
+    check(giveback::give_was_answered(5 * G, 13 * G, 13 * G + 3 * G / 2),
+          "RAM that came back and was largely consumed by others still counts (a GiB and a half of 5 shown)");
+    check(!giveback::give_was_answered(5 * G, 124ull << 27, 127ull << 27),
+          "mortar c3's shape: 12.4 -> 12.7 GiB free answers a 5 GiB round with 0.3 - never answered");
+    check(!giveback::give_was_answered(5 * G, 13 * G, 12 * G),
+          "free RAM that FELL over the round answers nothing: another hand ate it or nothing came back");
+    check(giveback::give_was_answered(4 * G, 13 * G, 14 * G) && !giveback::give_was_answered(4 * G, 13 * G, 13 * G + G / 4),
+          "the bar is a quarter of the claim: 1 GiB answers a 4 GiB round, 256 MiB does not");
     std::printf("giveback_policy_test: %d checks passed\n", checks);
     return 0;
 }

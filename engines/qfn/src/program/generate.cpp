@@ -19035,6 +19035,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         // its level: a resident engine's own load parks swap and nothing drains it (mortar's card of 11-29).
         uint64_t park_swpio_prev = 0;
         bool park_swpio_seen = false;
+        // P125y c3: the give-way's own measurement: what the last give round claimed to hand back, the available
+        // RAM the asking tick sampled, and the streak of rounds the host never answered (giveback::give_was_answered).
+        uint64_t gb_claimed = 0, gb_avail_before = 0;
+        int gb_fake = 0;
         auto park_tick = [&]() {
             if (!conversations.enabled() || park_busy) return;
             const auto now = Clock::now();
@@ -19057,9 +19061,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // while the host is wide open (mortar: 8.6 GiB "free", 81 GiB actually there, 68 GiB pinned by us).
             // Only what is really pinned is credited: during a pin or after a failed one nothing is credited
             // (complement_ready() as at :8573; the credit stops at the hard floor anyway - review F9).
-            // PLAN-p125y: the credit is the tier's LIVE bytes, not the arena's size: RAM a give-way handed back
-            // really is gone, and the pressure (and the floor maths below) must see it - a tier that gave 12 GiB
-            // of its 68 credits 56, the same 12 the kernel just got back.
+            // PLAN-p125y: the credit is the tier's LIVE bytes, not the arena's size: the pressure (and the floor
+            // maths below) must follow what the copy holds NOW.  c3's caveat: a give-way's bytes are only really
+            // gone if the host gives them back - the claim check below stops believing a give-way that frees
+            // nothing, before this shrinking credit turns every tick into pressure.
             int64_t tier_experts = 0;
             uint64_t tier_live = 0;
             if (tier_movable) src.resident_expert_stats(tier_experts, tier_live);
@@ -19091,7 +19096,28 @@ vs.d_skip_usage = gs.d_skip_usage;
             const bool psi_due = pk::psi_high(mem, park_lim) && now - park_psi_last >= std::chrono::seconds(10);
             const bool over = conversations.parked_bytes_live() > conversations.budget();
             const double free_gib = mem.available ? (double) *mem.available / 1073741824.0 : -1.0;
+            // P125y c3: the last give round, measured against the host: MADV_DONTNEED is a request, and pages a
+            // driver still pins survive it - mortar c3 counted 68 GiB 'given back' across 15 rounds while
+            // `available` never left 12-15 GiB (the pages were never coming), so a claim counts only when the
+            // next tick sees the RAM.  Two rounds the host never answered: the backing keeps those pages pinned
+            // and the tier stops being asked for this storm - stripping it to its floor then buys file-read
+            // decode (mortar: 28.8 -> 4.2 tok/s) and, since the credit follows its live bytes, MORE pressure.
+            // A calm tick clears the streak: the host may give differently in the next storm.
+            if (gb_claimed > 0) {
+                if (!mem.available) gb_claimed = 0;   // (the reading is gone: nothing to measure against)
+                else {
+                    if (gb_claimed < (1ull << 30) || gb::give_was_answered(gb_claimed, gb_avail_before, *mem.available))
+                        gb_fake = 0;
+                    else if (++gb_fake == 2)
+                        std::fprintf(stderr, "saguaro serve: WARNING: the expert RAM tier give-way handed back no RAM "
+                                             "(%.2f GiB claimed, %.1f GiB free after it): the host keeps those pages "
+                                             "pinned - not asking the tier again while this pressure lasts\n",
+                                     (double) gb_claimed / 1073741824.0, free_gib);
+                    gb_claimed = 0;
+                }
+            }
             if (!pressed && !hard && !psi_due && !over && park_lim.idle_s <= 0.0) {
+                gb_fake = 0;   // (calm: the give-way gets its chance again in the next storm)
                 // PLAN-p125y 3): the RAM is free again: the tier takes back what a give-way handed over - the
                 // hottest of the experts it trimmed, re-read from the files, rate-limited, and only now: this
                 // branch is what calm means (tier_take_back_bytes re-checks the swap bar, the stalls, and that
@@ -19130,10 +19156,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             // could not answer may take a park (2: and that only with its session file complete, below).  Quiet
             // engine only (the guards turn_tick uses): the relief path device-syncs and its grace window covers
             // the CPU lanes, no window can be ENQUEUED while the serve thread sits in the call, and a window that
-            // was running was drained by the sync.
+            // was running was drained by the sync.  P125y c3: only while the host is ANSWERING the give-way -
+            // two rounds it never gave back (gb_fake, measured above) and the ask stops for this storm: the
+            // bytes were never coming, and the parks alone cannot fix a host that holds the tier's RAM pinned.
             uint64_t tier_gave = 0;
             int64_t tier_gave_n = 0;
-            if (tier_movable && (pressed || hard) && !conc_serving && !in_prompt_read && !share_live &&
+            if (tier_movable && (pressed || hard) && gb_fake < 2 && !conc_serving && !in_prompt_read && !share_live &&
                 cy_held_n == 0 && !adm_active && !pipe_inflight()) {
                 uint64_t left = pk::pressure_need(mem, park_lim);
                 if (left == 0 && hard && mem.available)
@@ -19151,13 +19179,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     char sw2[64] = "";
                     if (mem.swap_used && *mem.swap_used > 0)
                         std::snprintf(sw2, sizeof sw2, ", %.1f GiB in swap", (double) *mem.swap_used / 1073741824.0);
-                    std::fprintf(stderr, "saguaro serve: expert RAM tier gives back %.2f GiB (coldest %lld experts) "
-                                         "for RAM pressure (%.1f GiB free%s): %.2f of its %.2f GiB left, the parked "
-                                         "conversations keep their room\n", (double) tier_gave / 1073741824.0,
+                     std::fprintf(stderr, "saguaro serve: expert RAM tier gives back %.2f GiB (coldest %lld experts) "
+                                          "for RAM pressure (%.1f GiB free%s): %.2f of its %.2f GiB left, the parked "
+                                          "conversations keep their room\n", (double) tier_gave / 1073741824.0,
                                  (long long) tier_gave_n, free_gib, sw2,
                                  (double) (tier_live > tier_gave ? tier_live - tier_gave : 0) / 1073741824.0,
                                  (double) src.tier_target_bytes() / 1073741824.0);
-                }
+                     gb_claimed = mem.available ? tier_gave : 0;   // P125y c3: the next tick measures this claim
+                     gb_avail_before = mem.available ? *mem.available : 0;
+                 }
             }
             if (conversations.size() == 0) return;
             const std::vector<pk::Entry> entries = pk::entries_of(conversations, sdir.get(), park_clock());

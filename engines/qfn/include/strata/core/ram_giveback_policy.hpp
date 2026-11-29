@@ -47,6 +47,21 @@ inline uint64_t tier_give_bytes(uint64_t tier_live_bytes, uint64_t need, uint64_
 /// the whole ask leaves every park in place.
 inline uint64_t need_after_tier(uint64_t need, uint64_t tier_gave) { return need > tier_gave ? need - tier_gave : 0; }
 
+/// The give-way measured against the HOST, not against its own madvise (PLAN-p125y c3): a round that handed over
+/// `claimed` bytes is answered when the available RAM came up by at least a quarter of them between the tick
+/// that asked and the next one.  MADV_DONTNEED is a request, not a promise - pages a driver still pins survive
+/// it, and mortar's card of 2026-11-29 counted 68 GiB 'given back' across 15 rounds while `available` never
+/// left 12-15 GiB: the tick kept believing 5 GiB a round had come, stripped the tier to zero (decode 28.8 ->
+/// 4.2 tok/s on file reads) and dropped the parks anyway.  A quarter, not all: RAM that really comes back is
+/// shared with every other hand on the host (the test itself restored GBs between samples), and this guards
+/// against a give-way that answers NOTHING, not against every byte of noise.  Unanswered twice in a row: the
+/// host keeps those pages pinned, and asking again only strips the tier for file-read decode.
+inline bool give_was_answered(uint64_t claimed, uint64_t avail_before, uint64_t avail_now) {
+    if (claimed == 0) return true;
+    const uint64_t gain = avail_now > avail_before ? avail_now - avail_before : 0;
+    return gain >= claimed / 4;
+}
+
 /// 3): the bytes the tier takes back this round - rate-limited, and only while the host is calm: no pressure
 /// (park::pressure_need, the own_pinned credit included), no swap above the bar (P124x), no stalls above the PSI
 /// bar, known telemetry, and the step itself must not take the available RAM under the park's free floor (a
