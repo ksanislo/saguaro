@@ -1104,17 +1104,17 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
 }
 // (the card row 11-29, b4: an expert pool on a growable address range, on an elastic VMM start - the same flat
 //  bytes a cudaMalloc would give (data = the range), but with its tail chunks returnable to the driver when a
-//  conversation grows past the committed start step (kv_take).  64 MiB a commit: the whole-allocation map this
-//  ROCm lands on, the pattern d443fd23f found for the K / V - not one whole-cap allocation at the start, which
-//  is exactly what left the card no room to grow.  Open or commit refused: no Range, the pool falls back to the
-//  plain allocation and the tier stops being reclaimable (the grow behaves as it did before b4))
+//  conversation grows past the committed start step (kv_take).  The batch 6's step 4: the unit is 64 MiB - one
+//  allocation a unit (hipMemCreate / cuMemCreate per unit, unmapped a unit at a time), the K / V uses its chunk
+//  the same way - and one commit of the whole cap, no per-step loop: the step shape was what this ROCm refused
+//  past offset 0.  Open or commit refused: no Range (close() after a failed open really unmaps now), the pool
+//  falls back to the plain allocation and only THAT pool stops being reclaimable (step 5))
 bool pool_vmm_open(int dev, size_t bytes, ik2::vmm::Range& r, std::string& err) {
-    if (!r.open(dev, bytes, err)) return false;
-    for (size_t o = 0; o < r.cap; o += (size_t) 64 << 20)
-        if (!r.commit(std::min(r.cap, o + ((size_t) 64 << 20)), err)) {
-            r.close();
-            return false;
-        }
+    if (!r.open(dev, bytes, (size_t) 64 << 20, err)) return false;
+    if (!r.commit(r.cap, err)) {
+        r.close();
+        return false;
+    }
     return true;
 }
 struct ExpertCache {
@@ -2118,9 +2118,13 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note) {
             if (P.resv.base == 0) continue;   // (a plain cudaMalloc pool: nothing here can unmap it)
             // (the merge review 11-29's MEDIUM: the floor is the load-time quarter, not n_slots / 4 - n_slots
             //  steps down with every pass, so a recomputed floor slid geometrically toward zero and one kv_take
-            //  call demoted past the documented quarter (the demotion is one-way: there is no reload path))
+            //  call demoted past the documented quarter (the demotion is one-way: there is no reload path)).
+            //  The batch 6's step 4: the rounding figure is the pool's RANGE UNIT (64 MiB), not the granule -
+            //  memory leaves in whole allocations, so a straddling unit is still mapped and its slots pay
+            //  nothing: plan.freed counts whole units only, and the shrink below (which rounds its target up to
+            //  the same unit) returns exactly that many)
             const ik2plan::TakePlan plan = ik2plan::take_plan(
-                P.freq, P.used, P.owner, P.sseq, g_seq_done, P.slot_bytes, P.resv.gran, bytes - freed,
+                P.freq, P.used, P.owner, P.sseq, g_seq_done, P.slot_bytes, P.resv.unit, bytes - freed,
                 std::max(P.n_load / 4, 1));
             if (plan.slots.empty()) continue;   // (at the floor, or too small to have one: init_packed's one-slot
                                                 //  packs keep their single slot - take_plan's floor is never below
@@ -9053,8 +9057,10 @@ int main(int argc, char** argv) {
             const size_t committed = (size_t) g_kvc.used * g_kv_chunk_b;
             KvVma r;
             std::string verr;
-            if (!r.k.open(Ly.dev, cap, verr)) die("elastic K / V: " + verr);
-            if (!r.v.open(Ly.dev, cap, verr)) { r.k.close(); die("elastic K / V: " + verr); }
+            // (the batch 6's step 4: the unit is the chunk - one allocation a chunk, so a give-back's unmap is
+            //  one whole allocation and the chunk lines are exactly the unit lines)
+            if (!r.k.open(Ly.dev, cap, g_kv_chunk_b, verr)) die("elastic K / V: " + verr);
+            if (!r.v.open(Ly.dev, cap, g_kv_chunk_b, verr)) { r.k.close(); die("elastic K / V: " + verr); }
             if (!r.k.commit(committed, verr) || !r.v.commit(committed, verr)) {
                 r.k.close(), r.v.close();
                 die("elastic K / V: the committed " + std::to_string(committed >> 20) +
@@ -9149,6 +9155,11 @@ int main(int argc, char** argv) {
             kv_extra = nb;
         }
         load_mem("K / V", kv_extra);
+        if (g_kv_vmm && !g_kvvma.empty())
+            // (the batch 6's load witness for the growth row to line up against: the unit every buffer commits
+            //  and unmaps in, and the units standing behind each one at the start step)
+            std::fprintf(stderr, "saguaro ik2 kv: %zu buffers, unit %zu MiB, %zu units committed each\n",
+                         g_kvvma.size() * 2, g_kv_chunk_b >> 20, (size_t) g_kvc.used);
     }
     size_t fr = 0, tot = 0;
     for (int d = 0; d < n_gpu; ++d) {
@@ -10896,11 +10907,15 @@ int main(int argc, char** argv) {
             //  sit below it - the auto-drafting trial's give-back before READY returns even the start step's
             //  chunks to the free list, and the first conversation's kv_grow takes them again.)
             if (g_kv_vmm && !g_kvvma.empty())
-                std::printf("KVVRAM dev=%d chunk_mib=%zu total=%zu committed=%zu free=%zu experts_demoted=%d\n",
+                std::printf("KVVRAM dev=%d chunk_mib=%zu total=%zu committed=%zu free=%zu experts_demoted=%d "
+                            "pools_vmm=%d units_returned=%zu\n",
                             g_kvvma.front().k.dev, g_kv_chunk_b >> 20, (size_t) g_kvc.n_total, (size_t) g_kvc.used,
-                            (size_t) g_kvc.free(), g_kv_taken_experts);   // (the merge review 11-29's NIT: g_kv_taken_experts
+                            (size_t) g_kvc.free(), g_kv_taken_experts,   // (the merge review 11-29's NIT: g_kv_taken_experts
                             //  was a stat with no print - the b4 counter stands on the map line now, as g_kv_given
                             //  rides its give-back line)
+                            g_dev[0].EC.pools_vmm ? 1 : 0,
+                            ik2::vmm::units_returned().load());   // (batch 6: whole units the driver got back -
+                            //  K / V give-backs, the tier's tails, everything - the free-VRAM proof in numbers)
             use_dev(0);
             CU(cudaSetDevice(0));   // (GPU 1 was made current above without use_dev: g_cur still says 0)
             if (g_par > 1) std::printf("READY %d stop multi=%d\n", ctx_s, g_par);

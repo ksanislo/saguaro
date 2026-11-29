@@ -156,7 +156,6 @@ struct Range {
     size_t round(size_t b) const { return (b + gran - 1) / gran * gran; }
     size_t round_unit(size_t b) const { return (b + unit - 1) / unit * unit; }
 
-    bool open(int d, size_t bytes, std::string& err) { return open(d, bytes, 0, err); }
     bool open(int d, size_t bytes, size_t u, std::string& err) {
         dev = d;
         gran = granule(d);
@@ -366,7 +365,6 @@ struct Range {
     uint8_t* ptr() const { return (uint8_t*) base; }
     size_t round_unit(size_t b) const { return (b + unit - 1) / unit * unit; }
 
-    bool open(int d, size_t bytes, std::string& err) { return open(d, bytes, 0, err); }
     bool open(int d, size_t bytes, size_t u, std::string& err) {
         dev = d;
         gran = granule(d);
@@ -522,7 +520,6 @@ struct Range {
     int dev = -1;
     size_t gran = 0, cap = 0, mapped = 0, unit = 0;
     uint8_t* ptr() const { return nullptr; }
-    bool open(int, size_t, std::string& err) { return open(0, 0, 0, err); }
     bool open(int, size_t, size_t, std::string& err) {
         err = "a HIP build without the virtual memory API";
         return false;
