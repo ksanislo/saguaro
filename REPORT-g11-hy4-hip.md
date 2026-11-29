@@ -87,7 +87,10 @@ v1.1.6x-v1.1.7x intake), so of the audit's three sites only two needed changes:
 
 1. Build + load: `--backend hip` setup of `hy4-flash-maya-s` writes the plain layout (`--tp auto`, `--chunk auto`,
    32K context, no `HY4_HOT`/`HY4_VISION_F16` env); the engine loads on gfx1201 with the ROCm-7 hipBLASLt picks
-   (`HY4_LT` default on; `lt-picks.txt` written into the pack at the measuring start).
+   (`HY4_LT` default on; `lt-picks.txt` written into the pack at the measuring start). Batch 8's OOM fix rides this
+   check: the start now prints each GPU it opens ("GPU0 opened: <name>, <arch>, <total> GB total, <free> GB free" -
+   it must name the 9070 XT, not the Raphael iGPU), and hipBLASLt's handle + workspace are reserved before the plan
+   sizes VRAM (a "hipBLASLt unavailable on device N" line must come at that point, never 9 s into the load).
 2. Answers: the same greedy prompts as the T4 configs - the RDNA WMMA attention is gfx11-gated by default on HIP,
    so the 9070 XT runs `attn_kernel`/`attn2_kernel` unless `HY4_ATTN_WMMA=1`; compare both (the last bits may
    differ between the paths, per the env's note) and check the token stream is coherent either way.
@@ -103,6 +106,10 @@ v1.1.6x-v1.1.7x intake), so of the audit's three sites only two needed changes:
    conversation round-trip with `HY4_SLOT_DIR`.
 7. Memory honesty: no G3/G4 elasticity in this tree - the plan charges the whole 32K context up front; the start's
    VRAM INFO and `--reserve-gb` behaviour on the 16 GB card (the expert fill must not overcommit).
+8. Before anyone believes Hy4 pictures on an RDNA 2 PC (review finding 4): one vision run on gfx1030 - it is a
+   supported HIP arch and the only real card where the FP16 vision auto turns the new path on
+   (`hy4_vision.cu:392` matches gfx906/gfx10xx, the 9070 XT keeps BF16); if hipBLAS `GemmEx` with 16F operands /
+   32F output is not supported there the tower stops at the `VB` check with no third fallback.
 
 ## Open questions
 
