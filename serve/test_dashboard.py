@@ -2023,7 +2023,10 @@ console.log(JSON.stringify({
     def test_memory_pressure_gets_a_banner(self):
         # ADDENDUM 7: the memory-pressure line. The real mangonel page has 93 GB free (over the 16 GB park
         # floor) and parked chats at a third of their budget: no line. A synthetic page under the park floor
-        # and over the parked budget brings both lines, in the existing Banner style.
+        # and over the parked budget brings both lines, in the existing Banner style. Round-2 finding 3: the
+        # engine prints its park floor with the 16 GiB default whatever --conversation-cache-mib is, so the
+        # same page with the budget at 0 (parking off: budget_bytes is its budget_live()) must say nothing -
+        # close-your-programs advice for a mechanism that cannot park is worse than silence.
         got = self.node("""
 const mo = await import(web + "/monitor.js");
 const {fileURLToPath} = await import("node:url");
@@ -2051,17 +2054,27 @@ const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
 let page = "";
 const cap = () => { st.S.conn = "ok"; st.S.metrics = pm; page = renderAll(mo.MonitorPage()); return null; };
 render(html`<${cap}/>`, el);
+const cm = JSON.parse(JSON.stringify(pm));   // (the same page with --conversation-cache-mib 0: the floor is
+cm.context.parked.budget_bytes = 0;          //  still printed by the engine, the live budget reads 0)
+let page2 = "";
+const cap2 = () => { st.S.conn = "ok"; st.S.metrics = cm; page2 = renderAll(mo.MonitorPage()); return null; };
+render(html`<${cap2}/>`, el);
 console.log(JSON.stringify({
   none: mo.memoryPressure(m),
   low: mo.memoryPressure(pm),
+  off: mo.memoryPressure(cm),
   banners: [page.includes("RAM is nearly full: 8.0 GB free"),
             page.includes("over their budget: 20.0 of 16.0 GB")],
+  offBanners: [page2.includes("RAM is nearly full"), page2.includes("over their budget")],
 }));""")
         self.assertEqual(got["none"], [])                               # (the real page: pressure-free, no line)
         self.assertEqual([tone for tone, _ in got["low"]], ["warn", "warn"])
         self.assertIn("Close other programs", got["low"][0][1])         # (the low-RAM line says what to do)
         self.assertIn("drops first", got["low"][1][1])                   # (and the parks one what the engine does)
         self.assertEqual(got["banners"], [True, True])                  # (both land on Banners, not on a card)
+        self.assertEqual(got["off"], [])                                # (parking off: the floor still prints, and
+                                                                        #  the page keeps quiet about it)
+        self.assertEqual(got["offBanners"], [False, False])             # (nothing on Banners either)
 
     def test_tier_advice_never_prints_without_the_experts_card(self):
         # review finding 6: an Inkling 2 STAT carrying only the drafts' figures renders no Experts card at all

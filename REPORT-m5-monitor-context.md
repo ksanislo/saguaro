@@ -84,8 +84,10 @@ in `serve/server.py`, as the plan allows). Matched against `ref/mockup.html` rul
 - Two readings the page already has, each a warn line in the existing Banner style: **low RAM** - free
   RAM under the floor the engine keeps free for parking (`hardware.ram_total - ram_used` against
   `engine.park_free_mib`), saying to close other programs; and **parks over budget** - `context.parked.bytes`
-  over `budget_bytes`, saying the parked conversations are what the engine drops first. The real
-  mangonel page (93 GB free over a 16 GB floor, parked chats at a third of their budget) shows neither.
+  over `budget_bytes`, saying the parked conversations are what the engine drops first. Both are gated on
+  `budget_bytes` over zero: the engine prints its park floor with the 16 GiB default whatever
+  `--conversation-cache-mib` is, and with 0 nothing can park. The real mangonel page (93 GB free over a
+  16 GB floor, parked chats at a third of their budget) shows neither.
 - "Swapping" is deliberately not read: `/metrics` carries no swap figure (see Open questions).
 
 ### Tests updated and added

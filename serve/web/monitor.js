@@ -649,15 +649,19 @@ export function gpuAdvice(eng = {}, map) {
 }
 // memory pressure worth a line at the top (ADDENDUM 7), from readings the page already has: free RAM under the
 // floor this engine keeps free for parking conversations (engine.park_free_mib), and the conversations parked in
-// RAM grown over their budget. "Swapping" is deliberately not here: /metrics carries no swap reading (the engine's
-// park_swap_mib is a threshold, not a reading) - noted in the report. Pure: a page-logic test can run it.
+// RAM grown over their budget. Both need a budget to mean anything: the engine prints its park floor on every
+// serve whatever --conversation-cache-mib is, and with 0 nothing can park - budget_bytes is its live budget, 0
+// then, so the low-RAM line keeps the same gate as the parked one instead of telling people to close programs
+// for a mechanism that cannot run. "Swapping" is deliberately not here: /metrics carries no swap reading (the
+// engine's park_swap_mib is a threshold, not a reading) - noted in the report. Pure: a page-logic test can run it.
 export function memoryPressure(m = {}) {
   const out = [], hw = m.hardware || {}, eng = m.engine || {}, pk = ((m.context || {}).parked) || {};
+  const budget = +pk.budget_bytes > 0;
   const total = +hw.ram_total || 0, used = +hw.ram_used || 0, floor = (+eng.park_free_mib || 0) * (1 << 20);
-  if (total && floor && total - used < floor)
+  if (budget && total && floor && total - used < floor)
     out.push(["warn", `RAM is nearly full: ${gb(Math.max(0, total - used))} GB free, under the ${gb(floor)} GB this `
       + "engine keeps free for parking conversations. Close other programs: as RAM runs short the engine parks more chats and streams more K/V, and answers slow down."]);
-  if (+pk.budget_bytes > 0 && +pk.bytes > +pk.budget_bytes)
+  if (budget && +pk.bytes > +pk.budget_bytes)
     out.push(["warn", `The conversations parked in RAM are over their budget: ${gb(+pk.bytes)} of ${gb(+pk.budget_bytes)} GB. `
       + "When RAM runs short, the parked conversations are what the engine drops first."]);
   return out;
