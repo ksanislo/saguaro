@@ -1,147 +1,128 @@
-# P125w fix report - REVIEW-RESULT.md finding by finding (manager, mortar, RX 9070 XT, test/p125-card2)
+# P125w fix report - REVIEW-RESULT.md finding by finding (manager, mortar, RX 9070 XT, test/p125-card3)
 
-One FIX-FIRST finding, no nits listed. The finding's own conditional ("if it is the growth path")
-came out false; what it uncovered is an engine-side cliff behind it, which is fixed.
+One FIX-FIRST finding, no nits listed. The finding's hypothesis (per-granule pinning inside the
+read) is false in these logs - the review's own per-chunk reading settles it; what the 40 s really
+are is chunk staging volume, and the prompt path's lend rule is fixed so the pool's floor is what
+a lone prompt pays, never a chunk too short to amortize the experts it stages.
 
-## FIX-FIRST 1 - "the 262144 20K read took 12.43x the 32768 one (floor 1.30; before: 1.79x)"
+## FIX-FIRST 1 - "the 262144 20K read took 146.7 s vs 106.4 s at 32768 = 1.38x (floor 1.30). Where do the 40 s go?"
 
-### The numbers the finding asked for (both engine logs' prefill lines)
+### The per-chunk reading the finding asked for (engine_262144.log vs engine_32768.log)
 
-| | ctx 32768, this run | ctx 262144, this run | ctx 262144, 13:05 (pre-branch) |
-|---|---|---|---|
-| prompt path | 11 chunks of 1536 tokens | **none** - "the pool (14 slots/layer) cannot lend 846 MB - token by token" | 22 chunks of 768 tokens |
-| per-chunk wall / copy lane | 9931-10754 ms / 9739-10564 ms | no chunk line printed | 6149 ms (256 tok) / 6109 ms; 8029 / 7936 (664 tok) |
-| copies and rate | 7790-8508 copies at 6.7-6.8 GB/s | - | 5229-6612 at 6.7 GB/s |
-| ring wait / gaps | 13-14 / 11-12 | - | 7-9 / 8-9 |
-| pcie per chunk | 52.47-57.43 GB (ram 12.54-13.63, disk 39.31-44.79) | - | 35.19-44.01 GB (ram 4.44-8.15, disk 30.75-35.86) |
-| prompt ms per token | 6.77 (16384 tok in 110855 ms); `glm stat: prompt 7.0 ms/tok` | **89.2** (`glm stat: prompt 89.2 ms/tok`; 17050 tok in 1521.1 s) | 11.17 (16384 tok in 182986 ms); `prompt 11.2 ms/tok` |
-| expert pool / RAM tier (the `glm stat` totals; this run's two phases also print them at the load) | 656 slots (15-21) / 68.28 GB, 6153 slots | 626 slots (14-21) / 69.59 GB, 6271 slots | 654 slots / 65.84 GB, 5933 slots |
-| the card test's wall | 123.01 s | 1528.62 s | 195.77 s |
+| | ctx 32768 (first phase) | ctx 262144 (second phase) |
+|---|---|---|
+| chunks | 11 of 1536 tokens (last 1024) | 22 of 768 tokens (last 256) |
+| chunk wall (steady) | 8524-8629 ms | 5976-6383 ms (first 7057) |
+| copy lane (steady) | 8390-8434 ms | 5884-6292 ms (first 6982) |
+| copies / rate | 6719-7236 at 11.1-14.7 GB/s | 4924-5329 at 15.1-16.1 GB/s |
+| ring wait / gaps | 15-20 / 15-20 | 73-135 / 36-57 |
+| pcie per chunk | 80.0-100.6 GB (ram 43-56, disk 37-45) | 64.0-93.0 GB (ram 34.5-52.6, disk 29.5-40.4) |
+| experts staged per chunk | 7204-9074 | 5770-8405 |
+| **pcie per token** | **~60 MB (974 GB / 16,384)** | **~107 MB (1,753 GB / 16,384)** |
+| the 16,384-token body | 95,958 ms = 5.86 ms/tok, 171 tok/s | 135,876 ms = 8.29 ms/tok, 121 tok/s |
 
-**Slower in the engine, not in disk reads.** The 262144 log has no prefill chunk line at all, so
-its copy lane, pcie split and ring wait were never measured - the batched prompt path was destroyed
-at the load and the 17050-token prompt ran token by token at 89.2 ms a token, 13.2x the 32768
-phase's 6.77. Two more engine-side tells of that path: `glm kv: KV streaming: 99.95% of 90613435
-block reads hit VRAM` for a 17050-token prompt against 141009 block reads for the same prompt
-chunked pre-branch (642x more block reads - every token re-walks the context), and a `prompt`
-STAT term of 89.2 against the pre-branch 11.2.
+**Where the 40 s are:** prefill alone is the whole gap - 135.9 s against 96.0 s, +39.9 s - and
+prefill time rides the copy lane, which moves 1.77x the PCIe bytes per token at 262144. The reason
+is the chunk size: every chunk stages about the same set of experts (~7000: 768 tokens x 11 routes
+a layer already covers a layer's routing, and the 15-18-slot VRAM pool keeps only ~540 resident),
+so halving the chunk near-doubles the per-token staging - 22 chunks x ~80 GB against 11 x ~89 GB.
+The card's own numbers for the same card: 768-token chunks cost 8.29 ms a token, 1536-token chunks
+5.86. Everything else is small change: the first chunk's warm (7057 ms against the 6.2 s steady,
+its hipBLASLt tuning line and the arena's first backing) ~0.9 s, the ring waits (~115 against ~17
+a chunk) ~2 s at most, decode 188.76 against 173.80 ms a token over 24 tokens = +0.36 s.
 
-The disk lane is not the gap, and improved where the branch aimed at it:
+### Is it the per-growth pinning inside the read? No - there is no pinning inside the read
 
-| decode `glm stat` | disk reads/tok | waits/tok | disk ms/tok | ram fetches/tok |
-|---|---|---|---|---|
-| 32768, this run | 57.00 | 30.17 | 89.42 | 0.42 |
-| 262144, this run | 61.35 | 28.70 | **96.43** | 2.62 |
-| 262144, 13:05 (2813 MiB pinned at the load) | 66.67 | 31.88 | **103.10** | 0.46 |
-| 32768, 13:05 | 54.08 | 29.46 | 84.82 | 0.54 |
+- `grep -c "grew with use" engine_262144.log` = 2, both `glm kv: CUDA0 latent cache grew with use:
+  0 -> 1408 MiB pinned, ceiling 2.95 GB`, at engine_262144.log:46 (the warm-up request) and :63 -
+  between `glm slots: nothing kept continues this 17050-token prompt` (:62) and `chunk 1/22` (:64).
+  Nothing prints during the 22 chunks.
+- Growing ahead of the read is already what the code does (P125g): `prefill_begin` calls
+  `kv_pin(m->kv_, v.pos + n)` for the whole prompt before the first chunk and before lending the
+  pool's tail (src/core/glm_prefill.cu:4477-4482) - one `ensure()` per layer's slab covers the
+  whole read span, so the whole read costs 11 hipHostRegister calls, not one per granule per chunk;
+  the per-chunk `kv_pin` in `prefill_half` repeats it as a refusal backstop only (inside an already
+  pinned granule it is quiet). The 17,050-token prompt writes ~17.5 MB per layer of the 128 MiB
+  first granule - one step, ahead of the read, in the biggest steps the arena has.
+- Pinning bytes, for the record: 1408 MiB for a read that uses 187 MiB. Bigger granules (the
+  finding's other half) would pin the whole 2816 MiB slab instead, taking that much more from the
+  ~24 GB of page cache the read's ~770 GB of disk lane streams through, and buy nothing - there
+  are zero registrations to amortize inside the read. The 128 MiB default (P125g's merged number)
+  stays; `SAGUARO_GLM_KV_PIN_GRANULE_MB` (64..256) is the lever, unturned.
 
-### Is the growth path doing per-chunk work inside the read? No - the growth is ahead of it
+### Why 768-token chunks, and what this round changes (705801fdd)
 
-`grep -c "grew with use" engine_262144.log` = 2, both `glm kv: CUDA0 latent cache grew with use:
-0 -> 1408 MiB pinned, ceiling 2.95 GB`, at engine_262144.log:46 and :59. :46 sits before the
-warm-up request; :59 sits between `glm slots: nothing kept continues this 17050-token prompt` and
-`reading the prompt: 8 of 17,050 tokens, 1 s so far`. Nothing prints during the 1520 s read: the
-whole cache the prompt needs is inside the first granule of each layer's slab, so the 11
-registrations happen once, before the first token, and every call inside a granule stays quiet
-(the step line is what makes that visible - it was added for exactly this question).
+The chunk is the largest the expert pool can lend while the prompt runs. engine_262144.log: the
+pool is 7.09 GB at 15 slots a layer ("the pool (15 slots/layer) cannot lend 2211 MB", :14), and
+the prompt borrows 847 MB = **two slot columns** (~424-473 MB each: activations 586, scratch 96,
+staging 149, prestage 0) - which picks exactly 768 on the 256 grid. At 32768 the pool is 7.28 GB
+and the borrow 1430 MB = three columns, which picks 1536. The pool's floor (a route's experts and
+the spares) leaves exactly per - floor columns; at per = 15 that is 2, so 768 is the floor cap of
+this run's VRAM budget at the load - the budget difference is the context's own state
+("state/KV (262144 ctx) 0.92" against "(32768 ctx) 0.62"), identical pre-branch (batch 2 also ran
+22 chunks of 768, at 11.17 ms/tok - 8.29 is already the branch's +29% win from the freed pin going
+into the RAM tier, 65.84 -> 68.69 GB).
 
-Observation, not changed: the granule is coarse relative to what a conversation writes. The
-default granule is 128 MiB (`kv_pin_granule`, src/core/glm_model.cu:943-949) and the arena is one
-256 MiB slab per DSA layer (262144 positions x 1024 B, 11 layers = 2816 MiB = the printed 2.95 GB
-ceiling), so the first pin costs half of every layer's slab, 11 x 128 MiB = 1408 MiB, while the
-17050-token prompt writes 17 MiB a layer (187 MiB of it): 7.5x over-pinned - and still only half
-of the pre-branch eager pin (2813 MiB). `SAGUARO_GLM_KV_PIN_GRANULE_MB=64` halves the step to
-704 MiB; 128 MiB is P125g's merged default (ref/REPORT-p125c-glm-mem.md row M) and the finding's
-condition - work inside the read - is false, so the default stays.
+The cliff family behind it is what this commit fixes. A pool one slot OVER its keep could lend one
+column, and the trims then cut the chunk to 256..512 tokens - the same staging cost, worse per
+token, and the keep+1 case was a landmine sitting on the very lever this ratio needs (below). Now:
+`glmfast::prompt_lend_keep` (src/core/glm_memory.hpp) widens `lend_keep_floor` - the prompt's keep
+drops to the pool's floor whenever the keep affords no chunk of `kPromptAmortChunk` = 1536 tokens
+(the amortize size these two phases measure: 5.86 against 8.29 ms/tok) or can lend nothing (the
+old case, answered exactly as before). `prefill_setup` picks its chunk against the same deepened
+keep (a new `PrefillState::keep_slots`, chosen before the chunk and printed when it moves), and
+`fast_setup`'s lend carries it through `prefill_keep_slots()` - before `lend_of`'s one-way trims,
+which could not undo a shallow-first choice. What a prompt leaves in the main slots is never below
+what the pool's own sizing needs (`need`/`fl` hold n_exp_used + kSpares + the tail in every layer),
+a prompt runs alone, and the tail returns when it ends.
 
-### The pinned-at-load lines for both contexts - the branch's own bar: met
+`tests/glm_memory_test.cpp`: `check_prompt_lend_keep` - the zero-lend cases answer exactly as
+`lend_keep_floor` did; 16/15/13 at chunks 768, 512, 0 deepens to 13; at 1536 it does not; a keep
+at or under the floor is never deepened past it.
 
-```
-ctx 32768:  pinned latent cache at the load: 0 MiB
-ctx 262144: pinned latent cache at the load: 0 MiB
-ctx 262144: pinned latent cache grows with use: 0 MiB of pinned RAM at start, up to 2.95 GB
-glm pack: CUDA0 KV streaming: the host-pointer attribute is refused here, but a registered page
-          answers with its own address: the latent cache grows with use
-```
+### What the next card run decides
 
-`pin_32768` and `pin_262144` are both `0` (pre-branch: 2813 MiB at 262144 against 0 at 32768). The
-RAM tier also took the freed pin exactly as intended: 65.84 GB / 5933 slots became 69.59 GB / 6271.
-
-### What actually made it 12.43x, and the fix (29c3da43f)
-
-`glm prefill: CUDA0 the pool (14 slots/layer) cannot lend 846 MB - token by token`
-(src/core/glm_fast_path.cu:1722). `per` (the pool's slots a layer) landed exactly on `pool_keep`'s
-14 - a route's experts, the spares and the 2 for the token that lands as the loan is handed back -
-so `k_max` was 0, both trims were skipped (`k_max > 0` guards), and `prefill_destroy()` took the
-batched prompt path away. One slot of VRAM pool decided 8x. That is why the same context ran
-768-token chunks at 11.2 ms/token at 13:05 and token by token at 89.2 at 19:11.
-
-Why 14 and not 15 is this card's per-run budget, not the branch: the ctx 32768 phase of the same
-run never reaches this branch's code at all (engine_32768.log has no `KV streaming`/`glm kv`
-line - every position is resident, no host arena exists) and its pool moved anyway, 681 -> 656
-slots with its wall at 109.26 -> 123.01 s. The pool's budget terms are learned per run (the run
-reports keeping 288 MiB free beside the reserve at 32768, 320 MiB at 262144). What the branch
-changed at 262144 is the pinning - and it moved in the right direction (0 MiB at the load, +338
-RAM-tier slots, a decode disk lane 6.5% faster than pre-branch).
-
-The fix stops the cliff. `glmfast::lend_keep_floor(per, keep, floor_slots)`
-(src/core/glm_memory.hpp) drops the keep to its own floor - `n_exp_used + kSpares`, what a prompt
-alone leaves the resident cache and `pool_keep`'s own clamp - **only when `per <= keep`**, i.e.
-only for a pool that can otherwise lend zero slots; a pool with a slot to spare keeps `keep` and
-behaves exactly as before. The refusal bound moves to that same keep, and the main segments still
-hold the floor the pool's sizing needs (`need = n_exp_used + kSpares + k_extra`, and
-`nsl[il] - k_extra` beside the tail), so what a prompt borrows still comes back when it ends. At
-mortar's 262144 pool two slots cover the 846 MB borrow whole (~496 MB a slot: 6.94 GB over 14
-slots a layer), so its 768-token chunk survives untouched and the read goes back to the
-chunked-path class - the pre-branch 11.2 ms/token, not the 89.2.
-
-`tests/glm_memory_test.cpp` gained `check_lend_keep_floor`: the card's 14/14/12 -> 12, a pool a
-slot larger -> 14 unchanged, a complete pool -> 14, a keep already at the floor and one under it
--> unchanged.
-
-### What the next card run decides, said honestly
-
-The pinning bar passes here. The **ratio** bar (1.30) was already missed pre-branch (1.79x) and
-this fix does not promise it: with the prompt path back, the expected ratio is the chunked class,
-~1.6-1.9x, because at ctx 262144 the prompt chunk is inherently smaller - that context's state/KV
-costs 0.30 GB more VRAM (`state/KV (262144 ctx) 0.92` against `(32768 ctx) 0.62`), so the pool is
-a slot shorter and the chunk 768 against 1536. Closing the rest is a VRAM/chunk question for the
-card run (a smaller `--vram-reserve-mib` / `SAGUARO_GLM_RESERVE_MB`, or
-`SAGUARO_GLM_KV_PIN_GRANULE_MB=64` to halve what the conversation pins out of the page cache),
-not something measurable from this box, which has no AMD GPU.
-
-## "Build saguaro-glm for CUDA sm_75 in a NEW dir under scratch/ + a HIP syntax check" - done
-
-* New dir: `scratch/build-p125w-r2` (`cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
-  -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`, with `CMAKE_CUDA_COMPILER` pointed at this
-  box's nvcc, then `ninja maya`): 131/131, saguaro-glm linked. The only warnings from a file this report's fix touched are that file's pre-existing
-  pair, `glm_fast_path.cu(5397)` (`w_rq` used before its value is set) and `(10303)` (unused `g`) -
-  the same two the previous build logged at 5382/10288, shifted by the lines this fix added.
-* `tools/hip_syntax_check.py --arch gfx1201 src/core/glm_fast_path.cu` cannot run on this box:
-  `FileNotFoundError: /opt/rocm/llvm/bin/clang++ not found` - no ROCm install and no
-  `SAGUARO_HIP_SYNTAX_ROCM` copy here, so the gfx1201 `-fsyntax-only` pass is still owed on the
-  card. `tools.test_hip_compat` ran: **5 OK**; the fix adds no CUDA/HIP API name at all (integer
-  slot arithmetic and one header helper), so nothing new needs a hip_compat mapping.
-
-## Verification, one module at a time, no server and no GPU touched
-
-* `scratch/build-p125w-r2/glm_memory_test` - passed ("GLM memory policy checks passed (CPU only)"),
-  exit 0, including the new `check_lend_keep_floor`.
-* `scratch/build-p125w-r2/granule_arena_test` - **50 checks passed**, exit 0 (the plan's unit test
-  for the arena and the lazy gate).
-* `tools.test_hip_compat` - **5 OK**.
-* `ninja -C scratch/build-p125w-r2 maya` - clean after the final source edits.
-* `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and the extractor: untouched - this fix is
-  GLM fast-path sizing only. Files changed: `src/core/glm_memory.hpp`,
-  `src/core/glm_fast_path.cu`, `tests/glm_memory_test.cpp` (29c3da43f), plus this report.
+- Pinned at the load, the branch's own bar: **met** - `ctx 32768: pinned latent cache at the load:
+  0 MiB`, `ctx 262144: ... 0 MiB`, `pinned latent cache grows with use: 0 MiB of pinned RAM at
+  start, up to 2.95 GB`, pin_32768 = pin_262144 = 0.
+- The ratio: 1.38x on this run's pool budget is 22 chunks of 768, and nothing the pinned cache
+  owns can move it - the prompt path already lends to the pool's floor there (batch 2's fix), and
+  1024-token chunks need a third column. That column is the load's VRAM budget: the engine says so
+  itself ("a smaller SAGUARO_GLM_RESERVE_MB leaves it more"); the run finished with 386 MiB free
+  against the 512 MiB reserve and its warning raises the next start's late keep 160 -> 288 MiB,
+  which pushes the pool the WRONG way unless the reserve is lowered. One column more (per = 16)
+  plus this commit's rule = three to four columns = 1536-2048-token chunks = the 262144 read back
+  into the ~100 s class, ratio ~1.05; without this commit, per = 16 would have lent exactly one
+  column and run 256..512-token chunks - worse than today. The card owes that config decision
+  (it also owes the per = 14 case the same protection, which this rule now gives: two columns
+  from the floor, not a refusal).
+- The 1.30 floor itself was 1.79x pre-branch, 12.43x with the batch-2 cliff, 1.38x here: the
+  branch moved it 1.79 -> 1.38 and this round removed the last engine-side landmine on the rest;
+  the final 0.08 is the reserve/budget line above, measurable only on the card.
 
 ## Not changed, with the reason
 
-* The 128 MiB granule default and the 1408 MiB first step: P125g's merged number, chosen in the
-  memory report; the finding's condition (growth inside the read) is false, so it is reported with
-  its `SAGUARO_GLM_KV_PIN_GRANULE_MB=64` lever instead of being halved unasked.
-* The pool's slot count itself (14 vs 15 at ctx 262144): that is the card's per-run VRAM budget,
-  which the branch does not move and the 32768 phase shows moving on its own. The fix removes the
-  8x cliff hanging off it rather than re-tuning the budget.
-* The ratio floor of 1.30: the card run's to measure, and pre-branch it was 1.79x - the
-  pinning fix this plan asked for is what the log confirms, and the cliff fix removes the 12.43x.
+- The 128 MiB granule default: registrations inside the read are zero (above); bigger granules only
+  pin more of the page cache the read's disk lane needs. `SAGUARO_GLM_KV_PIN_GRANULE_MB` stands.
+- The pool's slot count and the VRAM reserve: the card's per-run budget, not engine tuning; the
+  fix makes the budget's next slot productive instead of cliffed.
+- `serve/qfn_engine.py`, `engines/qfn/serve/server.py`, the extractor: untouched - GLM-only fix;
+  no QFN name moved, so no hip_compat mapping was needed either.
+- The grow-ahead itself (P125g's whole-read `kv_pin` at `prefill_begin`): already exactly what the
+  finding asks for, and the log shows it - no change to make, only the numbers above.
+
+## Verification, one module at a time, no server and no GPU touched
+
+- `scratch/build-p125w-r3` (NEW dir, `cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
+  -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`, nvcc): `ninja maya` 131/131, saguaro-glm
+  linked. The only warnings from a file this fix touched are `glm_fast_path.cu`'s pre-existing pair
+  (`w_rq` used before set, now 5408/5409; unused `g`, now 10315) - the same ones the r2 build
+  logged at 5397/10303, shifted by the lines this fix adds.
+- `glm_memory_test` - passed ("GLM memory policy checks passed (CPU only)"), exit 0, including the
+  new `check_prompt_lend_keep`.
+- `granule_arena_test` - 50 checks passed, exit 0.
+- `tools.test_hip_compat` - 5 OK.
+- `tools/hip_syntax_check.py --arch gfx1201 src/core/glm_fast_path.cu` cannot run on this box:
+  `FileNotFoundError: /opt/rocm/llvm/bin/clang++ not found` - no ROCm here; the gfx1201
+  `-fsyntax-only` pass stays owed on the card (the fix adds no CUDA/HIP API name at all - integer
+  slot arithmetic, one PrefillState member, one accessor).
