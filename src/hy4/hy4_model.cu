@@ -1992,7 +1992,7 @@ struct Model::Impl {
                         std::snprintf(archb, sizeof archb, ", %s",
                                       std::string(pr.gcnArchName).substr(0, std::string(pr.gcnArchName).find(':')).c_str());
                     std::fprintf(stderr, "saguaro hy4: GPU%zu opened: %s%s, %.1f GB total, %.1f GB free\n", i,
-                                 have && pr.name != nullptr ? pr.name : "GPU", archb, (double) tot / 1e9,
+                                 have && pr.name[0] != '\0' ? pr.name : "GPU", archb, (double) tot / 1e9,
                                  (double) fr / 1e9);
 #else
                     if (have) std::snprintf(archb, sizeof archb, ", sm_%d%d", pr.major, pr.minor);
