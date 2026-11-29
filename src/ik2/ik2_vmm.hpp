@@ -15,8 +15,10 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,13 @@
 #endif
 
 namespace ik2::vmm {
+
+// (the card row 11-29 batch 6: whole units handed back to the driver since the start - every branch counts its
+//  successful whole-unit unmaps here and the KVVRAM line prints the figure: the give-back's proof in numbers)
+inline std::atomic_size_t& units_returned() {
+    static std::atomic_size_t n{0};
+    return n;
+}
 
 #if !defined(MAYA_USE_HIP)
 
@@ -303,123 +312,167 @@ inline size_t granule_rounding(int dev) {
 //  nothing but "hipMemSetAccess failed" while the code that said why went into the void)
 inline const char* err_str(int rc) { return hipGetErrorString((hipError_t) rc); }
 
+// (the card row 11-29 batch 6's B/C: this ROCm lands only the offset-0 step of the old shape - one multi-chunk
+//  allocation + one map + one SetAccess per commit into one reservation - and hipMemUnmap refuses a span that
+//  straddles mappings (code 1 on 16 of 16 give-back buffers): on ROCm one mapping IS one allocation, so memory
+//  returns only in whole allocations.  The shape here is the sibling engine's proven one (engines/qfn/
+//  src/core/vmm.cpp:228-320): ONE allocation per unit mapped at its own offset, one SetAccess per commit run,
+//  unmap one unit at a time; and where the recommended reservation alignment still costs the SetAccess, the
+//  first commit retries the reservation at alignment 0, as that code always uses)
 struct Range {
     int dev = -1;
-    size_t gran = 0, cap = 0, mapped = 0;
+    size_t gran = 0, cap = 0, mapped = 0, unit = 0;   // unit: the allocation step, a multiple of granule_rounding
     uintptr_t base = 0;
+    std::vector<hipMemGenericAllocationHandle_t> h;   // one entry per unit: 0 = unmapped (the marker; the mapping
+                                                      //  itself holds the physical after the create's handle is
+                                                      //  released at the map)
+    size_t align = 0;                                 // the reservation's alignment (0 after the SetAccess retry)
 
     uint8_t* ptr() const { return (uint8_t*) base; }
-    size_t round(size_t b) const { return (b + gran - 1) / gran * gran; }
+    size_t round_unit(size_t b) const { return (b + unit - 1) / unit * unit; }
 
-    bool open(int d, size_t bytes, std::string& err) {
+    bool open(int d, size_t bytes, std::string& err) { return open(d, bytes, 0, err); }
+    bool open(int d, size_t bytes, size_t u, std::string& err) {
         dev = d;
         gran = granule(d);
         if (gran == 0) {
             err = "HIP" + std::to_string(d) + ": no virtual memory management";
             return false;
         }
-        // (the card row 11-28 round 2: the reservation is aligned to the RECOMMENDED granularity where the
-        //  driver reports one - the minimum can be finer than the pages an allocation is backed with, and a
-        //  whole allocation lands only on a VA those pages agree with; the maps below are whole allocations.
-        //  The merge review's INFO: and the cap itself rounds to that same alignment, so every chunk boundary
-        //  a commit or a give-back works at (rounded to the same figure by granule_rounding at the callers)
-        //  sits on a VA the backing pages agree with)
-        size_t align = gran;
-        const hipMemAllocationProp pp = prop_of(d);
-        size_t rec = 0;
-        if (hipMemGetAllocationGranularity(&rec, &pp, hipMemAllocationGranularityRecommended) == hipSuccess &&
-            rec >= gran && (rec & (rec - 1)) == 0) align = rec;
-        cap = (std::max<size_t>(bytes, 1) + align - 1) / align * align;
+        // (the unit a caller passes - the K / V chunk, 64 MiB for the pools - rounded up to the granularity the
+        //  backing pages agree with; the cap a whole number of units, so commit / shrink work at unit boundaries
+        //  only and the reservation takes that same alignment until a refused SetAccess drops it to 0 below)
+        const size_t rr = granule_rounding(d);
+        unit = (std::max<size_t>(u == 0 ? rr : u, 1) + rr - 1) / rr * rr;
+        cap = (std::max<size_t>(bytes, 1) + unit - 1) / unit * unit;
+        if (!reserve_span(rr, err)) return false;
+        h.assign(cap / unit, 0);
+        return true;
+    }
+    // put VRAM behind [mapped, round_up(bytes, unit)): one hipMemCreate / hipMemMap PER UNIT at its own offset
+    // (the handle released at the map: the mapping holds the memory), then ONE access grant for the freshly
+    // mapped span.  A failure unmaps this call's units one by one and says why with the driver's code; the
+    // earlier commits stand.  The elastic K / V is one GPU's (--parallel, --tp and two GPUs keep their own
+    // layouts), so the grant is that device's alone.
+    bool commit(size_t bytes, std::string& err) {
+        if (bytes >= cap) bytes = cap;
+        else bytes = round_unit(bytes);
+        if (mapped >= bytes) return true;
+        const size_t from = mapped;
+        for (int attempt = 0;; ++attempt) {
+            bool access_no = false;
+            if (map_units(from, bytes, err, access_no)) return true;
+            // (the batch 6 row: a recommended-aligned reservation lands its offset-0 step and nothing past it -
+            //  this is the shape that says so.  Only while the range is fresh (nothing mapped yet, so the base
+            //  pointer no kernel or table has seen can still move): reserve as QFN does, at alignment 0, once)
+            if (attempt == 0 && from == 0 && align != 0 && access_no) {
+                hipMemAddressFree((hipDeviceptr_t) base, cap);
+                base = 0, align = 0;
+                if (!reserve_span(0, err)) return false;
+                continue;
+            }
+            hipGetLastError();
+            return false;
+        }
+    }
+    // (the merge review 11-28 MEDIUM: the unmap's answer is the give-back's proof - a refused unmap keeps
+    //  `mapped` where it stands and reports the driver's code, so a silent no-op cannot read as a give-back;
+    //  the card row must see the free VRAM come back, not only the chunk counts move.  The batch 6's C: one
+    //  whole allocation per hipMemUnmap - a span across mappings is refused whole and returns nothing - so the
+    //  walk unmaps the top units down, stops at the first refusal, and `mapped` stays honest at a unit line)
+    bool shrink(size_t bytes, int* code = nullptr) {
+        if (bytes >= cap) return true;
+        bytes = round_unit(bytes);   // (rounded UP: the walk stops at a unit boundary at or above the line)
+        bool ok = true;
+        while (mapped > bytes) {
+            const size_t i = mapped / unit - 1;
+            const int r = hipMemUnmap((hipDeviceptr_t) (base + i * unit), unit);
+            if (r != hipSuccess) {
+                if (code) *code = r;
+                std::fprintf(stderr, "saguaro ik2 vmm: HIP%d unmap refused at unit %zu (hip %d %s)\n",
+                             dev, i, r, err_str(r));
+                hipGetLastError();
+                ok = false;
+                break;
+            }
+            h[i] = 0;
+            mapped -= unit;
+            ++units_returned();
+        }
+        hipGetLastError();
+        return ok;
+    }
+    void close() {
+        if (base == 0) return;
+        shrink(0);   // (batch 6's step 5 parenthetical: with the per-unit shape this really unmaps - the old
+                     //  one-span hipMemUnmap of a fresh multi-allocation range could be refused and leak the VA
+                     //  footprint the pool fell back beside)
+        hipMemAddressFree((hipDeviceptr_t) base, cap);
+        h.clear();
+        base = 0, cap = 0, mapped = 0, unit = 0;
+    }
+
+  private:
+    bool reserve_span(size_t align_to, std::string& err) {
         hipDeviceptr_t p = 0;
-        const int rr = hipMemAddressReserve(&p, cap, align, 0, 0);
+        const int rr = hipMemAddressReserve(&p, cap, align_to, 0, 0);
         if (rr != hipSuccess) {
-            err = "HIP" + std::to_string(d) + ": an address range of " + std::to_string(cap >> 20) +
+            err = "HIP" + std::to_string(dev) + ": an address range of " + std::to_string(cap >> 20) +
                   " MiB not reserved (hip " + std::to_string(rr) + " " + err_str(rr) + ")";
             base = 0;
             return false;
         }
         base = (uintptr_t) p;
+        align = align_to;
         return true;
     }
-    // put VRAM behind [mapped, round(bytes)): ONE physical allocation for the span, mapped WHOLE at offset 0,
-    // one access grant for the span; a failure gives back what this call mapped (the earlier commit stands)
-    // and says why.  The elastic K / V is one GPU's (--parallel, --tp and two GPUs keep their own layouts),
-    // so the grant is that device's alone.
-    bool commit(size_t bytes, std::string& err) {
-        if (bytes >= cap) bytes = cap;
-        else bytes = round(bytes);
-        if (mapped >= bytes) return true;
+    // map units [from, to) (both unit lines), one allocation a unit, then the one SetAccess over the span;
+    // anything the driver refused comes back unit by unit (this call's only - mapped stays honest)
+    bool map_units(size_t from, size_t to, std::string& err, bool& access_no) {
         const hipMemAllocationProp p = prop_of(dev);
         hipMemAccessDesc a{};
         a.location.type = hipMemLocationTypeDevice;
         a.location.id = dev;
         a.flags = hipMemAccessFlagsProtReadWrite;
-        const size_t from = mapped;
-        bool ok = true;
-        // (the card review 11-28: one hipMemCreate PER GRANULE made the elastic start's commit hundreds of
-        //  physical allocations on this driver - the 262144 row spent its five minutes and its free VRAM on
-        //  them (ref/card-20261128). One allocation for the committed span - but ONE map for it too, at
-        //  offset 0: the round-1 fix kept the maps one a granule at increasing offsets into the allocation,
-        //  and this ROCm's hipMemMap failed there (ref/card-mortar-c2 engine-262144.log: "hipMemMap failed"
-        //  on the first range's 64 MiB commit, where the same card had landed every offset-0 map of the old
-        //  per-granule row). A chunk stays individually unmappable because hipMemUnmap takes a granule-aligned
-        //  range, not a whole mapping: shrink() / a4's give-back unmap chunk-aligned spans of the mapping)
-        hipMemGenericAllocationHandle_t h = 0;
-        const int rc = hipMemCreate(&h, bytes - from, &p, 0);
-        if (rc != hipSuccess) {
-            err = "hipMemCreate failed for " + std::to_string((bytes - from) >> 20) + " MiB (hip " +
-                  std::to_string(rc) + " " + err_str(rc) + ")" +
-                  (rc == hipErrorOutOfMemory ? ": HIP" + std::to_string(dev) + " out of device memory" : "");
-            ok = false;
-        } else {
-            const int rm = hipMemMap((hipDeviceptr_t) (base + from), bytes - from, 0, h, 0);
+        for (size_t i = from / unit; i < to / unit; ++i) {
+            hipMemGenericAllocationHandle_t hh = 0;
+            const int rc = hipMemCreate(&hh, unit, &p, 0);
+            if (rc != hipSuccess) {
+                err = "hipMemCreate failed for the " + std::to_string(unit >> 20) + " MiB unit " +
+                      std::to_string(i) + " (hip " + std::to_string(rc) + " " + err_str(rc) + ")" +
+                      (rc == hipErrorOutOfMemory ? ": HIP" + std::to_string(dev) + " out of device memory" : "");
+                break;
+            }
+            const int rm = hipMemMap((hipDeviceptr_t) (base + i * unit), unit, 0, hh, 0);
+            hipMemRelease(hh);   // (the mapping holds the memory: unmapping gives it back)
             if (rm != hipSuccess) {
-                err = "hipMemMap failed for " + std::to_string((bytes - from) >> 20) + " MiB at offset 0 (hip " +
-                      std::to_string(rm) + " " + err_str(rm) + ")";
-                ok = false;
-            } else mapped = bytes;
-            hipMemRelease(h);   // (the mapping holds the memory: unmapping gives it back)
+                err = "hipMemMap failed for unit " + std::to_string(i) + " (hip " + std::to_string(rm) +
+                      " " + err_str(rm) + ")";
+                break;
+            }
+            h[i] = hh;   // (the marker; the released handle is not used again - unmap addresses the unit by VA)
+            mapped += unit;
         }
-        if (mapped > from) {
+        bool ok = mapped >= to;
+        if (ok) {
             const int ra = hipMemSetAccess((hipDeviceptr_t) (base + from), mapped - from, &a, 1);
             if (ra != hipSuccess) {
                 err = "hipMemSetAccess failed for " + std::to_string((mapped - from) >> 20) + " MiB at offset " +
                       std::to_string(from >> 20) + " MiB (hip " + std::to_string(ra) + " " + err_str(ra) + ")";
+                std::fprintf(stderr, "saguaro ik2 vmm: HIP%d commit refused at unit %zu: hipMemSetAccess (hip %d %s)\n",
+                             dev, from / unit, ra, err_str(ra));
+                access_no = true;
                 ok = false;
             }
         }
-        if (!ok) {
-            if (mapped > from) hipMemUnmap((hipDeviceptr_t) (base + from), mapped - from);
-            mapped = from;
-        }
-        hipGetLastError();
-        return ok;
-    }
-    // (the merge review 11-28 MEDIUM: the unmap's answer is the give-back's proof - a refused unmap keeps
-    //  `mapped` where it stands and reports the driver's code, so a silent no-op cannot read as a give-back;
-    //  the card row must see the free VRAM come back, not only the chunk counts move)
-    bool shrink(size_t bytes, int* code = nullptr) {
-        if (bytes >= cap) return true;
-        bytes = round(bytes);
-        if (mapped > bytes) {
-            // (one unmap for the whole given-back span: it is chunk-aligned, and granule-by-granule unmaps
-            //  would cost a driver call per granule for the same pages)
-            const int r = hipMemUnmap((hipDeviceptr_t) (base + bytes), mapped - bytes);
-            if (r != hipSuccess) {
-                if (code) *code = r;
-                hipGetLastError();
-                return false;
+        if (!ok)
+            while (mapped > from) {   // (this call's units only, one by one; a refusal leaves mapped honest)
+                const size_t i = mapped / unit - 1;
+                if (hipMemUnmap((hipDeviceptr_t) (base + i * unit), unit) != hipSuccess) break;
+                h[i] = 0;
+                mapped -= unit;
             }
-            mapped = bytes;
-        }
-        hipGetLastError();
-        return true;
-    }
-    void close() {
-        if (base == 0) return;
-        shrink(0);
-        hipMemAddressFree((hipDeviceptr_t) base, cap);
-        base = 0, cap = 0, mapped = 0;
+        return ok;
     }
 };
 
@@ -432,9 +485,10 @@ inline size_t granule_rounding(int) { return 0; }
 
 struct Range {
     int dev = -1;
-    size_t gran = 0, cap = 0, mapped = 0;
+    size_t gran = 0, cap = 0, mapped = 0, unit = 0;
     uint8_t* ptr() const { return nullptr; }
-    bool open(int, size_t, std::string& err) {
+    bool open(int, size_t, std::string& err) { return open(0, 0, 0, err); }
+    bool open(int, size_t, size_t, std::string& err) {
         err = "a HIP build without the virtual memory API";
         return false;
     }
