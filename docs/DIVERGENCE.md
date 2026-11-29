@@ -261,7 +261,9 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    query read its kept host blocks over PCIe, so a 4096-chunk went 7.7 s at 33K to 23.3 s at 57K.
    Where: `kv_gather_mode()` and the gather in `src/mm3/mm3_model.cu`, given back in `Model::read_end`
    (`src/mm3/mm3_model.cu:681`). Switch and default: `SAGUARO_MM3_KV_GATHER` = 1, on by default with
-   `SAGUARO_MM3_ELASTIC` (`SAGUARO_MM3_KV_GATHER_CHECK` compares). Gain: attention flat 8.0-8.3 s to 72K (was climbing
+   `SAGUARO_MM3_ELASTIC` (`SAGUARO_MM3_KV_GATHER_CHECK` compares) - and since item 3 made the elastic keys the
+   default the gather runs by default too, so the default config exercises both (the load says so). Gain:
+   attention flat 8.0-8.3 s to 72K (was climbing
    to 23.3 s). Bit-identical (ref/PERF-LEDGER.md:178-187).
 3. **Elastic context: index keys and the streamed host K/V grow, they are not carved for --max-context.**
    Index keys: each conversation's index cache is a virtual-memory range grown in 2 MB granules, taking the

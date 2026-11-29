@@ -2780,13 +2780,19 @@ struct Model::Impl {
             if (o.seqs > 1)
                 kv += ", " + std::to_string(o.seqs) + " conversations at once (--parallel): a cache of " +
                       std::to_string(o.max_ctx) + " positions each";
-            if (st.kv_ring > 0)
+            if (st.kv_ring > 0) {
                 kv += ", streamed: " + std::to_string(st.kv_ring) + " positions a layer in VRAM, all " +
                       std::to_string(o.max_ctx) + " in host memory (" +
                       (kvh_elastic ? std::to_string(kvh_step) + "-position steps up to " +
                                        std::to_string((int) (st.kv_host_gb + 0.5)) + " GB, pinned with use"
-                                   : std::to_string((int) (st.kv_host_gb + 0.5)) + " GB pinned") +
+                                    : std::to_string((int) (st.kv_host_gb + 0.5)) + " GB pinned") +
                       ")";
+                // (G7: the elastic keys are on by default now, so the prompt K / V gather that keys off el_pos
+                //  runs by default too - name the coupling, SAGUARO_MM3_KV_GATHER=0 keeps reading the host rows)
+                if (el_pos > 0 && kv_gather_mode() > 0 && o.kv_k == k::kKvI8 && o.kv_v == k::kKvI8)
+                    kv += ", with the elastic keys the prompt's host blocks past the ring gather into VRAM "
+                          "(SAGUARO_MM3_KV_GATHER=1 by default, =0 reads the host rows)";
+            }
             info.push_back(kv);
         }
         // the Monitor's map of each GPU: the dense weights, the KV caches, the scratch, the DSpark draft, the routed

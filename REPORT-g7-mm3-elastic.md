@@ -19,8 +19,12 @@ fits**: the virtual-memory API answers, no `SAGUARO_MM3_IC_STREAM`, no `--tp`, a
 longer than the start (else `el_pos` stays 0, silently - the NOTE prints only when the switch was
 asked for and refused). `SAGUARO_MM3_ELASTIC=<positions>` asks another start, `=0` keeps the old
 whole-context carve. Everything downstream (`kv_of`'s plan, the layer weights, `ctx_take` /
-`ctx_give`, the KV gather) already keyed off `el_pos`. `saguaro.py` needed no change: the setup
-writes no `SAGUARO_MM3_*` elastic env, so the engine's new default is the live default.
+`ctx_give`, the KV gather) already keyed off `el_pos`. **One coupling rides the new default:**
+`kvg_ensure` gates the prompt K / V gather on `el_pos` and `SAGUARO_MM3_KV_GATHER` defaults to 1, so
+the default config now exercises the gather path on int8 streaming as well, which the old default
+did not (DIVERGENCE item 2: bit-identical; card test 11 checks the gather against the host rows on
+the defaults, and the load INFO names it). `saguaro.py` needed no change: the setup writes no
+`SAGUARO_MM3_*` elastic env, so the engine's new default is the live default.
 
 ### Step 2 - the streamed host K/V grows in steps (commits caaa99287, b044d632f)
 
@@ -120,7 +124,9 @@ nothing to run).
 1. **The load says the new thing** (T4, the live config, `--max-context` > 32768): INFO carries
    `elastic context: index keys for 32768 positions ...` and `KV streaming elastic: the host
    cache pins as a conversation grows (...)`, the KV line ends `... steps up to N GB, pinned with
-   use`, and the resident expert count is the elastic one (1929, not the whole-carve 1468).
+   use` plus - int8 streaming - the gather coupling this default now exercises (`... gather into
+   VRAM (SAGUARO_MM3_KV_GATHER=1 by default, =0 reads the host rows)`), and the resident expert
+   count is the elastic one (1929, not the whole-carve 1468).
 2. **RAM follows use, not --max-context**: pinned host K/V at load ~ one step (32768 positions x
    the INFO's KB-a-position x conversations), NOT the INFO's `kv_ram_bytes`; a 262K or 1M config
    loads on a PC whose RAM could never pin the whole cache, and RSS climbs in whole steps
