@@ -1803,7 +1803,10 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if why:
             fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
-                       "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer) or AMD GPUs (--backend hip)"),
+                       # (review finding 2: on Windows this refusal is where the engine is not there at all, and
+                       #  plain "--backend hip" there only meets the same Linux-only refusal - so Linux is said)
+                       "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer) or AMD GPUs on Linux "
+                       "(--backend hip)"),
                  end=NOT_HERE)
     if a.backend == "hip":
         if ds4 and not gguf:   # (v1.2.1-D: no experimental label - what is measured and what is not, plainly;
