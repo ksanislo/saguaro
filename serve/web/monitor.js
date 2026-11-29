@@ -22,7 +22,6 @@ const Spark = ({values, max, tone = "", cls = ""}) => {
   return html`<svg class=${`spark ${cls}`} data-tone=${tone} viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
     ${p ? html`<path class="spark__area" d=${p.area}/><path class="spark__line" d=${p.line} vector-effect="non-scaling-stroke"/>` : null}</svg>`;
 };
-const Num = ({v, unit}) => html`<span class="stat__value">${v == null ? "–" : v}${v != null && unit ? html`<small>${unit}</small>` : null}</span>`;
 // the state badge of a live row (Monitor redesign 3): always the same 84px slot (css .badge.st), so the word
 // inside - Thinking, Writing, Reading, Queued, Idle, Paused - never moves the row's columns
 const StateBadge = ({tone, text, title}) => html`<span class=${`badge badge--${tone} st`} title=${title}><i class="badge__dot"></i><span class="badge__t">${text}</span></span>`;
@@ -83,9 +82,12 @@ function Banners({m}) {
     if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
   }
   // the GPU card's restart advice (memory the expert pool could have at the next start) lives here (PROPOSAL
-  // change 5: notes and advice go to the tooltip or Banners - this is the slot for it), not under the rows
+  // change 5: notes and advice go to the tooltip or Banners - this is the slot for it), not under the rows;
+  // the Experts card's threshold advice too (change 7)
   const adv = gpuAdvice(m.engine || {}, m.gpu_map);
   if (adv) out.push(["info", adv]);
+  const ta = tierAdvice(((m.tiers || {}).now) || {}, m.engine || {});
+  if (ta) out.push(["info", ta]);
   if (!out.length) return null;
   return html`<div class="banners">${out.map(([k, t]) => html`<div class=${`callout callout--${k}`} role=${k === "danger" ? "alert" : "status"}>
     <${Icon} name=${k === "info" ? "info" : k === "danger" ? "error" : "warning"} sm/><span>${t}</span></div>`)}</div>`;
@@ -442,10 +444,40 @@ export function ik2Experts(eng) {
   return n > 1 ? `Every expert is in VRAM, split across ${n} GPUs.`
     : "On one 16 GB card part of the experts are streamed from RAM as they are routed; a second card (or a 24 GB one) holds them all.";
 }
-function Tiers({t, eng}) {
-  if (eng && eng.engine_kind === "ik2" && !(t && t.now)) {
-    return html`<section class="card" aria-label="Where the experts live">
-      <div class="card__head"><span class="card__title">Where the experts live</span>
+// the Experts card's threshold advice (PROPOSAL change 7: it left the card for the Banners, where advice belongs;
+// it fires only on a live reading, never on a stale one). Pure: Banners and a page-logic test can both run it.
+export function tierAdvice(n = {}, eng = {}, now = Date.now() / 1000) {
+  const ds4 = eng.engine_kind === "ds4", mm3 = eng.engine_kind === "mm3";
+  const qfn = eng.engine_kind === "qfn", hy4 = eng.engine_kind === "hy4";
+  const stale = n.time != null && now - n.time > 30;   // a reading from the last answer, not live
+  const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
+  if (ds4) {
+    if (stale) return "";
+    if (n.disk_mb != null && n.disk_mb >= 500) return "Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and answers get faster.";
+    if (n.vram_hit != null && n.vram_hit < 0.5)
+      return helper && !n.helper_dead ? "Most selections miss the primary cache; the helper handles some before CPU fallback."
+                   : "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card.";
+    return "";
+  }
+  if (!stale && n.disk != null && n.disk >= 3)
+    return "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
+  if (!stale && (mm3 || qfn || hy4))   // (MiniMax, QFN, Hy4-Flash: the CPU computes the experts VRAM does not hold)
+    return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
+  if (!stale && n.vram_hit != null && n.vram_hit < 0.85 && (n.ram_fetch || 0) >= 4)
+    return "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";
+  return "";
+}
+// The Experts card (PROPOSAL change 7): a headline (the share of the routed experts in VRAM, and what the CPU
+// computes for the engines with a CPU lane), ONE segmented bar, a fixed three-column legend grid (count and GB -
+// the RAM cell reads current / full when the tier shrank, ADDENDUM 6), and the engine's per-token readings as mini
+// tiles without sub text: the sentence each tile used to print is its tooltip, and a zero dims its sparkline. The
+// advice is the Banners' (tierAdvice); nothing here appears or disappears with the readings.
+const ecell = (c) => html`<div class="lcell" key=${c.k} title=${c.tip}><span class="lbl"><i class=${`sw ${c.k}`}></i>${c.label}</span>
+  <b class="num">${fmt(c.n)}</b><span class="dim">${c.gb == null ? "\u2013" : `${c.gb} GB`}</span></div>`;
+function Tiers({t, eng, now = Date.now() / 1000}) {
+  if (eng && eng.engine_kind === "ik2" && !(t && t.now)) {   // (its card before its first STAT, in words only)
+    return html`<section class="card" aria-label="Experts">
+      <div class="card__head"><span class="card__title">Experts</span>
         <span class="card__sub">${eng.kv ? `KV cache ${String(eng.kv).toUpperCase()}` : ""}</span></div>
       <p class="card__note">${ik2Experts(eng)} Expert counts appear once the model writes.</p>
     </section>`;
@@ -456,67 +488,67 @@ function Tiers({t, eng}) {
   if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
   if (eng && eng.engine_kind === "ik2" && t.now.vram_used == null && t.now.ram_used == null) return null;
-  const ds4 = !!(eng && eng.engine_kind === "ds4"), mm3 = !!(eng && eng.engine_kind === "mm3");
-  const qfn = !!(eng && eng.engine_kind === "qfn");
+  const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
   const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
   const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
-  const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
+  const age = n.time ? Math.max(0, now - n.time) : null;
   const stale = age != null && age > 30;               // a reading from the last answer, not live
   // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the read-ahead
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
-  let tip = "";
-  if (ds4) {
-    if (!stale && n.disk_mb != null && n.disk_mb >= 500) tip = "Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and answers get faster.";
-    else if (!stale && n.vram_hit != null && n.vram_hit < 0.5)
-      tip = helper && !n.helper_dead ? "Most selections miss the primary cache; the helper handles some before CPU fallback."
-                   : "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card.";
-  } else if (!stale && n.disk != null && n.disk >= 3) {
-    tip = "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
-  } else if (mm3 || qfn || hy4) {   // (MiniMax, QFN, Hy4-Flash: the CPU computes the experts VRAM
-    //  does not hold)
-    if (!stale && n.vram_hit != null && n.vram_hit < 0.5) tip = "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card.";
-  } else if (!stale && n.vram_hit != null && n.vram_hit < 0.85 && (n.ram_fetch || 0) >= 4) {
-    tip = "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";
-  }
   const pc = (x) => (100 * x) / total;
-  return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
-    <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
-        : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
-    <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
-      : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
-      <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
-      <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
-    ${hy4 ? html`<div class="legend">
-      <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)} · ${fmt(pc(vu), 0)}%</b></span>
-      <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)} · ${fmt(pc(ru), 0)}%</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
-    <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
+  // ADDENDUM 6: the RAM tier's CURRENT size (its STAT ram_gb) against the FULL size its INFO line claimed, and
+  // what the engine said it gave back to keep RAM free (tiers.ram_gaveback_gb, from its log lines)
+  const ramCur = n.ram_gb != null ? +n.ram_gb : null, ramFull = +eng.ram_gb || 0;
+  const gave = +(t && t.ram_gaveback_gb) || 0;
+  const ramDim = ramCur != null && ramFull > 0 && Math.abs(ramCur - ramFull) > 0.05 ? `${fmt(ramCur, 1)} / ${fmt(ramFull, 1)}`
+               : ramGb == null ? null : fmt(ramGb, 1);
+  const cells = [
+    {k: "e-vram", label: helper ? "Primary VRAM" : "VRAM", n: vu, gb: vramGb == null ? null : fmt(vramGb, 1),
+     tip: "Routed experts the cards hold."},
+    {k: "e-ram", label: ds4 ? "RAM" : "Pinned RAM", n: ru, gb: ramDim,
+     tip: (ds4 ? "The experts' RAM copies the CPU lane computes from."
+               : "The experts' copies in pinned RAM: the CPU lane computes them there, or the cards fetch them over PCIe.")
+       + (ramDim != null && ramDim.includes("/") ? ` Full size ${fmt(ramFull, 1)} GB at the start` +
+                                                  (gave > 0 ? `; ${fmt(gave, 1)} GiB given back to keep RAM free` : "") + "." : "")},
+    {k: "e-ssd", label: "SSD only", n: disk, gb: diskGb == null ? null : fmt(diskGb, 1),
+     tip: "Experts only the model file holds, read as they are routed."}];
+  const cpuLane = ["ds4", "mm3", "qfn", "hy4", "ik2"].includes(eng && eng.engine_kind);
+  const helperNote = !helper ? null : (n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
+    : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`)
+    + " The helper pool is separate; CPU backing remains available for fallback.";
+  return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label=${helper ? "Primary cache and RAM backing" : "Experts"}>
+    <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Experts"}</span>
+      <span class="card__sub">${fmt(total)} routed · ${age == null ? "no answer yet" : stale ? "last answer" : "live"}</span></div>
+    <div class="big"><span class="big__n">${fmt(pc(vu), 1)}%<span class="u">in VRAM</span></span>
+      ${cpuLane ? html`<span class="big__p dim">CPU computes the rest</span>` : null}</div>
+    <div class="sbar" role="img" aria-label=${hy4 ? `Where the experts live: ${fmt(pc(vu), 0)}% in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
+      : `Where the experts live: ${fmt(pc(vu), 0)}% in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
+      <i class="e-vram" style=${`width:${pc(vu)}%`}></i><i class="e-ram" style=${`width:${pc(ru)}%`}></i>
+      <i class="e-ssd" style=${`width:${pc(disk)}%`}></i></div>
+    <div class="lgrid lgrid--3">${cells.map(ecell)}</div>
+    <div class=${`mtiles${set.length === 4 ? " mtiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
-        let sub = x.sub, tip = null;
-        if (x.key === "engram_ms" && eng && eng.engram_lookups) sub = `${fmt(+eng.engram_lookups)} n-gram lookups a token`;
-        if (x.key === "engram_ms" && n.eg_lookup_rows > 0) {   // (its host cache, #522: the share found in RAM)
-          sub += ` · ${fmt((100 * (n.eg_lookup_hits || 0)) / n.eg_lookup_rows, 0)}% from its RAM cache`;
-          tip = `N-gram memory's RAM cache: ${fmt(n.eg_cache_rows || 0)} of ${fmt(n.eg_cache_cap || 0)} rows held; ` +
-                `${fmt(n.eg_lookup_rows)} lookups since the start, ${fmt(n.eg_lookup_hits || 0)} found in RAM, ` +
-                `${fmt(n.eg_lookup_reads || 0)} read from the SSD`;
+        let tip = x.sub;
+        if ((x.key === "disk" || x.key === "ram_fetch") && v == null && ds4) tip = "not measured on this system";
+        else {
+          if (x.unit === "/tok" && !x.sub.includes("per generated token")) tip += ", per generated token";
+          if (x.key === "engram_ms" && eng && eng.engram_lookups) tip += `: ${fmt(+eng.engram_lookups)} lookups a token`;
+          if (x.key === "engram_ms" && n.eg_lookup_rows > 0)   // (its host cache, #522: the share found in RAM)
+            tip += `. Its RAM cache: ${fmt(n.eg_cache_rows || 0)} of ${fmt(n.eg_cache_cap || 0)} rows held; ` +
+                   `${fmt(n.eg_lookup_rows)} lookups since the start, ${fmt(n.eg_lookup_hits || 0)} found in RAM, ` +
+                   `${fmt(n.eg_lookup_reads || 0)} read from the SSD`;
+          tip = tip.charAt(0).toUpperCase() + tip.slice(1);
         }
-        if ((x.key === "disk" || x.key === "ram_fetch") && v == null && ds4) sub = "not measured on this system";
-        return html`<div class="tile" title=${tip}><span class="stat__label">${x.label}</span>
-          <${Num} v=${v == null ? null : fmt(v, x.digits)} unit=${x.unit}/>
-          <span class="tile__sub">${stale ? "last answer: " : ""}${sub}</span>
+        return html`<div class=${`mtile${v != null && v === 0 ? " is-zero" : ""}`} key=${x.key} title=${tip}>
+          <span class="lbl">${x.label}</span>
+          <b><span class="slot w4">${v == null ? "\u2013" : fmt(v, x.digits)}</span><span class="u">${x.unit.trim()}</span></b>
           <${Spark} values=${(h[x.key] || []).map((y) => (y == null ? 0 : y))} tone=${x.tone || ""}/></div>`;
       })}
     </div>
-    ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
-      : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
-      The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}
-    ${tip ? html`<p class="card__note">${tip}</p>` : null}
+    ${helperNote ? html`<p class="card__note">${helperNote}</p>` : null}
   </section>`;
 }
 
@@ -1015,8 +1047,7 @@ export function MonitorPage() {
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${Now} m=${m}/></div>
         <${Conversations} m=${m}/>
-        <${ContextCard} m=${m}/>
-        <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
+        <div class="row2"><${ContextCard} m=${m}/><${Tiers} t=${m.tiers} eng=${m.engine || {}}/></div>
         <${GpuMap} m=${m}/>
         <${System} m=${m}/>
         <${Requests} m=${m}/>`

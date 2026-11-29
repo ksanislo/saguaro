@@ -169,12 +169,17 @@
 .ctx__win { position: absolute; top: 16px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--st-ink-soft); z-index: 1; }
 .ctx__win > span { position: absolute; bottom: calc(100% + 2px); left: 50%; transform: translateX(-50%); font-size: 11px; font-weight: 600;
                    color: var(--st-ink-soft); white-space: nowrap; }
-/* the experts' tiers */
-.tierbar { display: flex; gap: 2px; height: 14px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }
-.tierbar > span { flex: 0 1 0; min-width: 0; transition: flex-grow 400ms var(--st-ease); }
-.tierbar__vram { background: var(--st-accent); }
-.tierbar__ram { background: var(--st-info); }
-.tierbar__disk { background: var(--st-warn); }
+/* the experts (PROPOSAL change 7): the same headline + sbar + legend grid shape as the Context card, and the
+   per-token readings as mini tiles without sub text - the sentence each tile used to print is its tooltip, and a
+   zero dims its sparkline */
+.e-vram { background: var(--st-accent); } .e-ram { background: var(--st-info); } .e-ssd { background: var(--st-warn); }
+.big__p.dim { font-weight: 500; font-size: var(--st-fs-sm); }
+.mtiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.mtiles--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mtile { background: var(--st-surface-2); border-radius: var(--st-r-md); padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mtile b { font-size: var(--st-fs-lg); font-weight: 600; white-space: nowrap; }
+.mtile .spark { margin-top: 4px; height: 24px; }
+.mtile.is-zero .spark { opacity: .35; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 28px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
 .legend--sm { gap: 6px 20px; font-size: var(--st-fs-sm); }
 .legend > span, .legend__item { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
