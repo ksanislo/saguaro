@@ -872,7 +872,9 @@ class PrometheusMetrics(unittest.TestCase):
 class ExpertRamGiveback(unittest.TestCase):
     """ADDENDUM 6: the Monitor's Experts RAM cell reads the tier's current size against the full one its INFO
     line claimed, and "gave back N GiB" - summed from the engine log's "the expert RAM tier gave X GiB back"
-    lines (engines/qfn/src/core/layer.cpp), read once each from where the engine's current start began."""
+    lines (engines/qfn/src/core/layer.cpp), read once each from where the engine's current start began - under a
+    lock, so two /metrics readers cannot both add the same window, and the sum restarts from the log's content if
+    the log is emptied mid-run rather than counting the lines that survive a second time."""
 
     LINE = ("saguaro: KV streaming: the host copy grows by 2.00 GiB with 1.50 GiB of RAM available: "
             "the expert RAM tier gave {} GiB back (2.50 asked)\n")
@@ -900,6 +902,9 @@ class ExpertRamGiveback(unittest.TestCase):
                 f.write(" ... and here it ends\n")                        # the half line completes: 1.25 + 1.75
                 f.write(self.LINE.format("0.50"))
             self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.5)
+            log.write_text(self.LINE.format("10.50"), encoding="utf-8")   # the log emptied mid-run: the counted lines
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 10.5)  # are gone; what remains is read
+            #                                                                          again, but not counted twice
             eng.log_start = log.stat().st_size                            # another start: its sum starts empty
             self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])
 

@@ -1505,29 +1505,34 @@ class ExpertRamGaveback:
 
     def __init__(self):
         self.key, self.pos, self.gb = None, 0, 0.0
+        self.lock = threading.Lock()                    # poll reads the file AND adds to the sum: two /metrics
+                                                        # readers (two tabs) hitting it at once must not each
+                                                        # add the same window (unlike the ConvCacheLog it copies,
+                                                        # whose snapshot state is idempotent, a sum is not)
 
     def poll(self, path, start) -> float:
         """The sum after the log's new lines; `start` is where the engine's current run began in it."""
-        if not path or start is None:
-            return self.gb if self.key == (path, start) else 0.0
-        if self.key != (path, start):                   # another start of the engine: its sum starts empty
-            self.key, self.pos, self.gb = (path, start), start, 0.0
-        try:
-            size = os.path.getsize(path)
-            if size < self.pos:                         # the log was emptied or replaced
-                self.pos = 0
-            if size - self.pos > self.READ_MAX:         # grew faster than the Monitor polls: the newest window
-                self.pos = size - self.READ_MAX
-            with open(path, "rb") as f:
-                f.seek(self.pos)
-                data = f.read(size - self.pos)
-        except OSError:
+        with self.lock:
+            if not path or start is None:
+                return self.gb if self.key == (path, start) else 0.0
+            if self.key != (path, start):               # another start of the engine: its sum starts empty
+                self.key, self.pos, self.gb = (path, start), start, 0.0
+            try:
+                size = os.path.getsize(path)
+                if size < self.pos:                     # the log was emptied or replaced: its counted lines are
+                    self.pos, self.gb = 0, 0.0          # gone, so the sum restarts from what the file now holds
+                if size - self.pos > self.READ_MAX:     # grew faster than the Monitor polls: the newest window
+                    self.pos = size - self.READ_MAX
+                with open(path, "rb") as f:
+                    f.seek(self.pos)
+                    data = f.read(size - self.pos)
+            except OSError:
+                return self.gb
+            end = data.rfind(b"\n") + 1                 # whole lines only: the rest is read next time
+            self.pos += end
+            for m in EXPERT_RAM_GAVEBACK.finditer(data[:end].decode("utf-8", "replace")):
+                self.gb += float(m.group(1))
             return self.gb
-        end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
-        self.pos += end
-        for m in EXPERT_RAM_GAVEBACK.finditer(data[:end].decode("utf-8", "replace")):
-            self.gb += float(m.group(1))
-        return self.gb
 
 
 # Windows NTSTATUS codes of a process the system ended (a crash, not an exit the engine chose): the same table the
