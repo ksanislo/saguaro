@@ -1,7 +1,8 @@
 #!/bin/sh
 # Saguaro for Linux and macOS: the first run checks the PC, compiles the engine, asks before it downloads the
-# model, builds the pack and starts the dashboard; later runs just start it.  ./saguaro.sh --help lists the options.
-# Nothing is installed system-wide: a missing Python is reported with the command that installs it.
+# model, builds the pack and starts the dashboard; later runs just start it.  ./saguaro.sh --help lists the options;
+# ./saguaro.sh top shows the live Monitor's figures in the terminal (docs/MONITOR.md).  Nothing is installed
+# system-wide: a missing Python is reported with the command that installs it.
 cd "$(dirname "$0")" || exit 1
 # P125q: the QFN engine page-locks its expert RAM tier (mlock), and the account's memory-lock limit decides how
 # much it may: past it the tier's cold tail stays pageable and the kernel can swap cold experts (the engine says
