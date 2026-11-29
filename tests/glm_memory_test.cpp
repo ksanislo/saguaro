@@ -107,9 +107,26 @@ static void check_score_rows() {
     }
 }
 
+// P125w: how deep the prompt path may lend the pool's tail (glmfast::lend_keep_floor, src/core/glm_memory.hpp)
+static void check_lend_keep_floor() {
+    using maya::core::glmfast::lend_keep_floor;
+    // mortar's card test at ctx 262144: 14 slots a layer, pool_keep 14 (a route's 9 + 3 spares + the 2 a loan's
+    // landing token needs) over a floor of 12 - a pool ON the keep has nothing to lend, so the 2 go too
+    assert(lend_keep_floor(14, 14, 12) == 12);
+    assert(lend_keep_floor(13, 14, 12) == 12);   // (a pool even short of the keep: the floor is what it may lend to)
+    // a pool with a slot to spare keeps its keep: the deeper lend never answers a question that was not asked
+    assert(lend_keep_floor(15, 14, 12) == 14);
+    assert(lend_keep_floor(288, 14, 12) == 14);   // (a complete pool lends its tail and holds everything else)
+    // nothing below the floor to lend, and a keep already at the floor (SAGUARO_GLM_PREFILL_KEEP) stays as it is
+    assert(lend_keep_floor(14, 12, 12) == 12);
+    assert(lend_keep_floor(12, 12, 12) == 12);
+    assert(lend_keep_floor(14, 11, 12) == 11);   // (a keep under the floor is not deepened past it)
+}
+
 int main() {
     check_ram_plan();
     check_score_rows();
+    check_lend_keep_floor();
     using maya::core::glmfast::expert_pool_budget;
     using maya::core::glmfast::minimal_ram_tier;
     using maya::core::glmfast::full_unified_pool;

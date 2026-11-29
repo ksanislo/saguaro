@@ -169,6 +169,18 @@ inline int warm_pool_slots(bool unified, int slots, int experts, int spares) {
     return full_unified_pool(unified, slots, experts) ? experts : std::min(experts, std::max(0, slots - spares));
 }
 
+// The deepest main-slot keep the prompt path may lend the pool's tail down to (P125w, PLAN-p125w-glm-hip-lazy).  The
+// lend keeps `keep` slots a layer (pool_keep: a route's experts, the spares and the 2 for the token that lands as the
+// loan is handed back) - but a pool that lands exactly ON that keep has no slot to lend at all, and the card that
+// meets it loses the whole batched prompt path: mortar's RX 9070 XT at ctx 262144, 14 slots a layer against
+// pool_keep's 14, read a 20K prompt 12.43x the ctx 32768 one (89.2 ms a token token by token where its 768-token
+// chunks ran 11.2).  A prompt runs alone, so what it needs beside one route's experts and the spares is nothing: at
+// per == keep those 2 slots are lent too, down to `floor_slots`.  A pool with a slot to spare keeps `keep` - this
+// never deepens a lend that was already possible, it only answers "the pool can lend zero slots".
+inline int lend_keep_floor(int per, int keep, int floor_slots) {
+    return per - keep <= 0 && keep > floor_slots ? floor_slots : keep;
+}
+
 // Ordinary tiers and staging-only APU tiers retain their existing sizing policy.
 inline bool balanced_resident_ram(bool requested, bool resident, bool staging_only) {
     return requested && resident && !staging_only;

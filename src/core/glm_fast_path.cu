@@ -1694,15 +1694,31 @@ bool Glm5Model::fast_setup(std::string& err) {
             }
         }
         if (pf_ != nullptr) {
-            k_extra = tail_slots(prefill_borrow_bytes());
             // (the prestage buffer is the part that can shrink: to what the pool can lend, else none)
             const int k_keep = pool_keep(g.n_exp_used);
-            const int k_max = per - k_keep;
-            if (k_extra > k_max && k_max > 0) k_extra = tail_slots(prefill_trim_prestage((size_t) k_max * stride_sum));
-            if (k_extra > k_max && k_max > 0) k_extra = tail_slots(prefill_trim_chunk((size_t) k_max * stride_sum));
+            const int k_floor = g.n_exp_used + gf::kSpares;   // (pool_keep's floor: a route and the spares)
+            // the tail a main-slot keep of `keep` leaves, as slots a layer: the whole borrow shrunk to it - first the
+            // prestage buffer, then the chunk (both say nothing and change nothing when the borrow already fits, so
+            // trying a deeper keep after a shallower one trims only what that deeper keep still asks for)
+            const auto lend_of = [&](int keep) {
+                const int k_max = per - keep;
+                int k = tail_slots(prefill_borrow_bytes());
+                if (k > k_max && k_max > 0) k = tail_slots(prefill_trim_prestage((size_t) k_max * stride_sum));
+                if (k > k_max && k_max > 0) k = tail_slots(prefill_trim_chunk((size_t) k_max * stride_sum));
+                return k;
+            };
+            k_extra = lend_of(k_keep);
             // (a prompt runs alone - no decode beside it, unlike the vision encoder's lending below - so its main
             // slots need little more than one route's experts and the spares)
-            if (pf_ != nullptr && per - k_extra < k_keep) {
+            // P125w (mortar's card test on the plan): a pool that lands exactly ON the keep lends no slot at all (a
+            // k_max of 0 skips both trims) and the whole batched prompt path goes away - the 12.43x read of that run,
+            // token by token at 89.2 ms a token where the same card's 768-token chunks ran 11.2.  lend_keep_floor
+            // (glm_memory.hpp) deepens the lend to the floor for that card only; the main segments still hold the
+            // floor the pool's own sizing needs (need below) and what a prompt borrows comes back when it ends.
+            const int k_deep = glmfast::lend_keep_floor(per, k_keep, k_floor);
+            if (pf_ != nullptr && k_deep != k_keep && per - k_extra < k_keep)
+                k_extra = lend_of(k_deep);
+            if (pf_ != nullptr && per - k_extra < k_deep) {
                 std::fprintf(stderr, "glm prefill: CUDA%d the pool (%d slots/layer) cannot lend %zu MB - token by token\n",
                              dev_, per, prefill_borrow_bytes() >> 20);
                 prefill_destroy();
