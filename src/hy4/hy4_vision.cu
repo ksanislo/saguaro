@@ -11,6 +11,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>   // (CUDA's cuda_bf16.h pulls it in by itself, hip_compat's does not: to16's F16 helpers)
 #include <cuda_runtime.h>
 
 #include "hy4_kernels.cuh"   // (k::submit: AMD under Windows)
