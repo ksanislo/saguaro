@@ -2060,6 +2060,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
+                if (!el_room(m.pos() + room + 64)) {   // (elastic KV: the answer ends where the pool can no longer grow)
+                    finish = "length";
+                    break;
+                }
                 const bool close_think = in_think && (produced >= r.think_budget || r.soft_hit);
                 if (close_think) room = 1;
                 else if (in_think) room = (int) r.soft_room(std::min<long long>(room, r.think_budget - produced), produced);
