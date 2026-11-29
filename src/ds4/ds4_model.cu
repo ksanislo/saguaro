@@ -1729,23 +1729,42 @@ struct Model::Impl {
         std::vector<std::vector<uint8_t*>> ckv, ik;   // [source][device]
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
-    // DS4_ELASTIC_CONV=1: conversations 1..n-1's ckv / ik backed as they grow (ds4_elastic.hpp); null: allocated whole
+    // elastic KV (on by default where a conversation can be backed as it grows, DS4_ELASTIC_CONV forces either way):
+    // every conversation's ckv / ik a reservation of its context, backed as it grows (ds4_elastic.hpp); null: allocated whole
     std::unique_ptr<elastic::Pool> el;
     bool el_tried = false;
     std::vector<double> el_whole_dev, el_pool_dev;   // [device] every conversation's whole context; the pool made
-    // the pool, made once for --parallel's conversations (null: not asked, one conversation, or no virtual memory -
-    // every conversation's KV allocated whole, as without it)
+    // DS4_ELASTIC_CONV: 1 asks for the elastic caches by name, 0 refuses them; said nothing (-1): on where the run
+    // can keep a conversation backed past the pool - the layers of a kind the cards can give the pool slots from
+    // (el_layers_ok, and a lending tail later) - and off, as it always was, where it cannot
+    static int el_env() {
+        const char* v = ds4_env("DS4_ELASTIC_CONV");
+        return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
+    }
+    // the layers el_take can move experts out of (its refusal, without the lending chunk's own flags): one-GPU GGUF
+    // MXFP4 layers, no tensor-parallel group, no mixed classes, the take on
+    bool el_layers_ok() const {
+        if (!el_take_env()) return false;
+        for (const Layer& l : L) {
+            if (l.mtp) continue;   // (the drafter's rings and rows are small and stay whole)
+            if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty()) return false;
+        }
+        return true;
+    }
+    // the pool, made once for the conversations (null: refused, a default the machine cannot support, or no virtual
+    // memory - every conversation's KV allocated whole, as without it)
     elastic::Pool* el_open() {
         if (el_tried) return el.get();
         el_tried = true;
-        if (!el_wanted() || o.seqs < 2) return nullptr;
+        const int asked = el_env();
+        if (asked == 0 || o.seqs < 1 || (asked < 0 && !el_layers_ok())) return nullptr;
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
         el = std::make_unique<elastic::Pool>();
         if (!el->init(ids, o.seqs)) {
             el.reset();
-            std::fprintf(stderr, "saguaro ds4: DS4_ELASTIC_CONV: no virtual memory on these GPUs - every conversation's KV "
-                                 "allocated whole, as without it\n");
+            std::fprintf(stderr, "saguaro ds4: elastic KV: no virtual memory on these GPUs - every conversation's KV "
+                                 "allocated whole, as without it%s\n", asked > 0 ? " (DS4_ELASTIC_CONV=1)" : "");
         }
         return el.get();
     }
@@ -4757,10 +4776,10 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (el_open() != nullptr) {   // (DS4_ELASTIC_CONV: conversation 0's too, backed as used)
+                if (el_open() != nullptr) {   // (elastic KV: conversation 0's too, backed as it is used)
                     if ((s.ckv[di] != nullptr && (s.ckv[di] = el->add(0, (int) di, ckv_rb(), s.ratio, s.cap)) == nullptr) ||
                         (s.ik[di] != nullptr && (s.ik[di] = el->add(0, (int) di, ik_rb(), s.ratio, s.cap)) == nullptr)) {
-                        err = "DS4_ELASTIC_CONV: no address space for conversation 0's KV";
+                        err = "elastic KV: no address space for conversation 0's KV";
                         return false;
                     }
                     continue;
@@ -5097,6 +5116,42 @@ struct Model::Impl {
         if (!alloc_seqs(err)) return false;
         // the chunked prompt path's buffers (before the experts: they take what is left)
         if (chunk > 0) alloc_chunks_fit();
+        // elastic KV (PLAN-ds4-elastic): now the chunk path is known, the caches' pool stands where a card can lend it
+        // granules - a device whose expert tail the prompt path borrows from is a device el_take can take slots back
+        // from.  Where none can, and the run only took the default, the caches stand as they always did: plain buffers
+        // of the whole context (a conversation that outgrew a pool nothing could grow would have nowhere to go)
+        if (el != nullptr) {
+            bool can_take = false;
+            for (size_t di = 0; di < chunks.size(); ++di)
+                if (chunks[di] != nullptr && chunks[di]->borrow && !chunks[di]->tp_lend && !chunks[di]->x3_lend)
+                    can_take = true;
+            if (!can_take && el_env() < 0) {
+                std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (DS4_ELASTIC_TAKE): "
+                                     "every conversation's caches allocated whole\n");
+                for (size_t di = 0; di < devs.size(); ++di) {   // (el_fill's charge, if it ran: the plan is the whole caches' again)
+                    Dev& d = devs[di];
+                    if (!el_whole_dev.empty() && di < el->made.size()) d.caches -= el->made[di] * el->gran;
+                    cudaSetDevice(d.id);
+                    for (Src& s : srcs) {
+                        if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches)) return false;
+                        if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches)) return false;
+                    }
+                    for (size_t si = 0; si < sqs.size(); ++si)
+                        for (size_t j = 0; j < srcs.size(); ++j) {
+                            if (si == 0) {   // (conversation 0's pointers are the sources' own)
+                                sqs[si].ckv[j][di] = srcs[j].ckv[di];
+                                sqs[si].ik[j][di] = srcs[j].ik[di];
+                                continue;
+                            }
+                            if (sqs[si].ckv[j][di] != nullptr &&
+                                !dalloc(d, sqs[si].ckv[j][di], (size_t) srcs[j].cap * ckv_rb(), err, &d.caches)) return false;
+                            if (sqs[si].ik[j][di] != nullptr &&
+                                !dalloc(d, sqs[si].ik[j][di], (size_t) srcs[j].cap * ik_rb(), err, &d.caches)) return false;
+                        }
+                }
+                el.reset();
+            } else if (o.seqs == 1 && !el_fill(1, err)) return false;
+        }
         // the CPU lane's experts read in place (decided above): how much of them the load reads ahead, from what VRAM
         // now leaves over
         if (file_experts) {
@@ -10378,9 +10433,11 @@ struct Model::Impl {
                              "VRAM for the other %d, from the experts' room)\n", n, n, more / 1e9, n - 1);
         return true;
     }
-    // ---- DS4_ELASTIC_CONV=1 (--parallel): conversations 1..n-1's compressed KV and index keys backed as they grow,
-    // out of a pool made here (DS4_ELASTIC_CONV_TOKENS positions of theirs in all, 1048576 by default) - the rest of
-    // their whole contexts' VRAM goes to the experts.  Conversation 0 keeps its whole context
+    // ---- elastic KV (on by default where the cards' tails can give the pool granules; DS4_ELASTIC_CONV=1 forces it
+    // on, =0 off): every conversation's compressed KV and index keys a reservation of its context, backed as it
+    // grows, out of a pool made at load (its budget DS4_ELASTIC_BUDGET_MB a card; DS4_ELASTIC_CONV_TOKENS / _MB size
+    // it another way) - the rest of the whole contexts' VRAM goes to the experts, and grows back for a conversation
+    // as its conversation writes.
     // ---- DS4_ELASTIC_TAKE (on unless =0, where the pool is the budget - DS4_ELASTIC_BUDGET_MB a card, 256): a card
     // whose budget runs short takes granules of its expert tail just below the prompt path's room (QFN's elastic slots:
     // [lo, top) given, lo down to the floor - one whole context's buffers past the budget), their experts to the CPU
@@ -10901,10 +10958,6 @@ struct Model::Impl {
                                      "budget %.0f MB, taken %.0f MB\n",
                              devs[di].id, (double) (el->held_dev((int) di) * el->gran) / 1e6,
                              (double) (el->made[di] * el->gran) / 1e6, (double) (el->taken_in[di] * el->gran) / 1e6);
-    }
-    static bool el_wanted() {
-        const char* v = ds4_env("DS4_ELASTIC_CONV");
-        return v != nullptr && std::atoi(v) != 0;
     }
     static int64_t el_budget_tokens() {
         const char* v = ds4_env("DS4_ELASTIC_CONV_TOKENS");

@@ -1939,6 +1939,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return true;
     };
     const bool multi = m.seq_count() > 1;
+    // elastic KV (PLAN-ds4-elastic): back conversation 0 to `tokens` before its prompt is read - the pool's free
+    // granules first, then the cards give the pool expert slots (DS4_ELASTIC_TAKE; between requests, the cards quiet).
+    // One conversation: nobody else's backing to give up, so a prompt neither can back is refused, as one too long
+    // for the caches always was
+    const auto el_room = [&](int64_t tokens) -> bool {
+        if (!m.elastic() || m.seq_backed(0) >= tokens) return true;
+        std::string e;
+        bool took = false;
+        for (;;) {
+            if (m.seq_reserve(0, tokens + 8192, e) || m.seq_reserve(0, tokens, e)) return true;
+            if (!took) {
+                took = true;
+                if (m.el_take_for(0, tokens + 8192) || m.seq_can_back(0, tokens)) continue;
+            }
+            std::fprintf(stderr, "saguaro ds4 serve: %s\n", e.c_str());
+            return false;
+        }
+    };
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
         g_busy.store(false);   // (waiting for a request: no watchdog)
@@ -1964,6 +1982,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // a request's own seed: its draws from the start of its stream, so the same seed gives the same answer (the
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
         if (r.seed != 0) counter = 0;
+        if (!el_room((int64_t) r.ids.size() + 64)) {   // (elastic KV: its positions backed before the read)
+            std::printf("ERR the elastic KV cannot back a prompt of %zu tokens\n", r.ids.size());
+            end_note();
+            std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+            std::fflush(stdout);
+            continue;
+        }
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
         const double t0 = P.t0;
@@ -2109,6 +2134,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "saguaro ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
         m.save_profile();
+        m.el_give_back_surplus(false);   // (elastic KV: the free granules past the budget back to the experts, cards quiet)
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every
     // line a request causes carries it after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid> ...);
