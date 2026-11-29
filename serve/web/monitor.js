@@ -1,7 +1,7 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
 import {html, useRef, useState} from "./preact.js";
-import {GIB, ago, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
+import {GIB, ago, agoShort, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {turboBadge} from "./turbo-core.js";
 import {fetchReport, loadNow, reqAll, speculationView, tierShares, waking} from "./server.js";
@@ -30,7 +30,39 @@ const StateBadge = ({tone, text, title}) => html`<span class=${`badge badge--${t
 // (ADDENDUM 2; the idle rule's own seconds are the server's setting, so the tooltip leaves N out)
 const PAUSED_TIP = "paused for a normal request · resumes after the model goes idle";
 const pausedBadge = (c) => (c.paused_for_priority ? ["warn", "Paused", PAUSED_TIP] : null);
+// the priority badge (ADDENDUM 1): H / N / L in one narrow fixed slot - the letter never moves the column.
+// Data: requests[].priority and live.priority; the conversation rows show "–" until the server carries a
+// per-conversation priority (task f1), so the slot is there and empty rather than the column coming and going.
+const PRIO = {high: ["high", "H", "high priority: it steps longer answers aside and runs first"],
+              normal: ["normal", "N", "normal priority"],
+              low: ["low", "L", "low priority: it waits its turn behind the others"]};
+export const priorityTag = (p) => PRIO[p] || null;
+const PrioBadge = ({p}) => { const x = priorityTag(p);
+  return x ? html`<span class=${`prio prio--${x[0]}`} title=${x[2]}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
+// the flags column (ADDENDUM 3): up to three small icons with tooltips - Turbo, images, tool calls (with their
+// count), a loop guard that tripped, drafting off, a thinking level - from whatever of those fields the row
+// carries; the column keeps its width whatever is set.  Pure: a page-logic test can run it.
+export function flagList(x) {
+  if (!x) return [];
+  const out = [];
+  const tb = turboBadge(x.turbo);
+  if (tb) out.push({icon: "bolt", cls: "is-warn", tip: `Turbo (this request): ${tb}`});
+  if (x.images) out.push({icon: "image", tip: `the prompt carried ${fmt(+x.images || 1)} image${+x.images === 1 ? "" : "s"}`});
+  const tools = +((x.tool_calls != null ? x.tool_calls : x.tools) || 0);
+  if (tools > 0) out.push({icon: "tool", n: fmt(tools), tip: `${fmt(tools)} tool call${tools === 1 ? "" : "s"}`});
+  if (x.loop_guard) {
+    const what = Array.isArray(x.loop_guard) ? x.loop_guard.join(" · ") : String(x.loop_guard);
+    out.push({icon: "warning", cls: "is-warn", tip: `Loop guard: ${what}`});
+  }
+  if (x.spec_off) out.push({icon: "layers", tip: "drafting off: every token from a full model step"});
+  if (typeof x.thinking === "string" && x.thinking !== "none") out.push({icon: "thinking", tip: `thinking: ${x.thinking}`});
+  return out.slice(0, 3);   // (up to three, whatever is set)
+}
+const FlagsCell = ({x}) => { const f = flagList(x);
+  return f.length ? html`<span class="flags">${f.map((y) => html`<span class=${`flag${y.cls ? ` ${y.cls}` : ""}`}
+    title=${y.tip}><${Icon} name=${y.icon}/>${y.n ? html`<b>${y.n}</b>` : null}</span>`)}</span>` : html`<span class="muted">–</span>`; };
 // the Turbo a request ran with (PLAN-turbo-live): its options on the chat's row, nothing when it was exact
+// (until the Requests table's flags column lands with the next change, its badge still sits in the status cell)
 const TurboBadge = ({turbo}) => { const b = turboBadge(turbo); return b ? html`<span class="badge badge--warn"
   title=${"Turbo (this request): " + b}>Turbo ${b}</span>` : null; };
 
@@ -770,44 +802,82 @@ function Requests({m}) {
   </section>`;
 }
 
-// ------------------------------------------------------------------ the conversations: one row per conversation
-// (as Strata's UI did: a resumed turn renews its row, it is no new row) - the conversations with a turn running
-// first, the idle ones after, badged "Idle 40 s".  A row: its state, who talks and what the chat opened with, the
-// turn number, the context and what its cache costs, and the running turn's progress or the last turn's speeds.
+// ------------------------------------------------------------------ the conversations: one fixed table, one row per
+// conversation (as Strata's UI did: a resumed turn renews its row, it is no new row).  Fixed columns from a
+// <colgroup> (PROPOSAL change 4) with the priority badge (ADDENDUM 1) and the flags column (ADDENDUM 3):
+// Prio | State | Conversation | Turns | Context | Cache | Output | tok/s | Time | Flags.  The meta line the old
+// rows carried under the name became the Turns, Context and Cache columns; an idle row's age sits in the Time
+// column ("47m"); a conversation written out to disk is an "On disk" row (ADDENDUM 5), visible, not gone.
+// At most 5 rows show at once, active first, the rest behind "Show N more idle"; the order is the server's
+// (active first, then by last turn), so it shifts only when a turn ends, never on a tick.
+const CONV_STATES = {waiting: ["muted", "Waiting"], queued: ["muted", "Queued"], reading: ["info", "Reading"],
+                     thinking: ["accent", "Thinking"], tool: ["warn", "Tool call"], writing: ["accent", "Writing"]};
+// the row's state badge: the turn's own state, a stepped-aside turn "Paused" (ADDENDUM 2), an idle row "Idle",
+// and an "On disk" conversation (ADDENDUM 5, from its state value) - always in the fixed 84px slot.
+// Pure: a page-logic test can run it.
+export function convState(c) {
+  const t = c && c.turn;
+  if (t) return t.paused_for_priority ? ["warn", "Paused", PAUSED_TIP] : (CONV_STATES[t.state] || ["muted", t.state || "–"]);
+  return c.state === "on_disk"
+    ? ["warn", "On disk", "written out to disk: dropped from RAM under pressure, its next turn reads it back"]
+    : ["muted", "Idle", null];
+}
+// five rows at most, active first, then by last turn (the server's order); the rest wait behind the fold.
+// Pure: a page-logic test can run it.
+export function convFold(convs) {
+  const all = convs || [];
+  const run = all.filter((c) => c.turn), idle = all.filter((c) => !c.turn);
+  const shown = run.concat(idle.slice(0, Math.max(0, 5 - run.length)));
+  return {shown, more: shown.length < all.length ? all.slice(shown.length) : []};
+}
 function Conversations({m}) {
-  const live = m.live || {}, convs = live.conversations || [];
+  const [show, setShow] = useState(false);
+  const convs = (m.live || {}).conversations || [];
   if (!convs.length) return null;
+  const {shown, more} = convFold(convs);
   const nRun = convs.filter((c) => c.turn).length;
   const row = (c) => {
     const t = c.turn;
-    const [tone, text] = !t ? ["muted", `Idle ${ago(c.idle_s)}`]
-      : t.state === "waiting" ? ["muted", "Waiting"] : t.state === "reading" ? ["info", "Reading"]
-      : t.state === "thinking" ? ["accent", "Thinking"] : t.state === "tool" ? ["warn", "Tool call"]
-      : ["accent", t.phase ? t.phase[0].toUpperCase() + t.phase.slice(1) : "Writing"];
-    const who = `${API_NAMES[c.api] || c.api || `chat ${c.id}`}${c.words ? ` · "${c.words}"` : ""}`;
+    const [tone, text, btitle] = convState(c);
     const cache = (c.cache_vram_bytes || 0) + (c.cache_ram_bytes || 0);
-    const under = [`turn ${fmt(c.turns)}`, `${fmt(c.context_used)} tok${cache ? ` · ${gb(cache, cache >= 10 * GIB ? 1 : 2)} GB cache` : ""}`];
-    const read = t ? (t.prompt_total ? `${fmt(t.prompt_read)} / ${fmt(t.prompt_total)}` : fmt(t.prompt_tokens)) : fmt(c.prompt_last);
-    const out = t ? html`${fmt(t.generated)}${t.max_tokens ? html`<span class="muted small"> / ${fmt(t.max_tokens)}</span>` : ""}` : fmt(c.out_last);
-    const speed = !t ? (c.decode_tok_s != null ? `${fmt(c.decode_tok_s, 1)} tok/s` : "–")
-      : t.state === "reading" ? (t.prefill_tok_s != null ? `${fmt(t.prefill_tok_s)} prefill` : "–")
-      : t.tok_s != null ? `${fmt(t.tok_s, 1)} tok/s` : "–";
-    return html`<tr class=${t ? "" : "muted"}><td class="l nowrap"><span class=${`badge badge--${tone}`}>${text}</span>
-      ${t ? html`<${TurboBadge} turbo=${t.turbo}/>` : null}</td>
-      <td class="l"><span class="conv__who">${who}</span><span class="conv__meta muted small num">${under.join(" · ")}</span></td>
-      <td>${read}</td><td>${out}</td>
+    const pct = t && t.max_tokens ? Math.min(100, (100 * (t.generated || 0)) / t.max_tokens) : null;
+    const speed = !t ? (c.decode_tok_s != null ? fmt(c.decode_tok_s, 1) : null)
+      : t.state === "reading" ? (t.prefill_tok_s != null ? fmt(t.prefill_tok_s) : null)
+      : t.paused_for_priority ? null : t.tok_s != null ? fmt(t.tok_s, 1) : null;
+    return html`<tr class=${t ? "" : "is-idle"} key=${c.id}>
+      <td><${PrioBadge} p=${c.priority}/></td>
+      <td class="l"><${StateBadge} tone=${tone} text=${text} title=${btitle}/></td>
+      <td class="l"><span class="ell"><b class="cid">#${c.id}</b>${c.words ? c.words.replace(/^"/, "")
+        : API_NAMES[c.api] || c.api || ""}</span></td>
+      <td>${fmt(c.turns)}</td>
+      <td>${c.context_used != null ? compact(c.context_used) : "–"}</td>
+      <td>${cache ? html`<span class="slot">${gb(cache)}</span><span class="u">GB</span>` : "–"}</td>
+      <td>${t ? html`<span class="cprog"><span class="nmeter" aria-hidden="true"><i style=${`width:${pct || 0}%`}></i></span><span
+          class="slot w5">${compact(t.generated || 0)}</span></span>`
+        : c.out_last != null ? html`<span class="muted">${fmt(c.out_last)} out</span>` : "–"}</td>
       <td class="strong" title=${!t ? `Idle: its last turn read ${c.read_tok_s == null ? "–" : `${fmt(c.read_tok_s)} tok/s`} and wrote ${c.decode_tok_s == null ? "–" : `${fmt(c.decode_tok_s, 1)} tok/s`}; ${fmt(c.tokens_read)} read, ${fmt(c.tokens_written)} written all told`
-        : null}>${speed}</td>
-      <td>${!t || t.elapsed_s == null ? "–" : `${fmt(t.elapsed_s, 1)} s`}</td></tr>`;
+        : null}>${speed != null ? speed : "–"}</td>
+      <td>${t ? (t.elapsed_s == null ? "–" : clock(t.elapsed_s))
+        : c.idle_s != null ? html`<span class="muted">${agoShort(c.idle_s)}</span>` : "–"}</td>
+      <td class="l"><${FlagsCell} x=${t || c}/></td></tr>`;
   };
-  return html`<section class="card" aria-label="Conversations">
+  return html`<section class=${`card${show && more.length ? " show-more" : ""}`} aria-label="Conversations">
     <div class="card__head"><span class="card__title">Conversations</span>
-      <span class="card__sub">${nRun ? `${nRun} ${nRun === 1 ? "conversation" : "conversations"} with the engine now` : "none running"}</span></div>
-    <div class="table-wrap"><table class="table num">
-      <thead><tr><th class="l">Now</th><th class="l">Conversation</th><th>Prompt</th><th>Output</th>
-        <th title="This conversation's own answer tokens per second (prompt tokens while it reads) - the engine's total is Decode above; an idle row shows its last turn's">Speed (this chat)</th><th>Time</th></tr></thead>
-      <tbody>${convs.map(row)}</tbody>
+      <span class="card__sub">${`${nRun ? `${fmt(nRun)} active` : "none active"} · ${fmt(convs.length)} in slots or parked`}</span></div>
+    <div class="twrap"><table class="t t-conv num">
+      <colgroup><col style="width:28px"/><col style="width:100px"/><col/><col style="width:64px"/><col style="width:84px"/>
+        <col style="width:76px"/><col style="width:120px"/><col style="width:76px"/><col style="width:76px"/><col style="width:56px"/></colgroup>
+      <thead><tr><th title="Queue priority: H high, N normal, L low; – until the server reports one for the conversation itself">P</th>
+        <th class="l">State</th><th class="l">Conversation</th><th title="Turns this conversation has had">Turns</th>
+        <th title="Positions its context holds now">Context</th>
+        <th title="What its K/V cache costs: in VRAM and streamed in RAM">Cache</th><th>Output</th>
+        <th title="This conversation's own tokens per second (prompt tokens while it reads) - the engine's total is Decode above; an idle row shows its last turn's">tok/s</th>
+        <th title="Running: time in this turn. Idle: time since its last turn">Time</th><th class="l">Flags</th></tr></thead>
+      <tbody>${shown.map(row)}</tbody>
+      ${more.length ? html`<tbody class="more-rows">${more.map(row)}</tbody>` : null}
     </table></div>
+    ${more.length ? html`<button type="button" class="btn btn--secondary btn--sm more" aria-expanded=${String(show)}
+      onClick=${() => setShow(!show)}>${show ? "Show fewer" : `Show ${fmt(more.filter((c) => !c.turn).length)} more idle`}</button>` : null}
   </section>`;
 }
 
