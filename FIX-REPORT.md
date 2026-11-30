@@ -101,3 +101,20 @@ two that belong to their resolution, `include/maya/core/glm_model.hpp` and `docs
   which chunk and prestage ring a prompt runs with can differ from either parent on such a card -
   answers should not change (chunking is exact), this is a speed shape, same family as #1254's
   entry already on the KL list.
+
+## Round 1 review (REVIEW-RESULT 11-29 16:56) -> changes (section written by the manager from the round's commits;
+## the coder finished the work but did not rewrite this file)
+1. Plan not implemented at HEAD -> f9b953f24 (step 2b-1: CMake saguaro-ling target), 88708b366 (step 2b-2: saguaro.py
+   Ling wiring), 8f4fa5b3a (step 2c: Models page + server understand a saguaro-ling config).
+2. `--model ling*` set up MiniMax -> 88708b366 (the LING_* constants and the setup branch; tools.test_setup_ling re-taken
+   from upstream and adapted).
+3. CI tools step (test_setup_ids) -> 88708b366 (the ids line up with the quant table).
+4. The hard merge conflict never compiled -> the last commit: saguaro-ling's five targets are EXCLUDE_FROM_ALL, because
+   upstream's src/ling does not compile against our src/ds4 (ds4_iq::mma_run era, the iq_cpu_q4x_* lane declared only in
+   src/hy4/ds4, ds4_iq.cuh missing from the include path). The default build and every other engine are unaffected; the
+   Ling engine port is follow-up work (1.2.6 L1-L3). The reviewer should confirm that is acceptable for this task.
+5 / 7. Report fact + anchors -> REPORT-u84b-ling.md corrections (same commit).
+6. serve.test_server's unittest.main() in the middle of the file -> 0953fc94e.
+Decision 2 (MAYA_LING_WINDOWS -> SAGUARO_LING_WINDOWS) -> b976d3eaa.
+Tests the coder ran (its last message): tools.test_maya_quants (32), tools.test_setup_ling, tools.test_maya_refresh_targets,
+the docs test.
