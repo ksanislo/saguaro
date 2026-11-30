@@ -16,11 +16,19 @@ namespace strata::program::batch_gate {
 /// do not exist yet, so --serve and the slot count are beside the point.
 inline const char* off_reason(bool metal, bool serve, int batch, bool split_same) {
     if (batch == 0) return nullptr;   // no --batch asked: nothing to switch off, nothing to say
-    if (metal) return "several conversations at once are not in the Mac build yet: answering one at a time";
     if (!serve) return "it needs --serve";
     if (batch < 2) return "it needs 2 or more slots";
+    // MP4 (Metal, P1+P2): the Mac build answers several conversations at once by interleaving one T=1 window per
+    // slot.  It keeps its own cap (4 state sets on one 32 GB machine, --batch-mtp stays off); the slot count above
+    // that is clamped by the caller, so nothing is switched off here beyond the shared reasons.
+    if (metal) return nullptr;
     if (split_same) return "it needs each stage of a layer split on its own GPU";
     return nullptr;
 }
+
+/// The most batch slots the build runs.  Metal (MP4): 4 state sets, one conversation each.  Elsewhere the verifier's
+/// row cap (kVerifyMaxT), which the caller already knows; this stays at the Metal cap so the Mac refusal/cap text has
+/// one source.
+constexpr int mac_slot_cap = 4;
 
 }  // namespace strata::program::batch_gate

@@ -795,6 +795,11 @@ void Window::copy_running(ConvState& f, ConvState& t, int64_t tokens) {
 // main leg's conv 0 rides along beside them - the prompt path stays on it until P4).
 bool Window::init_slots(const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (conv_.empty()) { err = "metal window: init_slots before the window is up"; return false; }
+    // the wcache_ key carries the conv in 3 bits (8 state sets at most: the gate's cap is 4 slots + the main leg)
+    if (slots.size() + 1 > (size_t) MAXT) {
+        err = "metal window: " + std::to_string(slots.size()) + " slots are more than the Mac build's state sets";
+        return false;
+    }
     if (conv_of_slot_.size() < slots.size()) conv_of_slot_.resize(slots.size(), 0);
     for (size_t b = 0; b < slots.size(); ++b) {
         strata::core::SessionState* x = slots[b];

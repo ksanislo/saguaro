@@ -4566,10 +4566,19 @@ int main(int argc, char** argv) {
     }
     // --batch: each slot decodes at its own conversation's positions (batch windows and slot drafters never read the
     // table above), so a picture conversation runs beside text ones; SAGUARO_PICTURE_SERIAL=1: one table, kept apart
+#if defined(SAGUARO_GPU_METAL)
+    // MP4 scope v1: the Metal window has ONE M-RoPE table and its prompt path reads on the main leg (no slot
+    // tables, P5), so a picture conversation answers one at a time on the Mac, whatever the env says.  mac_batch:
+    // the Mac keeps the old-school admission (no slot-admit until P4), and that serialization needs it too.
+    const bool picture_serial = true;
+    const bool mac_batch = o.batch > 0;
+#else
     const bool picture_serial = [] {
         const char* e = std::getenv("SAGUARO_PICTURE_SERIAL");
         return e != nullptr && e[0] == '1';
     }();
+    const bool mac_batch = false;
+#endif
     strata::kernels::slot_rope_enable(o.vision && o.batch > 0 && !picture_serial);
     strata::kernels::ple_set_native_postops(o.native_ple_postops);
     // before session_init: every graph captured from here on has the vector's kernels where it applies
@@ -6015,9 +6024,10 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
-        // MP2 (audit B8): the batch path has no Metal arm yet - the slots would be carved through the metal_compat
-        // shim, the engine would claim batch_slots= to the server and die in the first batch kernel stub.  The Mac
-        // build refuses --batch outright (said once), reports no slots, and the server answers one at a time.
+        // MP2 (audit B8) refused --batch on the Mac; MP4 (P1+P2) lifts that for 2..4 slots: the decode window runs
+        // one state set per conversation (ConvState) and batch_step interleaves a T=1 window per slot.  What stays
+        // off there: --batch-mtp (one window-global drafter, B7), slot-admit reads (P4), and pictures beside slots
+        // (one shared M-RoPE table, P5).
 #if defined(SAGUARO_GPU_METAL)
         const bool on_mac = true;
 #else
@@ -6027,6 +6037,23 @@ int main(int argc, char** argv) {
         if (off != nullptr) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
+        } else if (on_mac && batch_mtp) {
+            // MP4 scope v1: one draft per slot needs per-slot drafter state (the Mac drafter is window-global,
+            // audit B7) - P5.  The slots run without drafting; the engine keeps serving.
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch-mtp is off on the Mac build: the draft layer "
+                                 "is window-global there; the %d slots answer without drafting\n", o.batch);
+            batch_mtp = false;
+            if (o.batch > strata::program::batch_gate::mac_slot_cap) {   // (this arm eats the next one: clamp here too)
+                std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: the Mac build runs at most %d "
+                                     "conversations at once (one state set each): %d slots\n", o.batch,
+                             strata::program::batch_gate::mac_slot_cap, strata::program::batch_gate::mac_slot_cap);
+                o.batch = strata::program::batch_gate::mac_slot_cap;
+            }
+        } else if (on_mac && o.batch > strata::program::batch_gate::mac_slot_cap) {
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: the Mac build runs at most %d conversations "
+                                 "at once (one state set each): %d slots\n", o.batch,
+                         strata::program::batch_gate::mac_slot_cap, strata::program::batch_gate::mac_slot_cap);
+            o.batch = strata::program::batch_gate::mac_slot_cap;
         } else if (o.batch > cap && !batch_mtp) {
             const int n = slots_in_windows(o.batch);
             if (n < o.batch) {
@@ -20327,7 +20354,7 @@ vs.d_skip_usage = gs.d_skip_usage;
 
             // STRATA_PICTURE_SERIAL=1 (the old way: one position table for every slot, which a picture request rewrites):
             // a picture request starts when no slot decodes, a text one when no picture conversation does
-            if (picture_serial && slot_admit && o.vision && !adm_direct) {
+            if (picture_serial && o.vision && !adm_direct && (slot_admit || mac_batch)) {
                 const bool img_line = line.rfind("BGENI ", 0) == 0 || line.rfind("GENI ", 0) == 0;
                 const bool req = img_line || line.rfind("BGEN ", 0) == 0 || line.rfind("GEN ", 0) == 0;
                 bool waited = false;
@@ -20340,7 +20367,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::lock_guard<std::mutex> lk(in_mu);
                         adm_lines();
                     }
-                    if (!pump(true)) return 1;
+                    if (!(slot_admit ? pump(true) : batch_step())) return 1;   // (Mac: the old-school serial windows)
                 }
                 if (waited && !pipe_drain()) return 1;
             }
@@ -24922,6 +24949,17 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
+#if defined(SAGUARO_GPU_METAL)
+                // MP4 scope v1: the Mac window carries ONE M-RoPE table and one rotation level for every
+                // conversation (audit P5: per-slot rope tables are not ported): a picture or YaRN-re-rotated
+                // conversation answers on the main leg, one at a time, and the engine keeps serving.
+                if (cont && (!live_imgs.empty() || ss.rope_level != 0)) {
+                    std::fprintf(stderr, "saguaro batch: a %s conversation answers on its own in the Mac build "
+                                         "(MP4 v1): slot %d takes the next one\n",
+                                 live_imgs.empty() ? "YaRN-re-rotated" : "picture", admit_slot);
+                    cont = false;
+                }
+#endif
                 const auto tc0 = Clock::now();
                 if (cont) persist_slot(admit_slot, slot_source == admit_slot, live, false, "it takes another conversation");
                 bool adm_ram = false;   // (BADM <slot> 0 ram: the solo session still holds it)

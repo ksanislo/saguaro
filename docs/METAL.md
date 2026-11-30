@@ -6,7 +6,8 @@ GLM-5.3-Flash on a Mac with Apple Silicon, on its GPU through Metal, with the sa
 OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, tool calls, thinking levels). It reads
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
-DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Qwen-3.8-Flash-Next are NVIDIA / AMD only for now.
+DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash are NVIDIA / AMD only for now. Qwen3.8-Flash-Next has its own Metal
+engine (`saguaro-qfn`, `engines/qfn/metal`), and since MP4 it answers two chats at once there - see the last section.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), but the
@@ -126,3 +127,45 @@ cmake -S . -B build-metal -DMAYA_ENABLE_METAL=ON
 cmake --build build-metal -j
 ctest --test-dir build-metal          # the parity tests above (the 45-layer fixture needs Python with numpy)
 ```
+
+## Qwen3.8-Flash-Next on Apple Silicon: two chats at once (MP4, 1.2.6)
+
+`saguaro-qfn` on the Mac (its engine builds at `engines/qfn/metal`: the GGUF read where it lies, one Metal
+command buffer per decode window) answers several conversations at once since MP4: the window keeps one state
+set per conversation (its GDN recurrences and conv histories, its K/V, its PLE history), and every batch step
+runs one token window per active slot, one after the other. The GPU still serializes the windows: each chat
+answers at roughly half the solo rate, both finish about as fast as one after the other, and the expert arena
+warms across both.
+
+```sh
+./saguaro.sh --setup              # rebuilds the Metal engine from this tree (build-metal/qfn)
+./saguaro.sh --parallel 2         # two conversations at once (2..4; kept in the config)
+```
+
+Check it with two chats at the same time - two terminals:
+
+```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model":"qfn","stream":true,"max_tokens":300,
+       "messages":[{"role":"user","content":"Count from 1 to 200, one number per line."}]}'
+```
+
+...and the same call again with another prompt ("List 40 cities by population"). Both streams should advance
+together. What proves the batch path actually ran, in the engine log (`./saguaro.sh --report` collects it):
+
+```
+INFO ... batch_slots=2 ...                                   the engine took the slots (no refusal line above it)
+strata metal: 2 batch slots answer from their own state sets  the window cut its per-slot state
+BADM 0 1 / BADM 1 1                                           each admission continues in the batch windows
+BT 0 <tok> / BT 1 <tok> alternating                           one token per step, from both slots, till BDONE
+```
+
+`./saguaro.sh --bench` prints the 2-chat row (with no slots it prints
+`(2, 4 not measured: this engine runs 1 answer at a time)`, `tools/maya_bench.py`). Fallback: drop `--parallel`
+(or `--parallel 1`) and the engine answers one at a time exactly as before.
+
+Still solo on the Mac in MP4 v1 - each said by the engine, never a crash: pictures (one shared M-RoPE table,
+P5), YaRN-re-rotated conversations, MTP drafting beside the slots (the draft layer is window-global, B7 -
+`--batch-mtp` on the Mac says it is off and runs the slots without drafting), and admission reads beside
+decoding slots (a prompt reads into the main conversation and is copied into its slot between the chunks - P4
+moves the read itself).

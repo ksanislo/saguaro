@@ -5206,11 +5206,14 @@ def server_command(cfg_path: Path, a) -> tuple:
             fail(f"{cfg_path.name}: its pack and MTP drafter are still the other engine's: saguaro-qfn reads a pack of "
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
-    if getattr(a, "parallel", None) and cfg.get("backend") != "metal":   # --parallel given at a start: kept in the
-        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)     #  config (Metal: one conversation, MP2)
+    if getattr(a, "parallel", None) and not (cfg.get("backend") == "metal" and not is_qfn_config(cfg)):
+        # --parallel given at a start: kept in the config.  QFN on Metal keeps it too (MP4 P1+P2: the Mac window
+        # runs one state set per conversation); the other Metal engine (maya-metal, GLM) has no slots, so it is
+        # refused as before (MP2 / audit B8).
+        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    elif getattr(a, "parallel", None):                 # (MP2 / audit B8: the Mac build has no batch slots yet - the
-        warn("--parallel is not in the Mac build yet: the engine answers one at a time (not kept in the config)")
+    elif getattr(a, "parallel", None):                 # (a Metal build with no batch slots: maya-metal)
+        warn("--parallel is not in this Metal build: the engine answers one at a time (not kept in the config)")
     select_build_backend(cfg.get("backend", "cuda"))
     args = cfg.get("args") or []
     ds4 = config_family(cfg) == "deepseek"

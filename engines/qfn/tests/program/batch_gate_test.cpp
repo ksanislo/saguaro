@@ -1,7 +1,8 @@
-// Why --batch is off (include/strata/program/batch_gate.hpp, MP2 / audit B8): the Mac build refuses it outright -
-// the batch slots have no Metal arm, and an engine that carved them anyway would claim batch_slots= to the server
-// and die in the first batch kernel stub - while every other reason stays exactly as generate.cpp said it before.
-// Header-only rule, no GPU.
+// Why --batch is off (include/strata/program/batch_gate.hpp).  MP2 (audit B8) refused it on the Mac outright;
+// MP4 (P1+P2) lifted that: the Metal window runs one state set per conversation and interleaves a T=1 window per
+// slot, so on Metal the shared reasons stay and nothing else switches it off (the slot count is clamped to
+// mac_slot_cap by the caller - the Mac build's own cap).  Off Metal every reason stays exactly as generate.cpp
+// said it before.  Header-only rule, no GPU.
 #include "strata/program/batch_gate.hpp"
 
 #include <cstdio>
@@ -17,21 +18,21 @@ void check(bool ok, const char* label) {
     ++checks;
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
-constexpr const char* kMac =
-    "several conversations at once are not in the Mac build yet: answering one at a time";
 }  // namespace
 
 int main() {
-    // the Mac build: --batch is off whatever else the command line says - with --serve and enough slots it used to
-    // carve its slots through the metal_compat shim, claim batch_slots= and crash-loop under the server (B8);
-    // the server only says "one at a time" when the engine claims nothing, so the claim is refused here
-    for (const bool serve : {true, false})
-        for (const int batch : {1, 2, 4, 8})
-            for (const bool split_same : {true, false}) {
-                const char* why = off_reason(true, serve, batch, split_same);
-                check(why != nullptr && std::strcmp(why, kMac) == 0,
-                      "Metal: --batch is off, said in the one honest reason");
-            }
+    // MP4 (P1+P2): the Mac build answers several conversations at once.  With --serve and 2 or more slots it stays
+    // on (off Metal a layer split on one GPU would still refuse; the Mac has none); the shared reasons still hold
+    // there: no --serve, and --batch < 2.  The count above the Mac cap is clamped by the caller, not switched off.
+    check(off_reason(true, true, 2, false) == nullptr, "Metal: --serve --batch 2 stays on (MP4)");
+    check(off_reason(true, true, 4, false) == nullptr, "Metal: --serve --batch 4 stays on (MP4)");
+    check(off_reason(true, true, 8, false) == nullptr,
+          "Metal: --serve --batch 8 is not switched off here (the caller clamps it to mac_slot_cap)");
+    check(std::strcmp(off_reason(true, false, 4, false), "it needs --serve") == 0,
+          "Metal without --serve: it needs --serve");
+    check(std::strcmp(off_reason(true, true, 1, false), "it needs 2 or more slots") == 0,
+          "Metal --batch 1: it needs 2 or more slots");
+    check(mac_slot_cap == 4, "the Mac build's own slot cap is 4");
 
     // no --batch asked: nothing to switch off, nothing to say (on either build)
     check(off_reason(false, false, 0, false) == nullptr, "off Metal without --batch: no reason said");
