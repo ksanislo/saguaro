@@ -1022,7 +1022,8 @@ class NonFiniteEngine(MockEngine):
 
 class NonFiniteRetry(unittest.TestCase):
     """A NaN in the engine's numbers: nothing sent yet - the request runs once more (the engine has dropped that
-    conversation's state); an answer under way ends there as "length"; a second failure is an error."""
+    conversation's state); an answer under way ends there as an error (#827: what was sent stands); a second
+    failure is an error too."""
 
     def answer(self, fail):
         tok = ByteTokenizer()
@@ -1035,7 +1036,7 @@ class NonFiniteRetry(unittest.TestCase):
                     out += v.text
                 elif kind == "done":
                     done = v
-        except ValueError as e:
+        except (ValueError, EngineDied) as e:
             err = str(e)
         return out, done, err, eng.calls
 
@@ -1043,9 +1044,12 @@ class NonFiniteRetry(unittest.TestCase):
         out, done, err, calls = self.answer([0])
         self.assertEqual((out, done["finish"], err, calls), ("all good, and then some", "stop", None, 2))
 
-    def test_answer_under_way_ends_as_length(self):
+    def test_answer_under_way_ends_as_an_error(self):
+        # (#827: it used to end as "length", which a client reads as max_tokens reached; what was sent stands)
         out, done, err, calls = self.answer([8])
-        self.assertEqual((out, done["finish"], err, calls), ("all good", "length", None, 1))
+        self.assertEqual((out, done, calls), ("all good", None, 1))
+        self.assertIn("non-finite", err)
+        self.assertIn("cut there", err)
 
     def test_twice_is_an_error(self):
         out, done, err, calls = self.answer([0, 0])
