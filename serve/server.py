@@ -1972,6 +1972,25 @@ class StrataEngine:
         else:
             self._reused = v
 
+    @staticmethod
+    def _pp_read_fields(f):
+        """(new_read, read_ms) of a PP line's key=value fields, or (None, None) (PLAN-s5-maya-new-read: GLM, DS4
+        and MiniMax append QFN's `new_read=<n> read_ms=<ms>` to their PP lines - this request's tokens read from
+        where its read started, never the reused / restored base, over the time that read has actually run, not
+        its waits or the other conversations' pieces between).  A line without them - or a figure that cannot
+        parse - is an engine before the fields: the caller keeps the pos - reuse fallback."""
+        new = ms = None
+        for kv in f:
+            k, _, v = kv.partition("=")
+            try:
+                if k == "new_read":
+                    new = int(float(v))
+                elif k == "read_ms":
+                    ms = float(v)
+            except ValueError:
+                pass
+        return new, ms
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -2248,10 +2267,21 @@ class StrataEngine:
                         #  line is its figure, 0 included - a GLM line says nothing)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         if getattr(self, "_tls", None) is not None:
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                            # (PLAN-s5-maya-new-read: a PP line that carries QFN's new_read=/read_ms= (GLM, DS4,
+                            #  MiniMax) states this request's own read outright - its counted tokens over its own
+                            #  running time - and the row and the read window take those, no pos-minus-reuse
+                            #  subtraction and no RESUME base. An engine before the fields keeps the fallback.)
+                            new, rms = self._pp_read_fields(f[5:])
                             cb = getattr(self._tls, "on_read", None)   # (engine-total read rate: Service._note_read)
-                            if cb:
-                                cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                            if new is not None:
+                                own = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, own)
+                                if cb:
+                                    cb(new, own, False, False, rms if rms and rms > 0 else None)
+                            else:
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb:
+                                    cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
@@ -2491,10 +2521,19 @@ class StrataEngine:
                         self._tls.pp = self.progress
                         self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
                         if getattr(self, "_tls", None) is not None:
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                            # (PLAN-s5-maya-new-read: same as the solo path - the engine's own new_read=/read_ms=
+                            #  when the line carries them, the pos - reuse fallback for an engine before them)
+                            new, rms = self._pp_read_fields(f[7:])
                             cb = getattr(self._tls, "on_read", None)   # (engine-total read rate: Service._note_read)
-                            if cb:
-                                cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                            if new is not None:
+                                own = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, own)
+                                if cb:
+                                    cb(new, own, False, False, rms if rms and rms > 0 else None)
+                            else:
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb:
+                                    cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
                     if cancel.is_set():
                         return
                     yield None
