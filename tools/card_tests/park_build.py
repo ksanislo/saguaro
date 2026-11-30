@@ -44,12 +44,12 @@ FALLBACK_CHARS_PER_TOKEN = 2.0   # only when /tokenize cannot answer: measured f
 
 
 def filler(n_chars: int) -> str:
-    """The filler text: the ten words, space-joined, cut to exactly n_chars characters (0 -> "")."""
+    """The filler text: the ten words, space-joined, cut to exactly n_chars characters (0 -> ""); the words keep
+    their separating spaces at the repeats' joints, only the cut itself can end mid-word."""
     if n_chars <= 0:
         return ""
-    line = " ".join(WORDS)
-    rep = n_chars // len(line) + 2
-    return (line * rep)[:n_chars]
+    line = " ".join(WORDS) + " "
+    return (line * (n_chars // len(line) + 2))[:n_chars]
 
 
 def messages(filler_text: str, seed: str, text: str, reply: str = "") -> list[dict]:
@@ -91,7 +91,7 @@ def build(n: int, seed: str, text: str, reply: str, measure) -> tuple[list[dict]
     target = max(0, int(n))
     points: list[tuple[int, int]] = []
     cap: int | None = None
-    best: tuple[int, int, list[dict], int] | None = None      # (fits the cap, -distance to n, msgs, count)
+    best: tuple[tuple[bool, int], list[dict], int] | None = None   # ((fits, score), msgs, count)
     x = int(target * 5)                                       # the old builder's guess: only the first probe
     for _ in range(6):
         msgs = messages(filler(x), seed, text, reply)
@@ -100,8 +100,11 @@ def build(n: int, seed: str, text: str, reply: str, measure) -> tuple[list[dict]
             cap = max(0, int(mml) - MAX_TOKENS - MARGIN)
         points.append((x, count))
         fits = cap is None or count <= cap
-        if best is None or (fits, -abs(count - target)) > (best[0], -abs(best[1] - target)):
-            best = (fits, count, msgs, count)
+        # one that fits the cap always beats one that does not; among those that fit, closest to the asked n;
+        # among those that cannot fit, closest to the cap from above (the smallest body the server will take)
+        score = -abs(count - target) if fits else (cap - count)
+        if best is None or (fits, score) > best[0]:
+            best = ((fits, score), msgs, count)
         if fits and abs(count - target) <= TOL * target:
             return msgs, count
         want = target if cap is None or target <= cap else cap
@@ -111,10 +114,10 @@ def build(n: int, seed: str, text: str, reply: str, measure) -> tuple[list[dict]
         x = x_next
     if best is None:                                          # measure() raised: the caller decides
         return messages(filler(0), seed, text, reply), 0
-    if not best[0]:
-        print(f"park_build: {best[1]} tokens will not fit the cap even with no filler "
+    if not best[0][0]:
+        print(f"park_build: {best[2]} tokens will not fit the cap even with no filler "
               f"(asked {target}): the overhead alone is over it", file=sys.stderr)
-    return best[2], best[1]
+    return best[1], best[2]
 
 
 def measure_with_server(port: int):
@@ -149,7 +152,8 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         x = max(0, int(n * FALLBACK_CHARS_PER_TOKEN))
         msgs, count = messages(filler(x), seed, text, reply), -1
-    json.dump(make_body(msgs), open(f, "w", encoding="utf-8"), ensure_ascii=False)
+    with open(f, "w", encoding="utf-8") as fh:
+        json.dump(make_body(msgs), fh, ensure_ascii=False)
     got = f"{count} tokens" if count >= 0 else f"~{n} tokens (uncounted)"
     print(f"park_build: {f}: asked {n}, built {got} ({len(msgs)} messages)")
     return 0
