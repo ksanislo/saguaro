@@ -683,12 +683,25 @@ private:
     void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
     bool host_epoch_stale() const { return host_epoch_ != 0 && host_epoch_ != host_epoch_now(); }
     void drop_host_graphs();              ///< sync the stream, free every captured graph, re-stamp
+    // P125z2 nit: the set sizes itself from the states the launch actually touches (a fixed array that silently
+    // dropped states past its cap left a rows x states window epoch-checked but NOT gated on the dropped states -
+    // the very silent mistake host_gate.hpp warns about). The vector never drops; enter()/leave() gate every
+    // state. Guard is RAII so an emplace/string throw between the pair cannot leak a reader count.
     struct HostGateSet {
-        const QsaState* sts[256];
-        int n = 0;
-        void add(const QsaState* st) { if (st != nullptr && st->host_gate != nullptr && n < 256) sts[n++] = st; }
-        void enter() const { for (int i = 0; i < n; ++i) strata::core::host_gate_enter(*sts[i]->host_gate); }
-        void leave() const { for (int i = 0; i < n; ++i) strata::core::host_gate_leave(*sts[i]->host_gate); }
+        std::vector<const QsaState*> sts;
+        void add(const QsaState* st) { if (st != nullptr && st->host_gate != nullptr) sts.push_back(st); }
+        void enter() const { for (const QsaState* s : sts) strata::core::host_gate_enter(*s->host_gate); }
+        void leave() const { for (const QsaState* s : sts) strata::core::host_gate_leave(*s->host_gate); }
+        // P125z2 FIX-FIRST 3: enter() runs first, so the caller reads the epoch and launches INSIDE the hold -
+        // no give-back can slip between the stale check and the launch. RAII so a throw between enter and leave
+        // cannot leak a reader count.
+        struct Guard {
+            const HostGateSet* set;
+            explicit Guard(const HostGateSet& s) : set(&s) { set->enter(); }
+            ~Guard() { set->leave(); }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+        };
     };
     HostGateSet host_gates_solo() const;
     HostGateSet host_gates_rows(const int* rows, int S) const;

@@ -446,6 +446,47 @@ uint64_t session_host_epoch(const SessionState& s) {
     return qsa_host_epoch_fold(sts, n);
 }
 
+// P125z2 FIX-FIRST 3: the stale-epoch check only closes the replay race when it runs INSIDE the pools' reader
+// gates (enter -> check -> launch), so a give-back cannot complete between the epoch a replay reads and the
+// graph launches that bake those very host bases. A captured graph with a dead base is refused; a graph whose
+// bases are current is launched while every pool it could read is fenced off - and the give-back's exclusive
+// hold then drains the queued kernels with its device sync before it unregisters anything. The guards are held
+// across the ENQUEUE only, never across a synchronize: the caller leaves them (this guard destructs) before any
+// stream sync in the replay. The fold is read as of entry (under the read hold), so a bump that lands after
+// entry cannot slip past a "current" answer. Re-entrant per thread (host_gate.hpp), so a session replay that
+// nests another guarded enqueue is safe. With the feature OFF every host_gate is null: zero gates entered, the
+// fold is the constant, and every check below is inert exactly as before.
+class SessionHostReadGuards {
+    const QsaState* sts_[256];
+    int n_ = 0;
+    bool entered_[256] = {false};
+
+public:
+    uint64_t epoch = 0;
+    explicit SessionHostReadGuards(const SessionState& s) {
+        if (s.qsa_states != nullptr)
+            for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc && n_ < 256; ++i)
+                if (s.qsa_states[i].host_gate != nullptr) sts_[n_++] = &s.qsa_states[i];
+        for (int i = 0; i < n_; ++i) {   // one enter per DISTINCT pool gate (states can share a pool)
+            bool dup = false;
+            for (int j = 0; j < i; ++j)
+                if (sts_[j]->host_gate == sts_[i]->host_gate) { dup = true; break; }
+            if (!dup) { strata::core::host_gate_enter(*sts_[i]->host_gate); entered_[i] = true; }
+        }
+        epoch = session_host_epoch(s);   // the fold as of entry, under the read hold
+    }
+    ~SessionHostReadGuards() { release(); }
+    /// Leaves every gate entered (idempotent, so the destructor is a no-op after an explicit release). Used by
+    /// the loops that enqueue across several launches and then synchronise once: they release right before that
+    /// final sync so no guard is held across it.
+    void release() {
+        for (int i = n_ - 1; i >= 0; --i)
+            if (entered_[i]) { strata::core::host_gate_leave(*sts_[i]->host_gate); entered_[i] = false; }
+    }
+    SessionHostReadGuards(const SessionHostReadGuards&) = delete;
+    SessionHostReadGuards& operator=(const SessionHostReadGuards&) = delete;
+};
+
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
     if (gr.captured) return true;
@@ -536,7 +577,8 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
-    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+    strata::core::SessionHostReadGuards host_read(s);   // P125z2 FIX-FIRST 3: enter -> check -> launch, gated
+    if (gr.host_epoch != 0 && host_read.epoch != gr.host_epoch) {
         err = "session_replay: the host copies were re-registered since capture";   // P125z2
         return false;
     }
@@ -550,12 +592,13 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
             return false;
         }
     }
-    return true;
+    return true;   // the read guards leave here (the enqueues are done; the caller's sync is outside them)
 }
 
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
-    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+    strata::core::SessionHostReadGuards host_read(s);   // P125z2 FIX-FIRST 3: enter -> check -> launch, gated
+    if (gr.host_epoch != 0 && host_read.epoch != gr.host_epoch) {
         err = "session_replay_full: the host copies were re-registered since capture";   // P125z2
         return false;
     }
@@ -605,14 +648,22 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
         ~Free() { for (auto& e : *v) cudaEventDestroy(e); }
     } frees{&ev};
 
-    for (int64_t l = 0; l < n; ++l) {
-        cudaEventRecord(ev[(size_t) (l * 4 + 0)], cs);
-        if (cudaGraphLaunch(gr.preA[l], cs) != cudaSuccess) { err = "stages: preA"; return false; }
-        cudaEventRecord(ev[(size_t) (l * 4 + 1)], cs);
-        if (cudaGraphLaunch(gr.preB[l], cs) != cudaSuccess) { err = "stages: preB"; return false; }
-        cudaEventRecord(ev[(size_t) (l * 4 + 2)], cs);
-        if (cudaGraphLaunch(gr.posts[l], cs) != cudaSuccess) { err = "stages: post"; return false; }
-        cudaEventRecord(ev[(size_t) (l * 4 + 3)], cs);
+    {   // P125z2 FIX-FIRST 3: the epoch check and the split launches are gated together (enter -> check -> launch);
+        // the guards leave before the sync below, so none is held across it.
+        strata::core::SessionHostReadGuards host_read(s);
+        if (gr.host_epoch != 0 && host_read.epoch != gr.host_epoch) {
+            err = "stages: the host copies were re-registered since capture";   // P125z2
+            return false;
+        }
+        for (int64_t l = 0; l < n; ++l) {
+            cudaEventRecord(ev[(size_t) (l * 4 + 0)], cs);
+            if (cudaGraphLaunch(gr.preA[l], cs) != cudaSuccess) { err = "stages: preA"; return false; }
+            cudaEventRecord(ev[(size_t) (l * 4 + 1)], cs);
+            if (cudaGraphLaunch(gr.preB[l], cs) != cudaSuccess) { err = "stages: preB"; return false; }
+            cudaEventRecord(ev[(size_t) (l * 4 + 2)], cs);
+            if (cudaGraphLaunch(gr.posts[l], cs) != cudaSuccess) { err = "stages: post"; return false; }
+            cudaEventRecord(ev[(size_t) (l * 4 + 3)], cs);
+        }
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "stages: final sync"; return false; }
 
@@ -632,10 +683,8 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
 bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                            SessionGraphs& gr, void* stream, double& ms_mixer, double& ms_ffn, double& ms_post,
                            std::string& err) {
-    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
-        err = "session_replay_stages: the host copies were re-registered since capture";   // P125z2
-        return false;
-    }
+    // P125z2 FIX-FIRST 3: the epoch check moved into session_replay_stages_per_layer, where it runs inside the
+    // pools' reader gates together with the split launches (a check outside the gate still races a give-back).
     std::vector<double> per;
     if (!session_replay_stages_per_layer(g, pos, pos_base, s, gr, stream, per, ms_ffn, ms_post, err)) return false;
     ms_mixer = 0;
@@ -645,10 +694,6 @@ bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base
 
 bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                 SessionGraphs& gr, void* stream, int k, double& ms, std::string& err) {
-    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
-        err = "session_replay_stage_sweep: the host copies were re-registered since capture";   // P125z2
-        return false;
-    }
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_sweep: not captured with the split";
         return false;
@@ -662,17 +707,26 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
         err = "session_replay_stage_sweep: event create";
         return false;
     }
-    cudaEventRecord(a, cs);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const cudaError_t e = cudaGraphLaunch(gr.preP[k - 1][l], cs);
-        if (e != cudaSuccess) {
+    {   // P125z2 FIX-FIRST 3: the check and the sweep's launches run gated; the guards leave before the sync.
+        strata::core::SessionHostReadGuards host_read(s);
+        if (gr.host_epoch != 0 && host_read.epoch != gr.host_epoch) {
             cudaEventDestroy(a);
             cudaEventDestroy(b);
-            err = std::string("session_replay_stage_sweep: launch: ") + cudaGetErrorString(e);
+            err = "session_replay_stage_sweep: the host copies were re-registered since capture";   // P125z2
             return false;
         }
+        cudaEventRecord(a, cs);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const cudaError_t e = cudaGraphLaunch(gr.preP[k - 1][l], cs);
+            if (e != cudaSuccess) {
+                cudaEventDestroy(a);
+                cudaEventDestroy(b);
+                err = std::string("session_replay_stage_sweep: launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        cudaEventRecord(b, cs);
     }
-    cudaEventRecord(b, cs);
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
         cudaEventDestroy(a);
         cudaEventDestroy(b);
@@ -690,10 +744,6 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
 bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                    SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
                                    std::vector<double>& mixer_per_layer, std::string& err) {
-    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
-        err = "session_replay_stage_prefixes: the host copies were re-registered since capture";   // P125z2
-        return false;
-    }
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
         return false;
@@ -725,21 +775,28 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 
     double t[5] = {0, 0, 0, 0, 0};
     mixer_per_layer.assign((size_t) n, 0.0);
-    for (int64_t l = 0; l < n; ++l) {
-        // The residual as this layer receives it, before any prefix has advanced it.
-        cudaMemcpyAsync(saved, s.block.R, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-        for (int k = 1; k <= 5; ++k) {
-            if (k > 1) cudaMemcpyAsync(s.block.R, saved, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-            cudaEventRecord(ev[(size_t) (l * 6 + k - 1)], cs);
-            const cudaGraphExec_t ge = (k == 5) ? gr.execs[l] : gr.preP[k - 1][l];
-            const cudaError_t e = cudaGraphLaunch(ge, cs);
-            if (e != cudaSuccess) {
-                err = std::string("session_replay_stage_prefixes: launch prefix ") + std::to_string(k) + ": " +
-                      cudaGetErrorString(e);
-                return false;
-            }
+    {   // P125z2 FIX-FIRST 3: the check and the prefix launches run gated; the guards leave before the sync.
+        strata::core::SessionHostReadGuards host_read(s);
+        if (gr.host_epoch != 0 && host_read.epoch != gr.host_epoch) {
+            err = "session_replay_stage_prefixes: the host copies were re-registered since capture";   // P125z2
+            return false;
         }
-        cudaEventRecord(ev[(size_t) (l * 6 + 5)], cs);
+        for (int64_t l = 0; l < n; ++l) {
+            // The residual as this layer receives it, before any prefix has advanced it.
+            cudaMemcpyAsync(saved, s.block.R, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+            for (int k = 1; k <= 5; ++k) {
+                if (k > 1) cudaMemcpyAsync(s.block.R, saved, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                cudaEventRecord(ev[(size_t) (l * 6 + k - 1)], cs);
+                const cudaGraphExec_t ge = (k == 5) ? gr.execs[l] : gr.preP[k - 1][l];
+                const cudaError_t e = cudaGraphLaunch(ge, cs);
+                if (e != cudaSuccess) {
+                    err = std::string("session_replay_stage_prefixes: launch prefix ") + std::to_string(k) + ": " +
+                          cudaGetErrorString(e);
+                    return false;
+                }
+            }
+            cudaEventRecord(ev[(size_t) (l * 6 + 5)], cs);
+        }
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "prefixes: final sync"; return false; }
 
@@ -763,9 +820,8 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
     return true;
 }
 
-bool graphs_stale(const SessionState& s, const SessionGraphs& gr) {   // P125z2: the captured graphs' host bases are gone
-    return gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch;
-}
+// (P125z2 nit: the former free `graphs_stale(SessionState&, SessionGraphs&)` was dead - no header declaration,
+// no caller - and every replay entry now makes the gated epoch comparison itself, so it is removed.)
 
 void session_graphs_free(SessionGraphs& gr) {
     if (gr.execs) {
@@ -860,14 +916,21 @@ void SessionLoopScratch::free() {
 
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
-                  float* dump_layers, SessionLoopScratch* scratch) {
-    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
-        err = "session_loop: the host copies were re-registered since capture";   // P125z2
-        return false;
-    }
+                   float* dump_layers, SessionLoopScratch* scratch) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
+    // P125z2 FIX-FIRST 3: enter the pools' reader gates, THEN read the epoch, THEN launch (held across the
+    // per-layer graph launches below, so no give-back can unregister a base between the epoch a layer reads and
+    // the launch that baked it). It is released right before the final sync, so it spans no synchronisation on
+    // the overlap (serving) path - only the `!overlap` comparison arm's per-layer sync, which is a benchmark
+    // arm and cannot deadlock (the queued work completes while the exclusive holder waits to drain us).
+    strata::core::SessionHostReadGuards host_read(s);
+    if (gr.host_epoch != 0 && host_read.epoch != gr.host_epoch) {
+        err = "session_loop: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
+
 
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t k = s.k;
@@ -1071,6 +1134,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         // exists to show what the pipeline is worth, and hiding its cost here would defeat the comparison.
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
+    host_read.release();   // P125z2 FIX-FIRST 3: every launch is queued; drop the read hold before the sync.
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
     return true;
 }
@@ -1200,18 +1264,24 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
-    if (tg.host_epoch != 0 && session_host_epoch(s) != tg.host_epoch) {
-        err = "session_run_token: the host copies were re-registered since capture";   // P125z2
-        return false;
-    }
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;
-    stage_token(g, pos, pos_base, s);
-    doorbell_reset(*s.db);
-    const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
-    if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
+    {   // P125z2 FIX-FIRST 3: enter -> check -> launch, gated. The read hold drops as soon as the whole token
+        // graph is ENQUEUED (it is one launch): a give-back that then takes it exclusive drains the queued
+        // kernels with its device sync before it unregisters, and the host drives the doorbell below (which
+        // completes that queued graph) WITHOUT the gate, so a give-back never waits on the host and vice versa.
+        strata::core::SessionHostReadGuards host_read(s);
+        if (tg.host_epoch != 0 && host_read.epoch != tg.host_epoch) {
+            err = "session_run_token: the host copies were re-registered since capture";   // P125z2
+            return false;
+        }
+        stage_token(g, pos, pos_base, s);
+        doorbell_reset(*s.db);
+        const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
+        if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
+    }
     (void) cudaStreamQuery(cs);                     // one flush, so WDDM submits the graph now
     static const int flush_us = [] {
         const char* e = std::getenv("SAGUARO_TG_FLUSH_US");
