@@ -584,6 +584,10 @@ class Attach(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.query_one("#dash-gpus").display)
                 self.assertIn("Tesla T4", text(app.query_one("#dash-gpus").content))
                 self.assertIn("http://127.0.0.1:", app.query_one("#dash-card").plain)   # (the URL stays on it)
+                # (the card names the model as the web Monitor's header does - model_name_pretty, the quant as the
+                # server named it, and the context in the web's words: 1M, not 1024K)
+                self.assertIn("Model: Qwen3.8 Flash Next · UD-Q4_K_XL · 1M context",
+                              app.query_one("#dash-card").plain)
                 await pilot.press("q")
         finally:
             httpd.shutdown()

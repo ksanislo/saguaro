@@ -876,7 +876,7 @@ class MonitorApp(App):
         self.base, self.key = base.rstrip("/"), key
         self.interval = max(0.2, interval)
         self.serving = {"state": "Loading the model", "since": time.monotonic(), "speed": None, "model": "",
-                        "label": None, "quant": None, "context": None, "dashboard": self.base + "/",
+                        "name": None, "quant": None, "context": None, "dashboard": self.base + "/",
                         "api": self.base + "/v1"}
 
     def get_css_variables(self) -> dict[str, str]:
@@ -907,8 +907,9 @@ class MonitorApp(App):
         if m is not None:
             eng = m.get("engine") or {}
             last = (m.get("requests") or [None])[0]
-            s.update(model=eng.get("model") or s["model"], quant=eng.get("model_quant") or s.get("quant"),
-                     label=eng.get("model_quant") or s.get("label"), context=eng.get("max_context") or s.get("context"),
+            s.update(model=eng.get("model") or s["model"], name=eng.get("model_name_pretty") or s.get("name"),
+                     quant=eng.get("model_quant") or s.get("quant"),
+                     context=eng.get("max_context") or s.get("context"),
                      state="ready", speed=(f"{last['output_tokens']} tokens at {last['decode_tok_s']} tok/s"
                                            if last and last.get("output_tokens") and last.get("decode_tok_s")
                                            else s["speed"]))
