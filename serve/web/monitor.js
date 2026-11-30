@@ -36,8 +36,9 @@ const PRIO = {high: ["high", "H", "high priority: it steps longer answers aside 
               normal: ["normal", "N", "normal priority"],
               low: ["low", "L", "low priority: it waits its turn behind the others"]};
 export const priorityTag = (p) => PRIO[p] || null;
-const PrioBadge = ({p}) => { const x = priorityTag(p);
-  return x ? html`<span class=${`prio prio--${x[0]}`} title=${x[2]}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
+const PrioBadge = ({p, via}) => { const x = priorityTag(p);   // (via: the request's key, by its NAME - never the key)
+  const tip = x ? (via ? `${x[2]} · via key "${via}"` : x[2]) : null;
+  return x ? html`<span class=${`prio prio--${x[0]}`} title=${tip}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
 // the Conversations row's control (task f1, ADDENDUM 4): the badge, and on hover/focus/tap the H / N / L
 // choices beside it - setting one POSTs the conversation's own priority, which beats what the conversation's
 // requests ask for, sticks while it is in a slot or parked (the dot says "set here"), and an answer running
@@ -288,6 +289,7 @@ function Now({m}) {
     // the tags a fixed row has no column for (until the priority/flags columns come): what they said, in the tooltip
     const tip = [`${who}${words ? ` ${words}` : ""}`,
                  c.priority && c.priority !== "normal" ? `${c.priority} priority` : null,
+                 c.key ? `key "${c.key}"` : null,
                  turboBadge(c.turbo) ? `Turbo ${turboBadge(c.turbo)}` : null].filter(Boolean).join(" · ");
     return html`<div class="nrow">
       <${StateBadge} tone=${tone} text=${text} title=${btitle}/>
@@ -985,7 +987,7 @@ function Requests({m}) {
         const pre = r.prefill_tok_s != null ? r.prefill_tok_s
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
         return html`<tr key=${`${r.time}-${r.api || ""}-${r.output_tokens}`}>
-          <td><${PrioBadge} p=${r.priority}/></td>
+          <td><${PrioBadge} p=${r.priority} via=${r.key}/></td>
           <td class="l">${t}</td>
           <td class="l">${r.finish === "stop" ? html`<span class="dot d-ok"></span>${text}`
             : r.finish == null ? html`<span class="dot d-muted"></span>${text}`

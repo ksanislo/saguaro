@@ -18,6 +18,13 @@ Back to the [README](../README.md).
   streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
   (`"return_progress": true`). A web page served from another address can call it too once you allow its address
   (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)).
+- **Priority:** an API request can ask to run ahead of, or behind, the others - `"priority": "high" | "normal" |
+  "low"` or the `X-Saguaro-Priority` header - so a person's question steps an agent's long answer aside at its next
+  token and continues from exactly where it stopped. An `api_key` entry can also be an object that gives a key its
+  own default level and a ceiling it cannot pass - `{"key": "...", "priority": "low", "max_priority": "low", "name":
+  "agents"}` - so you hand an agent a low, capped key while your own key stays normal. The Monitor shows each
+  request's level and, where its key has one, the key's name (never the key itself). Details:
+  [SETTINGS.md](SETTINGS.md).
 - **Responses API:** `/v1/responses` supports text/image conversations, streaming, function tool calls,
   schema-validated output, background tasks with cancellation/replay, and optional shared in-memory history
   (`store:true`, `previous_response_id`). Responses are not stored by default. Options and limits:

@@ -2444,6 +2444,181 @@ class RequestBodies(unittest.TestCase):
     def test_the_listen_backlog(self):
         self.assertGreaterEqual(self.httpd.request_queue_size, 256)
 
+
+class KeyPriority(unittest.TestCase):
+    """1.2.5 (S9): a per-API-key priority.  An "api_key" entry may be an object that gives that key a default queue
+    priority, a ceiling ("max_priority") its requests cannot pass, and a name the logs and the Monitor call it (never
+    the key).  A plain string key - "k1", "k1,k2", or one in a list - keeps meaning no priority, no ceiling and no
+    name, exactly as before.  The level a request runs at comes from: body "priority" > the X-Saguaro-Priority header
+    > the key's default > the config's default > normal; then the key's max_priority caps whatever that came to."""
+
+    def _svc(self):
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
+                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def test_key_objects_parsed(self):
+        from serve.server import key_entries, PRIORITY_HIGH, PRIORITY_LOW
+        e = key_entries([{"key": "ag", "priority": "low", "max_priority": "low", "name": "agents"},
+                         {"key": "dev", "priority": "high", "name": "me"}])
+        self.assertEqual(e[0], {"key": "ag", "priority": PRIORITY_LOW, "max_priority": PRIORITY_LOW, "name": "agents"})
+        self.assertEqual(e[1], {"key": "dev", "priority": PRIORITY_HIGH, "max_priority": None, "name": "me"})
+        one = key_entries([{"key": "x", "name": "solo"}])[0]        # only a name: no priority, no ceiling
+        self.assertEqual((one["priority"], one["max_priority"], one["name"]), (None, None, "solo"))
+        self.assertEqual(key_entries([{"key": "cap", "max_priority": "low"}])[0]["max_priority"], PRIORITY_LOW)
+        self.assertEqual(key_entries(None), [])                     # no key at all: no entries
+
+    def test_strings_keep_working_unchanged(self):
+        from serve.server import key_entries, key_list
+        self.assertEqual(key_list("k1, k2"), ["k1", "k2"])          # llama.cpp's comma form
+        self.assertEqual(key_list(["a,b"]), ["a,b"])                # a list in the config: a key with a comma in it
+        self.assertEqual(key_list(""), [])
+        self.assertEqual(key_entries("k1,k2"),                      # a plain key: no priority, no ceiling, no name
+                         [{"key": "k1", "priority": None, "max_priority": None, "name": None},
+                          {"key": "k2", "priority": None, "max_priority": None, "name": None}])
+        # an object entry contributes just its key to the plain key list
+        self.assertEqual(key_list([{"key": "ag", "priority": "low", "name": "agents"}, "plain"]), ["ag", "plain"])
+
+    def test_a_bad_priority_is_a_clear_startup_error(self):
+        from serve.server import key_entries
+        for bad in ("urgent", "background", "idle", 5, True, {"p": 1}):    # any value that is not the three names
+            with self.assertRaises(ValueError, msg=repr(bad)) as cm:
+                key_entries([{"key": "agents", "priority": bad}])
+            self.assertIn("agents", str(cm.exception))                      # names the key ...
+            self.assertIn('priority: "high", "normal" or "low"', str(cm.exception))   # ... and the allowed names
+        with self.assertRaises(ValueError) as cm:                           # max_priority is checked the same way
+            key_entries([{"key": "agents", "max_priority": "urgent"}])
+        self.assertIn("agents", str(cm.exception))
+
+    def test_each_step_of_the_order(self):
+        from serve.server import PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL
+        svc = self._svc()
+        req = {"messages": [], "priority": "normal", "_priority_header": "low", "_key_priority": PRIORITY_HIGH}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_NORMAL)         # the body wins the header
+        req = {"messages": [], "_priority_header": "high", "_key_priority": PRIORITY_LOW}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)           # the header wins the key's default
+        req = {"messages": [], "_key_priority": PRIORITY_LOW}       # the key's default ...
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        svc.priority_default = PRIORITY_HIGH                        # ... beats the config's default ...
+        req = {"messages": [], "_key_priority": PRIORITY_LOW}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        req = {"messages": []}                                      # ... which beats normal when the key has none
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)
+        svc.priority_default = None
+        req = {"messages": []}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_NORMAL)         # nothing said anywhere: normal
+
+    def test_the_ceiling_caps_a_body_high_and_logs_once_per_key(self):
+        import contextlib
+        from serve.server import PRIORITY_HIGH, PRIORITY_LOW
+        svc = self._svc()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+            svc.check_request(req)
+            self.assertEqual(req["_priority"], PRIORITY_LOW)        # a body "high" is held to the key's ceiling
+            req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+            svc.check_request(req)                                  # again on the same key: still low ...
+            self.assertEqual(req["_priority"], PRIORITY_LOW)
+        log = out.getvalue()
+        self.assertIn("key 'agents': priority high asked, low allowed", log)   # named by the key's name
+        self.assertEqual(log.count("priority high asked"), 1)       # ... but the line is written once per key
+        req = {"messages": [], "priority": "low", "_key_max_priority": PRIORITY_HIGH}
+        svc.check_request(req)                                      # a ceiling never lifts a lower ask
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        # a key with no name is logged by a short hash of it, never the key itself
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            svc.check_request({"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW,
+                               "_key_label": "a1b2c3"})
+        self.assertIn("key 'a1b2c3': priority high asked, low allowed", out2.getvalue())
+
+
+class KeyPriorityHTTP(unittest.TestCase):
+    """The same through the real handler: the key that authenticated a request gives it its default priority, its
+    ceiling caps a body "high", and the Monitor's request line shows the key's NAME - never the key itself."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.svc = Service(RecordingEngine(cls.tok, "</think>\n\nhello", max_context=CTX), cls.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, body, headers=None):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def last_row(self):
+        hist = list(self.svc.history)
+        return hist[-1] if hist else None
+
+    def test_the_key_default_runs_the_request_and_its_name_is_in_the_request_line(self):
+        self.svc.api_key = [{"key": "secret-ag-key", "priority": "low", "name": "agents"}]
+        try:
+            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                             {"Authorization": "Bearer secret-ag-key"})
+            self.assertEqual(s, 200)
+            row = self.last_row()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["key"], "agents")                  # the Monitor shows the key's name ...
+            self.assertEqual(row["priority"], "low")                # ... and the key's default level
+            self.assertNotIn("secret-ag-key", json.dumps(row))      # ... and never the key itself
+            reqs = json.dumps(self.svc.metrics()["requests"])
+            self.assertIn("agents", reqs)
+            self.assertNotIn("secret-ag-key", reqs)
+        finally:
+            self.svc.api_key = ""
+
+    def test_the_ceiling_caps_a_body_high_through_the_handler(self):
+        import contextlib
+        self.svc.api_key = [{"key": "capkey", "max_priority": "low", "name": "agents"}]
+        self.svc._cap_said = set()                                  # (this server ran other tests: a fresh slate)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):                   # the once-per-key cap line is the server's print
+                s, _ = self.post({"model": "m", "stream": False, "priority": "high",
+                                  "messages": [{"role": "user", "content": "hi"}]},
+                                 {"Authorization": "Bearer capkey"})
+            self.assertEqual(s, 200)
+            self.assertEqual(self.last_row()["priority"], "low")    # the body's "high" held to the ceiling
+            self.assertIn("key 'agents': priority high asked, low allowed", out.getvalue())
+        finally:
+            self.svc.api_key = ""
+
+    def test_a_plain_key_request_is_unaffected(self):
+        self.svc.api_key = "plainkey"
+        try:
+            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                             {"Authorization": "Bearer plainkey"})
+            self.assertEqual(s, 200)
+            row = self.last_row()
+            self.assertIsNone(row["key"])                           # a string key names nothing
+            self.assertEqual(row["priority"], "normal")             # and asks for no level
+            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                             {"Authorization": "Bearer wrong"})
+            self.assertEqual(s, 401)                                # a wrong key still refused
+        finally:
+            self.svc.api_key = ""
+
+
 class TestCarryEmbeddings(unittest.TestCase):
     def test_the_job_thread_sees_the_request_threads_image_file(self):
         local = threading.local()
