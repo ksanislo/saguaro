@@ -21,7 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.5 (unreleased - draft)
 
-Based on Project Maya v1.1.78. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
+Based on Project Maya v1.1.84. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
 the one item marked as such.
 
 **Reliability (Qwen3.8-Flash-Next)**
@@ -43,6 +43,11 @@ the one item marked as such.
 - **A fatal crash prints its stack to the engine's log on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash,
   Hy4-Flash and Inkling 2 Mini too:** the stack print 1.2.4 shipped on Qwen3.8 is shared now, installed before the
   model loads, so a crash can be found from the log instead of only from the fact that the engine died.
+- **Three upstream fixes taken in (#1335, #1256, #1371):** GLM-5.3-Flash no longer restores a cancelled short prompt
+  from another conversation as its own start (on servers where cancelled reads are common, clear the GLM slot folder
+  after the update - a slot written by an affected build can still hold the leaked state); saguaro-hy4 `--tp` no
+  longer hangs at its first use or restart; and a two-card pair without peer access times both link paths at the load
+  and takes the shorter (upstream: decode 5-8% faster on an asymmetric pair).
 
 **Request priority**
 - **Qwen3.8 prompt reads step aside at the next layer:** a read a normal request catches mid-chunk finishes the layer
@@ -55,6 +60,19 @@ the one item marked as such.
   Inkling 2 Mini says it only where its keep really stands. The server follows the word instead of guessing by
   engine: Inkling 2 Mini low reads now pause mid-read and resume without re-reading where the engine keeps, and
   where it does not (keep off, KV streaming or Q4, `--parallel`) the server no longer assumes it.
+- **A stopped Qwen3.8 batch read keeps what it read:** a batch-slot prompt read cut by priority keeps its read part -
+  the engine says `slot_keepread=1` and `BRA <slot> 0 cancel kept=<n>` - and the next request of the same prompt goes
+  on from there instead of reading again; the server cuts a QFN batch read for preemption only on an engine that says
+  the word (a card run: a follow-up beside a decoding answer reused 6638 of 6659 tokens).
+- **Hy4-Flash answers step aside mid-answer:** a low-priority request pauses a Hy4-Flash answer at its next decode
+  check and its prompt read at the next chunk gate, keeping the state - READY now says `stop pause keepread` - and
+  the conversation goes on from the token it reached.
+
+**Faster follow-ups**
+- **A Qwen3.8 follow-up beside a decoding conversation reuses an idle slot's start:** a follow-up admitted to a fresh
+  batch slot while another slot of the same conversation sits idle copies that slot's cached tokens instead of
+  reading the prompt again - `210 prompt tokens (191 reused) read in 3 ms ... reused from idle slot 0`, where the same
+  follow-up read all 210 again in 138 ms before.
 
 **Small machines (16 GB cards, 96 GB or less of RAM)**
 - **The expert RAM tier gives way before a conversation is dropped** (automatic; fixes 1.2.4's known issue): under
@@ -87,6 +105,44 @@ the one item marked as such.
 - The Monitor's "What fills the GPU" counts the window's real parts on Metal: the `act` residual on a 32 GB Mac is
   ~2.5 GB, not the whole 5.7 GB it showed before.
 
+**Pascal (Qwen3.8-Flash-Next)**
+- **The bit-exact speed switches have Pascal twins, all off by default:** `SAGUARO_ATTN_V3` (the INT8 decode
+  attention), `SAGUARO_ARGMAX_ROWS_SM61` and `SAGUARO_SM61_Q8ROWS1` now take effect on sm_61 cards (the Tesla P40)
+  with the same tokens either way, and sm_61 gets its own defaults table - empty until a P40 sweep measures it
+  (`SAGUARO_SM61_DEFAULTS=0` turns it off). A Pascal card runs exactly the code it ran before until a measurement
+  says otherwise.
+
+**Hy4-Flash**
+- **The K/V grows with what a conversation writes** (CUDA): the streamed host rows pin in 32K-position steps (the
+  whole context is address space only, GLM's granule arena) and the VRAM rows live in a reservation that doubles as
+  cells are written - the load pins 0 MiB of host rows instead of the whole context's, and the INFO line says the
+  ceiling a conversation can reach. `HY4_KV_HOST_ELASTIC=0` / `HY4_KV_VRAM_ELASTIC=0` keep the old whole-context pin.
+- **Its native 1M context is offered:** the setup menu and the Models page slider reach 1048576, and the fit, the
+  plan and the streaming RAM gate charge one elastic step (32K) instead of the whole context - 131072 and 1M need the
+  same bytes at the load and place the same experts; picks past 131072 are marked "not tested yet" until card runs
+  say otherwise.
+- **Conversations show their cache size:** the engine's INFO line gained `kv_bytes_token` (the rows the streaming pin
+  ceiling and the spill regions count, every tensor-parallel copy and the drafter's block included), so serve's
+  Right-now rows, the conversation table and the Context panel size a Hy4 conversation's cache instead of showing
+  nothing.
+
+**DeepSeek-V4.1-Flash**
+- **The caches grow with the conversation, by default** (where a card can lend them: CUDA virtual memory, one-GPU
+  GGUF MXFP4 layers): compressed KV and index keys are backed a granule at a time out of a 256 MiB pool a card
+  instead of being sized for the ceiling at the load - memory at the load no longer depends on `--max-context` - and
+  in a single-conversation run the pool grows between answer rounds too (an answer the pool can no longer grow ends
+  at its length, and the stop says so). `DS4_ELASTIC_CONV=0` is the old whole-cache allocation.
+- **A displaced conversation is kept by default:** `SAGUARO_DS4_SLOT_KEEP` was opt-in; now every serve run sets a
+  conversation aside when another takes the model and brings it back without reading its prompt again, and the setup
+  names `<model>/var/slots` for it (an explicit `0` turns it off).
+
+**MiniMax-M3.1-Flash**
+- **Elastic by default:** the index keys start at 32768 positions and take more as a conversation grows (where it
+  fits: the virtual-memory API, no `SAGUARO_MM3_IC_STREAM`, no `--tp`), and the streamed host K/V is pinned in steps
+  as conversations reach it - one 32768-position step, doubling, whole steps back at a trim - so a
+  `--max-context 1048576` costs a short chat nothing. `SAGUARO_MM3_ELASTIC=0` / `SAGUARO_MM3_KV_HOST_ELASTIC=0` keep
+  the old whole-context carve.
+
 **Inkling 2 Mini**
 - **A big ceiling no longer costs every expert:** where the full-attention cache for a 256K ceiling would crowd
   every expert out of VRAM (one card, resident path), the cache is laid out for a start step (32K,
@@ -109,6 +165,20 @@ the one item marked as such.
   files - `--resident-budget-gib 11` over an 83.6 GB IQ3_S set says 11 GiB in RAM and the rest on the SSD instead
   of "no SSD tier by design".
 - `"open_browser": false` in a config (or `SAGUARO_NO_BROWSER=1`) keeps the browser from opening on start.
+- **`./saguaro.sh top` - the Monitor in your terminal:** the dashboard's Monitor figures - the speeds with their
+  history graphs, what is running right now, the conversations, the GPUs, the experts tiers, the context - refreshed
+  once a second from the server's own `/health` and `/metrics`, so it never wakes an unloaded model; truecolor / 256 /
+  16 / no-colour ladders, braille, block or ASCII graphs, a VT100 mode for plain terminals, keys for the sections, and
+  `--once` / `--plain` frames for scripts and logs (`saguaro.py --top` and the Windows launcher route to it too; on a
+  llama-swap host point it at the engine's own port).
+- **top's Context row keeps its columns when nothing is parked:** the parked slot reads a clean fixed-width
+  `0 parked` instead of `- parked ×-`.
+
+**Upstream (Project Maya v1.1.79 - v1.1.84)**
+- **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers
+  (Hy4-Flash decodes about 9% faster on NVIDIA), the Ling-3.2-air engine's files arrive (not yet a model you can pick: its setup and Models-page
+  wiring is 1.2.6), GLM's `--prefill auto` retries against the measured expert pool, and a `--tp` pair of identical
+  GPUs pairs even when the boot card reports a few MiB less.
 
 **Docs**
 - The README is a short front page (448 -> 242 lines): the speed tables, the long usage and troubleshooting walks,
