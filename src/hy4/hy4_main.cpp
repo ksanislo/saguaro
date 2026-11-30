@@ -947,10 +947,14 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
           const std::string& pack = "") {
     for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
     const auto& st0 = m.stats();
+    // (parity audit a1's Hy4 gap: kv_bytes_token, the latent cache's bytes of one position over the layers and the
+    //  tensor-parallel copies - the engine's own layout (Impl::kv_bytes_token), --kv q8 vs F16 honoured; DS4 and
+    //  MiniMax print it, and serve sizes each conversation's cache from it: the "Right now" rows, the conversation
+    //  table, the Context panel)
     std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
-                "vram_slots=%d expert_slots=%d\n",
+                "vram_slots=%d expert_slots=%d kv_bytes_token=%lld\n",
                 (long long) m.max_ctx(), st0.vram_gb, m.has_mtp() && n_draft > 0 ? 1 : 0, st0.experts_all,
-                st0.experts_vram, st0.experts_vram);
+                st0.experts_vram, st0.experts_vram, (long long) m.kv_bytes_token());
     for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());   // (the web app's map of the GPUs)
     if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
     if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());   // (--room-report)

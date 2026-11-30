@@ -105,5 +105,16 @@ inline uint64_t vram_backed(uint64_t backed, uint64_t need, uint64_t cap, uint64
 // The bytes a grow must map now: the part of `to_back` that is not backed yet ([backed, to_back) of the region).
 inline uint64_t vram_map_bytes(uint64_t backed, uint64_t to_back) { return to_back > backed ? to_back - backed : 0; }
 
+// The latent cache's bytes of ONE position, the whole model's (S4: the INFO line's kv_bytes_token, what serve
+// sizes every conversation's cache with - context x this: the "Right now" rows, the conversation table, the
+// Context panel).  `row_bytes` is the layout's own row - hy4_model.cu's kv_rb, the 8-bit or F16 row --kv picked,
+// the geometry not recomputed here.  `layers` counts the layers whose rows a position adds (the trunk's indexed
+// layers: the sliding rings hold a window, not a row a position), `copies` the members holding a copy of those
+// rows when --tp splits the model (hy4_tp.hpp: every member keeps a copy of the caches), and `drafter` adds the
+// MTP block's rows once - it stands on the head's GPU alone, whatever --tp does.
+inline uint64_t kv_bytes_token(uint64_t row_bytes, uint64_t layers, uint64_t copies, bool drafter) {
+    return row_bytes * (layers * (copies > 0 ? copies : 1) + (drafter ? 1 : 0));
+}
+
 }  // namespace el
 }  // namespace hy4

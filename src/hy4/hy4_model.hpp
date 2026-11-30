@@ -176,6 +176,10 @@ public:
     int chunk() const;
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
+    /// the latent cache's bytes of one position over the whole model (the INFO line's kv_bytes_token: the layers'
+    /// rows at the --kv format, every tensor-parallel member's copy, the loaded drafter's block once) - what
+    /// serve sizes each conversation's cache with
+    size_t kv_bytes_token() const;
     int eos() const;
     const Stats& stats() const;
     /// a prompt's experts streamed to each GPU since the last call (MB, the passes' and the bounce fills' seconds); ""
