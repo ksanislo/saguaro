@@ -3,9 +3,16 @@ priority, the plain order for equals), a lower-priority answer or prompt read gi
 higher-priority request and continuing from exactly where it was, the request's fields (the body's "priority",
 the X-Saguaro-Priority header, the config's default, a bad value a 400) and the /metrics fields - against
 scripted engines that continue an answer or a half-read prompt from wherever the prompt says it got to, as the
-real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620; a
-batch slot drops a cancelled read, so a batch read is never cut) - and GLM pauses by its PAUSE. saguaro-hy4 keeps a
-stopped read solo too (hy4_main.cpp:1096-1099, :1110-1114; P124i: the driver reports keeps_stopped_read for its INFO
+real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620) and,
+under --batch, by ONE mechanism per leg: an old-school admission's read pauses between two LAYERS of its chunk and
+is kept with the conversation, rows included (P125j/P125m, the INFO batch word layer_pause=1 -> pauses_batch_read),
+and a slot-admit machine's read keeps its part in its slot (G10, audit A1 "QFN: S": "a read that failed keeps none"
+is gone, BRA 0 cancel carries kept=<n>, the INFO word slot_keepread=1 -> keeps_stopped_batch_read); a batch engine
+saying neither word drops a stopped read, so its batch reads are never cut - and GLM pauses by its PAUSE.
+saguaro-hy4 keeps a stopped read solo too and says so, and pauses by its PAUSE as well (hy4_main.cpp:1119-1122,
+:1133-1141; its READY says `stop pause keepread`, G5 closing the audit's Hy4 "PAUSE wire" gap: the answer or read
+stops at its next step with the state kept, the same keep its STOP always gave; P124i: the driver reports
+keeps_stopped_read for its INFO
 engine_kind=hy4, and a LOW read steps aside for a waiting NORMAL one as well; saguaro-mm3 the same by its INFO line,
 P124j - and from P124u any line engine can claim it itself: READY carrying `keepread`, what saguaro-ds4 says when it
 keeps a stopped read live, keeps the read at the point it stored); P125l gives it to saguaro-ik2 SOLO by its INFO engine_kind=ik2 line - its
@@ -91,8 +98,8 @@ class ReadEngine(ResumingEngine):
     """The prompt is read first, in chunks: one None heartbeat (a PP line) per chunk, with this request's read
     progress in `_tls.own_pp` like the drivers report it.  A consumer that goes away mid-read leaves the engine
     holding what it read: the conversation stays live at that token and the next call reads on from there - QFN's
-    stopped-read behaviour (#1620, the SOLO path: a batch slot drops a cancelled read - "a read that failed keeps
-    none" - so the server must not cut one, see the batch test below).  Chunks are counted per base: a read that
+    stopped-read behaviour (#1620; since G10 a batch slot keeps its part too - BRA 0 cancel kept=<n> - but only
+    engines saying so are cut, see the batch tests below).  Chunks are counted per base: a read that
     CONTINUED, not one re-read from 0, finishes its base in exactly CHUNKS of them."""
     keeps_stopped_read = True
     CHUNKS = 6
@@ -198,13 +205,36 @@ class Ds4Read(UnreportingRead):
 
 
 class Hy4Read(ReadEngine):
-    """saguaro-hy4 as the line driver sets it up: SOLO (its READY says stop only - no PAUSE, never a multi=), with
-    keeps_stopped_read - serve/server.py gives it to the engine when its INFO line says engine_kind=hy4, for its
-    read keeping every chunk in the conversation (hy4_main.cpp:1086; the cancel path :1106-1110 clears nothing)."""
+    """saguaro-hy4 as the line driver sets it up now (G5): SOLO (never a multi=), READY `stop pause keepread` -
+    keeps_stopped_read AND can_pause, both from its words.  A PAUSE lands between the read's chunks
+    (hy4_main.cpp:1119-1122) or at the decode's next check (:1191-1193), the DONE says cancel (:1133-1141) and the
+    conversation stays live at the token reached - the cancel paths clear nothing - so the next call reads on from
+    there, exactly as its STOP always did."""
     keeps_stopped_read = True
-    can_pause = False
+    can_pause = True
     multi = 0
     info = {"engine_kind": "hy4"}
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.paused, self.pauses, self.resumed_from = False, 0, []
+
+    def pause(self, keep=False):
+        self.paused = True
+        self.pauses += 1
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.paused = False
+        with self.lock:
+            base = next((b for b in self.bases if ids[:len(b)] == b), None)
+            if base is not None and self.read_pos.get(id(base), 0) > 0:
+                self.resumed_from.append(self.read_pos[id(base)])   # (this call continues a cut read)
+        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+            if self.paused and (t is None or isinstance(t, int)):
+                self.last = {"finish": "cancel", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+                return
+            yield t
+        self.last = {"finish": "stop", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
 
 
 class Ik2Read(ReadEngine):
@@ -290,8 +320,8 @@ class QfnBatchRead(ReadEngine):
     cancel and names the layer (paused_layer/paused_chunk/paused_at), the paused chunk counts as read (the keep:
     live = lp_pos + lp_tokens, its lower layers read it), and the next call of the same prompt goes on at the end
     of that chunk (the rows resume INSIDE it - invisible to the driver, which sees only the reuse figure). The
-    driver's fact from the engine's INFO batch line (`layer_pause=1`, generate.cpp: the server may cut batch
-    reads only with it): pauses_batch_read."""
+    driver's fact from the engine's INFO batch line (`layer_pause=1`, generate.cpp: the server may cut such a
+    batch read only with it, or with G10's slot_keepread=1 on the slot-admit leg): pauses_batch_read."""
     batch = 1
     multi = 0
     can_pause = False
@@ -890,8 +920,10 @@ class ReadsPreempt(Env):
         self.assertIn("priority: the low prompt read continued", log)     # ... with the engine's reused figure
 
     def test_a_hy4_solo_read_is_cut_for_a_normal_request_and_resumed(self):
-        # P124i: a solo engine reporting keeps_stopped_read (the hy4 driver's: INFO engine_kind=hy4) - a low
-        # read steps aside for a waiting NORMAL one (not only a high), and continues at the chunk it kept
+        # P124i + G5: a solo engine reporting keeps_stopped_read AND can_pause (its READY words `stop pause keepread`)
+        # - a low read steps aside for a waiting NORMAL one (not only a high), the driver sends PAUSE (not a bare
+        # STOP), the read stops at its next chunk boundary with the conversation kept there, and the resume continues
+        # from exactly that chunk - the engine's own reused figure says so
         engine = Hy4Read(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
         out, log = self.race_read(engine, second=PRIORITY_NORMAL)
         self.assertEqual(out["short one"][0], SHORT)
@@ -902,9 +934,13 @@ class ReadsPreempt(Env):
         long_calls = [c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]
         self.assertEqual(len(long_calls), 2)
         self.assertEqual(long_calls[1][0], long_calls[0][0])       # the same prompt: nothing written yet
+        self.assertEqual(engine.pauses, 1)                         # the cut went over the PAUSE wire, not a STOP
+        self.assertEqual(len(engine.resumed_from), 1)              # the resume started where the read stopped ...
+        total = len(engine.bases[0])
+        self.assertTrue(0 < engine.resumed_from[0] < total)        # ... at the boundary, not from 0
         self.assertIn("priority: a low prompt read paused", log)
         self.assertIn("prompt tokens for a normal-priority request", log)
-        self.assertIn("priority: the low prompt read continue", log)   # (continued: N reused, or continues - P124b)
+        self.assertIn(f"prompt read continued: {engine.resumed_from[0]:,} of {total:,} tokens reused", log)
 
     def test_an_ik2_solo_read_steps_aside_for_a_normal_and_continues_at_the_cut(self):
         # P125l (fixed, the lost_read.sh finding): a LOW read stops at the next chunk boundary (never inside a
@@ -1142,20 +1178,46 @@ class ReadsPreempt(Env):
         self.assertNotIn("prompt read paused", log)
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
-    def test_a_batch_read_runs_to_its_end_even_for_a_high_request(self):
+    def test_a_batch_read_is_cut_and_continues_from_where_it_kept(self):
+        # G10 (audit A1 "QFN: S"): "a read that failed keeps none" is gone - a batch read a BSTOP stops keeps
+        # its part in its slot (BRA 0 cancel kept=<n>, keep_stopped_read in generate.cpp), the driver books the
+        # slot with it and the same prompt's next BGEN continues the read there - so the read preemption now
+        # cuts a QFN batch read as well (keeps_stopped_batch_read, from the engine's INFO slot_keepread=1)
         engine = ReadEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
-        engine.batch = 4                                # the batch engine: its slots DROP a stopped read
-        out, log = self.race_read(engine)               # (BRA 0 cancel keeps none of it) - so it is not cut,
-        self.assertEqual(out["long one"][0], LONG)      #  it runs to its end and the high one goes after
+        engine.batch = 4                                # the batch engine, G10: its slots KEEP a stopped read
+        engine.keeps_stopped_batch_read = True
+        out, log = self.race_read(engine)
         self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)   # every prompt chunk read
+        #                                                    # exactly once: the kept part was not read again
+        long_calls = [c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]
+        self.assertEqual(len(long_calls), 2)
+        self.assertEqual(long_calls[1][0], long_calls[0][0])          # the same prompt: nothing written yet
+        self.assertIn("priority: a low prompt read paused", log)
+        self.assertIn("prompt tokens for a high-priority request", log)
+        self.assertIn("priority: the low prompt read continued", log)     # ... with the engine's reused figure
+
+    def test_a_batch_read_on_an_engine_without_the_word_runs_to_its_end(self):
+        engine = ReadEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        engine.batch = 4                                # a batch engine BEFORE G10 (no slot_keepread=1): its
+        out, log = self.race_read(engine)               #  slots still drop a stopped read (BRA 0 keeps none) -
+        self.assertEqual(out["long one"][0], LONG)      #  so it is not cut, it runs to its end and the high
+        self.assertEqual(out["short one"][0], SHORT)    #  one goes after
         self.assertNotIn("prompt read paused", log)
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
     def test_the_qfn_engine_reports_where_the_property_comes_from(self):
         from serve.server import _qfn_engine_class     # the property: SOLO, a stopped request keeps its
         cls = _qfn_engine_class()                      # conversation live at the token it reached - generate.cpp
-        self.assertTrue(cls.keeps_stopped_read)        # #1620 (the GEN path) - a batch slot drops a cancelled
-        self.assertFalse(cls.can_pause)                # read, so only a solo read may be cut by a STOP
+        self.assertTrue(cls.keeps_stopped_read)        # #1620 (the GEN path) - and since G10 so does a BATCH
+        self.assertFalse(cls.can_pause)                # slot's read ("BRA 0 cancel kept=<n>").  The batch half
+        self.assertIsInstance(cls.__dict__["keeps_stopped_batch_read"], property)   # of the cut is gated on the
+        eng = cls.__new__(cls)                         # engine's INFO slot_keepread=1, so an engine that would
+        self.assertFalse(eng.keeps_stopped_batch_read)   # still drop a stopped batch read is never cut; with
+        eng.slot_keepread = True                         # the word (this build) its batch reads may be cut
+        self.assertTrue(eng.keeps_stopped_batch_read)
 
 
 # a saguaro-ds4-shaped fake LINE engine for the quiet-reader race (P124z, the card's rc2 shape): a long
@@ -1364,11 +1426,11 @@ class TheReadKeepDriver(Env):
             shutil.rmtree(path.parent, ignore_errors=True)
 
     def test_the_hy4_driver_reports_keeps_stopped_read(self):
-        eng = self.start("hy4")                        # P124i's rule, the fallback for a binary predating the word
+        eng = self.start("hy4")                        # P124i's rule, the fallback for a binary predating the words
         try:
             self.assertEqual(eng.info.get("engine_kind"), "hy4")
             self.assertTrue(eng.keeps_stopped_read)    # solo: READY ... stop - no PAUSE, no multi, no word
-            self.assertFalse(eng.can_pause)
+            self.assertFalse(eng.can_pause)            # (an older binary: the wordless READY gives no pause)
             self.assertEqual(eng.multi, 0)
         finally:
             eng.close()
@@ -1383,15 +1445,17 @@ class TheReadKeepDriver(Env):
     def test_the_engines_now_say_the_word_themselves(self):
         # G2 (the audit's shared/server gap): the READY lines saguaro-mm3 (solo and --parallel), saguaro-hy4 and
         # saguaro-ik2 SOLO print carry keepread, so these are those engines' shapes now - the word gives the flag,
-        # with nothing else needed of the driver; the tests above, READY with no word, are the older binaries
-        for kind, ready in (("mm3", "stop keepread"),                # mm3_main.cpp:605
-                            ("mm3", "stop multi=2 keepread"),        #  :1054 - a STOP <rid> keeps that sequence's read
-                            ("ik2", "stop keepread"),                # ik2_main.cu:10187-10188, its keep standing
-                            ("hy4", "stop keepread")):               # hy4_main.cpp:962
+        # with nothing else needed of the driver; the tests above, READY with no word, are the older binaries.
+        # G5 (the audit's Hy4 "PAUSE wire" gap): saguaro-hy4 says `pause` on its one READY line too, and the driver
+        # reads can_pause from that word - the only one of the three that cuts an answer or a read mid-way by PAUSE
+        for kind, ready, pauses in (("mm3", "stop keepread", False),            # mm3_main.cpp:605
+                                    ("mm3", "stop multi=2 keepread", False),    #  :1054 - STOP <rid> keeps its read
+                                    ("ik2", "stop keepread", False),            # ik2_main.cu:10187-10188, keep on
+                                    ("hy4", "stop pause keepread", True)):      # hy4_main.cpp:983 (G5)
             eng = self.start(kind, ready)
             try:
                 self.assertTrue(eng.keeps_stopped_read, f"READY 4096 {ready}")
-                self.assertFalse(eng.can_pause)                     # none of the three cuts an answer mid-way
+                self.assertEqual(eng.can_pause, pauses, f"READY 4096 {ready}")
             finally:
                 eng.close()
         eng = self.start("ik2", "stop multi=2 keepread")             # an ik2 that starts keeping its parallel reads
@@ -1405,12 +1469,14 @@ class TheReadKeepDriver(Env):
         # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
         # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line only, where its keep
         # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP: ik2_main.cu:10923) - its --parallel READY
-        # says no word, since that loop slot_resets a stopped reader (:10516-10525)
+        # says no word, since that loop slot_resets a stopped reader (:10516-10525).  saguaro-hy4's line says
+        # `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does (hy4_main.cpp's Lines reader)
         mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
         self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
         self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
         hy4 = (ROOT / "src/hy4/hy4_main.cpp").read_text(encoding="utf-8")
-        self.assertIn('"READY %lld stop keepread\\n"', hy4)          # (hy4_main.cpp:962)
+        self.assertIn('"READY %lld stop pause keepread\\n"', hy4)    # (hy4_main.cpp:983)
+        self.assertIn('l == "PAUSE" || l == "PAUSE keep"', hy4)      # (its Lines reader takes the wire)
         ik2 = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
         self.assertIn('"READY %d stop multi=%d\\n"', ik2)            # (ik2_main.cu:10186: no word, no keep there)
         self.assertIn('"READY %d stop%s\\n"', ik2)                   # (:10187: solo, the word behind its keep's gate)

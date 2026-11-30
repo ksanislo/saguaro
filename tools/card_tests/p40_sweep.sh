@@ -1,0 +1,580 @@
+#!/usr/bin/env bash
+# tools/card_tests/p40_sweep.sh - the Tesla P40 (sm_61) switch sweep of ref/REPORT-a2-p40-qfn-audit.md items 1, 4, 5,
+# 6 and 7: for every candidate bit-exact switch, interleaved on/off runs on the card, and an identity gate that says
+# whether the greedy tokens really are the same.  It measures, it does not decide: the winners of THIS table are what
+# nv_default_env()'s empty `mj == 6 && mn == 1` entry gets filled with (SAGUARO_SM61_DEFAULTS=0 turns that table off).
+#
+#   CFG=/path/to/saguaro-<model>.json ./tools/card_tests/p40_sweep.sh
+#   CFG=... ./tools/card_tests/p40_sweep.sh --only SAGUARO_ATTN_V3=1,SAGUARO_ARGMAX_ROWS_SM61=1 --pairs 3
+#   CFG=... ./tools/card_tests/p40_sweep.sh --dry-run                # the plan (switches, runs, wall estimate) only
+#   ./tools/card_tests/p40_sweep.sh --check-only                     # just the llama-swap gate: is the P40 free?
+#   CFG=... ./tools/card_tests/p40_sweep.sh --report-only            # the table from a finished or lost run's runs.jsonl
+#
+# Per switch: PAIRS (5 by default) pairs of fresh servers, order rotated (a pair runs off-then-on or on-then-off by its
+# number and by the switch index, so a warming card or a neighbour's job cannot favour one arm).  Every run loads the
+# model once and measures decode tok/s at 0 / 8K / 30K context and the 8K prompt read - all from the engine's own
+# summary line ("prompt N tokens = ... read in ... ms (X tok/s), M generated in ... ms (Y tok/s)") - and then answers
+# three fixed greedy prompts whose text is hashed: that hash is the identity gate, and every pair's on-arm hash must
+# equal its off-arm hash.  One extra NOISE arm (unset against unset) is the sweep's own noise floor, printed beside
+# every delta.
+#
+# The switches (SWITCHES=, comma or newline separated, NAME or NAME=value; the off arm UNSETS the variable, so the
+# engine's own default is the baseline): the Tesla P100's measured stack, which never fires on a P40 because
+# nv_defaults.cpp keys it on mj == 6 && mn == 0, plus the sm_61 twins added with the P40 audit and the two prompt
+# switches:
+#
+#   SAGUARO_ADAPT_NOWAIT=1  SAGUARO_ADAPT_LAG=2  SAGUARO_SIDE_MIXER=2  SAGUARO_FUSE_WAIT=2
+#   SAGUARO_B6_MMVQ_ROWS=1  SAGUARO_FUSE_DECODE=1  SAGUARO_GR_UP75=1     (the sm_60 stack)
+#   SAGUARO_QSA_ROWS=1  SAGUARO_ATTN_V3=1  SAGUARO_ARGMAX_ROWS_SM61=1  SAGUARO_SM61_Q8ROWS1=1
+#   SAGUARO_PATTN_SM60=1    SAGUARO_GDN_CHUNK=1    SAGUARO_GDN_CHUNK=2
+#
+# The identity gate, by switch: a bitwise switch is identical when its greedy tokens equal the baseline's (and each of
+# the three sm_61 twins names itself in the engine log when it took effect - "saguaro attn-v3:",
+# "saguaro argmax-rows-sm61:", "saguaro q8rows1 sm61:" - the sweep FAILS an on-arm run whose line is missing, so a
+# no-op can never pose as a measured result); SAGUARO_PATTN_SM60's target is the
+# kernel-level `qsa_pattn_parity` instead, so its row says `parity` and the sweep runs that target first when
+# QFN_BUILD=<dir> names a build that has it; SAGUARO_GDN_CHUNK changes the summation order, so its row says `KL` and
+# the verdict belongs to tools/qfn/kl.py - an exact table never takes it.  SAGUARO_SM61_Q8ROWS1 only bites where the
+# GGUF-layout exact kernels run: the setup writes SAGUARO_Q8_SM60=1 for all-sm_6x PCs and there the packed Pascal
+# kernel covers the same Q8_0 matrices, so add SAGUARO_Q8_SM60=0 (or TABLE=1 with a filled sm_61 table) to see the row
+# mapping at all, and bench the two together - they overlap.
+#
+# What it touches: a TEST COPY of the given config (its own session dir, its own engine log and server log, no
+# api_key, port 8091) under --out (default scratch/p40-sweep).  The live box's config, log and sessions are only read.
+# The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
+# so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
+# call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
+#
+# Production comes first: the box's llama-swap /running (SWAP_URL=, default http://127.0.0.1:8080) is checked before
+# the sweep and before EVERY run.  It must answer, and no model may be serving a request; a model merely LOADED also
+# stops it, since starting a second engine on the P40 would evict it (unload it, or IDLE_OK=1 if the card is really
+# free).  The request counts are read from EXACT field names (busy_check's ACTIVE set, nested descriptors included), so
+# a config limit like max_queue_size is not mistaken for work and a row of an unknown shape still lands in the refuse
+# arm; --check-only against the live llama-swap once before the first window pins the real /running shape.
+# SWAP_URL= (empty) skips the check, for a box with no llama-swap, and says so loudly.
+#
+# Needs curl, nvidia-smi and a python (the install's .venv by default); the model already set up.  Table output last,
+# plus runs.jsonl (one line per run) - a run already in it is skipped, so an interrupted sweep resumes (FRESH=1 starts
+# over).  Rough wall time per run: the load plus about 4 minutes (the 30K read dominates), so 15 arms x 10 runs is a
+# full night; --only, PAIRS=, CONTEXTS= and DECODE= scope it.
+set -u -o pipefail
+
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$ROOT_DIR" || exit 1
+. "$(dirname "${BASH_SOURCE[0]}")/health.sh"   # readiness: ready / loading / failed
+
+OUT=scratch/p40-sweep
+PAIRS=${PAIRS:-5}
+PORT=${PORT:-8091}
+PYTHON=${PYTHON:-/opt/llm/saguaro/.venv/bin/python}
+SWAP_URL=${SWAP_URL-http://127.0.0.1:8080}
+IDLE_OK=${IDLE_OK:-0}
+ALLOW_OTHER_GPU=${ALLOW_OTHER_GPU:-0}
+FRESH=${FRESH:-0}
+TABLE=${TABLE:-0}                     # 1: leave SAGUARO_SM61_DEFAULTS alone (drop-one against a filled sm_61 table)
+CONTEXTS=${CONTEXTS:-"0 8192 30720"}  # the 0 entry is a short prompt: its decode is the cold-cache figure
+READ_CTX=${READ_CTX:-8192}            # the context whose read tok/s goes into the table
+DECODE=${DECODE:-128}                 # tokens answered per measured request
+ID_TOKENS=${ID_TOKENS:-32}            # greedy tokens per identity probe
+READY_S=${READY_S:-2400}              # the model-load budget (31 GiB box, possibly cold file cache)
+QFN_BUILD=${QFN_BUILD:-}              # a build folder with qsa_pattn_parity in it (optional, for the PATTN gate)
+DRY=0
+REPORT_ONLY=0
+CHECK_ONLY=0
+ONLY=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT=${2:?--out wants a folder}; shift 2 ;;
+        --only) ONLY=${2:?--only wants NAME[=value](,NAME[=value]...)}; shift 2 ;;
+        --pairs) PAIRS=${2:?--pairs wants a number}; shift 2 ;;
+        --dry-run) DRY=1; shift ;;
+        --report-only) REPORT_ONLY=1; shift ;;
+        --check-only) CHECK_ONLY=1; shift ;;
+        *) echo "unknown argument: $1 (see the header)"; exit 1 ;;
+    esac
+done
+case "$OUT" in ""|.|..) echo "--out wants a dedicated folder, not '$OUT'"; exit 1 ;; esac
+
+DEFAULT_SWITCHES="SAGUARO_ADAPT_NOWAIT=1
+SAGUARO_ADAPT_LAG=2
+SAGUARO_SIDE_MIXER=2
+SAGUARO_FUSE_WAIT=2
+SAGUARO_B6_MMVQ_ROWS=1
+SAGUARO_FUSE_DECODE=1
+SAGUARO_GR_UP75=1
+SAGUARO_QSA_ROWS=1
+SAGUARO_ATTN_V3=1
+SAGUARO_ARGMAX_ROWS_SM61=1
+SAGUARO_SM61_Q8ROWS1=1
+SAGUARO_PATTN_SM60=1
+SAGUARO_GDN_CHUNK=1
+SAGUARO_GDN_CHUNK=2"
+[ -n "${SWITCHES:-}" ] && DEFAULT_SWITCHES=$(printf '%s' "$SWITCHES" | tr ',' '\n')
+SW=()
+while IFS= read -r s; do
+    s=$(printf '%s' "$s" | tr -d ' \t')
+    [ -n "$s" ] && SW+=("$s")
+done <<EOF
+$DEFAULT_SWITCHES
+EOF
+if [ -n "$ONLY" ]; then      # --only picks the runs, in the order given; one outside the default list is allowed too
+    ONLY_LIST=$(printf '%s' "$ONLY" | tr ',' '\n')              # (so SAGUARO_Q8_SM60=0 joins the Q8ROWS1 A/B)
+    SW=()
+    while IFS= read -r s; do
+        s=$(printf '%s' "$s" | tr -d ' \t')
+        [ -n "$s" ] && SW+=("$s")
+    done <<EOF
+$ONLY_LIST
+EOF
+    [ ${#SW[@]} -gt 0 ] || { echo "--only wants NAME[=value](,NAME[=value]...)"; exit 1; }
+fi
+
+DIR=$OUT
+RUNS=$DIR/runs.jsonl
+ELOG=                             # the run's engine log (run_one gives every run its own, so its offsets start at 0)
+CFG_SRC=${CFG:-}
+
+say() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; report; exit 1; }
+
+already_ran() {   # already_ran <switch> <pair> <arm>: is this run already in runs.jsonl?  The line is PARSED, not
+    [ -s "$RUNS" ] || return 1   # grepped: matching "switch": "..." with spaces would silently stop resuming the day
+    "$PYTHON" - "$RUNS" "$1" "$2" "$3" <<'PY' 2>/dev/null || return 1   # json.dumps is ever written with other separators
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        r = json.loads(line)
+    except Exception:
+        continue
+    if r.get("switch") == sys.argv[2] and str(r.get("pair")) == sys.argv[3] and r.get("arm") == sys.argv[4]:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+report() {   # the table out of runs.jsonl (also what a FAIL leaves behind)
+    [ -s "$RUNS" ] || { echo "(no runs yet in ${RUNS:-unset})"; return 0; }
+    "$PYTHON" -c "" 2>/dev/null || { echo "(cannot print the table: '$PYTHON' does not run - the raw lines are in $RUNS)"
+                                     return 0; }   # so a FAIL is never the last word: its message and this note remain
+    "$PYTHON" - "$RUNS" "$CONTEXTS" "$READ_CTX" <<'PY'
+import json, sys
+runs_path, contexts, read_ctx = sys.argv[1], sys.argv[2].split(), sys.argv[3]
+runs = [json.loads(l) for l in open(runs_path, encoding="utf-8") if l.strip()]
+sws = sorted({r["switch"] for r in runs})
+cols = [c for c in ["dec_" + c for c in contexts] + ["read_" + read_ctx]
+        if any(r["fig"].get(c) is not None for r in runs)]
+
+def mean(sw, arm, col):
+    v = [r["fig"][col] for r in runs if r["switch"] == sw and r["arm"] == arm and r["fig"].get(col) is not None]
+    return sum(v) / len(v) if v else None
+
+def n_runs(sw, arm):
+    return len({r["pair"] for r in runs if r["switch"] == sw and r["arm"] == arm})
+
+def pct(x, w=11):
+    return (("%+.1f%%" % x).rjust(w)) if x is not None else "-".rjust(w)
+
+def label(c):
+    kind, _, v = c.partition("_")
+    n = int(v)
+    short = "0" if n == 0 else ("%dK" % (n // 1024) if n % 1024 == 0 else str(n))
+    return ("dec@" if kind == "dec" else "read@") + short
+
+noise = {c: (lambda a, b: abs(a / b - 1.0) * 100.0 if a and b else None)(mean("NOISE", "on", c),
+                                                                         mean("NOISE", "off", c)) for c in cols}
+nz = [x for x in noise.values() if x is not None]
+noise_max = max(nz) if nz else None
+head = "switch".ljust(26) + "".join(label(c).ljust(11) for c in cols) \
+    + "noise%".rjust(9) + "  identical     pairs"
+print(head)
+print("-" * len(head))
+for sw in sws:
+    line = sw.ljust(26)
+    for c in cols:
+        off, on = mean(sw, "off", c), mean(sw, "on", c)
+        line += pct((on / off - 1.0) * 100.0 if off and on else None)
+    line += pct(noise_max, 9)
+    gate = next((r.get("gate", "bitwise") for r in runs if r["switch"] == sw), "bitwise")
+    on_id = {r["pair"]: r["ident"] for r in runs if r["switch"] == sw and r["arm"] == "on"}
+    off_id = {r["pair"]: r["ident"] for r in runs if r["switch"] == sw and r["arm"] == "off"}
+    both = [p for p in on_id if p in off_id]
+    same = [p for p in both if on_id[p] == off_id[p]]
+    if gate == "bitwise":
+        line += "  " + ("yes %d/%d" % (len(same), len(both)) if both and len(same) == len(both)
+                        else ("no  %d/%d" % (len(same), len(both)) if both else "no runs"))
+    elif gate == "parity":
+        line += "  parity: qsa_pattn_parity"
+    else:
+        line += "  KL: tools/qfn/kl.py"
+    line += "  off %d + on %d" % (n_runs(sw, "off"), n_runs(sw, "on"))
+    print(line)
+print("\nabsolute means (tok/s), off | on:")
+for sw in sws:
+    for c in cols:
+        o, n = mean(sw, "off", c), mean(sw, "on", c)
+        print(("  " + sw + " " + c).ljust(48) + ("%9s |%9s" % (("%.2f" % o) if o else "-", ("%.2f" % n) if n else "-")))
+PY
+}
+
+busy_check() {   # production first: llama-swap /running must answer, and show nothing serving (and nothing loaded)
+    if [ -z "$SWAP_URL" ]; then
+        echo "NOTE: SWAP_URL is empty - the llama-swap check is SKIPPED. Nothing on this P40 must be serving."
+        return 0
+    fi
+    local body rc=0
+    body=$(curl -s -m 5 "$SWAP_URL/running" 2>/dev/null) || rc=1
+    [ "$rc" = 0 ] && [ -n "$body" ] || fail "llama-swap does not answer at $SWAP_URL/running: the box's production state is unknown, so the sweep refuses to start (SWAP_URL=<url> for the right one, SWAP_URL= to say there is no llama-swap here)"
+    IDLE_OK="$IDLE_OK" "$PYTHON" - "$body" <<'PY' || fail "the llama-swap check refused the start"
+import json, os, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    sys.exit("the /running answer is not JSON: refusing to start on a box whose production state cannot be read")
+rows = d.get("running") if isinstance(d, dict) else d
+# EXACT field names that mean "requests in flight / waiting".  A substring scan reads a config limit such as
+# max_queue_size or max_requests as busy work (the sweep would never start), and misses a count NESTED in the row's
+# model descriptor; this set matches whole lowercase keys and descends into nested dicts, so an unrecognised row
+# falls to the loaded arm, which refuses too - the gate stays fail-closed whichever way the schema turns out.
+# Run --check-only against the live llama-swap once before the first window to see the real /running shape.
+ACTIVE = {"active", "active_requests", "activerequests", "inflight", "in_flight", "inflight_requests",
+          "in_flight_requests", "requests_in_flight", "current_requests", "current", "processing",
+          "processing_requests", "processing_count", "active_count", "pending", "pending_requests",
+          "waiting", "waiting_requests", "queued", "queued_requests", "queue",
+          "num_active", "num_in_flight", "num_inflight", "num_processing", "num_pending", "num_waiting", "num_queued"}
+def inflight(obj):
+    n = 0
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, bool):
+                continue
+            if str(k).lower() in ACTIVE:
+                if isinstance(v, int):
+                    n = max(n, v)
+                elif isinstance(v, (list, dict)):
+                    n = max(n, len(v))
+            elif isinstance(v, dict):              # the nested model descriptor can carry the counters
+                n = max(n, inflight(v))
+    return n
+busy, loaded = [], []
+for r in rows or []:
+    if not isinstance(r, dict):
+        r = {"model": str(r)}
+    m = r.get("model") or r.get("name") or "?"
+    if isinstance(m, dict):                        # llama-swap nests the model descriptor
+        m = m.get("name") or m.get("id") or "?"
+    name = str(m)
+    n = inflight(r)
+    if n > 0:
+        busy.append("%s (%d in flight)" % (name, n))
+    else:
+        loaded.append(name)
+if busy:
+    sys.exit("the P40 is busy with production: %s - the sweep stops" % ", ".join(busy))
+if loaded and os.environ.get("IDLE_OK") != "1":
+    sys.exit("a model is LOADED on the card (%s) with nothing in flight: a second engine on the P40 would evict it. "
+             "Unload it in llama-swap first, or set IDLE_OK=1 if the card is really free" % ", ".join(loaded))
+PY
+    echo "llama-swap: nothing serving on the card"
+}
+
+[ "$REPORT_ONLY" = 1 ] && { report; exit 0; }
+if [ "$CHECK_ONLY" = 1 ]; then      # the production gate alone: is the P40 free?  (nothing is started, nothing is read)
+    busy_check
+    exit 0
+fi
+[ -n "$CFG_SRC" ] || { echo "CFG=/path/to/saguaro-<model>.json is required (see the header)"; exit 1; }
+[ -f "$CFG_SRC" ] || { echo "no config at $CFG_SRC"; exit 1; }
+
+MAXCTX=$(printf '%s\n' $CONTEXTS | sort -n | tail -1)   # the biggest read dominates the estimate (CONTEXTS= changes it)
+RUN_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 3 * DECODE / 15 + 3 * ID_TOKENS / 15 + 30 ))   # the load, the reads at ~200 tok/s, the answers at ~15 tok/s
+TOTAL=$(( ( ${#SW[@]} + 1 ) * 2 * PAIRS ))
+say "the plan"
+printf 'switches: %d + NOISE   pairs: %s   runs: %s   contexts: %s   decode: %s tok   port: %s   out: %s\n' \
+    "${#SW[@]}" "$PAIRS" "$TOTAL" "$CONTEXTS" "$DECODE" "$PORT" "$OUT"
+printf 'rough wall time: %.1f h (a run is the model load plus its reads; --only / PAIRS= / CONTEXTS= scope it)\n' \
+    "$(awk -v n="$TOTAL" -v s="$RUN_SECONDS" 'BEGIN { printf "%.1f", n * s / 3600 }')"
+for s in "${SW[@]}"; do printf '  %s\n' "$s"; done
+[ "$DRY" = 1 ] && exit 0          # the plan alone: no card, no llama-swap, nothing started
+
+# ---- the card guard: the config's own gpu, exactly one card, and it is a P40 --------------------------------------
+CARD=$("$PYTHON" - "$CFG_SRC" <<'PY'
+import json, subprocess, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+g = cfg.get("gpu")
+items = g if isinstance(g, (list, tuple)) else str(g or "").split(",")
+idx = [int(str(x).strip()) for x in items if str(x).strip() != ""]
+if len(idx) != 1:
+    sys.exit("this sweep measures ONE card: the config's gpu is %r" % (g,))
+out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
+if out.returncode != 0:
+    sys.exit("nvidia-smi did not answer: %s" % (out.stderr.strip() or "no output"))
+names = [n.strip() for n in out.stdout.splitlines()]
+i = idx[0]
+if i >= len(names):
+    sys.exit("nvidia-smi has no card %d (it lists %d)" % (i, len(names)))
+print("%d|%s" % (i, names[i]))
+PY
+) || { echo "$CARD" >&2; exit 1; }
+GPU_INDEX=${CARD%%|*}
+GPU_NAME=${CARD#*|}
+echo "card: nvidia-smi #$GPU_INDEX = $GPU_NAME (the config's own gpu; a second GPU is never used)"
+case "$GPU_NAME" in
+    *P40*) : ;;
+    *) [ "$ALLOW_OTHER_GPU" = 1 ] || { echo "card $GPU_INDEX is '$GPU_NAME', not a P40: ALLOW_OTHER_GPU=1 to sweep it anyway"; exit 1; } ;;
+esac
+
+busy_check
+mkdir -p "$DIR/cfg" "$DIR/probes" || fail "cannot write $DIR"
+[ "$FRESH" = 1 ] && rm -f "$RUNS"
+
+port_pids() {   # whatever still holds the port (a previous run's engine child outlived its launcher)
+    ss -ltnp 2>/dev/null | grep ":$PORT " | grep -oE "pid=[0-9]+" | cut -d= -f2
+    lsof -nP -t -i "TCP:$PORT" -s TCP:LISTEN 2>/dev/null
+    true
+}
+cleanup() {   # the port is ours again: this run's server and whatever still holds it (its engine child)
+    [ -f "$DIR/serve.pid" ] || return 0
+    kill "$(cat "$DIR/serve.pid")" 2>/dev/null
+    for p in $(port_pids); do kill "$p" 2>/dev/null; done
+    true
+}
+trap cleanup EXIT
+
+# ---- the fixed prompts: the same text in every run, so each run reads fresh but stays comparable ------------------
+"$PYTHON" - "$DIR/probes" "$CONTEXTS" <<'PY' || fail "could not write the probe prompts"
+import pathlib, random, sys
+d, contexts = pathlib.Path(sys.argv[1]), sys.argv[2].split()
+words = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa "
+         "quebec romeo sierra tango uniform victor whiskey xray yankee zulu analysis bucket canyon engine floor "
+         "gamma hinge input junction latent metric needle oracle pixel query radio sector token unity vector "
+         "window xenon yield zenith").split()
+def filler(n, seed):
+    rng = random.Random(seed)
+    out, got = [], 0
+    while got < n:
+        w = rng.choice(words)
+        out.append(w)
+        got += len(w) + 1
+    return " ".join(out)
+for c in contexts:                              # ~4 characters a token; 0 is a short prompt
+    n = int(c)
+    (d / f"ctx{n}.txt").write_text(f"P40 sweep prompt of about {n} tokens: {filler(max(n, 8) * 4, f'p40a-ctx{n}')}\n",
+                                   encoding="utf-8")
+for i, q in enumerate(("Reply with the single word OK.",
+                       "What is 17 times 4? Answer with the number only.",
+                       "Spell the word saguaro, one letter at a time, separated by spaces.")):
+    (d / f"id{i}.txt").write_text(q + "\n", encoding="utf-8")
+PY
+
+# the kernel-level identity target of SAGUARO_PATTN_SM60, once, before the card work starts
+if [ -n "$QFN_BUILD" ] && [ -x "$QFN_BUILD/qsa_pattn_parity" ]; then
+    say "qsa_pattn_parity (the identity target of SAGUARO_PATTN_SM60)"
+    if "$QFN_BUILD/qsa_pattn_parity" > "$DIR/qsa_pattn_parity.log" 2>&1; then
+        echo "qsa_pattn_parity: OK ($(tail -1 "$DIR/qsa_pattn_parity.log"))"
+    else
+        echo "qsa_pattn_parity: FAILED - see $DIR/qsa_pattn_parity.log"; tail -5 "$DIR/qsa_pattn_parity.log"
+    fi
+elif [ -n "$QFN_BUILD" ]; then
+    echo "NOTE: QFN_BUILD=$QFN_BUILD has no qsa_pattn_parity: SAGUARO_PATTN_SM60's identity stays unchecked"
+fi
+
+# ---- one arm of one pair: write its config, start, measure, stop, append one runs.jsonl line -----------------------
+write_cfg() {   # write_cfg <file> <on|off> <NAME> <value> <session-dir>
+    "$PYTHON" - "$CFG_SRC" "$1" "$2" "$3" "$4" "$5" "$ELOG" \
+              "$PORT" "$TABLE" <<'PY' || fail "could not write the test config"
+import json, os, pathlib, sys
+src, dst, mode, name, val, sess, log, port, table = sys.argv[1:10]
+cfg = json.load(open(src, encoding="utf-8"))
+args = list(cfg.get("args") or [])
+env = cfg.setdefault("env", {})
+if "--session-dir" in args:
+    args[args.index("--session-dir") + 1] = sess
+else:
+    slot = [k for k in env if k.endswith("_SLOT_DIR")]      # (GLM/DS4/ik2 name it in the env: *_SLOT_DIR)
+    for k in slot:
+        env[k] = sess
+    if not slot:
+        args += ["--session-dir", sess]
+cfg["args"] = args
+pathlib.Path(sess).mkdir(parents=True, exist_ok=True)
+cfg.pop("api_key", None)          # the readiness poll and the requests send none
+cfg["log"] = log                  # the engine's stderr: the request figures are read from here
+cfg["port"] = int(port)
+cfg["idle_unload_s"] = 0          # no idle unload between the measured requests of one run
+if name == "-":
+    pass                        # the noise arm: neither arm touches the environment
+elif mode == "on":
+    env[name] = val
+else:
+    env.pop(name, None)         # the off arm is the engine's own default
+if table != "1":
+    env["SAGUARO_SM61_DEFAULTS"] = "0"    # a filled sm_61 table would set members of this very list (TABLE=1 keeps it)
+if os.environ.get("SAGUARO_TEST_EXE"):
+    cfg["exe"] = os.environ["SAGUARO_TEST_EXE"]              # a candidate engine from tools/qfn/build.sh
+json.dump(cfg, open(dst, "w", encoding="utf-8"), indent=1)
+PY
+}
+
+measure() {   # measure <switch> <pair> <arm>: warm-up, the measured requests, the identity probes; one jsonl line
+    "$PYTHON" - "$PORT" "$ELOG" "$DIR/probes" "$CONTEXTS" "$READ_CTX" "$DECODE" "$ID_TOKENS" "$1" "$2" "$3" \
+              "$RUNS" "$GPU_INDEX" "$GPU_NAME" <<'PY' || return 1
+import hashlib, json, os, re, sys, time, urllib.request
+port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname = sys.argv[1:14]
+contexts = contexts.split()
+decode, id_tok = int(decode), int(id_tok)
+
+
+def size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+# the engine's own summary line (generate.cpp's serve loop): the read and decode figures it measured for that request
+SUMMARY = re.compile(r"prompt (\d+) tokens = (\d+) reused \+ (\d+)(?: of \d+)? read in ([\d.]+) ms \(([\d.]+) tok/s\), "
+                     r"(\d+) generated in ([\d.]+) ms \(([\d.]+) tok/s\)")
+MODEL = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=60))["data"][0]["id"]
+
+def ask(text, n):
+    body = json.dumps({"model": MODEL, "temperature": 0, "max_tokens": n,
+                       "messages": [{"role": "user", "content": text}]}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=7200) as r:
+        out = json.loads(r.read())
+    return out["choices"][0]["message"]["content"] or "", time.time() - t0
+
+def wait_summary(off, what, limit=1800):
+    """the engine writes its summary line AFTER the answer went out: wait for it, or the figures shift by one request"""
+    until = time.time() + limit
+    while time.time() < until:
+        sz = size(elog)
+        if sz > off:
+            with open(elog, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(off)
+                m = SUMMARY.search(f.read())
+            if m:
+                time.sleep(0.5)               # let a later line land before the next request reads the offset
+                return m.groups()
+        time.sleep(0.5)
+    sys.exit(f"no engine summary line for the {what} request: its log line does not match the expected shape "
+             f"(the figures would be read from the wrong request, so the run stops)")
+
+fig = {}
+ask("P40 sweep warm-up.", 16)                    # the first launches, the routers' first reads
+wait_summary(0, "warm-up")                       # its own line, before the measured requests' offsets
+time.sleep(2)
+# a twin that never fired measures the OFF path and prints a quiet off==on row, so the on arm of these three must see
+# the engine name the switch in its log (a typo in the switch name, or for SAGUARO_SM61_Q8ROWS1 a model whose Q8_0
+# matrices the packed q8_sm60 kernel already covers - see the header - fails here instead of posing as a result):
+MARK = {"SAGUARO_ATTN_V3": "saguaro attn-v3:",
+        "SAGUARO_ARGMAX_ROWS_SM61": "saguaro argmax-rows-sm61:",
+        "SAGUARO_SM61_Q8ROWS1": "saguaro q8rows1 sm61:"}
+if arm == "on" and sw in MARK:
+    with open(elog, "r", encoding="utf-8", errors="replace") as f:
+        if MARK[sw] not in f.read():
+            sys.exit(f"the engine log has no '{MARK[sw]}' line: this on arm never took effect, so the run would measure "
+                     f"the off path - check the switch name, and for SAGUARO_SM61_Q8ROWS1 that SAGUARO_Q8_SM60=0 joins "
+                     f"the A/B (the packed Pascal kernel otherwise covers the same Q8_0 matrices)")
+for c in contexts:
+    text = open(os.path.join(probes, f"ctx{c}.txt"), encoding="utf-8").read()
+    off = size(elog)
+    _reply, wall = ask(text, decode if int(c) else max(32, decode))
+    g = wait_summary(off, f"ctx{c}")
+    fig["dec_" + c] = float(g[7])                # the engine's own decode tok/s (8 groups: prompt reused read ms
+    if int(c) == int(read_ctx):                  # tok/s generated ms tok/s - the last is the decode one
+        fig["read_" + read_ctx] = float(g[4])    # its prompt-read tok/s (new tokens only)
+    fig["ttft_" + c] = round(wall, 2)
+ids = []
+for i in range(3):
+    text = open(os.path.join(probes, f"id{i}.txt"), encoding="utf-8").read()
+    off = size(elog)
+    got, _ = ask(text, id_tok)
+    wait_summary(off, f"identity probe {i}")
+    ids.append(got)
+gate = "parity" if sw.startswith("SAGUARO_PATTN_SM60") else (
+       "KL" if sw.startswith("SAGUARO_GDN_CHUNK") else "bitwise")
+rec = {"switch": sw, "pair": int(pair), "arm": arm, "fig": fig, "gate": gate,
+       "ident": hashlib.sha256("\n".join(ids).encode()).hexdigest()[:16],
+       "gpu": f"{gpu}:{gname}", "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+with open(runs_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+print("   " + "  ".join(f"{k}={v}" for k, v in sorted(fig.items())) + "  ident=" + rec["ident"])
+PY
+}
+
+run_one() {   # run_one <spec> <index> <pair> <arm>
+    local spec=$1 idx=$2 pair=$3 arm=$4
+    local name=${spec%%=*} val=${spec#*=} sw=$spec
+    [ "$val" = "$spec" ] && val=1
+    [ "$sw" = "NOISE" ] && { name="-"; val="-"; }      # the noise arm: neither arm sets anything
+    if already_ran "$sw" "$pair" "$arm"; then
+        echo "-- $sw pair $pair $arm: already in runs.jsonl, kept (FRESH=1 to redo)"
+        return 0
+    fi
+    busy_check                                   # production may have woken up between two runs
+    local cf="$DIR/cfg/run$idx-$pair-$arm.json" slog="$DIR/serve-$idx-$pair-$arm.log"
+    # every run gets its OWN engine log: the request figures are read by byte offset, and an offset only means
+    # "this run's first request" in a file that starts empty
+    ELOG="$DIR/engine-$idx-$pair-$arm.log"
+    : > "$ELOG"
+    local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
+    write_cfg "$cf" "$arm" "$name" "$val" "$sess"
+    for _ in $(seq 1 60); do                     # start only on a free port: a held one means the old engine is in there
+        [ -z "$(port_pids)" ] && break
+        sleep 1
+    done
+    [ -z "$(port_pids)" ] || fail "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"
+    echo "-- $sw pair $pair arm=$arm on :$PORT (card $GPU_INDEX $GPU_NAME), log $slog"
+    nohup "$PYTHON" -m serve.server --config "$cf" --port "$PORT" >"$slog" 2>&1 &
+    echo $! > "$DIR/serve.pid"
+    for _ in $(seq 1 $(( READY_S / 5 ))); do
+        case "$(health_status "$PORT")" in
+            ready) break ;;
+            failed) fail "$sw pair $pair $arm: the model failed to load (its error is at the end of $slog)" ;;
+        esac
+        kill -0 "$(cat "$DIR/serve.pid")" 2>/dev/null || fail "$sw pair $pair $arm: the server died while loading; see $slog"
+        sleep 5
+    done
+    [ "$(health_status "$PORT")" = ready ] || fail "$sw pair $pair $arm: no /health after $READY_S s; see $slog"
+    measure "$sw" "$pair" "$arm" || fail "$sw pair $pair $arm: the measurement failed (a line goes to runs.jsonl only on success, so a finished run is kept and this one is simply redone on the next start)"
+    cleanup
+    rm -f "$DIR/serve.pid"
+    sleep 5
+    # the finished runs' conversation folders - never this run's own: a cold load or 30K read can leave it
+    # untouched for well over 10 minutes, and a sweep must not delete the session dir the engine is using
+    find "$DIR" -maxdepth 1 -name 'sessions.*' ! -name "${sess##*/}" -mmin +10 -exec rm -rf {} + 2>/dev/null
+}
+
+say "the sweep: ${#SW[@]} switches + NOISE, $PAIRS pairs, rotated order"
+i=0
+for spec in "${SW[@]}"; do
+    i=$((i + 1))
+    for p in $(seq 1 "$PAIRS"); do
+        # the order rotates with the pair AND the switch index: half the pairs start off-then-on, half on-then-off, and
+        # which half moves on every switch, so no arm always eats the card's warm-up or a neighbour's job
+        if [ $(( (p + i) % 2 )) -eq 0 ]; then order="off on"; else order="on off"; fi
+        for arm in $order; do
+            run_one "$spec" "$i" "$p" "$arm"
+        done
+    done
+done
+for p in $(seq 1 "$PAIRS"); do                   # the noise arm: the baseline against itself
+    if [ $(( (p + 1) % 2 )) -eq 0 ]; then order="off on"; else order="on off"; fi
+    for arm in $order; do
+        run_one "NOISE" 0 "$p" "$arm"
+    done
+done
+
+say "the table"
+report
+echo
+echo "delta % is the on arm over the off arm (positive: the switch is faster); noise % is the NOISE arm (unset against"
+echo "unset), its worst column; identical is the greedy tokens against the baseline's, over every pair measured."
+echo "A switch joins nv_default_env()'s mj == 6 && mn == 1 entry only when it is faster AND identical on every pair"
+echo "(SAGUARO_PATTN_SM60 by qsa_pattn_parity, SAGUARO_GDN_CHUNK never: it changes bits and needs tools/qfn/kl.py)."

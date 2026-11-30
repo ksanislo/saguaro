@@ -125,6 +125,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/vlen_pause.hpp"
 #include "strata/program/vlen_preempt.hpp"
 #include "strata/program/fast_lane.hpp"
+#include "strata/program/admit_reuse.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
@@ -13391,18 +13392,27 @@ vs.d_skip_usage = gs.d_skip_usage;
                         (long long) o.prefill_chunk, sp.stage_count(),
                         (long long) strata::prefill::Prefill::stream_all_min_tokens(),
                         strata::prefill::Prefill::pipe_setting(),
-                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
-                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
-                                        " batch_groups=" + std::to_string(o.batch_groups) +
-                                        (slot_admit ? " slot_admit=1" : "") +
-                                        // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
-                                        // conversation for its next turn (the server picks slots by what they hold)
-                                        (piped_mtp ? " slot_keep=1" : "") +
-                                        // P125m: a prompt read here steps aside between LAYERS of a chunk (P125j,
-                                        // SAGUARO_LAYER_PAUSE, off with =0): the server may cut a BATCH prompt read
-                                        // by a priority STOP - the pause keeps it with the conversation
-                                        (strata::prefill::Prefill::layer_pause_wanted() ? " layer_pause=1" : "")).c_str()
-                                   : "");
+                        o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
+                                       " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
+                                       " batch_groups=" + std::to_string(o.batch_groups) +
+                                       // G10 (audit A1 "QFN: S"): slot_keepread=1 says this build keeps a batch read
+                                       // a priority cut stopped IN ITS SLOT - the slot-admit machine's shape: the
+                                       // part read stays in the slot, its BRA 0 says kept=<n>, and the next BGEN
+                                       // continues there; the driver lets the server's read preemption cut batch
+                                       // reads on this word.  It rides with slot_admit: an old-school admission (no
+                                       // slot_admit) reads on the main request loop's leg, where a stopped read is
+                                       // kept by the LAYER PAUSE below (#1620's main-session keep plus P125j/P125m),
+                                       // a shape the driver's slot bookkeeping does not follow - those reads are
+                                       // cut on layer_pause=1 (pauses_batch_read), not on this word.
+                                       (slot_admit ? " slot_admit=1 slot_keepread=1" : "") +
+                                       // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
+                                       // conversation for its next turn (the server picks slots by what they hold)
+                                       (piped_mtp ? " slot_keep=1" : "") +
+                                       // P125m: a prompt read on the main loop's leg (solo, or an old-school batch
+                                       // admission) steps aside between LAYERS of a chunk (P125j, SAGUARO_LAYER_PAUSE,
+                                       // off with =0): the server may cut such a read by a priority STOP - the pause
+                                       // keeps it, rows and all, with the conversation
+                                       (strata::prefill::Prefill::layer_pause_wanted() ? " layer_pause=1" : "")).c_str() : "");
             // the Monitor's "Where the experts live" layout (parity with the maya engines' Qwen path, which names
             // itself the same way): engine_kind=qfn picks TIER_SETS.qfn (serve/web/monitor.js), and tierShares()
             // (serve/web/server.js) reads experts / vram_slots / vram_gb / ram_slots / ram_gb from here and
@@ -13921,6 +13931,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             double adm_read_ms = 0.0, adm_wait_ms = 0.0;
             int64_t adm_rows = 0, adm_tokens = 0, adm_reused = 0;
             std::string adm_notes;   ///< where the admission's time went (its line at the first token)
+            std::string adm_src;     ///< P125v: where `adm_reused` tokens came from ("idle slot 3"; empty: its own)
             // SAGUARO_FAST_LANE: its prompt `lane_ids` is read through its group's windows from p on (x = lane_ids[p]);
             // nothing is emitted until the window with the prompt's last token, whose pick is the first token
             bool lane = false;
@@ -13968,9 +13979,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!sl.adm_log) return;
             sl.adm_log = false;
             std::fprintf(stderr, "saguaro batch: slot %d admitted beside the decoding slots: %lld prompt tokens (%lld reused) "
-                                 "read in %.0f ms after %.0f ms queued; the other slots decoded %lld rows during the read; "
+                                 "read in %.0f ms after %.0f ms queued%s; the other slots decoded %lld rows during the read; "
                                  "first token %.0f ms after its BGEN%s%s\n", b, (long long) sl.adm_tokens,
-                         (long long) sl.adm_reused, sl.adm_read_ms, sl.adm_wait_ms, (long long) sl.adm_rows,
+                         (long long) sl.adm_reused, sl.adm_read_ms, sl.adm_wait_ms,
+                         sl.adm_src.empty() ? "" : (", reused from " + sl.adm_src).c_str(),
+                         (long long) sl.adm_rows,
                          std::chrono::duration<double, std::milli>(Clock::now() - sl.adm_t0).count(),
                          sl.adm_notes.empty() ? "" : "; ", sl.adm_notes.c_str());
             sl.adm_notes.clear();
@@ -14947,7 +14960,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // budget is short, idle slots give their memory back and drop the conversations they keep (parked reads last)
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)
         std::function<void(int, const char*)> slot_drop_save;   // --session-dir: a kept conversation saved before it is dropped
-        auto slot_admit_fit = [&](int b, int64_t upto, std::string& e) -> bool {
+        auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -14962,7 +14975,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (const auto& v : bslot_ss)
                         big = big || v[(size_t) j]->slot_cells > 1 ||
                               strata::core::session_host_backed_cells(*v[(size_t) j]) > ehost_step;
-                    if (j == b || j == admit_slot || sj.active || sj.reading || sj.partial != (pass == 1) || !big) continue;
+                    // P125v: `keep` is the idle slot this admission's prompt continues from: room for the new slot
+                    // must not be made by dropping the conversation the read is about to copy from it
+                    if (j == b || j == admit_slot || j == keep || sj.active || sj.reading ||
+                        sj.partial != (pass == 1) || !big) continue;
                     if (slot_drop_save) slot_drop_save(j, "it gives its memory to another slot");
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
                         strata::core::SessionState& u = *bslot_ss[k][(size_t) j];
@@ -15141,6 +15157,54 @@ vs.d_skip_usage = gs.d_skip_usage;
                     strata::core::device_sync() != cudaSuccess)
                     return false;
                 mtp.set_prompt_len(upto);
+            }
+            return true;
+        };
+        // P125v: one idle slot's state -> another idle slot's.  A batch admission read beside the decoding slots goes
+        // into the slot the server named, which cannot be moved (the request waits for that slot's lines), so when a
+        // DIFFERENT idle slot holds the start of its prompt the conversation comes over to it instead of being read
+        // again - the admit-beside reading of the `slot_source` copy above (that one brings a slot back to the main
+        // session; this one brings one slot to another).  `at`: the source's checkpoint the prompt continues from -
+        // its running state is restored into the target and only the K/V up to it comes over; null: the source's
+        // whole state to the tokens it holds.  The source keeps everything it had (its own next turn resumes in
+        // place), and the drafter's K/V follows the cells (rows below the copy point are verified either way, so
+        // leaving them stale would only cost draft acceptances).  The caller fitted the target for its prompt first:
+        // the copies refuse a destination that is not backed for `upto`.
+        auto copy_slot_into = [&](int from, int to, const ConvCheckpoint* at, std::string& e) -> bool {
+            const std::vector<int32_t>& src_ids = bs[(size_t) from].ids;
+            const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) src_ids.size();
+            if (upto < 1) { e = "the slot holds nothing of this prompt"; return false; }
+            if (at != nullptr && at->stage_parts.size() != stages.size()) {
+                e = "a checkpoint without its stage parts";
+                return false;
+            }
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& src = *bslot_ss[k][(size_t) from];
+                strata::core::SessionState& dst = *bslot_ss[k][(size_t) to];
+                const strata::core::OnDevice on_k(eslot_dev(k));
+                if (strata::core::device_sync() != cudaSuccess) { e = "batch slot copy: device sync failed"; return false; }
+                if (at != nullptr) {
+                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], dst, g, e))
+                        return false;
+                } else if (!strata::core::conversation_checkpoint_copy(src, dst, src_ids, g, e)) return false;
+                for (int64_t j = 0; j < src.qsa_alloc; ++j)
+                    if (!strata::core::conversation_kv_copy(src.qsa_states[src.qsa_ord0 + j],
+                                                            dst.qsa_states[dst.qsa_ord0 + j], g, upto, true, e))
+                        return false;
+                if (strata::core::device_sync() != cudaSuccess) { e = "batch slot copy: device sync failed"; return false; }
+            }
+            if (batch_mtp) {   // both slot drafters sit on the drafter's device (the last stage's with a split)
+                const strata::core::OnDevice on_d(slot_mtp[(size_t) from]->device());
+                strata::core::ConversationKv image;
+                if (strata::core::device_sync() != cudaSuccess) { e = "batch slot copy: device sync failed"; return false; }
+                if (!slot_mtp[(size_t) from]->idle(e) || !slot_mtp[(size_t) to]->idle(e) ||
+                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) from]->kv_state(), draft_geometry,
+                                                        upto, false, e) ||
+                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) to]->kv_state(), draft_geometry,
+                                                           upto, false, e) ||
+                    strata::core::device_sync() != cudaSuccess)
+                    return false;
+                slot_mtp[(size_t) to]->set_prompt_len(upto);
             }
             return true;
         };
@@ -15755,7 +15819,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // SAGUARO_FAST_LANE: slot b's lane window of `rows` rows from window row i (all kept, the commit queued): the slot
         // moves on; at the prompt's last token its read is done (BRA) and that row's pick is its first token.  A BSTOP or
-        // non-finite logits during the read end it with BRA 0.  `next`: the tokens its drafter's catch-up pairs the rows with
+        // non-finite logits during the read end it with BRA 0.  G10's keep of a stopped read is on the prompt path's reads:
+        // a lane read is at most SAGUARO_FAST_LANE_MAX tokens (the server's read preemption cuts far longer reads), and a
+        // lane row mid-window is not a position the slot's sessions can be claimed at, so the lane still drops its part.
+        // `next`: the tokens its drafter's catch-up pairs the rows with
         auto fl_verdict = [&](int b, int rows, int i, const int32_t* outb, const int32_t* tok, strata::core::Verifier& vk,
                               int32_t* next) -> bool {
             BSlot& sl = bs[(size_t) b];
@@ -15769,7 +15836,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.draft_ready = false;
                 sl.ids.clear();
                 sl.lane_ids.clear();
-                for (ConvCheckpoint& c : sl.checks)   // (as before the lane kept them: a read that failed keeps none)
+                for (ConvCheckpoint& c : sl.checks)   // (the lane's reads stay droppable: see the fl_verdict note above)
                     if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
             };
@@ -17170,6 +17237,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // still wins as before (adm_gain).
                 const bool keeps_slot = adm_solo_keep && !busy && own >= adm_solo_min && own * 2 >= n;
                 direct = strata::program::slot_admit_direct(busy || keeps_slot, false, own, other, adm_gain);
+                // P125v: this line is the caches the DECISION compared; a read beside the slots may still copy its
+                // start from another idle slot (adm_prepare), so `other` understates what the read gets - the record
+                // of that is adm_prepare's "slot %d takes N tokens of this conversation from idle slot M" line and
+                // the ", reused from idle slot M" clause on the admitted line, not these two figures.
                 if (trace)
                     std::fprintf(stderr, "saguaro trace: BGEN %d: %s (the slot holds %lld of %lld tokens, another cache "
                                          "%lld)\n", r.slot, direct ? "read beside the slots" : "the old way",
@@ -17200,7 +17271,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             return d;
         };
         // BSTOP <slot>: ends a decoding slot at its next window, a read beside the slots at its next chunk, a queued
-        // admission before it starts
+        // admission before it starts.  G10: a read beside the slots that had read something keeps its part in its slot
+        // (keep_stopped_read, like the solo read's #1620) and its BRA 0 cancel line carries kept=<tokens kept>; a read
+        // that stopped before reading anything, and the fast lane, keep nothing
         auto adm_bstop = [&](int b) {
             if (b < 0 || b >= (int) bs.size()) return;
             if (adm_stop_of[(size_t) b] != nullptr) adm_stop_of[(size_t) b]->store(true);
@@ -17288,6 +17361,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             AdmReq r;
             int64_t n = 0, resume = 0, at = 0, turn_at = -1;
             const ConvCheckpoint* ck = nullptr;   // the slot's checkpoint to restore before the first read
+            // P125v: the start of its prompt came from ANOTHER idle slot, copied into this one at the set-up
+            // (admit_reuse.hpp): where it came from (what the admitted line says) and that this slot's file starts
+            // over (what its own session file holds is the conversation it kept before)
+            std::string src_note;
+            bool src_copy = false;
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
             bool yarn_mv = false;                 //   reached from plain at `resume` (moved at the set-up)
             bool started = false, have_ck = false;
@@ -17435,6 +17513,81 @@ vs.d_skip_usage = gs.d_skip_usage;
             });
             return out;
         };
+        // G10 (audit A1 "QFN: S", "a read that failed keeps none"): a batch read a BSTOP stopped keeps what it read
+        // the way the SOLO read does (#1620, P124b): the slot's sessions sit exactly at `kept` and the slot stays a
+        // cached holder of `ids` up to there - the checkpoints at or below it come along - so the same prompt's next
+        // BGEN is routed back to this slot (the driver books BRA 0's kept= figure into slot_held, pick_slot prefers
+        // the holder) and adm_prepare continues the read from the slot's ids: only the rest is read again.  The
+        // caller has drained everything the stopped read left in flight AND brought the slot's sessions back to
+        // exactly `kept` (a read stopped mid-run restores its deepest checkpoint at or below the point reached first,
+        // the solo path's P124b - its committed chunks left the sessions past the last completed position), and
+        // hands the read's grid checkpoints at or below `kept` in `grid`, plus its message / turn checkpoint when it
+        // holds one.  0: nothing kept (the caller drops the read as before).
+        auto keep_stopped_read = [&](int b, const AdmReq& r, int64_t resume, int64_t kept,
+                                     std::vector<ConvCheckpoint>& grid, ConvCheckpoint* msg,
+                                     ConvCheckpoint* turn) -> int64_t {
+            BSlot& sl = bs[(size_t) b];
+            const int64_t n = (int64_t) r.ids.size();
+            if (kept <= 0 || kept > n - 1 || r.img || sl.tainted || sl.active) {   // (a picture is never
+                //  reused from the slot; #879's tainted state may have seeded the read; a decoding slot has other work)
+                if (ckpt_pool.on()) {   // (what the caller moved in goes back to the pool, not just freed)
+                    for (ConvCheckpoint& c : grid) ckpt_pool.give(std::move(c));
+                    if (msg != nullptr && !msg->ids.empty()) ckpt_pool.give(std::move(*msg));
+                    if (turn != nullptr && !turn->ids.empty()) ckpt_pool.give(std::move(*turn));
+                }
+                return 0;
+            }
+            std::vector<ConvCheckpoint> checks = slot_grid_settle(sl.checks, std::min(resume, kept), r.ids, grid);
+            if (msg != nullptr && !msg->ids.empty() && (int64_t) msg->ids.size() <= kept) checks.push_back(std::move(*msg));
+            if (turn != nullptr && !turn->ids.empty() && (int64_t) turn->ids.size() <= kept) checks.push_back(std::move(*turn));
+            sl.checks = std::move(checks);
+            sl.reading = false;
+            sl.ids.assign(r.ids.begin(), r.ids.begin() + (size_t) kept);
+            sl.cached = true;
+            sl.partial = false;
+            sl.img = false;   // (the slot holds this TEXT conversation now, not the picture one it may have held
+                              //  before this read - adm_prepare never cleared the slot's own flag, and a slot marked
+                              //  for pictures is never matched by a text prompt again)
+            sl.cvec = cvec_cached;
+            turn_slot[(size_t) b].reset();          // PLAN-p124a2: what the slot holds now is its file's next whole write
+            turn_slot[(size_t) b].adopt_clear();
+            if (ckpt_pool.on()) {                   // (a message/turn checkpoint above `kept` was not taken along)
+                if (msg != nullptr && !msg->ids.empty()) ckpt_pool.give(std::move(*msg));
+                if (turn != nullptr && !turn->ids.empty()) ckpt_pool.give(std::move(*turn));
+            }
+            return kept;
+        };
+        // the whole checkpoints a multi read had taken above `resume` and at or below `kept`: its stage parts
+        // assembled the way finish() would, so a kept stopped read carries the same chain a finished read gets
+        auto adm_keep_checkpoints = [&](AdmJob& j, int64_t kept, std::vector<ConvCheckpoint>& grid,
+                                        ConvCheckpoint& msg, ConvCheckpoint& turn) {
+            const size_t ns = stages.size() + 1;
+            for (auto& [gp, gparts] : j.gparts) {
+                const std::vector<char>& okv = j.gpart_ok[gp];
+                bool all = gp > j.resume && gp <= kept && gparts.size() == ns && okv.size() == ns;
+                for (size_t k = 0; k < ns && all; ++k) all = okv[k] != 0;
+                if (!all) continue;   // an incomplete set: no checkpoint there
+                ConvCheckpoint gc = std::move(gparts[0]);
+                for (size_t k = 1; k < ns; ++k) gc.stage_parts.push_back(std::move(gparts[k]));
+                grid.push_back(std::move(gc));
+            }
+            bool have_msg = j.msg_at > j.resume && j.msg_at <= kept && j.mparts.size() == ns && j.mpart_ok.size() == ns;
+            for (size_t k = 0; k < ns && have_msg; ++k) have_msg = j.mpart_ok[k] != 0;
+            if (have_msg) {
+                msg = std::move(j.mparts[0]);
+                msg.msg_tail = true;
+                for (size_t k = 1; k < ns; ++k) msg.stage_parts.push_back(std::move(j.mparts[k]));
+            }
+            bool have_turn = j.turn_at > j.resume && j.turn_at <= kept && j.parts.size() == ns && j.part_ok.size() == ns;
+            for (size_t k = 0; k < ns && have_turn; ++k) have_turn = j.part_ok[k] != 0;
+            if (have_turn) {
+                turn = std::move(j.parts[0]);
+                for (size_t k = 1; k < ns; ++k) turn.stage_parts.push_back(std::move(j.parts[k]));
+            }
+        };
+        // the BRA 0 suffix of a read that kept its part: `kept=<tokens>` for the driver (a read that kept nothing
+        // says none, exactly as before)
+        auto bra_kept = [](int64_t kept) { return kept > 0 ? " kept=" + std::to_string(kept) : std::string(); };
         // a held read a BSTOP reached: it ends there (nothing of it is in flight), before its slot is admitted again
         auto cy_drop_stopped = [&] {
             for (auto it = cy_held.begin(); it != cy_held.end();) {
@@ -17444,14 +17597,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                 BSlot& sl = bs[(size_t) b];
                 adm_stop_of[(size_t) b] = nullptr;
                 bslot_ss[0][(size_t) b]->ple = strata::core::PleRun{};
-                sl.reading = false;
-                sl.ids.clear();
-                if (ckpt_pool.on())
-                    for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-                sl.checks.clear();
-                std::fprintf(stderr, "saguaro batch: slot %d: its held read was cancelled at %lld of %lld tokens\n", b,
-                             (long long) j.at, (long long) j.n);
-                std::printf("BRA %d 0 cancel\n", b);
+                // G10: the read stands at a piece boundary with nothing of it in flight (held reads are only held
+                // once their fed pieces landed and their queued ones were taken back): keep its part read.
+                std::vector<ConvCheckpoint> grid;
+                ConvCheckpoint msg, turn;
+                adm_keep_checkpoints(j, j.at, grid, msg, turn);
+                const int64_t kept = keep_stopped_read(b, j.r, j.resume, j.at, grid, &msg, &turn);
+                if (kept == 0) {
+                    sl.reading = false;
+                    sl.ids.clear();
+                    if (ckpt_pool.on())
+                        for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    sl.checks.clear();
+                }
+                std::fprintf(stderr, "saguaro batch: slot %d: its held read was cancelled at %lld of %lld tokens%s\n", b,
+                             (long long) j.at, (long long) j.n,
+                             kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
+                std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                 std::fflush(stdout);
                 it = cy_held.erase(it);
             }
@@ -17481,6 +17643,36 @@ vs.d_skip_usage = gs.d_skip_usage;
             return false;
         };
         std::function<bool()> adm_quiet;   // SAGUARO_SLOT_ADMIT_MULTI: until no queued read is in flight
+        // P125v: the request path's `slot_source` search (generate.cpp's own: every idle slot's conversation and its
+        // checkpoints), as the decision of admit_reuse.hpp - which OTHER slot holds the deepest start of this prompt.
+        // `req` is never a candidate: what it holds is already its read's `resume`.  The guards are the request
+        // path's: text only (a picture conversation's cells sit at other positions than their index), a kept state
+        // (#879: not one that ran when the poison dropped), read with this control vector, and never a slot that is
+        // decoding, being read, or holding a read that gave way there (that one goes on in place).
+        auto adm_deepest_slot = [&](const std::vector<int64_t>& ids, bool images, bool yarn_plain, int req) {
+            std::vector<strata::program::admit_reuse::Slot> vs;
+            vs.reserve(bs.size());
+            for (size_t i = 0; i < bs.size(); ++i) {
+                const BSlot& s = bs[i];
+                strata::program::admit_reuse::Slot v;
+                v.slot = (int) i;
+                v.usable = o.prompt_cache > 0 && !nan_flush && (int) i != req && s.cached && !s.active &&
+                           !s.reading && !s.partial && !s.tainted && !s.img && s.cvec == cvec_cached &&
+                           !adm_queued[i] && !adm_paused[i];
+                v.ids = &s.ids;
+                if (v.usable)
+                    for (const ConvCheckpoint& c : s.checks) {
+                        strata::program::admit_reuse::Checkpoint k;
+                        k.ids = &c.ids;
+                        k.images = !c.imgs.empty();
+                        k.complete = c.stage_parts.size() == stages.size();
+                        k.rope_level = c.rope_level;
+                        v.checks.push_back(k);
+                    }
+                vs.push_back(std::move(v));
+            }
+            return strata::program::admit_reuse::pick(ids, images, yarn_plain, vs);
+        };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
             const int b = j.r.slot;
@@ -17516,6 +17708,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::snprintf(nb, sizeof nb, "%s%s %.0f ms", j.notes.empty() ? "" : ", ", what, ms);
                 j.notes += nb;
             };
+            // P125v: which OTHER slot holds the deepest start of this prompt (adm_deepest_slot, admit_reuse.hpp)
+            const bool yarn_adm = yarn_rows && n <= yarn_thr;   // SAGUARO_YARN_ELASTIC: it stays at plain RoPE
+            auto adm_source = [&](int req) { return adm_deepest_slot(j.r.ids, j.r.img, yarn_adm, req); };
             if (sdir) {
                 const auto t_sd = Clock::now();
                 struct NoteAt { std::function<void()> f; ~NoteAt() { f(); } } sd_note{[&] { note("its old conversation saved", t_sd); }};
@@ -17530,6 +17725,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // SAGUARO_ELASTIC_SLOTS: the slot backed for the whole prompt before the read writes it; when the budget is short,
             // everything drains and the old admission's fit runs (it starts the slot over: only its checkpoints resume)
             bool fresh = false;
+            // P125v: decided BEFORE the room is made, because making it is one of the ways an idle slot loses the
+            // conversation it kept (slot_admit_fit hands the next slot its memory and clears it) - the source is
+            // looked for again after the fit, but the fit itself is told to keep this one
+            const int adm_keep = adm_source(b).slot;
             {   // (the note covers this block only)
             const auto t_fit = Clock::now();
             struct FitNote { std::function<void()> f; ~FitNote() { f(); } } fit_note{[&] { note("room made for the slot (queued reads waited for, groups drained)", t_fit); }};
@@ -17541,7 +17740,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!pipe_drain()) return AdmEnd::fatal;
                     // SAGUARO_ELASTIC_IDLE: with the cards quiet the expert caches give room and the slot keeps what it holds
                     if (!(eidle_on && slot_fit(b, n + 1, false, all_quiet) == 0)) {
-                        if (!slot_admit_fit(b, n, fe)) {
+                        if (!slot_admit_fit(b, n, fe, adm_keep)) {
                             sl.cached = false;
                             return refuse(fe.c_str());
                         }
@@ -17555,7 +17754,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached) {
                 if (sl.cached && !fresh && pre(sl.ids)) j.resume = (int64_t) sl.ids.size();
                 // (SAGUARO_YARN_ELASTIC: one that stays plain skips a YaRN checkpoint below the slot's deepest)
-                const bool plain = yarn_rows && n <= yarn_thr;
+                const bool plain = yarn_adm;
                 size_t deepest = 0;
                 for (const ConvCheckpoint& c : sl.checks) deepest = std::max(deepest, c.ids.size());
                 for (const ConvCheckpoint& c : sl.checks)
@@ -17564,6 +17763,44 @@ vs.d_skip_usage = gs.d_skip_usage;
                         j.resume = (int64_t) c.ids.size();
                         j.ck = &c;
                     }
+            }
+            // P125v: this prompt starts deepest in ANOTHER idle slot - the state the solo path would have gone on from
+            // (`slot_source` and `copy_from_slot`, which brought a slot back to the main session).  The server chose
+            // this slot and the engine cannot move the admission, so the state comes over to it here and the read
+            // starts where the solo path's would; the source keeps its conversation and its checkpoints for its own
+            // next turn.  A copy that fails is no loss: the read starts where this slot stands, as before.
+            if (o.prompt_cache > 0 && !nan_flush && !j.r.img) {
+                auto src = adm_source(b);
+                if (src.slot >= 0 && src.slot != b && src.tokens > j.resume) {
+                    const std::vector<ConvCheckpoint>& sc = bs[(size_t) src.slot].checks;
+                    const int64_t want = src.tokens;   // (what the lines say was there, before the checks went)
+                    const ConvCheckpoint* ck = nullptr;
+                    if (src.checkpoint != SIZE_MAX && src.checkpoint < sc.size()) ck = &sc[src.checkpoint];
+                    else if (src.checkpoint != SIZE_MAX) src.tokens = 0;   // (its checkpoints went: nothing to take)
+                    std::string ce;
+                    const auto t_cp = Clock::now();
+                    if (src.tokens <= 0)
+                        std::fprintf(stderr, "saguaro batch: slot %d: idle slot %d's checkpoint of %lld of its tokens is "
+                                             "gone; its prompt reads from %lld\n", b, src.slot,
+                                             (long long) want, (long long) j.resume);
+                    else if (copy_slot_into(src.slot, b, ck, ce)) {
+                        j.resume = src.tokens;
+                        j.ck = nullptr;   // (its running state came with the copy, as its RoPE level)
+                        j.src_copy = true;
+                        j.src_note = ck == nullptr ? "idle slot " + std::to_string(src.slot)
+                                                   : "idle slot " + std::to_string(src.slot) + "'s checkpoint";
+                        std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens of this conversation from idle "
+                                             "slot %d (%s) in %.1f ms\n", b, (long long) src.tokens, src.slot,
+                                             ck == nullptr ? "all it holds" : "its checkpoint",
+                                             std::chrono::duration<double, std::milli>(Clock::now() - t_cp).count());
+                        std::string nt = "its start copied from idle slot " + std::to_string(src.slot);
+                        note(nt.c_str(), t_cp);
+                    } else {
+                        std::fprintf(stderr, "saguaro batch: slot %d: taking %lld tokens of it from idle slot %d failed "
+                                             "(%s); its prompt reads from %lld\n", b, (long long) want, src.slot,
+                                             ce.c_str(), (long long) j.resume);
+                    }
+                }
             }
             j.at = j.resume;
             if (yarn_rows) {   // the level it reads on at (a move runs at the set-up, with the slot's state restored)
@@ -17638,8 +17875,31 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             if (adm_cancel[(size_t) b]) {   // BSTOP while it waited paused
                 adm_cancel[(size_t) b] = 0;
-                end_slot();
-                std::printf("BRA %d 0 cancel\n", b);
+                // G10: the read stopped at a chunk boundary, but chunks it handed to the later stages may still
+                // stand on their streams (P124q's pair): the pipeline drains and the stages sync before the slot
+                // may claim its sessions sit exactly where the read stopped - then its part read is kept (the
+                // solo read's #1620, batch side) and the BRA line says so; the driver sends the next BGEN back.
+                int64_t kept = 0;
+                if (pipe_drain()) {
+                    bool synced = true;
+                    for (size_t k = 0; k < stages.size() + 1 && synced; ++k) {
+                        const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
+                        synced = strata::core::device_sync() == cudaSuccess;
+                    }
+                    if (synced) {
+                        std::vector<ConvCheckpoint> grid;
+                        for (ConvCheckpoint& c : j.grid_ck)
+                            if (!c.ids.empty() && (int64_t) c.ids.size() <= j.at) grid.push_back(std::move(c));
+                        kept = keep_stopped_read(b, j.r, j.resume, j.at, grid,
+                                                 j.have_msg && (int64_t) j.msg_ck.ids.size() <= j.at ? &j.msg_ck : nullptr,
+                                                 j.have_ck && (int64_t) j.turn_ck.ids.size() <= j.at ? &j.turn_ck : nullptr);
+                    }
+                }
+                if (kept == 0) end_slot();
+                std::fprintf(stderr, "saguaro batch: slot %d: its paused read was cancelled at %lld of %lld tokens%s\n", b,
+                             (long long) j.at, (long long) j.n,
+                             kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
+                std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                 std::fflush(stdout);
                 return AdmEnd::done;
             }
@@ -17953,14 +18213,69 @@ vs.d_skip_usage = gs.d_skip_usage;
             j.rows += pipe_rows - rows0;
             if (!pump_ok) return AdmEnd::fatal;   // (pump said ERR)
             if (!read_ok) {
-                end_slot();
                 if (adm_stop.load()) {
-                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)\n",
-                                 b, j.read_ms);
-                    std::printf("BRA %d 0 cancel\n", b);
+                    // G10: the stop ended the run at a chunk boundary; the run's earlier chunks stand in flight on
+                    // the stages' streams (P124q's pair again): the pipeline drains and the stages sync first.  But
+                    // the stopped run's chunks that had STARTED are fully computed and the GDN/conv recurrence
+                    // commits per chunk: its sessions sit somewhere PAST `j.at` (where the last run COMPLETED),
+                    // between two checkpoints - exactly the solo path's read cut inside a window, answered the
+                    // P124b way: the deepest checkpoint at or below `j.at` goes back into the slot's sessions and
+                    // the keep stands at ITS position - the only position the sessions provably sit at once
+                    // restored, and what `kept=<n>` may claim (the solo path's #1620 keeps only at an exact
+                    // position and P124b restores before keeping; a keep of a state in between would double-fold
+                    // the committed tokens' recurrent state on the resume).  No such checkpoint: keep nothing.
+                    if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
+                    if (!sync_stages()) {
+                        std::printf("ERR a device sync after the cancelled read failed\n");
+                        std::fflush(stdout);
+                        return AdmEnd::fatal;
+                    }
+                    int64_t kept = 0;
+                    if (!j.r.img && !sl.tainted) {   // (a keep these refuse could not land in the slot either)
+                        const ConvCheckpoint* land = nullptr;
+                        auto deeper = [&](const ConvCheckpoint& c) {
+                            const int64_t L = (int64_t) c.ids.size();
+                            if (c.imgs.empty() && L > 0 && L <= j.at && c.stage_parts.size() == stages.size() &&
+                                (land == nullptr || L > (int64_t) land->ids.size())) {
+                                bool same = true;   // (the slot's old checkpoints can hold another conversation)
+                                for (int64_t i = 0; same && i < L; ++i) same = c.ids[(size_t) i] == (int32_t) ids[(size_t) i];
+                                if (same) land = &c;
+                            }
+                        };
+                        for (const ConvCheckpoint& c : sl.checks) deeper(c);
+                        for (const ConvCheckpoint& c : j.grid_ck) deeper(c);
+                        if (j.have_msg) deeper(j.msg_ck);
+                        if (j.have_ck) deeper(j.turn_ck);
+                        if (land != nullptr) {
+                            bool back = true;
+                            for (size_t k = 0; back && k < n_st; ++k) {
+                                const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
+                                back = checkpoint_restore(k == 0 ? *land : land->stage_parts[k - 1],
+                                                          *bslot_ss[k][(size_t) b], g);
+                            }
+                            if (back) kept = (int64_t) land->ids.size();
+                            else std::fprintf(stderr, "saguaro batch: slot %d: the cancelled read could not go back to "
+                                                      "its checkpoint of %lld tokens: what it read is dropped\n",
+                                              b, (long long) land->ids.size());
+                        }
+                    }
+                    if (kept > 0) {
+                        std::vector<ConvCheckpoint> grid;
+                        for (ConvCheckpoint& c : j.grid_ck)
+                            if (!c.ids.empty() && (int64_t) c.ids.size() <= kept) grid.push_back(std::move(c));
+                        kept = keep_stopped_read(b, j.r, j.resume, kept, grid,
+                                                 j.have_msg && (int64_t) j.msg_ck.ids.size() <= kept ? &j.msg_ck : nullptr,
+                                                 j.have_ck && (int64_t) j.turn_ck.ids.size() <= kept ? &j.turn_ck : nullptr);
+                    }
+                    if (kept == 0) end_slot();
+                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
+                                 b, j.read_ms,
+                                 kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
+                    std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                     std::fflush(stdout);
                     return AdmEnd::done;
                 }
+                end_slot();
                 std::fprintf(stderr, "saguaro batch: slot %d: the prompt read failed: %s\n", b, read_err.c_str());
                 // P124q (mangonel, 11-28): a read the staging / backing gate REFUSED (163840 cells held, 165888
                 // reached) fails THIS request - the BRE below is the server's request error (engine_refusal) - and
@@ -18000,7 +18315,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return AdmEnd::paused;
             }
             std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.grid_ck);   // SAGUARO_SLOT_GRID
-            if (j.yarn_mv || j.resume <= 0) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+            // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
+            if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
             else turn_slot[(size_t) b].begin(j.resume);
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -18027,6 +18343,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.adm_rows = j.rows;
             sl.adm_tokens = n;
             sl.adm_reused = j.resume;
+            sl.adm_src = j.src_note;   // P125v: idle slot N, when its start was copied from there
             // (no first draft: that needs the last prompt token's row, which the slot's first window computes)
             ver.set_slot_sampling(b, j.r.sp);
             std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
@@ -18128,6 +18445,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if ((int64_t) c.ids.size() > resume) return false;   // (a turn checkpoint to restore: the queued way)
                 }
             }
+            // P125v: another idle slot holds more of this prompt than the slot itself does: the queued way, which
+            // copies it over into this slot before its read (the lane reads straight through the windows from what
+            // this slot holds and would read those tokens again).
+            if (adm_deepest_slot(r.ids, false, yarn_rows && n <= yarn_thr, b).tokens > resume) return false;
             if (!strata::program::fast_lane::eligible_len(n, resume, fast_lane_max)) {
                 // context-aware fast-lane limit (read-stall fallback): past SAGUARO_FAST_LANE_MAX, this read still
                 // goes by lane while its rows on the lane's measured row cost stay under the prompt path's measured
@@ -18731,10 +19052,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.checks.clear();
                 };
                 if (j.stop.load()) {
-                    end_slot();
-                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)\n",
-                                 b, j.read_ms);
-                    std::printf("BRA %d 0 cancel\n", b);
+                    // G10: every piece of it landed or was taken back (inflight is 0 here, and a piece's last-stage
+                    // chunk has run before its inflight clears) - `done_at` is what the read really committed: keep
+                    // it as the slot's cached conversation, the way a finished read leaves its slot (the solo read's
+                    // #1620, batch side), and say so on the BRA line for the driver.
+                    const int64_t done_at = std::max(j.resume, j.done_at.load());
+                    std::vector<ConvCheckpoint> grid;
+                    ConvCheckpoint msg, turn;
+                    adm_keep_checkpoints(j, done_at, grid, msg, turn);
+                    const int64_t kept = keep_stopped_read(b, j.r, j.resume, done_at, grid, &msg, &turn);
+                    if (kept == 0) end_slot();
+                    std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
+                                 b, j.read_ms,
+                                 kept > 0 ? (" (keeps " + std::to_string(done_at) + " read: G10)").c_str() : "");
+                    std::printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
                     std::fflush(stdout);
                     return true;
                 }
@@ -18791,7 +19122,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.gparts.clear();
                 j.gpart_ok.clear();
                 std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, grid_new);
-                if (j.yarn_mv || j.resume <= 0) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+                // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
+                if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
                 else turn_slot[(size_t) b].begin(j.resume);
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -18818,6 +19150,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.adm_rows = j.rows;
                 sl.adm_tokens = n;
                 sl.adm_reused = j.resume;
+                sl.adm_src = j.src_note;   // P125v: idle slot N, when its start was copied from there
                 {   // where its time went, from its BGEN
                     auto at = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - j.t_bgen).count(); };
                     const int64_t su = j.setup_us.load();

@@ -19,6 +19,7 @@
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -686,6 +687,13 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_pa
                 }
                 std::fprintf(stderr, "glm fast: CUDA%d RAM arena %.2f GB in row halves (nodes %d / %d, %zu slots)\n", dev,
                              bytes / 1073741824.0, n0, n1, bytes / rl->stride);
+                static std::atomic<bool> nb_warned{false};
+                if (!nb_warned.load(std::memory_order_relaxed) && maya::core::glmnuma::proc_numa_balancing_enabled() &&
+                    !nb_warned.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "glm fast: note - kernel.numa_balancing=1 is active while SAGUARO_GLM_ROW_HALVES=1 "
+                                         "pins row halves across NUMA nodes (auto-migration can erode node-local placement; "
+                                         "consider sysctl kernel.numa_balancing=0)\n");
+                }
                 return p;
             }
             std::fprintf(stderr, "glm fast: CUDA%d row halves: mbind refused - interleaved\n", dev);
@@ -1695,16 +1703,35 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
         if (pf_ != nullptr) {
             k_extra = tail_slots(prefill_borrow_bytes());
-            // (the prestage buffer is the part that can shrink: to what the pool can lend, else none)
-            const int k_keep = pool_keep(g.n_exp_used);
-            const int k_max = per - k_keep;
-            if (k_extra > k_max && k_max > 0) k_extra = tail_slots(prefill_trim_prestage((size_t) k_max * stride_sum));
-            if (k_extra > k_max && k_max > 0) k_extra = tail_slots(prefill_trim_chunk((size_t) k_max * stride_sum));
+            // First trim prestage; Auto can also take a smaller chunk on this part before the split settles its size
+            // (#1254: prefill_fit_pool reprices both against the measured pool - against the prompt's own keep, P125w).
+            // P125w (review, card test batch 3): prefill_setup may have deepened the prompt's keep to the pool's
+            // floor already - its chunk was picked against it, so lend against the same keep (prompt_lend_keep,
+            // glm_memory.hpp: a chunk under kPromptAmortChunk stages its experts all over again per token)
+            const int k_keep0 = pool_keep(g.n_exp_used);
+            const int k_setup_keep = prefill_keep_slots();
+            const int k_keep = k_setup_keep > 0 && k_setup_keep < k_keep0 ? k_setup_keep : k_keep0;
+            const int k_floor = g.n_exp_used + gf::kSpares;   // (pool_keep's floor: a route and the spares)
             // (a prompt runs alone - no decode beside it, unlike the vision encoder's lending below - so its main
             // slots need little more than one route's experts and the spares)
-            if (pf_ != nullptr && per - k_extra < k_keep) {
-                std::fprintf(stderr, "glm prefill: CUDA%d the pool (%d slots/layer) cannot lend %zu MB - token by token\n",
-                             dev_, per, prefill_borrow_bytes() >> 20);
+            // P125w (mortar's card test on the plan): a pool that lands exactly ON the keep lends no slot at all (a
+            // k_max of 0 skips every trim and the whole batched prompt path goes away - the 12.43x read of that run,
+            // token by token at 89.2 ms a token where the same card's 768-token chunks ran 11.2).  prompt_lend_keep
+            // (glm_memory.hpp, lend_keep_floor widened by the review's batch 3) deepens the lend to the floor for
+            // that card and for one whose keep affords only chunks under kPromptAmortChunk tokens - card test batch
+            // 3 measured what those cost: 768-token chunks at 8.29 ms a token against 1536-token chunks at 5.86, the
+            // same card, every chunk staging about the same experts either way.  The main segments still hold the
+            // floor the pool's own sizing needs (need below) and what a prompt borrows comes back when it ends.
+            const int k_deep = glmfast::prompt_lend_keep(per, k_keep, k_floor, prefill_chunk());
+            // the deepened lend goes first when the shallow one would not hold the keep: #1254's reprice is one-way
+            // like the trims it replaced, and a chunk capped to fit a 1-slot keep does not grow back when a 3-slot
+            // keep turns out to be allowed
+            const int k_try = per - k_extra < k_keep ? k_deep : k_keep;
+            if (per - k_extra < k_try && per - k_try > 0) k_extra = tail_slots(prefill_fit_pool(per, k_try));   // (#1254)
+            if (per - k_extra < k_deep) {
+                std::fprintf(stderr, "glm prefill: CUDA%d the pool (%d slots/layer, %d kept) cannot lend %zu MiB "
+                                     "(%zu MiB available) - token by token\n", dev_, per, k_deep,
+                             prefill_borrow_bytes() >> 20, ((size_t) std::max(0, per - k_deep) * stride_sum) >> 20);
                 prefill_destroy();
                 k_extra = 0;
             }
@@ -3938,6 +3965,28 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     for (int s = 0; s < R.n && (int) cal_all.size() < 4 * kCalSets; ++s)
         if (R.st[(size_t) s] == FastState::kRHold && R.key[(size_t) s] / g.n_expert == il_cal)
             cal_all.push_back(R.slot((size_t) s));
+    const size_t cal_primary = cal_all.size();
+    if (cal_primary > 0 && (int) cal_all.size() < 4 * kCalSets &&
+        getenv("SAGUARO_GLM_CPU_LANE_CHECK") == nullptr && !F->L[(size_t) il_cal].exl3) {
+        const auto& L0 = F->L[(size_t) il_cal];
+        const auto& F0 = F->cpu_fmt[(size_t) il_cal];
+        for (int s = 0; s < R.n && (int) cal_all.size() < 4 * kCalSets; ++s) {
+            if (R.st[(size_t) s] != FastState::kRHold || R.key[(size_t) s] < 0) continue;
+            const int il2 = R.key[(size_t) s] / g.n_expert;
+            if (il2 == il_cal || il2 < l0_ || il2 >= lt_ || il2 >= (int) F->cpu_fmt.size()) continue;
+            const auto& L2 = F->L[(size_t) il2];
+            const auto& F2 = F->cpu_fmt[(size_t) il2];
+            if (L2.exl3 || L2.blob != L0.blob || L2.gu_bytes != L0.gu_bytes || L2.down_off != L0.down_off ||
+                F2.gu_type != F0.gu_type || F2.u_type != F0.u_type || F2.d_type != F0.d_type ||
+                F2.n_embd != F0.n_embd || F2.n_ff != F0.n_ff)
+                continue;
+            cal_all.push_back(R.slot((size_t) s));
+        }
+        if (cal_all.size() > cal_primary)
+            std::fprintf(stderr, "glm fast: CUDA%d CPU lane calibration sample expanded across compatible layers: "
+                                 "%zu -> %zu experts (%.1f MiB)\n",
+                         dev_, cal_primary, cal_all.size(), (double) (cal_all.size() * L0.blob) / 1048576.0);
+    }
     if (cal_all.empty()) {   // nothing in RAM: the lane would never run (a complete pool: every expert in VRAM)
         std::fprintf(stderr, "glm fast: CUDA%d CPU lane off: the RAM tier holds no expert\n", dev_);
         return true;
@@ -7864,6 +7913,7 @@ bool Glm5Model::fast_token(int32_t token, std::string& err) {
         err = "glm fast: output head (type " + std::to_string(ow.type) + ")";
         return false;
     }
+    tail->dump_logits(tail->sc_ + tail->sc_logits, 1, FT->cs);
     gf::argmax(tail->sc_ + tail->sc_logits, g.n_vocab, FT->tok, FT->cs);
     cudaMemcpyAsync(FT->tok_h, FT->tok, sizeof(int), cudaMemcpyDeviceToHost, FT->cs);
     cudaEventRecord(FT->ev_done, FT->cs);
@@ -8742,6 +8792,7 @@ bool Glm5Model::spec_tail(Glm5Model* head, int64_t p, std::string& err) {
             m->pick_tokens(m->sc_ + m->sc_logits, 1, *m->mtp_sample_, nullptr, 0, m->d_tok_, FL->cs);
             cudaMemcpyAsync(FL->tok_h, m->d_tok_, sizeof(int), cudaMemcpyDeviceToHost, FL->cs);
         } else {
+            m->dump_logits(m->sc_ + m->sc_logits, 1, FL->cs);
             gf::argmax(m->sc_ + m->sc_logits, g.n_vocab, FL->tok, FL->cs);
             cudaMemcpyAsync(FL->tok_h, FL->tok, sizeof(int), cudaMemcpyDeviceToHost, FL->cs);
         }

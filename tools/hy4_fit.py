@@ -28,7 +28,12 @@ T4_ARGS = ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]
 T4_ENV = {"HY4_HOT": "1", "HY4_VISION_F16": "1"}
 T4_CONTEXT = 131072
 PLAIN_CONTEXT = 32768                               # (the largest context each size's plan lists)
-CONTEXTS = [8192, 32768, 65536, 131072]
+CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (1M: the model's own trained context - the GGUF's
+                                                                   #  context_length; G4 offers it, the elastic K/V
+                                                                   #  of G3 keeps it free until a conversation writes)
+# the elastic start step (src/hy4/hy4_elastic.hpp's host step, HY4_KV_HOST_STEP): the positions whose rows and
+# indexer pools a start charges; deeper contexts cost what a conversation writes, step by step (G3/G4)
+START_STEP = 32768
 MARGIN_GIB = 0.5
 # (decode tok/s, read tok/s): Maya-S on 4x Tesla T4, GPU clocks locked (bench/hy4/RESULTS.md)
 MEASURED = {"maya-s": (32, 590)}
@@ -36,13 +41,14 @@ MEASURED = {"maya-s": (32, 590)}
 
 def need_gib(plan: dict, ctx: int) -> float:
     """GiB of VRAM a size takes for all that is not a routed expert at this context: the plan's figure of the nearest
-    context listed at or below it, plus the cache's growth from there (16.6 KB a position)."""
+    context listed at or below it, plus the cache's growth from there up to the elastic start step (16.6 KB a
+    position).  Past the step the context is elastic - a 1M ceiling loads with the same memory as a 32K one (G4)."""
     table = {int(k): float(v) for k, v in (plan.get("need_gib") or {}).items()}
     if not table:
         return 0.0
     below = [c for c in table if c <= ctx]
     base = max(below) if below else min(table)
-    return table[base] + max(0, ctx - base) * 16640 / 2**30
+    return table[base] + max(0, min(ctx, START_STEP) - base) * 16640 / 2**30
 
 
 def equal_group(cards: list, n: int = T4_GROUP) -> list:

@@ -26,7 +26,7 @@ this project's hardware.
 
 | | |
 | --- | --- |
-| **GPU** | NVIDIA, Linux. Four equal 16 GB cards (four Tesla T4s) are what it was measured on. Everything that is not a routed expert - attention, the head, the cache: about 10 GB at a 32K context, 11.5 GB at 131K - has to fit in VRAM; the experts fill the rest and the others run on the CPU. |
+| **GPU** | NVIDIA, Linux. Four equal 16 GB cards (four Tesla T4s) are what it was measured on. Everything that is not a routed expert - attention, the head, the cache - has to fit in VRAM: about 10 GB, and the same whatever context you pick: past the elastic start step (a 32K step of positions) the context costs nothing at the load, its rows and the indexer's pools grow with what a conversation writes. The experts fill the rest and the others run on the CPU. |
 | **RAM** | Enough for VRAM + RAM to reach the size's figure above (Maya-S: 64 GB), plus the system's own. |
 | **Disk** | An NVMe SSD with 117 GB for Maya-S (trunk, table, vision tower). The table is read on every token: no spinning disk. |
 
@@ -56,7 +56,11 @@ context and `HY4_HOT=1`, which places the experts in VRAM by the scores shipped 
 `HY4_VISION_F16=1` (the vision tower's GEMMs on FP16 tensor cores: a T4 has no BF16 ones; `HY4_VISION_FP16` is
 upstream's name for the same switch - `1` or `0` forces it either way on any card, and the AMD build picks FP16 by
 itself on gfx906 and RDNA 1 / 2, where hipBLAS has no BF16 GEMM). Any other set of cards, AMD ones included, gets
-the engine's own choices (`--tp auto`, `--chunk auto`) at a 32K context.
+the engine's own choices (`--tp auto`, `--chunk auto`) at a 32K context. The Context menu (and the Models page) offers
+up to the model's own **1M tokens** (the pack's `context_length`): with the elastic K/V below a 1M start asks the
+cards for the same memory as a 32K one and places the same experts - only a conversation that reaches past the step
+pays, step by step, in RAM (the streamed rows) and in whatever VRAM the run keeps free. The dashboard marks
+contexts past 131K "not tested yet" until the card runs say otherwise.
 
 **Tesla T4s: lock the GPU clocks before you start.** While a card waits its turn it idles its clock down; with the
 layers split across the four cards the model wrote 7.6 tok/s unlocked and 15.4 locked here, and every figure below is
@@ -137,6 +141,21 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
 - **VRAM reserve held for the whole run (#1026):** with `--reserve-gb` given, what a start and its requests allocate
   after the plan is measured and kept free beside the reserve from the next start on (the pack's `vram-late.txt`);
   `SAGUARO_HY4_LATE_MB=<MiB>` fixes the figure (`0`: the reserve alone), `SAGUARO_HY4_LATE_FILE` names another file.
+- **Elastic K/V (G3/G4): context not in use costs nothing.** The KV-streaming rows in pinned RAM register a granule
+  (one `HY4_KV_HOST_STEP` step of positions, 32768 by default) only when a conversation writes into it - a start
+  pins 0 MiB, and its INFO line says so ("the rows' pin grows with use ... up to X GB"); the whole-context rows in
+  VRAM and (since G4) the indexer's pooled keys - a row a group of `kpool` positions - are reservations backed by
+  doubling regions as the conversation reaches those positions. What a start *charges* - and so how many experts
+  land in VRAM - is one such step of rows and pools, not `--max-context`: 131072 and 1048576 configure and answer
+  the same; a conversation deeper than the step pays from the RAM (the pin) and from the VRAM the run keeps free,
+  and where a machine runs out it ends that request with `KV streaming: no more pinned memory ...` or
+  `elastic KV rows: ... cannot back ...` and the engine lives. Both are on; `HY4_KV_HOST_ELASTIC=0` /
+  `HY4_KV_VRAM_ELASTIC=0` pin / allocate the whole context as before (and the plan then charges the whole context
+  too). The rows, the pools, the kernels and the answers are the same either way. On a context of several hundred
+  K, `--kv-spill` is the RAM's ceiling: the newest rows in RAM, the rest on the drive.
+- **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
+  the members' wire in 16 bits, and past 65536 pools it does not fit): the same picks and the same answers, a
+  little more work per prompt chunk.
 - **Hand-offs between GPUs (layer split, #1100):** a peer copy only where it is offered, the IOMMU does not translate
   and a test copy arrives right, else through pinned host memory (`HY4_HOST_STAGE=1` always, `HY4_STAGE_MB` its
   pieces). Tensor parallel turns no peer access on.
