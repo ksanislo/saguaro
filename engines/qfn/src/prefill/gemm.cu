@@ -765,7 +765,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 // slices, into the instance's own buffers, and the product runs as the FP16 GEMM (fp32 accumulate) on the tensor
 // cores.  Finite values beyond FP16's range are clamped to +-65504 (#540) instead of becoming Inf.  A beta = 1
 // product (SAGUARO_PREFILL_BF16X2's remainder, ~2^-9 of the original, deep in FP16's subnormal band) keeps cuBLAS.
-//   Default: on for compute capability 7.0 - 7.4 (Volta: only the experimental SAGUARO_EXPERIMENTAL_SM60 build runs
+//   Default: on for compute capability 7.0 - 7.4 (Volta: only a pre-sm_75 build (SAGUARO_PRE75_BUILD) runs
 //   there), OFF for 7.5 (RTX 20 in the ready-made engine: the sums round differently, so it is opt-in until it has
 //   been gated).  SAGUARO_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
@@ -791,7 +791,7 @@ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st, 
     if (n <= 0) return;
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n, slot);
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
+#if defined(SAGUARO_PRE75_BUILD)   // Pascal: a pre-sm_75 build only
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
@@ -844,7 +844,7 @@ bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-by
 }
 constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
 
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
 // ---- Pascal, opt-in (SAGUARO_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
 // Measured on a Tesla P40 (sm_61) with cuBLAS 12.4.5.8 (bench/results/2026-10-12-p40-sm61-kernels).  For FP16
 // operands with FP32 sums cuBLAS has two Maxwell kernels there, maxwell_sgemm_fp16_64x64 and _32x128, and picks the
@@ -893,7 +893,7 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
 #endif
 }  // namespace
 #endif
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
 void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
 #else
 void gemm_set_dense_f32(int) {}
@@ -1017,7 +1017,7 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__) || defined(SAGUARO_PRE75_BUILD)
     return false;
 #else
     return bf16_path() == 1;
@@ -1069,7 +1069,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldx == 0 && rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true)) return;
 #endif
 #if !defined(__HIPCC__)
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     constexpr bool kPascalPath = true;
 #else
     constexpr bool kPascalPath = false;
@@ -1103,7 +1103,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             for (int64_t n0 = 0; n0 < N; n0 += w_rows) {
                 const int64_t nn = std::min<int64_t>(w_rows, N - n0);
                 if (path == 2) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
                     float* const wf = reinterpret_cast<float*>(tc_w_);
                     float* const xf = reinterpret_cast<float*>(tc_x_);
                     bf16_to_f32(W + n0 * K, wf, nn * K, (cudaStream_t) stream_);
@@ -1182,7 +1182,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         return;
     }
 #endif
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
     // Pascal, SAGUARO_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
     if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
         const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32

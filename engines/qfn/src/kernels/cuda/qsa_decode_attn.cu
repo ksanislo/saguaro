@@ -464,7 +464,7 @@ bool attn_v3_on() {
 // PR #540 (sskver): the same attention with fewer shuffles and less shared-memory traffic, bit for bit the kernel
 // above (same operands, same order); +7% prompt speed on a V100, where this kernel reads every prompt chunk.  It
 // uses more registers (80 vs 38 on sm_70), so on CUDA it runs on cards below sm_75 only, and exists only in the
-// experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON).  HIP: built for wave32 cards (not the gfx906 wave64 backend) and
+// pre-sm_75 build (SAGUARO_PRE75_BUILD).  HIP: built for wave32 cards (not the gfx906 wave64 backend) and
 // run on gfx103x (RDNA2), with 8 cells per step and the butterfly's lane exchanges in registers (DPP / permlanex16)
 // instead of ds_bpermute: there the score loop is bound by the LDS pipe (the q reads and ds_bpermute share it), not by
 // occupancy - 8 cells per step at 7 waves/SIMD beat 1 cell at 9.  Every other card keeps exactly the kernel above.
@@ -472,7 +472,7 @@ bool attn_v3_on() {
 // no DPP it is the Daily's (be4cf1c) attn_chunk_kernel line for line - the same reduce12 scores, the same cell-major
 // probabilities and the same four-cell value fold - except that `spt` shares `sq`'s storage here (no arithmetic
 // change).  Without the variable nothing selects it on a card at or above sm_75.
-#if defined(STRATA_EXPERIMENTAL_SM60) || !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_PRE75_BUILD) || !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)
 #define STRATA_ATTN_PRE75_BUILT 1
 #endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -869,7 +869,7 @@ bool query_swizzle_gfx906_device() {
 }
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
-// CUDA: the current device is below sm_75 (experimental build) or SAGUARO_ATTN_DAILY=1 (any card); HIP: it is gfx103x
+// CUDA: the current device is below sm_75 (pre-sm_75 build) or SAGUARO_ATTN_DAILY=1 (any card); HIP: it is gfx103x
 // (per device: a layer split can mix cards).
 // SAGUARO_ATTN_PRE75=0 turns PR #540's kernel off (A/B); on HIP =1 also runs it on another wave32 card.
 bool pre75_attn() {
@@ -878,7 +878,7 @@ bool pre75_attn() {
         return e == nullptr ? -1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : -1;
     }();
     if (env == 0) return false;
-#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__) && !defined(SAGUARO_PRE75_BUILD)
     return daily_attn();   // the ready-made engine: upstream's attn_chunk_kernel unless SAGUARO_ATTN_DAILY=1
 #else
 #if !defined(__HIPCC__)
