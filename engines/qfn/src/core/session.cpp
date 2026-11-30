@@ -490,6 +490,18 @@ public:
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
     if (gr.captured) return true;
+    // P125z2 review #11 F3: a capture bakes the host bases LAYER BY LAYER, so it holds the pools' reader
+    // gates across itself and stamps the epoch AT ENTRY (the stamp used to be taken after the body: a
+    // grow/trim between layer l's base read and that stamp produced a graph stamped NEWER than the bases
+    // it baked - a replay whose check passes while it writes through an alias that was unregistered under
+    // it; the drafter/verifier captures stamped before their bodies, which is the safe order). Under the
+    // read hold no give-back can start at all: its exclusive waits for the capture, and so does its
+    // cudaDeviceSynchronize - which used to be able to land mid-capture (now mid-serve, not just at
+    // startup), both baking a base being unregistered and invalidating the capture outright. Capture
+    // RECORDS only (a synchronize inside a capture is illegal), and cudaGraphInstantiate waits on no
+    // stream, so no guard here crosses a synchronize the way the verify recaptures used to.
+    strata::core::SessionHostReadGuards host_read(s);
+    gr.host_epoch = host_read.epoch;   // the fold as of entry == the bases every layer of the body reads
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
@@ -570,7 +582,8 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         if (qsa) ++qsa_index;
     }
     gr.captured = true;
-    gr.host_epoch = session_host_epoch(s);   // P125z2: stamp the bases the graphs just baked
+    // (P125z2 review #11 F3: gr.host_epoch was stamped here - AFTER the body. It is stamped at entry now,
+    // under the same read hold, where the epoch cannot move between the layer base reads and the stamp.)
     gr.parts_dev = const_cast<float*>(parts);   // the address the graphs baked in; the loop copies here
     return true;
 }
@@ -1205,6 +1218,12 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: the parts staging is not mapped pinned memory";
         return false;
     }
+    // P125z2 review #11 F3: as in session_capture - the reader gates span the capture and the epoch is
+    // stamped AT ENTRY (this capture bakes every layer's host base into the one token graph, and the stamp
+    // used to be taken after the instantiate: a give-back between a layer's base read and the stamp left a
+    // graph stamped newer than its bases; and an ungated give-back's device sync could hit the capture).
+    strata::core::SessionHostReadGuards host_read(s);
+    tg.host_epoch = host_read.epoch;
     cudaStream_t cs = nullptr;
     if (cudaStreamCreate(&cs) != cudaSuccess) { err = "session_capture_token: stream create failed"; return false; }
     if (strata::core::begin_capture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -1255,7 +1274,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     tg.captured = true;
-    tg.host_epoch = session_host_epoch(s);   // P125z2
+    // (P125z2 review #11 F3: tg.host_epoch is stamped at entry now, under the capture's read hold.)
     tg.n_layers = g.n_layers;
     tg.y_src = y_miss_host;
     tg.parts_bytes = parts_bytes;
