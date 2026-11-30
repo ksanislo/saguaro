@@ -101,6 +101,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -5998,8 +5999,15 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
-        const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
-                        : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
+        // MP2 (audit B8): the batch path has no Metal arm yet - the slots would be carved through the metal_compat
+        // shim, the engine would claim batch_slots= to the server and die in the first batch kernel stub.  The Mac
+        // build refuses --batch outright (said once), reports no slots, and the server answers one at a time.
+#if defined(SAGUARO_GPU_METAL)
+        const bool on_mac = true;
+#else
+        const bool on_mac = false;
+#endif
+        const char* off = strata::program::batch_gate::off_reason(on_mac, o.serve, o.batch, split_same);
         if (off != nullptr) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
