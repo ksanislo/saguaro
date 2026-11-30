@@ -183,6 +183,13 @@ the one item marked as such.
   llama-swap host point it at the engine's own port).
 - **The terminal Monitor's Context row keeps its columns when nothing is parked:** the parked slot reads a clean fixed-width
   `0 parked` instead of `- parked ×-`.
+- **The console screens wear our desert colours, and `./saguaro.sh monitor` opens the dashboard:** the setup's screens
+  (questions, compiling, downloading, the dashboard, the log) took the web app's dark desert tokens - saguaro green,
+  the logo's sunset gradient, one palette module with no Maya hex left - and `monitor` now opens Saguaro's own
+  dashboard screen attached to a running server (the same boxes, the same one-second `/metrics` poll, and the web
+  Monitor's sections: per-chat against engine-total speeds, NOW per request with its priority, the Conversations and
+  Requests tables for parallel contexts, the Context card), q quits; the plain frames stay for `--once`, `--plain`,
+  `--vt100` and where Textual is not installed. *(docs/MONITOR.md)*
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers

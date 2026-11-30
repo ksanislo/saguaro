@@ -24,13 +24,15 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.widgets import OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 from setup_bridge import TAIL, Bridge, curl_meter, describe
 from setup_dash import Dashboard
-from setup_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INK, LINE, MUTED, OK, OK_TEXT, SETUP_CSS, THEME,
-                        TINT, Card, Output, StopScreen, clock, hints, serving_card, setup_card, splash, styled, title)
+from setup_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INK, LINE, MUTED, OK, OK_TEXT, SCREEN_VARS,
+                        SETUP_CSS, THEME, Card, Output, StopScreen, clock, hints, serving_card, setup_card, splash,
+                        styled, title)
 
 # saguaro.py's steps (setup.step) as tabs, the tuning after them, then Saguaro running (Bridge.serve): its dashboard, its log
 STEPS = {1: "This PC", 2: "Choices", 3: "Packages", 4: "Engine", 5: "Model", 6: "Pack", 7: "Images", 8: "Config",
@@ -95,8 +97,7 @@ class SetupApp(App):
         self.served = deque(maxlen=5000)                # its output (only here: it can run for days)
 
     def get_css_variables(self) -> dict[str, str]:
-        return {**super().get_css_variables(), "maya-edge": EDGE, "maya-line": LINE, "maya-tint": TINT,
-                "maya-muted": MUTED, "maya-accent-text": ACCENT_TEXT}
+        return {**super().get_css_variables(), **SCREEN_VARS}
 
     # ---------------------------------------------------------------------------------------- layout
     def compose(self) -> ComposeResult:
@@ -119,7 +120,7 @@ class SetupApp(App):
 
     def on_mount(self) -> None:
         self.register_theme(THEME)
-        self.theme = "maya"
+        self.theme = "desert"
         self.query_one("#dash").display = False
         self.query_one("#top").border_title = Text.assemble(("│", EDGE), ("Saguaro", f"bold {INK}"),
                                                             (f" v{self.version}", MUTED), ("│", EDGE))
@@ -508,6 +509,10 @@ class SetupApp(App):
             self.query_one("#dash-card", Card).show(text)
 
     def draw_tabs(self) -> None:
+        try:
+            tabs_box = self.query_one("#tabs")
+        except NoMatches:                        # (an event that arrives as the screen closes: nothing left to draw)
+            return
         spin = SPIN[self.frame % len(SPIN)]
         tabs = []
         for n in STEPS:
@@ -518,12 +523,12 @@ class SetupApp(App):
                 state, ACCENT_TEXT) + (" bold underline" if n == self.view else "")   # (done, warned or not: alike)
             mark = (spin + " ", ACCENT) if state == "run" else ("● ", OK) if state == "ready" else ""
             tabs.append(Text.assemble(mark, (STEPS[n], style)))
-        room = self.query_one("#tabs").size.width or 70
+        room = tabs_box.size.width or 70
         for sep in (" │ ", "│"):                        # (an 80-column terminal: closer together)
             line = Text(sep, LINE).join(tabs)
             if line.cell_len <= room:
                 break
-        self.query_one("#tabs", Static).update(line)
+        tabs_box.update(line)
 
     def show_keys(self) -> None:
         kind, keys = self.pending[2] if self.pending else None, []
