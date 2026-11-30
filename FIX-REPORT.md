@@ -145,3 +145,118 @@ is exactly where the KL card should check it.
 - The two inkling2 serve suites: not run (constraint, finding 6); compiled, and their `server.`/`frontend.`
   references resolved against the imported modules.
 - HIP syntax check: still impossible here (no ROCm) - CI gate, as in U84a and the merge report.
+
+# Round 2 - merge with dev (REVIEW-RESULT.md's FIX-FIRST: "bring dev in and resolve the conflicts")
+
+One finding: dev (`saguaro/qfn-first`, 6118d904e) moved 142 commits past our merge base `fba6d7e02` and the
+branch no longer merges. A real `git merge saguaro/qfn-first` (no rebase): the conflicts were exactly the four
+places the review names; everything else auto-merged (saguaro.py, serve/server.py, serve/frontend.py,
+serve/test_inkling2_frontend.py, src/hy4/hy4_model.cu, src/ds4/ds4_model.cu, .github, CHANGELOG, docs).
+Commits: `efd95c42f` (the merge and its resolutions), `ac981ef5d` (a resolution fixup - the staged add had gone
+in before the last edit, see the fetch paragraph), `8e1e02f76` (the rename gate, below).
+
+## src/ik2/ik2_main.cu hunk 1 (~12631): the #1381 nopin rule vs upstream's split_unpin_plan + pin_ram_check
+
+Kept both, as the review says. What came in from dev (its commit `611567283` "upstream #1381: plans the two-GPU
+split before pin_later, skips host pinning for GPU-1-held experts"): the layer tables (tab_blob/tab_sc) allocated
+first (two_setup's off_tables fills them), and when `pin_later && g_two.want` the two_setup runs EARLY - before
+the pins - so it says which experts not to pin. Their share is then never read into host blocks: at that point
+every expert still starts `nopin` (the load's assign), so two_setup's `copy_in` takes the peers' experts straight
+from the files' mapping - the RAM holds only what no GPU holds. The nopin rule keeps #1381's OR, widened from
+`g_two.own` (GPU 1's own alone, dev's two-GPU world) to `g_held` - upstream's marker for every peer's own, so a
+3+ GPU split skips host copies of all its peers' experts, the same reason the block above it is N-peer now.
+Upstream's block is kept too: `split_unpin_plan(M, off_value)` and the `pin_ram_check` stay. Both mechanisms do
+the same job upstream's way and #1381's way - and they must not both plan: split_unpin_plan is a *prediction* of
+the peer's share (it fires under RAM pressure or SPLIT_PIN=0 and is consumed by the two_setup that runs later,
+pass 0 of `two_setup_one`), while the early two_setup is the *exact* split, already executed and never run twice.
+So where the early one ran, `g_split_unpin` is 0 - the prediction has no two_setup left to feed, and the marked
+bytes would only wander through `pin_from_file` later - and where it did not (no split, or !pin_later),
+upstream's plan runs exactly as v1.1.86 has it. That is also the answer to the review's alternative question:
+upstream v1.1.86 does do #1381's job its own way - `split_unpin_plan` (src/ik2/ik2_main.cu:5433, called at
+:12652) marks the peers' share out of RAM before the pins - but only as a prediction and only under RAM
+pressure; dev's port is exact and unconditional. Both kept, the prediction gated off when the exact plan ran.
+
+## src/ik2/ik2_main.cu hunk 2 (~13026): dev's early-setup path inside upstream's block
+
+Upstream's block is kept whole - `pfx_reserve`, the split entry with its `peer_all` graph rule (which supersedes
+dev's plain `SAGUARO_IK2_TWO_GRAPH` line: upstream's `tg ? atoi(tg) != 0 : g_mpart.on` rides the same env and
+adds the parts default; dev's line sat in the shape this block replaced), the lane timings, `split_pin_rest`,
+`ahead_setup`, `pfx_init` - and inside it dev's entry guard: `two_early_done ? g_two.on : two_setup(M, EC,
+off_value, false)`. What the early setup fixed (kept): the split's room is planned before the pins, so the pins
+skip what the peers hold, and the setup is not redone (a second two_setup would plan the room against its own
+allocations - `two_room` would see the peers' own blocks as free space). Dev's `two_early_done` had to move to
+function scope (beside `off_cache`): upstream's !off_cache split of the block broke dev's scope assumption.
+
+Why a textual keep-both was not enough - the one place the two halves genuinely interact (commit `ac981ef5d`):
+upstream's two_setup ends with `if (reserve) pfetch_setup(M, tier, value)`, and pfetch_setup's fetch timing
+copies FROM `g_offs.host[lm]` - the pinned host experts (:5775). Dev's load order has no use for that array and
+never needs it early, and dev had no SPLIT_FETCH at all; at the early call the pins have not run, so the array
+is empty and its timing would fault. The merge defers it: the early call computes and holds out the staging
+reserve exactly as upstream does (the peers' room is subtracted before any peer takes a byte, so the staging
+still fits), saves the tier, and the split's entry at the lane - where the pins, the host array and
+`g_offs.host` all exist - runs the deferred `pfetch_setup`, then rebuilds the tables the way two_setup does
+after its fetch (`g_offs.tick = ~0ull; off_tables(M)`), because the early split's off_tables predates the fetch
+and the token path's tab_tok wants the fetched marks. Upstream's ordering relative to the lane decision is
+kept: pfetch's split-lane timing (its :5818 block) decides before the entry's `!g_pfetch` lane block sees it.
+`split_pin_rest` inside two_setup stays a no-op on the early call (`g_split_unpin` is 0 there) and the entry's
+`split_pin_rest` stays for the planned path.
+
+## docs/HY4-FLASH.md: one hunk, both sides' facts kept
+
+Our `HY4_KV_GROW` bullet (finding 5's row) and dev's `Elastic K/V on AMD (G12)` bullet both stay, one after the
+other, hanging off the shared elastic-K/V paragraph; the `K, --kv-spill` wrap takes dev's two-space indent (the
+conflict was only the indentation plus the two bullets - the sentence itself existed on both sides).
+
+## docs/SETTINGS.md: one hunk, dev's sentence wins
+
+The Pascal-tuning paragraph's build sentence: dev's side is the current truth (S11 dropped qfn's
+`STRATA_EXPERIMENTAL_SM60` gate - engines/qfn/cmake/saguaro_old_names.cmake:24 only translates old cache entries
+now, and tools/test_setup_qfn.py pins the gate out of the build), while our side named
+`-DMAYA_EXPERIMENTAL_SM60` - an option that exists nowhere in the merged tree except in that doc line itself
+(checked at HEAD). So: the sm_60/61/70 tier "needs the pre-Turing build ... a supported tier since 1.2.5, no
+extra flag". Not a fact dropped: the flag our side quoted is gone, so quoting a gone name as live would have
+been the false fact.
+
+## The rename gate broke on dev's new text -> 8e1e02f76
+
+`tools/saguaro/rename_upstream.py --check` (the review's own command) failed on the merged tree: dev's rewritten
+tools/test_setup_qfn.py quotes the gone gate bare twice (:524 docstring, :649 the `assertNotIn` that pins it
+out of the top CMakeLists), where pre-merge the tree only ever wrote `-DSTRATA_EXPERIMENTAL_SM60=ON`, and the
+settings pass keeps build-flag spellings (`is_build_flag`) but rewrites bare old-prefixed names. The tool wanted
+to rename the test's strings to `SAGUARO_EXPERIMENTAL_SM60` - a name that never was - so the name joined
+rename_rules.ALLOW (the sanctioned "stays on purpose" list, same class as `STRATA_USE_HIP`: a name that lives
+only inside engines/qfn's own project, which the tool skips wholesale). --check OK after (`scratch/devmerge-rename-check.log`).
+
+## Builds (new dirs under scratch/, nvcc 13.1, no GPU)
+
+- `scratch/u85dev-sm75-cuda`: fresh configure (`-DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75
+  -DMAYA_BUILD_TESTS=ON -DSAGUARO_QFN=OFF`, Release). `saguaro-ik2`, `saguaro-hy4`, `saguaro-ds4` + `ik2_plan_test`
+  + `hy4_elastic_test`: 135/135, 0 errors (`scratch/u85dev-cmake-configure.log`, `scratch/u85dev-build.log`).
+  Those are every engine the merge diff touches: its src/ part is exactly ik2_main.cu, hy4_model.cu,
+  hy4_elastic.hpp, ds4_model.cu (no mm3/glm/kernels/core source moved), and the block the review calls
+  kernels/core is engines/qfn's own strata core+kernels, built next. ik2_main.cu's own warnings are the same
+  eight carried from the pre-merge sm_75 build; dev's hy4_model.cu rides two style warnings of its own
+  (#940-D at :8668, #177-D ffe) - compiled as dev has it, warnings not errors with MAYA_WERROR off.
+- `scratch/qfn-sm75`: `tools/qfn/build.sh` with `QFN_GGML_DIR` pointed at the pinned-commit llama.cpp this
+  configure had already fetched under scratch/ (same `3cf03257f` as setup.py's pin): **QFN BUILD OK** -
+  saguaro-qfn + libstrata_kq.so + libstrata_kq_tab.so (`scratch/qfn-sm75.cmake.log`, `.build.log`).
+  `serve/qfn_engine.py`: still byte-unchanged - the merge touches neither it nor `engines/qfn/serve/server.py`
+  (diff empty), so no extractor run is due, and nothing here touched it.
+
+## Tests (this round, one at a time, no GPU, no servers; logs scratch/devmerge-*.log)
+
+- `ik2_plan_test`: **ok**. `hy4_elastic_test`: **ok** (both from the new build).
+- `serve/test_server`: **OK (213)**. `serve/test_priority`: **OK (95)**. `serve/test_dashboard`: **OK (99)**.
+  `tools/run_qfn_serve_tests.py`: **OK (13)**. `serve/test_tools`: **OK (29)** - the ds4 chat_template case that
+  errored on the pre-merge branch now passes; the merge changed neither the test nor that template (checked),
+  dev's auto-merged ds4/serve changes land it.
+- `tools/saguaro/rename_upstream.py --check`: **OK** after the ALLOW line.
+- HIP syntax check (`tools/hip_syntax_check.py --rocm ...`): **not run** - the toolchain the review names
+  (`/data/llm/toolchains/rocm-7.1-syntax`) is outside this worktree and this run may not touch any path outside
+  it, and nothing inside the worktree carries ROCm's clang-20 or HIP headers (the tool takes `--rocm`/
+  `SAGUARO_HIP_SYNTAX_ROCM`, there is no copy under scratch/). So it stays the CI gate it was in U84a and the
+  merge report. What this run does cover: the sm_75 CUDA build compiles the same ik2_main.cu with the HIP arms
+  compiled out, `split_unpin_plan` returns 0 under `MAYA_USE_HIP` as upstream has it, and none of the resolution
+  adds HIP-conditional code of its own.
+- The two inkling2 serve suites: still not run (not named here either); the merge auto-resolved
+  serve/test_inkling2_frontend.py on top of finding 6's fixes.
