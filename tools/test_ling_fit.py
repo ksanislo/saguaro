@@ -20,14 +20,16 @@ MMPROJ = "Ling-3.2-air-mmproj-BF16.gguf"
 
 
 def ling_files(d: Path) -> Path:
-    """A model folder: the first shard of a Maya-S set, written with tools/gguf_writer.py (its header says what the
-    model was trained for), and the vision file beside it."""
+    """A set-up model folder: the first shard of a Maya-S set, written with tools/gguf_writer.py (its header says what
+    the model was trained for), the vision file beside it and the tokenizer folder the setup made next to both."""
     from gguf_writer import GGUFWriter
     w = GGUFWriter()
     w.add("general.architecture", "bailingmoe")
     w.add("bailingmoe.context_length", 262144)
     w.write(d / GGUF)
     (d / MMPROJ).write_bytes(b"mmproj")
+    (d / "saguaro-ling" / "tokenizer").mkdir(parents=True, exist_ok=True)
+    (d / "saguaro-ling" / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
     return d / GGUF
 
 
@@ -38,6 +40,8 @@ def ling_cfg(folder: Path, *extra: str) -> dict:
             "args": ["--serve", "--gguf", str(folder / GGUF), "--max-context", "32768", "--kv", "fp16",
                      "--drafting", "auto", "--mmproj", str(folder / MMPROJ),
                      "--cal-file", str(folder / "ling-calibration.txt"), *extra],
+            "tokenizer": str(folder / "saguaro-ling" / "tokenizer"),
+            "model_name": "ling-3.2-air",
             "installer": {"family": "ling", "quant": "Ling-3.2-air-Maya-S-IQ2_XXS", "ling_quant": "maya-s",
                           "drafting": "auto"}}
 
@@ -49,6 +53,91 @@ class TestServeModelsParity(unittest.TestCase):
     def setUp(self):
         models._trained.clear()        # (the trained-context cache is the module's: no test inherits another's file)
         self.addCleanup(models._trained.clear)
+
+    def test_the_page_reads_the_config_the_setup_writes(self):
+        """settings_of / shown_settings: its context (--max-context, and --ctx for a config that names it so), the
+        cache's row, the draft block (the setup's --drafting auto shows as on), one request at a time, and the
+        pictures from the --mmproj the setup downloaded."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = ling_cfg(ling_files(Path(d)).parent)
+            s = models.shown_settings(cfg)
+            self.assertEqual((s["context"], s["kv"], s["draft"], s["parallel"]), (32768, "f16", "on", 1))
+            self.assertTrue(s["images"])
+            self.assertIsNone(s["prefill_chunk"])
+            self.assertEqual(models.ling_draft_of(["--drafting", "auto"]), "on")
+            self.assertEqual(models.ling_draft_of(["--drafting", "off"]), "none")
+            self.assertEqual(models.ling_draft_of(["--mtp"]), "on")
+            self.assertEqual(models.ling_draft_of([]), "none")        # (the engine's own default is off)
+            onectx = dict(cfg, args=["--serve", "--gguf", str(Path(d) / GGUF), "--ctx", "65536", "--kv", "q8"])
+            self.assertEqual((models.settings_of(onectx)["context"], models.settings_of(onectx)["kv"]),
+                             (65536, "q8"))
+
+    def test_the_choices_are_what_its_engine_has(self):
+        """choices: the draft block on/off, the cache's two rows, and pictures only where the --mmproj is there."""
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            ling_files(folder)
+            self.assertEqual(models.choices(ling_cfg(folder)), {"draft": ["on", "none"], "images": True,
+                                                                "kv": ["f16", "q8"]})
+            own = dict(ling_cfg(folder), args=["--serve", "--gguf", str(folder / GGUF)])
+            self.assertFalse(models.choices(own)["images"])
+
+    def test_apply_writes_only_the_flags_the_engine_parses(self):
+        """apply: the cache's row (--kv fp16 | q8), the draft block (--drafting on/off, written where it changes),
+        the pictures (--vision), its GPUs as the engine counts them, and the two tunables - and nothing else:
+        every flag that leaves is one saguaro-ling knows."""
+        known = {"--serve", "--gguf", "-m", "--max-context", "--ctx", "--kv", "--gpus", "--gpu", "--reserve-gb",
+                 "--drafting", "--mmproj", "--vision", "--cal-file", "--profile", "--prefill-chunk",
+                 "--cpu-threads", "--restore-dir", "--port", "--host", "--api-key", "--mtp", "--spec-k"}
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            cfg = ling_cfg(ling_files(folder).parent)
+            got = models.apply(cfg, {"kv": "q8", "draft": "none", "images": False, "prefill_chunk": 2048,
+                                     "cpu_threads": 8})
+            a = got["args"]
+            self.assertEqual(a[a.index("--kv") + 1], "q8")
+            self.assertEqual(a[a.index("--drafting") + 1], "off")
+            self.assertEqual(a[a.index("--vision") + 1], "off")
+            self.assertEqual(a[a.index("--prefill-chunk") + 1], "2048")
+            self.assertEqual(a[a.index("--cpu-threads") + 1], "8")
+            two = models.apply(cfg, {"gpus": [0, 1]})
+            self.assertEqual(two["args"][two["args"].index("--gpus") + 1], "0,1")
+            self.assertEqual(models.apply(cfg, {"kv": "f16", "draft": "on"})["args"], cfg["args"])
+            self.assertEqual([x for x in a + two["args"] if str(x).startswith("--") and x not in known], [])
+            with self.assertRaises(ValueError):
+                models.apply(cfg, {"kv": "int4"})
+            with self.assertRaises(ValueError):
+                models.apply(cfg, {"draft": "dspark"})
+            with self.assertRaises(ValueError) as ctx:
+                models.apply(cfg, {"tp": 2})
+            self.assertIn("not a setting of this model", str(ctx.exception))
+
+    def test_it_answers_one_request_at_a_time(self):
+        """ONE_AT_A_TIME: the page cannot put a saguaro-ling config into parallel decoding (upstream's LING_OFF
+        rule, this tree's mechanism), and parallel 1 is taken without writing a flag it does not have."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = ling_cfg(ling_files(Path(d)).parent)
+            self.assertIn("one request at a time", models.ONE_AT_A_TIME["ling"])
+            with self.assertRaises(ValueError) as ctx:
+                models.apply(cfg, {"parallel": 2})
+            self.assertIn("one request at a time", str(ctx.exception))
+            self.assertEqual(models.apply(cfg, {"parallel": 1})["args"], cfg["args"])
+
+    def test_the_models_page_row_says_what_it_shows(self):
+        """describe: the card is a ling one, its context list is tools/ling_fit.py's CONTEXTS, and the Context
+        slider's range is the engine kind "ling" with the file's trained top."""
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            cfg = ling_cfg(ling_files(folder).parent)
+            p = folder / "saguaro-ling-3.2-air-maya-s.json"
+            models.write(p, cfg)
+            got = models.describe(p, None)
+            self.assertEqual(got["family"], "ling")
+            self.assertTrue(got["ok"], got["missing"])
+            self.assertEqual(got["contexts"], models.LING_CONTEXTS)
+            self.assertEqual(got["settings"]["kv"], "f16")
+            self.assertEqual((got["context_range"]["trained"], got["context_range"]["max"],
+                              got["context_range"]["tested"]), (262144, 262144, 262144))
 
     def test_the_trained_context_is_read_from_the_shards_folder(self):
         """The context slider's top comes from the GGUF's header: --gguf names a file or its first shard, and
