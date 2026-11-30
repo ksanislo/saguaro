@@ -6235,7 +6235,10 @@ class Service:
             try:
                 for t in gen:
                     prio = stat.prio                    # (task f1: the conversation's level NOW - a set from the
-                    #  Monitor lands here on the next tick: every step-aside decision below runs at it)
+                    if prio != stat.fifo_prio:          #  Monitor lands on the next tick, and the running grant
+                        self.fifo.regrade_held(prio)    #  moves to it at once: the step-aside decision below, the
+                        stat.fifo_prio = prio           #  idle rule's count and the pause line's naming all see
+                                                        #  the level the answer really runs at from here)
                     if resume_note is not None:         # P124b: the resumed read logs the engine's OWN reused
                         kept = getattr(self.engine, "reused", None)   #  figure (QFN's RESUME line, the same one its
                         if isinstance(kept, bool):                    #  DONE carries). P125l: saguaro-ik2 says no
