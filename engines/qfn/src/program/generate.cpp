@@ -33,6 +33,8 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/device_error.hpp"
+#include "strata/core/host_ring.hpp"
+#include "strata/core/session.hpp"
 #include "strata/core/devnotes.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -2831,6 +2833,12 @@ static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 // not a guarantee: backtrace() and snprintf are not formally async-signal-safe (only backtrace_symbols_fd is),
 // there is no sigaltstack so a stack-overflow SIGSEGV prints nothing, and a handler that faults on an already
 // corrupted stack dies by the kernel's hand - a missing or 3-frame trace means the stack itself was the damage.
+static void saguaro_ring_trace(int) {
+    // One raw write(2) per line: no stdio lock, no allocation, whole lines (the line formatting itself is
+    // a snprintf, which no handler can promise is async-signal-safe - see host_ring.hpp). Engine keeps running.
+    strata::core::host_ring::dump(stderr, 128);
+}
+
 static void saguaro_fatal_trace(int sig) {
     void* f[64];
     const int n = backtrace(f, 64);
@@ -2850,6 +2858,14 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(__linux__)
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
+    // P125z2: SIGUSR1 dumps the host-range ring (last 128 events: reserves, pins, unpins, bound failures) to
+    // stderr. Serving with no fault never prints it; this is the on-the-spot match of a dmesg fault address
+    // to the elastic range whose unpin sits between a pin and the fault. NOTE (review #16): installing a
+    // handler replaces the process-terminating SIGUSR1 default, so an external supervisor that pings the engine
+    // with SIGUSR1 as a liveness/death probe no longer sees it die from the signal - it now just prints the
+    // ring and keeps running (intended: the ring dump is the point, and the engine's liveness is not SIGUSR1's
+    // job). Send SIGTERM/SIGKILL to a supervisor that needs to stop it.
+    std::signal(SIGUSR1, saguaro_ring_trace);
 #endif
 #if defined(SAGUARO_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
@@ -8085,6 +8101,31 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // P125z2: re-capture if the elastic host copies moved while the graphs were not running (the captured
+    // graphs bake the host bases; a give-back's epoch bump says they are stale - refuse to replay them).
+    // Review #11 F6: a FAILED re-capture no longer ends the engine. A capture failure is transient company
+    // (a hiccup that the gated capture now keeps a give-back's device sync out of, a VRAM/pin moment), so
+    // try once more after a short pause; if that fails too, keep serving: the token graph does not use gr,
+    // and the NEXT token retries the capture (the uncaptured gr is re-captured here on sight, so a hiccup
+    // costs a detour, not a restart - the shape token_graphs_stale already gives the token graph). Only
+    // when neither graph can serve the token at all does the caller's `return 1` remain reachable.
+    auto graphs_stale = [&ss, &gr, &wt, &g, &d_parts, &o, multi_gpu, &split_at]() {
+        if (gr.captured && gr.host_epoch != 0 &&
+            !strata::core::host_graph_stale(gr.host_epoch, strata::core::session_host_epoch(ss)))
+            return false;   // current
+        if (gr.captured) strata::core::session_graphs_free(gr);
+        std::string e2;
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the one retry (a transient hiccup)
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::fprintf(stderr, "saguaro generate: the layer graphs re-capture failed (%s); retrying next token\n",
+                     e2.c_str());
+        return true;
+    };
 
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
     //
@@ -8592,8 +8633,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
-    if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
+    // P125z2 FIX-FIRST 4: whether this run wants a token graph at all - the initial capture below and the
+    // per-token re-capture in `token_graphs_stale` share one predicate, so a graph dropped by a fallback is
+    // rebuilt (not left uncaptured for the rest of the conversation).
+    const bool want_token_graph = !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
+        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu;   // a split's token graph cannot span stages
+    if (want_token_graph) {
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
@@ -8601,6 +8646,26 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "saguaro generate: token graph captured (48 layers, one launch per token)\n");
     }
+    // P125z2 FIX-FIRST 4: the token graph is captured ONCE (unlike `gr`, whose re-capture the `graphs_stale`
+    // lambda above does). Prefix-mode grows bump whenever the alias moves and trims always bump, so an ordinary
+    // grow/trim during a served conversation would otherwise make session_run_token refuse at the next token and
+    // the decode loop would `return 1` - killing and restarting the engine. Re-capture the token graph at the
+    // current bases here (the same way `gr` is re-captured), so a give-back costs a re-capture and not a restart;
+    // if the re-capture itself fails the graph is left uncaptured and this token runs the layer-graph loop.
+    auto token_graphs_stale = [&]() {
+        if (!want_token_graph) return;
+        // Re-capture when the run wants a token graph but does not currently hold a current one: never captured
+        // (or freed by a staleness fallback), or captured but the pools' epoch moved since. Re-capturing keeps
+        // serve on the token graph across grow/trim rounds instead of restarting the engine or losing it.
+        const bool stale = tgraph.captured &&
+                           strata::core::host_graph_stale(tgraph.host_epoch, strata::core::session_host_epoch(ss));
+        if (tgraph.captured && !stale) return;
+        if (tgraph.captured) strata::core::token_graph_free(tgraph);
+        std::string e2;
+        if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
+                                                 tgraph, e2, thits.on() ? &thits : nullptr))
+            std::fprintf(stderr, "saguaro generate: token graph re-capture: %s\n", e2.c_str());
+    };
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
     //
@@ -24063,10 +24128,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                         // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
                         mtp.set_source_R(V1(A).final_R(0));
                         chain_n = std::min(strata::kernels::kVerifyMaxT - 1, B.T + S_mtp - 1);
-                        if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
+                        if (mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err)) {
+                            chain_kind = 1;
+                            tre("CL", A.seq, 1);
+                        } else if (mtp.chain_refused()) {
+                            // P125z2 review #12 F1: the drafter's host copy could not be grown or kept moving under
+                            // every recapture - nothing launched. B (now A) is already on stage 0; no window is made
+                            // behind it, and its verdict starts a fresh chain.
+                            chain_kind = 0;
+                            tre("CR", A.seq, 1);
+                        } else {
                             return die(err);
-                        chain_kind = 1;
-                        tre("CL", A.seq, 1);
+                        }
                         early_used = false;
                         b_done = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
@@ -24092,16 +24165,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             chain_n = strata::kernels::kVerifyMaxT - 1;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 2;
-                            tre("CL", A.seq, 2);
+                            const bool chained = mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err);
+                            if (!chained && !mtp.chain_refused()) return die(err);
+                            chain_kind = chained ? 2 : 0;
+                            tre(chained ? "CL" : "CR", A.seq, 2);
                             early_used = false;
                             b_done = false;
                             PW nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
                             nA.tok[0] = outp[(size_t) a];
+                            // P125z2 review #12 F1: a refused chain (see above) drafts nothing: the next window is
+                            // the bonus token alone, ready at once
+                            if (!chained) { nA.T = 1; nA.ready = true; }
                             A = nA;
                         }
                     }
@@ -25530,12 +25606,36 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return 1;
             }
         } else {
+            if (graphs_stale()) {
+                // P125z2; review #11 F6: the re-capture failed even after its retry. The token graph serves
+                // this token without gr (session_run_token never touches it) and the next token retries the
+                // capture; only with nothing able to serve the token does the run end here.
+                if (!tgraph.captured) return 1;
+                std::fprintf(stderr, "saguaro generate: serving this token on the token graph "
+                                     "(layer-graph capture failed, re-trying next token)\n");
+            }
+            token_graphs_stale();           // P125z2 FIX-FIRST 4: re-capture the token graph if the copies moved
             strata::core::doorbell_reset(db);
             if (tgraph.captured) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
                                                      loop_scratch.y_miss, main_cs, err)) {
-                    std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
-                    return 1;
+                    // FIX-FIRST 4: session_run_token refuses a moved-copy BEFORE any launch (its gated check runs
+                    // first), so a staleness refusal left the token untouched - drop to the layer-graph loop for
+                    // this token instead of exiting. A non-staleness failure (a real graph error) still exits.
+                    if (strata::core::host_graph_stale(tgraph.host_epoch,
+                                                                                 strata::core::session_host_epoch(ss))) {
+                        std::fprintf(stderr, "saguaro generate: %s (token graph re-registering, using session_loop)\n",
+                                     err.c_str());
+                        strata::core::token_graph_free(tgraph);
+                        if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user,
+                                                        /*overlap=*/true, main_cs, err, layer_stage, &loop_scratch)) {
+                            std::fprintf(stderr, "saguaro generate: session_loop: %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else {
+                        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
             } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
                                         err, layer_stage, &loop_scratch)) {

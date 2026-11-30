@@ -420,8 +420,12 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
-        strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
+        {   // P125z2 Part 1: the restore refresh READS the host copy through the kernels - the enqueue
+            // crosses the pool's gate (the wait below it stays outside; a pinned-whole copy: one null test).
+            strata::core::HostGateGuard host_guard(st.host_gate);
+            strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                            std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
+        }
     }
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) {

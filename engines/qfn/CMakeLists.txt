@@ -704,6 +704,20 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
     # P125z: which device error codes poison the context (the sticky family the serve loop exits on) and which
     # are ordinary refusals it serves through - pure value checks: no GPU, no device call.
+    # P125z2: the elastic host-copy gate, its ring, and the bound the writers check (no GPU, no device call)
+    add_executable(host_ring_test tests/core/host_ring_test.cpp)
+    target_include_directories(host_ring_test PRIVATE include)
+    # P125z2 review #11 nit 11: host_ring.hpp uses <thread> and std::hash<std::thread::id> (the tid stamp), so
+    # the ring test links the thread library like host_gate_test does - a stricter toolchain (static glibc
+    # before 2.34, where pthread symbols still left libc) would otherwise fail to link what compiles here.
+    target_link_libraries(host_ring_test PRIVATE Threads::Threads)
+    add_test(NAME host_ring_test COMMAND host_ring_test)
+    set_tests_properties(host_ring_test PROPERTIES TIMEOUT 30)
+    add_executable(host_gate_test tests/core/host_gate_test.cpp)
+    target_include_directories(host_gate_test PRIVATE include)
+    target_link_libraries(host_gate_test PRIVATE strata_engine strata_kernels strata_core Threads::Threads)
+    add_test(NAME host_gate_test COMMAND host_gate_test)
+    set_tests_properties(host_gate_test PROPERTIES TIMEOUT 120)
     add_executable(device_error_test tests/core/device_error_test.cpp)
     target_link_libraries(device_error_test PRIVATE strata_engine)
     add_test(NAME device_error_test COMMAND device_error_test)
