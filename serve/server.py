@@ -6748,9 +6748,7 @@ class Service:
                                                 and self.think_end_id is not None),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
-
-                                strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False), inkling_note=note)
+                                strict_tools=responses, single_tool=single_tool, inkling_note=note)
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
         # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
