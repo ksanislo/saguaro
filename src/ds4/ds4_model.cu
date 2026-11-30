@@ -24290,10 +24290,6 @@ struct Model::Impl {
             err = "ERNIE-5.5: --parallel is not covered yet";
             return false;
         }
-        if (!o.remote_part.empty() || o.part_from > 0) {
-            err = "ERNIE-5.5: the two-PC split is not covered yet";
-            return false;
-        }
         if (g.mla_layers.empty() || g.m_heads <= 0 || g.m_heads > 64 || g.heads > 64 || g.m_kv_lora > 512 ||
             g.m_kv_lora + g.m_rope > 640 || g.m_nope > 512 || g.m_rope > 64 || g.m_v > 512 || g.lat <= 0 ||
             g.lat % 256 != 0 || g.vha_r <= 0 || g.n_exp > 1024 || g.ix_hd != 128 || g.ix_heads > 64 ||
