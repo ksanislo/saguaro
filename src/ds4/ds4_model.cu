@@ -7926,6 +7926,20 @@ struct Model::Impl {
         return true;
     }
 
+    // a layer's state on its device: the window ring, a verify's backups, the expert table
+    bool layer_state(Dev& d, Layer& l, std::string& err, size_t* acct) {
+        if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
+        if (spec_bufs() && !l.mtp) {   // (a verify window's backups: the rows and states a rejected draft undoes)
+            // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
+            //  compressor's rows by row - and each its own compressor snapshot, one a conversation)
+            if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
+            if (l.kv_src && l.ratio > 1 &&
+                (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                 !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
+                return false;
+        }
+        return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
+    }
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
