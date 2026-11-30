@@ -36,6 +36,7 @@ DIGITS = {"0": (0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00), "1": (0x0C, 0x0
           "6": (0x1C, 0x06, 0x03, 0x1F, 0x33, 0x33, 0x1E, 0x00), "7": (0x3F, 0x33, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x00),
           "8": (0x1E, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x1E, 0x00), "9": (0x1E, 0x33, 0x33, 0x3E, 0x30, 0x18, 0x0E, 0x00),
           ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00), "-": (0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00),
+          " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
           "%": (0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00)}
 BLOCKS = "▁▂▃▄▅▆▇█"
 TIERS = (("ram_fetch", "From RAM", INFO_TEXT, "/tok"), ("disk", "From SSD", WARN, "/tok"),
@@ -111,20 +112,20 @@ def compact(n) -> str:                                  # token counts at 3 sign
     return s if len(s) <= 5 else "-999M" if neg else "999M"
 
 
-def dur(s) -> str:                                      # durations m:ss / h:mm:ss (the web clock())
+def dur(s) -> str:                                      # durations m:ss / h:mm:ss in the TIME column's fixed 8
     if s is None:
         return "–"
     s = int(round(s))
     h, s = divmod(s, 3600)
-    m, s = divmod(s, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+    m, s = divmod(s, 60)                                # (over 100 h the hours clamp: the column never grows)
+    return f"{min(h, 99)}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def ago_s(s) -> str:                                    # ages compact: 45s, 2m, 1h 34m (the web agoShort())
     if s is None:
         return "–"
-    s = int(s)
-    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h {(s % 3600) // 60}m"
+    s = int(s)                                          # (over 999 h the hours clamp: the TIME cell stays 8)
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{min(s // 3600, 999)}h {(s % 3600) // 60}m"
 
 
 # the priority badge (the web PRIO, task f1): H / N / L in one cell; "set here" gets the dot
@@ -133,12 +134,19 @@ PRIO = {"high": ("H", ACCENT_TEXT), "normal": ("N", INK_SOFT), "low": ("L", MUTE
 STATE = {"queued": ("Queued", MUTED), "waiting": ("Waiting", MUTED), "reading": ("Reading", INFO_TEXT),
          "thinking": ("Thinking", ACCENT_TEXT), "writing": ("Writing", ACCENT_TEXT), "tool": ("Tool call", WARN)}
 PAUSED = ("Paused", WARN)
+# S13: every column of every table a fixed width - the longest value it can ever hold (STATE "Tool call"; PRIORITY
+# "Normal" and its dot; #ID "12345" with its hash; CTX "10.0M" (compact's widest); CACHE "999.9 GB"; OUT "99.9M out";
+# TOK/S "999.9" or a k suffix; TIME "99:59:59"), the header and the rows built from this one table.  A value that
+# could still grow (turn counts, huge rates) shortens to k/M instead of widening the column, and the CONVERSATION
+# column is the only one that flexes.  The NOW rows use the same state / id / rate / time slots.
+CW = {"state": 9, "prio": 8, "id": 6, "turns": 5, "ctx": 5, "cache": 8, "out": 9, "rate": 5, "time": 8}
+CW_FIXED = sum(CW.values()) + len(CW) + 1               # the fixed cells, their separating spaces, the leading one
 
 
 # the same three levels in their Monitor words (the web badge is H / N / L with the words only in its tooltip, which a
 # terminal has no way to show): the Conversations table's column says High / Normal / Low, "–" when the row has none
 PRIO_WORD = {"high": "High", "normal": "Normal", "low": "Low"}
-PRIO_W = 8                                              # (the column's fixed width: "Normal" and its dot fit in it)
+PRIO_W = CW["prio"]                                     # (the column's fixed width: "Normal" and its dot fit in it)
 
 
 def prio_tag(p, set_here: bool = False) -> str:         # the priority badge (the web PRIO, task f1): H / N / L in
@@ -222,11 +230,29 @@ def clip(s: str, width: int) -> str:
     return s if len(s) <= width else s[:max(0, width - 1)] + "…"
 
 
-def _rate(v) -> str:                                    # a tok/s in a 6-cell slot (the web .slot.w5)
-    if v is None:
-        return "–"
+def field(s: str, w: int) -> str:                       # a cell of exactly w cells: a value is never allowed to
+    return f"{clip(s, w):>{w}}"                         # widen a row (shorter: the number formats compact first)
+
+
+def nfix(v, w: int, d: int = 0) -> str:                 # a number in a fixed w-cell field: the commas of fmt while
+    if v is None:                                       # they fit, a k/M suffix the moment they stop fitting - so
+        return field("–", w)                            # 9.9 -> 10.0 -> 100 -> 1,234 never moves what follows it
+    s = fmt(v, d)
+    return field(s if len(s) <= w else compact(v), w)
+
+
+def gbfix(b, w: int = CW["cache"]) -> str:              # a cache size in a fixed field: 1-decimal GB to 999.9,
+    if b is None:                                       # TB above it (a petabyte of K/V clamps rather than
+        return field("–", w)                            # widening the column)
+    g = float(b) / 2**30
+    return field(f"{g:.1f} GB" if g < 1000 else f"{min(g / 1024, 999.9):.1f} TB", w)
+
+
+def _rate(v) -> str:                                    # a tok/s in a fixed 5-cell field (the web .slot.w5): the
+    if v is None:                                       # decimal while it fits, a k suffix for a prefill speed
+        return field("–", CW["rate"])                   # past 999.9
     s = f"{float(v):.1f}"
-    return s if len(s) <= 6 else compact(v)
+    return field(s if len(s) <= CW["rate"] else compact(v), CW["rate"])
 
 
 def _words(c) -> str:                                   # a conversation's first words, as the web shows them
@@ -267,18 +293,23 @@ def speed(m: dict, width: int):
     pk = {k: (totals.get(k) or {}).get("tok_s") for k in ("peak_decode", "peak_prefill",
                                                           "peak_decode_engine", "peak_prefill_engine")}
     chats = live.get("writing") if live.get("writing") is not None else (live.get("active") or 0)
-    digits = big(fmt(rate, 1).replace(",", "") if rate is not None else "-")
-    p_d, p_e = fmt(pk["peak_decode"], 1) if pk["peak_decode"] else "–", \
-        fmt(pk["peak_decode_engine"], 1) if pk["peak_decode_engine"] else None
-    both = f"{chats} chats" if gen or many else f"last {fmt(rate, 1) if rate is not None else '–'}"
+    # (S13: every number on the card's lines a fixed field - the big digits sit in five glyphs and the words beside
+    # and under them never move, whatever the speed: 9.9, 10.0, 100 and 1.23k all take the same room)
+    r5 = nfix(rate, 5, 1)
+    dg = "-" if rate is None else f"{float(rate):.1f}"
+    digits = big(" " * (5 - min(len(dg), 5)) + (dg if len(dg) <= 5 else "999.9"))
+    p_d, p_e = nfix(pk["peak_decode"] or None, 5, 1), \
+        nfix(pk["peak_decode_engine"] or None, 5, 1) if pk["peak_decode_engine"] else None
+    both = f"{nfix(chats, 2)} chats" if gen or many else f"last {r5}"
     budget = width - 2                                  # (a full box line each: fixed templates, never a wrap)
     d_sub = Text.assemble((both, MUTED), (" · peak ", MUTED), (p_d, INK))
     if p_e and len(f"{both} · peak {p_d} · all chats {p_e}") <= budget:   # the engine total when there is room
         d_sub.append_text(Text.assemble((" · all chats ", MUTED), (p_e, INK)))
-    p_p = fmt(pk["peak_prefill"]) if pk["peak_prefill"] else "–"
-    last_t = f"{reading_n} chats" if reading_n else "last " + (fmt(prefill) if prefill else "–")
-    pre = Text.assemble(("prefill ", MUTED), (fmt(prefill) if prefill else "–", f"bold {INK}"), (" tok/s", MUTED))
-    if len(f"prefill {fmt(prefill)} tok/s · {last_t} · peak {p_p}") <= budget:
+    p_p = nfix(pk["peak_prefill"] or None, 5)
+    pv = nfix(prefill or None, 5)
+    last_t = f"{nfix(reading_n, 2)} chats" if reading_n else "last " + nfix(prefill or None, 5)
+    pre = Text.assemble(("prefill ", MUTED), (pv, f"bold {INK}"), (" tok/s", MUTED))
+    if len(f"prefill {pv} tok/s · {last_t} · peak {p_p}") <= budget:
         pre.append_text(Text.assemble((f" · {last_t}", MUTED)))
     pre.append_text(Text.assemble((" · peak ", MUTED), (p_p, INK)))
     lines = [Text.assemble(gradient(row, "bold"), "   ", Text("tok/s", f"bold {MUTED}") if not i else "")
@@ -293,9 +324,12 @@ def speed(m: dict, width: int):
                 else (last and last.get("drafts_accepted"), last and last.get("drafts_offered")))
     spec_off = live.get("spec_off") if gen or reading_n else bool(last and last.get("spec_off"))
     kept = "off" if spec_off else f"{100 * acc / off:.0f}%" if (acc is not None and off) else "–"
+    # (the four KPIs: the numbers sit in fixed fields, so the second column never slides when the first's change)
     grid = Table.grid(expand=True, padding=(0, 2))
-    grid.add_row(label("Time/token", fmt(ms, 1), "ms"), label("VRAM hit", fmt(hit and 100 * hit, 1), "%"))
-    grid.add_row(label("Drafts kept", kept), label("Requests", totals.get("requests")))
+    h = num(hit)                                        # (the engine's facts can come as text: num() reads them)
+    hit_fix = nfix(100 * h if h is not None else None, 5, 1)
+    grid.add_row(label("Time/token", nfix(ms, 5, 1), "ms"), label("VRAM hit", hit_fix, "%"))
+    grid.add_row(label("Drafts kept", field(kept, 4)), label("Requests", nfix(totals.get("requests") or None, 5)))
     return Group(*lines, grid)
 
 
@@ -312,7 +346,9 @@ def now(m: dict, width: int):
     cnt = [("Writing", live.get("writing") if live.get("writing") is not None else n["writing"]),
            ("Reading", live.get("reading_n") if live.get("reading_n") is not None else n["reading"]),
            ("Queued", live.get("queued") if live.get("queued") is not None else n["queued"])]
-    out = [Text.assemble(*sum(([("  " + k + " ", MUTED), (f"{v:>2}", f"bold {INK}" if v else FAINT)]
+    # (the counts sit in fixed 2-cell fields too: a bigger number never lengthens the line)
+    out = [Text.assemble(*sum(([("  " + k + " ", MUTED), (f"{min(int(num(v) or 0), 99):>2}",
+                                           f"bold {INK}" if v else FAINT)]
                                for k, v in cnt), []))]
     for c in chats:
         paused = bool(c.get("paused_for_priority"))
@@ -336,21 +372,23 @@ def now(m: dict, width: int):
         else:
             meta = compact(c.get("generated") or 0)
             dim = f" / {compact(c.get('max_tokens'))}" if c.get("max_tokens") else ""
-        meta2 = clip(meta + (dim.replace(" / ", "/") if dim.startswith(" /") else dim), 14)
-        show_meta, show_meter, show_words = width >= 44, width >= 55, width >= 70
-        cid = clip(str(c["conv"]) if c.get("conv") is not None else "–", 4)
-        vw = width - 34 - (len(meta2) + 1 if show_meta else 0) - (11 if show_meter else 0)
-        parts = [(f" {word:<8}", tone), " ",
+        meta2 = clip(meta + (dim.replace(" / ", "/") if dim.startswith(" /") else dim), 12)
+        show_meta, show_meter, show_words = width >= 49, width >= 60, width >= 70
+        cid = clip(str(c["conv"]) if c.get("conv") is not None else "–", CW["id"] - 1)
+        # (the meta slot counts as its full 12 cells whatever it holds: every row's rate, meter, meta and time
+        # then start where the rows above start, and a full row is one cell narrower than the box it stands in)
+        vw = width - 37 - (13 if show_meta else 0) - (11 if show_meter else 0)
+        parts = [(f" {clip(word, CW['state']):<{CW['state']}}", tone), " ",
                  (prio_tag(c.get("priority")), prio_role(c.get("priority"))), " ",
-                 (f"#{cid:<5}", INK if c.get("conv") is not None else MUTED)]
+                 (f"#{cid:<{CW['id'] - 1}} ", INK if c.get("conv") is not None else MUTED)]
         if show_words:
-            parts.append((clip(words_s or who, max(vw, 4)), INK))
-        parts.append((f" {_rate(rate):>6}", tone if not paused else MUTED))
+            parts.append((clip(words_s or who, max(vw, 4)).ljust(max(vw, 4)), INK))
+        parts.append((f" {_rate(rate)}", tone if not paused else MUTED))
         if show_meter:
             parts += [" ", meter(frac, 10, INFO_TEXT if reading else WARN if paused else ACCENT)]
         if show_meta:
-            parts.append((f" {meta2}", INK))
-        parts.append((f" {dur(c.get('elapsed_s')):>6}", MUTED))
+            parts.append((f" {meta2:<12}", INK))
+        parts.append((f" {field(dur(c.get('elapsed_s')), CW['time'])}", MUTED))
         out.append(Text.assemble(*parts))
     if not chats:
         last = (m.get("requests") or [None])[0]
@@ -372,21 +410,20 @@ def _conv_row(c, vw: int) -> Text:
     speed_ = (None if not active or t.get("paused_for_priority")
               else t.get("prefill_tok_s") if word == "Reading" else t.get("tok_s"))
     out = t.get("generated") if active else c.get("out_last")
-    out_s = "–" if out is None else f"{fmt(out)} out" if not active else compact(out)
+    out_s = "–" if out is None else compact(out) if active else f"{compact(out)} out"
     cache = ((c.get("cache_vram_bytes") or 0) + (c.get("cache_ram_bytes") or 0)) or None
     time_s = dur(t.get("elapsed_s")) if active else ago_s(c.get("idle_s"))
-    turns = str(c.get("turns")) if c.get("turns") is not None else "–"
     prio = c.get("priority_set") and c.get("priority") or t.get("priority") or c.get("priority")
-    return Text.assemble((f" {word:<8}", tone), " ",
+    return Text.assemble((f" {clip(word, CW['state']):<{CW['state']}}", tone), " ",
                          (prio_word(prio, bool(c.get("priority_set"))), prio_role(prio)), " ",
-                         (f"#{clip(str(c.get('id', '–')), 4):<5}", INK),
-                         (clip(_words(c), vw), INK if active else MUTED),
-                         (f" {clip(turns, 5):>5}", INK),
-                         (f" {clip(compact(c.get('context_used')), 6):>6}", INK),
-                         (f" {clip((gb(cache) + ' GB') if cache else '–', 7):>7}", INK),
-                         (f" {clip(out_s, 9):>9}", INK if active else MUTED),
-                         (f" {_rate(speed_):>6}", tone if active else MUTED),
-                         (f" {clip(time_s, 6):>6}", MUTED))
+                         (f"#{clip(str(c.get('id', '–')), CW['id'] - 1):<{CW['id'] - 1}} ", INK),
+                         (clip(_words(c), vw).ljust(vw), INK if active else MUTED),   # (filled to the cell:
+                         (f" {nfix(c.get('turns'), CW['turns'])}", INK),               # nothing after it may shift)
+                         (f" {field(compact(c.get('context_used')), CW['ctx'])}", INK),
+                         (f" {gbfix(cache)}", INK),
+                         (f" {field(out_s, CW['out'])}", INK if active else MUTED),
+                         (f" {_rate(speed_)}", tone if active else MUTED),
+                         (f" {field(time_s, CW['time'])}", MUTED))
 
 
 def convs(m: dict, width: int):
@@ -401,12 +438,14 @@ def convs(m: dict, width: int):
     idle = [c for c in allc if not c.get("turn")]
     shown = run + idle[:max(0, 5 - len(run))]
     more = allc[len(shown):]
-    # the slots beside the words: the priority column took the badge's two cells; a narrow box shortens the words'
-    # header word (never a slot), so a whole row still fits the 80 columns the screen folds at
-    vw = max(width - 72, 4)
-    wc = "CONVERSATION" if vw >= 12 else "CONV"
-    out = [Text(f" {'STATE':<8} {'PRIORITY':<{PRIO_W}} {'#ID':<5} {wc:<{vw}} {'TURNS':>5} {'CTX':>6}"
-                f" {'CACHE GB':>8} {'OUT':>9} {'TOK/S':>6} {'TIME':>6}", f"bold {MUTED}")]
+    # the slots beside the words: every slot a fixed CW cell (S13), the words column the only flex; a narrow box
+    # shortens the words column and its header word (never a slot), so a whole row still fits the 80 columns the
+    # screen folds at
+    vw = max(width - CW_FIXED - 1, 1)
+    wc = clip("CONVERSATION" if vw >= 12 else "CONV", vw)
+    out = [Text(f" {'STATE':<{CW['state']}} {'PRIORITY':<{CW['prio']}} {'#ID':<{CW['id']}} {wc:<{vw}}"
+                f" {'TURNS':>{CW['turns']}} {'CTX':>{CW['ctx']}} {'CACHE GB':>{CW['cache']}}"
+                f" {'OUT':>{CW['out']}} {'TOK/S':>{CW['rate']}} {'TIME':>{CW['time']}}", f"bold {MUTED}")]
     out.extend(_conv_row(c, vw) for c in shown)
     if more:
         out.append(Text(f"  {sum(1 for c in more if not c.get('turn'))} more idle", FAINT))
@@ -544,16 +583,28 @@ def tiers_sub(m: dict) -> Text:
                 f"italic {FAINT}")
 
 
+# S13: the GPUs table's fixed cells: Load bar + share + " mean", VRAM "999.9 / 1,024 GB", Power "1,000 / 1,000 W",
+# Temp "100 °C", PCIe "Gen5 x16 · 99,999 MB/s" (a rate past it takes the k suffix) - only the GPU's name flexes
+GW = {"load": 20, "vram": 18, "power": 17, "temp": 6, "pcie": 22}
+
+
 def gpus(m: dict) -> Table:
-    """One row a GPU: its load, memory, power, temperature and PCIe link (the Monitor's GPUs table)."""
+    """One row a GPU: its load, memory, power, temperature and PCIe link (the Monitor's GPUs table) - every
+    numeric column a fixed width, so a changing reading never moves the columns beside it."""
     hw, st = m.get("hardware") or {}, m.get("hardware_static") or {}
     cards = hw.get("gpus") or ([{"index": "", **{k[4:]: v for k, v in hw.items() if k.startswith("gpu_")}}]
                                if hw.get("gpu_mem_total") else [])   # (one card: the server sends its gpu_* only)
     names = (st.get("gpu_name") or "").split(" + ")
+
+    def gib(v, w: int, d: int = 1) -> str:              # memory in a fixed field, as the web shows it: GB
+        x = num(v)
+        return nfix(None if x is None else x / 2**30, w, d)
+
     t = Table(box=None, expand=True, padding=(0, 1), header_style=f"bold {MUTED}", pad_edge=False)
-    for col, right in (("GPU", False), ("Load", False), ("VRAM", True), ("Power", True), ("Temp", True),
-                       ("PCIe", True)):
-        t.add_column(col, justify="right" if right else "left", no_wrap=True)
+    for col, w in (("GPU", None), ("Load", GW["load"]), ("VRAM", GW["vram"]), ("Power", GW["power"]),
+                   ("Temp", GW["temp"]), ("PCIe", GW["pcie"])):
+        t.add_column(col, justify="right" if w and col != "Load" else "left", no_wrap=True,
+                     width=w, ratio=1 if w is None else None, overflow="ellipsis")
     for i, g in enumerate(cards):
         name = names[i] if len(names) == len(cards) else ""
         name = name.replace("NVIDIA ", "").replace("GeForce ", "").replace("AMD ", "").replace("Radeon ", "")
@@ -562,12 +613,13 @@ def gpus(m: dict) -> Table:
         rx = g.get("pcie_rx_mb")
         t.add_row(Text.assemble((f"{g.get('index')} ", f"bold {INK}"), (name, MUTED)),
                   Text.assemble(bar((util or 0) / 100, 10), (f" {fmt(util):>3}%", INK)),
-                  Text.assemble((gb(g.get("mem_used")), INK), (f" / {gb(g.get('mem_total'), 0)} GB", MUTED)),
-                  Text.assemble((fmt(g.get("power")), INK), (f" / {fmt(g.get('power_limit'))} W", MUTED)),
-                  Text(f"{fmt(temp)} °C", DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
+                  Text.assemble((gib(g.get("mem_used"), 7), INK), (f" / {gib(g.get('mem_total'), 5, 0)} GB", MUTED)),
+                  Text.assemble((nfix(g.get("power"), 6), INK), (f" / {nfix(g.get('power_limit'), 6)} W", MUTED)),
+                  Text(f"{nfix(temp, 3)} °C", DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
                   Text.assemble((f"Gen{gen}" if gen else "–", INK),
                                 (f" x{g.get('pcie_width')}" if g.get("pcie_width") else "", MUTED),
-                                (f" · {fmt(rx, 1 if rx < 10 else 0)} MB/s" if rx is not None else "", MUTED)))
+                                (f" · {nfix(rx, 6, 1 if rx is not None and rx < 10 else 0)} MB/s"
+                                 if rx is not None else "", MUTED)))
     if not cards:
         t.add_row(Text("no GPU readings (nvidia-smi / NVML did not answer)", MUTED), "", "", "", "", "")
         return t
@@ -585,11 +637,13 @@ def gpus(m: dict) -> Table:
     gen = hw.get("gpu_pcie_gen_max") or hw.get("gpu_pcie_gen")
     t.add_row(Text("All", f"bold {INK}"),
               Text.assemble(bar((util or 0) / 100, 10), (f" {fmt(util):>3}%", INK), (" mean", MUTED)),
-              Text.assemble((gb(hw.get("gpu_mem_used")), INK), (f" / {gb(hw.get('gpu_mem_total'), 0)} GB", MUTED)),
-              Text.assemble((fmt(pw), INK), (f" / {fmt(plim)} W", MUTED)),
-              Text(f"{fmt(temp)} °C", DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
+              Text.assemble((gib(hw.get("gpu_mem_used"), 7), INK),
+                            (f" / {gib(hw.get('gpu_mem_total'), 5, 0)} GB", MUTED)),
+              Text.assemble((nfix(pw, 6), INK), (f" / {nfix(plim, 6)} W", MUTED)),
+              Text(f"{nfix(temp, 3)} °C", DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
               Text.assemble((f"Gen{gen}" if gen else "–", INK),
-                            (f" · {fmt(rx, 1 if rx and rx < 10 else 0)} MB/s" if rx is not None else "", MUTED)))
+                            (f" · {nfix(rx, 6, 1 if rx is not None and rx < 10 else 0)} MB/s"
+                             if rx is not None else "", MUTED)))
     return t
 
 
@@ -633,6 +687,12 @@ def hardware(m: dict, width: int) -> Table:
     return grid
 
 
+# S13: the Recent requests table's fixed cells: "999,999" tokens with their commas until they leave the field
+# (then a k/M suffix), "999.9" tok/s, "100.0%", took up to "99:59:59"; status and API words are cut to their cell
+RW = {"P": 2, "Time": 8, "Status": 10, "API": 9, "Prompt": 9, "Reused": 6, "Prefill": 9, "Output": 9,
+      "Decode": 7, "VRAM hit": 8, "Took": 8}
+
+
 def requests(m: dict, width: int, rows: int = 8):
     """The last requests, the newest first (the web Requests table: Prio | Time | Status | API | Prompt | Reused |
     Prefill | Output | Decode | VRAM hit | Took), and the totals strip since the start."""
@@ -643,7 +703,8 @@ def requests(m: dict, width: int, rows: int = 8):
     wide = width >= 90
     for col in ("P", "Time", "Status", *(("API",) if wide else ()), "Prompt", "Reused",
                 *(("Prefill",) if wide else ()), "Output", "Decode", "VRAM hit", "Took"):
-        table.add_column(col, justify="left" if col in ("Time", "Status", "API") else "right", no_wrap=True)
+        table.add_column(col, justify="left" if col in ("Time", "Status", "API") else "right", no_wrap=True,
+                         width=RW[col], overflow="ellipsis")      # (S13: every column its fixed cell)
     for r in reqs[:rows]:
         status, tone = FINISH.get(r.get("finish"), (r.get("finish") or "–", INK))
         pre, hit, pr = prefill_rate(r), r.get("hit_rate"), r.get("priority")
@@ -651,11 +712,12 @@ def requests(m: dict, width: int, rows: int = 8):
                   if r.get("reused") is not None and r.get("prompt_tokens") else "–")
         table.add_row(Text(prio_tag(pr), prio_role(pr)),
                       Text(datetime.fromtimestamp(r.get("time") or 0).strftime("%H:%M:%S"), MUTED),
-                      Text(status, tone),
+                      Text(clip(status, RW["Status"]), tone),
                       *((Text(API.get(r.get("api"), r.get("api") or ""), MUTED),) if wide else ()),
-                      fmt(r.get("prompt_tokens")), reused,
-                      *((fmt(pre),) if wide else ()),
-                      fmt(r.get("output_tokens")), Text(fmt(r.get("decode_tok_s"), 1), f"bold {INK}"),
+                      nfix(r.get("prompt_tokens"), RW["Prompt"]), reused,
+                      *((nfix(pre, RW["Prefill"]),) if wide else ()),
+                      nfix(r.get("output_tokens"), RW["Output"]),
+                      Text(nfix(r.get("decode_tok_s"), RW["Decode"], 1), f"bold {INK}"),
                       "–" if hit is None else f"{100 * hit:.1f}%", dur(r.get("duration_s")))
     out = [table]
     if t.get("requests"):
