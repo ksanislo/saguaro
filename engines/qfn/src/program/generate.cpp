@@ -8612,8 +8612,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
-    if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
+    // P125z2 FIX-FIRST 4: whether this run wants a token graph at all - the initial capture below and the
+    // per-token re-capture in `token_graphs_stale` share one predicate, so a graph dropped by a fallback is
+    // rebuilt (not left uncaptured for the rest of the conversation).
+    const bool want_token_graph = !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
+        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu;   // a split's token graph cannot span stages
+    if (want_token_graph) {
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
@@ -8621,6 +8625,26 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "saguaro generate: token graph captured (48 layers, one launch per token)\n");
     }
+    // P125z2 FIX-FIRST 4: the token graph is captured ONCE (unlike `gr`, whose re-capture the `graphs_stale`
+    // lambda above does). Prefix-mode grows bump whenever the alias moves and trims always bump, so an ordinary
+    // grow/trim during a served conversation would otherwise make session_run_token refuse at the next token and
+    // the decode loop would `return 1` - killing and restarting the engine. Re-capture the token graph at the
+    // current bases here (the same way `gr` is re-captured), so a give-back costs a re-capture and not a restart;
+    // if the re-capture itself fails the graph is left uncaptured and this token runs the layer-graph loop.
+    auto token_graphs_stale = [&]() {
+        if (!want_token_graph) return;
+        // Re-capture when the run wants a token graph but does not currently hold a current one: never captured
+        // (or freed by a staleness fallback), or captured but the pools' epoch moved since. Re-capturing keeps
+        // serve on the token graph across grow/trim rounds instead of restarting the engine or losing it.
+        const bool stale = tgraph.captured && tgraph.host_epoch != 0 &&
+                           strata::core::session_host_epoch(ss) != tgraph.host_epoch;
+        if (tgraph.captured && !stale) return;
+        if (tgraph.captured) strata::core::token_graph_free(tgraph);
+        std::string e2;
+        if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
+                                                 tgraph, e2, thits.on() ? &thits : nullptr))
+            std::fprintf(stderr, "saguaro generate: token graph re-capture: %s\n", e2.c_str());
+    };
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
     //
@@ -25551,12 +25575,27 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
         } else {
             if (graphs_stale()) return 1;   // P125z2
+            token_graphs_stale();           // P125z2 FIX-FIRST 4: re-capture the token graph if the copies moved
             strata::core::doorbell_reset(db);
             if (tgraph.captured) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
                                                      loop_scratch.y_miss, main_cs, err)) {
-                    std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
-                    return 1;
+                    // FIX-FIRST 4: session_run_token refuses a moved-copy BEFORE any launch (its gated check runs
+                    // first), so a staleness refusal left the token untouched - drop to the layer-graph loop for
+                    // this token instead of exiting. A non-staleness failure (a real graph error) still exits.
+                    if (tgraph.host_epoch != 0 && strata::core::session_host_epoch(ss) != tgraph.host_epoch) {
+                        std::fprintf(stderr, "saguaro generate: %s (token graph re-registering, using session_loop)\n",
+                                     err.c_str());
+                        strata::core::token_graph_free(tgraph);
+                        if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user,
+                                                        /*overlap=*/true, main_cs, err, layer_stage, &loop_scratch)) {
+                            std::fprintf(stderr, "saguaro generate: session_loop: %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else {
+                        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
             } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
                                         err, layer_stage, &loop_scratch)) {
