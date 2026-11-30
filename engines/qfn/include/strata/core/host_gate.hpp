@@ -213,6 +213,18 @@ inline bool host_backed_covers(const HostGate* g, int64_t end_cell) {
     return g == nullptr || end_cell <= g->backed.load(std::memory_order_relaxed);
 }
 
+/// Publishes a new `backed` extent (release: after the registrations it describes). Review #12 F3: TRUE when the
+/// pool must bump its epoch - the extent WIDENED while a bound failure is latched at the current epoch. A graph
+/// captured in that stretch baked the suppressed host write (no host pools), and a grow that moves no base would
+/// otherwise leave it replaying without the write for good; the bump makes it recapture with the write back, and
+/// moving the epoch past the latch re-arms it (the next failure records again).
+inline bool host_backed_publish(HostGate& g, int64_t cells) {
+    const int64_t was = g.backed.load(std::memory_order_relaxed);
+    g.backed.store(cells, std::memory_order_release);
+    return cells > was &&
+           g.bound_fail_epoch.load(std::memory_order_relaxed) == g.epoch.load(std::memory_order_relaxed);
+}
+
 /// The pure epoch comparison a replay site makes against the epoch its capture recorded.
 inline bool host_graph_stale(uint64_t captured_epoch, uint64_t now_epoch) {
     return captured_epoch != now_epoch;

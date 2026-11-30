@@ -36,6 +36,7 @@ enum Op : int32_t {
     kPin = 2,       // a piece/prefix registered (bytes become GPU-readable)
     kUnpin = 3,     // a registration given back
     kBoundFail = 4, // a launch would have written host rows past `backed`: the write was suppressed
+    kRearm = 5,     // `backed` widened after a bound-fail: the epoch bumped so the suppressed graphs recapture
 };
 
 inline const char* op_name(int32_t op) {
@@ -44,6 +45,7 @@ inline const char* op_name(int32_t op) {
         case kPin: return "pin";
         case kUnpin: return "unpin";
         case kBoundFail: return "bound-fail";
+        case kRearm: return "rearm";
         default: return "none";
     }
 }

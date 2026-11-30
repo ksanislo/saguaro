@@ -1161,8 +1161,11 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
             // the new extent is publishable only now (nothing registered is below it that a launch may target),
             // and the epoch bumps only when a device base the kernels hold actually moved: graphs that baked the
             // old alias re-capture, a grow that kept the aliases (flat-VA) leaves them valid.
-            p.gate.backed.store(p.backed * p.page_size, std::memory_order_release);
-            strata::core::host_gate_unlock(p.gate, /*bump=*/alias_moved);
+            // review #12 F3: a widen after a latched bound-fail bumps too (the graphs that baked the suppressed
+            // write recapture with it)
+            const bool rearm = strata::core::host_backed_publish(p.gate, p.backed * p.page_size);
+            if (rearm) host_ring_record(p, strata::core::host_ring::kRearm, 0, 0, 0, "backed widened after a bound-fail");
+            strata::core::host_gate_unlock(p.gate, /*bump=*/alias_moved || rearm);
         }
         if (!ok) {
             const std::string err = capped ? std::string("SAGUARO_KV_HOST_MIB reached")
@@ -1226,7 +1229,13 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
             // P125z2 Part 2: publish the wider extent AFTER the registrations it describes are in place (release),
             // so a launch that sees it can reach the new bytes.  No exclusive hold and no epoch bump: pieces grow
             // registers new pieces, moves no pointer and unregisters nothing, so no base a kernel holds moved.
-            p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
+            // Review #12 F3: unless a bound-fail is latched at this epoch - graphs captured while it failed baked
+            // the suppressed write, so the widen bumps (a short exclusive hold, no device sync: no base moved).
+            if (strata::core::host_backed_publish(p.gate, pieces_backed_cells(p))) {
+                strata::core::host_gate_lock(p.gate);
+                host_ring_record(p, strata::core::host_ring::kRearm, 0, 0, 0, "backed widened after a bound-fail");
+                strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            }
             g_host_failed = false;
             return true;
         }

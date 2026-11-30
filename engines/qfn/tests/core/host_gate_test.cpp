@@ -4,6 +4,7 @@
 // is atomics, qsa_host_write_covers is one compare.
 #include "strata/core/layer.hpp"
 #include "strata/core/host_gate.hpp"
+#include "strata/core/host_ring.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -176,6 +177,47 @@ static void bound_inside_gate_test() {
     check(moved.load() == 0, "a bound checked inside the gate holds until the enqueue leaves");
 }
 
+// 7. The bound-fail latch (review #11 F5, untested until review #12 nit 7) and its re-arm on a widen (review #12
+// F3). One ring entry per pool per epoch however often the check fails; a widen while the latch is set at the
+// current epoch asks for a bump (graphs that baked the suppressed write must recapture), and the bump re-arms
+// the latch so the next failure records again. A widen with no latched failure, or a publish that does not
+// widen, asks for nothing (no churn).
+static void latch_rearm_test() {
+    namespace hr = strata::core::host_ring;
+    HostGate g;
+    g.backed.store(100, std::memory_order_relaxed);
+    strata::core::QsaState st;
+    st.host_elastic = 3;
+    st.host_gate = &g;
+    auto bound_fails = [] {   // kBoundFail entries among everything ever recorded that the ring still holds
+        int n = 0;
+        const uint64_t h = hr::count();
+        for (uint64_t i = h > hr::kCapacity ? h - hr::kCapacity : 0; i < h; ++i) {
+            hr::Event e;
+            if (hr::host_ring_event(i, &e) && e.op == hr::kBoundFail && e.pool == 3) ++n;
+        }
+        return n;
+    };
+    const int f0 = bound_fails();
+    check(!strata::core::host_backed_publish(g, 100), "a publish that does not widen asks for no bump");
+    check(!strata::core::host_backed_publish(g, 120), "a widen with no latched failure asks for no bump");
+    const uint64_t captured = strata::core::host_gate_epoch(g);   // a graph captured now bakes the suppressed write
+    for (int tok = 0; tok < 50; ++tok)                             // 50 tokens x the check, all past `backed`
+        check(!strata::core::qsa_host_write_covers(st, 150 + tok), "rows past backed are not covered");
+    check(bound_fails() == f0 + 1, "a failing check records ONE ring entry per pool per epoch, not per token");
+    check(g.bound_fail_epoch.load() == strata::core::host_gate_epoch(g), "the latch holds the current epoch");
+    check(!strata::core::host_backed_publish(g, 110), "a shrink never asks for the re-arm bump");
+    check(strata::core::host_backed_publish(g, 400), "a widen with the latch set at this epoch asks for a bump");
+    strata::core::host_gate_lock(g);                               // what qsa_host_grow does with the answer
+    strata::core::host_gate_unlock(g, /*bump=*/true);
+    check(strata::core::host_graph_stale(captured, strata::core::host_gate_epoch(g)),
+          "the graph that baked the suppressed write is stale: it recaptures with the host write");
+    check(strata::core::qsa_host_write_covers(st, 400), "the widened rows are covered");
+    check(!strata::core::host_backed_publish(g, 500), "after the bump, a further widen asks for nothing more");
+    check(!strata::core::qsa_host_write_covers(st, 600), "a new failure past the widened extent");
+    check(bound_fails() == f0 + 2, "the bump re-armed the latch: the next failure records again");
+}
+
 int main() {
     ordering_test();
     epoch_test();
@@ -183,6 +225,7 @@ int main() {
     nesting_test();
     many_gates_test();
     bound_inside_gate_test();
+    latch_rearm_test();
     if (g_failures.load() == 0) {
         std::printf("host_gate_test: all checks passed\n");
         return 0;
