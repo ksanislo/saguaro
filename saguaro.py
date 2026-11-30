@@ -5676,6 +5676,16 @@ def bench_exe(cfg: dict) -> Path:
     return exe_for_target(family_target(config_family(cfg)))
 
 
+def bench_build_dir(cfg: dict) -> Path | None:
+    """--bench --compare: this build's CMake build folder for the other checkout - None (the exe's own folder) for
+    every family whose engine is built straight into the build folder; for QFN the folder above the exe: the top
+    project builds engines/qfn as its qfn_engine external project into <build>/qfn (CMakeLists' saguaro-qfn
+    target), so the CMakeCache.txt whose settings the other checkout gets and the saguaro-qfn target itself live
+    one level above <build>/qfn/saguaro-qfn - configuring the top project into <build>/qfn itself leaves the other
+    checkout with no qfn target (the 11-30 mortar failure: "building <ref> failed")."""
+    return Path(cfg["exe"]).parent.parent if config_family(cfg) == "qfn" else None
+
+
 def bench_start_command(cfg: dict, tok=None) -> tuple:
     """--bench's engine command and environment: QFN's batch driver started the way its server starts it
     (serve/server.py's start_qfn -> serve/qfn_engine.py: its engine_args - the config's args, the layer split,
@@ -5878,7 +5888,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 records = []
         else:
             lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, here, start, chats, prompts, warm,
-                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV)
+                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV, tok=tok)
         if tokens_file:                          # (--bench-tokens: every request's greedy tokens, for saved answers)
             first = runs["this"][0]["tokens"]
             for k, v in MB.choice_files(ROOT, cfg).items():   # (a first start's measurements: part of the state too)
@@ -5935,10 +5945,11 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
 
 
 def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
-                  t_quiet, t_all, SV):
+                  t_quiet, t_all, SV, tok=None):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
     (this, other, this, other ...), each round one engine session; exactness first, then the medians."""
-    other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)))
+    other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)),
+                          build_dir=bench_build_dir(cfg))
     ocfg = MB.map_cfg(cfg, ROOT, other)
     if not Path(ocfg["exe"]).exists():
         fail(f"--compare {spec}: its engine is not built ({ocfg['exe']})", "build it there first")
@@ -5946,11 +5957,11 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     work.mkdir(exist_ok=True)
     ocfg_file = work / "other-config.json"
     ocfg_file.write_text(json.dumps(ocfg, indent=1), encoding="utf-8")
-    try:
-        cmd, env = MB.start_command(other, ocfg, ocfg_file)
-    except RuntimeError as e:                     # (an older build without this start code: this build's command)
-        warn(f"{e} - starting its engine with this build's command")
-        cmd, env = bench_start_command(ocfg)
+    # both sides from THIS build's one command builder, the other config's mapped paths and all: its own start code
+    # can lag this one's settings away (11-30 mortar batch 19b: this side ran --batch 2 from "parallel": 2 while
+    # the other build's MB.start_command started it without - the A/B read -25.9 % decode for the harness's own
+    # difference).  The engine INFO check below is the net if a pair still loads shaped differently.
+    cmd, env = bench_start_command(ocfg, tok)
     there = start(ocfg, cmd, env, "-other")
     learned = MB.LearnedState(ROOT, cfg, work / "learned-snapshot")
     runs = {"this": [], "other": []}
@@ -5978,6 +5989,14 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
     finally:
         learned.finish()
+    # what each side's engine said about its own shape at load: a pair that starts with a different expert arena
+    # or batch window measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.
+    fp = {side: MB.engine_start_fingerprint(runs[side][0]["engine_lines"]) for side in ("this", "other")}
+    if fp["this"] != fp["other"]:
+        fail(f"--compare {spec}: the two sides did not start the same engine: this side's INFO said "
+             f"{fp['this'] or 'nothing about slots'}, the other's {fp['other'] or 'nothing about slots'}",
+             "the A/B would measure that difference, not the builds - make both sides start the same command "
+             "(the config, its \"parallel\" and this version's bench_start_command), then run it again")
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
     verdict, exact = MB.exact_verdict([r["tokens"] for r in runs["this"]], [r["tokens"] for r in runs["other"]])
     again = {k: MB.exactness(v[0]["tokens"], v[-1]["tokens"]) for k, v in runs.items() if len(v) > 1}
