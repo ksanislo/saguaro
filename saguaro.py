@@ -7370,7 +7370,9 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
     cfg_path = CN.locate(ROOT, "maya-ernie55")
     old = read_json(cfg_path)
     gpus = len(pc["gpus"])
-    args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", str(min(2, gpus))]
+    args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", "1"]   # (one GPU a layer: what the engine's
+                                                                            #  ERNIE preflight takes; any other
+                                                                            #  --tp it turns down and says so)
     if gpus <= 1 and "--threads" not in args[:-1]:
         args += ["--threads", "on"]              # (the chunked prompt path: what makes ERNIE's prompts fast)
     if "--prefill-chunk" not in args[:-1]:
