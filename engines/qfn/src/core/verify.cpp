@@ -2977,15 +2977,23 @@ bool Verifier::chain_overlap() const {
 
 uint64_t Verifier::host_epoch_now() const {
     // P125z2 nit: fold over EVERY streamed state (no silent cap - a capped fold could miss a bump on a dropped
-    // state and leave a window gated-checked but unre-registered-detected; sized from the states, not a constant)
-    std::vector<const QsaState*> sts;
+    // state and leave a window gated-checked but unre-registered-detected; sized from the states, not a constant).
+    // Review #11 nit 9: the fold fills the Verifier's scratch vector (clear, not destroy - the capacity
+    // survives), so the per-window heap allocation is gone from the serve path; this runs at every gated
+    // entry, several times per window. With the feature OFF no state has a gate, nothing is ever pushed and
+    // the fold degenerates to its constant - the per-call cost then is a null check per streamed state.
+    // (A sticky "no elastic here" flag would make even that free, but an elastic pool is made mid-serve at
+    // slot fit (layer.cpp host_pool_make) and shared-state copies inherit its gate pointer without a new
+    // pool, so any once-set flag can go stale and MISS a bump - the scan is the honest floor.)
+    host_sts_.clear();
     auto add = [&](const SessionState& sx) {
         if (sx.qsa_states == nullptr) return;
-        for (int64_t i = sx.qsa_ord0; i < sx.qsa_ord0 + sx.qsa_alloc; ++i) sts.push_back(&sx.qsa_states[i]);
+        for (int64_t i = sx.qsa_ord0; i < sx.qsa_ord0 + sx.qsa_alloc; ++i)
+            if (sx.qsa_states[i].host_gate != nullptr) host_sts_.push_back(&sx.qsa_states[i]);
     };
     if (ss_ != nullptr) add(*ss_);
     for (const SessionState* sx : slots_) if (sx != nullptr) add(*sx);
-    return qsa_host_epoch_fold(sts.data(), (int) sts.size());
+    return qsa_host_epoch_fold(host_sts_.data(), (int) host_sts_.size());
 }
 
 void Verifier::drop_host_graphs() {

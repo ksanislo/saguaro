@@ -679,6 +679,9 @@ private:
     // graphs are freed and captured again at the current bases rather than replayed onto a dead mapping
     // (host_gate.hpp). Launches that can write host rows cross the pools' reader gates for the enqueue.
     uint64_t host_epoch_ = 0;
+    /// Review #11 nit 9: host_epoch_now's fold target - a reused buffer (clear per call, capacity survives),
+    /// so the stale checks repeated across a window cost no malloc; OFF (no elastic state) it never grows.
+    mutable std::vector<const QsaState*> host_sts_;
     uint64_t host_epoch_now() const;      ///< the fold over this Verifier's solo and slot states' pool epochs
     void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
     // The comparison IS the header's host_graph_stale (review #11 nit 8: production used to hand-roll the
