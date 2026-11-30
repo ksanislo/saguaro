@@ -34,7 +34,9 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   (confirmed by reading `device_ok()` and the gates; the sm_75 build compiles it to traps).
 - **DeepSeek**: `SAGUARO_DS4_LANE_JOBS` (#1336, off by default) and `SAGUARO_DS4_CPU_LANE_CPUS`
   (`docs/DS4_CPU_LANE_ORDER.md` arrived; both read through the tree's `ds4_env` helper).
-- **Hy4**: `HY4_KV_GROW` (opt-in, opt out by unset); upstream's reverts came in with the merge (attn_combine,
+- **Hy4**: `HY4_KV_GROW` (opt-in, opt out by unset; documented in `docs/HY4-FLASH.md`'s switch list with its
+  answers-can-differ note - our `docs/SETTINGS.md` carries no Hy4 rows, upstream's does, so its row could not
+  simply move; fix round); upstream's reverts came in with the merge (attn_combine,
   HC_SPLIT/RMS_SPLIT, DS4 #1375, GLM spare-wait/prestage/Windows-pin - the base->v1.1.86 diff is net-zero
   there, so they took themselves).
 - **Server**: the thinking-note rewriter and streaming tool-call fixes (`serve/frontend.py`, `inkling_note`,

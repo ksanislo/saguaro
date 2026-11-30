@@ -152,7 +152,14 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   `elastic KV rows: ... cannot back ...` and the engine lives. Both are on; `HY4_KV_HOST_ELASTIC=0` /
   `HY4_KV_VRAM_ELASTIC=0` pin / allocate the whole context as before (and the plan then charges the whole context
   too). The rows, the pools, the kernels and the answers are the same either way. On a context of several hundred
-  K, `--kv-spill` is the RAM's ceiling: the newest rows in RAM, the rest on the drive.
+   K, `--kv-spill` is the RAM's ceiling: the newest rows in RAM, the rest on the drive.
+- **The cache's room lent to the experts (`HY4_KV_GROW=1`: on; off by default, one GPU):** where the latent cache
+  stays in VRAM (no KV streaming, no tensor parallel), its room past the conversation - and 16,384 positions more -
+  takes the layer's most routed experts of the CPU lane between answers (`HY4_HOT`'s scores); a window that would
+  write a row inside the lent room gives those slots back first (the slot tables only, no copies), so the cache holds
+  every position as before. The experts in VRAM change between answers only, as with `HY4_HOT`, so one answer runs on
+  one placement - but an expert that moves between the VRAM and the CPU lane changes the answers' last bits, so
+  answers can differ from the same requests with the switch off.
 - **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
   the members' wire in 16 bits, and past 65536 pools it does not fit): the same picks and the same answers, a
   little more work per prompt chunk.
