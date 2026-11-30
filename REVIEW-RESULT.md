@@ -1,129 +1,173 @@
-**FIX-FIRST** (manager, card batch 14): see CARD-RESULT-batch14.md - the give-way works; then 'expert cache: no slot free' ends the read.
+**MERGE-WITH-NITS** - round 8 (11-29, local agent, no GPU). The round-7 MERGE holds; the manager's card batch-14
+FIX-FIRST is answered correctly and the round-7 INFO 3's line is in. Six items, all cheap, none blocking: two NITs
+on how a demoted pick is *counted* (never on what it computes) and four INFOs. The give-way's pick path, the one
+thing this round adds, is right at every call site and right against the manager's rule.
 
-**MERGE** - round 7 (11-29, local agent, no GPU). The round-6 MERGE holds and the one code change since it
-(`483e59c63`, the card batch-12 fix in `kv_take`) is correct as filed: the victim slot goes fully free before the
-compaction, the survivor/destination arithmetic closes, no unmap can queue behind a reader, and the straddle input
-is pinned in the plan test. Three INFOs, none blocking; nothing new found in code.
+# P125u merge review round 8 - diff `37c7523ca..HEAD` against PLAN-p125u-ik2-elastic-3.md and the coder's report
 
-# P125u merge review round 7 - diff `37c7523ca..HEAD` against PLAN-p125u-ik2-elastic-3.md and the coder's report
+Inputs: the brief's `REPORT-p125u-ik2-elastic-3.md` still does not exist; the coder's report is the committed
+`FIX-REPORT.md`, whose last section (769-867) is this round. Its NIT 1 is closed the way it says: `REVIEW-BRIEF.md`
+is untracked in this worktree (`git ls-files` empty, `git status --untracked-files=all` silent), so the repoint left
+nothing to commit - recorded, not a defect. Since the round-7 review (`ce1032661`) the range adds the card result
+(`dc718cb8d`), the fix (`5ef9b1673`: `src/ik2/ik2_main.cu` +51, `tools/card_tests/ik2_kv_start.sh` +3), the INFO-3
+line (`9e2c89d53`) and the report (`7b60e8e03`). `src/ik2/ik2_vmm.hpp` is byte-identical to the file rounds 5-7
+verified (last touched `700f9c053`), and this round's added lines contain no `cuMem*` / `hipMem*` call and no new
+`printf`, so what those rounds established of the VMM branch and the log surface stands verbatim.
 
-Inputs: the brief's `REPORT-p125u-ik2-elastic-3.md` again does not exist; the coder's report is the committed
-`FIX-REPORT.md` (its top section, added by `8bd67ffa2`, is this fix round; the brief's pointer is a NIT, below).
-Since the round-6 MERGE (`f57cdca66`) the range adds `a74009418`/`f6c447467` (the card's batch-12 result),
-`483e59c63` (the fix: `src/ik2/ik2_main.cu` +28 and the `SAGUARO_DEBUG_VA` per-op print), `1d6d522ec` (the straddle
-test pin), `f6659932e` (round-6 INFO 1's report wording) and `8bd67ffa2` (the report). `src/ik2/ik2_vmm.hpp`,
-`src/ik2/ik2_kernels.*`, `CMakeLists.txt` and the card script are untouched since round 5/6, so what the last six
-rounds verified of them stands verbatim; this round re-ran the header and branch checks anyway (below).
-
-## Verdict: MERGE
+## Verdict: MERGE-WITH-NITS
 
 The manager's rule - no unmap while a kernel can still read the chunk; tonight's 1.2.4-pre crash was a trim
-unmapping state still in use - holds at every unmap site re-checked here:
+unmapping state still in use - holds at every unmap site, re-read here at the shifted line numbers:
 
-1. `kv_give_back` (`ik2_main.cu:2038-2119`): `gave0 <= 0` returns before touching the driver (:2042); every GPU's
-   `D.s`/`D.cs` and `g_kv_cs` are waited for (:2048-2052) before any `Range::shrink` (:2072-2079); the refusal
-   repair remaps (:2080-2086) and the count only ever drops to the least-mapped floor (:2089-2093), so a counted
-   chunk never stands over unmapped VA (the 1.2.4-pre class). Call sites are host-side between requests only:
-   the grow-failure end (:11631), the cancelled read's end (:11822), the answer's end (:12044) and the drafting
-   trials' end before READY (:10962) - none on a token's path, and each runs after the DONE/@END line the Monitor
-   needs, with `busy` cleared after it.
-2. `kv_take` (:2132-2336): all streams waited at the top (:2147-2151); the step-1/step-3 `copy_span` launches are
-   queued on `g_s` after that wait, and a per-pool `cudaStreamSynchronize(g_s)` (:2261) closes them before that
-   pool's `shrink` (:2269) - a refusal stops the walk (:2271-2275, :2288) instead of demoting further; the step-6
-   table rewrites are plain runtime HtoD onto `cudaMalloc` blobs after the pool loop's waits (:2294-2307). The
-   give-back `NOTE`/stderr lines print once each, single-line, stdout only under the caller's `note` flag with the
-   `fflush`.
-3. `full_rows`' park (:10695-10724): staging through pinned RAM with the per-visit wait (:10715) and the closing
-   all-`D.s` wait (:10724) - unchanged since round 5/6, re-confirmed against `snap_copy` (:10397-10449: its runtime
-   DtoH copies are gated on `ringed(Ly)`, sliding rings that hold plain VRAM even on an elastic start) and against
-   the grep of every other runtime op on a range VA: only `kv_grow`'s zeroing `cudaMemsetAsync` (:673-674) remains,
-   the owned round-5 INFO 1 with its watch folded into the card row's FAIL note.
-4. HIP parity: every VMM call has both branches (`ik2_vmm.hpp` - reserve/create/map/setaccess/unmap/release/
-   addr_free at `:199/:239/:250/:267/:279/:259/:341` CUDA, `:488/:509/:516/:527/:461/:517/:481` HIP); no new VMM
-   call landed in the batch-12 fix; `k::copy_span` (ik2_kernels.cu:7375-7393) is plain CUDA-syntax launched like
-   every other kernel in the file.
+1. `kv_give_back` (`ik2_main.cu:2066-2147`): `gave0 <= 0` returns before the driver (:2070); every GPU's `D.s`/
+   `D.cs` and `g_kv_cs` are waited for (:2076-2081) before any `Range::shrink`; the refusal repair remaps and the
+   count only ever lands on the least-mapped floor, so a counted chunk never stands over unmapped VA. Call sites
+   stay host-side between requests: :11005 (the trials' end before READY), :11674 (a kept conversation's
+   grow-failure end), :11865 (a cancelled read's end), :12087 (the answer's end) - none on a token's path, each
+   after the DONE/@END line the Monitor needs.
+2. `kv_take` (:2160-2371): all streams waited at the top (:2175-2179); the step-1/step-3 `copy_span` launches are
+   queued on `g_s` after that wait and a per-pool `cudaStreamSynchronize(g_s)` (:2296) closes them before that
+   pool's `shrink` (:2304); a refusal stops the walk (:2306-2310, :2322-2323). Step 6's table rewrites are plain
+   runtime HtoD (:2338) after the pool loop's waits, with a closing `g_s` wait (:2342) - so the pinned RAM a table
+   is about to point at was written by step 1's copies, which that same wait closed.
+3. The new exposure this round opens - a demoted expert's VRAM going back while its *bytes* stay in the tables'
+   reach - is closed on both sides: after the compaction every slot in `[n1, n0)` is `owner = -1` (step 2 clears
+   the victims, :2251-2253; step 3 moves every true survivor down and clears its source, :2262-2273), `EC.loc` is
+   -1 for a demoted expert (:2252) so `where()` (:1184) can never hand its slot out again, and step 6 points
+    `tab_blob` *and* `tab_h` at the RAM copy (:2329-2340). Nothing else in the engine holds an expert pointer:
+    the only direct `P.data +` resolutions outside `get()`/`where()` are the offload paths (:3068, :4223, :7183),
+    all unreachable on an elastic start (`EC.pools_vmm` at :9980 excludes `g_off_want`), plus `ExpertCache::lend`
+    (:1671) - and the elastic start never borrows a pool for scratch, since `W.T_sup` is 0 wherever `g_fast_want`
+    holds (:9604) and `big_begin` returns on `T_sup <= 0` (:7489). The token/block paths read their pointers from
+    `Ly.tab_blob` *inside* the launch (`route_token` :4080, `group_route` :5238) - which is
+   why the graphs need no re-record and why a rewritten table reaches the very next token.
+4. HIP parity: no VMM call added or changed; both branches of `ik2_vmm.hpp` keep the full set - CUDA at
+   reserve :199 / create :239 / map :250 / release :259 / setaccess :267 / unmap :279 (commit's rollback) and :315
+   (shrink) / addr_free :341, HIP at :488/:509/:516/:517/:527/:461 (and :540) / :481 - and the CUDA branch still
+   loads its entry points as one gate (:76-79).
 
-## The batch-12 fix (`483e59c63`) - verified point by point
+## The batch-14 fix (`5ef9b1673`) - verified point by point
 
-1. Step 2 (:2223-2225) now frees the victim `lend()`-style (`:1636-1639`): `unlink`, `EC.loc[idx] = -1`,
-   `P.owner[s] = -1`, `used/sseq/freq = 0`. So step 3's `above` (:2232-2233, `owner >= 0` at or above
-   `n1 = n0 - k`) holds true survivors only, `below` (:2229-2231) is the destinations under the line, and
-   `below.size() - above.size()` = the pool's survivor count >= 0, so `below[i]` (:2235) can no longer read past
-   its end and `d` is a real slot every time - the write fault (a queued `copy_span` to a garbage slot index past
-   the mapped units) cannot form again. The disjointness argument (destinations `< n1`, sources `>= n1`) holds, and
-   after step 3 every slot in `[n1, n0)` is `owner = -1`, matching the `resize(n1)` (:2253).
-2. The follow-on class is closed too: `EC.loc` stays -1 for a demoted expert, so step 6's `EC.where(idx)` returns
-   null and the table falls to `EC.host_at[idx]` (:2299-2300) - a demoted expert can never point at an
-   about-to-unmap slot. The per-layer `tab[e]` layout matches the load's (`:10318-10324`) and the offload rebuild's
-   (`:4180-4193`): one row of E entries per layer; the uniform table is safe because the elastic start is exactly
-   the all-resident start (everything in VRAM at the load, `g_fast` at :10329) and `g_offs.tab` (the one layout
-   whose tables are per-layer-uneven, :9300) belongs to the offload path the elastic start never takes
-   (`EC.pools_vmm` gate :9937; `lend_init` returns without `g_off`, :4319, so `lend` never touches these pools).
-3. The free slots below the line rejoin `rebuild_free` (:2255, `owner < 0 && qid == 0` at :1626-1627) - no orphaned
-   slots; the queues reset (:2249-2251) with `n_slots = n_active = n1`.
-4. The debug print (:2184-2191) is stderr-only, gated on `SAGUARO_DEBUG_VA`, prints dst/src spans against
-   base/cap/mapped per queued copy, and adds nothing to the OFF path (`kv_take` returns at :2134 unless
-   `g_kv_vmm`).
+1. `ExpertCache::ram_at` (:1195-1197) indexes `host_at` exactly as `loc` and `ghost_at` are indexed (`l * E + e`,
+   the vector sized `n_layers * E` at both :1355 and :1408), and the `host_at.empty()` belt makes it null on any
+   cache that never initialised. `host_at` is written only at :2232 for `P.owner[s]`, and `take_plan` selects
+   owners only (`owner[s] >= 0`, `ik2_plan.hpp:159-160`), so the index is always in range and always an expert of
+   that pool.
+2. `get()` hands it over **before** `alloc_slot` (:1615-1618), so no slot is claimed, `alloc_slot`'s
+   `die("expert cache: no slot free")` (:1336) is no longer the end of a demoted pick, and - the part that matters
+   for the bus reads - `copy` is never reached: no `copy_in` can queue a write over bytes the tables are reading.
+   The bytes themselves are written once, by kv_take, and waited for (:2239 queued, :2296 waited, :2338 pointed at).
+3. Invariant that makes the ordering safe: `host_at` set implies `loc == -1` and nothing re-slots it - `get()`
+   returns before taking a slot, and `loc` is cleared only at init (:1353/:1406), by `alloc_slot`'s eviction
+   (:1622, unreachable for a demoted pick), by `lend` (:1666) and by kv_take (:2252). The eager branch order
+   (`ram_at` before `has`) can therefore never disagree with the table.
+4. The three miss-batching callers are met where they branch, as filed: `prefetch_layer` skips demoted picks
+   (:2936), so it never asks for a slot for bytes that need none; the prefill `exec` puts the RAM pointer straight
+   in `X.slot_ptrs[e]` and leaves the expert out of both `hit_exps` and `miss_exps` (:3081-3086), which is exactly
+   right for everything downstream - `run_exp` is driven by `W.cnt[e]` over all experts (:3126-3180, :3309-3319),
+   while the copy-batch waits key off `miss_exps`/`miss_pos` (:3091-3100, :3311-3317), so a RAM pick is computed
+   with no wait and no upload; and the g_mv loop classifies it ready-at-once (:7240-7243).
+5. The g_mv loop's bookkeeping closes: `slot_of[i] = -1` is never consumed (only `EC.slot_sseq(slot_of[i])` at
+   :7292 reads it, and only for `lazy[]` entries, which a demoted pick can no longer join); `EC.slot_sseq`
+   (:1583) would have indexed `pools[-1]` had the -1 reached :7253/:7261/:7270, and those three lines are all
+   behind branches the `ram_at` continue precedes. `W.seen_stamp`/`seen_late` are not set for a demoted pick, which
+   is harmless - the second pick of the same expert re-enters the `ram_at` branch and gets the same pointer and the
+   same `late = 0`, so the two-part grouping (:7332-7357) and the combine order per token (by `id[i]`, :7305-7309)
+   stay exactly the cache-independent sums the file's invariant asks for.
+6. The die stays where round 7 left it: a resident-start miss with neither a free slot nor an evictable one still
+   ends the process, and the report says so with its reason (:2274-2283).
+
+## The round-7 INFO 3 (`9e2c89d53`) - verified
+
+`err.clear()` at :691 sits on the success tail only. Every caller passes a fresh local string (:7722, :10719,
+:10959, :11577, :12107, :12224) and reads it only on the false return, so this changes no behaviour today - the
+close the review priced, at the price it was priced. See NIT 2 for the two returns it does not cover.
 
 ## Checks run this round (one at a time, per the plan)
 
-- `tests/ik2_plan_test.cpp` built fresh (`g++ -std=c++17 -Wall`, scratch/ik2_plan_test_r7review) and run: **ok**,
-  101 checks, no warnings - includes the round's new straddle pin (:358-371) and the high-water / free-list /
-  262144-row walks the plan names.
-- Fresh build dir `scratch/build-ik2-elastic-3q` (CUDA 13.1, `CMAKE_CUDA_COMPILER` pinned, sm_75, Release):
-  configure exit 0, `--target saguaro-ik2` exit 0 with exactly the three standing warnings (`kFaRawQ4`,
-  `Shards::num`, `g_apu`), none near `kv_take` (scratch/build3q-configure.log, scratch/build3q.log).
-- `ik2_vmm.hpp` re-syntax-checked with the methods instantiated (scratch/rv7r/vmm_all.cpp): CUDA branch against the
-  real toolkit headers, both HIP branches against the stub - all three clean with `-Wall -Wextra`.
-- `bash -n tools/card_tests/ik2_kv_start.sh` clean.
-- Generated file: `git log 37c7523ca..HEAD -- engines serve/qfn_engine.py tools/saguaro` is empty; the only `tools/`
-  change in the range is the card test script. No Python touched, so the extract-generator rule is not engaged.
-- Paths/secrets: the whole-range diff adds no out-of-repo absolute path and no secret; the card script drops the
-  api_key from its config copy, as its header states.
-- No GPU, no server, no model run (the plan says no GPU runs).
+- `tests/ik2_plan_test.cpp` built fresh (`g++ -std=c++17 -Wall`, `scratch/ik2_plan_test_r9`) and run: **ok**, no
+  warnings - the high-water and free-list checks the plan names, the 262144-row walks, the b4 figures and the
+  batch-12 straddle pin (`tests/ik2_plan_test.cpp:246-257`) plus the restored not-`--parallel` gate pin (:67-68).
+  The round changes no `ik2_plan.hpp` figure, as its report says.
+- Fresh build dir `scratch/build-ik2-elastic-3s` (CUDA 13.1, `CMAKE_CUDA_COMPILER` pinned, sm_75, Release):
+  configure exit 0 ("Saguaro: CUDA enabled, arch 75", "saguaro-ik2 for 75"), `--target saguaro-ik2` exit 0 with
+  exactly the three standing warnings (`kFaRawQ4`, `Shards::num`, `g_apu`), none in or near the changed regions
+  (`scratch/build3s-configure.log`, `scratch/build3s.log`).
+- `bash -n tools/card_tests/ik2_kv_start.sh` clean; its gates are the ones the last rounds verified (200 +
+  `alpha` + switch 200 + the `set aside` witness), and the round adds one clause to the growth-read FAIL note
+  (:256-258) naming `expert cache: no slot free` after a `tier gave way` line as this class.
+- Generated file: `git log 37c7523ca..HEAD -- engines serve tools/saguaro` is empty and the range names no `.py` at
+  all, so `serve/qfn_engine.py` and `tools/saguaro/extract_qfn_engine.py` are not engaged.
+- Paths/secrets: the whole-range diff adds no out-of-repo path in code (the only `/usr/local/cuda-13.1` strings are
+  prose in the report's build notes) and no key, host or token; the card script still drops the api_key from its
+  config copy.
+- Locks/threads: the range adds no mutex or lock guard (the one new sync primitive in the range is the header's
+  `std::atomic_size_t units_returned()`, header-inline, no nesting); everything this round touches runs on the
+  request thread between requests, and the round adds no print at all.
+- No GPU, no server, no model run (the plan: no GPU runs). The HIP branches were not re-syntax-checked: the header
+  is untouched since `700f9c053` and the round adds no VMM or HIP-syntax line - rounds 5-7 checked both branches
+  with the methods instantiated and that verdict stands verbatim.
 
-## NIT 1 - the brief's report filename still names a file that does not exist
+## NIT 1 - a demoted pick is counted as an upload-miss, and the Monitor goes on saying "all picks in VRAM"
 
-The brief points at `REPORT-p125u-ik2-elastic-3.md`; the coder's report is the committed `FIX-REPORT.md` (with
-`REPORT-p125o-ik2-elastic-2.md` as the step-2 report). Every round's content is in the worktree and committed, and
-the chain is discoverable from `FIX-REPORT.md`'s sections, so nothing is lost - but a future brief (or a fresh
-reader) aiming at the named file finds nothing. Rename or repoint the brief at the next touch; no code change.
+`get()`'s branch is below `++misses` and `if (missed) *missed = true;` (:1602-1618), so a pick served from the
+tier's pinned RAM is reported as an expert copied up now. Nothing is wrong today: the only two callers that pass
+`missed` are the `g_tp` and `g_ep` token paths (:6966, :7078), both excluded from the elastic start by
+`!dual()` at :9980, and both merely order `g_ep_cp` behind the (empty) copy - an event with nothing on it is free.
+But the same root shows in the Monitor: `tier_kv` computes its hit/fetch figures from hits/misses only
+`else if (!g_fast)` (:11138) and `pick_counts` short-circuits to "all picks found" on `g_fast` (:11158-11160),
+while nothing clears `g_fast` when the tier gives way (:10372 is its only write) - so after a give-way the STAT line
+keeps printing `vram_hit=1.0000 ram_fetch=0.00` (and DONE's pick counters keep saying every pick was a hit) on a
+card where a share of them are bus reads. The counters are honest where they were extended for exactly this
+(`experts_demoted=` on the KVVRAM map line, :11067-11074, and `vram_used`/`ram_used` there move with the take
+because `total_bytes()` follows `n_slots`), so this is a reporting nit, not a wrong answer. Cheap close at the next
+touch: `*missed = false` on the demoted branch, and let the `g_fast` hit short-circuit fall through when
+`g_kv_taken_experts > 0`. No change asked.
 
-## INFO 1 - `kv_take` demotes even when it hands back nothing (documented, honest log)
+## NIT 2 - the INFO 3 clear covers the tail return only
 
-When a pool's unmaps are refused (:2271-2275) or pinned staging fails, the victims were already copied to host RAM,
-unlinked and their slots freed before the failure is known, and `n_taken > 0` still rebuilds the tables (:2294):
-experts are permanently demoted while `freed == 0` makes the call return false (:2309-2316). This is one-way by
-design (the b4 note at :2246-2248), the refusal is said in both the stderr line and `err`, and the tables stay
-consistent either way - recorded, no change asked. (The batch-6 progress rule at :2283-2288 keeps the walk from
-demoting further on a refusal, which is the important half.)
+:583 (`!g_kv_vmm || n <= 0`) and :587 (`need <= g_kvc.used`) still `return true` with whatever `err` carries, so a
+future caller that reuses one error string across grows can print an old refusal beside a no-op grow. Unreachable
+today (every call site declares a fresh `gerr`/`werr`/`terr` right above its call) and the same trap INFO 3 named;
+one `err.clear()` at the top of `kv_grow` would cover all three returns. No change asked.
 
-## INFO 2 - a CUDA refusal inside a unit strands that unit's granules out of the bookkeeping (safe direction)
+## INFO 1 - the "nothing on this start needs eviction" invariant is inferred, not checked where it is used
 
-CUDA `Range::shrink` on a mid-unit refusal sets `mapped` to the unit line below (:324-331) while the unit's bottom
-granules stay mapped: the count then under-states reality and no later `shrink` ever reaches those granules (its
-walk starts at `mapped`'s floor, :308-310), so those bytes return to the driver only at process exit - and a later
-`commit` over that unit would fail (mapping an already-mapped VA), permanently disarming the range's growth. All of
-this is printed (:318-319), all of it is the safe direction - the count can never exceed what is mapped, so no
-kernel can be pointed at an unmapped VA - and round 5 already recorded the disarming as owned. Repeated partial
-refusals would silently shrink the reclaimable pool; a card row whose `units_returned` moves but whose free VRAM
-does not is the witness. No change asked.
+Step 4's queue reset (:2284-2290) and this round's "after a demotion no caller asks a pool for a slot" are true
+because the tier is fully resident, which is a chain of three gates rather than a condition at the reset:
+`EC.pools_vmm` (:9980) asks for `g_kv_vmm && !g_off_want && !dual() && !g_tp` but not `g_fast`; the elastic start
+(:8661-8663) excludes `SAGUARO_IK2_FAST=0` and `SAGUARO_IK2_DENSE`, which is what forces `g_fast_want` (:8711, with
+`fits` set true at :8677); and `g_fast` itself needs the load's `all && raw` (:10318-10320, :10372) - the load
+prints "resident path off: the cache does not hold every expert" (:10379) and carries on. If that chain ever
+breaks, the elastic start would run with a non-resident tier, the reset would empty the eviction machinery, and the
+first later miss of a never-resident expert would die at :1336 with no demotion involved. `g_fast` is not known at
+:9980 (it is set at :10372), so the cheap belt belongs in `kv_take`, where the first request has long since run:
+refuse the take with a named reason when `!g_fast`. Nothing to fix on the gates as they stand - verified - just the
+invariant stated as a check rather than as a comment.
 
-## INFO 3 - `kv_grow`'s `err` can carry a stale refusal into a successful return
+## INFO 2 - `hruns` is a keep-alive registry that does not say so
 
-`commit_all` writes the caller's `err` on every attempt (:600-604); after a failed attempt + `kv_take` retry that
-commits, `kv_grow` returns true at :687 with `err` still holding the refused commit's text. Every caller reads
-`err` only on the false return (:11535, :10677, :7682, :12065), so behaviour is correct; it is a trap for a future
-caller that logs `err` unconditionally. One `err.clear()` before the success return would close it at the next
-touch; no change asked.
+`Pool::hruns` (:1158) only ever grows (:2229) and is never read or freed: the runs hold the bytes the layer tables
+point at, so nothing may free them until the tables go with the process, and the pinned RAM therefore returns only
+at exit (bounded by the tier, the take being one-way). The file states facts like this where they live (the b4
+comment above the member does most of it); one clause - "freed with the process; freeing one earlier would dangle
+every table that points into it" - would keep a well-meant cleanup from being added at the next touch.
+
+## INFO 3 - the pick path's only witness is the card row
+
+The plan's named unit tests (the high-water arithmetic, the free-chunk list) are in and pass, and the batch-12
+input class is pinned; but this round's behaviour - `ram_at` before `alloc_slot`, no upload queued onto a bus-read,
+`late = 0` in the g_mv loop - is exercised by nothing on this box beyond compilation, and the report says so
+honestly (`FIX-REPORT.md:865-867`). The card script now names the class in its FAIL note, which is the right shape for a bug only
+a card can show; if a second class of this kind turns up, the piece worth making testable is the *decision* ("a
+pick with a host copy takes no slot and no upload") rather than the CUDA plumbing around it.
 
 ## OFF path, locks, threads, stdout
 
-No lock is introduced anywhere in the range (no mutex/atomic acquire nests; `units_returned` is one atomic counter,
-:1533 in the header's inline). Every new engine path early-returns or is gated on `g_kv_vmm` / `g_kv_elastic`
-(:583, :2039, :2134, :10695, :9851/:9885, :9236/:9245, :11024), and the one new always-on print is the
-`SAGUARO_DEBUG_VA` env check; a non-VMM start keeps P125o's quiet log byte for byte. All gives/takes run on the
-request thread between requests; stdout lines are single `printf`s with `fflush`, the witnesses ride stderr, and the
-`NOTE kv:` lines carry the Monitor's `note` flag - no interleaving surface. The card script's kill/cleanup nits are
-fixed (`|| true` at :83-86 of the script, :277-278 of the range diff) and its verdict gates (answer == 200,
-first word `alpha`, switch 200, `set aside` witness) re-read clean.
+Every new engine line is either behind `g_kv_vmm` (`kv_grow` :583, `kv_give_back` :2067, `kv_take` :2162, the park's
+staging :10738, the KVVRAM line :11067) or is one null test on a vector every init fills with nulls (:1355, :1408),
+so `ram_at` returns null on every non-elastic start and the miss, prefill, prefetch and g_mv paths run exactly as
+before the round - the OFF-path log and stdout are byte-identical, including the silence `8e2e299ed` and `c775b6797`
+carved out. No lock is taken or nested anywhere in the range. The round adds no stdout line; the gives and takes
+that do print emit one `printf` with an `fflush` each on the request thread, gated on the caller's `note` flag, with
+their witnesses on stderr.
