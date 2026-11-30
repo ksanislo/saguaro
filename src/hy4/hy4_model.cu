@@ -4470,6 +4470,10 @@ struct Model::Impl {
         // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel can read it (the grow
         // runs ahead of every launch that names these positions, and nothing in flight can reach VA it never had).
         // The memset is a device call: take the reservation's own GPU, whatever the caller had current.
+        // It is the blocking kind on purpose (the review's INFO): a stream memset is what ik2 uses, but every
+        // engine stream here is cudaStreamNonBlocking, so one queued on the NULL stream would not be ordered
+        // before them - the wait is what guarantees the span is zero when a kernel first names it, and it costs
+        // one wait per grow (O(log) over a conversation).
         if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
         if (cudaMemset((char*) r.base + off, 0, (size_t) bytes) != cudaSuccess) {
             cudaGetLastError();
