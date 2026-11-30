@@ -13,3 +13,7 @@ Find which queued operation in kv_take (step 1 victims -> host, step 3 survivor 
 address outside a mapped unit: on ROCm a kernel or copy over a range's VA past `mapped` (or into a unit about to be
 unmapped) faults. Print each queued op's [dst, dst+bytes) and the range's mapped extent under SAGUARO_DEBUG_VA.
 Rerun: the same test; pass = the growth read answers, experts demoted > 0, free VRAM rises.
+Nov 29 18:33:36 mortar kernel: amdgpu 0000:03:00.0:   in page starting at address 0x00007fa3336cb000 from client 10
+Nov 29 18:33:36 mortar kernel: amdgpu 0000:03:00.0:          Faulty UTCL2 client ID: TCP (0x8)
+Nov 29 18:33:36 mortar kernel: amdgpu 0000:03:00.0:          MAPPING_ERROR: 0x0
+Nov 29 18:33:36 mortar kernel: amdgpu 0000:03:00.0:          RW: 0x1
