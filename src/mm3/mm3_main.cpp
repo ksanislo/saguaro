@@ -677,6 +677,11 @@ struct SlotStore {
                 p->toks_off = img + fmt.toks_off();   // (inside the .meta's bytes staged after the image: the tokens
                                                       //  begin after magic, il, ident and nt - mm3_meta.hpp)
                 p->t0 = t0;
+                char pmsg[160];
+                std::snprintf(pmsg, sizeof pmsg, "parking a conversation of %zu tokens: background, into the pool of %.1f GB",
+                              state.size(), (double) pool.cap() / 1e9);   // (the card test reads the log for WHICH path a park
+                                                      //  took; a park off this thread must say so the moment it is queued)
+                note(pmsg);
                 park_post(m, std::move(p));
                 return;
             }
@@ -684,6 +689,15 @@ struct SlotStore {
                 pool.copy_done(lease);
                 pool.release(lease);
             }
+            char pmsg[160];     // (and the fallback says so too: with the pool ON but a park that could not start, the
+                                //  serve thread is back to writing inline - the log must not let that hide as a background park)
+            if (lease < 0)
+                std::snprintf(pmsg, sizeof pmsg, "parking a conversation of %zu tokens: inline, no room in the pool of %.1f GB",
+                              state.size(), (double) pool.cap() / 1e9);
+            else
+                std::snprintf(pmsg, sizeof pmsg, "parking a conversation of %zu tokens: inline, %s",
+                              state.size(), perr.c_str());
+            note(pmsg);
         }
         std::string err;
         {
