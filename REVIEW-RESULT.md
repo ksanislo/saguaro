@@ -1,120 +1,118 @@
-**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review round 3 below).
-
-**The manager's card-batch-8 item is resolved** (manager, CARD-RESULT-batch8.md): the code side is in (797b0f838, re-verified in rounds 2 and 3 below); the mortar
-rerun stays the manager's - this box has no AMD card.
-
-# G11 code review, round 3 (local agent) - Hy4-Flash on AMD (HIP)
+# G11 code review, round 4 (local agent) - Hy4-Flash on AMD (HIP): the merge and the last nit
 
 MERGE-WITH-NITS
 
-Scope: `git diff 2a887fe2d974bd4191dcccce3db01c8f148ea130..HEAD` (17 commits: the offer and the vision FP16 fallback,
-the two review rounds and their fixes, card batch 8's result with the hipBLASLt reservation + GPU-opened line, and the
-round-2 nit fix 4d9dd5ccf) against PLAN-g11-hy4-hip.md / REPORT-g11-hy4-hip.md / FIX-REPORT.md /
-CARD-RESULT-batch8.md. Nothing blocks the merge; the one open gate is the manager's mortar rerun.
+Scope: `git diff 7feb95cf613e8e7d5ee6c689009aa8d32f3046f1..HEAD` (23 commits) at f1688bb9e - the branch's offer and
+vision work as reviewed in rounds 1-3, plus what changed since the round-3 review: the manager's merge FIX-FIRST
+(MERGE-RESULT.md) executed in a4d60e99d (`git merge saguaro/qfn-first`, not a rebase - and its second parent is
+exactly 7feb95cf6, today's dev tip the manager test-merged against, so the review range is again net branch work on
+current dev), the round-3 nit fix 8d2598e12, and the round-3 fix report f1688bb9e. Nothing blocks the merge or the
+mortar rerun; the one gate stays the manager's card run (no AMD GPU on this box).
 
 ## The previous round, closed item by item
 
-- NIT (the always-true `pr.name != nullptr`) - FIXED (4d9dd5ccf), verified at HEAD: both branches of the GPU-opened
-  block now test `have && pr.name[0] != '\0'` (hy4_model.cu:1995, :2000), the CUDA branch's form the review named.
-  Re-verified by the sm_75 rebuild and the gfx1201 syntax compile of the changed file (runs below).
-- Finding 3 (gfx908 joins gfx1030's GemmEx question) - CLOSED as the report's card-test item 9 (3753d5b9c):
-  REPORT-g11-hy4-hip.md:113-117, and its references check out (`HIP_ARCHS_WAVE64` carries gfx908 at saguaro.py:127;
-  the MI100 card rows are README.md:128 and :206; the auto at hy4_vision.cu:392 is gfx906/gfx10xx only).
-- Finding 2 (the CUDA-visible GPU-opened line) and finding 4 (no automated cover of the HIP-only paths) - NOT
-  CHANGED, as read in round 2 and said so in FIX-REPORT.md's round-2 section; they stay as INFO 2 and 3 below.
+- NIT (round 3, the always-true `pr.gcnArchName != nullptr`) - FIXED (8d2598e12), verified at HEAD: the HIP branch
+  now reads `have && pr.gcnArchName[0] != '\0'` (src/hy4/hy4_model.cu:2364), the `pr.name[0] != '\0'` form of both
+  branches sitting at :2368/:2373. An empty arch name from a successful read now leaves `archb` at "" instead of
+  printing the empty `", %s"`; a real read behaves as before.
+- FIX-FIRST (manager, REVIEW-RESULT.md:1 + MERGE-RESULT.md, the merge conflicts) - DONE (a4d60e99d), verified
+  hunk by hunk below. The branch's own three doc lines survived; no dev content was given up; FIX-REPORT.md's
+  round-3 section documents each conflict site and its resolution.
 
-## Findings (round 3, by severity)
+## The merge, verified site by site (a4d60e99d)
 
-1. NIT - src/hy4/hy4_model.cu:1991: the HIP branch still guards the arch with `pr.gcnArchName != nullptr`, but
-   `hipDeviceProp_t::gcnArchName` is `char gcnArchName[256]` (hip/hip_runtime_api.h:233) - the address of an array is
-   never null, the same always-true test 4d9dd5ccf just removed from `pr.name` in this same block (it missed this
-   twin, three lines above the fix). Behaviour as written is right (`have` short-circuits first, and a real HIP
-   properties read always names the arch); the only reachable difference is a read that succeeds with an empty arch
-   name, which prints `GPU0 opened: <name>, , 16.0 GB ...` (the empty `", %s"`) instead of leaving `archb` at "".
-   `pr.gcnArchName[0] != '\0'` closes it the way the name line was closed.
-2. INFO (CUDA-visible, log-only, and asked for) - src/hy4/hy4_model.cu:1983-2004: the "GPU%zu opened: <name>,
-   <arch>, <x> GB total, <y> GB free" line prints on CUDA starts too. It is the card's own ask
-   (CARD-RESULT-batch8.md:15); one `fprintf(stderr)` + `fflush` each, nothing on the READY/GEN stdout, the CUDA
-   compute path byte-identical, a CUDA start log just gains one line. Held as read, unchanged.
-3. INFO (test coverage) - nothing automated exercises the HIP-only paths: `ds4_lt::prepare` (ds4_lt.cu:152-165,
-   called at hy4_model.cu:1907), the GPU-opened line, and the vision FP16 auto (hy4_vision.cu:385-393). They are
-   proven here only by the gfx1201 syntax compiles (3 of 3, re-run below) and the CUDA stub build; the CUDA unit
-   tests never reach them (no GPU). The mortar rerun is their first real run; REPORT items 1, 8 and 9 say what the
-   logs must show (:88-93, :109-117). Unavoidable on this box; unchanged from round 2.
-4. INFO (64 MB when the prompt Lt is off) - `prepare` is gated by ds4_lt's own switch (`lt::available()`,
-   ds4_lt.cu:151, DS4_LT at :97-100), not by the engine's separate `HY4_LT` prompt switch
-   (hy4_model.cu:4675-4678): `HY4_LT=0` with DS4_LT unset still reserves the handle + 64 MB workspace at plan time
-   (ds4_lt.cu:128) although no Lt product will run. Harmless and in the safe direction (the plan then charges itself
-   ~64 MB less), but on the 16 GB card that is 64 MB the expert fill no longer sees - card item 7's `--reserve-gb`
-   check can notice it. Not a defect: no way to make the reservation *cheaper*, only equal-or-smaller plans.
-5. INFO (API footgun) - `prepare(dev)` tags and properties `dev` (ds4_lt.cu:132-133) but `hipMalloc` allocates the
-   workspace on the *current* device (:128); the sole caller does `cudaSetDevice(devs[i])` right before
-   (hy4_model.cu:1900 -> :1907), and ds4_lt.hpp:37-40 says "the current one with -1". Correct as used; a second
-   caller that passes a non-current device would put the workspace on the wrong card.
-6. INFO (report docs) - REPORT-g11-hy4-hip.md:73-77 prints the HIP syntax check's command with `--rocm
-   ../saguaro-q1-g3-hy4-elastic/scratch/rocm`, a copy that no longer exists (round 1 noted the G3 worktree lost it);
-   this box's current copy is `../toolchains/rocm-7.1-syntax` (what rounds 1-3 actually used). The report is the
-   historical record as run - only flagging that its printed command no longer runs as written.
-7. INFO (paths/secrets) - CARD-config-mortar.json commits the card box's absolute paths (its exe/pack/log at :3,
-   :28-29, :40, `/opt/rocm-7.1.0/lib` at :49, `/opt/llm/models/...` at :45): the mortar run's artifact record, with
-   no secret in it (no api_key anywhere in the diff) and no code line of the repo reads those paths. No added code
-   line anywhere in the diff has a path outside the repo.
+Method: for every file the branch changed, the net hunk set `7feb95cf6..HEAD` was diffed against the pre-merge branch
+hunks `2a887fe2d..392d5eb57`. Eleven of the twelve files are byte-for-byte identical across the merge:
+`saguaro.py`, `tools/hy4_fit.py`, `serve/model_pull.py`, `docs/AMD_SAGUARO.md`, `docs/HY4-FLASH.md`,
+`src/hy4/ds4/ds4_lt.cu` + `.hpp`, `tools/test_setup_amd.py`, `tools/test_setup_hy4.py`, `serve/test_new_engines_ui.py`
+and `README.md` (rerere's bad replay - it dropped all three hy4-AMD lines - was rejected and the lines re-applied onto
+upstream's reflowed tables: the model row's HIP cell :74, the recommendation's NVIDIA-only four-card clause :80-81,
+the GPU-AMD row :157; the `git diff 7feb95cf6..HEAD` of the file is exactly those three lines, nothing else of
+upstream's restructure moved). The twelfth file's two deltas are both intended:
 
-## Generated file, locks, threads - re-read at HEAD
+1. `src/hy4/hy4_model.cu` - the only difference is the round-3 nit fix at :2364 (above).
+2. `src/hy4/hy4_vision.cu` - upstream carries #1153 itself in this dev, and the resolution **takes upstream's side
+   whole** (its `Impl::fp16` :338 with staging-time FP16 - `pack_act16` through the layernorm/bias-act/to-16/
+   merge-gather kernels, `to_16_host` :265, the kBf16->F16 in-place kernel after the upload at :720-726 ordered by the
+   `ev_up` events on the copy stream, the `gemm` dtype switch at :430, `HY4_VISION_FP16` forcing on both backends
+   :451-461, the HIP auto on gfx906/gfx10xx at :452-457, TF32 off with the auto :462) and retires the branch's
+   parallel `f16`-carries-everything implementation. The branch's parts survive as exactly three comments plus one
+   print: the `cuda_fp16.h` hip_compat note (:14), the two scope notes (:442, :447-449), and the
+   `vision: GEMMs on FP16 tensor cores` stderr line extended to the fp16 path (`if (fp16 && !f16)` :464-465, so it
+   never doubles the CUDA `HY4_VISION_F16` print at :443). So the merged file's behaviour delta over dev's own is one
+   guarded stderr line - the base ALREADY auto-enabled FP16 vision on gfx906/gfx10xx for HIP (that is upstream's
+   #1153 landing in dev), and the card test's pinned print (REPORT items 3 and 8) is made true for the fp16 path.
+   The CUDA-only `f16`/`to16`/`w16` guards (#if `!defined(MAYA_USE_HIP)` :440, :744-750) are upstream's own and keep
+   the T4 production path's bits: f16 branch at :424-428 unchanged, and with neither env set CUDA takes the old BF16
+   `GemmEx` (:430-432, dt=CUDA_R_16BF) with no new line, exactly as dev does.
 
-- Generated file: `git log 2a887fe..HEAD -- serve/qfn_engine.py engines/qfn/` is empty (0 commits) - the extractor
-  rule is intact, nothing to regenerate.
-- Locks: `prepare` (ds4_lt.cu:157-162) takes `d.mu`, copies the store under `g_mu`, releases `g_mu`, then
-  `init_dev` - the same `d.mu` -> `g_mu` order as `run()` (:182-187) and the store-write (:274); `init_dev`/
-  `load_saved` take neither (:103-142); no nested acquire of one lock, `g_mu` never held across a GPU call.
-  `init_dev` is idempotent under `d.mu` (`d.tried`, :126-127), so prepare-then-run initialises once.
-- Ordering: `lt::set_store` runs in `load()` at hy4_model.cu:3854-3856 before any `plan()` call (:3949, :3975,
-  :4019), and `plan()` device-inits once (`if (G.empty())`, :1895), so the reservation sits inside the device loop
-  (after `cudaSetDevice`, before the `cudaMemGetInfo` the plan sizes on, :1900-1909) and reads the same
-  lt-picks.txt the lazy path did. CUDA/CMake legality: the live section needs `__HIPCC__` + the per-source
-  `MAYA_HIPBLASLT_AVAILABLE` the HIP-only block sets (ds4_lt.cu:6/31, CMakeLists.txt:822-825); the CUDA stub
-  `prepare` returns false (:333) and `available()` is false, so hy4_model.cu:1907 calls nothing there.
-- Threads and stdout: no new thread in the diff; all new prints are single `fprintf(stderr, ...)` calls
-  (ds4_lt.cu:129, hy4_model.cu:1994/1999, hy4_vision.cu:397-398), one with an `fflush`, never on the engine's stdout.
-- Behaviour OFF, byte-identical: CUDA with no env set - `f16` false, the old BF16 `cublasGemmEx` branch
-  (hy4_vision.cu:373-374), `w16` a no-op (:669), no new line (:397-398); the T4 layout's `HY4_VISION_F16=1` takes the
-  same FP16 branch as ever; the new CUDA-visible `HY4_VISION_FP16` alias is a second name nobody sets by default,
-  documented (docs/HY4-FLASH.md:54-58) and accepted since round 1. HIP cards with matrix BF16 (gfx1100/gfx1151/
-  gfx1201/CDNA 3-4) compute `need=false` (:389-393) and keep the BF16 path bit-for-bit. The FP16 machinery now
-  compiled for HIP is the CUDA T4 production path unchanged (same kernel :168-177, same GEMM branch :368-372);
-  hip_compat maps every new spelling (`CUDA_R_16F`/`CUBLAS_COMPUTE_32F`/`CUBLAS_GEMM_DEFAULT_TENSOR_OP`/
-  `cublasGemmEx` cublas_v2.h:25/51/62/40, `cuda_fp16.h` -> `hip/hip_fp16.h` cuda_fp16.h:2, `cudaDeviceProp`/
-  `cudaGetDeviceProperties` -> the HIP ones cuda_runtime.h:41/83; `strncmp` via the file's `<cstring>` :8).
-- Offer: `NO_ENGINE` has no hip cell at all (saguaro.py:781-789) and `family_unavailable` reads it with `.get`
-  (:8934, no KeyError); Windows keeps "Linux only" for hy4 on any backend (:8939-8940). Inline calls (not a test
-  run): `family_unavailable("hy4","hip")` None on Linux / "Linux only" on Windows; `family_fit` four gfx1201 +
-  92 GB -> "glm", one -> "qfn", four T4s cuda -> "hy4" (:8920's `backend != "hip"` is what keeps the four-card
-  recommendation NVIDIA); the AMD `--check` line lists all six models and emits no "; not yet:" clause
-  (:10347-10352); `check_pc("hy4")` on Linux hip runs on to `check_hip_pc` (saguaro.py:1811-1817, which gates cards
-  by the HIP arch lists, not by family). `hy4_fit` gfx cards take the plain layout - `args []`, `env {}`, 32768,
-  `measured` False, speeds "" (inline; hy4_fit.py:21-23, :61, :66) - and the T4 layout is byte-for-byte the old one.
-  The Models page's AMD row (serve/model_pull.py:199-203) can never mark hy4 recommended. The offer's pins in
-  tools/test_setup_amd.py, tools/test_setup_hy4.py and serve/test_new_engines_ui.py match all of this (read).
-- House: 17 commits, none with Co-Authored-By / Claude-Session / Assisted-by lines.
+## Generated file, locks, threads, OFF paths - re-read at HEAD
+
+- Generated file: `git log 7feb95cf6..HEAD -- serve/qfn_engine.py engines/qfn/` is empty - the merge took dev's side
+  whole for both (TREESAME to parent 2, so the pair landed exactly as upstream extracted it). Re-verified here
+  without touching the tracked file: the extractor run from a scratch/ copy of its two paths reproduces
+  `serve/qfn_engine.py` **byte for byte** (153 definitions).
+- Locks/threads/stdout: the `lt::prepare` / GPU-opened hunks are byte-identical to what round 3 read and cleared
+  (d.mu -> g_mu order, no nesting, no new thread); placement re-checked post-merge inside the plan-once device loop -
+  `cudaSetDevice(devs[i])` (:2273) -> `if (lt::available()) lt::prepare(devs[i])` (:2280) -> the plan's
+  `cudaMemGetInfo` (:2282). All new prints remain single `fprintf(stderr, ...)` + one `fflush`
+  (hy4_vision.cu:443/:465, hy4_model.cu:2367/:2372/:2377), never on the READY/GEN stdout.
+- Behaviour OFF, byte-identical: CUDA with no env - no line, no dtype change (:441 is inside the CUDA guard,
+  fp16=false, f16=false); HIP gfx1100/gfx1151/gfx1201/CDNA - `need_fp16` false (:455-456), BF16 stays bit-for-bit;
+  the only reachable new output anywhere is the FP16 line when the fp16 path is actually on, which is the feature.
+- Offer: `NO_ENGINE` has no hip key at all (`NO_ENGINE.get("hip")` -> None), `family_unavailable("hy4","hip")` ->
+  None on Linux (inline call); `hy4_fit.layout` on four equal gfx1201 - `args []`, `env {}`, ctx 32768, `measured`
+  False; four T4s - the full measured T4 layout unchanged; `family_fit` - four rx9070 hip -> "glm", one -> "qfn",
+  four T4s cuda -> "hy4" (inline calls, all matching the pins). `hy4_fit`'s doc itself is now merge-consistent
+  ("its HY4_VISION_F16 is the CUDA cards' switch; the engine picks the vision tower's FP16 fallback itself per AMD
+  card (upstream #1153)", tools/hy4_fit.py:11-13) - as is docs/HY4-FLASH.md:56-58 ("`HY4_VISION_FP16` ... forces it
+  either way on any card, and the AMD build picks FP16 by itself on gfx906 and RDNA 1/2").
+- House: 23 commits in the range, none with Co-Authored-By / Claude-Session / Assisted-by lines; no code line of the
+  diff carries a path outside the repo (the `/storage` and `/opt` strings are CARD-config-mortar.json's secret-free
+  artifact record and report prose, unchanged from round 3 INFO 7); no api_key/secret anywhere in the diff.
+
+## Findings (round 4, by severity)
+
+1. NIT (docs currency, no code ask) - REPORT-g11-hy4-hip.md describes the branch's PRE-merge vision implementation:
+   item 1 (:19-23) says `load()` picks the type with `HY4_VISION_F16` ... "or upstream's `HY4_VISION_FP16` ... forces
+   it either way" and calls the machinery "both-backends" - at HEAD `HY4_VISION_F16` is CUDA-only again
+   (hy4_vision.cu:440-445) and the HIP side runs upstream's `fp16` staging; and card items 8-9 cite
+   `hy4_vision.cu:392` / "the auto at hy4_vision.cu:392", which is :452-456 post-merge. The historical record as run
+   was accepted in round 3 (INFO 6), and FIX-REPORT.md's round-3 section carries the correction - but the sibling
+   reviews' line-drift nit applies: one docs commit re-anchoring items 8-9 (and tagging item 1 as the pre-merge
+   shape) makes the run-sheet's cites read true again. Cosmetic: the card test pins STRINGS ("GEMMs on FP16 tensor
+   cores", which the merged code prints) and arch scoping (gfx906/gfx10xx - unchanged by the merge), not line
+   numbers. Not worth holding the merge or the rerun.
+2. INFO (un-runnable here this round) - the gfx1201 HIP syntax check could not be re-run in THIS review: this run is
+   fenced to the worktree, the toolchain lives outside it (`../toolchains/rocm-7.1-syntax`, as round 3 INFO 6 said),
+   and this worktree holds no ROCm copy. The coder's post-merge runs stand on the record: 3 of 3 on the merge files,
+   5 of 5 on the hy4 set at a4d60e99d and 1 of 1 on hy4_model.cu at 8d2598e12 (FIX-REPORT.md round-3 runs).
+   Mitigating: the merged vision region is upstream's own #1153 code, which compiles under HIP in dev's own intake.
+3. INFO (unchanged from rounds 2-3, each held there with the review's own reason) - (a) the CUDA-visible
+   "GPU%zu opened" line (hy4_model.cu:2367/:2372) is the card's own ask, one stderr line per device; (b) the
+   HIP-only paths (`ds4_lt::prepare`, the GPU-opened line, the vision fp16 auto) still have no automated cover on
+   this GPU-less, ROCm-less box - the mortar rerun is their first real run; (c) `prepare` is gated by DS4_LT's own
+   availability, so `HY4_LT=0` still reserves the 64 MB workspace (the plan then charges itself less - safe
+   direction); (d) `prepare(dev)` allocates on the current device, correct for the sole caller at :2280;
+   (e) CARD-config-mortar.json's absolute paths are the secret-free artifact record.
 
 ## Runs (one at a time; no servers, no GPUs)
 
-- Build: `ninja -C scratch/build-g11-hy4 saguaro-hy4` + the five test targets - "no work to do": the sm_75 tree is
-  current at HEAD (4d9dd5ccf touched only hy4_model.cu and the fix round rebuilt).
-- HIP syntax check gfx1201 (the rocm-7.1-syntax toolchain): the three changed `.cu` files -
-  `src/hy4/hy4_vision.cu`, `src/hy4/hy4_model.cu`, `src/hy4/ds4/ds4_lt.cu` - **3 of 3 HIP compiles clean**.
-- The plan's unit tests, one at a time: `hy4_plan_test: ok`; `hy4_populate_test: ok`; `hy4_ring_test: ok`;
+- Build: `ninja -C scratch/build-g11-hy4-merge saguaro-hy4` and the eight test targets - **"no work to do"**: the
+  fresh sm_75 tree at HEAD is the committed tree (a4d60e99d's merge + 8d2598e12 built it; f1688bb9e is docs-only).
+- The plan's five unit tests, one at a time: `hy4_plan_test: ok`; `hy4_populate_test: ok`; `hy4_ring_test: ok`;
   `hy4_kernels_test` and `hy4_experts_test` under `CUDA_VISIBLE_DEVICES=` - "no GPU, skipped", rc 0.
-- `serve.test_server` - **Ran 197 tests, OK** (via `-m unittest serve.test_server`; note, pre-existing and outside
-  this diff: `python -m serve.test_server` runs only 183, because the mid-file `unittest.main()` at
-  serve/test_server.py:3569-3570 exits before the classes defined after it load - the 197 the reports quote is the
-  module loader's count, reproducible).
-- Inline (not the plan's modules): the offer/fit calls above, all matching the pins. The offer's own test modules
-  (test_setup_amd, test_setup_hy4, test_new_engines_ui, test_docs_new_engines) are outside the plan's named set -
-  verified by reading their pins and by those calls, as in rounds 1-2.
+  MERGE-RESULT.md's three, one at a time: `hy4_elastic_test: ok`; `hy4_pstream_test: ok`; `hy4_snap_test: ok`.
+- `serve.test_server` (`-m unittest serve.test_server`, the module loader's count) - **Ran 197 tests, OK**.
+- Extractor: re-run from a scratch/ copy - reproduced `serve/qfn_engine.py` byte for byte; `git status` clean before
+  and after (this review writes REVIEW-RESULT.md only; all temp work under scratch/r4/).
+- Inline (not the plan's modules): the offer/fit/layout/family_fit calls above, all matching the pins of
+  tools/test_setup_amd.py, tools/test_setup_hy4.py and serve/test_new_engines_ui.py (whose pins the merge kept
+  byte-identical).
 
 ## Card test
 
-REPORT-g11-hy4-hip.md's nine-item RX 9070 XT list stands as the one to run (its item 1 pins what 797b0f838 must
-show, items 8-9 the gfx1030/gfx908 GemmEx questions); round 3 adds nothing to it. The round's only code ask is
-finding 1's one-character-class fix at hy4_model.cu:1991, cosmetic, not worth holding the merge or the rerun for.
+REPORT-g11-hy4-hip.md's nine-item RX 9070 XT list stands as the one to run; the merge changes nothing in it except
+what nit 1 says about two stale line cites. Its item 3's pinned print is now guaranteed for the `HY4_VISION_FP16=1`
+case by hy4_vision.cu:464-465, and items 8-9's auto scoping (gfx906/gfx10xx on, gfx1201 and gfx908 off) reads true
+at hy4_vision.cu:452-457.
