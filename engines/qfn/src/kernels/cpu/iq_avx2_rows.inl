@@ -1,7 +1,7 @@
 // src/kernels/cpu/iq_avx2_rows.inl - the row kernels of iq_avx2.cpp.  Not a header: iq_avx2.cpp includes it twice,
 //
 //   STRATA_ROWS_VNNI 0   the AVX2 forms (namespace plain);
-//   STRATA_ROWS_VNNI 1   the same loops with AVX-VNNI (namespace vnni, built with STRATA_AVXVNNI): vpdpwssd for each
+//   STRATA_ROWS_VNNI 1   the same loops with AVX-VNNI (namespace vnni, built with SAGUARO_AVXVNNI): vpdpwssd for each
 //                        madd + add, vpdpbusd for maddubs + madd(ones).  Integer sums, so the same bits.
 //
 // Every function here is STRATA_ROWS_FN: nothing in the plain copy, GCC/Clang's target("avxvnni") in the VNNI copy, so
