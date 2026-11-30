@@ -207,6 +207,28 @@ def exact_verdict(this_runs, other_runs) -> tuple:
     return "NO", exactness(pairs[0][1], pairs[0][0]) if pairs else ["no rounds"]
 
 
+# the numbers an A/B's two sides must start alike on, as the engine itself says them on its load INFO line
+# (engines/qfn/src/program/generate.cpp): the expert arena it carved and the batch window it opened.
+INFO_START_KEYS = (("expert_slots", re.compile(r"\bexpert_slots=(\d+)")),
+                   ("batch_slots", re.compile(r"\bbatch_slots=(\d+)")))
+
+
+def engine_start_fingerprint(lines) -> dict:
+    """The shape the engine said it loaded with, off its own lines: {expert_slots: n, batch_slots: n} for what its
+    INFO line carried (a key absent when the engine said nothing - no --batch is no batch_slots=).  {} for an
+    engine that says neither (the line engines): a pair whose two sides disagree measures the harness, not the
+    builds (11-30 mortar batch 19b: \"parallel\": 2 reached one side's --batch only - 2443 with 2 slots against
+    2886 without - and the A/B read -25.9 % decode for it)."""
+    out = {}
+    for key, rx in INFO_START_KEYS:
+        for line in lines or ():
+            m = rx.search(line)
+            if m:
+                out[key] = int(m.group(1))
+                break
+    return out
+
+
 def pct(new: float, base: float) -> str:
     return f"{(new - base) / base * 100.0:+.1f}%" if base > 0 else "n/a"
 
@@ -973,10 +995,27 @@ class LearnedState:
 
 
 # ------------------------------------------------------------------------------------------------ the other build
-def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None) -> Path:
+def other_build_paths(here: Path, exe: Path, build_dir: Path | None = None) -> tuple:
+    """(the CMake build folder relative to a checkout, the engine binary's path relative to it) for --compare's other
+    checkout.  The build folder is the exe's own folder - every family's engine is built straight into it - except
+    QFN, whose build_dir is given as the folder above: the top project builds engines/qfn as its qfn_engine external
+    project into <build>/qfn, so CMakeCache.txt (the settings to copy) and the saguaro-qfn target live one level
+    above the exe, and configuring the top project into <build>/qfn itself would leave the other checkout with no
+    qfn target at all (found on mortar 11-30: --bench --compare <ref> could not build the other commit's QFN
+    engine)."""
+    src = build_dir if build_dir is not None else exe.parent
+    rel_build = src.relative_to(here) if LearnedState._under(src, here) else Path("build")
+    rel_exe = exe.relative_to(here) if LearnedState._under(exe, here) else rel_build / exe.name
+    return rel_build, rel_exe
+
+
+def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
+               build_dir: Path | None = None) -> Path:
     """--compare's other build: a Saguaro folder (its engines built), or a git ref of this repository - checked out in
     .bench-builds/<commit> and its engine built there with this build's CMake settings (kept for the next time).  target:
-    the CMake target (ours keep the maya / maya-ds4 / ... names; the program is saguaro-*), the program's name when None."""
+    the CMake target (ours keep the maya / maya-ds4 / ... names; the program is saguaro-*), the program's name when None.
+    build_dir: this build's CMake build folder when it is not the exe's own folder (QFN: <build>/qfn holds the engine,
+    <build> the cache and the saguaro-qfn target - see other_build_paths)."""
     p = Path(spec).expanduser()
     if p.is_dir() and (p / "saguaro.py").exists():
         return p.resolve()
@@ -990,14 +1029,17 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None)
                            capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f"git worktree add failed: {r.stderr.strip()[-300:]}")
-    rel_build = exe.parent.relative_to(here) if LearnedState._under(exe, here) else Path("build")
+    rel_build, rel_exe = other_build_paths(here, exe, build_dir)
     bdir = wt / rel_build
-    if not (bdir / exe.name).exists():
-        cache = exe.parent / "CMakeCache.txt"
+    if not (wt / rel_exe).exists():
+        cache = (build_dir if build_dir is not None else exe.parent) / "CMakeCache.txt"
         opts = cmake_options(cache.read_text(errors="replace") if cache.exists() else "")
         t = time.time()
         say(f"  building {exe.name} of {sha[:8]} (once; kept in {bdir}) ...")
-        gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+        bcache = bdir / "CMakeCache.txt"      # (a reused .bench-builds folder: -G must agree with the generator it
+        m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.+)$", bcache.read_text(errors="replace"), re.M) \
+            if bcache.exists() else None      #  was configured with the first time - a fresh one takes Ninja)
+        gen = ["-G", m.group(1)] if m else (["-G", "Ninja"] if shutil.which("ninja") else [])
         for cmd in (["cmake", *gen, "-S", str(wt), "-B", str(bdir), *opts],
                     ["cmake", "--build", str(bdir), "--target", target or exe.stem, "-j", str(os.cpu_count() or 8)]):
             with open(wt / "bench-build.log", "a") as log:

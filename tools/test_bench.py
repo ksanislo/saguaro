@@ -1,5 +1,6 @@
 """tools/test_bench.py - --bench (saguaro.py, tools/maya_bench.py): the engine binary on HIP, the requests, the
-several-at-once section, and the speed-test standard's parsing, medians, result line, quiet check and A/B parts.
+several-at-once section, and the speed-test standard's parsing, medians, result line, quiet check and A/B parts -
+including the other checkout's build folder and target and the one command builder both A/B sides start from.
 No GPU, no network, no engine process (a few lines of Python stand in for one - the scripted mock engines here
 speak the same GEN / rid / BGEN lines the real engines do, serve/server.py's --engine mock in spirit).
 
@@ -9,7 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import saguaro as maya  # noqa: E402
@@ -688,6 +689,137 @@ class EngineStartMatchesServer(unittest.TestCase):
         src = inspect.getsource(MB.start_command)
         self.assertIn("SV.engine_environment", src)
         self.assertIn("SV.engine_args", src)
+
+
+class CompareBuildDir(unittest.TestCase):
+    """--compare builds the other checkout with the TOP project, in the top build folder, asking for its target: the
+    QFN engine is built by the top project as its qfn_engine external project into <build>/qfn, so a checkout
+    configured into <build>/qfn itself knows no saguaro-qfn target (11-30 mortar: "ninja: error: unknown target
+    'saguaro-qfn'").  Subprocess and git are mocked - only the cmake commands other_root would run are compared."""
+
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def _cmakes(self, here, exe, target, build_dir=None, reused_gen=None):
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append([str(x) for x in cmd])
+            if "worktree" in cmd:                 # (a real worktree add leaves the checkout folder behind)
+                Path(cmd[cmd.index("--detach") + 1]).mkdir(parents=True, exist_ok=True)
+            r = MagicMock()
+            r.returncode, r.stderr, r.stdout = 0, "", ""
+            return r
+
+        src = build_dir if build_dir is not None else exe.parent
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "CMakeCache.txt").write_text("MAYA_ENABLE_HIP:BOOL=ON\n")
+        if reused_gen:                          # (a .bench-builds folder the first run left configured)
+            bdir = here / ".bench-builds" / self.SHA[:12] / MB.other_build_paths(here, exe, build_dir)[0]
+            bdir.mkdir(parents=True)
+            (bdir / "CMakeCache.txt").write_text(f"CMAKE_GENERATOR:INTERNAL={reused_gen}\n")
+        with patch.object(MB, "_out", lambda a: self.SHA + "\n"), \
+                patch.object(MB.subprocess, "run", fake_run), \
+                patch.object(MB.shutil, "which", lambda n: "/usr/bin/ninja" if n == "ninja" else None):
+            MB.other_root("50582ac95", here, exe, lambda *a: None, target, build_dir=build_dir)
+        return [c for c in seen if c[0] == "cmake"]
+
+    @staticmethod
+    def _flag(cmd, flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+    def test_qfn_exes_build_folder_is_the_one_above(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-hip" / "qfn" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn", build_dir=here / "build-hip")
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt))                    # (the TOP project)
+            self.assertEqual(self._flag(cfg, "-B"), str(wt / "build-hip"))      # (not wt/build-hip/qfn: configured
+            self.assertEqual(self._flag(build, "--build"), str(wt / "build-hip"))   #  there, saguaro-qfn is unknown)
+            self.assertEqual(self._flag(build, "--target"), "saguaro-qfn")
+
+    def test_plain_family_keeps_the_exe_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build" / "saguaro-ds4"
+            cfg, build = self._cmakes(here, exe, "maya-ds4")
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-B"), str(wt / "build"))          # (the exe's own folder, as ever)
+            self.assertEqual(self._flag(build, "--target"), "maya-ds4")
+
+    def test_windows_exe_name_and_missing_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-hip" / "qfn" / "saguaro-qfn.exe"
+            cfg, build = self._cmakes(here, exe, None, build_dir=here / "build-hip")
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-B"), str(wt / "build-hip"))
+            self.assertEqual(self._flag(build, "--target"), "saguaro-qfn")      # (the .exe's stem: one spelling)
+
+    def test_reused_build_folder_keeps_its_generator(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-hip" / "qfn" / "saguaro-qfn"
+            cfg, _ = self._cmakes(here, exe, "saguaro-qfn", build_dir=here / "build-hip",
+                                  reused_gen="Unix Makefiles")
+            self.assertEqual(self._flag(cfg, "-G"), "Unix Makefiles")           # (a -G that disagrees with the
+        with tempfile.TemporaryDirectory() as d:                                #  cache fails the configure)
+            here = Path(d) / "here"
+            exe = here / "build-hip" / "qfn" / "saguaro-qfn"
+            cfg, _ = self._cmakes(here, exe, "saguaro-qfn", build_dir=here / "build-hip")
+            self.assertEqual(self._flag(cfg, "-G"), "Ninja")                    # (a fresh folder still takes Ninja)
+
+    def test_bench_build_dir_only_qfn_moves_one_up(self):
+        with patch.object(maya, "config_family", return_value="qfn"):
+            self.assertEqual(maya.bench_build_dir({"exe": "/m/build-hip/qfn/saguaro-qfn"}), Path("/m/build-hip"))
+        with patch.object(maya, "config_family", return_value="deepseek"):
+            self.assertIsNone(maya.bench_build_dir({"exe": "/m/build/saguaro-ds4"}))
+
+
+class OneCommandPerSide(unittest.TestCase):
+    """Both A/B sides start from this build's ONE command builder (only the exe / paths mapped): the other build's
+    own start code can lag this one's settings away (11-30 mortar batch 19b: this side ran --batch 2 from
+    "parallel": 2 while the other started without it, and the A/B read -25.9 % decode for the harness's own
+    difference).  And the pair's INFO load shape is checked, so a difference that survives is refused, not read."""
+
+    def qfn_cfg(self, root):
+        return {"exe": str(root / "build-hip" / "qfn" / "saguaro-qfn"), "backend": "hip", "gpu": [0],
+                "cwd": str(root), "args": ["--pack", "/m/pack", "--max-context", "65536"],
+                "installer": {"family": "qfn"}, "parallel": 2}
+
+    def test_both_sides_commands_equal_but_for_the_exe(self):
+        with tempfile.TemporaryDirectory() as d:
+            here, there = Path(d) / "here", Path(d) / "there"
+            here.mkdir(), there.mkdir()
+            cfg = self.qfn_cfg(here)
+            ocfg = MB.map_cfg(cfg, here, there)
+            self.assertEqual(ocfg["exe"], str(there / "build-hip" / "qfn" / "saguaro-qfn"))
+            cmd, _ = maya.bench_start_command(cfg)
+            ocmd, _ = maya.bench_start_command(ocfg)
+            self.assertEqual(cmd[0], cfg["exe"])
+            self.assertEqual(ocmd[0], ocfg["exe"])
+            self.assertEqual(cmd[1:], ocmd[1:])                                  # (one builder: the same --batch 2)
+            self.assertEqual(cmd[cmd.index("--batch") + 1], "2")                 # (... and it is the config's batch)
+
+    def test_compare_uses_this_builds_builder_not_the_others(self):
+        import inspect
+        src = inspect.getsource(maya.bench_compare)
+        self.assertIn("bench_start_command(ocfg", src)
+        self.assertNotIn("MB.start_command(other", src)                           # (the other build's builder: gone)
+
+    def test_fingerprint_reads_the_info_numbers(self):
+        fp = MB.engine_start_fingerprint(["INFO engine=0 batch_slots=2 slot_cache=1",
+                                          "saguaro qfn: expert_slots=2443 expert_cache_mib=11000", "READY 262144 stop"])
+        self.assertEqual(fp, {"expert_slots": 2443, "batch_slots": 2})
+
+    def test_fingerprint_empty_for_silent_engines(self):
+        self.assertEqual(MB.engine_start_fingerprint(["READY 4096 stop multi=2"]), {})
+        self.assertEqual(MB.engine_start_fingerprint(None), {})
+
+    def test_the_11_30_pair_disagrees(self):
+        this = MB.engine_start_fingerprint(["saguaro qfn: expert_slots=2443 batch_slots=2"])
+        other = MB.engine_start_fingerprint(["saguaro qfn: expert_slots=2886"])
+        self.assertNotEqual(this, other)                                         # (what bench_compare refuses on)
 
 
 if __name__ == "__main__":
