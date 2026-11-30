@@ -101,6 +101,13 @@ hole, aligned to 64, and splits it, `release()` puts the run back and merges wit
 comes back whole. Nothing in `lease` / `release` allocates after `open()`: a park picks a hole and marks it used.
 The cap is the cap - a park bigger than what is free is refused, never grown into.
 
+What is gone is the per-park allocation of the conversation's own bytes: the arena, the block slots, the job `plans`
+and the grown-once `ic_scratch` / `tag_scratch` are all opened or reserved once. A park is not *literally*
+zero-allocation, and the review's L1 is right to say so: each one still makes a few small objects of its own - the
+`Park` and its node in `SlotStore::parks` (`mm3_main.cpp:665`, `:632`), one `shared_ptr<Entry>` and two
+`std::function`s in the queue (`mm3_park.hpp:194-195`, `:212`) - bytes of bookkeeping beside the gigabytes of state
+the old path allocated and copied, and nothing on the copy's own path.
+
 Its size (`SlotStore::park_setup`, `src/mm3/mm3_main.cpp:531-546`): `SAGUARO_MM3_PARK_MB` MiB when set (0: the
 background park is off and every save is the inline one above), else **a quarter of the RAM budget the engine
 already publishes for exactly this - the pinned host K/V, `INFO kv_ram_bytes`** - clamped to [512 MiB, 4 GiB].
