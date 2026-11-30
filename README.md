@@ -97,7 +97,8 @@ DECODE · TOK/S                                              PREFILL · TOK/S
 
 <p align="center"><sub>
   Built on <a href="https://github.com/mw00/project-maya">Project Maya</a> and <a href="https://github.com/Niko1221/Strata">Strata</a>.
-  MIT licensed; each model keeps its own licence. Notices: <a href="NOTICE.md">NOTICE.md</a>.
+  MIT licensed; each model keeps its own licence. Notices: <a href="NOTICE.md">NOTICE.md</a>.<br>
+  <sub>GitHub's contributors list includes the Project Maya and Strata authors whose code Saguaro builds on: it records their authorship of that code, not involvement with or endorsement of Saguaro, which is an independent project they do not officially support.</sub>
 </sub></p>
 
 <details>
