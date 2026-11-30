@@ -133,6 +133,19 @@ public:
     std::string state_id() const;
     bool state_save(int n, std::FILE* f, std::string& err);
     bool state_load(int n, std::FILE* f, std::string& err, int n_file = 0);   // (n_file: the file's rows, n of them read)
+    /// The same conversation state moved off the serve thread (S7, src/mm3/mm3_park.hpp): park_bytes(n) what
+    /// state_save() would write (0: not this model); park_begin() plans it on the serve thread - the bound
+    /// conversation's rows, the image staged at `dst` (park_bytes(n) bytes), every GPU's queue gated, no device
+    /// wait - and gives the job's id (-1: none free, `err` why); park_capture() (another thread) waits for that
+    /// gate once and lands every row in the image; park_write() writes the image to f exactly as state_save() does;
+    /// park_end() waits for every copy the job queued and frees the job - after it the buffer holds nothing a GPU
+    /// may still write, so it may be freed or given to the next park.  The bound sequence must not be written over
+    /// between park_begin() and park_capture(): that is the caller's one wait.
+    size_t park_bytes(int n) const;
+    int park_begin(int n, uint8_t* dst, size_t bytes, std::string& err);
+    bool park_capture(int id, std::string& err);
+    bool park_write(int id, std::FILE* f, std::string& err);
+    void park_end(int id);
     /// Runs ids at positions pos0 .. pos0 + n - 1 (the cache holds every position before pos0), in chunks of at most
     /// Options::chunk; logits_out (if given) gets the logits of the last `want` positions of this call, [want][vocab]
     /// F32, row-major.
