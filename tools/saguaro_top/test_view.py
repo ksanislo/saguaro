@@ -303,5 +303,30 @@ class Disconnected(unittest.TestCase):
         self.assertIn("down", first[0])
 
 
+class Parked(unittest.TestCase):
+    """The CONTEXT row's parked slot with a payload that has nothing parked (the same mangonel
+    fixture with the context's parked figures zeroed or dropped): a clean fixed-width "0 parked",
+    never "- ... \u00d7-", and the rest of the row keeps its columns."""
+
+    def test_no_parked_conversations_get_a_clean_slot(self):
+        m, h = payload()
+        variants = ({}, {"tokens": None, "conversations": None},
+                    {"tokens": 0, "conversations": 0, "bytes": 0})
+        for i, parked in enumerate(variants):
+            b = copy.deepcopy(m)
+            b["context"]["parked"] = parked
+            for (w, hh) in ((120, 40), (200, 60)):
+                base = next(s for s in view.build(m, h, Renderer("none"), "ascii", w, hh)
+                            if "CONTEXT" in s)
+                got = next(s for s in view.build(b, h, Renderer("none"), "ascii", w, hh)
+                           if "CONTEXT" in s)
+                self.assertIn("0 parked", got, f"variant {i} {w}x{hh}")
+                self.assertNotIn("\u00d7-", got, f"variant {i} {w}x{hh}")
+                self.assertNotIn("- parked", got, f"variant {i} {w}x{hh}")
+                self.assertEqual(len(base), len(got), f"variant {i} {w}x{hh}")
+                self.assertEqual(base.rindex(" free"), got.rindex(" free"),
+                                 f"variant {i} {w}x{hh}")
+
+
 if __name__ == "__main__":
     unittest.main()

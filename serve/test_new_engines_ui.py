@@ -1,7 +1,8 @@
 """serve/test_new_engines_ui.py - Hy4-Flash and Inkling 2 Mini in the web app's back end and page logic: the Models
 page's settings for a Hy4 config (only flags saguaro-hy4 reads, both directions), a config's install state, size and
 "needs" line, the download catalog's sizes and its fit notes for one, two and four Tesla T4s, no Turbo for either
-engine, and - under Node - the Monitor's experts card from each engine's own protocol lines, the thinking levels, the
+engine, the Hy4 INFO line's kv_bytes_token reaching engine.info and /api/context through the real start loop (S4),
+and - under Node - the Monitor's experts card from each engine's own protocol lines, the thinking levels, the
 names and the page's helpers.  No GPU, no network.
 
     python -m unittest serve.test_new_engines_ui -v
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 from serve import model_pull, models as M  # noqa: E402
 from serve import server  # noqa: E402
+from serve.frontend import ChatTemplate  # noqa: E402
 from serve.test_models import qfn_cfg  # noqa: E402  (the same QFN config shape the Models page tests run against)
 
 HY4_SRC = (ROOT / "src" / "hy4" / "hy4_main.cpp").read_text(encoding="utf-8")
@@ -400,6 +402,52 @@ class Catalog(unittest.TestCase):
         self.assertIn("hy4-flash-maya-s", ids)
 
 
+# saguaro-hy4's start lines as hy4_main.cpp prints them (the INFO main line with its kv_bytes_token, S4, and the
+# READY with its stop / pause / keepread words), from a stand-in process so serve/server.py's start loop reads them
+HY4_KV_ENGINE = r'''
+import os, sys, threading, time
+def out(s):
+    sys.stdout.write(s + "\n"); sys.stdout.flush()
+def reader():
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            os._exit(0)
+threading.Thread(target=reader, daemon=True).start()
+out("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=131072 vram_gb=62.00 dspark=0 mtp=0 experts=20992 "
+    "vram_slots=14678 expert_slots=14678 kv_bytes_token=28224")
+out("READY 131072 stop pause keepread")
+while True:
+    time.sleep(0.05)
+'''
+
+
+class Hy4KvBytesToken(unittest.TestCase):
+    """S4 (parity audit a1's Hy4 gap): saguaro-hy4's INFO line carries kv_bytes_token - the latent cache's bytes of
+    one position over the layers and the tensor-parallel copies, the engine's own layout (src/hy4/hy4_main.cpp,
+    Impl::kv_bytes_token) - and serve/server.py's start loop reads it into engine.info like every other key, so the
+    Monitor sizes each conversation's cache (the "Right now" rows, the conversation table, the Context panel) where
+    a Hy4 row showed nothing before.  The line is the format the engine prints; the value is that start's own
+    count (the geometry's pinned by tests/hy4_elastic_test.cpp)."""
+
+    def test_the_info_line_fills_the_field(self):
+        self.assertIn('"vram_slots=%d expert_slots=%d kv_bytes_token=%lld\\n"', HY4_SRC)   # (the engine says it)
+        d = Path(tempfile.mkdtemp())
+        try:
+            exe = d / "saguaro-hy4"
+            exe.write_text(f"#!{sys.executable}\n" + HY4_KV_ENGINE, encoding="utf-8")
+            exe.chmod(0o755)
+            eng = server.StrataEngine(str(exe), [])          # (the real start loop, up to READY)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        try:
+            self.assertEqual(eng.info.get("engine_kind"), "hy4")
+            self.assertEqual(eng.info.get("kv_bytes_token"), 28224)      # (the field the Monitor sizes with)
+            svc = server.Service(eng, server.ByteTokenizer(), ChatTemplate(ROOT / "serve" / "chat_template.jinja"))
+            self.assertEqual(svc.context_limits()["kv_bytes_token"], 28224)   # (/api/context's cost line)
+        finally:
+            eng.close()
+
+
 NODE_STUBS = """
 const noop = () => {};
 const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
@@ -431,7 +479,9 @@ class Page(unittest.TestCase):
         """The INFO / STAT lines the tests below feed the page are the formats the engines print."""
         self.assertIn('"INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "',
                       HY4_SRC)
-        self.assertIn('"vram_slots=%d expert_slots=%d\\n"', HY4_SRC)   # (upstream 07415b567: INFO says expert_slots too)
+        self.assertIn('"vram_slots=%d expert_slots=%d kv_bytes_token=%lld\\n"', HY4_SRC)   # (upstream 07415b567:
+                                                                                        #  expert_slots; S4: and
+                                                                                        #  the cache's bytes a position)
         self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f"', HY4_SRC)
         self.assertIn('" engram_ms=%.3f\\n"', HY4_SRC)
         ik2 = (ROOT / "src" / "ik2" / "ik2_main.cu").read_text(encoding="utf-8")
@@ -482,15 +532,16 @@ console.log(JSON.stringify({{
   facts: mon.contextFacts(
     {{context_ram: {{pinned: 3221225472, whole: 6442450944, slots: [1073741824, 2147483648]}},
      slot_memory: [{{device: 0, total: 4294967296, free: 1073741824, givable: 536870912}}]}},
-    {{turn_saves: {{main: {{tokens: 12345, bytes: 35651584, ms: 8.2, at: Date.now() / 1000 - 42}}}}}}),
+    {{turn_saves: {{main: {{tokens: 12345, bytes: 35651584, ms: 8.2, at: 1700000000}}}}}}, 1700000042),
   none: mon.contextFacts({{}}, {{}})}}));""")
         self.assertEqual(got["set"], [["promo", 0.031], ["ram_fetch", 0.487], ["disk", 0.0]])
         self.assertEqual((got["shares"]["vu"], got["shares"]["ru"], got["shares"]["total"]), (4096, 9728, 13824))
         self.assertEqual((got["spec"]["state"], got["spec"]["name"], got["spec"]["short"]), ("kept", "MTP", "64%"))
-        self.assertEqual(got["none"], [])
-        self.assertEqual(got["facts"][0], "3.0 GB of RAM pinned for the context's K/V (6.0 GB if every slot were full)")
-        self.assertEqual(got["facts"][1], "context memory: 3.0 of 4.5 GB budgeted on its cards")
-        self.assertEqual(got["facts"][2], "last turn save on disk: main 12k tokens, 34 MB 42 s ago")
+        self.assertEqual(got["none"], {"pinned": None, "budget": None, "saves": []})
+        self.assertEqual(got["facts"]["pinned"], {"pinned": 3221225472, "whole": 6442450944})
+        self.assertEqual(got["facts"]["budget"], {"used": 3221225472, "lim": 4831838208})
+        self.assertEqual(got["facts"]["saves"],
+                         [{"place": "main", "tokens": 12345, "bytes": 35651584, "ms": 8.2, "at": 1700000000, "age": 42}])
 
     def test_monitor_ik2_says_where_its_experts_are(self):
         one = info_of("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=f16 ctx=32768 gpus=1 experts=12288 path=offload")

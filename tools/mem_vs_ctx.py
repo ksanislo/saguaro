@@ -76,6 +76,8 @@ MEMINFO_KEYS = ("Mlocked", "Unevictable", "Shmem")  # host-wide: where pinned/un
 #   Inkling  "resident: every expert in VRAM (N copied in ...)" / "offload: N of M experts in VRAM" (ik2_main.cu)
 #   MM3      "saguaro mm3: loaded in ..., N of M experts in VRAM, X GB pinned pool" (mm3_main.cpp)
 #   Hy4      "INFO CPU lane: N of M routed experts in VRAM (..%)" (hy4_model.cu)
+#   Hy4      "the rows' pin grows with use, 0 MiB of pinned RAM at start, up to X GB" - G3's elastic host rows
+#            (the ceiling is the declared pin, as GLM's; the eager whole-context line states none, as it always did)
 #   DS4      "... experts X GB (N of M in VRAM), caches ..." / "N routed experts on the CPU lane (X GB ...)" (ds4_model.cu)
 #   DS4      "their whole contexts X GB -> a shared pool of Y MB" - the elastic KV's pool, made at load and backed as
 #            the conversations write (PLAN-ds4-elastic): the KV pool (MB) figure, which must NOT move with --max-context
@@ -99,7 +101,8 @@ PINNED_DECLARED_RES = (re.compile(r"([\d.]+) Gi?B of pinned RAM"),
                        # 0 for a fresh arena, which no Gi?B pattern sees) and the ceiling after "up to" - that is
                        # the declared pin, what the pre-P125g line gave as one cudaHostAlloc's size.  The eager
                        # fallback's whole-cache figure sits before "of pinned RAM" and matches the pattern above.
-                       re.compile(r"pinned latent cache grows with use: .*up to ([\d.]+) GB"))
+                       # (G3: saguaro-hy4's streamed rows say the same lazy phrase as GLM's cache - match the phrase)
+                       re.compile(r"grows with use: .*up to ([\d.]+) GB"))
 # DS4 (PLAN-ds4-elastic): the elastic KV reports the pool the conversations back themselves out of ("their whole
 # contexts X GB -> a shared pool of Y MB", DS4_ELASTIC_BUDGET_MB a card).  The pool is the ceiling-independent part
 # of the caches: equal between the contexts is the rule, a pool that grew with --max-context is the old bug.

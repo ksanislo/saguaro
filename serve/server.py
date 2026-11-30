@@ -417,7 +417,7 @@ def priority_idle_seconds() -> float:
     """SAGUARO_PRIORITY_IDLE_S (5): the idle rule (R122) - a low request starts, or resumes after a pause, only
     when nothing normal or high runs or waits AND none finished in the last this many seconds (0 = no grace):
     a person's follow-up a few seconds after an answer finds the model where they left it."""
-    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch slot's read is cut only while its engine pauses it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read, the P125m gate; an engine without it drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
+    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch read is cut only where its leg keeps it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read - the P125m layer pause on the old-school leg - or keeps_stopped_batch_read - G10's slot keep on the slot-admit leg; an engine saying neither word drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
 
 
 class FairLock:
@@ -574,6 +574,22 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
     def unclaim_yield(self):
         with self._cv:
             self._yields = max(0, self._yields - 1)
+
+    def regrade_held(self, p: int):
+        """(the runner's own thread, at a pause point - task f1) its running grant moves to level p: the
+        conversation's own priority was set while this answer ran.  The (level, thread) pairs keep finding
+        this request's entry: the `yield_place` that follows releases it at p, and the idle rule and
+        `_last_normal` count the level the answer really runs at from here.  A place in line is never touched
+        from another thread: a request that was already queued when the level was set keeps the claim it
+        made and moves at its first pause point like a running one."""
+        tid = threading.get_ident()
+        with self._cv:
+            for i in range(len(self._held) - 1, -1, -1):
+                if self._held[i][1] == tid:                 # (this thread's grant, newest first, as in _unhold)
+                    if self._held[i][0] != p:
+                        self._held[i] = (p, tid)
+                        self._cv.notify_all()               # (what runs changed: the idle rule and the
+                    break                                   #  stepping-aside decisions around it deserve a look)
 
     def _unhold(self, p):
         """Giving one `_held` entry back (called under the lock): THIS thread's grant first - the (level, thread)
@@ -1491,6 +1507,50 @@ def engine_log_tail(log: str | None, offset: int = 0, n: int = 20) -> list:
     return [x.rstrip()[:500] for x in text.splitlines() if x.strip()][-n:]
 
 
+# ADDENDUM 6: when KV streaming needs more RAM for a K/V host copy than is free, the engine shrinks the expert
+# RAM tier and says so - "the expert RAM tier gave %.2f GiB back (%.2f asked)" (engines/qfn/src/core/layer.cpp).
+# What those lines add up to since this start is the Monitor's Experts RAM cell ("current / full GB", its tooltip
+# naming the sum): read from the engine's log as they are written, each line once, the same incremental tail the
+# QFN driver uses for its conversation-cache lines (engines/qfn/serve/server.py, ConvCacheLog).
+EXPERT_RAM_GAVEBACK = re.compile(r"the expert RAM tier gave (\d+(?:\.\d+)?) GiB back")
+
+
+class ExpertRamGaveback:
+    """GiB the expert RAM tier has given back since the engine's current start, summed from its log lines."""
+    READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+
+    def __init__(self):
+        self.key, self.pos, self.gb = None, 0, 0.0
+        self.lock = threading.Lock()                    # poll reads the file AND adds to the sum: two /metrics
+                                                        # readers (two tabs) hitting it at once must not each
+                                                        # add the same window (unlike the ConvCacheLog it copies,
+                                                        # whose snapshot state is idempotent, a sum is not)
+
+    def poll(self, path, start) -> float:
+        """The sum after the log's new lines; `start` is where the engine's current run began in it."""
+        with self.lock:
+            if not path or start is None:
+                return self.gb if self.key == (path, start) else 0.0
+            if self.key != (path, start):               # another start of the engine: its sum starts empty
+                self.key, self.pos, self.gb = (path, start), start, 0.0
+            try:
+                size = os.path.getsize(path)
+                if size < self.pos:                     # the log was emptied or replaced: its counted lines are
+                    self.pos, self.gb = 0, 0.0          # gone, so the sum restarts from what the file now holds
+                if size - self.pos > self.READ_MAX:     # grew faster than the Monitor polls: the newest window
+                    self.pos = size - self.READ_MAX
+                with open(path, "rb") as f:
+                    f.seek(self.pos)
+                    data = f.read(size - self.pos)
+            except OSError:
+                return self.gb
+            end = data.rfind(b"\n") + 1                 # whole lines only: the rest is read next time
+            self.pos += end
+            for m in EXPERT_RAM_GAVEBACK.finditer(data[:end].decode("utf-8", "replace")):
+                self.gb += float(m.group(1))
+            return self.gb
+
+
 # Windows NTSTATUS codes of a process the system ended (a crash, not an exit the engine chose): the same table the
 # batch driver keeps (engines/qfn/serve/server.py), so both engines' crashes say the same thing on the page.
 _WIN_CRASH = {0xC0000135: "a DLL the program needs was not found", 0xC00000FD: "stack overflow",
@@ -1972,6 +2032,25 @@ class StrataEngine:
         else:
             self._reused = v
 
+    @staticmethod
+    def _pp_read_fields(f):
+        """(new_read, read_ms) of a PP line's key=value fields, or (None, None) (PLAN-s5-maya-new-read: GLM, DS4
+        and MiniMax append QFN's `new_read=<n> read_ms=<ms>` to their PP lines - this request's tokens read from
+        where its read started, never the reused / restored base, over the time that read has actually run, not
+        its waits or the other conversations' pieces between).  A line without them - or a figure that cannot
+        parse - is an engine before the fields: the caller keeps the pos - reuse fallback."""
+        new = ms = None
+        for kv in f:
+            k, _, v = kv.partition("=")
+            try:
+                if k == "new_read":
+                    new = int(float(v))
+                elif k == "read_ms":
+                    ms = float(v)
+            except ValueError:
+                pass
+        return new, ms
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -2248,10 +2327,21 @@ class StrataEngine:
                         #  line is its figure, 0 included - a GLM line says nothing)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         if getattr(self, "_tls", None) is not None:
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                            # (PLAN-s5-maya-new-read: a PP line that carries QFN's new_read=/read_ms= (GLM, DS4,
+                            #  MiniMax) states this request's own read outright - its counted tokens over its own
+                            #  running time - and the row and the read window take those, no pos-minus-reuse
+                            #  subtraction and no RESUME base. An engine before the fields keeps the fallback.)
+                            new, rms = self._pp_read_fields(f[5:])
                             cb = getattr(self._tls, "on_read", None)   # (engine-total read rate: Service._note_read)
-                            if cb:
-                                cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                            if new is not None:
+                                own = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, own)
+                                if cb:
+                                    cb(new, own, False, False, rms if rms and rms > 0 else None)
+                            else:
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb:
+                                    cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
@@ -2491,10 +2581,19 @@ class StrataEngine:
                         self._tls.pp = self.progress
                         self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
                         if getattr(self, "_tls", None) is not None:
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                            # (PLAN-s5-maya-new-read: same as the solo path - the engine's own new_read=/read_ms=
+                            #  when the line carries them, the pos - reuse fallback for an engine before them)
+                            new, rms = self._pp_read_fields(f[7:])
                             cb = getattr(self._tls, "on_read", None)   # (engine-total read rate: Service._note_read)
-                            if cb:
-                                cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                            if new is not None:
+                                own = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, own)
+                                if cb:
+                                    cb(new, own, False, False, rms if rms and rms > 0 else None)
+                            else:
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb:
+                                    cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
                     if cancel.is_set():
                         return
                     yield None
@@ -3276,6 +3375,9 @@ class Conversation:
         self.prompt_last, self.out_last, self.ctx = 0, 0, 0            # its sizes: the idle row shows these
         self.stat = None                                                # the turn queued or with the engine now
         self.last_active = time.time()                                  # when one of its turns started or ended
+        self.priority = None       # (task f1: the conversation's OWN queue priority, set from the Monitor:
+        #  it beats what its requests ask for, for this turn and every following one, and it lives on this row
+        #  - kept while the conversation is in a slot or parked, gone when the row leaves the cache)
 
 
 class RequestStat:
@@ -3293,6 +3395,11 @@ class RequestStat:
         # R122: its queue priority's name (the Monitor's small tag: high / low, normal shows nothing) and
         # whether it gave its place up for a request of a higher priority and waits for the engine again
         self.priority, self.paused_for_priority = None, False
+        self.prio, self.fifo_prio = PRIORITY_NORMAL, PRIORITY_NORMAL    # (task f1: the level its step-aside
+        #  decisions run at NOW, and the level its current FIFO grant / place-in-line was taken at.  A
+        #  conversation's own priority moves the first from its next tick on (set_conv_priority updates it);
+        #  at the next pause point the pause machinery moves the second with it (FairLock.regrade_held) -
+        #  the two are only ever apart between such a set and that pause, and the release names the second)
         self.had_to_wait = False                          # (R122, Ken's trigger decision: this request waited in
         #  the FIFO at least once, or gave its place up - set where each happens below; the padding and the
         #  stream's empty events fire only once it is True, so a request that never waited is framed as in 1.2.1)
@@ -3324,7 +3431,7 @@ class RequestStat:
         self.read_cur = None        # its read interval in Service.reads while one runs (closed when the answer starts)
         self.at_engine = False                            # it holds an engine place now (a fair slice lets it go)
         self.engine_t0 = None                             # when the engine took it (the real read time starts here)
-        # who this request is in the Monitor's "Right now": a stable id, the client it came from and when it queued
+        # who this request is in the Monitor's "Now": a stable id, the client it came from and when it queued
         self.id, self.api, self.queued_at = None, None, None
         self.conv = None                                # the Conversation its opening names (its row in the card)
         # shared with other answers (several at once): the most decoding beside it, and the engine's total rate
@@ -3407,7 +3514,7 @@ class Service:
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.running: set[RequestStat] = set()          # every request with the engine now, reading or writing
-        self.waiting: set[RequestStat] = set()          # requests in the FIFO for their first turn (the "Right now" rows)
+        self.waiting: set[RequestStat] = set()          # requests in the FIFO for their first turn (the "Now" rows)
         self._req_ids = itertools.count(1)              # stable per-request ids for the Monitor (live.chats)
         self.ended = collections.deque(maxlen=6)        # the last few that ended (kept for older readers of /metrics)
         # the Monitor's Conversations rows: recent conversations by their last turn (LRU, idle CONV_IDLE_S on gone;
@@ -3436,6 +3543,8 @@ class Service:
         self.loop_guard = True
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
+        # ADDENDUM 6: what the expert RAM tier has given back since this start, from the engine's log lines
+        self._gaveback = ExpertRamGaveback()
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -5078,7 +5187,7 @@ class Service:
         return round(read_s, 3), round(decode_s, 3)
 
     def _chats_list(self, now):
-        """The Monitor's "Right now": one row per request queued or with the engine, built from the per-request
+        """The Monitor's "Now": one row per request queued or with the engine, built from the per-request
         state (not the single shared status), both drivers - ids stable for the request's life.  Each row: its
         own read/write progress and rates, and - when the engine reports kv_bytes_token - the cache its context
         costs now, split VRAM / RAM where the cache streams (kv_resident positions in VRAM, the rest pinned RAM)."""
@@ -5190,7 +5299,7 @@ class Service:
     def _convs_list(self, now) -> list:
         """(status_lock held) /metrics' live.conversations: one entry per conversation - the ones with a turn queued
         or in the engine first (their `turn` holds the per-request fields a row showed today), the idle ones after,
-        most recently used first.  The cache split is the "Right now" rows' (kv_bytes_token, VRAM window)."""
+        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window)."""
         info = getattr(self.engine, "info", None) or {}
         kbt = info.get("kv_bytes_token")
         kbt = float(kbt) if isinstance(kbt, (int, float)) and not isinstance(kbt, bool) and kbt > 0 else None
@@ -5203,6 +5312,13 @@ class Service:
                  "read_tok_s": c.last_read_tok_s, "decode_tok_s": c.last_decode_tok_s,
                  "tokens_read": c.tokens_read, "tokens_written": c.tokens_written}
             st = c.stat
+            # (task f1) the conversation's queue level as the Monitor shows it: its OWN priority when one is set,
+            #  else the running turn's (the request's own level, which its next turn also gets), else none ("–":
+            #  idle with no override).  priority_set: the row's level was set here, not read off a request - the
+            #  control's "set here" dot; it sticks while the row is in the cache and is gone with it
+            e["priority"] = (PRIORITY_NAMES[c.priority] if c.priority is not None
+                             else st.priority if st is not None else None)
+            e["priority_set"] = c.priority is not None
             if st is not None:
                 v = st.view(now)
                 state, ph = v["state"], v["phase"] or ""
@@ -5233,9 +5349,38 @@ class Service:
             rows.append(e)
         return rows
 
+    def set_conv_priority(self, cid, value) -> dict | None:
+        """(task f1, ADDENDUM 4) A conversation's OWN queue priority, keyed by the id its Monitor row shows:
+        it beats what the conversation's requests ask for (their "priority" field, header or config default)
+        for its next turns, and an answer running now takes it at its next pause point - _sliced decides at
+        stat.prio, which this updates, and moves the request's queue claim with it there (regrade_held).  It
+        lives on the conversation's row: kept while the conversation is in a slot or parked (idle in the
+        table), gone when the row leaves the cache - the requests' own levels apply again as usual.  Exactly
+        the three names, anything else a ValueError naming the field (a 400); an id the Monitor does not
+        show: None (a 404).  Returns the row's new level, which /metrics carries back to the control."""
+        p = priority_level(value)
+        with self.status_lock:
+            c = self.convs.get(str(cid))
+            if c is None:
+                return None
+            c.priority = p
+            # (round-1 finding 3) EVERY turn the row carries takes the level, not just its newest: _conv_open
+            #  hands c.stat to the latest request while an older one still queues or runs, and a turn decides
+            #  at its OWN stat.prio - skip it and that turn runs its whole turn at its request's own level,
+            #  its ticks and pause points never seeing the set. A stat is in `waiting` until its turn starts
+            #  and in `running` from there on, both moved under this lock, so the two sets are every live
+            #  turn. Only the decision level moves here: stat.fifo_prio keeps naming the level the grant was
+            #  taken at until the runner's own thread regrades its held entry at the next pause point
+            #  (regrade_held) - no queue entry of another thread is touched
+            for st in list(self.waiting) + list(self.running):
+                if st.conv is c:
+                    st.prio = p
+                    st.priority = PRIORITY_NAMES[p]
+        return {"id": c.id, "priority": PRIORITY_NAMES[p], "priority_set": True}
+
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): every chat in a slot - active or
-        idle-in-slot, the "Right now" and idle conversation rows - summed over the positions the engine can hold at
+        idle-in-slot, the "Now" and idle conversation rows - summed over the positions the engine can hold at
         once.  Used splits into VRAM (each chat's positions inside its KV window), RAM (its positions streamed to
         pinned RAM) and PARKED (conversations the engine parked in RAM outside its slots - its VRAM lines' `parked=`,
         their positions only as its own bytes per position says); a conversation saved on disk is in neither.
@@ -5269,7 +5414,7 @@ class Service:
         else:                                              # 8 x 1M positions bind (or no budget figures to compare)
             kind, which, cap = "positional", "", pos_cap
         win = info.get("kv_resident") if isinstance(info.get("kv_resident"), (int, float)) else 0
-        stream = 0 < win < max_ctx                         # (the "Right now" rows' split, the same rule)
+        stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
         for e in convs:
             n = int(e.get("context_used") or 0)
@@ -5337,7 +5482,7 @@ class Service:
                 # Prefill figure and its label - the mean above stays what one chat's engine reported (as before)
                 "prefill_tok_s": round(pre_rate, 1) if s.get("busy") else None,
                 "reading_n": reading_n,
-                "chats": chats,                         # (every chat queued or with the engine: the "Right now" rows)
+                "chats": chats,                         # (every chat queued or with the engine: the "Now" rows)
                 "tok_s_window_s": RATE_WINDOW_S if s.get("busy") and writing else None}
         progress = getattr(self.engine, "progress", None)
         if state == "reading":
@@ -5348,8 +5493,8 @@ class Service:
                 live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
         # U5 read heartbeat (PLAN-u5-read-heartbeat): what the reads in flight report about once a second -
         # stage (staging the reused prefix from RAM, or reading new tokens), done/new (new tokens done of the
-        # total) and reused.  With most of a prompt reused the Monitor shows "restoring N cached · reading M
-        # new" (and the stage) by these instead of a bare 0 rate while nothing has been read yet.
+        # total) and reused.  A mostly-reused read shows its stage and done/new on the Now card's row by these,
+        # and keeps the Throughput card's Prefill slot at "–" while nothing has been read yet (M1: fixed labels).
         live["read_states"] = [{"stage": c["read_stage"], "done": c.get("read_done"), "new": c.get("read_new"),
                                 "reused": c.get("read_reused")}
                                for c in chats if c["state"] == "reading" and c.get("read_stage")]
@@ -5379,6 +5524,10 @@ class Service:
             tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
                                               ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo",
                                                "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
+            gb = self._gaveback.poll(getattr(self.engine, "log_path", None),
+                                     getattr(self.engine, "log_start", None))   # (ADDENDUM 6, from its log lines)
+            if gb > 0:
+                tiers["ram_gaveback_gb"] = round(gb, 2)
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),
@@ -5910,10 +6059,13 @@ class Service:
         return now
 
     @contextlib.contextmanager
-    def _turn(self, hold, cancel=None, units=1, priority=None):
+    def _turn(self, hold, cancel=None, units=1, priority=None, stat=None):
         """The engine's turn for one request: the FIFO, given back at the end unless a fair slice already did.  The
         place is taken (and given up) inside the try: an exception while waiting - a FIFO that throws instead of
-        waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take."""
+        waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take.
+        `stat` (task f1): the request's own record - its release is named by the level its grant was taken at
+        (stat.fifo_prio), which a conversation-priority set moves at the pause points, not by the level the
+        request opened with; without a stat (a maintenance path, an encode) the level given is the one to name."""
         place = None
         try:
             if hold[0]:
@@ -5933,8 +6085,11 @@ class Service:
                 self.fifo.leave(place)
             if hold[0]:
                 hold[0] = False
-                self.fifo.release(units=units, priority=priority)   # (R122: its level - a normal or high request
-                #  that ends here is a finished answer: the idle rule's grace for the low queue starts with it)
+                # (R122: its level - a normal or high request that ends here is a finished answer: the idle
+                #  rule's grace for the low queue starts with it.  Task f1: the level its GRANT was taken at,
+                #  which a conversation-priority set moved with each pause point - naming the opening level
+                #  instead would look for a _held entry that is no longer at that level)
+                self.fifo.release(units=units, priority=stat.fifo_prio if stat is not None else priority)
 
     def _queue_wait(self, hold, cancel, units=1, priority=None, stat=None) -> Iterator[tuple[str, object]]:
         """A request's wait in the FIFO for its first turn, as ("ping", None) every QUEUE_PING_S - the streams write
@@ -6169,8 +6324,11 @@ class Service:
         engine calls and their sampling are the ones without it."""
         produced, cur, left, smp = [], list(ids), max_new, sampling
         segments = []                                   # each slice's DONE (engine.last), summed at the end
-        prio = request_priority(sampling)               # (R122: this answer gives its place up at once for a waiter
-        preempt = None                                  #  of a higher priority; while it waits, what it waits for)
+        # (R122 + task f1: the level this answer gives its place up at is NOT captured once - a conversation's
+        #  own priority can be set from the Monitor while the answer runs, so prio re-reads stat.prio at the top
+        #  of every tick: each decision below, and the pause lines under it, run at the level it holds NOW)
+        preempt = None                                  # (R122: the higher-priority request this answer gave its
+        #  place up for - while it waits, what it waits for; its name goes in the pause lines)
         pos = None                                      # (a read cut: where its PP/BRP tick found it)
         resume_note = None                              # (P124b: a read cut that got its place back: the prompt
         #  tokens it is waiting to log the engine's real reused figure for; None: nothing to report)
@@ -6197,6 +6355,11 @@ class Service:
             t_read, paused_for = None, set()            # fair reads: the first chunk report's time, who it paused for
             try:
                 for t in gen:
+                    prio = stat.prio                    # (task f1: the conversation's level NOW - a set from the
+                    if prio != stat.fifo_prio:          #  Monitor lands on the next tick, and the running grant
+                        self.fifo.regrade_held(prio)    #  moves to it at once: the step-aside decision below, the
+                        stat.fifo_prio = prio           #  idle rule's count and the pause line's naming all see
+                                                        #  the level the answer really runs at from here)
                     if resume_note is not None:         # P124b: the resumed read logs the engine's OWN reused
                         kept = getattr(self.engine, "reused", None)   #  figure (QFN's RESUME line, the same one its
                         if isinstance(kept, bool):                    #  DONE carries). P125l: saguaro-ik2 says no
@@ -6244,18 +6407,23 @@ class Service:
                         # conversation engine or solo with keeps_stopped_read (the line engine keeps a cancelled
                         # read, generate.cpp #573; maya-metal drops one, so it never claims it), and QFN by its
                         # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - and
-                        # since P125m by its cut under --batch too: the read on the engine's own reader thread
-                        # pauses between two LAYERS of its chunk and is kept with the conversation (generate.cpp
-                        # captures the pause on that leg; the engine's INFO batch line says layer_pause=1 while
-                        # SAGUARO_LAYER_PAUSE is on - its pauses_batch_read), so the cut lands within one layer
-                        # pass. A batch engine without that pause still drops a cut read (nothing of it reaches
-                        # the next BGEN), so its read runs on, as before; every other engine's read runs to its
-                        # end rather than lose what it read.
+                        # since P125m by its cut under --batch too, each leg keeping what it read by ONE mechanism:
+                        # an old-school batch admission reads on the engine's own reader thread, which pauses
+                        # between two LAYERS of its chunk and is kept with the conversation, rows included
+                        # (generate.cpp captures the pause on that leg; the engine's INFO batch line says
+                        # layer_pause=1 while SAGUARO_LAYER_PAUSE is on - its pauses_batch_read), so the cut lands
+                        # within one layer pass; a slot-admit machine's read (SAGUARO_SLOT_ADMIT) is stopped in its
+                        # SLOT and keeps its part there - BRA 0 cancel kept=<n>, the driver books the slot, the next
+                        # BGEN continues (the engine says slot_keepread=1 - G10 - and the driver answers it with
+                        # keeps_stopped_batch_read). A batch engine saying neither word still drops a cut read
+                        # (nothing of it reaches the next BGEN), so its read runs on, as before; every other
+                        # engine's read runs to its end rather than lose what it read.
                         if (prio < PRIORITY_HIGH and t0 is None and not pausing and not emb and not self.stopping
                                 and ((getattr(self.engine, "can_pause", False) and getattr(self.engine, "multi", 0))
                                      or (getattr(self.engine, "keeps_stopped_read", False)
                                          and (not getattr(self.engine, "batch", 0)
-                                              or getattr(self.engine, "pauses_batch_read", False))))):
+                                              or getattr(self.engine, "pauses_batch_read", False)
+                                              or getattr(self.engine, "keeps_stopped_batch_read", False))))):
                             pos = self._read_position()
                             if pos and pos[0] < pos[1] and self.fifo.step_aside(prio):
                                 # (the decision held; the last waiter can still have left the line by now -
@@ -6379,8 +6547,12 @@ class Service:
                 self.status["queued"] += 1
                 self._wall_tick()
             waiting = self.fifo.waiting()
+            prio = stat.prio                            # (task f1: take a level the conversation was given while
+            if prio != stat.fifo_prio:                  #  this answer ran - its pause point is where the queue
+                self.fifo.regrade_held(prio)            #  claim moves too: the held grant goes over first (the
+                stat.fifo_prio = prio                   #  release below names the new level), then the new place
             place = self.fifo.yield_place(units=1, priority=prio)   # in line, and the place free, in one step:
-            #                                     behind whoever waits now - at its own priority, so the resumed
+            #                                     behind whoever waits now - at its level NOW, so the resumed
             #                                     answer keeps its claim against the queue behind it
             stat.had_to_wait = True                     # (R122, Ken's trigger decision: back in line - a pause or
             #                                     a slice's wait counts as queued once: its client may get the
@@ -6562,22 +6734,27 @@ class Service:
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
         stat.id, stat.api = next(self._req_ids), (sampling or {}).get("_api")
         prio = request_priority(sampling)               # (R122: its place in the FIFO and the preemption rule)
-        stat.priority = PRIORITY_NAMES[prio]
         stat.cid = (sampling or {}).get("_cid")
         stat.prompt_tokens, stat.max_tokens, stat.queued_at = len(ids), max_new, my_started
         conv_tail = (sampling or {}).get("_gen_tail")   # the reply's opening tokens (prepare's gt=): not the opening
         conv_tail = conv_tail if isinstance(conv_tail, int) and not isinstance(conv_tail, bool) and conv_tail > 0 else 0
         with self.status_lock:
             stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail)
+            cp = stat.conv.priority                     # (task f1: the conversation's OWN priority beats what this
+            if cp is not None:                          #  request asked for - body, header or config default
+                prio = cp
+            stat.prio = stat.fifo_prio = prio           # (its decisions and its FIFO claim start at one level;
+            stat.priority = PRIORITY_NAMES[prio]        #  a set mid-answer moves them again, at the pause points)
             self.status["queued"] += 1
-            self.waiting.add(stat)                      # (the Monitor's "Right now": queued until its turn comes)
+            self.waiting.add(stat)                      # (the Monitor's "Now": queued until its turn comes)
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
         try:
             yield from self._queue_wait(hold, cancel, priority=prio,   # (#483: keep-alives while queued; the turn
                                         stat=stat)                     #  taken there; R122: at its own priority)
-            with self._turn(hold, cancel, priority=prio):              #  (stat: the had_to_wait mark of a real wait)
+            with self._turn(hold, cancel, priority=prio, stat=stat):   #  (stat: the had_to_wait mark of a real
+                #  wait, and the level its grant is taken and given back at - task f1)
                 with self.status_lock:
                     self.status["queued"] -= 1
                     queued = False
@@ -8702,6 +8879,24 @@ def make_handler(svc: Service):
                 if path == "/api/context":
                     self._context()
                     return
+                if path.startswith("/api/conversations/") and path.endswith("/priority"):
+                    # (task f1) the Monitor's H/N/L control: this conversation's own queue priority override,
+                    #  keyed by the id its Conversations row shows.  API key like every POST here (the check at
+                    #  the door); a level that is not one of the three: the same 400 a request's "priority"
+                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404
+                    cid = path[len("/api/conversations/"):-len("/priority")]
+                    try:
+                        req = json.loads(self._body() or b"{}")
+                        out = svc.set_conv_priority(cid, req.get("priority") if isinstance(req, dict) else None)
+                    except (TypeError, ValueError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    if out is None:
+                        self._json(404, {"error": {"type": "invalid_request_error",
+                                                   "message": f"no conversation {cid} in the cache"}})
+                        return
+                    self._json(200, out)
+                    return
                 if path == "/api/port":
                     self._port()
                     return
@@ -10314,31 +10509,45 @@ def _qfn_engine_class():
         the fair-slice PAUSE of the GLM engine does not apply (QFN admits and yields slots itself).  A STOP is its
         cut: SOLO, a stopped request keeps its conversation, so an answer or a half-read prompt continues from the
         token it reached (see keeps_stopped_read) - which is what lets a priority preemption cut a solo QFN read.
-        Under --batch the READS still run on the control lines (one at a time, the slots decoding beside them);
-        since P125m a stopped batch read is kept too - the engine pauses it between two LAYERS of its chunk and the
-        next request continues at that layer (the P125j pause, generate.cpp's concurrent reader leg) - and the
-        engine says so on its INFO batch line (`layer_pause=1`, off with SAGUARO_LAYER_PAUSE=0), which is what
-        pauses_batch_read reads.  A batch SLOT's cancelled read is still dropped ("a read that failed keeps
-        none"): those reads report no read position, so the preemption does not see them anyway."""
+        Under --batch the READS still run on the control lines (one at a time, the slots decoding beside them), and
+        since P125m / G10 a stopped batch read is kept too - by ONE mechanism per leg, each said by its own INFO
+        word: an old-school admission (no SAGUARO_SLOT_ADMIT) reads on the main loop's concurrent reader leg, where
+        the engine pauses the read between two LAYERS of its chunk and keeps it, rows included, with the
+        conversation (the P125j pause, generate.cpp's capture on that leg; the INFO batch line says `layer_pause=1`
+        while SAGUARO_LAYER_PAUSE is on - what pauses_batch_read reads).  A slot-admit machine's read is stopped in
+        its SLOT and keeps its part there (G10, audit A1 "QFN: S": "a read that failed keeps none" is gone -
+        keep_stopped_read in generate.cpp, BRA 0 cancel kept=<n>, the driver books the slot and the same prompt's
+        next BGEN continues; the INFO batch line says `slot_keepread=1` - what keeps_stopped_batch_read reads).
+        A batch engine saying neither word (older, or SAGUARO_LAYER_PAUSE=0 without slot_admit) still drops a cut
+        read, so its read runs on; a stopped ANSWER keeps its conversation live at the token it reached, as before."""
         can_pause = False
         keeps_stopped_read = True      # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
         #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
         #  conversation", printed as "cancelled request keeps its conversation: N tokens live") and, for a read cut
         #  BETWEEN two layers, the P125j keep ("the read paused at chunk c, layer l: ... MiB of chunk rows stay
-        #  with it").  P125m: that keep arms on the --batch concurrent-reader leg too, so the read preemption cuts
-        #  a batch read as well - but only while the engine reports the layer pause (pauses_batch_read below):
-        #  an older engine, or SAGUARO_LAYER_PAUSE=0, drops a cut batch read ("a read that failed keeps none" -
-        #  the BRA 0 cancel and the BSTOP path clear the slot's read and hand the checkpoints back), and such a
-        #  read must run on rather than lose what it read.
+        #  with it", the rows parked with the conversation since P125x).  The batch side: the old-school leg keeps
+        #  the cut read by that same pause (P125m, pauses_batch_read below), the slot-admit machine's read by its
+        #  slot keep (G10, keeps_stopped_batch_read below) - the read preemption of Service._sliced fires for this
+        #  engine with or without batch, the batch half only on one of those two words.
 
         @property
         def pauses_batch_read(self) -> bool:
-            """The engine stops a --batch prompt read at a LAYER boundary and keeps what it read: its INFO batch
-            line says `layer_pause=1` (generate.cpp, while Prefill::layer_pause_wanted() - SAGUARO_LAYER_PAUSE,
-            default on).  Service._sliced's read preemption cuts a batch read only with this; without it the old
-            rule holds and the read runs to its end rather than lose what it read."""
+            """The engine stops an old-school --batch prompt read (the main loop's concurrent reader leg) at a
+            LAYER boundary and keeps what it read, rows included: its INFO batch line says `layer_pause=1`
+            (generate.cpp, while Prefill::layer_pause_wanted() - SAGUARO_LAYER_PAUSE, default on).  With this the
+            cut lands within one layer pass and the next request goes on at the saved layer; without it (older
+            engine, or SAGUARO_LAYER_PAUSE=0) such a read runs to its end rather than lose what it read."""
             return bool(self.batch) and str(self.info.get("layer_pause") or "") == "1"
+
+        @property
+        def keeps_stopped_batch_read(self) -> bool:
+            """G10: this engine's build keeps a stopped BATCH-slot read on the slot-admit machine's leg (INFO
+            slot_keepread=1, paired with the engine's keep_stopped_read): its BRA 0 cancel carries kept=<n>, the
+            driver books the slot as holding that part and the same prompt's next BGEN continues the read there.
+            An engine that says neither this nor `layer_pause=1` still drops a stopped batch read, so _sliced
+            leaves those run to their end."""
+            return bool(getattr(self, "slot_keepread", False))
         vram_reserve = QE.StrataEngine.vram   # the VRAM give-back command; self.vram (below) is the Monitor's lines
 
         def __init__(self, *a, **kw):

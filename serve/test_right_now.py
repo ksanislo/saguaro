@@ -1,4 +1,4 @@
-"""serve/test_right_now.py - /metrics' live.chats (the Monitor's "Right now": every chat queued or with the engine,
+"""serve/test_right_now.py - /metrics' live.chats (the Monitor's Now card: every chat queued or with the engine,
 its own state, progress and rates, and what its cache costs) and the page's chatsModel over it.
 
     cd serve && python -m unittest -q test_right_now
@@ -158,7 +158,8 @@ const web = process.argv[2];
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
 class PageChatsModel(unittest.TestCase):
-    """monitor.js's chatsModel (the "Right now" rows, pure): summary counts, the order, and the +N more fold."""
+    """monitor.js's chatsModel (the Now rows, pure): the order and the state counts, one code path for 0, 1 or N
+    chats - the card shows every row and scrolls inside its own fixed box, so there is no +N more fold."""
 
     def node(self, body):
         with tempfile.TemporaryDirectory() as d:
@@ -169,7 +170,7 @@ class PageChatsModel(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
 
-    def test_rows_summary_and_fold(self):
+    def test_rows_and_counts(self):
         got = self.node("""
 const {chatsModel} = await import(web + "/monitor.js");
 const mk = (id, state, elapsed_s) => ({id, label: "web", state, elapsed_s, generated: 3});
@@ -178,14 +179,16 @@ const eight = {live: {chats: [mk(1, "reading", 2), mk(2, "writing", 12), mk(3, "
 const r = chatsModel(eight);
 const single = chatsModel({live: {chats: [mk(9, "writing", 1)]}});
 const none = chatsModel({live: {}});
-process.stdout.write(JSON.stringify({summary: r.summary, order: r.rows.map((x) => x.id),
-                                     shown: r.shown.length, more: r.more, single, none}) + "\\n");
+process.stdout.write(JSON.stringify({order: r.rows.map((x) => x.id), n: r.n,
+                                     single: single.rows.map((x) => x.id), singleN: single.n,
+                                     none: none.rows, noneN: none.n}) + "\\n");
 """)
-        self.assertEqual(got["summary"], "4 writing, 2 reading, 2 waiting")  # thinking/tool count as writing
         self.assertEqual(got["order"], [7, 4, 3, 2, 8, 6, 5, 1])             # oldest start first
-        self.assertEqual((got["shown"], got["more"]), (6, 2))                 # above six: +N more
-        self.assertIsNone(got["single"])                                      # one chat: the card looks like today
-        self.assertIsNone(got["none"])
+        self.assertEqual(got["n"], {"writing": 4, "reading": 2, "queued": 2})  # thinking/tool count as writing
+        self.assertEqual(got["single"], [9])                                 # one chat: the same row layout
+        self.assertEqual(got["singleN"], {"writing": 1, "reading": 0, "queued": 0})
+        self.assertEqual(got["none"], [])                                    # nothing running: the centred line
+        self.assertEqual(got["noneN"], {"writing": 0, "reading": 0, "queued": 0})
 
 
 if __name__ == "__main__":

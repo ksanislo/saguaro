@@ -130,7 +130,12 @@ HIP_ARCHS_WAVE64 = ("gfx908", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), V
                                                    # CDNA 4 (MI350X / MI355X): wave64, run through the hip_compat
                                                    # layer's logical-32-lane half-wavefront warp mapping
 PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in formats other than JPEG/PNG/BMP/GIF)
-CONTEXTS = [8192, 32768, 65536, 131072]
+# GLM-5.3-Flash reaches 1M positions as its own model card says and its benchmark rows ran (README.md); since 1.2.5
+# the engine keeps a context's caches elastic by default (SAGUARO_GLM_ELASTIC=0 off), so positions the chat does not
+# use cost no VRAM and the menu stops at memory alone.  The Mac engine (maya-metal, ggml) is measured to 128K: its
+# menu keeps the sizes before
+CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
+GLM_METAL_CONTEXTS = [8192, 32768, 65536, 131072]
 DEFAULT_CONTEXT = 32768
 # KV streaming, on in every config (--kv-streaming on): the attention layers' latent cache lives in RAM and 32768
 # positions of each layer in VRAM (--kv-resident N, beside it, sets another window) - from a context above that (a
@@ -4153,6 +4158,9 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         # the available prompt-memory budget; forcing 256 here severely slows HIP.
         gpus = pc["gpus"]
         hip_env = {"SAGUARO_GLM_RESERVE_MB": str(gpu_reserve_mib(gpus)), "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
+                   # elastic contexts/K-V (1.2.5) default ON and are CUDA-only (src/core/glm_multi.cu): an AMD config
+                   # says off explicitly, so the engine's static state is the config's choice rather than a fallback
+                   "SAGUARO_GLM_ELASTIC": "0",
                    VRAM_RESERVE_SETUP: str(gpu_reserve_mib(gpus))}   # (the reserve is the setup's own: #1156)
         if "SAGUARO_GLM_RESERVE_MB" not in env and getattr(a, "vram_reserve_mib", None) is None:
             ok(f"VRAM kept free on each GPU: {hip_env['SAGUARO_GLM_RESERVE_MB']} MiB ({gpu_reserve_why(gpus)}; "
@@ -6042,7 +6050,9 @@ def set_up(a, prev: dict) -> Path | None:
         ok(f"model: {Q.shown('glm', choice[1])}, in {download_dir(models, choice[1])}")
     else:
         ok(f"model: {choice[1]} (yours)")
-    ctx = choose_context(a, prev_ctx, recommended=recommended_context(choice, pc))
+    # the sizes on offer: GLM's own reach to 1M on CUDA / HIP, the Mac engine's measured 128K (GLM_METAL_CONTEXTS)
+    ctx = choose_context(a, prev_ctx, GLM_METAL_CONTEXTS if metal else CONTEXTS,
+                         recommended=recommended_context(choice, pc))
     ok(f"context: {ctx} tokens")
     draft = choose_draft(a, pc, inst)
     ok("drafting: " + draft_note(a, pc, draft))

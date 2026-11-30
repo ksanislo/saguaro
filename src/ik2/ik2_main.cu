@@ -683,8 +683,13 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         mem_info(&fr3, &tot3);
         std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the tier gave %.2f GiB;"
                              " free %.2f GiB\n",
-                     need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
+                      need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
     }
+    // (the merge review round 7's INFO 3: commit_all wrote the refused attempt's driver sentence into err on
+    //  the way to this success (kv_grow's retry path); every caller reads err only on the false return, so no
+    //  behaviour changes today - clear it so a future caller that logs err unconditionally cannot print a
+    //  stale refusal beside a grown cache)
+    err.clear();
     return true;
 }
 uint8_t *g_kv_stage_k = nullptr, *g_kv_stage_v = nullptr;   // a host visit's rows for a prompt chunk (VRAM)
@@ -1183,6 +1188,14 @@ struct ExpertCache {
         const Pool& P = pools[pool_of(idx)];
         return P.data + (size_t) s * P.slot_bytes;
     }
+    // (the card row 11-29 batch 14: a DEMOTED expert's pinned RAM - where kv_take's step 6 pointed the layer's
+    //  table; null while the expert is in VRAM or was never demoted. A pick of one reads these bytes through
+    //  the bus from here: no slot is taken, no copy is queued, nothing is evicted - the give-way line's own
+    //  words. host_at stands assigned-but-null for every non-elastic start, so every caller below is one
+    //  already-null load on the OFF path)
+    uint8_t* ram_at(int l, int e) const {
+        return host_at.empty() ? nullptr : host_at[(size_t) l * E + e];
+    }
     std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
     int last_handle = -1;
     bool scan = false;   // a long prefill's pass (evict_scan; SAGUARO_IK2_SCAN=0: off)
@@ -1589,6 +1602,21 @@ struct ExpertCache {
         }
         ++misses;
         if (missed) *missed = true;
+        // (the card row 11-29 batch 14's FIX-FIRST: the 60K growth read died 46 s in at the die below -
+        //  "expert cache: no slot free" - on its first pick of a DEMOTED expert after the give-way. A demoted
+        //  expert's bytes stand in the tier's pinned RAM run and the layer's device table already points at
+        //  them (kv_take step 6), so its pick reads them through the bus and takes NO slot: after a demotion
+        //  the queues stand reset and the free list holds no more than it held before it (the compaction moved
+        //  the survivors into the victims' place), so alloc_slot found neither a free slot nor a victim. And
+        //  pulling the expert back into a slot was never the answer: it would evict a survivor whose address
+        //  stands in every layer's table blob - the CUDA graphs read those per token and nothing after a
+        //  kv_take rewrites them - b4's one-way rule, this time with its WHY. The same rule at the callers
+        //  that batch their misses: prefetch_layer and the prefill's exec skip demoted experts so no copy_in
+        //  is ever queued onto these bytes (they are written exactly once, by kv_take, before its stream wait))
+        if (!host_at.empty() && host_at[idx]) {
+            last_handle = -1;
+            return host_at[idx];
+        }
         const int best = alloc_slot(P, t, scan);
         if (P.owner[best] >= 0) {
             const int old_idx = P.owner[best];
@@ -2187,6 +2215,17 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
                                                 //  one - so such a pool simply never gives way; the grow's error
                                                 //  then says the tier has nothing, which is the graceful case)
             const int n0 = P.n_slots, n1 = n0 - (int) plan.slots.size();
+            // (the card batch 12's ask: with SAGUARO_DEBUG_VA set, every copy this pool queues prints its two
+            //  spans and the extent they must sit inside - range base, cap and current mapped figure - so a
+            //  faulting row says WHERE, not only that the GPU faulted)
+            const bool dbg_va = getenv("SAGUARO_DEBUG_VA") != nullptr;
+            auto dbg_op = [&](const char* what, const void* dst, const void* src) {
+                if (!dbg_va) return;
+                std::fprintf(stderr, "saguaro ik2 kv: pool %zu queue %s dst [%p, + %zu) src [%p, + %zu)"
+                                     " (range base %p cap %zu mapped %zu)\n",
+                             pi, what, dst, P.slot_bytes, src, P.slot_bytes,
+                             (void*) P.resv.ptr(), P.resv.cap, P.resv.mapped);
+            };
             // 1. the victims to pinned host RAM first, in the slot layout they hold: the table entry later
             //    points straight at the copy, so the bytes are read as they stand - no reassembly
             uint8_t* hr = nullptr;
@@ -2205,10 +2244,22 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
                 //  device-only VA, signal 11 on the first demotion.  The GPU moves the slot instead: reading a
                 //  range's slots and writing pinned host RAM are what the kernels already do here; g_s is waited
                 //  out below, before this pool's shrink, so the RAM copy exists before the VRAM goes back)
+                dbg_op("host copy", hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
                 k::copy_span(hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes, P.slot_bytes, g_s);
             }
-            // 2. the demoted ones leave the index before the moves overwrite the slot metadata under them
-            for (int s : plan.slots) ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1;
+            // 2. the demoted ones leave the index AND the slot itself goes free (lend()'s shape, :1638) before the
+            //    moves overwrite the slot metadata under them.  The card batch 12's illegal access: unlink() alone
+            //    leaves owner[s] set, so a VICTIM at or above the keep line n1 = n0 - k still read as a survivor
+            //    below - and whenever any victim sat BELOW n1 the survivor list outnumbered the destination list,
+            //    below[i] read past its end, and P.data + (size_t) garbage * slot_bytes walked a queued copy_span
+            //    over a VA past the mapped units (the amdgpu MAPPING_ERROR write, surfacing at this pool's
+            //    pre-shrink wait).  Clearing owner here is what makes step 3's "sources at or above n1" hold on
+            //    true survivors only, below.size() >= above.size() hold (their difference is the pool's free-slot
+            //    count), and the demoted experts' EC.loc stay -1 so the step-6 table can never point one back at
+            //    a slot that shrink is about to unmap.
+            for (int s : plan.slots)
+                ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1, P.owner[s] = -1,
+                P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
             // 3. compact: the survivors above the keep line move down into the freed slots (destinations and
             //    sources are disjoint: destinations are below n1, sources at or above it)
             std::vector<int> below, above;
@@ -2222,6 +2273,7 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
                 const int idx = P.owner[s];
                 // (the batch 8's same rule on this copy: both ends are the range's VA - the device moves the
                 //  slot, never the runtime's host-side copy path)
+                dbg_op("move", P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
                 k::copy_span(P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes,
                              P.slot_bytes, g_s);
                 EC.loc[idx] = d;
@@ -2230,7 +2282,14 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             }
             // 4. the pool is the kept slots now: the queues were the eviction machinery of a tier that could
             //    refill - on this start nothing refills, so they reset with the free list (b4's demotion is one
-            //    way until the tier is reloaded with the model)
+            //    way until the tier is reloaded with the model).  The card batch 14 read this as "the cache
+            //    aborts instead of evicting" - it is the design that holds, not the reset: a survivor's slot
+            //    address stands in the layer's table blob and the CUDA graphs read it per token, so evicting
+            //    one outside a kv_take would leave a table entry on the wrong expert, and nothing on this
+            //    start needs eviction - get() hands a demoted expert's pick its host RAM copy (step 1's run,
+            //    which step 6 pointed the table at), so after a demotion no caller asks a pool for a slot.
+            //    The die at alloc_slot stayed reachable for the state that always meant a bug: a miss on a
+            //    resident-start expert with neither a free slot nor an evictable one.
             for (int s = 0; s < n0; ++s) P.prev[s] = P.next[s] = -1, P.qid[s] = 0;
             P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
             P.prob_sz = P.main_sz = 0;
@@ -2881,7 +2940,9 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     const double picks = (double) T * M.c.K;
     int n = 0;
     for (int e = 0; e < E; ++e) {
-        if (EC.has(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
+        // (batch 14: a demoted expert is not prefetched back either - the layer's reads find its RAM copy
+        //  through EC.ram_at/get, and a prefetch here would want a slot no pick needs)
+        if (EC.has(l, e) || EC.ram_at(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
         if (known) {
             const double pe = (U.use[(size_t) l * E + e] + 0.5) / (U.use_tot[l] + 0.5 * E);
             if (1.0 - std::pow(1.0 - pe, picks) < thr) continue;
@@ -3026,7 +3087,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (XC.has(l, e)) {
                     X.slot_ptrs[e] = XC.get(Ly, l, e, tick, cst, nullptr, false, true);
                     X.hit_exps.push_back(e);
-                } else {
+                } else if (uint8_t* ram = XC.ram_at(l, e)) {   // (batch 14: a demoted expert's pick runs on its
+                    X.slot_ptrs[e] = ram;                      //  RAM copy through the bus - no slot, and no
+                } else {                                       //  miss batch copying over it below)
                     X.slot_ptrs[e] = nullptr;
                     X.miss_exps.push_back(e);
                 }
@@ -7206,6 +7269,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             int n_urgent = 0, n_lazy = 0;
             for (int i = 0; i < S; ++i) {
                 const int e = top[i];
+                if (const uint8_t* ram = EC.ram_at(l, e)) {   // (batch 14: a demoted pick reads the tier's RAM
+                    where[i] = ram, slot_of[i] = -1, late[i] = 0;   //  copy on the bus: ready at once - no
+                    continue;                                    //  slot, no upload, no lazy batch below)
+                }
                 if (W.seen_stamp[e] == stp) {   // a second token of this call on an expert missing in it
                     late[i] = W.seen_late[e];
                     where[i] = EC.has(l, e) ? EC.get(Ly, l, e, tick, cst, nullptr, false, false) : nullptr;
@@ -10705,6 +10772,26 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            // (the mortar card batch 8's rule one function later: a cudaMemcpy whose device operand is a range's
+            //  VA is taken for a host-memory copy by this ROCm's runtime - a memmove over a device-only VA, signal
+            //  11 - and the park's DtoH read of the elastic K / V was still one: the full visits' bases are
+            //  r.k.ptr() / r.v.ptr() (the load's g_kv_vmm && !sliding branch).  The other directions stay the
+            //  runtime's: writes INTO a range have landed since the load (the HtoD copies, and the save=false
+            //  restore above), and every copy over a plain cudaMalloc buffer is the ordinary shape.  The rows
+            //  step out through pinned RAM the way kv_take's demotions do: copy_span lands them on the staging
+            //  run - the kernel-writes-mapped-host-RAM shape both stacks prove - and an ordinary host copy moves
+            //  them into the vectors, which are pageable and may NOT be a kernel's destination.  The wait before
+            //  each reuse is also what keeps every park read complete before the request's kv_give_back can
+            //  unmap the chunks again; the wait below still closes the runtime copies.  Elastic-save only: on
+            //  every other layout this loop is exactly what it was)
+            const bool staged_out = save && g_kv_vmm;
+            uint8_t* stage = nullptr;
+            if (staged_out) {
+                const size_t sb = (size_t) 2 * n * row_b;   // (the K and the V of one visit at a time)
+                if (cudaHostAlloc((void**) &stage, sb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !stage)
+                    die("the pinned RAM for setting a conversation's rows aside would not allocate " +
+                        std::to_string(sb >> 20) + " MiB - a smaller SAGUARO_IK2_KEEP, or SAGUARO_IK2_KEEP=0");
+            }
             for (size_t l = 0; l < M.V.size(); ++l) {
                 Layer& Ly = bind_visit(M, (int) l);
                 if (ringed(Ly)) continue;
@@ -10714,10 +10801,18 @@ int main(int argc, char** argv) {
                 if (cv.fk[l].size() < b) die("a kept conversation's rows are short");
                 uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                 uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
-                const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-                CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
-                CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                if (staged_out && !Ly.sliding) {   // (the range's K / V: only the full visits hold it, the sliding
+                    k::copy_span(stage, dk, b, g_s);   //  ones are plain VRAM even on an elastic start)
+                    k::copy_span(stage + b, dv, b, g_s);
+                    CU(cudaStreamSynchronize(g_s));   // (the staging is the next visit's destination now)
+                    std::memcpy(cv.fk[l].data(), stage, b), std::memcpy(cv.fv[l].data(), stage + b, b);
+                } else {
+                    const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+                    CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                }
             }
+            if (stage) cudaFreeHost(stage);
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
             return 0;
         };

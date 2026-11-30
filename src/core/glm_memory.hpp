@@ -1,5 +1,7 @@
 #pragma once
 
+#include "maya/platform/env_switch.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -259,6 +261,47 @@ inline int64_t glm_score_rows_start(int64_t max_pools, int kpool) {
 inline int64_t glm_score_rows_grow(int64_t cap, int64_t pools, int64_t max_pools) {
     if (pools <= cap) return cap;
     return std::max(pools, std::min(max_pools, std::max<int64_t>(1, cap) * 2));
+}
+
+// The prompt path prices its chunk the same way (src/core/glm_prefill.cu): one DSA layer's staged latent rows
+// (--kv-streaming) and one sub-batch's indexer score rows are laid out for kPrefillPricePositions positions at the
+// load, not for --max-context's whole.  The ceiling is not memory the conversation wrote: at 1048576 a whole layer's
+// staging is about 1 GB and a sub-batch's scores about 268 MB, so a card whose expert pool can lend a bit over that
+// priced no chunk at all and read every prompt - even a 20K one - token by token at 12x the cost (the mortar card,
+// 2026-11-29).  A read whose end passes the price grows the layout with its own end (prefill_carve), the way the
+// score rows above double with the positions decoded; past what the pool's tail can hold, the read takes the token
+// path (prefill_begin's "no prompt path for this read") instead of a failed request.  32768 keeps every context up
+// to the common default priced as it always was.
+constexpr int64_t kPrefillPricePositions = 32768;
+
+// The static state's DSA pool cache - one pooled indexer key per COMPLETED pool a layer (src/core/glm_model.cu,
+// dsa_pool_) - follows what the conversation writes on the static path too: the load carves its side arena
+// kPoolCachePositions' pools (the state arena holds no pool rows at all, so the ceiling never costs the expert pool
+// its slots), and a conversation past them doubles the arena toward max_pools, as the score rows above do.  The
+// elastic layout (src/core/glm_multi.cu) needs neither: it reserves the pool rows and backs them as written.  The
+// ceiling's whole was the rest of the 1M card's cost after the chunk pricing: at 1048576 the cache is about 130 MB a
+// DSA layer, ~1.4 GB on a Maya-L - taken off the expert pool at the load, which lent a smaller prompt tail and cut
+// the chunk 1536 -> 1024 tokens: 16 expert-streaming passes a 20K read instead of 11, 1.46x (the mortar card batch
+// 8, 2026-11-29).  32768 keeps every context up to the common default the same size it always was.
+constexpr int64_t kPoolCachePositions = 32768;
+inline int64_t glm_pool_rows_start(int64_t max_pools, int kpool) {
+    return std::min(max_pools, kPoolCachePositions / std::max(1, kpool));
+}
+inline int64_t glm_pool_rows_grow(int64_t cap, int64_t pools, int64_t max_pools) {
+    if (pools <= cap) return cap;
+    return std::max(pools, std::min(max_pools, std::max<int64_t>(1, cap) * 2));
+}
+
+// The SAGUARO_GLM_ELASTIC reading (src/core/glm_model.cu's two gates): an explicit off - "", "0...", "false", "off"
+// or "no" (any case) - turns the elastic state off; anything else, "on"/"yes"/"true" included, asks for it, and on
+// the flipped default an unset environment asks for it too.  atoi's reading turned `=on` into OFF (the review, Low
+// 2): a user enabling the feature got the static state silently.  Header-only and side-effect-free, so
+// tests/glm_memory_test.cpp checks the words without a card.
+inline bool glm_env_explicit_on(const char* v) {
+    return v != nullptr && v[0] != '0' && maya::platform::env_switch_value(v);
+}
+inline bool glm_env_default_on(const char* v) {
+    return v == nullptr || glm_env_explicit_on(v);
 }
 
 }  // namespace maya::core::glmfast

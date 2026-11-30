@@ -257,6 +257,13 @@ bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) 
             return false;
         }
         if (r.kv != nullptr && !kv_pin(r.kv, r.p + 1, err)) return false;   // P125g: the row's host pages registered
+        // the row writes a token at r.p: its sequence's pooled indexer keys get room for that pool first (no-op on
+        // the elastic state), and the row's pool base is read after any growth (a row's pool rows are written by
+        // dsa_prep below and scored by the same launch series - all of it sees one arena)
+        if (!pool_reserve_seq(sq, (r.p + std::max(1, g.idx_kpool)) / std::max(1, g.idx_kpool), err,
+                              fast_ != nullptr ? fast_->cs : nullptr))
+            return false;
+        r.pool = pool_rows_base(sq);
         r.Rc = r.state;
         r.Ro = r.state + (int64_t) g.hc * E;
         r.res = r.state;
@@ -264,6 +271,15 @@ bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) 
         r.kin_t = 0;
     }
     return true;
+}
+
+// the pooled indexer keys' base for one sequence (its side arena on the static fast path, its state arena's
+// rows otherwise) - read after any pool_reserve_seq so a growth cannot leave a stale pointer behind
+float* Glm5Model::pool_rows_base(int sq) const {
+    if (seq_.empty() || sq < 0 || sq == cur_seq_) return pool_base();
+    const SeqCtx& c = seq_[(size_t) sq];
+    if (c.pool != nullptr) return c.pool;                     // the static fast path's side arena
+    return c.state != nullptr ? c.state : pool_base();        // elastic: the cache rides in the sequence's reservation
 }
 
 bool Glm5Model::rows_embed(const RowSeq* rw, const int32_t* tokens, int n, std::string& err) {
@@ -509,7 +525,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
         d.ig_raw = rows(S->ig_raw, g.idx_key, i);
         d.ig_cache = rw[i].state + (*rw[i].dsa_ig)[(size_t) il];
         d.ape = Ly.ape;
-        d.pooled = rw[i].state + (*rw[i].dsa_pool)[(size_t) il];
+        d.pooled = rw[i].pool + (*rw[i].dsa_pool)[(size_t) il];   // (the side arena of the sequence's pool rows)
         d.idx_key = g.idx_key;
         d.kpool = g.idx_kpool;
         d.ring = rw[i].ring;
@@ -579,7 +595,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
     for (int i = 0; i < n; ++i) {
         const int64_t p = rw[i].p;
         const int pool_done = (int) ((p + 1) / g.idx_kpool);
-        const float* pooled = rw[i].state + (*rw[i].dsa_pool)[(size_t) il];
+        const float* pooled = rw[i].pool + (*rw[i].dsa_pool)[(size_t) il];
         const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();   // (as fast_dsa)
         float* score = F->score;
         if (attn)

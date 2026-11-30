@@ -61,6 +61,16 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_FUSE_DECODE", "1"},         // -1.3
             {"SAGUARO_GR_UP75", "1"},             // -1.2
         };
+    } else if (mj == 6 && mn == 1) {
+        // Pascal GP102 (Tesla P40 / P4, GTX 10): the key is here, the table is EMPTY - nothing has been measured on a
+        // P40 yet (ref/REPORT-a2-p40-qfn-audit.md item 1: the sm_60 stack above never fires on 6.1).  The sweep
+        // tools/card_tests/p40_sweep.sh measures the candidates (the sm_60 stack's seven: SAGUARO_ADAPT_NOWAIT, ADAPT_LAG,
+        // SIDE_MIXER, FUSE_WAIT, B6_MMVQ_ROWS, FUSE_DECODE, GR_UP75, plus QSA_ROWS, ATTN_V3, ARGMAX_ROWS_SM61,
+        // SM61_Q8ROWS1, PATTN_SM60 and GDN_CHUNK), interleaved on/off with a noise arm; a switch joins this table only
+        // when it is faster there AND its greedy tokens equal the default's (PATTN_SM60 by qsa_pattn_parity; GDN_CHUNK
+        // changes bits and needs tools/qfn/kl.py, so it never joins an exact table).  A member is dropped with NAME=0.
+        if (off("SAGUARO_SM61_DEFAULTS")) return t;   // =0 turns the table off, as the other tables' switches do
+        t = {};   // EMPTY until the P40 sweep fills it
     }
     return t;
 }
@@ -77,9 +87,12 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
         set.push_back(kv.first);
     }
     if (!set.empty()) {
-        const int mj = strata::cc_major_of(major);
-        const char* arch = mj == 8 ? "sm_86 (Ampere)" : mj == 7 ? "sm_75 (Turing, SAGUARO_SM75_STACK=1)" : "sm_60 (Pascal)";
-        const char* off_name = mj == 8 ? "SAGUARO_SM86_PERF" : mj == 7 ? "SAGUARO_SM75_STACK" : "STRATA_SM60_PERF";
+        const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
+        const bool sm61 = mj == 6 && mn == 1;
+        const char* arch = mj == 8 ? "sm_86 (Ampere)" : mj == 7 ? "sm_75 (Turing, SAGUARO_SM75_STACK=1)"
+                       : sm61 ? "sm_61 (Pascal GP102)" : "sm_60 (Pascal)";
+        const char* off_name = mj == 8 ? "SAGUARO_SM86_PERF" : mj == 7 ? "SAGUARO_SM75_STACK"
+                             : sm61 ? "SAGUARO_SM61_DEFAULTS" : "STRATA_SM60_PERF";
         std::fprintf(stderr, "saguaro: %s: %zu exact speed switches on by default (%s=0 turns them off; a switch you set is kept): ",
                      arch, set.size(), off_name);
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);

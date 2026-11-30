@@ -478,10 +478,11 @@ def _sec_memory(rend, m, graph, width, uni) -> list[str]:
     ram_t = (ctx.get("used") or {}).get("ram_tokens")
     parked = ctx.get("parked") or {}
     free = ctx.get("free")
-    pk_n = parked.get("conversations")
+    pk_n, pk_t = parked.get("conversations"), parked.get("tokens")
+    pk = (f"{compact(pk_t):>5} parked \u00d7{(_cnt(pk_n, 2) if pk_n else '-'):<2}"
+          if (pk_n or pk_t) else f"{'0 parked':<16}")
     tail = (f" {compact(vram_t):>5} VRAM {compact(ram_t):>5} RAM"
-            f" {compact(parked.get('tokens')):>5} parked "
-            f"\u00d7{(_cnt(pk_n, 2) if pk_n else '-'):<2}")
+            f" {pk}")
     show_free = free is not None and 28 + 8 + len(tail) + 11 <= width
     if show_free:
         tail += f" {compact(free):>5} free"

@@ -167,6 +167,10 @@ a:hover { color: var(--st-ink); }
 .badge--danger { background: var(--st-danger-tint); color: var(--st-danger-text); }
 .badge--muted { background: var(--st-surface-2); color: var(--st-ink-muted); }
 .badge:not(:has(.badge__dot)) { padding: 0 9px; }
+/* the fixed-width state badge (Monitor redesign 3): the state word never changes a row's geometry - Thinking,
+   Writing, Reading, Queued, Idle and Paused all sit in the same 84px slot and a long word ellipsises */
+.badge.st { width: 84px; justify-content: flex-start; }
+.badge.st .badge__t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 32px; padding: 0 10px; border-radius: var(--st-r-row);
         background: var(--st-surface-2); color: var(--st-ink-soft); font-size: var(--st-fs-sm); }

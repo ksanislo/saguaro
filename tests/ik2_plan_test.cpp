@@ -243,6 +243,18 @@ int main() {
         std::vector<int> empty_own;
         expect(take_plan(f0, u0, empty_own, ss, 0, 3 * MiB, gran2, 4 * MiB, 2).slots.empty(),
                "no slots, no victims");
+        // (the card row 11-29 batch 12's input class: victims are the COLDEST, not the topmost - a victim set
+        //  can straddle the keep line n0 - k.  kv_take's step 2 must therefore free out the victim slots at or
+        //  above the line (lend()'s shape: owner -1 too); if it only unlinked them, step 3's survivor list would
+        //  count those slots, outnumber the destination list whenever a victim sat below the line, and index a
+        //  garbage slot number into the range - a copy over a VA past the mapped units)
+        std::vector<uint8_t> fs = f0;
+        fs[7] = 0;   // the coldest expert sits in the pool's TOP slot; the next coldest is slot 0
+        TakePlan straddle = take_plan(fs, u0, own, ss, 8, 3 * MiB, gran2, 6 * MiB, 2);
+        expect(straddle.slots.size() == 2 && straddle.slots[0] == 7 && straddle.slots[1] == 0,
+               "the victim set straddles the keep line: one victim at or above n0 - k, one below - the compaction's input");
+        expect(straddle.freed == pool_mapped(8, 3 * MiB, gran2) - pool_mapped(6, 3 * MiB, gran2),
+               "and the freed figure is the tail unmap's, whichever slots gave way");
     }
 
     std::printf("ik2_plan_test: %s\n", fails ? "FAILED" : "ok");

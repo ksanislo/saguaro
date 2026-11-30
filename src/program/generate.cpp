@@ -2122,8 +2122,11 @@ static int glm_pack_generate(const Options& o) {
             i += chunk;
             if (o.serve) {
                 const double ms = read_ms_since(t0);   // (the read's own time: decode gaps taken inside it are out)
-                std::printf("PP %s%zu %zu %.1f %.1f %zu\n", tag.c_str(), i, prompt.size(), ms,
-                            (double) (i - reuse) / (ms / 1000.0 + 1e-9), reuse);
+                // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (the reused base
+                //  never counts) and read_ms= the time it has actually run - appended key=value, an old server reads
+                //  the positional fields exactly as before)
+                std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), i, prompt.size(),
+                            ms, (double) (i - reuse) / (ms / 1000.0 + 1e-9), reuse, i - reuse, ms);
             }
             if (read_stopped()) {
                 finish = "cancel";
@@ -2180,8 +2183,9 @@ static int glm_pack_generate(const Options& o) {
                 if (!o.serve) return;
                 std::lock_guard<std::mutex> lk(pp_mu);
                 const double ms = read_ms_since(t0);   // (the read's own time: no decode gaps in it)
-                std::printf("PP %s%zu %zu %.1f %.1f %zu\n", tag.c_str(), reuse + done, prompt.size(), ms,
-                            (double) done / (ms / 1000.0 + 1e-9), reuse);
+                // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), reuse + done,
+                            prompt.size(), ms, (double) done / (ms / 1000.0 + 1e-9), reuse, done, ms);
                 std::fflush(stdout);
             };
             // the first user turn's marker: the end of the system prompt (ckpt_marks' `first`)
@@ -3542,8 +3546,11 @@ static int glm_pack_generate(const Options& o) {
             (void) total;
             if (o.serve) {
                 const double ms = read_ms_since(rt0);   // (the read's own time: the gaps this read took are not in it)
-                std::printf("PP %s%zu %zu %.1f %.1f %zu\n", rtag.c_str(), rfrom + (size_t) done, rtotal, ms,
-                            (double) (rfrom - rreuse + (size_t) done) / (ms / 1000.0 + 1e-9), rreuse);
+                // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                const size_t reread = rfrom + (size_t) done - rreuse;
+                std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", rtag.c_str(),
+                            rfrom + (size_t) done, rtotal, ms, (double) reread / (ms / 1000.0 + 1e-9), rreuse,
+                            reread, ms);
                 std::fflush(stdout);
             }
             return !stop_req.load() && !admit_stop.load();
@@ -3625,8 +3632,10 @@ static int glm_pack_generate(const Options& o) {
                 from = g.sa;
                 if (o.serve) {
                     const double ms = read_ms_since(g.t0);   // (the read's own time: its gaps are not in it)
-                    std::printf("PP %s%zu %zu %.1f %.1f %zu\n", tag.c_str(), g.sa, g.prompt.size(), ms,
-                                (double) (g.sa - g.reuse) / (ms / 1000.0 + 1e-9), g.reuse);
+                    // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                    std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), g.sa,
+                                g.prompt.size(), ms, (double) (g.sa - g.reuse) / (ms / 1000.0 + 1e-9), g.reuse,
+                                g.sa - g.reuse, ms);
                 }
             }
             if (rc == 0) rc = prep_tail(g.prompt, from, g.reuse, g.finish, g.t0, g.sa);

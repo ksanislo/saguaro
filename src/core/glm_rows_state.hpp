@@ -69,6 +69,8 @@ struct Glm5Model::RowSeq {
     int ring = 0;
     const std::vector<int64_t> *kda_S = nullptr, *kda_conv = nullptr, *dsa_lat = nullptr, *dsa_ik = nullptr,
                                *dsa_ig = nullptr, *dsa_pool = nullptr;
+    float* pool = nullptr;   // the dsa_pool offsets' base: the side arena of the sequence's pooled indexer keys
+                             // (rows_bind; the static fast path) - its state arena when the cache rides there
     const float* img = nullptr;
     const KvStream* kv = nullptr;   // KV streaming: that sequence's stream (null: not streamed)
     // the residual pair's base: the sequence's arena start (rows_bind), a verify window's row its own pair

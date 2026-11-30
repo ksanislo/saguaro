@@ -133,7 +133,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_GLM_MULTI_BOUNDARY_READ` | 0 (off) | N tokens a conversation decodes between tier updates while a prompt is read beside (the Reader; nothing decodes during an in-thread read): each update then waits on the read's queued chunk, so a larger N than `SAGUARO_GLM_MULTI_BOUNDARY` spares the read |
 | `SAGUARO_GLM_PREFILL_FG` | off | with `SAGUARO_GLM_SEQS`: `1` = a prompt that arrives while others decode stops them until it is read (the old behaviour). Off: it is read on a thread and a stream of its own (the decode's stream has the priority), the others go on decoding; one prompt at a time, a request that arrives meanwhile waits. Not with `--kv-streaming` (its host copies follow the bound conversation): a prompt is then read as before |
 | `SAGUARO_GLM_PREFILL_BESIDE` | 1024 | a prompt read beside a decode uses chunks of at most this many tokens (`0` = the full chunk): a running kernel is not interrupted, so smaller chunks let the decode in between more often (and the prompt borrows less of the expert pool); the read is slower for it |
-| `SAGUARO_GLM_ELASTIC`, `SAGUARO_GLM_ELASTIC_KV_GB`, `SAGUARO_GLM_ELASTIC_POOL`, `SAGUARO_GLM_ELASTIC_STEP`, `SAGUARO_GLM_ELASTIC_KEEP` | off, 0.25 (pool on) or one context, on, 4096, 1 | CUDA: `1` = every conversation state (`SAGUARO_GLM_SEQS`) reserves the whole context and backs its context-sized DSA caches as it fills, `_STEP` positions at a time, out of a budget per card (`_KV_GB`; `SAGUARO_GLM_SEQ_CTX` is not used). With `_POOL` (default) the expert pool backs its slots granule by granule: when the budget is short the coldest layer tops give their slots to the contexts, idle contexts first giving theirs back (to a slot); when the engine is idle the contexts beyond the `_KEEP` most recent go to slots and the experts take their room back |
+| `SAGUARO_GLM_ELASTIC`, `SAGUARO_GLM_ELASTIC_KV_GB`, `SAGUARO_GLM_ELASTIC_POOL`, `SAGUARO_GLM_ELASTIC_STEP`, `SAGUARO_GLM_ELASTIC_KEEP` | on (`0`: off), 0.25 (pool on) or one context, on, 4096, 1 | CUDA (none on HIP, where the state is static): ON by default since 1.2.5 - every conversation state (`SAGUARO_GLM_SEQS`) reserves the whole context and backs its context-sized DSA caches as it fills, `_STEP` positions at a time, out of a budget per card (`_KV_GB`; `SAGUARO_GLM_SEQ_CTX` is not used), so a context that is not in use costs nothing; `0` turns it back off. Not with `--kv-streaming` (the streamed caches mind their own VRAM; one stderr line says so). With `_POOL` (default) the expert pool backs its slots granule by granule: when the budget is short the coldest layer tops give their slots to the contexts, idle contexts first giving theirs back (to a slot); when the engine is idle the contexts beyond the `_KEEP` most recent go to slots and the experts take their room back |
 | `SAGUARO_GLM_PROMOTE` | 8 | when the CPU computes every RAM-tier expert (it beats the PCIe link), experts moved between VRAM and RAM in the background per token, so VRAM follows what you use; `0` = off |
 | `SAGUARO_GLM_PROMOTE_MIN` | 0 | a fetched expert is kept in VRAM only when its aged route count is at least this. `0` or `1` is the old rule (keep it whenever a spare is free). A flat route table promotes one-off experts and then evicts them; `6` stopped that churn on one 4090 D with 128 GB of RAM; with little RAM it costs (2x V100, 30 GB: 29.6 -> 28.3 tokens/s) |
 | `SAGUARO_GLM_PROMOTE_FILL` | 24 | while VRAM has free expert slots (after a prompt gives back what it borrowed), up to this many of the hottest RAM-tier experts are copied into them per token (several per layer) instead of `SAGUARO_GLM_PROMOTE`; `0` = the same pace as the moves. The refill runs whatever the CPU lane's plan (the moves between VRAM and RAM only with the all-CPU plan): on nine GPUs whose 5060 Tis send one of 7-8 RAM-tier experts over PCIe, ~13% of VRAM used to stay empty after a long prompt |
@@ -285,6 +285,21 @@ paused, `SAGUARO_WAIT_SPACE_S` after its wait began when it only queued - and a 
 trigger is the waiting itself: a request that never queued and never paused is framed byte for byte as it was
 before this feature, however long its answer or its prompt read takes, and an error of such a request keeps its
 real status.
+
+**A conversation's own priority** (the Monitor's control). `POST /api/conversations/<id>/priority` with
+`{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names them;
+an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
+everything that conversation does. It beats what the conversation's requests ask for (the body field, the header,
+the config default), and it sticks while the conversation is in a slot or parked - gone when its row leaves the
+cache, after which the requests' own levels apply again as usual. An answer running now takes it at its next
+pause point: from the next tick its step-aside decisions run at the conversation's level - an agent's long answer
+can be pushed to `low` while it is being written and give its place up from there, or brought back to `high` and
+stop giving it up - and its claim in the queue moves to the new level when it does. `/metrics` conversations rows
+carry `"priority"` (the level the row runs at: the conversation's own when one is set, its running turn's
+otherwise, `null` for a parked row with neither) and `"priority_set"` (an override is set - the Monitor's
+"set here" dot). In the Monitor's Conversations card the `P` badge is the control: hover or tap it for the
+`H` / `N` / `L` choices; the level shows in the badge the moment the server has it.
+
 
 **An agent's alias at low** (the example below was validated with `llama-swap -validate` on llama-swap v260):
 ONE entry for the model with the agent's alias on it, and the field set by `filters: setParamsByID:` keyed to that
@@ -2162,6 +2177,21 @@ change says so; the others give bitwise the same tokens.
 | `SAGUARO_MMQ_KTAIL` | off | the pointer-table MMQ skips a row's padded K tail of zeros (the launcher logs once, on the first product that has the skipped half); the zeros add nothing, the sums are the same |
 | `SAGUARO_MMQ_SWIGLU_Q8` | off | the prompt MMQ fuses SwiGLU into the down product's q8_1 quantize - the intermediate H is rounded per 32 values on its way into the down GEMM: faster, and it changes the answers |
 | `SAGUARO_SELECT_SM75` | off | `1`: compute the sparse-attention block scores with the tiled kernel on compute capability 7.5 and newer - not the warp kernel's bits: the blocks it keeps can differ, so it changes the answers; `SAGUARO_SELECT_SM75_TPC=n` fixes the key tiles per CTA (default: enough CTAs for eight tiles an SM, kept in 1..16; an `n` set by hand runs to 2^20) |
+
+**Pascal (Tesla P40 / P100, GTX 10; compute capability 6.0 and 6.1) tuning switches.** These are the exact
+(SIMT/`__dp4a`, no tensor cores) paths that exist for a Turing or newer card and got an sm_61 twin, so they are
+opt-in on Pascal until a P40 measures them - `tools/card_tests/p40_sweep.sh` is that measurement (5 interleaved
+on/off pairs per switch, a noise arm, and a greedy-token identity gate); the rest of the Pascal family
+(`SAGUARO_Q8_SM60`, `SAGUARO_MTP_Q8_SM60`, `SAGUARO_DENSE_F32`, `SAGUARO_PATTN_SM60`, `SAGUARO_GDN_CHUNK`,
+`SAGUARO_SM61_TABLE`) is the experimental pre-Turing build (`-DSTRATA_EXPERIMENTAL_SM60=ON`, CUDA 12.x) and is
+described in `docs/DIVERGENCE.md` items 14 and 4.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_SM61_DEFAULTS` | on (its table is empty) | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `STRATA_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. Nothing is measured on a P40 yet, so the table is empty and this changes nothing either way; `tools/card_tests/p40_sweep.sh` fills it and the start-up line names what was set |
+| `SAGUARO_ATTN_V3` | Turing with `SAGUARO_SM75_PERF=1` | `1`: the INT8 decode attention on the reduced-shuffle kernel (`attn_chunk_q8_v3_kernel`), on any CUDA card including the pre-sm_75 ones, where it replaces PR #540's `attn_chunk_kernel_pre75`; `0` keeps the default kernel. The kernel is pure SIMT FP32 with the same operands in the same order, so the tokens are the same and the engine says `saguaro attn-v3:` when it took effect |
+| `SAGUARO_ARGMAX_ROWS_SM61` | off | a sm_6x card takes sm_8x's greedy row argmax in `sample_tokens` too (the pick over several blocks of one row, bitwise the one-block kernel's; the twin of `SAGUARO_ARGMAX_ROWS_SM70`, which does this for `major == 7`, and honoured for `major == 6` as that one is for `major == 7`). The token picked is the same, and the engine says `saguaro argmax-rows-sm61:` when it took effect |
+| `SAGUARO_SM61_Q8ROWS1` | off | sm_6x takes sm_86's dense Q8_0 GEMV rule of one row per block at `n_out >= 2048` (the twin of `SAGUARO_SM75_Q8ROWS1`; each row keeps its own partials and reduction, so every output is the same bits). It overlaps `SAGUARO_Q8_SM60=1`, which the setup writes for all-sm_6x PCs and which runs the packed Pascal kernel instead of these kernels: with the packed kernel on, this switch only covers the shapes it declines, so bench the two together. The engine says `saguaro q8rows1 sm61:` when it took effect |
 
 **Engine arguments.** in the config's `"args"`; the setup writes what fits this PC and a setup again keeps what the
 config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch` from `"parallel"`, `--layer-split` from

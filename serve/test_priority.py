@@ -3,11 +3,16 @@ priority, the plain order for equals), a lower-priority answer or prompt read gi
 higher-priority request and continuing from exactly where it was, the request's fields (the body's "priority",
 the X-Saguaro-Priority header, the config's default, a bad value a 400) and the /metrics fields - against
 scripted engines that continue an answer or a half-read prompt from wherever the prompt says it got to, as the
-real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620; a
-batch slot drops a cancelled read, so a batch read is never cut) - and GLM pauses by its PAUSE. saguaro-hy4 keeps a
-stopped read solo too and says so, and pauses by its PAUSE as well (hy4_main.cpp:1119-1122, :1133-1141; its READY
-says `stop pause keepread`, G5 closing the audit's Hy4 "PAUSE wire" gap: the answer or read stops at its next step
-with the state kept, the same keep its STOP always gave; P124i: the driver reports keeps_stopped_read for its INFO
+real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620) and,
+under --batch, by ONE mechanism per leg: an old-school admission's read pauses between two LAYERS of its chunk and
+is kept with the conversation, rows included (P125j/P125m, the INFO batch word layer_pause=1 -> pauses_batch_read),
+and a slot-admit machine's read keeps its part in its slot (G10, audit A1 "QFN: S": "a read that failed keeps none"
+is gone, BRA 0 cancel carries kept=<n>, the INFO word slot_keepread=1 -> keeps_stopped_batch_read); a batch engine
+saying neither word drops a stopped read, so its batch reads are never cut - and GLM pauses by its PAUSE.
+saguaro-hy4 keeps a stopped read solo too and says so, and pauses by its PAUSE as well (hy4_main.cpp:1119-1122,
+:1133-1141; its READY says `stop pause keepread`, G5 closing the audit's Hy4 "PAUSE wire" gap: the answer or read
+stops at its next step with the state kept, the same keep its STOP always gave; P124i: the driver reports
+keeps_stopped_read for its INFO
 engine_kind=hy4, and a LOW read steps aside for a waiting NORMAL one as well; saguaro-mm3 the same by its INFO line,
 P124j - and from P124u any line engine can claim it itself: READY carrying `keepread`, what saguaro-ds4 says when it
 keeps a stopped read live, keeps the read at the point it stored); P125l gives it to saguaro-ik2 SOLO by its INFO engine_kind=ik2 line - its
@@ -54,9 +59,11 @@ LONG = "".join(random.Random(600).choices(string.ascii_letters, k=400))     # (n
 SHORT = "s" * 20
 
 
-def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None):
-    """Run one request (at `prio`, normal when None) and collect its text; stop_after: the client going away."""
-    ids, thinking, max_new = svc.prepare([{"role": "user", "content": user}], None,
+def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None,
+        msgs=None):
+    """Run one request (at `prio`, normal when None) and collect its text; stop_after: the client going away;
+    msgs: the whole turn's message list (a conversation's next turn), the user alone being its first."""
+    ids, thinking, max_new = svc.prepare(msgs or [{"role": "user", "content": user}], None,
                                          {"enable_thinking": False}, max_new)
     sampling = {} if prio is None else {"_priority": prio}
     text, n = "", 0
@@ -93,8 +100,8 @@ class ReadEngine(ResumingEngine):
     """The prompt is read first, in chunks: one None heartbeat (a PP line) per chunk, with this request's read
     progress in `_tls.own_pp` like the drivers report it.  A consumer that goes away mid-read leaves the engine
     holding what it read: the conversation stays live at that token and the next call reads on from there - QFN's
-    stopped-read behaviour (#1620, the SOLO path: a batch slot drops a cancelled read - "a read that failed keeps
-    none" - so the server must not cut one, see the batch test below).  Chunks are counted per base: a read that
+    stopped-read behaviour (#1620; since G10 a batch slot keeps its part too - BRA 0 cancel kept=<n> - but only
+    engines saying so are cut, see the batch tests below).  Chunks are counted per base: a read that
     CONTINUED, not one re-read from 0, finishes its base in exactly CHUNKS of them."""
     keeps_stopped_read = True
     CHUNKS = 6
@@ -315,8 +322,8 @@ class QfnBatchRead(ReadEngine):
     cancel and names the layer (paused_layer/paused_chunk/paused_at), the paused chunk counts as read (the keep:
     live = lp_pos + lp_tokens, its lower layers read it), and the next call of the same prompt goes on at the end
     of that chunk (the rows resume INSIDE it - invisible to the driver, which sees only the reuse figure). The
-    driver's fact from the engine's INFO batch line (`layer_pause=1`, generate.cpp: the server may cut batch
-    reads only with it): pauses_batch_read."""
+    driver's fact from the engine's INFO batch line (`layer_pause=1`, generate.cpp: the server may cut such a
+    batch read only with it, or with G10's slot_keepread=1 on the slot-admit leg): pauses_batch_read."""
     batch = 1
     multi = 0
     can_pause = False
@@ -1173,20 +1180,46 @@ class ReadsPreempt(Env):
         self.assertNotIn("prompt read paused", log)
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
-    def test_a_batch_read_runs_to_its_end_even_for_a_high_request(self):
+    def test_a_batch_read_is_cut_and_continues_from_where_it_kept(self):
+        # G10 (audit A1 "QFN: S"): "a read that failed keeps none" is gone - a batch read a BSTOP stops keeps
+        # its part in its slot (BRA 0 cancel kept=<n>, keep_stopped_read in generate.cpp), the driver books the
+        # slot with it and the same prompt's next BGEN continues the read there - so the read preemption now
+        # cuts a QFN batch read as well (keeps_stopped_batch_read, from the engine's INFO slot_keepread=1)
         engine = ReadEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
-        engine.batch = 4                                # the batch engine: its slots DROP a stopped read
-        out, log = self.race_read(engine)               # (BRA 0 cancel keeps none of it) - so it is not cut,
-        self.assertEqual(out["long one"][0], LONG)      #  it runs to its end and the high one goes after
+        engine.batch = 4                                # the batch engine, G10: its slots KEEP a stopped read
+        engine.keeps_stopped_batch_read = True
+        out, log = self.race_read(engine)
         self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)   # every prompt chunk read
+        #                                                    # exactly once: the kept part was not read again
+        long_calls = [c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]
+        self.assertEqual(len(long_calls), 2)
+        self.assertEqual(long_calls[1][0], long_calls[0][0])          # the same prompt: nothing written yet
+        self.assertIn("priority: a low prompt read paused", log)
+        self.assertIn("prompt tokens for a high-priority request", log)
+        self.assertIn("priority: the low prompt read continued", log)     # ... with the engine's reused figure
+
+    def test_a_batch_read_on_an_engine_without_the_word_runs_to_its_end(self):
+        engine = ReadEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        engine.batch = 4                                # a batch engine BEFORE G10 (no slot_keepread=1): its
+        out, log = self.race_read(engine)               #  slots still drop a stopped read (BRA 0 keeps none) -
+        self.assertEqual(out["long one"][0], LONG)      #  so it is not cut, it runs to its end and the high
+        self.assertEqual(out["short one"][0], SHORT)    #  one goes after
         self.assertNotIn("prompt read paused", log)
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
     def test_the_qfn_engine_reports_where_the_property_comes_from(self):
         from serve.server import _qfn_engine_class     # the property: SOLO, a stopped request keeps its
         cls = _qfn_engine_class()                      # conversation live at the token it reached - generate.cpp
-        self.assertTrue(cls.keeps_stopped_read)        # #1620 (the GEN path) - a batch slot drops a cancelled
-        self.assertFalse(cls.can_pause)                # read, so only a solo read may be cut by a STOP
+        self.assertTrue(cls.keeps_stopped_read)        # #1620 (the GEN path) - and since G10 so does a BATCH
+        self.assertFalse(cls.can_pause)                # slot's read ("BRA 0 cancel kept=<n>").  The batch half
+        self.assertIsInstance(cls.__dict__["keeps_stopped_batch_read"], property)   # of the cut is gated on the
+        eng = cls.__new__(cls)                         # engine's INFO slot_keepread=1, so an engine that would
+        self.assertFalse(eng.keeps_stopped_batch_read)   # still drop a stopped batch read is never cut; with
+        eng.slot_keepread = True                         # the word (this build) its batch reads may be cut
+        self.assertTrue(eng.keeps_stopped_batch_read)
 
 
 # a saguaro-ds4-shaped fake LINE engine for the quiet-reader race (P124z, the card's rc2 shape): a long
@@ -1435,11 +1468,12 @@ class TheReadKeepDriver(Env):
             eng.close()
 
     def test_the_three_engines_print_the_word_the_driver_reads(self):
-        # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 says keepread on both
-        # READY shapes, saguaro-hy4 says keepread on its one, and saguaro-ik2 says it on the SOLO line only, where its
-        # keep stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP).  Both saguaro-hy4 (G5) and saguaro-ik2
-        # (G9) say `pause` too: their serve loops take PAUSE / PAUSE keep as GLM's does, so the read preemption cuts
-        # them with PAUSE; ik2's --parallel line says no keepread, since a plain STOP there still slot_resets a reader
+        # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
+        # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line only, where its keep
+        # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) - G9 gives that engine PAUSE, so both its
+        # lines say `pause` as GLM's does; the --parallel one says no keepread, since a plain STOP there still
+        # slot_resets a stopped reader (the read's keep there arms on PAUSE alone, the cut the pause word gives it).
+        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does
         mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
         self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
         self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
@@ -2133,6 +2167,243 @@ class RequestFields(Env):
         with urllib.request.urlopen(self.base + "/metrics", timeout=15) as r:
             m = json.loads(r.read())
         self.assertEqual(m["requests"][0]["priority"], "low")   # the finished request's row says it too
+
+
+class ConversationPriority(Env):
+    """(task f1, ADDENDUM 4) the conversation's OWN queue priority, set from the Monitor: it beats what the
+    conversation's requests ask for (body, header, config default), an answer running now takes it at its next
+    pause point - the step-aside machinery decides at the conversation's level from the next tick on, and the
+    request's FIFO grant moves to it there - and it lives on the conversation's row, gone when the row leaves
+    the cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.tok = ByteTokenizer()
+        self.engine = ResumingEngine(self.tok, {"long": LONG, "short": SHORT})
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def long_calls(self):
+        base = self.engine.bases[0]
+        return [c for c in self.engine.calls if c[0][:len(base)] == base]
+
+    def test_the_conversation_level_beats_what_the_request_asked_for(self):
+        # parallel 2: an answer whose own request says HIGH (it would never give its place up), whose
+        # CONVERSATION is set LOW from the Monitor while it runs: on its next token's tick it steps aside for
+        # the running normal one beside it (a free place is no shield for a low answer) and continues intact.
+        self.svc.fifo.set_capacity(2)
+        out, log = {}, io.StringIO()
+        a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_HIGH))
+        a.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        cid = self.svc.latest_request.conv.id
+        time.sleep(0.05)                                # the answer is past its first tokens
+        self.svc.set_conv_priority(cid, "low")          # the control, mid-answer
+        b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_NORMAL))
+        with contextlib.redirect_stdout(log):
+            # (started inside the capture: the answer's step-aside line is this request's doing, and on a
+            #  loaded machine its tick can beat a redirect opened AFTER b.start() - the line was lost there)
+            b.start()
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["long one"][0], LONG)      # nothing lost or repeated at the seam
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])
+        self.assertGreaterEqual(len(self.long_calls()), 2)          # cut, although its request said high
+        text = log.getvalue()
+        self.assertIn("[saguaro] priority: a low answer paused at", text)    # it decided at the CONVERSATION's
+        self.assertIn("for a normal-priority request", text)                #  level, not its request's
+        self.assertIn("[saguaro] priority: the low answer continues", text)
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo.waiting(), 0)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def test_the_running_answer_stops_stepping_aside_when_the_conversation_goes_high(self):
+        # the other way: a LOW answer that WOULD give its place up for the normal request behind it (capacity
+        # 1), but its conversation is set HIGH mid-answer: from the next tick its decisions run at high - a
+        # high one never steps aside - so it is never cut, and gives its place back at the level its grant
+        # moved to (the (level, thread) pairs stay true: nothing leaks).
+        out, log = {}, io.StringIO()
+        a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW))
+        a.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        cid = self.svc.latest_request.conv.id
+        time.sleep(0.05)
+        self.svc.set_conv_priority(cid, "high")
+        b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_NORMAL))
+        b.start()
+        with contextlib.redirect_stdout(log):
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertEqual(len(self.long_calls()), 1)     # never cut: it ran through at the conversation's level
+        self.assertNotIn("priority:", log.getvalue())   # no pause, no resume: nothing to say
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])       # (released at the moved level, found and popped)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def test_every_turn_of_the_row_takes_the_level_not_just_its_newest(self):
+        # (round-1 finding 3) a row can carry two turns at once: the newer request moved c.stat to itself
+        # (_conv_open) while the older one is still queued, and every turn decides at its OWN stat.prio.
+        # The set moves them all: the older queued turn's decisions run at the conversation's level from
+        # its first tick - only its FIFO claim waits for its own pause point (fifo_prio untouched here).
+        self.svc.engine = MockEngine(self.tok, [SHORT])
+        ask(self.svc, "one row", 64, {})                  # turn 1 ends: the row parks holding its prompt
+        cid = self.svc.latest_request.conv.id
+        blk = "".join(random.Random(77).choices(string.ascii_lowercase, k=80))     # (no loop)
+        self.svc.engine = MockEngine(self.tok, [blk, LONG], tok_s=60)   # slow: the two turns stay queued
+        out, log = {}, io.StringIO()
+        blocker = threading.Thread(target=ask, args=(self.svc, "other chat", 4096, out, PRIORITY_NORMAL))
+        blocker.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)                             # the engine is taken: the row's turns will queue
+        msgs = [{"role": "user", "content": "one row"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "and on"}]
+        a = threading.Thread(target=ask, args=(self.svc, "and on", 4096, out, PRIORITY_NORMAL),
+                             kwargs={"msgs": msgs})
+        a.start()
+        while not self._row_turns(cid):                   # the older turn waits ...
+            time.sleep(0.001)
+        b = threading.Thread(target=ask,
+                             args=(self.svc, "then more", 4096, out, PRIORITY_NORMAL),
+                             kwargs={"msgs": msgs + [{"role": "assistant", "content": "ok"},
+                                                     {"role": "user", "content": "then more"}]})
+        b.start()
+        queued, deadline = [], time.monotonic() + 10
+        while len(queued) < 2 and time.monotonic() < deadline:      # ... and so waits the newer one
+            queued = self._row_turns(cid)
+            time.sleep(0.001)
+        self.assertEqual(len(queued), 2)
+        _older, newer = sorted(queued, key=lambda s: s.prompt_tokens)     # (turns join one row by prefix)
+        with self.svc.status_lock:
+            self.assertIs(self.svc.convs[str(cid)].stat, newer)     # the shape of the finding: the older
+        #  queued turn is no one's c.stat - and only c.stat used to be told about the set
+        self.assertEqual({s.prio for s in queued}, {PRIORITY_NORMAL})
+        self.svc.set_conv_priority(cid, "high")           # the control, with both turns still queued
+        self.assertEqual([(s.prio, s.priority) for s in queued],
+                         [(PRIORITY_HIGH, "high")] * 2)   # every turn of the row takes it now
+        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_NORMAL})   # its claim's level: not from here
+        with contextlib.redirect_stdout(log):
+            blocker.join(30)
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["and on"][0], LONG)          # (the mock answers each turn with LONG)
+        self.assertEqual(out["then more"][0], LONG)
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])         # (the pairs balanced through the tick-top move)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def _row_turns(self, cid):
+        """The row's turns that are in the FIFO for their first turn, right now."""
+        with self.svc.status_lock:
+            return [s for s in self.svc.waiting if s.conv is not None and s.conv.id == cid]
+
+    def test_the_level_lives_on_the_row_and_expires_with_the_cache(self):
+        self.svc.engine = MockEngine(self.tok, [SHORT])         # the turn runs and ends: the row parks idle
+        ask(self.svc, "keep this one", 64, {})
+        cid = self.svc.latest_request.conv.id
+        self.assertEqual(self.svc.set_conv_priority(cid, "high"),
+                         {"id": cid, "priority": "high", "priority_set": True})
+        with self.svc.status_lock:
+            rows = self.svc._convs_list(time.time())            # (status_lock held, as _convs_list asks)
+        self.assertEqual([(r["priority"], r["priority_set"]) for r in rows], [("high", True)])
+        self.assertRaisesRegex(ValueError, 'priority: "high"',      # the same 400 wording a request's field gets
+                               lambda: self.svc.set_conv_priority(cid, "urgent"))
+        self.svc.conv_idle_s = -1                               # the parked row leaves the cache ...
+        with self.svc.status_lock:
+            self.assertEqual(self.svc._convs_list(time.time()), [])   # ... and the override went with it
+        self.assertIsNone(self.svc.set_conv_priority(cid, "high"))    # 404 now: no such row to set
+
+
+class ConversationPriorityApi(Env):
+    """The Monitor's control over HTTP (task f1): POST /api/conversations/<id>/priority, the Conversations
+    rows' "priority" / "priority_set" fields, and the 400 / 404 / 401 the plan asks for."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, ["hello there"])
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+
+    def post(self, path, body, headers=None):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def metrics(self):
+        with urllib.request.urlopen(self.base + "/metrics", timeout=15) as r:
+            return json.loads(r.read())
+
+    def test_the_control_sets_the_row_and_the_row_expires(self):
+        answer = "".join(random.Random(11).choices(string.ascii_lowercase, k=60))     # (no loop)
+        self.svc.engine = MockEngine(self.tok, [answer], tok_s=25)                    # slow: it stays running
+        was = self.svc.conv_idle_s
+        try:
+            a = threading.Thread(target=self.post,
+                                 args=("/v1/chat/completions",
+                                       {"model": "m", "messages": [{"role": "user", "content": "a slow one"}],
+                                        "stream": False}))
+            a.start()
+            time.sleep(0.5)
+            rows = [c for c in self.metrics()["live"]["conversations"] if "turn" in c]
+            self.assertEqual(len(rows), 1)
+            cid = rows[0]["id"]
+            self.assertEqual(rows[0]["priority"], "normal")     # its running turn: the request's own level
+            self.assertFalse(rows[0]["priority_set"])           # nothing set here: no dot
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"})
+            self.assertEqual(s, 200, b[:200])
+            self.assertEqual(json.loads(b), {"id": cid, "priority": "high", "priority_set": True})
+            rows = [c for c in self.metrics()["live"]["conversations"] if "turn" in c]
+            self.assertEqual(rows[0]["priority"], "high")       # the row runs at the conversation's level now
+            self.assertTrue(rows[0]["priority_set"])            # ... and says it was set here: the dot
+            a.join(30)
+            row = next(r for r in self.metrics()["live"]["conversations"] if r["id"] == cid)
+            self.assertEqual((row["state"], row["priority"], row["priority_set"]),
+                             ("idle", "high", True))            # parked: the level sticks while it is in the
+            self.svc.conv_idle_s = -1                           #  cache ... and leaves the cache here,
+            self.assertNotIn(cid, [r["id"] for r in self.metrics()["live"]["conversations"]])
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "normal"})
+            self.assertEqual(s, 404)                            # with it: the row is no longer there to set
+        finally:
+            self.svc.conv_idle_s = was
+            self.svc.engine = self.engine
+
+    def test_the_api_refuses_a_bad_level_and_an_unknown_id(self):
+        s, b = self.post("/api/conversations/424242/priority", {"priority": "urgent"})
+        self.assertEqual(s, 400)                # the level is checked first: the same 400 a request's field
+        self.assertIn('priority: "high", "normal" or "low"',    #  gets, whatever the id (nothing half-set)
+                      json.loads(b)["error"]["message"])
+        s, b = self.post("/api/conversations/424242/priority", {})
+        self.assertEqual(s, 400)                # a missing field: the same wording
+        s, b = self.post("/api/conversations/424242/priority", {"priority": "high"})
+        self.assertEqual(s, 404)                # a row the Monitor does not show
+        self.assertIn("424242", json.loads(b)["error"]["message"])
+
+    def test_the_endpoint_is_behind_the_api_key(self):
+        # "API key required" as every other POST here reads it: refused before the route when the server has
+        # a key and none came; no key configured, no gate (the Monitor posts with the key from its Settings)
+        self.svc.api_key = "sekret"
+        try:
+            s, b = self.post("/api/conversations/424242/priority", {"priority": "high"})
+            self.assertEqual(s, 401)
+            self.assertEqual(json.loads(b)["error"]["type"], "authentication_error")
+            s, b = self.post("/api/conversations/424242/priority", {"priority": "high"},
+                             {"Authorization": "Bearer sekret"})
+            self.assertEqual(s, 404)            # with the key: the normal answer (404: no such row)
+        finally:
+            self.svc.api_key = ""
 
 
 if __name__ == "__main__":

@@ -107,6 +107,62 @@ static void check_score_rows() {
     }
 }
 
+// The static state's DSA pool cache (the pooled indexer keys): the side arena starts at one price grid of pools,
+// growth doubles toward max_pools, and no conversation of any length is left short of rows - the shape the decode's
+// score rows already have, extended to the cache --max-context used to size (card batch 8: those rows at 1M cost
+// the expert pool the prompt tail, and the chunk with it).
+static void check_pool_rows() {
+    using namespace maya::core::glmfast;
+    assert(kPoolCachePositions == 32768);   // the ceiling up to which every layout is the old one
+    assert(kPrefillPricePositions == 32768);
+    // GLM-5.3-Flash geometry: kpool 4 -> 8192 pools
+    assert(glm_pool_rows_start(262144, 4) == 8192);   // 1048576 ctx: 4 MB a layer, not the 134 MB of the ceiling
+    assert(glm_pool_rows_start(8192, 4) == 8192);     // 32768 ctx: the whole context == the start
+    assert(glm_pool_rows_start(1000, 4) == 1000);     // a shorter context: its own max_pools, never more
+    assert(glm_pool_rows_start(0, 4) == 0);
+    assert(glm_pool_rows_start(9000, 1) == 9000 && glm_pool_rows_start(20000, 2) == 16384);
+    assert(glm_pool_rows_grow(8192, 8192, 262144) == 8192);   // a step that still fits: no growth
+    assert(glm_pool_rows_grow(8192, 8193, 262144) == 16384);  // the start passes: double
+    assert(glm_pool_rows_grow(8192, 40000, 262144) == 40000); // a slot read far ahead: jump to its need
+    assert(glm_pool_rows_grow(200000, 262144, 262144) == 262144);   // capped at the context's max_pools
+    // doubling from the start reaches any context, never short, never past max_pools
+    for (const int64_t mp : {8192LL, 65536LL, 262144LL}) {
+        int64_t cap = glm_pool_rows_start(mp, 4);
+        for (int64_t pools = 1; pools <= mp; pools += mp / 8 + 1) {
+            const int64_t next = glm_pool_rows_grow(cap, pools, mp);
+            assert(next >= std::max(pools, cap) && next <= mp);
+            cap = next;
+        }
+        assert(cap >= mp);
+    }
+}
+
+// SAGUARO_GLM_ELASTIC's words (src/core/glm_model.cu's two gates): an explicit off turns it off, every other
+// value - "on" included - keeps it on, and only the off-reading is what an explicit request on HIP looks like.
+// (atoi's reading made "=on" mean off - the review's Low 2: the user enabling the feature got the static state.)
+static void check_elastic_words() {
+    using namespace maya::core::glmfast;
+    assert(!glm_env_explicit_on(nullptr));           // HIP: unset asks for nothing
+    assert(!glm_env_explicit_on("0"));
+    assert(!glm_env_explicit_on("00"));
+    assert(!glm_env_explicit_on("0.5"));             // any leading zero reads as off, as atoi's did
+    assert(!glm_env_explicit_on(""));
+    assert(!glm_env_explicit_on("false"));
+    assert(!glm_env_explicit_on("OFF"));
+    assert(!glm_env_explicit_on("No"));
+    assert(glm_env_explicit_on("1"));
+    assert(glm_env_explicit_on("on"));               // the fixed reading: =on means ON
+    assert(glm_env_explicit_on("Yes"));
+    assert(glm_env_explicit_on("true"));
+    assert(glm_env_default_on(nullptr));             // CUDA: the flipped default - unset means ON
+    assert(glm_env_default_on("on"));
+    assert(glm_env_default_on("1"));
+    assert(!glm_env_default_on("0"));
+    assert(!glm_env_default_on("off"));
+    assert(!glm_env_default_on("false"));
+    assert(!glm_env_default_on(""));
+}
+
 // P125w: how deep the prompt path may lend the pool's tail (glmfast::lend_keep_floor, src/core/glm_memory.hpp)
 static void check_lend_keep_floor() {
     using maya::core::glmfast::lend_keep_floor;
@@ -150,6 +206,8 @@ static void check_prompt_lend_keep() {
 int main() {
     check_ram_plan();
     check_score_rows();
+    check_pool_rows();
+    check_elastic_words();
     check_lend_keep_floor();
     check_prompt_lend_keep();
     using maya::core::glmfast::expert_pool_budget;

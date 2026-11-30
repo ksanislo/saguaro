@@ -6,6 +6,7 @@ const root=process.argv[2] || fileURLToPath(new URL('..',import.meta.url)), out=
 globalThis.document={addEventListener:()=>{},hidden:false};
 globalThis.matchMedia=()=>({matches:false,addEventListener:()=>{}});
 globalThis.localStorage={getItem:()=>null,setItem:()=>{}};
+globalThis.navigator={platform:"",userAgent:"node"};
 const {S}=await import(pathToFileURL(root+'/serve/web/state.js'));
 const {MonitorPage}=await import(pathToFileURL(root+'/serve/web/monitor.js'));
 function find(v,name) {
@@ -31,17 +32,20 @@ for(const mode of ['helper','failed','plain']) {
  S.metrics={engine:{engine_kind:'ds4',cpu_experts:16000},tiers:{now:n}};
  const [tier]=find(MonitorPage(),'Tiers');assert(tier);
  const html=render(tier);outputs[mode]=html;
- assert(html.includes('flex-grow:8000') && html.includes('flex-grow:16000') && html.includes('flex-grow:0'));
- assert(!html.includes('flex-grow:9200')); // Helper copies must not be added to primary residency.
-
- assert(html.includes(mode==='plain'?'Where the experts live':'Primary cache and RAM backing'));
+ assert(html.includes('e-vram" style="width:33.333333333333336%') && html.includes('e-ram" style="width:66.66666666666667%')
+     && html.includes('e-ssd" style="width:0%'));                      // the one bar, widths as per-cent
+ assert(!html.includes('38.333333333333336%'));                        // Helper copies must not be added to primary residency.
+ assert(html.includes('24,000 routed · live') && html.includes('33.3%<span class="u">in VRAM</span>'));
+ assert(html.includes(mode==='plain'?'>Experts<':'Primary cache and RAM backing'));
  if(mode==='plain')assert(!html.includes('Helper GPU:'));
  else {
   assert(html.includes('Primary VRAM'));
   assert(html.includes('CPU backing remains available for fallback'));
   assert(html.includes(mode==='failed'?'Helper unavailable':'1,200 profiled cached experts'));
-  assert.equal(html.includes('the helper handles some'), mode==='helper');
  }
+ assert(!html.includes('the helper handles some'));                    // the advice left the card (change 7)…
+ const [ban]=find(MonitorPage(),'Banners');
+ assert(render(ban).includes(mode==='helper'?'the helper handles some':'Most experts run on the CPU')); // …and lands on a Banner
 }
 if(out)writeFileSync(out,JSON.stringify(outputs,null,2)+'\n');
 console.log('PASS: actual Preact tier output, helper/failed/plain states; counts unchanged.');

@@ -99,7 +99,7 @@ Biggest first.
 13. **Several conversations at once with elastic contexts, reads beside a decode, and checkpoints across chats.**
     Where: `Glm5Model::seq_alloc_arenas` (`src/core/glm_multi.cu`), the elastic budget in `src/program/generate.cpp`,
     `prefill_begin()` in `src/core/glm_prefill.cu`. Switch and default: `--parallel N` sets
-    `SAGUARO_GLM_SEQS` (+ `SAGUARO_GLM_SEQ_CTX`), `SAGUARO_GLM_ELASTIC=1`,
+    `SAGUARO_GLM_SEQS` (+ `SAGUARO_GLM_SEQ_CTX`), `SAGUARO_GLM_ELASTIC` (Saguaro 1.2.5: on by default, `0` off),
     `SAGUARO_GLM_PREFILL_BESIDE=1024`, `SAGUARO_GLM_MULTI_CKPTS=1`; elastic and beside are off under
     `--kv-streaming` (ref/live-stack-notes.md:73-84). Gain: 8 conversations of up to 262K on four T4s, a prompt read
     beside running chats; the A/B numbers are in the upstream-intake ledgers, not measured as one change here.
@@ -377,7 +377,19 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
    Switch and default: `HY4_HOT_SEED` names the file; without one for this PC the engine learns its own.
    Taken from upstream (1823471fb engine part, the seed files via up75-setup,
    ref/reports/REPORT-upstream-v1.1.75.md:81-82) - kept here because it is a per-PC file we ship. Exact.
-6. **Not on AMD, not on Pascal, and one gap the Monitor shows.** `saguaro.py:772` keeps Hy4 out of the AMD picker
+7. **Elastic K/V: host and VRAM rows grow with what a conversation writes (G3).** Host: the KV-streaming rows live
+   in a granule arena per indexed layer (`kv_host_rows()` / `kv_host_grow()` / `kv_host_give_back()` in
+   `src/hy4/hy4_model.cu`, `include/maya/core/granule_arena.hpp` - GLM's P125g arena), a granule registered when a
+   conversation's rows first land in it; the step is QFN's host-growth rule (`src/hy4/hy4_elastic.hpp`,
+   `HY4_KV_HOST_STEP` cells). VRAM: the off-streaming branch of `caches()` reserves each indexed layer's
+   whole-context rows as a CUDA VMM range and maps a doubling region under it as the conversation reaches those
+   positions (`kv_reserve_rows()` / `kv_grow_rows()`; the reservation stays charged to the plan, so the layout, the
+   VRAM lines and the room report do not move). Switch and default: both on (`=0` pins / allocates the whole
+   context as before; a device that cannot register granules or has no virtual memory management falls back by
+   itself). `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
+   `tools/mem_vs_ctx.py <config> --contexts 32768,131072`). Exact - the same rows and the same kernels; only where
+   and when the memory is pinned and mapped moves.
+8. **Not on AMD, not on Pascal, and one gap the Monitor shows.** `saguaro.py:772` keeps Hy4 out of the AMD picker
    ("its engine has not run on an AMD GPU yet"); it compiles for gfx1201 and would need the same card check DS4 and
    MM3 got, plus the two memory traps MiniMax hit (ref/reports/REPORT-amd-ds4-mm3.md:196-210). On Pascal it needs a
    `__nanosleep` guard and WMMA guards in `src/hy4/ds4/ds4_iq.cu` before it builds at all, and the model is 117 GB on
@@ -533,6 +545,11 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     Gain: reads +4.9 % (10.5K) / +1.9 % (33.9K) with DENSE_F32 on a P40 (ref/reports/REPORT-p40-batch.md:45-46).
     Bit-exact: `gemm_f32_parity` 5,201 sizes all bitwise against that cuBLAS 12.0
     (ref/reports/REPORT-p40-batch.md:34) - re-run it if CUDA changes.
+    The P40 (sm_61) has no defaults table of its own yet: `nv_default_env()` has the empty `mj == 6 && mn == 1` entry
+    (its off switch `SAGUARO_SM61_DEFAULTS=0`) and `tools/card_tests/p40_sweep.sh` is the sweep that fills it; the
+    bit-exact Turing-side switches that work on Pascal got sm_61 twins behind their own opt-ins
+    (`SAGUARO_ATTN_V3` on cc 6.x, `SAGUARO_ARGMAX_ROWS_SM61`, `SAGUARO_SM61_Q8ROWS1` - see the Pascal rows of
+    `docs/SETTINGS.md`), all off by default until that sweep says otherwise.
  15. **Turbo: drop and skip, per request.** Why: the request-level Turbo (the chat's bolt, Settings > Turbo, live)
      is a GLM feature; the QFN engine applies both since its s1 skip. Where: `turbo_drop_apply`
      (`src/core/verify.cpp`) for drop; for skip the wire value is translated to the kernel bar once in
