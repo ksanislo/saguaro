@@ -46,6 +46,15 @@ struct Pinner {
     virtual void unpin(void* at, uint64_t bytes) = 0;
 };
 
+// The arena's gate, free of any driver so a CPU test can hold it (P125w, PLAN-p125w-glm-hip-lazy): the lazy arena is
+// open when the driver PROMISES a device may use registered memory at its host address (`promise` - the CUDA
+// CanUseHostPointerForRegisteredMem attribute) or when a probe on that device PROVED it anyway (`probe`).  The
+// promise alone is not the whole world: HIP reports the attribute unsupported while its flat VA keeps a registered
+// page's device address its host address, which the QFN engine proved on mortar's RX 9070 XT by registering a piece
+// and asking for its device address (engines/qfn/src/core/layer.cpp:695-712).  Neither: the caller has one eager
+// whole-cache pin left, the pre-P125w behavior.
+inline bool lazy_wanted(bool promise, bool probe) { return promise || probe; }
+
 // An address range of `total` bytes, divided into granules of `granule` bytes (the last one may be shorter).
 // Nothing exists until ensure() names a byte range; release() gives all of it back and re-ensure() takes it again.
 // Thread-safe: two paths of one engine pin for their positions while another gives an idle conversation's back.

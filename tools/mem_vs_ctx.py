@@ -63,7 +63,7 @@ HEALTH_S = 3600.0        # a real model on a cold box takes minutes to load; a f
 STOP_S = 180.0           # a graceful stop wraps the request in progress (SAGUARO_ENGINE_WRAP_S) and ends the engine
 SETTLE_S = 10.0          # read /proc this long after /health ok: a load that just finished still settles (warm-up)
 TOL_PCT, TOL_MIB = 0.02, 256.0          # the rule: every figure within max(2%, 256 MiB) between the contexts
-BUDGET_MARKS = ("pinned ram", "resident", "KV")   # the engine's own lines that state a K/V or expert budget
+BUDGET_MARKS = ("pinned ram", "resident", "KV", "elastic")   # the engine's own lines that state a K/V or expert budget
 MEMINFO_KEYS = ("Mlocked", "Unevictable", "Shmem")  # host-wide: where pinned/unevictable/shared RAM shows up
 
 # the engines' expert-placement lines, grepped from their start-up prints (P124t):
@@ -76,7 +76,11 @@ MEMINFO_KEYS = ("Mlocked", "Unevictable", "Shmem")  # host-wide: where pinned/un
 #   Inkling  "resident: every expert in VRAM (N copied in ...)" / "offload: N of M experts in VRAM" (ik2_main.cu)
 #   MM3      "saguaro mm3: loaded in ..., N of M experts in VRAM, X GB pinned pool" (mm3_main.cpp)
 #   Hy4      "INFO CPU lane: N of M routed experts in VRAM (..%)" (hy4_model.cu)
+#   Hy4      "the rows' pin grows with use, 0 MiB of pinned RAM at start, up to X GB" - G3's elastic host rows
+#            (the ceiling is the declared pin, as GLM's; the eager whole-context line states none, as it always did)
 #   DS4      "... experts X GB (N of M in VRAM), caches ..." / "N routed experts on the CPU lane (X GB ...)" (ds4_model.cu)
+#   DS4      "their whole contexts X GB -> a shared pool of Y MB" - the elastic KV's pool, made at load and backed as
+#            the conversations write (PLAN-ds4-elastic): the KV pool (MB) figure, which must NOT move with --max-context
 EXPERT_VRAM_RES = (                          # counts: summed over the matches (DS4 prints one line a card)
     re.compile(r"(\d[\d,]*) of \d[\d,]* (?:routed )?experts in VRAM"),
     re.compile(r"every expert in VRAM \((\d[\d,]*) copied"),
@@ -97,9 +101,15 @@ PINNED_DECLARED_RES = (re.compile(r"([\d.]+) Gi?B of pinned RAM"),
                        # 0 for a fresh arena, which no Gi?B pattern sees) and the ceiling after "up to" - that is
                        # the declared pin, what the pre-P125g line gave as one cudaHostAlloc's size.  The eager
                        # fallback's whole-cache figure sits before "of pinned RAM" and matches the pattern above.
-                       re.compile(r"pinned latent cache grows with use: .*up to ([\d.]+) GB"))
+                       # (G3: saguaro-hy4's streamed rows say the same lazy phrase as GLM's cache - match the phrase)
+                       re.compile(r"grows with use: .*up to ([\d.]+) GB"))
+# DS4 (PLAN-ds4-elastic): the elastic KV reports the pool the conversations back themselves out of ("their whole
+# contexts X GB -> a shared pool of Y MB", DS4_ELASTIC_BUDGET_MB a card).  The pool is the ceiling-independent part
+# of the caches: equal between the contexts is the rule, a pool that grew with --max-context is the old bug.
+KV_POOL_RES = re.compile(r"a shared pool of ([\d.]+) MB")
 PLACEMENT_FIGURES = (("experts_vram", "experts in VRAM"), ("experts_ram_gib", "experts in RAM"),
-                     ("expert_pool_gb", "expert pool (GB)"), ("pinned_declared_gib", "pinned RAM declared (GB)"))
+                     ("expert_pool_gb", "expert pool (GB)"), ("pinned_declared_gib", "pinned RAM declared (GB)"),
+                     ("kv_pool_mb", "KV pool (MB)"))
 
 ROCM_USED = re.compile(r"GPU\[(\d+)\]\s*:\s*VRAM Total Used Memory \(B\):\s*(\d+)")
 
@@ -328,7 +338,8 @@ def parse_placement(text: str) -> dict:
     both state it."""
     def nums(pats):
         return [float(m.group(1).replace(",", "")) for p in pats for m in p.finditer(text)]
-    out = {"experts_vram": None, "experts_ram_gib": None, "expert_pool_gb": None, "pinned_declared_gib": None}
+    out = {"experts_vram": None, "experts_ram_gib": None, "expert_pool_gb": None, "pinned_declared_gib": None,
+           "kv_pool_mb": None}
     vram = nums(EXPERT_VRAM_RES)
     if vram:
         out["experts_vram"] = sum(vram)
@@ -341,6 +352,9 @@ def parse_placement(text: str) -> dict:
     declared = nums(PINNED_DECLARED_RES)
     if declared:
         out["pinned_declared_gib"] = max(declared)
+    kv_pool = nums((KV_POOL_RES,))
+    if kv_pool:
+        out["kv_pool_mb"] = max(kv_pool)
     return out
 
 

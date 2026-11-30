@@ -417,7 +417,7 @@ def priority_idle_seconds() -> float:
     """SAGUARO_PRIORITY_IDLE_S (5): the idle rule (R122) - a low request starts, or resumes after a pause, only
     when nothing normal or high runs or waits AND none finished in the last this many seconds (0 = no grace):
     a person's follow-up a few seconds after an answer finds the model where they left it."""
-    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4: parks are fast now; 0 once a read can pause between layers)
+    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch read is cut only where its leg keeps it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read - the P125m layer pause on the old-school leg - or keeps_stopped_batch_read - G10's slot keep on the slot-admit leg; an engine saying neither word drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
 
 
 class FairLock:
@@ -1572,6 +1572,7 @@ class StrataEngine:
         except (OSError, ValueError):
             self.info["version"] = None
         head = []                        # its other lines before READY (saguaro-ik2's start lines)
+        keepread_said = False            # its READY carried the word `keepread` (below: the words are the truth)
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
                 print("[saguaro] " + line[5:].strip(), flush=True)
@@ -1594,9 +1595,18 @@ class StrataEngine:
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 # P124h: GLM keeps a cancelled prompt read (#573), so solo reads can pause too; maya-metal drops one, so it does not
                 self.keeps_stopped_read = self.can_pause and Path(exe).name.lower() != "maya-metal"
-                if self.info.get("engine_kind") == "mm3":   # P124j: MM3 keeps a cancelled read too (solo and multi), so a cut read resumes
+                # P124u + the parity audit's shared/server gap: `keepread` is the engine's OWN word for "a STOPped
+                # prompt read keeps what it read" - saguaro-ds4 said it first (P124k) and saguaro-mm3 (solo and
+                # --parallel), saguaro-ik2 (solo, where its keep stands) and saguaro-hy4 say it now, so the driver
+                # reads the words and not the exe's name.  The engine_kind rules (this one and the ik2 / hy4 ones after
+                # the loop) are the fallback for a binary built before the word: mm3 and hy4 have no switch for their
+                # keep, so it cannot contradict the word, and an ik2 whose keep is off (keep_n 0: SAGUARO_IK2_KEEP=0,
+                # KV-streaming, KV-Q4) prints no word and keeps what P125l's rule always gave it - unchanged results
+                # for today's engines either way, the words being what a new engine is read by.
+                keepread_said = "keepread" in f[2:]
+                if keepread_said:
                     self.keeps_stopped_read = True
-                if "keepread" in f[2:]:   # P124u: an engine that says it keeps a stopped prompt read (DS4's READY word, P124k) gets the flag by its word, not its name
+                elif self.info.get("engine_kind") == "mm3":   # P124j: an older MM3 keeps a cancelled read too (solo and multi), so a cut read resumes
                     self.keeps_stopped_read = True
                 break
         loading.set()
@@ -1638,13 +1648,16 @@ class StrataEngine:
             for k, v in ik2_log_facts("".join(head), self.max_context).items():
                 self.info.setdefault(k, v)                # (an engine that says it itself, INFO: its own figure)
             self._ik2_log(head)
-            if not self.multi:   # P125l: SOLO saguaro-ik2 honours a STOP only between a prompt's chunk passes
-                self.keeps_stopped_read = True   #  (ik2_main.cu:10815-10841) and keeps the conversation at its last
-                #  snapshot then (the last turn's end, or the last message's start - :10870-10892), so a cut read
-                #  continues from where the engine kept it; --parallel slot_resets a stopped READER - "nothing of its
-                #  prompt is kept" (:10494-10499) - so the multi one is not given it and its reads run to their end.
-        if self.info.get("engine_kind") == "hy4":
-            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1086, :1106-1110)
+            if not self.multi and not keepread_said:   # P125l's rule, now the fallback for an ik2 predating the word
+                self.keeps_stopped_read = True   #  (an ik2 that keeps it says so itself: solo READY ... stop keepread,
+                #  ik2_main.cu:10187-10188, printed only where the keep is real).  SOLO saguaro-ik2 honours a STOP only
+                #  between a prompt's chunk passes (the two checks at ik2_main.cu:10860-10863,10881-10884) and keeps
+                #  the read and its conversation at that boundary, snapshotting there (:10913-10930: the last turn's
+                #  end, or the last message's start), so a cut read continues from where the engine kept it;
+                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (:10516-10525) - so the
+                #  multi one is not given it and its reads run to their end.
+        if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:983 says both words)
+            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1119-1122, :1133-1141); its READY says `pause` too (G5, the audit's Hy4 gap), so can_pause comes from the word and the fair slices send PAUSE / PAUSE keep - the same keep, said as its own wire
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
@@ -3693,7 +3706,8 @@ class Service:
                 print("[saguaro] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                print(f"[saguaro] the engine had stopped (exit code {code}); starting it again "
+                words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
+                print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
@@ -4104,12 +4118,8 @@ class Service:
     def _save_port(self, n: int):
         """"port" in the run config, and --port in Saguaro's start scripts beside it that start this config (setup writes
         run-saguaro-<model>.sh / .bat with the port then chosen; a script would otherwise move it back)."""
+        self._save_run_config({"port": int(n)})
         p = Path(self.config_path)
-        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-        cfg["port"] = int(n)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        os.replace(tmp, p)
         for script in list(p.parent.glob("run-*.bat")) + list(p.parent.glob("run-*.sh")):
             try:
                 raw = script.read_bytes()                # (bytes: a .bat keeps its CR LF line ends)
@@ -4120,6 +4130,68 @@ class Service:
                     script.write_bytes(new)
             except OSError as e:
                 print(f"[saguaro] could not change the port in {script.name}: {e}", flush=True)
+
+    def _save_run_config(self, patch: dict):
+        """Keys into the run config, the way the Port setting saves it: read, update, write beside, replace."""
+        p = Path(self.config_path)
+        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        cfg.update(patch)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+
+    def network_info(self) -> dict:
+        """The dashboard's Network: the client networks the server answers (the config's "allow", what
+        Server.verify_request holds right now) and the low-priority idle grace (SAGUARO_PRIORITY_IDLE_S)."""
+        httpd = getattr(self, "http_server", None)
+        if httpd is not None:
+            allow = [str(n) for n in httpd.allow]
+        elif self.config_path:
+            try:
+                allow = [str(n) for n in parse_allow(json.loads(
+                    Path(self.config_path).read_text(encoding="utf-8-sig")).get("allow"))]
+            except (OSError, ValueError):
+                allow = []                       # (a config a hand left broken: nothing shown, the page can fix it)
+        else:
+            allow = []
+        return {"allow": allow, "idle_s": priority_idle_seconds(), "saved": bool(self.config_path)}
+
+    def set_allow(self, value) -> dict:
+        """The dashboard's Network allow list: the client networks the server answers, others closed before a byte
+        is read.  Saved into the run config like the Port, and - the server checks every connection as it arrives -
+        new connections follow it from now; a restart is needed for nothing.  This PC (loopback) is always let in,
+        so this page cannot lock itself out.  parse_allow checks the entries and says which one is wrong."""
+        strings = [str(n) for n in parse_allow(value)]      # (ValueError names a bad entry, nothing saved)
+        if not self.config_path:
+            raise ValueError('this server runs without a config, so the allow list cannot be saved: start it with --allow')
+        self._save_run_config({"allow": strings})
+        httpd = getattr(self, "http_server", None)
+        if httpd is not None:
+            httpd.allow = parse_allow(strings)
+            httpd.__dict__.pop("_refused", None)           # (an address allowed again may tell about itself again)
+        print("[saguaro] \"allow\": " + (", ".join(strings) if strings else "every client the address reaches") +
+              " - saved, new connections follow it now", flush=True)
+        return {"allow": strings}
+
+    def set_priority_idle(self, value) -> dict:
+        """The dashboard's Network: the low-priority idle grace, SAGUARO_PRIORITY_IDLE_S (5 s; 0 = no grace).
+        The queue re-reads it on every grant check, so it applies at once; saved into the run config as
+        "priority_idle_s" and set in this server's environment, which is where it is read from."""
+        if isinstance(value, bool):
+            raise ValueError("the idle grace must be a number of seconds")
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("the idle grace must be a number of seconds") from None
+        if not 0 <= n <= 3600:                             # (NaN fails both sides of this)
+            raise ValueError("the idle grace must be 0 (no grace) to 3600 seconds")
+        if not self.config_path:
+            raise ValueError("this server runs without a config, so the idle grace cannot be saved: "
+                             "start it with SAGUARO_PRIORITY_IDLE_S")
+        self._save_run_config({"priority_idle_s": int(n) if n.is_integer() else n})
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = str(n)
+        print(f"[saguaro] low-priority idle grace: {n:g} s - saved, the queue follows it now", flush=True)
+        return {"idle_s": priority_idle_seconds()}
 
     # -------------------------------------------------------------- the Models page (serve/models.py)
     def models_root(self) -> Path:
@@ -6170,13 +6242,24 @@ class Service:
                         # no timer, and only for engines that keep a stopped read: GLM by its PAUSE, a multi
                         # conversation engine or solo with keeps_stopped_read (the line engine keeps a cancelled
                         # read, generate.cpp #573; maya-metal drops one, so it never claims it), and QFN by its
-                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - a QFN
-                        # BATCH slot's cancelled read is dropped, nothing of it reaches the next BGEN, so its
-                        # read runs on; every other engine's read runs to its end rather than lose what it read.
+                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - and
+                        # since P125m by its cut under --batch too, each leg keeping what it read by ONE mechanism:
+                        # an old-school batch admission reads on the engine's own reader thread, which pauses
+                        # between two LAYERS of its chunk and is kept with the conversation, rows included
+                        # (generate.cpp captures the pause on that leg; the engine's INFO batch line says
+                        # layer_pause=1 while SAGUARO_LAYER_PAUSE is on - its pauses_batch_read), so the cut lands
+                        # within one layer pass; a slot-admit machine's read (SAGUARO_SLOT_ADMIT) is stopped in its
+                        # SLOT and keeps its part there - BRA 0 cancel kept=<n>, the driver books the slot, the next
+                        # BGEN continues (the engine says slot_keepread=1 - G10 - and the driver answers it with
+                        # keeps_stopped_batch_read). A batch engine saying neither word still drops a cut read
+                        # (nothing of it reaches the next BGEN), so its read runs on, as before; every other
+                        # engine's read runs to its end rather than lose what it read.
                         if (prio < PRIORITY_HIGH and t0 is None and not pausing and not emb and not self.stopping
                                 and ((getattr(self.engine, "can_pause", False) and getattr(self.engine, "multi", 0))
                                      or (getattr(self.engine, "keeps_stopped_read", False)
-                                         and not getattr(self.engine, "batch", 0)))):
+                                         and (not getattr(self.engine, "batch", 0)
+                                              or getattr(self.engine, "pauses_batch_read", False)
+                                              or getattr(self.engine, "keeps_stopped_batch_read", False))))):
                             pos = self._read_position()
                             if pos and pos[0] < pos[1] and self.fifo.step_aside(prio):
                                 # (the decision held; the last waiter can still have left the line by now -
@@ -6309,9 +6392,19 @@ class Service:
             hold[0] = False
             if preempt:
                 stat.paused_for_priority = True
+                if produced:
+                    where = f"answer paused at {len(produced)} tokens"
+                else:
+                    where = f"prompt read paused at {pos[0]:,} of {pos[1]:,} prompt tokens"
+                    # P125j: a QFN solo read cut BETWEEN two layers of a chunk says where on its DONE
+                    # (paused_layer/paused_chunk/paused_at) - name it: the chunk's lower layers were read,
+                    # and the next call of this prompt goes on at that layer, not at the chunk's end.
+                    lp = fresh if fresh is not last0 and isinstance(fresh, dict) else None
+                    if lp is not None and isinstance(lp.get("paused_layer"), int):
+                        where += (f", inside chunk {lp.get('paused_chunk', -1)} at layer {lp['paused_layer']}"
+                                  f" (the chunk from token {lp.get('paused_at', -1):,})")
                 print(f"[saguaro] priority: a {PRIORITY_NAMES[prio]} "
-                      f"{f'answer paused at {len(produced)} tokens' if produced else f'prompt read paused at {pos[0]:,} of {pos[1]:,} prompt tokens'}"
-                      f" for a {preempt}-priority request ({waiting} waiting)", flush=True)
+                      f"{where} for a {preempt}-priority request ({waiting} waiting)", flush=True)
             else:
                 print(f"[saguaro] fair slice: {len(produced)} tokens written, the engine goes to the next request "
                       f"({waiting} waiting); this one continues after it", flush=True)
@@ -8466,6 +8559,10 @@ def make_handler(svc: Service):
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
                     self._json(200, svc.port_info())
+            elif path == "/api/network":
+                # the dashboard's Network: the client networks answered, and the low-priority idle grace
+                if self._authorized():
+                    self._json(200, svc.network_info())
             elif path == "/api/turbo":
                 # the Turbo button (Settings > Chat defaults): on or off, and what it would change in the engine
                 if self._authorized():
@@ -8597,9 +8694,10 @@ def make_handler(svc: Service):
                     return
                 # under a supervisor (llama-swap: it starts, stops and switches the models, and owns their configs):
                 # what would restart this server, move it or rewrite a config is refused - said, not attempted
-                if svc.supervisor and path in ("/api/port", "/api/update", "/api/models/settings", "/api/models/switch",
-                                               "/api/models/delete", "/api/models/leftovers", "/api/context",
-                                               "/api/turbo", "/api/pull", "/api/delete", "/api/savings/live"):
+                if svc.supervisor and path in ("/api/port", "/api/network", "/api/update", "/api/models/settings",
+                                               "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
+                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete",
+                                               "/api/savings/live"):
                     self._body()
                     self._json(409, {"error": {"type": "invalid_request_error", "message":
                                      f"this server runs under {svc.supervisor}, which starts, stops and switches the "
@@ -8610,6 +8708,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/port":
                     self._port()
+                    return
+                if path == "/api/network":
+                    self._network()
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()
@@ -8807,6 +8908,28 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, out)
+
+        def _network(self):
+            # It changes which clients the server answers, for everyone: only the app's own page
+            body = self._body()
+            if not self._own_page("the network settings can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if "allow" not in req and "priority_idle_s" not in req:
+                    raise ValueError('send "allow" (the networks answered, [] for every client) '
+                                     'or "priority_idle_s" (the idle grace in seconds)')
+                out = {}
+                if "allow" in req:
+                    out.update(svc.set_allow(req.get("allow")))
+                if "priority_idle_s" in req:
+                    out.update(svc.set_priority_idle(req.get("priority_idle_s")))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
 
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page
@@ -9225,6 +9348,10 @@ def apply_server_env(cfg: dict) -> None:
         v = (cfg.get("env") or {}).get(k)
         if v is not None:
             os.environ[k] = str(v)
+    # Settings > Network's low-priority idle grace: its own config key, applied when nothing set the variable
+    # already (the environment or the config's "env" keep the lead, as they do over every server setting)
+    if cfg.get("priority_idle_s") is not None and not os.environ.get("SAGUARO_PRIORITY_IDLE_S"):
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = str(cfg["priority_idle_s"])
     ENGINE_STALL_S = _stall_seconds()
     REQUEST_QUIET_S = _quiet_seconds()
     DRAIN_S = _drain_seconds()
@@ -9290,6 +9417,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     httpd = Server((host, port), make_handler(svc))
     httpd.allow = list(allow)
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
+    svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
@@ -9760,6 +9888,7 @@ def take_over(httpd, svc) -> None:
     reads the handler class per connection, so the connection after this line gets the real handler."""
     svc.start_telemetry()
     svc.listen = (httpd.server_address[0], httpd.server_address[1])   # (the dashboard's Port setting starts from it)
+    svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
     httpd.RequestHandlerClass = make_handler(svc)
 
@@ -10189,18 +10318,45 @@ def _qfn_engine_class():
         the fair-slice PAUSE of the GLM engine does not apply (QFN admits and yields slots itself).  A STOP is its
         cut: SOLO, a stopped request keeps its conversation, so an answer or a half-read prompt continues from the
         token it reached (see keeps_stopped_read) - which is what lets a priority preemption cut a solo QFN read.
-        In a batch slot a stopped request's conversation is kept for the answer, but its half-read prompt is not:
-        a stopped batch read runs again from 0 on its next BGEN, so the preemption never cuts a batch read."""
+        Under --batch the READS still run on the control lines (one at a time, the slots decoding beside them), and
+        since P125m / G10 a stopped batch read is kept too - by ONE mechanism per leg, each said by its own INFO
+        word: an old-school admission (no SAGUARO_SLOT_ADMIT) reads on the main loop's concurrent reader leg, where
+        the engine pauses the read between two LAYERS of its chunk and keeps it, rows included, with the
+        conversation (the P125j pause, generate.cpp's capture on that leg; the INFO batch line says `layer_pause=1`
+        while SAGUARO_LAYER_PAUSE is on - what pauses_batch_read reads).  A slot-admit machine's read is stopped in
+        its SLOT and keeps its part there (G10, audit A1 "QFN: S": "a read that failed keeps none" is gone -
+        keep_stopped_read in generate.cpp, BRA 0 cancel kept=<n>, the driver books the slot and the same prompt's
+        next BGEN continues; the INFO batch line says `slot_keepread=1` - what keeps_stopped_batch_read reads).
+        A batch engine saying neither word (older, or SAGUARO_LAYER_PAUSE=0 without slot_admit) still drops a cut
+        read, so its read runs on; a stopped ANSWER keeps its conversation live at the token it reached, as before."""
         can_pause = False
         keeps_stopped_read = True      # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
-        #  the SOLO GEN path only: engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ...
-        #  it stays the live conversation", printed as "cancelled request keeps its conversation: N tokens live").
-        #  A BATCH slot's cancelled read is dropped, not kept: "a read that failed keeps none" - the BRA 0 cancel
-        #  and the BSTOP path clear the slot's read and ids and hand every checkpoint back to the pool
-        #  (generate.cpp, the cancelled-read and BSTOP branches), and the driver frees the slot with nothing held
-        #  for the next BGEN (leaving "queued" it drops its held tokens) - which is why Service._sliced fires the
-        #  read preemption for this engine only while it runs solo (`not engine.batch`).
+        #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
+        #  conversation", printed as "cancelled request keeps its conversation: N tokens live") and, for a read cut
+        #  BETWEEN two layers, the P125j keep ("the read paused at chunk c, layer l: ... MiB of chunk rows stay
+        #  with it", the rows parked with the conversation since P125x).  The batch side: the old-school leg keeps
+        #  the cut read by that same pause (P125m, pauses_batch_read below), the slot-admit machine's read by its
+        #  slot keep (G10, keeps_stopped_batch_read below) - the read preemption of Service._sliced fires for this
+        #  engine with or without batch, the batch half only on one of those two words.
+
+        @property
+        def pauses_batch_read(self) -> bool:
+            """The engine stops an old-school --batch prompt read (the main loop's concurrent reader leg) at a
+            LAYER boundary and keeps what it read, rows included: its INFO batch line says `layer_pause=1`
+            (generate.cpp, while Prefill::layer_pause_wanted() - SAGUARO_LAYER_PAUSE, default on).  With this the
+            cut lands within one layer pass and the next request goes on at the saved layer; without it (older
+            engine, or SAGUARO_LAYER_PAUSE=0) such a read runs to its end rather than lose what it read."""
+            return bool(self.batch) and str(self.info.get("layer_pause") or "") == "1"
+
+        @property
+        def keeps_stopped_batch_read(self) -> bool:
+            """G10: this engine's build keeps a stopped BATCH-slot read on the slot-admit machine's leg (INFO
+            slot_keepread=1, paired with the engine's keep_stopped_read): its BRA 0 cancel carries kept=<n>, the
+            driver books the slot as holding that part and the same prompt's next BGEN continues the read there.
+            An engine that says neither this nor `layer_pause=1` still drops a stopped batch read, so _sliced
+            leaves those run to their end."""
+            return bool(getattr(self, "slot_keepread", False))
         vram_reserve = QE.StrataEngine.vram   # the VRAM give-back command; self.vram (below) is the Monitor's lines
 
         def __init__(self, *a, **kw):

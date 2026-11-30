@@ -40,6 +40,7 @@
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
+#include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -1729,23 +1730,44 @@ struct Model::Impl {
         std::vector<std::vector<uint8_t*>> ckv, ik;   // [source][device]
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
-    // DS4_ELASTIC_CONV=1: conversations 1..n-1's ckv / ik backed as they grow (ds4_elastic.hpp); null: allocated whole
+    // elastic KV (on by default where a conversation can be backed as it grows, DS4_ELASTIC_CONV forces either way):
+    // every conversation's ckv / ik a reservation of its context, backed as it grows (ds4_elastic.hpp); null: allocated whole
     std::unique_ptr<elastic::Pool> el;
     bool el_tried = false;
     std::vector<double> el_whole_dev, el_pool_dev;   // [device] every conversation's whole context; the pool made
-    // the pool, made once for --parallel's conversations (null: not asked, one conversation, or no virtual memory -
-    // every conversation's KV allocated whole, as without it)
+    // DS4_ELASTIC_CONV: 1 asks for the elastic caches by name, 0 refuses them; said nothing (-1): on where the run
+    // can keep a conversation backed past the pool - the layers of a kind the cards can give the pool slots from
+    // (el_layers_ok, and a lending tail later) - and off, as it always was, where it cannot
+    static int el_env() {
+        const char* v = ds4_env("DS4_ELASTIC_CONV");
+        return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
+    }
+    // the layers el_take can move experts out of (its refusal, without the lending chunk's own flags): one-GPU GGUF
+    // MXFP4 layers, no tensor-parallel group, no mixed classes, the take on.  (Not the mixed arenas' maddr as
+    // el_take_refusal checks: this runs at el_open, before place_experts ever fills one - the n_cls clause above
+    // rejects mixed layers here anyway)
+    bool el_layers_ok() const {
+        if (!el_take_env()) return false;
+        for (const Layer& l : L) {
+            if (l.mtp) continue;   // (the drafter's rings and rows are small and stay whole)
+            if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return false;
+        }
+        return true;
+    }
+    // the pool, made once for the conversations (null: refused, a default the machine cannot support, or no virtual
+    // memory - every conversation's KV allocated whole, as without it)
     elastic::Pool* el_open() {
         if (el_tried) return el.get();
         el_tried = true;
-        if (!el_wanted() || o.seqs < 2) return nullptr;
+        const int asked = el_env();
+        if (asked == 0 || o.seqs < 1 || (asked < 0 && !el_layers_ok())) return nullptr;
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
         el = std::make_unique<elastic::Pool>();
         if (!el->init(ids, o.seqs)) {
             el.reset();
-            std::fprintf(stderr, "saguaro ds4: DS4_ELASTIC_CONV: no virtual memory on these GPUs - every conversation's KV "
-                                 "allocated whole, as without it\n");
+            std::fprintf(stderr, "saguaro ds4: elastic KV: no virtual memory on these GPUs - every conversation's KV "
+                                 "allocated whole, as without it%s\n", asked > 0 ? " (DS4_ELASTIC_CONV=1)" : "");
         }
         return el.get();
     }
@@ -2544,6 +2566,7 @@ struct Model::Impl {
     std::vector<std::vector<cudaEvent_t>> prof_pool;   // CUDA events belong to the device that created them
     bool prof_failed = false;
     bool prof_window = false;   // (decode windows only: T == 1)
+    int prof_T = 1;             // (the profiled window's rows: Stats::prof_rows)
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
@@ -2598,9 +2621,20 @@ struct Model::Impl {
     void prof_collect() {
         if (!prof_window && !prof_chunk) return;
         std::lock_guard<std::mutex> lk(prof_mu);
+        // (the caller's current device given back however this returns: the loops below select each mark's device, and a
+        //  tensor-parallel head group's lead (CUDA0) left on CUDA1 sent the main thread's next GPU0 work astray - the pair
+        //  then hung, CUDA1 spinning in an all-reduce for a partner that never started; TP1's head is the last GPU, whose
+        //  device the loops end on anyway)
+        int prof_cur_dev = 0;
+        cudaGetDevice(&prof_cur_dev);
+        struct DevBack {
+            int d;
+            ~DevBack() { cudaSetDevice(d); }
+        } prof_dev_back{prof_cur_dev};
         const bool chunk_sample = prof_chunk;
         bool sample_ok = !prof_failed;
         double sample_ms[9] = {};
+        double dev_ms[2][9] = {};   // (CUDA0 / CUDA1 apart: a tensor-parallel pair's members run the same layer at once)
         std::vector<std::pair<int, cudaEvent_t>> last;
         int current_dev = -1;
         if (sample_ok) {
@@ -2635,6 +2669,7 @@ struct Model::Impl {
                         if (cprof_dev.size() <= (size_t) m.dev) cprof_dev.resize((size_t) m.dev + 1, std::array<double, 9>{});
                         cprof_dev[(size_t) m.dev][(size_t) m.stage] += ms;
                     }
+                    if (m.dev < 2) dev_ms[m.dev][m.stage] += ms;
                     it->second = m.ev;
                 } else {
                     last.push_back({m.dev, m.ev});
@@ -2645,6 +2680,11 @@ struct Model::Impl {
             double* total = chunk_sample ? cprof_ms : st.prof_ms;
             const int stages = chunk_sample ? 9 : 6;
             for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
+            if (!chunk_sample) {
+                for (int dv = 0; dv < 2; ++dv)
+                    for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                st.prof_rows += prof_T;
+            }
             for (const ProfMark& m : prof_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
             prof_marks.clear();
             if (!chunk_sample) ++st.prof_tokens;
@@ -3087,6 +3127,13 @@ struct Model::Impl {
         host_allocs.push_back(v);
         p = (T*) v;
         return true;
+    }
+    // a pinned buffer given back during the run (an elastic stash page): hfree it, and drop it from host_allocs so
+    // the teardown does not free it a second time
+    void hdrop(void* p) {
+        const auto it = std::find(host_allocs.begin(), host_allocs.end(), p);
+        if (it != host_allocs.end()) host_allocs.erase(it);
+        hfree(p);
     }
 
     // ---- weights
@@ -4210,7 +4257,8 @@ struct Model::Impl {
                 tp_uneven = false;
         } else
             tp_uneven = false;
-        // the groups: runs of tp devices of one kind (their memory), a device unlike the next alone
+        // the groups: runs of tp devices of one kind (their memory, within a small share: ds4_tp_kind.hpp, #1276), a
+        // device unlike the next alone
         // - or, tp the number of GPUs, one group of all of them whatever their kind (its tightest member sets the
         // experts' room); threads mode for the windows (decode) where a group is 2 wide or more or --threads on, the
         // prompt path (its own thread a GPU) as asked for - also where the experts' blocks took the groups' width down
@@ -4223,7 +4271,7 @@ struct Model::Impl {
             Group G;
             G.mem.push_back((int) i);
             size_t j = i + 1;
-            while ((int) G.mem.size() < tp && j < devs.size() && (tp_all || devs[j].total == devs[i].total))
+            while ((int) G.mem.size() < tp && j < devs.size() && (tp_all || tp_same_kind(devs[j].total, devs[i].total)))
                 G.mem.push_back((int) j++);
             if ((int) G.mem.size() < tp && G.mem.size() > 1) {   // a short run at the end: devices of their own
                 for (int m : G.mem) {
@@ -4757,10 +4805,10 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (el_open() != nullptr) {   // (DS4_ELASTIC_CONV: conversation 0's too, backed as used)
+                if (el_open() != nullptr) {   // (elastic KV: conversation 0's too, backed as it is used)
                     if ((s.ckv[di] != nullptr && (s.ckv[di] = el->add(0, (int) di, ckv_rb(), s.ratio, s.cap)) == nullptr) ||
                         (s.ik[di] != nullptr && (s.ik[di] = el->add(0, (int) di, ik_rb(), s.ratio, s.cap)) == nullptr)) {
-                        err = "DS4_ELASTIC_CONV: no address space for conversation 0's KV";
+                        err = "elastic KV: no address space for conversation 0's KV";
                         return false;
                     }
                     continue;
@@ -5097,6 +5145,43 @@ struct Model::Impl {
         if (!alloc_seqs(err)) return false;
         // the chunked prompt path's buffers (before the experts: they take what is left)
         if (chunk > 0) alloc_chunks_fit();
+        // elastic KV (PLAN-ds4-elastic): now the chunk path is known, the caches' pool stands where a card can lend it
+        // granules - a device whose expert tail the prompt path borrows from is a device el_take can take slots back
+        // from.  Where none can, and the run only took the default, the caches stand as they always did: plain buffers
+        // of the whole context (a conversation that outgrew a pool nothing could grow would have nowhere to go)
+        if (el != nullptr) {
+            bool can_take = false;
+            for (size_t di = 0; di < chunks.size(); ++di)
+                if (chunks[di] != nullptr && chunks[di]->borrow && !chunks[di]->tp_lend && !chunks[di]->x3_lend)
+                    can_take = true;
+            if (!can_take && el_env() < 0) {
+                std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (no "
+                                     "prompt-path tail, or only a tensor-parallel or EXL3 one): every conversation's "
+                                     "caches allocated whole\n");
+                for (size_t di = 0; di < devs.size(); ++di) {   // (el_fill's charge, if it ran: the plan is the whole caches' again)
+                    Dev& d = devs[di];
+                    if (!el_whole_dev.empty() && di < el->made.size()) d.caches -= el->made[di] * el->gran;
+                    cudaSetDevice(d.id);
+                    for (Src& s : srcs) {
+                        if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches)) return false;
+                        if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches)) return false;
+                    }
+                    for (size_t si = 0; si < sqs.size(); ++si)
+                        for (size_t j = 0; j < srcs.size(); ++j) {
+                            if (si == 0) {   // (conversation 0's pointers are the sources' own)
+                                sqs[si].ckv[j][di] = srcs[j].ckv[di];
+                                sqs[si].ik[j][di] = srcs[j].ik[di];
+                                continue;
+                            }
+                            if (sqs[si].ckv[j][di] != nullptr &&
+                                !dalloc(d, sqs[si].ckv[j][di], (size_t) srcs[j].cap * ckv_rb(), err, &d.caches)) return false;
+                            if (sqs[si].ik[j][di] != nullptr &&
+                                !dalloc(d, sqs[si].ik[j][di], (size_t) srcs[j].cap * ik_rb(), err, &d.caches)) return false;
+                        }
+                }
+                el.reset();
+            } else if (o.seqs == 1 && !el_fill(1, err)) return false;
+        }
         // the CPU lane's experts read in place (decided above): how much of them the load reads ahead, from what VRAM
         // now leaves over
         if (file_experts) {
@@ -10378,13 +10463,16 @@ struct Model::Impl {
                              "VRAM for the other %d, from the experts' room)\n", n, n, more / 1e9, n - 1);
         return true;
     }
-    // ---- DS4_ELASTIC_CONV=1 (--parallel): conversations 1..n-1's compressed KV and index keys backed as they grow,
-    // out of a pool made here (DS4_ELASTIC_CONV_TOKENS positions of theirs in all, 1048576 by default) - the rest of
-    // their whole contexts' VRAM goes to the experts.  Conversation 0 keeps its whole context
+    // ---- elastic KV (on by default where the cards' tails can give the pool granules; DS4_ELASTIC_CONV=1 forces it
+    // on, =0 off): every conversation's compressed KV and index keys a reservation of its context, backed as it
+    // grows, out of a pool made at load (its budget DS4_ELASTIC_BUDGET_MB a card; DS4_ELASTIC_CONV_TOKENS / _MB size
+    // it another way) - the rest of the whole contexts' VRAM goes to the experts, and grows back for a conversation
+    // as its conversation writes.
     // ---- DS4_ELASTIC_TAKE (on unless =0, where the pool is the budget - DS4_ELASTIC_BUDGET_MB a card, 256): a card
     // whose budget runs short takes granules of its expert tail just below the prompt path's room (QFN's elastic slots:
     // [lo, top) given, lo down to the floor - one whole context's buffers past the budget), their experts to the CPU
-    // lane from the files (as lend_hold's), their bytes kept in the tail's pinned shadow (or a stash of its own) and
+    // lane from the files (as lend_hold's), their bytes kept in the tail's pinned shadow (or, without one, a page
+    // pinned per given granule and freed as it comes back - not the whole room at load) and
     // copied back when the conversations give the granules back.  Only on quiet cards (el_quiet): between the serve
     // loop's turns.  The expert cache leaves a taken expert alone (el_mark); a layer whose spare slot is taken parks it
     struct ElRec {
@@ -10395,7 +10483,9 @@ struct Model::Impl {
     struct ElTake {
         bool on = false;
         size_t top = 0, floor = 0, lo = 0;   // tail offsets: [lo, top) given, lo >= floor
-        uint8_t* stash = nullptr;            // pinned copy of [floor, top) when the tail has no shadow
+        std::vector<uint8_t*> spg;           // [(a - floor)/G] the given granules' pinned pages when the tail has no
+                                             // shadow: cudaHostAlloc'd as a granule is given (el_take), freed as it
+                                             // comes back (el_give_back) - the load pins nothing sized by the ceiling
         std::vector<ElRec> rec, park;        // taken experts; parked spare slots (e -1)
         std::vector<uint64_t> sum;           // DS4_CHECK_ELASTIC: [granule] the bytes' hash when given
         std::vector<size_t> bad;             // (granules whose bytes did not come back: their experts stay on the CPU lane)
@@ -10457,9 +10547,14 @@ struct Model::Impl {
         static const bool on = ds4_env("DS4_CHECK_ELASTIC") != nullptr && std::atoi(ds4_env("DS4_CHECK_ELASTIC")) != 0;
         return on;
     }
+    // where a given granule's bytes lie on the host: its slot in the tail's shadow, or the stash page pinned for it
+    // at the take (el_take); null when called for one not (or no longer) given
     uint8_t* el_stash_at(size_t di, size_t off) {
         Dev& d = devs[di];
-        return d.shadow != nullptr ? d.shadow + off : elt[di].stash + (off - elt[di].floor);
+        if (d.shadow != nullptr) return d.shadow + off;
+        ElTake& t = elt[di];
+        const size_t gi = (off - t.floor) / el->gran;
+        return gi < t.spg.size() ? t.spg[gi] : nullptr;
     }
     // every card quiet: a prompt's room handed back, the expert cache's moves landed, nothing in flight
     bool el_quiet() {
@@ -10681,7 +10776,21 @@ struct Model::Impl {
         const std::vector<uint64_t> kv0 = el_check() ? el_kv_sums() : std::vector<uint64_t>{};
         cudaSetDevice(d.id);
         while (got < n && t.lo >= t.floor + G) {
-            const size_t a = t.lo - G;
+            const size_t a = t.lo - G, gi = (a - t.floor) / G;
+            // the page the granule's bytes lie in while it is given: the tail's shadow's own, or one pinned for this
+            // granule alone (the host pins what was taken, not the ceiling's whole room; el_report pinned nothing)
+            if (d.shadow == nullptr) {
+                if (t.spg.size() < (t.top - t.floor) / G) t.spg.resize((t.top - t.floor) / G, nullptr);
+                if (t.spg[gi] == nullptr) {
+                    std::string e1;
+                    if (!halloc(t.spg[gi], G, e1)) {
+                        std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: no pinned page for a granule (%s) - the take stops\n",
+                                     d.id, e1.c_str());
+                        break;
+                    }
+                }
+            }
+            uint8_t* st = el_stash_at(di, a);
             for (Layer& l : L) {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
                 const size_t u = align256(unit(l)), base = (size_t) (l.xbase - d.tail);
@@ -10718,10 +10827,10 @@ struct Model::Impl {
                 }
             }
             cudaSetDevice(d.id);
-            uint8_t* st = el_stash_at(di, a);
             if (cudaMemcpy(st, d.tail + a, G, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 cudaGetLastError();
                 std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: saving a tail granule failed - it stays\n", d.id);
+                if (d.shadow == nullptr) hdrop(t.spg[gi]), t.spg[gi] = nullptr;   // (the bytes are still in the tail: unpin)
                 break;   // (its experts stay on the CPU lane, the granule mapped: harmless)
             }
             if (el_check()) {
@@ -10730,6 +10839,7 @@ struct Model::Impl {
             }
             if (!el->tail_give((int) di, a / G)) {
                 std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: unmapping a tail granule failed - it stays\n", d.id);
+                if (d.shadow == nullptr) hdrop(t.spg[gi]), t.spg[gi] = nullptr;   // (not given after all: unpin its page)
                 break;
             }
             t.lo = a;
@@ -10760,7 +10870,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         std::vector<uint8_t> chk;
         while (got < n && t.lo < t.top) {
-            const size_t a = t.lo;
+            const size_t a = t.lo, gi = (a - t.floor) / G;
             if (!el->tail_take_back((int) di, a / G)) break;
             if (cudaMemcpy(d.tail + a, el_stash_at(di, a), G, cudaMemcpyHostToDevice) != cudaSuccess) {
                 cudaGetLastError();
@@ -10775,6 +10885,9 @@ struct Model::Impl {
                     ++nbad;
                 }
             }
+            // the granule's page goes with it, bytes back or lost (its experts stay on the CPU lane; a re-take pins
+            // a fresh one): pinned RAM follows what is given now, never the room
+            if (d.shadow == nullptr && gi < t.spg.size() && t.spg[gi] != nullptr) hdrop(t.spg[gi]), t.spg[gi] = nullptr;
             t.lo = a + G;
             ++got;
         }
@@ -10902,10 +11015,6 @@ struct Model::Impl {
                              devs[di].id, (double) (el->held_dev((int) di) * el->gran) / 1e6,
                              (double) (el->made[di] * el->gran) / 1e6, (double) (el->taken_in[di] * el->gran) / 1e6);
     }
-    static bool el_wanted() {
-        const char* v = ds4_env("DS4_ELASTIC_CONV");
-        return v != nullptr && std::atoi(v) != 0;
-    }
     static int64_t el_budget_tokens() {
         const char* v = ds4_env("DS4_ELASTIC_CONV_TOKENS");
         return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 1048576;
@@ -10946,7 +11055,7 @@ struct Model::Impl {
             }
             cudaSetDevice(devs[di].id);
             if (!el->fill((int) di, bytes)) {
-                err = "DS4_ELASTIC_CONV: CUDA" + std::to_string(devs[di].id) + " could not make its pool of " +
+                err = "elastic KV: CUDA" + std::to_string(devs[di].id) + " could not make its pool of " +
                       std::to_string(bytes >> 20) + " MiB";
                 return false;
             }
@@ -10986,15 +11095,10 @@ struct Model::Impl {
                 : std::to_string((long long) std::min<int64_t>(el_budget_tokens(), (int64_t) el->seqs.size() * o.max_context)) +
                       " positions + 2 granules a buffer a conversation";
         std::string tk;   // (DS4_ELASTIC_TAKE: each card's take room, or why it has none)
+        // (nothing is pinned here: a card without a tail shadow pins one granule page per granule it gives - el_take -
+        //  and unpins it as it comes back - el_give_back - so the load's RAM does not depend on --max-context)
         for (size_t di = 0; di < devs.size() && di < elt.size(); ++di) {
             ElTake& et = elt[di];
-            if (et.on && devs[di].shadow == nullptr) {   // (no shadow: a pinned stash of its own for the given bytes)
-                std::string e2;
-                if (!halloc(et.stash, et.top - et.floor, e2)) {
-                    et.on = false;
-                    et.why = "no pinned stash (" + e2 + ")";
-                }
-            }
             char b[160];
             if (et.on)
                 std::snprintf(b, sizeof b, "%sCUDA%d up to %.0f MB (tail %.0f..%.0f MB, its prompt room above)",
@@ -20829,18 +20933,35 @@ struct Model::Impl {
     static int pm_cls(int n) { return path_size_class(n); }
     // The flow factor is learned only within the prompt's own size class; an unmeasured class stays at one.
     double pm_k(int c) const { return pm.flow.factor_for_size_class(c); }
-    // n tokens through windows of 16, the last one's logits_rows rows of logits
+    // n tokens through windows of 16, the last one's logits_rows rows of logits.  logits_rows > kWin (only
+    // --dump-logits and --ppl ask for that) - every window's rows, gathered into chunk_logits as forward_chunks
+    // does, the last min(logits_rows, n) of them: the head projects rows it otherwise skips, the hidden states are
+    // the same
     bool feed_windows(const int* tokens, int n, int logits_rows, std::string& err) {
         logits_all = false;
+        const bool every = logits_rows > kWin;
+        std::vector<float> acc, row;
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
-            if (!forward(tokens + a, T, a + T == n ? logits_rows : 0, err)) return false;
+            if (!forward(tokens + a, T, every ? T : (a + T == n ? logits_rows : 0), err)) return false;
+            if (every) {
+                if (!logits(row)) {
+                    err = "feed_windows: the window's logits could not be read";
+                    return false;
+                }
+                acc.insert(acc.end(), row.begin(), row.end());
+            }
             // (DS4_READER: a read in windows on the reader thread - decode-like, so exclusive - hands the gate back
             //  between two windows: the answers write a round there instead of waiting for the whole read)
             if (rd_release && rd_acquire && a + T < n) {
                 rd_release(true);
                 rd_acquire();
             }
+        }
+        if (every) {
+            const size_t V = (size_t) g.vocab, rows = std::min<size_t>((size_t) logits_rows, (size_t) n);
+            chunk_logits.assign(acc.end() - (std::ptrdiff_t) (rows * V), acc.end());
+            logits_all = true;
         }
         return true;
     }
@@ -22606,7 +22727,9 @@ struct Model::Impl {
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
-        prof_window = prof_on && T == 1;
+        static const bool prof_any_t = std::getenv("DS4_PROF_T") != nullptr;   // (DS4_PROF_T: the verify windows too)
+        prof_window = prof_on && (T == 1 || prof_any_t);
+        prof_T = T;   // (DS4_PROF: the rows of the step being profiled - per GPU and per row in the request's line)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {

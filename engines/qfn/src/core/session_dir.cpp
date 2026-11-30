@@ -133,6 +133,11 @@ void SessionDir::start_preload() {
 
 void SessionDir::write(std::shared_ptr<const SavedConversation> image) {
     if (!image || image->live.ids.empty()) return;
+    // P125x: a conversation parked WITH a paused prompt read has no file (the format carries no pause: the rows
+    // would go and the cells above the pause would read back as complete).  The park path never queues one
+    // (generate.cpp's `!parked_paused`) and neither does a release (park_release.hpp); refusing here keeps any
+    // future caller from breaking the invariant that reloads never see half-written cells as live.
+    if (image->paused()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
         // a queued image of the same conversation, older: this one replaces it (never written twice)

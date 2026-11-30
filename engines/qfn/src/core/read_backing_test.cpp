@@ -135,6 +135,29 @@ int main() {
           "P124q: the read loop's matching refusal is one too");
     check(read_refusal("the read reaches past the cells this conversation can back (out of memory)"),
           "P124q: and the backing's refusal");
+    // ---- S-refusal-words (P124q review LOW 2): the producers (prefill.cpp's staging gate, generate.cpp's read
+    // loop) build their refusal messages from the kRefusal* constants read_refusal() matches on.  The test builds
+    // the SAME messages from the constants: read_refusal() must match every one, and each must stay the live
+    // card's line word for word - a reworded constant trips here instead of silently turning a survivable
+    // refusal into ERR + exit.
+    const std::string gate_msg = std::string("prefill: ") + std::string(kRefusalStagingHold) + " " +
+                                 std::to_string(163840) + " cells, the chunk reaches " + std::to_string(165888) +
+                                 " (" + std::string(kRefusalLoanShort) + ")";
+    check(read_refusal(gate_msg), "S-refusal-words: prefill's gate message, built from its constants, is a refusal");
+    check(gate_msg == "prefill: the K/V staging and the backed context hold 163840 cells, the chunk reaches "
+                      "165888 (its loan was laid out for a shorter read)",
+          "S-refusal-words: the gate message is the live refusal line word for word");
+    const std::string loop_stage_msg = std::string(kRefusalStagingEnds) + " " + std::to_string(196608) +
+                                       ", the read reaches " + std::to_string(202050) +
+                                       " (out of memory: the slots it can lend stay shorter than the read)";
+    check(read_refusal(loop_stage_msg), "S-refusal-words: the read loop's staging message is a refusal");
+    check(loop_stage_msg == "the K/V staging ends at cell 196608, the read reaches 202050 (out of memory: the "
+                            "slots it can lend stay shorter than the read)",
+          "S-refusal-words: the loop's staging message keeps the live words");
+    const std::string loop_back_msg = std::string(kRefusalBackLimit) + " (out of memory)";
+    check(read_refusal(loop_back_msg), "S-refusal-words: the read loop's backing message is a refusal");
+    check(loop_back_msg == "the read reaches past the cells this conversation can back (out of memory)",
+          "S-refusal-words: the loop's backing message keeps the live words");
     check(!read_refusal("prefill: the PLE rows' upload failed: out of memory"),
           "P124q: a failed upload is not a refusal: it keeps its old fatal meaning");
     check(!read_refusal("prefill: an illegal memory access was encountered"), "P124q: a device fault is not a refusal");

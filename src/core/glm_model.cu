@@ -913,6 +913,34 @@ maya::core::Pinner& kv_pinner() {
     static KvPinner p;
     return p;
 }
+// P125w (PLAN-p125w-glm-hip-lazy): the attribute is a promise, this probe the proof - P124e's rule, learned on
+// mortar's RX 9070 XT by the QFN engine's growing host copies (engines/qfn/src/core/layer.cpp:695-712).  ROCm
+// answers CanUseHostPointerForRegisteredMem as unsupported (hip_compat/cuda_runtime.h:29 maps the CUDA name to
+// the HIP attribute, and the driver says no) while its flat VA keeps a registered page's device address its host
+// address anyway.  One backed page, registered with KvPinner's own flags, says which world this driver lives in:
+// a page whose device address IS its host address means the granule arena works here even though the attribute
+// said no.  Windows never registers host copies (WDDM moves the address; QFN's kv_host_alloc pins there, period):
+// the probe is that answer without the round trip.
+bool probe_registered_host_pointer() {
+#if defined(_WIN32)
+    return false;
+#else
+    const uint64_t page = maya::core::granule_detail::kPageSize;
+    void* m = mmap(nullptr, (size_t) page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { cudaGetLastError(); return false; }
+    std::memset(m, 0, (size_t) page);   // pin what is resident: the arena backs a granule before registering it
+    bool ok = false;
+    if (cudaHostRegister(m, (size_t) page, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+        void* d = nullptr;
+        ok = cudaHostGetDevicePointer(&d, m, 0) == cudaSuccess && d == m;
+        if (cudaHostUnregister(m) != cudaSuccess) cudaGetLastError();
+    } else {
+        cudaGetLastError();
+    }
+    munmap(m, (size_t) page);
+    return ok;
+#endif
+}
 // The granule an arena divides into: 64-256 MB, the report's range (M of ref/REPORT-p125c-glm-mem.md), moved by
 // SAGUARO_GLM_KV_PIN_GRANULE_MB; a cache smaller than one granule is one granule.
 uint64_t kv_pin_granule(uint64_t total) {
@@ -934,13 +962,16 @@ uint64_t kv_pin_granule(uint64_t total) {
 // conversation resets, parks or ends.  What a conversation pins is what it writes, not what --max-context allows;
 // the addresses never move, so the layers' host rows are still one pointer each.  A machine whose device cannot use
 // the host pointer of registered memory (or where the reservation itself fails) keeps the old whole-max
-// cudaHostAlloc, pinned at the load as it was.  Under WSL the driver pins only about 1 GB in all: with the granules
+// cudaHostAlloc, pinned at the load as it was - and since P125w "cannot" means the attribute AND a probe refuse it:
+// ROCm refuses the attribute although its flat VA keeps the address (probe_registered_host_pointer above), so the
+// arena opens on HIP too.  Under WSL the driver pins only about 1 GB in all: with the granules
 // that cap is no longer a load error, it stops a conversation where it reaches it (kv_pin's err).
 Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::string& err) {
     namespace k = maya::kernels;
     const std::vector<int> ls = dsa_layers();
     if (ls.empty()) return nullptr;
     auto* K = new KvStream();
+    K->dev = dev_;
     K->page = g_.idx_kpool;
     K->row_bytes = lat_q8_ ? k::glmf::lat8_rec_bytes(g_.kv_lora) : g_.kv_lora * 2;
     K->slots = cells / K->page;
@@ -963,8 +994,16 @@ Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::
         cudaGetLastError();
         can = 0;
     }
+    // P125w (PLAN-p125w-glm-hip-lazy): a driver that refuses the promise (HIP: the attribute is unsupported,
+    // hip_compat/cuda_runtime.h:29) still opens the arena when the probe proves the address holds - ROCm's flat VA
+    // answers cudaHostGetDevicePointer with the registered page's own address.  The cache then starts empty and
+    // grows granule by granule there too.  Neither promise nor proof: the eager whole-cache pin below, as before.
+    const bool proved = can == 0 && probe_registered_host_pointer();
     std::string aerr;
-    if (can && K->arena.open(K->host_bytes, kv_pin_granule(K->host_bytes), aerr)) {
+    if (maya::core::lazy_wanted(can != 0, proved) && K->arena.open(K->host_bytes, kv_pin_granule(K->host_bytes), aerr)) {
+        if (proved)
+            std::fprintf(stderr, "glm pack: CUDA%d KV streaming: the host-pointer attribute is refused here, but a "
+                         "registered page answers with its own address: the latent cache grows with use\n", dev_);
         K->host_arena = K->arena.base();
         d = K->host_arena;
         K->pin_slabs.reserve(ls.size());
@@ -1061,8 +1100,21 @@ bool Glm5Model::kv_pin(const KvStream* K, int64_t end_pos, std::string& err) {
     // const K: pinning is the arena's mutex-guarded bookkeeping, not a write to the stream's data (the rows'
     // read-only views name their positions through it too)
     maya::core::GranuleArena& ar = const_cast<maya::core::GranuleArena&>(K->arena);
+    // P125w (PLAN-p125w-glm-hip-lazy): every step that pins more of the cache says so, once - what it held before
+    // this call, what it holds now, against the ceiling.  Quiet when the step pinned nothing (every call inside a
+    // granule); the wording stays clear of the load line's "pinned latent cache" shape, which the card test reads
+    // from the engine log.  A refused step still prints what it pinned before the error ends the request.
+    const uint64_t was = ar.pinned_bytes();
+    const auto step = [&]() {
+        const uint64_t now = ar.pinned_bytes();
+        if (now == was) return;
+        std::fprintf(stderr, "glm kv: CUDA%d latent cache grew with use: %llu -> %llu MiB pinned, ceiling %.2f GB\n",
+                     K->dev, (unsigned long long) (was >> 20), (unsigned long long) (now >> 20),
+                     (double) K->host_bytes / 1e9);
+    };
     for (const uint64_t slab : K->pin_slabs)
         if (!ar.ensure(slab, span, kv_pinner(), err)) {
+            step();
             char b[320];
             std::snprintf(b, sizeof b, "KV streaming: cannot grow the pinned latent cache (%s) - lower the context, "
                           "or turn it off (--kv-streaming off in the config's args; under WSL the driver pins only "
@@ -1070,6 +1122,7 @@ bool Glm5Model::kv_pin(const KvStream* K, int64_t end_pos, std::string& err) {
             err = b;
             return false;
         }
+    step();
     return true;
 }
 
@@ -1303,9 +1356,45 @@ void Glm5Model::pen_free() {   // (on this part's device)
     pen_w_ = 0;
 }
 
+void Glm5Model::dump_logits(const float* logits, int T, cudaStream_t s) {
+    // SAGUARO_GLM_DUMP_LOGITS=<file> (a test, off unless set): every logit row a token is picked from (sampled picks and the greedy argmax sites), in call order - int32
+    // n_vocab, int32 0, then the rows as float32 (upstream's harness/glm/oracle.sh - not in this tree - hashes
+    // them: GLM's logit-level check, the counterpart of maya-ds4's --dump-logits).  The rows are read back before
+    // the pick: slow, a test's.
+    {
+        const int V = (int) g_.n_vocab;
+        static std::FILE* const dump = [] {
+            const char* f = std::getenv("SAGUARO_GLM_DUMP_LOGITS");
+            std::FILE* x = f != nullptr && f[0] != '\0' ? std::fopen(f, "wb") : nullptr;
+            if (f != nullptr && x == nullptr) std::fprintf(stderr, "glm: SAGUARO_GLM_DUMP_LOGITS=%s: cannot write it\n", f);
+            return x;
+        }();
+        if (dump != nullptr && T > 0) {
+            static std::mutex mu;
+            static bool head = false;
+            std::lock_guard<std::mutex> lk(mu);
+            std::vector<float> rows((size_t) T * (size_t) V);
+            if (cudaStreamSynchronize(s) == cudaSuccess &&
+                cudaMemcpy(rows.data(), logits, rows.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                if (!head) {
+                    const int32_t h[2] = {V, 0};
+                    std::fwrite(h, sizeof h, 1, dump);
+                    head = true;
+                }
+                std::fwrite(rows.data(), sizeof(float), rows.size(), dump);
+                std::fflush(dump);
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "glm: SAGUARO_GLM_DUMP_LOGITS: a row could not be read back\n");
+            }
+        }
+    }
+}
+
 void Glm5Model::pick_tokens(const float* logits, int T, const maya::kernels::SamplerParams& sp, const int32_t* win,
                             int n0, int* out, cudaStream_t s) {
     const int V = (int) g_.n_vocab;
+    dump_logits(logits, T, s);   // (upstream 07952a7: the SAGUARO_GLM_DUMP_LOGITS row dump)
     const std::vector<int32_t>* H = sp.host_history;
     // logprobs=<k>: the rows of this pick's tokens beside it, keyed by their positions (H's length + the drafts before)
     const auto lp = [&](const int* hist, int h) {
@@ -3426,7 +3515,28 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                  // a draft's head rows (GlmDflash::split_head)
                  al((uint64_t) kWinMax * g_.n_embd * 4) + al((uint64_t) kWinMax * nc * 4) + al(kHdCandBytes) + al(4);
     }
-    { cudaError_t e_ = cudaMalloc(&w_arena_, bytes); if (e_ != cudaSuccess) { err = std::string("pack: ") + cudaGetErrorString(e_); return false; } }
+    {
+        cudaError_t e_ = cudaMalloc(&w_arena_, bytes);
+        if (e_ != cudaSuccess) {
+            // (#1169: say plainly that this GPU's memory is what ran out - the model's dense weights, which always go to
+            // VRAM - and by how much, not only the CUDA error)
+            w_arena_ = nullptr;
+            (void) cudaGetLastError();
+            size_t fr = 0, tot = 0;
+            const bool have = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+            char b[320];
+            if (e_ == cudaErrorMemoryAllocation && have)
+                std::snprintf(b, sizeof b, "pack: out of memory: CUDA%d cannot hold this model's dense weights (%.2f GB "
+                              "needed, %.2f GB of its %.2f GB free) - they always go to the GPU, so this model needs a "
+                              "GPU with more memory free, or more GPUs", dev_, (double) bytes / 1073741824.0,
+                              (double) fr / 1073741824.0, (double) tot / 1073741824.0);
+            else
+                std::snprintf(b, sizeof b, "pack: %s (CUDA%d, the model's dense weights: %.2f GB)", cudaGetErrorString(e_),
+                              dev_, (double) bytes / 1073741824.0);
+            err = b;
+            return false;
+        }
+    }
     w_arena_bytes_ = bytes;
     std::ifstream dense(pack_dir + "/dense.bin", std::ios::binary);
     if (!dense) {

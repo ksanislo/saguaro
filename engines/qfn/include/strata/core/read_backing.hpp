@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::core {
@@ -69,15 +70,24 @@ inline int64_t read_back_cells(int64_t q, int64_t ahead, int64_t request_end) {
     return std::min(request_end, q + std::max<int64_t>(1, ahead));
 }
 
+/// S-refusal-words (P124q review, LOW 2): the fixed parts of the refusal texts, named here because
+/// read_refusal() decides on exactly these substrings and the producers (prefill.cpp's staging gate,
+/// generate.cpp's read loop) build their messages FROM them - a reworded message can no longer silently
+/// turn a survivable refusal into ERR + exit (read_backing_test.cpp pins every producer's text).
+inline constexpr std::string_view kRefusalStagingHold = "the K/V staging and the backed context hold";
+inline constexpr std::string_view kRefusalLoanShort = "its loan was laid out for a shorter read";
+inline constexpr std::string_view kRefusalStagingEnds = "the K/V staging ends at cell";
+inline constexpr std::string_view kRefusalBackLimit = "the read reaches past the cells this conversation can back";
+
 /// P124q (mangonel, 11-28): was this read REFUSED by a coverage gate - the K/V staging or the backed context
 /// stopping short of the chunk (prefill's segment check and the read loop's matching checks)?  A refusal is the
 /// engine saying "not this read": THAT request ends with this error; the engine itself is well.  Anything else
 /// (a failed upload, a device fault) keeps its old meaning of an engine failure.
 inline bool read_refusal(const std::string& e) {
-    return e.find("the K/V staging and the backed context hold") != std::string::npos ||
-           e.find("its loan was laid out for a shorter read") != std::string::npos ||
-           e.find("the K/V staging ends at cell") != std::string::npos ||
-           e.find("the read reaches past the cells this conversation can back") != std::string::npos;
+    return e.find(kRefusalStagingHold) != std::string::npos ||
+           e.find(kRefusalLoanShort) != std::string::npos ||
+           e.find(kRefusalStagingEnds) != std::string::npos ||
+           e.find(kRefusalBackLimit) != std::string::npos;
 }
 
 /// P124q: does a failed prompt read end the ENGINE?  A refused read ends only its request - the server is told

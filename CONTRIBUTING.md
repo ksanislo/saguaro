@@ -14,7 +14,7 @@ Open an issue with:
   - model and context length;
   - the engine log's `glm fast:`, `glm split`, `glm stat:` and `glm spec:` lines.
 
-  For numbers comparable with the README's [speed tables](README.md#how-fast-is-it), measure the way `--bench` does: three questions of 256 tokens,
+  For numbers comparable with the [speed tables](docs/BENCHMARKS.md#how-fast-is-it), measure the way `--bench` does: three questions of 256 tokens,
   greedy, thinking off, one short warm-up first; prefill (reading the prompt) at 2048 and 8192 tokens.
 
 Name your Saguaro version (`VERSION`, or the commit). Say what you measured and what you didn't.

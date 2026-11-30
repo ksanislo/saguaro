@@ -157,7 +157,10 @@ expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512).
 (`SAGUARO_IK2_EP_SPLIT`, GPU 1's share), each GPU with its own cache and link; attention and the KV cache stay on GPU 0.
 Without it the layers are split between the GPUs.
 
-**Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
+**Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop` -
+its solo line adds `keepread` where a STOP keeps the read at the chunk boundary its passes ran to (off with
+`SAGUARO_IK2_KEEP=0`, KV-streaming or KV-Q4, or a drafter without `SAGUARO_IK2_DRAFT_SNAP`); `--parallel` says
+`READY <ctx> stop multi=N` and no word, since a stopped reader's slot is reset and its prompt dropped - then
 `GEN`, `PP`, `T`, `DONE`, `STOP`), keeps the conversation's cache for its next turn, and ends a request at
 `<|content_model_end_sampling|>` and `<|endoftext|>` (`--eos` to change). The server side:
 
@@ -441,8 +444,10 @@ routes them with its own table and runs the picks it holds with the token path's
 those picks' places before the sum - so every row and the sum's order are one card's, and the answers do not depend
 on which card holds an expert (two cards of one kind: the one-card offload path's answers, checked on the CLI and the
 server's answers, tool calls, pictures and loop guard). Copies between the cards: peer to peer only where the driver
-offers it, the IOMMU translates neither card and a test copy at load arrives intact, else through pinned host memory
-(`SAGUARO_IK2_HOST_STAGE=1` forces that; the same answers). Drafting is off on two cards (a NOTE; not checked against plain
+offers it, the IOMMU translates neither card and a test copy at load arrives intact, else the shorter wait of the
+driver's copy and pinned host memory, timed at load (`SAGUARO_IK2_HOST_STAGE=1` forces the latter, `SAGUARO_LINK_PICK=driver`
+the former; the same answers: on an RTX 5080 + RTX 4060 Ti without P2P, 97-116 us a round trip against 120-170 us by
+the driver). Drafting is off on two cards (a NOTE; not checked against plain
 decoding there yet). Measured on 2x V100 (FP16 cache, 32K context, a 2K prompt): two 12 GB cards (emulated) 78.7
 tok/s answers / 1186 tok/s prompts, two 8 GB cards 46.3 / 935 (one 8 GB card: 15.0 / 927). The prompts stream the
 second card's experts from RAM, so they run at the offload path's speed. On Windows the setup offers one card (two

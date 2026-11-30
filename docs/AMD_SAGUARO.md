@@ -300,6 +300,15 @@ Correctness against the T4 build (the same five 12-29K-token prompts, 5,150 teac
 same top token 96.8% of the time (99.8% where the T4 is confident), perplexity 0.2% lower; the T4 against itself is
 bit-identical. Q8_0 (177 GB) on the same PC: KL 0.0050 against the T4's Q8_0, answers at 14-15 tok/s, prompts read at 73-315 tok/s (70 GB of its experts in RAM, ~50 GB read from the SSD as they are routed). MTP drafting does not change the answers on AMD (the same greedy tokens with it on and off). Not checked on AMD yet: pictures (the setup downloads the tower and builds its reader now, but no AMD run of one is measured here) and two AMD GPUs (the setup offers one card there).
 
+### Ling-3.2-air
+
+`./saguaro.sh --setup --backend hip --model ling-3.2-air-maya-s` (Linux). Its engine (`maya-ling`) runs on one RDNA 3 /
+3.5 / 4 GPU (gfx11 / gfx12) of 8 GB or more - the experts the card does not hold are computed from RAM, as on NVIDIA -
+or a Strix Halo / Gorgon Halo, whose memory is the RAM (the setup counts what the system leaves, less max(8 GB, 10%),
+and the engine keeps that much free beside its expert pool). Run by Maya's team on a Radeon 8065S (Gorgon Halo,
+Ubuntu, ROCm 7.14); Radeon RX 7000 / 9000 cards build the same engine but have not been run here yet. Several AMD GPUs,
+older AMD GPUs and AMD under Windows are refused by the setup in one line. docs/LING.md has the rest.
+
 ## Instinct MI300X / MI325X
 
 AMD Instinct MI300X / MI325X (`gfx942`, CDNA3) is accepted, on one GPU; the MI325X has been benched below, the MI300X itself has not

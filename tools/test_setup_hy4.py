@@ -176,8 +176,24 @@ class Fit(unittest.TestCase):
     def test_need_grows_with_the_context(self):
         self.assertAlmostEqual(F.need_gib(self.PLAN, 8192), 9.11)
         self.assertAlmostEqual(F.need_gib(self.PLAN, 16384), 9.11 + 8192 * 16640 / 2**30)
-        self.assertGreater(F.need_gib(self.PLAN, 131072), 11.0)
+        # (G4) past the elastic start step the context costs nothing at the load: the same need at 131K and 1M,
+        # so a larger ceiling changes no fit decision and no expert placement
+        self.assertAlmostEqual(F.need_gib(self.PLAN, 32768), 9.97)
+        self.assertEqual(F.need_gib(self.PLAN, 131072), F.need_gib(self.PLAN, 1048576))
+        self.assertAlmostEqual(F.need_gib(self.PLAN, 131072), 9.97)
         self.assertEqual(F.need_gib({}, 32768), 0.0)
+
+    def test_the_contexts_reach_the_models_own_1m(self):
+        # (G4: the GGUF's context_length is 1048576; the setup's menu and the page's slider follow hy4_fit)
+        self.assertEqual(F.CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        import serve.models as M
+        self.assertEqual(M.HY4_CONTEXTS, F.CONTEXTS)
+        self.assertEqual(F.START_STEP, 32768)      # (the elastic start step: src/hy4/hy4_elastic.hpp's host step)
+        # the measured layout still recommends 131K, and its need stops at the step (9.97, not 11.5)
+        lay = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-s")
+        self.assertEqual(lay["context"], 131072)
+        self.assertAlmostEqual(lay["need_gib"], 9.97)
+        self.assertTrue(lay["fits"])
 
     def test_the_flags_are_the_engines_own(self):
         src = (ROOT / "src" / "hy4" / "hy4_main.cpp").read_text(encoding="utf-8")

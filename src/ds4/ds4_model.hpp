@@ -142,6 +142,8 @@ struct Stats {
     double store_wait_ms = 0.0;
     double prof_ms[6] = {};          // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
     int64_t prof_tokens = 0;         // shared expert, experts' gate / up, the wait for the CPU lane, down + post)
+    double prof_dev_ms[2][6] = {};   // (the same by CUDA0 / CUDA1 apart) and the profiled steps' rows in all
+    int64_t prof_rows = 0;
     // lookahead (decode windows of one): the picks of layers guessed a layer before (the next layer's gate on this
     // layer's FFN input), of them in the guess's top k / in all its guesses / in the guess two layers before; the picks
     // read from the files, of them prefetched early; experts prefetched early
@@ -311,7 +313,8 @@ public:
     size_t reader_check_notes() const;
     /// Engram lookups so far: decode's rows / hits / reads, then the background reads' (out[0..5])
     void reader_eg_counts(int64_t out[6]) const;   // (device-wide syncs / off-thread run calls counted while a run was in flight)
-    /// DS4_ELASTIC_CONV=1 (--parallel): every conversation's KV backed as it grows, out of one pool made at load.
+    /// elastic KV (PLAN-ds4-elastic; DS4_ELASTIC_CONV=1 forces it on, =0 off): every conversation's KV backed as it
+    /// grows, out of one pool made at load.
     /// seq_backed: the positions s holds now (max_context where not elastic);
     /// seq_can_back: whether the pool could back s to `tokens` now; seq_reserve: s backed to `tokens` (false: the pool
     /// is short, nothing taken); seq_release: s's backing back to the pool and its state cleared (set it aside first).

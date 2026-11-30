@@ -317,6 +317,15 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(p["pinned_declared_gib"], 3.35)      # (the larger of the two K/V lines)
         self.assertIsNone(p["expert_pool_gb"])
 
+    # G3: saguaro-hy4 with KV streaming - the lazy line pins nothing at the load and names the ceiling a
+    # conversation can grow it to (the declared pin, GLM's P125g reading); the eager fallback's line (and a start
+    # without streaming) states none, as it always did.  "the newest N positions in VRAM" is rows, not experts.
+    HY4_STREAM = ("INFO kv_streaming=on kv_resident=32768 kv_host_gb=0.00 (the indexed layers' rows: the newest "
+                  "32768 positions in VRAM, every position in pinned memory: the rows' pin grows with use: "
+                  "0 MiB of pinned RAM at start, up to 2.55 GB)")
+    HY4_STREAM_EAGER = ("INFO kv_streaming=on kv_resident=32768 kv_host_gb=2.55 (the indexed layers' rows: the "
+                        "newest 32768 positions in VRAM, every position in pinned memory)")
+
     def test_mm3_ds4_and_hy4_equivalents(self):
         self.assertEqual(MV.parse_placement(self.MM3)["experts_vram"], 9216.0)
         self.assertEqual(MV.parse_placement(self.MM3)["experts_ram_gib"], 0.0)      # (0.0 stated, not absent)
@@ -324,6 +333,15 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(p["experts_vram"], 3072.0)
         self.assertEqual(p["experts_ram_gib"], 72.5)
         self.assertEqual(MV.parse_placement(self.HY4)["experts_vram"], 14678.0)
+
+    def test_hy4_lazy_host_rows_declare_their_ceiling(self):
+        # (G3) the lazy arena's "0 MiB at start" is what is pinned NOW - no Gi?B pattern sees it - so the
+        # declared pin is the ceiling after "up to"; the eager line states none (as before G3), and neither
+        # line's VRAM phrase counts as an expert placement
+        p = MV.parse_placement(self.HY4_STREAM)
+        self.assertEqual(p["pinned_declared_gib"], 2.55)
+        self.assertIsNone(p["experts_vram"])
+        self.assertEqual(MV.parse_placement(self.HY4_STREAM_EAGER)["pinned_declared_gib"], None)
 
     @staticmethod
     def prow(context, placement, pinned=0.0, rss=40000.0, gpu=None):

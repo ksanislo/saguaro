@@ -2,6 +2,7 @@
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
 #include "ds4_iq.cuh"
 #include "ds4_iq1_codes.hpp"
+#include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
@@ -408,10 +409,31 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         const uint8_t* ql = b + 64 * hf + 32 * (qt & 1);
         const uint8_t* qh = b + 128 + 32 * hf;
         const int8_t* sc = (const int8_t*) (b + 192 + 8 * hf + 2 * qt);
+#if !defined(DS4_IQ_Q6_LD2)
+        // (ql's and qh's 32 bytes each from 9 aligned words, shifted into place: a block is 2-byte aligned, and ld2's
+        //  two 16-bit loads a word made 32 loads a sub-block - a Q6_K GEMV of one column is bound by them on a V100.
+        //  The words read: ql's from 2 bytes before it at most - inside the block, or the 2 bytes before a block that
+        //  starts 2 bytes past a word, inside the matrix's allocation as mv's check of its start - to 2 bytes past its
+        //  end (qh's start); qh's to the scales.  The same bytes: the same bits)
+        const uint32_t sh = 8u * (uint32_t) ((uintptr_t) ql & 3u);   // (ql and qh: both the block's alignment)
+        const uint32_t* la = (const uint32_t*) ((uintptr_t) ql & ~(uintptr_t) 3);
+        const uint32_t* ha = (const uint32_t*) ((uintptr_t) qh & ~(uintptr_t) 3);
+        uint32_t lw[9], hw[9];
+#pragma unroll
+        for (int t = 0; t < 9; ++t) {
+            lw[t] = la[t];
+            hw[t] = ha[t];
+        }
+#endif
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
+#if !defined(DS4_IQ_Q6_LD2)
+            const uint32_t v = ((__funnelshift_r(lw[t], lw[t + 1], sh) >> (4 * (qt >> 1))) & 0x0f0f0f0fu) |
+                               (((__funnelshift_r(hw[t], hw[t + 1], sh) >> (2 * qt)) & 0x03030303u) << 4);
+#else
             const uint32_t v = ((ld2(ql + 4 * t) >> (4 * (qt >> 1))) & 0x0f0f0f0fu) |
                                (((ld2(qh + 4 * t) >> (2 * qt)) & 0x03030303u) << 4);
+#endif
             // (each byte v - 32 for v in 0..63, no carry between them: v ^ 32, the top two bits set where v < 32)
             const uint32_t lo = (~v) & 0x20202020u;
             s.q[t] = (int) ((v ^ 0x20202020u) | (lo << 1) | (lo << 2));
@@ -765,6 +787,21 @@ __device__ __forceinline__ int mv_held(int lane) {
     for (int t = 0; (1 << t) < N; ++t) j |= ((lane >> (4 - t)) & 1) << t;
     return j;
 }
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: a negative limit = the post-SiLU clamp; every other engine takes the #else)
+__device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // (ds4_gguf.cu's; < 0: post-SiLU clamp)
+    if (limit > 0.0f) {
+        gv = fminf(gv, limit);
+        uv = fminf(fmaxf(uv, -limit), limit);
+        return fmul_no_fma(__fdiv_rn(gv, fadd_no_fma(1.0f, expf(-gv))), uv);
+    }
+    const float act = __fdiv_rn(gv, fadd_no_fma(1.0f, expf(-gv)));
+    if (limit < 0.0f) {
+        const float L = -limit;
+        return fmul_no_fma(fminf(act, L), fminf(fmaxf(uv, -L), L));
+    }
+    return fmul_no_fma(act, uv);
+}
+#else
 __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // (ds4_gguf.cu's)
     if (limit > 0.0f) {
         gv = fminf(gv, limit);
@@ -772,6 +809,7 @@ __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // 
     }
     return fmul_no_fma(__fdiv_rn(gv, fadd_no_fma(1.0f, expf(-gv))), uv);
 }
+#endif
 // MiniMax-M3.1's swigluoai (mm3_exl3.cu's: the same operations)
 __device__ __forceinline__ float swigluoai(float gv, float uv, float limit) {
     if (limit > 0.0f) {
@@ -782,14 +820,19 @@ __device__ __forceinline__ float swigluoai(float gv, float uv, float limit) {
 }
 // The gate / up kernels' epilogue, a template parameter EPI (DeepSeek's kernels: EPI 0, the code they always had):
 //   0  gate and up in one pass, h = DeepSeek's clamped SwiGLU      1  ... h = swigluoai (Args::act kActOai)
-//   2  the gate alone, its F32 sums out (h, or SetArgs::graw)       3  the up alone, h = swigluoai(those sums, up)
+//   2  the gate alone, its F32 sums out (h, or SetArgs::graw)       3  the up alone, h = act_split(those sums, up)
 // 2 then 3: a layer whose gate and up are of different types (Args::tu) - each value the one pass's
 template <int EPI>
 constexpr bool kBoth = EPI < 2;   // (gate and up in this pass)
 template <int EPI>
-__device__ __forceinline__ float act_out(float gv, float uv, float limit) {
-    if constexpr (EPI == 0) return swiglu(gv, uv, limit);
+__device__ __forceinline__ float act_out(float gv, float uv, float limit, int pexp = 0) {
+    if constexpr (EPI == 0) return pexp ? maya::ds4::par::swiglu_portable(gv, uv, limit) : swiglu(gv, uv, limit);
     else return swigluoai(gv, uv, limit);
+}
+// EPI 3's h: the gate's sums (EPI 2's) with the up's, the one pass's epilogue for the layer's activation (act: Args /
+// SetArgs::act) - kActOai: swigluoai (EPI 1's); kActSwiglu: EPI 0's, maya-ling's post-SiLU clamp included
+__device__ __forceinline__ float act_split(float gv, float uv, float limit, int act, int pexp = 0) {
+    return act == kActOai ? swigluoai(gv, uv, limit) : act_out<0>(gv, uv, limit, pexp);
 }
 template <int EPI>
 constexpr int kRole0 = EPI == 3 ? 1 : 0;   // the matrix the pass reads first (3: the up)
@@ -907,7 +950,11 @@ __device__ __forceinline__ int live_groups(const Args& a, int groups) {
 // grid (n_ff / (8 RW RP), groups): RW rows of the gate and of the up a warp a pass, NE of the group's entries a pass
 // (each sub-block decoded once for them) -> h = the clamped swiglu (EPI: act_out's).  PS (RP 1): the persistent grid
 // above, an item the full grid's block (bx, group)
-template <int T, int NE, int RP = 1, bool AH = false, int RW = kGuRW, int EPI = 0, bool PS = false>
+// PAIR (RW 2): 16 lanes a row, each lane's sub-blocks in two sums - kb = lane, lane + 32, .. and lane + 16, lane + 48, ..,
+// the sums RW 1's lanes lane and lane + 16 make - added, then lanes_sum<2>: RW 1's tree (its xor-16 step that add), the
+// same bits as RW 1 with half the lanes a row (a V100, Hy4's 1536-wide experts: 48 sub-blocks were 2 for lanes 0-15
+// and 1 for 16-31)
+template <int T, int NE, int RP = 1, bool AH = false, int RW = kGuRW, int EPI = 0, bool PS = false, bool PAIR = false>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
@@ -949,9 +996,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                 if (row >= a.n_ff) continue;   // (a whole warp: n_ff % (8 RW) == 0)
                 const uint8_t* g = blob + a.tr[kRole0<EPI>] + (size_t) row * rb;
                 const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
-                float ag[NE], au[NE];
+                float ag[NE], au[NE], bg[NE], bu[NE];
 #pragma unroll
-                for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+                for (int i = 0; i < NE; ++i) ag[i] = au[i] = bg[i] = bu[i] = 0.0f;
+                bool odd = false;   // (PAIR: this step's sum - kb's (kb - lane) / 16 odd: the second)
                 Ahead<T, AH, CT> pg, pu;
                 if (lane < nsb) {
                     pg.load(g, lane);
@@ -972,11 +1020,24 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                             const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
                             const int4 xa = xp[0], xb = xp[1];
                             const float dx = a.xd[(size_t) xr[i] * nsb + kb];
-                            ag[i] = fma_no_contract(dx, sub_dot<T>(sg, xa, xb), ag[i]);
-                            if constexpr (TWO) au[i] = fma_no_contract(dx, sub_dot<T>(su, xa, xb), au[i]);
+                            if (PAIR && odd) {
+                                bg[i] = fma_no_contract(dx, sub_dot<T>(sg, xa, xb), bg[i]);
+                                if constexpr (TWO) bu[i] = fma_no_contract(dx, sub_dot<T>(su, xa, xb), bu[i]);
+                            } else {
+                                ag[i] = fma_no_contract(dx, sub_dot<T>(sg, xa, xb), ag[i]);
+                                if constexpr (TWO) au[i] = fma_no_contract(dx, sub_dot<T>(su, xa, xb), au[i]);
+                            }
                         }
                     pg = ng;
                     if constexpr (TWO) pu = nu;
+                    if constexpr (PAIR) odd = !odd;
+                }
+                if constexpr (PAIR) {
+#pragma unroll
+                    for (int i = 0; i < NE; ++i) {
+                        ag[i] = fadd_no_fma(ag[i], bg[i]);
+                        if constexpr (TWO) au[i] = fadd_no_fma(au[i], bu[i]);
+                    }
                 }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
@@ -984,10 +1045,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                         float* hp = &a.h[(size_t) es[i] * a.n_ff + row];
                         if constexpr (TWO) {
                             const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
-                            if (lane == 0) *hp = act_out<EPI>(gv, uv, a.limit);
+                            if (lane == 0) *hp = act_out<EPI>(gv, uv, a.limit, a.pexp);
                         } else {
                             const float v = lanes_sum<RW>(ag[i]);   // (EPI 2: the gate's sums; 3: the up's)
-                            if (lane == 0) *hp = EPI == 2 ? v : swigluoai(*hp, v, a.limit);
+                            if (lane == 0) *hp = EPI == 2 ? v : act_split(*hp, v, a.limit, a.act, a.pexp);
                         }
                     }
             }
@@ -1155,7 +1216,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
             else if constexpr (TWO)
                 a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(act_out<EPI>(ag[i][j], au[i][j], a.limit)));
             else if constexpr (EPI == 2) a.graw[lr * a.n_ff + c] = ag[i][j];
-            else a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(swigluoai(a.graw[lr * a.n_ff + c], ag[i][j], a.limit)));
+            else a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + c], ag[i][j], a.limit, a.act)));
         }
     }
 }
@@ -1214,7 +1275,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         wm::fill_fragment(fu[j], 0.0f);
     }
     const int tr = tid >> 2, tq = tid & 3;
-    for (int kb = 0; kb < K / 32; ++kb) {
+    auto stage = [&](int kb, Tiles& Tl) {
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
             float w8[8];
             deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
@@ -1239,7 +1300,8 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                 Tl.x[tr][tq * 8 + j] = v;
             }
         }
-        __syncthreads();
+    };
+    auto mma = [&](Tiles& Tl) {
 #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             wm::fragment<wm::matrix_a, 16, 16, 16, wh, wm::row_major> fa;
@@ -1255,6 +1317,12 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                 }
             }
         }
+    };
+    for (int kb = 0; kb < K / 32; ++kb) {   // (saguaro: one tile a block, as before - the upstream double-buffered k-steps
+                                           //  (#1296) and the RM > 1 rows need the block's-rows size the hy4 copy keeps)
+        stage(kb, Tl);
+        __syncthreads();
+        mma(Tl);
         __syncthreads();
     }
     float* ow = reinterpret_cast<float*>(smem) + (size_t) warp * 16 * 16;   // (the K loop's last barrier: tiles free)
@@ -1272,7 +1340,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             if constexpr (!GATE_UP) a.y[lr * a.ldo + c] = ow[i];
             else if constexpr (TWO) a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(ow[i]));
             else if constexpr (EPI == 2) a.graw[lr * a.n_ff + c] = ow[i];
-            else a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(swigluoai(a.graw[lr * a.n_ff + c], ow[i], a.limit)));
+            else a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + c], ow[i], a.limit, a.act)));
         }
         __syncthreads();
     }
@@ -1449,7 +1517,7 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
                     if constexpr (!GATE_UP) a.y[lr * a.ldo + row] = v0;
                     else if constexpr (TWO) a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_out<EPI>(v0, v1, a.limit)));
                     else if constexpr (EPI == 2) a.graw[lr * a.n_ff + row] = v0;
-                    else a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(swigluoai(a.graw[lr * a.n_ff + row], v0, a.limit)));
+                    else a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + row], v0, a.limit, a.act)));
                 }
             }
     }
@@ -1551,6 +1619,14 @@ bool tc_ok() {
         case kQ8_0: F(kQ8_0); break;       \
         default: DS4_IQ_SWITCH(t, F)       \
     }
+// ... and the experts' roles with the clamped SwiGLU (kActSwiglu), which also take Q6_K and Q8_0: the Q4_K_M quants'
+// recipe gives Q6_K to some layers' down, and maya-hy4 rounds Hy4-flash's BF16 MTP experts to Q8_0 (expert_supported)
+#define DS4_IQ_SWITCH_EXP(t, F)            \
+    switch (t) {                           \
+        case kQ6_K: F(kQ6_K); break;       \
+        case kQ8_0: F(kQ8_0); break;       \
+        default: DS4_IQ_SWITCH(t, F)       \
+    }
 
 // IQ1's token / window kernels: RP rows passes a block (1 or 4), AH the loads a step ahead - measured per platform
 // (ds4_gguf_test --bench-q), the defaults below; DS4_IQ_RP=1|4 and DS4_IQ_AHEAD=0|1 choose (the same sums either way)
@@ -1643,6 +1719,11 @@ unsigned persist_blocks(long long items) {
 #endif
 
 // grid.x: the blocks of one pass (n / (kWarps RW))
+// (gate_up_kernel's PAIR form for the token windows' experts - SAGUARO_IQ_GU_PAIR=0: a row a warp, as before)
+static bool gu_pair() {
+    static const bool on = !(std::getenv("SAGUARO_IQ_GU_PAIR") && std::getenv("SAGUARO_IQ_GU_PAIR")[0] == '0');
+    return on;
+}
 template <int T, int NE, int EPI = 0>
 void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
 #if DS4_IQ_PERSIST_BUILD
@@ -1661,6 +1742,15 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
         if (rp && ah) { pdl_launch(gate_up_kernel<T, NE, 4, true, kGuRW, EPI>, g4, kThreads, 0, s, a, ng); return; }
         if (rp) { pdl_launch(gate_up_kernel<T, NE, 4, false, kGuRW, EPI>, g4, kThreads, 0, s, a, ng); return; }
         if (ah) { pdl_launch(gate_up_kernel<T, NE, 1, true, kGuRW, EPI>, grid, kThreads, 0, s, a, ng); return; }
+    }
+    // (PAIR: 2 rows a warp, RW 1's bits - a V100, Hy4's experts: IQ2_XXS -12..-20% at 1-4 entries an expert, IQ3_XXS
+    //  -17% at one and 2-5% slower at more, its doubled sums' registers; other types: as before)
+    if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
+        if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
+            pdl_launch(gate_up_kernel<T, NE, 1, false, 2, EPI, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int) grid.y);
+            return;
+        }
     }
     pdl_launch(gate_up_kernel<T, NE, 1, false, kGuRW, EPI>, grid, kThreads, 0, s, a, (int) grid.y);
 }
@@ -1765,8 +1855,8 @@ void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
     else if (a.max_rows <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
     else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
 }
-// a set's gate and up of different types (SetArgs::tu, kActOai only): two passes, the gate's sums in graw between them
-bool split_gu(const SetArgs& a) { return a.act == kActOai && a.tu != 0 && a.tu != a.tg; }
+// a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
+bool split_gu(const SetArgs& a) { return a.tu != 0 && a.tu != a.tg; }
 // the gate / up's inputs (the up's own type too) and the down's in whole blocks of their types (256 values; IQ4_NL's 32)
 bool k_whole(int n_embd, int n_ff, int tg, int tu, int td) {
     return n_embd % block_values(tg) == 0 && (tu == 0 || n_embd % block_values(tu) == 0) && n_ff % block_values(td) == 0;
@@ -1774,6 +1864,7 @@ bool k_whole(int n_embd, int n_ff, int tg, int tu, int td) {
 bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     const int K = gu ? a.n_embd : a.n_ff;
     if (gu && a.act != kActSwiglu && (a.tg == kMXFP4 || (split_gu(a) && a.graw == nullptr))) return false;
+    if (gu && split_gu(a) && (a.graw == nullptr || a.tg == kMXFP4 || a.tu == kMXFP4)) return false;
     LightBuf* b = light_buf(s, K);
     if (b == nullptr) return false;
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
@@ -1792,6 +1883,15 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
 #define LO3_(T) launch_light<T, true, 3>(a, *b, s)
         DS4_IQ_SWITCH(a.tu, LO3_)
 #undef LO3_
+        return true;
+    }
+    if (gu && split_gu(a)) {   // (the clamped SwiGLU, gate and up of different types: maya-ling's - as MiniMax's two)
+#define LS2_(T) launch_light<T, true, 2>(a, *b, s)
+        DS4_IQ_SWITCH_EXP(a.tg, LS2_)
+#undef LS2_
+#define LS3_(T) launch_light<T, true, 3>(a, *b, s)
+        DS4_IQ_SWITCH_EXP(a.tu, LS3_)
+#undef LS3_
         return true;
     }
     if (gu) {
@@ -1854,6 +1954,8 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
 }  // namespace
 
 bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
+bool down_supported(int t) { return expert_supported(t); }
+bool expert_supported(int t) { return t == kQ6_K || t == kQ8_0 || supported(t); }
 bool mv_supported(int t) { return block_bytes(t) > 0; }
 
 int block_bytes(int t) {
@@ -1914,6 +2016,16 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 #define GO3_(T) gu_ne<T, 3>(a, grid, ne_max, s)
         DS4_IQ_SWITCH(a.tu, GO3_)
 #undef GO3_
+        return true;
+    }
+    if (a.tu != 0 && a.tu != a.tg) {   // the clamped SwiGLU, gate and up of different types (maya-ling's): two passes
+        if (!expert_supported(a.tg) || !expert_supported(a.tu)) return false;
+#define GS2_(T) gu_ne<T, 2>(a, grid, ne_max, s)
+        DS4_IQ_SWITCH_EXP(a.tg, GS2_)
+#undef GS2_
+#define GS3_(T) gu_ne<T, 3>(a, grid, ne_max, s)
+        DS4_IQ_SWITCH_EXP(a.tu, GS3_)
+#undef GS3_
         return true;
     }
 #define GU_(T) gu_ne<T>(a, grid, ne_max, s)
@@ -2016,6 +2128,7 @@ bool mmq_wanted(const SetArgs& a, bool gate_up) {
     if (a.ldx < (gate_up ? a.n_embd : a.n_ff) || a.ldo < (gate_up ? a.n_ff : a.n_embd)) return false;
     if (gate_up && a.ldx % 4 != 0) return false;   // the MMQ quantizer loads float4s
     if (gate_up ? (a.xf == nullptr || a.h == nullptr) : (a.xh == nullptr || a.y == nullptr)) return false;
+    if (gate_up && a.tu != 0 && a.tu != a.tg) return false;   // (MMQ's gate / up: one type for both)
     const int type = gate_up ? a.tg : a.td;
     if (type != kIQ2_S && type != kIQ2_XXS && type != kIQ3_S && type != kIQ3_XXS && type != kIQ1_S) return false;
     if (a.max_rows < mmq_min_rows(type)) return false;   // (no expert of the set would take it)
@@ -2130,9 +2243,25 @@ __global__ void mmq_epilogue(const float* __restrict__ g, uint16_t* __restrict__
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * nff) return;
     const int r = i / nff, c = i - r * nff;
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only)
+    const float g0 = g[(size_t) r * 2 * nff + c];
+    const float u0 = g[(size_t) r * 2 * nff + nff + c];
+    float v;
+    if (limit > 0.0f) {
+        const float gv = fminf(g0, limit);
+        const float uv = fminf(fmaxf(u0, -limit), limit);
+        v = gv / (1.0f + __expf(-gv)) * uv;
+    } else if (limit < 0.0f) {
+        const float L = -limit;
+        v = fminf(g0 / (1.0f + __expf(-g0)), L) * fminf(fmaxf(u0, -L), L);
+    } else {
+        v = g0 / (1.0f + __expf(-g0)) * u0;
+    }
+#else
     const float gv = fminf(g[(size_t) r * 2 * nff + c], limit);
     const float uv = fminf(fmaxf(g[(size_t) r * 2 * nff + nff + c], -limit), limit);
     const float v = gv / (1.0f + __expf(-gv)) * uv;
+#endif
     h[(size_t) r * ldo + c] = __half_as_ushort(__float2half_rn(v));
 }
 
@@ -2391,6 +2520,16 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
 #define SO3_(T) launch_set<T, true, 3>(t, grid, s)
         DS4_IQ_SWITCH(a.tu, SO3_)
 #undef SO3_
+        return true;
+    }
+    if (split_gu(a)) {   // the clamped SwiGLU, gate and up of different types (maya-ling's): the same two passes
+        if (!expert_supported(a.tg) || !expert_supported(a.tu)) return false;
+#define SS2_(T) launch_set<T, true, 2>(t, grid, s)
+        DS4_IQ_SWITCH_EXP(a.tg, SS2_)
+#undef SS2_
+#define SS3_(T) launch_set<T, true, 3>(t, grid, s)
+        DS4_IQ_SWITCH_EXP(a.tu, SS3_)
+#undef SS3_
         return true;
     }
 #define SG_(T) launch_set<T, true>(t, grid, s)
