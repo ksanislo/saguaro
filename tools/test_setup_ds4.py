@@ -412,7 +412,8 @@ class Config(unittest.TestCase):
 
     def test_hip_ram_store(self):
         def store(quant, old=None, win=False):
-            (self.root / "maya-ds4-hip.json").unlink(missing_ok=True)
+            for name in ("maya-ds4-hip.json", "saguaro-ds4-hip.json"):   # (the one before: either family's name)
+                (self.root / name).unlink(missing_ok=True)
             if old is not None:
                 (self.root / "maya-ds4-hip.json").write_text(json.dumps(old))
             pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201", "name": "RX 9070 XT", "vram_gb": 16}]}
