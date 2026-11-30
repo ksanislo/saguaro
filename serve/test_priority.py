@@ -2122,6 +2122,28 @@ class RequestFields(Env):
             with self.assertRaises(ValueError, msg=repr(bad)):             #  other wrong value (ONE name)
                 svc.check_request({"messages": [], "priority": bad})
 
+    def test_a_key_gives_its_requests_a_level_and_a_ceiling(self):
+        # (S9 / 1.2.5): the authenticating key sits under the body and the header, above the config's default; its
+        #  max_priority caps the result and logs one line per key, naming the key by name and never the key.
+        svc = self.svc
+        req = {"messages": [], "_key_priority": PRIORITY_LOW}            # the key's default, no body or header
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        req = {"messages": [], "priority": "high", "_key_priority": PRIORITY_LOW}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)               # the body still wins the key's default
+        req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            svc.check_request(req)
+            self.assertEqual(req["_priority"], PRIORITY_LOW)            # the ceiling caps a body "high" to low
+            req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+            svc.check_request(req)                                      # again on the same key: not logged twice
+        self.assertIn("key 'agents': priority high asked, low allowed", out.getvalue())
+        self.assertEqual(out.getvalue().count("priority high asked"), 1)
+        req = {"messages": [], "priority": "low", "_key_max_priority": PRIORITY_HIGH}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)                # a ceiling never lifts a lower ask
+
     def test_the_metrics_rows_and_the_live_state_carry_it(self):
         answer = "".join(random.Random(9).choices(string.ascii_lowercase, k=60))     # (no loop)
         self.svc.engine = MockEngine(self.tok, [answer], tok_s=25)                   # slow: it is still running
