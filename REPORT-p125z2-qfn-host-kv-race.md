@@ -17,11 +17,11 @@ READS of the elastic range, and the table previously showed neither):
 
 | site | enters |
 |---|---|
-| `qsa_layer` decode append epilogues — `layer.cpp:3316` | `HostGateGuard` over the capturable step-5…9 block; each host write picks its pool via `qsa_host_write_covers(st, pos + 1)` (`layer.cpp:3317`): false → the launch gets **no host pools** and the event goes to the ring (`bound-fail`), the VRAM page still writes. The nested `qsa_kv_resolve` guard is now safe (the reader gate is re-entrant per thread — FIX-FIRST 2) |
+| `qsa_layer` decode append epilogues — `layer.cpp:3326` | `HostGateGuard` over the capturable step-5…9 block; each host write picks its pool via `qsa_host_write_covers(st, pos + 1)` (`layer.cpp:3327`): false → the launch gets **no host pools** and the event goes to the ring (`bound-fail`), the VRAM page still writes. The nested `qsa_kv_resolve` guard is now safe (the reader gate is re-entrant per thread — FIX-FIRST 2) |
 | `qsa_kv_resolve` (miss-resolve host reads) — `layer.cpp:3112` | `HostGateGuard` for the resolve launches |
-| `qsa_rope_move` (YaRN crossing, host re-rotation) — `layer.cpp:2608` | the host half's `lim` is clamped to the backed extent, and both re-rotation launches run under a guard that CLOSES before the per-state `cudaStreamSynchronize` (FIX-FIRST 6 — the guard no longer spans the sync) |
-| prefill chunk-append host WRITE (`kv_append`/`kv_append_q4` + the HIP DMA + the keep hash) — `prefill.cpp:3981` | `HostGateGuard` spans the ENQUEUE of the append, the DMA and the keep/fingerprint only; it closes before the opt-in `SAGUARO_SEL_OVERLAP` / `SAGUARO_IDX_FP16_CHECK` / `SAGUARO_QSA_DUMP` blocks (FIX-FIRST 6); bound `qsa_host_write_covers` at `:3974` |
-| prefill drafter prompt-row WRITE — `prefill.cpp:2178` | same shape over the drafter `kv_append`/`kv_append_q4` enqueue, bound at `:2177` |
+| `qsa_rope_move` (YaRN crossing, host re-rotation) — `layer.cpp:2613` | the host half's `lim` is clamped to the backed extent, read INSIDE the guard (`:2615`, review #12 F2), and both re-rotation launches run under a guard that CLOSES before the per-state `cudaStreamSynchronize` (FIX-FIRST 6 — the guard no longer spans the sync) |
+| prefill chunk-append host WRITE (`kv_append`/`kv_append_q4` + the HIP DMA + the keep hash) — `prefill.cpp:3978` | `HostGateGuard` spans the ENQUEUE of the append, the DMA and the keep/fingerprint only; it closes before the opt-in `SAGUARO_SEL_OVERLAP` / `SAGUARO_IDX_FP16_CHECK` / `SAGUARO_QSA_DUMP` blocks (FIX-FIRST 6); bound `qsa_host_write_covers` at `:3980`, inside the guard (review #12 F2; the HIP DMA honours it too) |
+| prefill drafter prompt-row WRITE — `prefill.cpp:2177` | same shape over the drafter `kv_append`/`kv_append_q4` enqueue, bound at `:2178`, inside the guard (review #12 F2) |
 | prefill keep fingerprint host READ (`kv_host_block_match` reads `st.host` on `m.kv_copy`) — `prefill.cpp:3106` | `HostGateGuard` over the enqueue, released BEFORE the `cudaStreamSynchronize(m.kv_copy)` below it (review #11 FIX-FIRST 1 — reads are covered too, and no guard spans a sync) |
 | prefill KV prefetch host READ (`kv_stage_blocks_from_host`) — `prefill.cpp:3447` | `HostGateGuard` over the side-stream enqueue (the event record is stream-ordered, not a sync) |
 | prefill per-chunk prefix host READ (`kv_stage_blocks_from_host`, the largest host read in the engine) — `prefill.cpp:3942` | `HostGateGuard` over the `m.cs` enqueue |
@@ -57,7 +57,7 @@ works (review #11 FIX-FIRST 6).
 ## Part 3 — the ring
 
 `engines/qfn/include/strata/core/host_gate.hpp`'s sibling `host_ring.hpp`: 512 static slots
-(`reserve`/`pin`/`unpin`/`bound-fail` events: monotonic ns, host + device pointer, bytes, pool, epoch, thread
+(`reserve`/`pin`/`unpin`/`bound-fail`/`rearm` events: monotonic ns, host + device pointer, bytes, pool, epoch, thread
 hash), published per-slot by sequence so readers never tear; recording allocates nothing. `bound-fail` is
 LATCHED — one entry per pool per epoch (review #11 FIX-FIRST 5): the check runs per layer per token, so
 recording every failure turned the ring over in a couple of tokens exactly in the mode where copies run
@@ -127,24 +127,33 @@ follow-up proof (no ROCm host here).
    at the first grow/trim of a conversation, and drops to `session_loop` for a token whose gated
    `session_run_token` refuses pre-launch; `graphs_stale` likewise now retries its `SessionGraphs` re-capture
    once and serves the token on whatever graph still works, exiting only when nothing can serve the token.
-   What still surfaces as a plain window failure (rather than an inline capture-and-retry) is a stale
-   `Verifier`/`MtpDrafter` WINDOW: its gated entry refuses (an error the caller reruns; the capture path
-   re-drops-and-recaptures on the next step) instead of replaying onto a moved base, and the four verify COMMIT
-   entries re-capture outside the gates and retry the enter-check-launch up to three times before surfacing the
-   same error (review #11 FIX-FIRST 2 — with a give-back landing in the recapture-to-gate window three times
-   running, that error still ends the request). One residual left by design: the verify/MTP recaptures
-   themselves are not gated (the session captures are), so a give-back's device sync can in principle land
-   mid-verify-capture and fail it — a refused window, rerun by the caller, never a replay onto a dead base.
-   A remap mid-serve costs one failed window, not a fault.
+   Review #12 F1 closed what was left of it: a routine bump (an alias-moving grow, the caller's own included,
+   or any trim) no longer surfaces as a window failure anywhere. Every graph-replaying entry - the drafter's
+   rounds and chains, the verifier's run / prelaunch / pipelined launch, the commits - follows one shape
+   (host_gate.hpp `host_graphs_prepare` + `host_gated_launch`): grow first, drop what is stale, capture, then
+   enter -> check -> launch inside the gates. A give-back landing between the capture and the gate re-captures
+   outside the gates and tries again (3 tries). Only losing that race on every try is reported, and even
+   then the drafter serves through it (a refused chain launches nothing, the pipelined loop goes on without
+   it, and a refused draft round is a draftless window). The verifier's window and commit entries still
+   surface an error after three straight losses: each loss needs a fresh give-back landing in the
+   capture-to-gate gap. Residuals: the two batch launches (`run_slot_rows`, `batch_launch_rows`) refuse
+   that race without the retry (their stage_batch already does grow -> drop -> capture, so only the race
+   remains). The verify/MTP recaptures themselves are not gated: a give-back's device sync can land in
+   one and fail it, but a capture is never replayed onto a dead base.
 3. **A `bound-fail` ring event is a failure signal, not noise** (the Part-2 suppression's consequence): if a
    writer outruns `backed` (grow lag or a refused grow — the `capped` path in `qsa_host_grow`), the row never
    reaches the host copy and a later resolve reads stale bytes, visible only as a `bound-fail` line. Manager runs
    should treat ANY `bound-fail` line in a SIGUSR1/FATAL ring dump as a failure to investigate, not expected
    behaviour. The event is latched once per pool per epoch (review #11 FIX-FIRST 5), so one line means
    "this pool kept failing the check this epoch", not "the only failure" — and a still-failing token costs one
-   relaxed load and a compare.
-4. Bump policy is deliberately conservative: prefix grow bumps only when the alias actually moved, trims
-   always, pieces grows never. Tighter or looser policies are one-line changes in `qsa_host_grow`.
+   relaxed load and a compare. Review #12 F3: the damage no longer outlives the stretch. A grow that WIDENS
+   `backed` while the latch is set at the current epoch bumps the epoch (`host_backed_publish`, one `rearm`
+   ring event), so the graphs that baked the suppressed write recapture with it, and the bump re-arms the
+   latch. The rows lost during the stretch stay lost (a later resolve of them reads stale bytes), which is
+   why the `bound-fail` line is still a failure to investigate.
+4. Bump policy is deliberately conservative: prefix grow bumps when the alias actually moved, trims always,
+   pieces grows never - except that ANY widening grow bumps when a bound-fail is latched at the current
+   epoch (review #12 F3). Tighter or looser policies are one-line changes in `qsa_host_grow`.
 5. The ring records the pinned-whole copies too (pool `-1`) so a fault address matches any host range, and
    SIGUSR1 dumps 128 events (FATAL 64) — raise the SIGUSR1 window if repro runs need more.
 6. The card itself is the manager's run: decode tok/s and read tok/s A/B vs dev on mortar, plus the churn
