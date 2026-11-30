@@ -9,6 +9,13 @@
 #   CFG=... ./tools/card_tests/p40_sweep.sh --dry-run                # the plan (switches, runs, wall estimate) only
 #   ./tools/card_tests/p40_sweep.sh --check-only                     # just the llama-swap gate: is the P40 free?
 #   CFG=... ./tools/card_tests/p40_sweep.sh --report-only            # the table from a finished or lost run's runs.jsonl
+#   CFG=... ./tools/card_tests/p40_sweep.sh --warm                   # a throwaway load+decode before the sweep and
+#                                                                    # before every pair: the cold page cache and the
+#                                                                    # first launches are paid OUTSIDE the measured runs
+#                                                                    # (opt-in; it costs about one load per pair)
+#   CFG=... ./tools/card_tests/p40_sweep.sh --lock-clocks            # hold the card at its max clocks for the run
+#                                                                    # (sudo nvidia-smi -lgc/-lmc, given back on exit;
+#                                                                    # opt-in and never the default - production box)
 #
 # Per switch: PAIRS (5 by default) pairs of fresh servers, order rotated (a pair runs off-then-on or on-then-off by its
 # number and by the switch index, so a warming card or a neighbour's job cannot favour one arm).  Every run loads the
@@ -17,6 +24,24 @@
 # three fixed greedy prompts whose text is hashed: that hash is the identity gate, and every pair's on-arm hash must
 # equal its off-arm hash.  One extra NOISE arm (unset against unset) is the sweep's own noise floor, printed beside
 # every delta.
+#
+# Night 1 (ref/run1-table-and-runs.txt) is why the tool now insists on two things.  (1) The identity column read
+# "no runs" on every row although every run printed an ident=<hash>: one function's un-local loop variable -
+# cleanup()'s `for p in $(port_pids)` - wrote the killed engine child's pid into the sweep loop's own `p`
+# (`for p in $(seq 1 $PAIRS)`), so the SECOND arm of every pair was recorded as pair=1824531 (a pid) and the two arms
+# never shared a pair key: the pairing key was broken, the hashes were fine.  A switch whose arms never share a pair
+# number now says NO PAIR MATCH, and one whose hashes disagree says DIFFERS and prints the pair with both hashes.
+# (2) The OFF arm - the engine unchanged, so both arms are the same binary - measured 16.40, 21.40, 17.20, 16.35,
+# 21.25 tok/s: the card ran the sweep in TWO clock states and with PAIRS=2 that swing was every "result"
+# (FUSE_DECODE -47%, FUSE_WAIT +27%) while the NOISE arm claimed +-4%.  So every run records the card's own state in
+# runs.jsonl (tools/card_tests/p40_gpu_state.py: sm/mem clocks, the maximum clocks, pstate, power draw and limit,
+# temperature and clocks_throttle_reasons.*, sampled before its server starts, once with the measured requests done
+# and once at the end of the run), and the table only compares runs that measured in the same state: a delta is the
+# mean of the pair deltas over same-state pairs, the pairs it had to drop are printed with both states quoted, the
+# noise floor is the NOISE arm's own worst same-state pair, a switch that won on some same-state pairs and lost on
+# others is marked SIGN-SPLIT, and every run's state is printed with a state letter.  The sweep never changes the
+# card: --warm and --lock-clocks are the operator's call, and the table only prints the sudo nvidia-smi -lgc hint
+# (with this card's own maximum clocks) when the sweep could not keep one state.
 #
 # The switches (SWITCHES=, comma or newline separated, NAME or NAME=value; the off arm UNSETS the variable, so the
 # engine's own default is the baseline): the Tesla P100's measured stack, which never fires on a P40 because
@@ -44,6 +69,9 @@
 # The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
 # so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
 # call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
+# nvidia-smi is READ - the card guard, and three state samples per run - and WRITTEN only by --lock-clocks, which is
+# opt-in, needs root, and gives the clocks back with -rgc/-rmc when the sweep ends: without that flag the sweep
+# changes nothing on the card, whatever its table concludes.
 #
 # Production comes first: the box's llama-swap /running (SWAP_URL=, default http://127.0.0.1:8080) is checked before
 # the sweep and before EVERY run.  It must answer, and no model may be serving a request; a model merely LOADED also
@@ -54,9 +82,11 @@
 # SWAP_URL= (empty) skips the check, for a box with no llama-swap, and says so loudly.
 #
 # Needs curl, nvidia-smi and a python (the install's .venv by default); the model already set up.  Table output last,
-# plus runs.jsonl (one line per run) - a run already in it is skipped, so an interrupted sweep resumes (FRESH=1 starts
-# over).  Rough wall time per run: the load plus about 4 minutes (the 30K read dominates), so 15 arms x 10 runs is a
-# full night; --only, PAIRS=, CONTEXTS= and DECODE= scope it.
+# plus runs.jsonl (one line per run, each carrying the card state that run measured in - a line written before that
+# was recorded is still read, and its pairs are then marked "no card state") - a run already in it is skipped, so an
+# interrupted sweep resumes (FRESH=1 starts over).  Rough wall time per run: the load plus about 4 minutes (the 30K
+# read dominates), so 15 arms x 10 runs is a full night; --only, PAIRS=, CONTEXTS= and DECODE= scope it, and --warm
+# adds about one model load per pair.
 set -u -o pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
