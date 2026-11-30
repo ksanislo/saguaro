@@ -533,10 +533,13 @@ void test_experts(int D, int F, cudaStream_t s) {
                                D % light_block == 0 && F % light_block == 0;
     bool fp8 = false, bf16 = false;
 #if defined(MAYA_USE_HIP)
+    // (SAGUARO_DS4_MXFP4_WMMA_FP8 as the dispatch reads it: opt-in - unset / `0` keeps the FP16 matrix path, and mode
+    //  2 / 1 only take the FP8 kernels on gfx1200 / gfx1201, mode 2 for paired MXFP4 roles - all MXFP4 here)
     const char* use_fp8 = std::getenv("SAGUARO_DS4_MXFP4_WMMA_FP8");
     const char* no_tc = std::getenv("SAGUARO_DS4_NO_TC");
-    bf16 = use_fp8 == nullptr || std::strcmp(use_fp8, "2") == 0;
-    if ((bf16 || (use_fp8 != nullptr && std::strcmp(use_fp8, "1") == 0)) && (!no_tc || no_tc[0] != '1')) {
+    bf16 = use_fp8 != nullptr && std::strcmp(use_fp8, "2") == 0;
+    const bool want_fp8 = bf16 || (use_fp8 != nullptr && std::strcmp(use_fp8, "1") == 0);
+    if (want_fp8 && (!no_tc || no_tc[0] != '1')) {
         int device = 0;
         cudaDeviceProp prop{};
         CU(cudaGetDevice(&device));

@@ -1285,10 +1285,14 @@ __global__ void __launch_bounds__(kThreads) mx_set_fp8_wmma_kernel(const SetK a)
 #endif
 }
 
+// upstream #1243's RDNA4 FP8 matrix prefill for MXFP4 experts, taken OPT-IN (docs/UPSTREAM.md section 6: an upstream
+// change that moves answers is off until a KL run clears it): unset / `0` keeps today's FP16 matrix path byte for byte,
+// `2` takes the BF16-input E8M0 path (the one upstream made the default), `1` the amax/448 FP8 one - both only on
+// gfx1200 / gfx1201, and mode 2 only for a layer whose gate / up AND down are MXFP4 (they share a BF16 SwiGLU buffer)
 int fp8_wmma_mode() {
     static const int mode = [] {
         const char* v = std::getenv("SAGUARO_DS4_MXFP4_WMMA_FP8");
-        if (v == nullptr || std::strcmp(v, "2") == 0) return 2;
+        if (v != nullptr && std::strcmp(v, "2") == 0) return 2;
         return v != nullptr && std::strcmp(v, "1") == 0 ? 1 : 0;
     }();
     static std::atomic<int> known[64];
