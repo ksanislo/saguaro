@@ -632,7 +632,7 @@ Glm5Model::~Glm5Model() {
             SeqCtx& c = seq_[s];
             if (s > 0) {
                 for (float* d : {el_.empty() ? c.state : nullptr, el_.empty() ? c.snap : nullptr,
-                                 el_.empty() ? c.snap_pool : nullptr, c.kda_bak})
+                                 el_.empty() ? c.snap_pool : nullptr, el_.empty() ? c.pool : nullptr, c.kda_bak})
                     if (d) cudaFree(d);
                 kv_stream_free(c.kv);   // (sequence 0's is kv_, freed below)
             }
@@ -706,6 +706,7 @@ Glm5Model::~Glm5Model() {
     kv_stream_free(kv_);
     if (!el_.empty()) el_destroy();   // (every sequence's reservation, state_ among them)
     else if (state_) cudaFree(state_);
+    if (pool_x_) cudaFree(pool_x_);   // (the static state's pooled indexer keys, grown on use)
     if (sc_) cudaFree(sc_);
     if (sc_score_x_) cudaFree(sc_score_x_);
     if (d_pos_) cudaFree(d_pos_);
@@ -850,6 +851,8 @@ void Glm5Model::reset() {
     // of it (#133: a conversation taken back from a slot answered the other one's question, then looped).
     if (fast_ != nullptr) {
         cudaMemsetAsync(state_, 0, state_bytes_, fast_->cs);
+        if (pool_x_ != nullptr)
+            cudaMemsetAsync(pool_x_, 0, (size_t) pool_xbytes_, fast_->cs);   // (the bound sequence's pool rows too)
         kv_stream_reset_maps();   // (the zeroed slots hold no block now - on the same stream)
         if (fast_->md.route_err_d != nullptr) cudaMemsetAsync(fast_->md.route_err_d, 0, sizeof(int), fast_->cs);
         const bool synced = cudaStreamSynchronize(fast_->cs) == cudaSuccess;
@@ -1722,7 +1725,12 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
     const double lat_rows = (double) (kv_cells > 0 ? kv_cells : max_ctx);
     const double lat = fast ? (double) g.kv_lora * lat_rows / 2 : (double) g.kv_lora * lat_rows;
     const size_t kv_stage = kv_cells > 0 ? (size_t) g.kv_lora * 2 * (size_t) max_ctx : 0;
-    double dsa_state = 4.0 * (lat + 2.0 * g.idx_key * (double) max_ctx + (double) g.idx_key * max_pools);
+    // the fast path's pooled indexer keys start at kPoolCachePositions' pools and grow on use (static side arena,
+    // elastic reservation backed as written): the start is what the load holds, so that is what the start prices
+    const double pool_price =
+        fast ? std::min(max_pools, (double) glmfast::kPoolCachePositions / (double) std::max(1, g.idx_kpool))
+             : max_pools;
+    double dsa_state = 4.0 * (lat + 2.0 * g.idx_key * (double) max_ctx + (double) g.idx_key * pool_price);
     double kda_state = 4.0 * ((double) g.d_inner() * g.kda_head_dim + 3.0 * g.d_inner() * (g.d_conv - 1));
     // a DFlash drafter (SAGUARO_GLM_DFLASH): its file and ring on the last part; every part keeps the verify window's
     // buffers - per KDA layer its state backup and the window's inputs, and ~32 MB of rows and logits
@@ -1743,8 +1751,7 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
 #if defined(MAYA_USE_HIP)
     const bool el_plan = false;
 #else
-    const char* el_ev = getenv("SAGUARO_GLM_ELASTIC");
-    const bool el_plan = el_ev == nullptr || std::atoi(el_ev) != 0;
+    const bool el_plan = glmfast::glm_env_default_on(getenv("SAGUARO_GLM_ELASTIC"));   // (the same words as load_pack)
 #endif
     if (fast && kv_cells == 0 && el_plan) {
         const double ring = (double) std::min<int64_t>(max_ctx, glmfast::kScoreGridPositions);
@@ -2430,6 +2437,69 @@ bool Glm5Model::score_rows(int64_t pools, float*& out, std::string& err) {
     sc_score_xcap_ = cap;
     sc_bytes_ += (uint64_t) cap * sizeof(float);
     out = sc_score_x_;
+    return true;
+}
+
+// The static fast path's DSA pool cache (the pooled indexer keys, one per completed pool a layer): its own side
+// arena, kPoolCachePositions' pools at the load and doubling toward max_pools as a conversation passes them, the
+// way the score rows above grow.  The state arena therefore holds no pool rows at all: --max-context stops
+// costing the expert pool slots it never lends (card batch 8: 1.4 GB of pool rows at a 1M ceiling on a Maya-L
+// shrank the lendable prompt tail and the chunk with it, 1536 -> 1024 tokens, 16 expert passes a 20K read instead
+// of 11).  Nothing moves while a growth runs: every caller is at a step's start, between launches - the copy
+// queues behind the writes already in flight on `stream`, and cudaFree of the old arena waits for the device the
+// way score_rows' does.  SAGUARO_GLM_DSA_FFN_GRAPH can bake a DSA layer's launches into a graph, so a growth
+// clears the captured graphs (they recapture, as after any invalidation).
+bool Glm5Model::pool_grow_arena(float*& arena, int64_t& cap, std::vector<int64_t>& offs, int64_t pools,
+                                int64_t max_pools, std::string& err, cudaStream_t stream) {
+    const int64_t nc = glmfast::glm_pool_rows_grow(cap, pools, max_pools);
+    if (nc <= cap) return true;
+    const std::vector<int> dls = dsa_layers();
+    if (dls.empty()) return true;
+    float* nx = nullptr;
+    if (cudaMalloc(&nx, (size_t) dls.size() * (size_t) nc * (size_t) g_.idx_key * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        err = "glm pool: the pooled indexer keys of " + std::to_string(nc) + " pools a layer did not allocate - " +
+              std::to_string(pools) + " pools in, on CUDA" + std::to_string(dev_);
+        return false;
+    }
+    for (size_t s = 0; s < dls.size(); ++s)
+        cudaMemcpyAsync(nx + (int64_t) s * nc * g_.idx_key, arena + (int64_t) s * cap * g_.idx_key,
+                        (size_t) cap * (size_t) g_.idx_key * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    cudaFree(arena);
+    arena = nx;
+    cap = nc;
+    for (size_t s = 0; s < dls.size(); ++s) offs[(size_t) dls[s]] = (int64_t) s * nc * g_.idx_key;
+    if (fast_ != nullptr && fast_->kda_graphs.captures > 0) {
+        fast_->kda_graphs.clear();
+        ++fast_->kda_graphs.invalidations;
+    }
+    return true;
+}
+
+bool Glm5Model::pool_reserve(int64_t pools, std::string& err, cudaStream_t stream) {
+    if (pool_x_ == nullptr || pools <= pool_xcap_) return true;
+    cudaSetDevice(dev_);
+    const int64_t max_pools = std::max<int64_t>(1, max_ctx_ / std::max(1, g_.idx_kpool));
+    const int64_t was = pool_xcap_;
+    if (!pool_grow_arena(pool_x_, pool_xcap_, dsa_pool_, pools, max_pools, err, stream)) return false;
+    pool_xbytes_ = (uint64_t) dsa_layers().size() * (uint64_t) pool_xcap_ * (uint64_t) g_.idx_key * sizeof(float);
+    std::fprintf(stderr, "glm pool: CUDA%d the pooled indexer keys grow %lld -> %lld pools a layer (%.2f GB): a "
+                         "conversation passed the cached pool rows\n", dev_, (long long) was,
+                 (long long) pool_xcap_, (double) pool_xbytes_ / 1e9);
+    return true;
+}
+
+bool Glm5Model::pool_reserve_seq(int s, int64_t pools, std::string& err, cudaStream_t stream) {
+    if (s < 0 || s == cur_seq_ || seq_.empty() || s >= (int) seq_.size()) return pool_reserve(pools, err, stream);
+    SeqCtx& c = seq_[(size_t) s];
+    if (c.pool == nullptr || pools <= c.pool_cap) return true;
+    cudaSetDevice(dev_);
+    const int64_t max_pools = std::max<int64_t>(1, c.max_ctx / std::max(1, g_.idx_kpool));
+    const int64_t was = c.pool_cap;
+    if (!pool_grow_arena(c.pool, c.pool_cap, c.dsa_pool, pools, max_pools, err, stream)) return false;
+    std::fprintf(stderr, "glm pool: CUDA%d sequence %d's pooled indexer keys grow %lld -> %lld pools a layer "
+                         "(%.2f GB)\n", dev_, s, (long long) was, (long long) c.pool_cap,
+                 (double) c.pool_cap * g_.idx_key * 4.0 * (double) dsa_layers().size() / 1e9);
     return true;
 }
 
@@ -3629,6 +3699,11 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // 6. the state and scratch arenas (identical to load()), then the CPU MoE buffers
     const int64_t hc_dim = (int64_t) g_.hc * g_.n_embd;
     const int64_t max_pools = max_ctx / g_.idx_kpool;
+    // the fast path's pooled indexer keys do not ride in the state arena at the ceiling's size: the static layout
+    // carves none and gives them a side arena of kPoolCachePositions' pools that grows with the conversation
+    // (glm_memory.hpp, pool_reserve); the elastic layout lays them out in its reservation, backed as written.
+    const bool pool_side = fast_mode_;
+    const int64_t pool_cap0 = pool_side ? glmfast::glm_pool_rows_start(max_pools, g_.idx_kpool) : 0;
     int64_t floats = 2 * hc_dim;
     // the fast path keeps the DSA latent cache in FP16 (half the bytes: at 128k context ~0.8 GB more for experts on
     // each card, and the prompt attention reads half as much); the reference path (SAGUARO_GLM_SLOW) keeps F32
@@ -3661,8 +3736,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         floats += (int64_t) g_.idx_key * ik_ring_;
         dsa_ig_[(size_t) mtp_il_] = floats;
         floats += (int64_t) g_.idx_key * ik_ring_;
-        dsa_pool_[(size_t) mtp_il_] = floats;
-        floats += (int64_t) g_.idx_key * max_pools;
+        if (!pool_side) {
+            dsa_pool_[(size_t) mtp_il_] = floats;
+            floats += (int64_t) g_.idx_key * max_pools;
+        }
     }
     for (int il = 0; il < g_.n_layers; ++il) {
         if (il < l0_ || il >= l1_) continue;   // the other half's caches stay on the other device
@@ -3678,22 +3755,26 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             floats += (int64_t) g_.idx_key * ik_ring_;
             dsa_ig_[(size_t) il] = floats;
             floats += (int64_t) g_.idx_key * ik_ring_;
-            dsa_pool_[(size_t) il] = floats;
-            floats += (int64_t) g_.idx_key * max_pools;
+            if (!pool_side) {
+                dsa_pool_[(size_t) il] = floats;
+                floats += (int64_t) g_.idx_key * max_pools;
+            }
         }
     }
     state_bytes_ = (uint64_t) floats * sizeof(float);
-    // SAGUARO_GLM_ELASTIC (on by default since 1.2.5; 0 / false / no turns it off): the state reserves the whole
-    // context and backs its context-sized caches as they fill (src/core/glm_multi.cu) - the layout above is replaced
-    // by the elastic one.  CUDA only: HIP keeps the static state (el_create says so there), and an unset environment
-    // asks for nothing, so HIP stays quiet about it unless SAGUARO_GLM_ELASTIC names it explicitly
+    // SAGUARO_GLM_ELASTIC (on by default since 1.2.5; an explicit off - 0 / false / off / no, any case, "" too -
+    // turns it off; "on"/"yes"/"true" keep it on, as every other house switch: atoi's read turned `=on` into OFF):
+    // the state reserves the whole context and backs its context-sized caches as they fill (src/core/glm_multi.cu)
+    // - the layout above is replaced by the elastic one.  CUDA only: HIP keeps the static state (el_create says so
+    // there), and an unset environment asks for nothing, so HIP stays quiet about it unless SAGUARO_GLM_ELASTIC
+    // names it explicitly (the words: glmfast::glm_env_explicit_on, checked in tests/glm_memory_test.cpp)
     const char* el_env = getenv("SAGUARO_GLM_ELASTIC");
     SeqCtx ec;
     std::string el_err;
 #if defined(MAYA_USE_HIP)
-    const bool el_want = fast_mode_ && el_env != nullptr && std::atoi(el_env) != 0;
+    const bool el_want = fast_mode_ && glmfast::glm_env_explicit_on(el_env);
 #else
-    const bool el_want = fast_mode_ && (el_env == nullptr || std::atoi(el_env) != 0);
+    const bool el_want = fast_mode_ && glmfast::glm_env_default_on(el_env);
 #endif
     if (el_want && kv_cells > 0)   // (both look after the context caches' VRAM: --kv-streaming keeps its own)
         std::fprintf(stderr, "glm elastic: CUDA%d off with --kv-streaming\n", dev_);
@@ -3724,6 +3805,30 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         if (!el_err.empty()) std::fprintf(stderr, "%s - static state\n", el_err.c_str());
         cudaError_t e_ = cudaMalloc(&state_, state_bytes_);
         if (e_ != cudaSuccess) { err = std::string("pack: ") + cudaGetErrorString(e_); return false; }
+        // the pooled indexer keys' side arena (the elastic layout above carries them in its reservation instead):
+        // kPoolCachePositions' pools at the load, doubling toward max_pools on use (pool_reserve, glm_memory.hpp)
+        if (pool_side && pool_cap0 > 0) {
+            const std::vector<int> dls = dsa_layers();
+            if (!dls.empty()) {
+                pool_xcap_ = pool_cap0;
+                pool_xbytes_ = (uint64_t) dls.size() * (uint64_t) pool_cap0 * (uint64_t) g_.idx_key * sizeof(float);
+                if (cudaMalloc(&pool_x_, (size_t) pool_xbytes_) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "pack: the pooled indexer keys (" + std::to_string(pool_xbytes_ >> 20) +
+                          " MB) do not fit on CUDA" + std::to_string(dev_);
+                    return false;
+                }
+                cudaMemset(pool_x_, 0, (size_t) pool_xbytes_);
+                for (size_t s = 0; s < dls.size(); ++s)
+                    dsa_pool_[(size_t) dls[s]] = (int64_t) s * pool_xcap_ * g_.idx_key;
+                std::fprintf(stderr, "glm pool: CUDA%d the pooled indexer keys start at %lld pools a layer "
+                             "(%.2f GB) and grow with the conversation: the %lld-position ceiling's whole cache "
+                             "(%.2f GB) is not reserved\n", dev_, (long long) pool_xcap_,
+                             (double) pool_xbytes_ / 1e9, (long long) max_ctx,
+                             (double) (uint64_t) dls.size() * (uint64_t) max_pools * (uint64_t) g_.idx_key *
+                                 sizeof(float) / 1e9);
+            }
+        }
         if (kv_cells > 0 && !kv_stream_setup(kv_cells, err)) return false;
     }
     if (fast_mode_ && !seq_alloc_arenas(err)) return false;   // SAGUARO_GLM_SEQS: before the expert pool takes the rest

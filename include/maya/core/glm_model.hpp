@@ -396,8 +396,25 @@ private:
     std::vector<int32_t> follow_;                 // set_follow: the continuation; follow_at_ its next token
     size_t follow_at_ = 0, follow_differ_ = 0;
 
-    // per-layer state offsets, in floats into state_ (-1: the layer has no such state)
+    // per-layer state offsets, in floats into state_ (-1: the layer has no such state).  On the static fast path the
+    // DSA pool cache lives in its own side arena (pool_x_) and dsa_pool_ indexes that; every consumer takes its base
+    // from pool_base().  The elastic layout and the reference path keep the cache inside state_ (pool_x_ null).
     std::vector<int64_t> kda_S_, kda_conv_, dsa_lat_, dsa_ik_, dsa_ig_, dsa_pool_;
+    float* pool_x_ = nullptr;                     // the static state's pooled indexer keys (null: in state_)
+    int64_t pool_xcap_ = 0;                       // its pools per DSA layer
+    uint64_t pool_xbytes_ = 0;                    // ... and its bytes (the state/KV report follows the growth)
+    float* pool_base() const { return pool_x_ != nullptr ? pool_x_ : state_; }
+    // the bound sequence's pool cache holds `pools` completed pools (no-op without a side arena; false with err
+    // when a growth did not allocate - the old arena and its stride stay in place)
+    bool pool_reserve(int64_t pools, std::string& err, cudaStream_t stream = nullptr);
+    // ... and sequence s's (rows run several conversations' steps at once; s < 0 or the bound one: the member's)
+    bool pool_reserve_seq(int s, int64_t pools, std::string& err, cudaStream_t stream = nullptr);
+    // one arena's growth (src/core/glm_model.cu): double toward max_pools, copy every DSA layer's rows, re-stride
+    bool pool_grow_arena(float*& arena, int64_t& cap, std::vector<int64_t>& offs, int64_t pools, int64_t max_pools,
+                         std::string& err, cudaStream_t stream);
+    // the pooled indexer keys' base of one sequence (src/core/glm_rows.cu): its side arena on the static fast
+    // path, its state arena's rows otherwise - read after any growth
+    float* pool_rows_base(int sq) const;
 
 public:
     // ---- per-weight serving slots (maya::core::WSlot below): F32 pointers for the
@@ -907,6 +924,9 @@ public:
         uint64_t bytes = 0;
         int ik_ring = 0;
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
+        // the static fast path's pooled indexer keys: this sequence's own side arena (null: the cache is in `state`)
+        float* pool = nullptr;
+        int64_t pool_cap = 0;
         float *snap = nullptr, *snap_pool = nullptr, *kda_bak = nullptr;
         int last_tok = -1;
         std::vector<int64_t> img_pos;

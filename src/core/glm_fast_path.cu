@@ -1536,11 +1536,13 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaMemGetInfo(&free_b, &total_b);
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
-            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + 8 * sstride);
+            // the pooled indexer keys' side arena rides with the state in this figure (its bytes at the load)
+            const double known =
+                (double) (w_arena_bytes_ + state_bytes_ + pool_xbytes_ + sc_bytes_ + F->arena_bytes + 8 * sstride);
             std::fprintf(stderr, "glm fast: CUDA%d VRAM before the expert pool: %.2f of %.2f GB in use - dense weights %.2f, "
                                  "state/KV (%lld ctx) %.2f, activations %.2f, other (context, MTP, scratch, prompt path) "
                                  "%.2f\n", dev_, used / G, (double) total_b / G, (double) w_arena_bytes_ / G,
-                         (long long) max_ctx_, (double) state_bytes_ / G,
+                         (long long) max_ctx_, (double) (state_bytes_ + pool_xbytes_) / G,
                          (double) (sc_bytes_ + F->arena_bytes + 8 * sstride) / G, (used - known) / G);
         }
         // the budget: the free VRAM less the reserve (--vram-reserve-mib), or --expert-cache N's (pool_budget), less
@@ -7263,7 +7265,7 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     d.ig_raw = F->ig_raw;
     d.ig_cache = state_ + dsa_ig_[(size_t) il];
     d.ape = Ly.ape;
-    d.pooled = state_ + dsa_pool_[(size_t) il];
+    d.pooled = pool_base() + dsa_pool_[(size_t) il];   // (the static state keeps the cache in a side arena)
     d.idx_key = g.idx_key;
     d.kpool = g.idx_kpool;
     d.ring = ik_ring_;
@@ -7289,7 +7291,7 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
         fast_dump(s, "dsa_iq-" + std::to_string(il), F->iq, (int64_t) g.idx_heads * g.idx_key);
     }
     if (pool_done > 0 && !all) {
-        gf::dsa_score(F->iq, state_ + dsa_pool_[(size_t) il], F->iw, g.idx_key, g.idx_heads, pool_done,
+        gf::dsa_score(F->iq, pool_base() + dsa_pool_[(size_t) il], F->iw, g.idx_key, g.idx_heads, pool_done,
                       F->score, s, true);
         if (F->prof_on) F->mark("dsa_score");
     }
@@ -7563,6 +7565,11 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     if (!el_.empty() && !seq_grow(seq_index(), p + 1, err)) return false;   // elastic: position p backed
     if (kv_ != nullptr && !kv_pin(kv_, p + 1, err)) return false;   // P125g: its host pages registered (the window's too)
     FastState* F = fast_;
+    // static state: the pooled indexer keys grow with the conversation too (their side arena, kPoolCachePositions
+    // pools at the load; card batch 8: sizing them by --max-context cost the expert pool its prompt tail at 1M)
+    if (pool_x_ != nullptr &&
+        !pool_reserve((p + std::max(1, g_.idx_kpool)) / std::max(1, g_.idx_kpool), err, F->cs))
+        return false;
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
     static const bool dumps = getenv("GLM_CB_DIR") != nullptr;
@@ -7925,6 +7932,10 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
     if (!el_.empty() && !seq_grow(seq_index(), p + 1, err)) return false;
     if (kv_ != nullptr && !kv_pin(kv_, p + 1, err)) return false;   // P125g: the draft block's rows land in the host copy
     FastState* F = fast_;
+    // the draft block's own pool rows grow with the draft's position too (static side arena; as fast_layers)
+    if (pool_x_ != nullptr &&
+        !pool_reserve((p + std::max(1, g_.idx_kpool)) / std::max(1, g_.idx_kpool), err, F->cs))
+        return false;
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
     const int il = mtp_il_;
@@ -9385,8 +9396,12 @@ constexpr int64_t kSlotChunk = (int64_t) 16 << 20;   // floats: slot_save / slot
 
 // (start, floats) of each DSA cache run a slot of n positions holds on one half, in file order: in the state arena, or a
 // KV-streamed layer's latents in its host copy (kv_host[il])
+// The slot image's per-DSA-layer runs: the latent cache's rows and the pooled indexer keys' rows up to position n.
+// `state` is the state arena (the latents, and the pool rows on the elastic/reference layouts); `pool` is the
+// pooled indexer keys' base - the static fast path's side arena (its pool[] offsets count into it; else state).
 std::vector<std::pair<float*, int64_t>> slot_dsa_runs(const Glm5Geometry& g, bool fast_mode, bool lat_q8, int l0, int l1,
-                                                      int mtp_il, float* state, const std::vector<uint8_t*>* kv_host,
+                                                      int mtp_il, float* state, float* pool_base,
+                                                      const std::vector<uint8_t*>* kv_host,
                                                       const std::vector<int64_t>& lat, const std::vector<int64_t>& ik,
                                                       const std::vector<int64_t>& ig, const std::vector<int64_t>& pool,
                                                       int64_t n) {
@@ -9399,7 +9414,7 @@ std::vector<std::pair<float*, int64_t>> slot_dsa_runs(const Glm5Geometry& g, boo
     const auto dsa = [&](size_t il) {
         const bool host = kv_host != nullptr && (*kv_host)[il] != nullptr;
         r.push_back({host ? (float*) (*kv_host)[il] : state + lat[il], n * lat_pp});
-        r.push_back({state + pool[il], pools * g.idx_key});   // (ik / ig: the open pool's rows, in snap_pool_)
+        r.push_back({(pool_base != nullptr ? pool_base : state) + pool[il], pools * g.idx_key});
         (void) ik;
         (void) ig;
     };
@@ -9792,7 +9807,7 @@ uint64_t Glm5Model::slot_image(const std::function<uint8_t*(uint64_t, bool&)>& a
         const int64_t run = (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1);
         int32_t n_rec = 0;
         for (int il = m->l0_; il < m->l1_; ++il) n_rec += g.is_recr(il);
-        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_,
+        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_, m->pool_base(),
                                         m->kv_ != nullptr ? &m->kv_->host : nullptr, m->dsa_lat_, m->dsa_ik_,
                                         m->dsa_ig_, m->dsa_pool_, n);
         const int64_t pool_rows = (int64_t) m->dsa_layers().size() * 2 * (g.idx_kpool - 1) * g.idx_key;
@@ -9935,7 +9950,7 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
         const int64_t run = (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1);
         int32_t n_rec = 0;
         for (int il = m->l0_; il < m->l1_; ++il) n_rec += g.is_recr(il);
-        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_,
+        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_, m->pool_base(),
                                         m->kv_ != nullptr ? &m->kv_->host : nullptr, m->dsa_lat_, m->dsa_ik_,
                                         m->dsa_ig_, m->dsa_pool_, n);
         const int32_t hdr[4] = {m->l0_, m->l1_, n_rec, (int32_t) runs.size()};
@@ -10146,8 +10161,12 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
             const int64_t lat_n = n * lat_pp, pool_n = (n + g.idx_kpool - 1) / g.idx_kpool * g.idx_key;
             float* lat = m->kv_ != nullptr && m->kv_->host[(size_t) il] != nullptr ? (float*) m->kv_->host[(size_t) il]
                                                                                    : m->state_ + m->dsa_lat_[(size_t) il];
+            // the slot's pool rows need room in this part's side arena before they are written (kPoolCachePositions
+            // is the load's start, not the ceiling: a slot deeper than that grows it, pool_reserve)
+            if (m == nullptr) return differs();
+            if (!m->pool_reserve((n + g.idx_kpool - 1) / g.idx_kpool, err)) return false;
             if (lens[2 * i] != lat_n || lens[2 * i + 1] != pool_n || !copy_in(m, lat, lat_n) ||
-                !copy_in(m, m->state_ + m->dsa_pool_[(size_t) il], pool_n))
+                !copy_in(m, m->pool_base() + m->dsa_pool_[(size_t) il], pool_n))
                 return differs();
             ++dsa_seen;
         }
@@ -10240,7 +10259,7 @@ uint64_t Glm5Model::slot_save(std::vector<uint8_t>& data, std::string& err) {
         h.g = &g;
         h.run = (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1);
         for (int il = m->l0_; il < m->l1_; ++il) h.n_rec += g.is_recr(il);
-        h.runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_,
+        h.runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_, m->pool_base(),
                                m->kv_ != nullptr ? &m->kv_->host : nullptr, m->dsa_lat_, m->dsa_ik_,
                                m->dsa_ig_, m->dsa_pool_, n);
         h.pool_rows = (int64_t) m->dsa_layers().size() * 2 * (g.idx_kpool - 1) * g.idx_key;
@@ -10349,10 +10368,13 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
             return false;
         }
         const Glm5Geometry& g = m->g_;
+        // the slot's pool rows first get room in this part's side arena: its rows count up to n positions, past
+        // the kPoolCachePositions the load started with (a growth now re-strides nothing the runs below bake)
+        if (!m->pool_reserve((n + g.idx_kpool - 1) / std::max(1, g.idx_kpool), err)) return false;
         const int64_t run = (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1);
         int32_t n_rec = 0;
         for (int il = m->l0_; il < m->l1_; ++il) n_rec += g.is_recr(il);
-        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_,
+        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_, m->pool_base(),
                                         m->kv_ != nullptr ? &m->kv_->host : nullptr, m->dsa_lat_, m->dsa_ik_,
                                         m->dsa_ig_, m->dsa_pool_, n_pos);
         int32_t hdr[4] = {};

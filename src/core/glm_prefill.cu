@@ -567,6 +567,7 @@ struct Glm5Model::PrefillState {
     struct View {
         int seq = -1;
         float* state = nullptr;
+        float* pool = nullptr;   // the pooled indexer keys' base (the sequence's side arena; state when inlined)
         int64_t pos = 0, max_ctx = 0;
         int ik_ring = 0;
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool, img_pos;
@@ -1640,7 +1641,12 @@ size_t glm_prefill_lend_bytes(const Glm5Geometry& g, size_t T, bool has_kda, boo
     // the same reads the split search starts on load grow them to their own end later, prefill_carve)
     const int64_t price = std::min<int64_t>(max_ctx, glmfast::kPrefillPricePositions);
     const int score_pools = std::max(1, (int) (price / std::max<int64_t>(1, g.idx_kpool)));
-    kv_stage = std::min(kv_stage, (size_t) price * (size_t) std::max(1, g.kv_lora) * 2);
+    // a staged row is FP16, or an INT8 record when the latent cache is quantized (load_pack's lat_q8 test) - the
+    // cap prices the rows the stream actually has, not always the FP16 ones
+    const bool lat_q8 = g.kv_lora % 32 == 0 && getenv("SAGUARO_GLM_KV_INT8") != nullptr &&
+                        std::atoi(getenv("SAGUARO_GLM_KV_INT8")) != 0;
+    const size_t lat_row = lat_q8 ? (size_t) maya::kernels::glmf::lat8_rec_bytes(g.kv_lora) : (size_t) g.kv_lora * 2;
+    kv_stage = std::min(kv_stage, (size_t) price * std::max<size_t>(1, lat_row));
     int sub_env = 0;
     if (const char* v = getenv("SAGUARO_GLM_PREFILL_SUB")) sub_env = std::clamp(std::atoi(v), 16, 8192);
     const auto pu = chunk_bytes(g, T, has_kda, has_dsa, has_dense, has_moe, score_pools, sub_env, mtp, kv_stage);
@@ -2791,7 +2797,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int pool_lo = (pt + kp) / kp - 1, pool_hi = (pt + tn) / kp - 1;
                 if (pool_hi >= pool_lo)
                     gb::dsa_pool(V.state + V.dsa_ik[(size_t) il], V.state + V.dsa_ig[(size_t) il], Ly.ape,
-                                 V.state + V.dsa_pool[(size_t) il], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
+                                 V.pool + V.dsa_pool[(size_t) il], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
                                  V.ik_ring);
                 hgemm_q(Ly.q_b, g.n_head * g.qk_nope, g.q_lora, B.qr16, g.q_lora, B.q, g.n_head * g.qk_nope, tn, 0.0f);
                 if (Ly.idx_q_b_x.q != nullptr)   // an EXL3 pack quantizes it
@@ -2803,7 +2809,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 S->mark("dsa_proj", s);
                 const int max_vis = (pt + tn) / kp;
                 if (max_vis > g.top_pools_max())
-                    gb::dsa_score(B.iq, V.state + V.dsa_pool[(size_t) il], B.iw, g.idx_key, g.idx_heads, pt, kp, tn,
+                    gb::dsa_score(B.iq, V.pool + V.dsa_pool[(size_t) il], B.iw, g.idx_key, g.idx_heads, pt, kp, tn,
                                   max_vis, B.score, B.score_ld, s);
                 gb::dsa_select(B.score, B.score_ld, pt, kp, g.top_pools_max(), g.idx_select_tail, tn, g.n_sel_max(),
                                B.cells, B.n_sel, s);
@@ -4245,7 +4251,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int pool_lo = (int) ((p0 + t0 + kp) / kp - 1), pool_hi = (int) ((p0 + t0 + tn) / kp - 1);
                 if (pool_hi >= pool_lo)
                     gb::dsa_pool(V.state + V.dsa_ik[(size_t) mtp_il_], V.state + V.dsa_ig[(size_t) mtp_il_], Ly.ape,
-                                 V.state + V.dsa_pool[(size_t) mtp_il_], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
+                                 V.pool + V.dsa_pool[(size_t) mtp_il_], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
                                  V.ik_ring);
             }
             S->mark("mtp_cache", s);
@@ -4478,8 +4484,16 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
                                                                prefill_floor(n, prefill_min_chunks));
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         PrefillState::View& v = m->pf_->v;
+        // the read writes this part's pooled indexer keys up to pos_ + n: the static side arena gets room for them
+        // before the View takes its base (the elastic seq_grow and the KV pin below make the same promise for theirs)
+        if (!m->pool_reserve((m->pos_ + n + std::max(1, m->g_.idx_kpool) - 1) / std::max(1, m->g_.idx_kpool), err,
+                             m->fast_ != nullptr ? m->fast_->cs : nullptr)) {
+            for (Glm5Model* k = this; k != nullptr; k = k->split_next_.get()) k->pf_->v = PrefillState::View{};
+            return false;
+        }
         v.seq = m->seq_.empty() ? -1 : m->cur_seq_;
         v.state = m->state_;
+        v.pool = m->pool_base();
         v.pos = m->pos_;
         v.max_ctx = m->max_ctx_;
         v.ik_ring = m->ik_ring_;
@@ -4515,18 +4529,23 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
     bool no_path_for_read = false;
     for (;;) {
         bool laid_out = true;
+        Glm5Model* missed = nullptr;   // the first part whose layout did not fit (the line below names its bytes)
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
             cudaSetDevice(m->dev_);
-            if (!m->prefill_carve(Trun, pos_ + n)) laid_out = false;
+            if (!m->prefill_carve(Trun, pos_ + n)) {
+                laid_out = false;
+                if (missed == nullptr) missed = m;
+            }
         }
         if (laid_out) break;
         if (Trun <= kMinPrefillChunk) {
             no_path_for_read = true;
+            const Glm5Model* bad = missed != nullptr ? missed : this;   // (the part that ran out, not the head's)
             std::fprintf(stderr, "glm prefill: CUDA%d this %lld-position read stages %.2f GB and scores %d pools - "
                          "no chunk of %d tokens fits the %.2f GB the pool lends: the token path reads it "
-                         "(shorter reads keep the prompt path)\n", dev_, (long long) n,
-                         (double) pf_->stage_bytes / 1e9, pf_->score_pools, Trun,
-                         (double) pf_->region_bytes / 1e9);
+                         "(shorter reads keep the prompt path)\n", bad->dev_, (long long) n,
+                         (double) bad->pf_->stage_bytes / 1e9, bad->pf_->score_pools, Trun,
+                         (double) bad->pf_->region_bytes / 1e9);
             ok = false;
             break;
         }
