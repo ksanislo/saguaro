@@ -19,6 +19,8 @@ context" can only be settled on a card. That staging matches how the elastic cha
 - `1b905d9d6` step 3 - Inkling 2 "minimal" effort reaches its template as 0.1, not off (#1129).
 - `bb53e2829` step 4 - `--parallel` no longer stops when the card has no room for one more CUDA graph (#1196).
 - `89a069e93` step 5 - the whole-layer VRAM tier ordering helper + its host unit test (863e9b567, helper only).
+- `146e0fac9` step 6 (the manager's merge card, `MERGE-RESULT.md`) - merge `saguaro/qfn-first` (today's dev, which now
+  carries p125u + g9); its resolutions are in `FIX-REPORT.md`. Every `file:line` below is the post-merge HEAD.
 
 ## The two branch merges (steps 1 - 2)
 
@@ -49,15 +51,15 @@ expert tier gives way (`kv_take`) past the start step.
 The base had G5 (Hy4 `stop pause keepread`, `can_pause` from the word). g9 added G9 (ik2 `stop pause`) but its parent
 dev predated G5, so g9's file *reverted* hy4 to no-pause. The merged file keeps both: `test_priority.py` now pins
 hy4's G5 assertions (`READY %lld stop pause keepread`, the `PAUSE` wire) **and** ik2's G9 READY lines
-(`"READY %d stop pause multi=%d\n"`, `"READY %d stop pause%s\n"` - verified present at `src/ik2/ik2_main.cu:10601` and
-`:10602`), and the new `test_the_pause_word_gives_the_cut_and_the_keep` (g9's driver test) is in.
+(`"READY %d stop pause multi=%d\n"`, `"READY %d stop pause%s\n"` - verified present at `src/ik2/ik2_main.cu:11141` and
+`:11142`), and the new `test_the_pause_word_gives_the_cut_and_the_keep` (g9's driver test) is in.
 
 ## What came in
 
 - **#1196 - `--parallel` near-full VRAM (step 4, `src/ik2/ik2_main.cu`)**: a CUDA graph's executable holds device
   memory while the K/V fills the card to a small reserve, so `--parallel` (one graph per set of running conversations)
   could fail the instantiate with out-of-memory and every request got a 503. A `graph_exec()` helper
-  (`src/ik2/ik2_main.cu:3470`) instantiates a captured graph only while 256 MiB are free and its instantiate succeeds;
+  (`src/ik2/ik2_main.cu:3537`) instantiates a captured graph only while 256 MiB are free and its instantiate succeeds;
   on the memory refusal it drops the graph, sets `g_graph_full`, prints once (`saguaro-ik2:`) and the caller launches
   the same kernels one by one - the same answers. Applied to the `fast_token`, `fast_block` and `par_step` capture
   sites; the batch-member graph is left as upstream left it.
@@ -80,13 +82,14 @@ these independently); each was checked against the current tree:
 
 - **`IK2_FLASH_TURING` (upstream `177bf0eb4`, #1233)** - present as the opt-in `SAGUARO_IK2_FLASH_TURING`:
   `src/ik2/ik2_kernels.cu:7581` (`the PR's TU/TV layouts`; "our own sm_75 one-tile form stays the default") and
-  `src/ik2/ik2_main.cu:8436`. T4 (sm_75, Turing) is covered; the default stays our one-tile form, `=1` switches to
+  `src/ik2/ik2_main.cu:8503`. T4 (sm_75, Turing) is covered; the default stays our one-tile form, `=1` switches to
   PR #1233's layouts.
 - **Streamed tool calls (`35265fc6c`, #1134)** - the serve frontend already streams a call while it is written:
-  `OutputParser(..., stream_tools=True)` (`serve/frontend.py:1313`) plus the `InklingRewriter` typed-segment path; the
+  `OutputParser(..., stream_tools=True)` (the call at `serve/server.py:6661`; the keyword's `__init__` parameter is
+  `serve/frontend.py:1313`) plus the `InklingRewriter` typed-segment path; the
   Inkling behaviour is covered by `serve/test_inkling2_frontend.py` (`stream_tools=True` feeds, "however the stream is
   cut").
-- **`tool_choice: required`** - the generic `_force_tool` path (`serve/server.py:5573`) opens an Inkling required call
+- **`tool_choice: required`** - the generic `_force_tool` path (`serve/server.py:5722`) opens an Inkling required call
   in its own form; `test_required_call_opens_in_its_own_form`.
 - **#1263 / #1262 short-prompt fix** - `b7b0675b6` ("skip EC-evicting prompt branch when offload tier is active",
   Fixes #1262) is already an ancestor of base.
@@ -96,21 +99,34 @@ these independently); each was checked against the current tree:
 - **sm_75 CUDA build**: `cmake -S . -B scratch/u84c-ik2-sm75 -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75
   -DSAGUARO_QFN=OFF -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_BUILD_TYPE=Release`, then
   `cmake --build . --target saguaro-ik2` (nvcc 13.1). `saguaro-ik2` compiled and linked clean for sm_75 (rc=0) with
-  only the two standing `#177-D` warnings (`Shards::num`, `g_apu`); re-run after the #1196 edit, still clean. No GPU
-  touched, no server started.
+  only the two standing `#177-D` warnings (`Shards::num`, `g_apu`); re-run after the #1196 edit, still clean. After
+  the dev merge the same configure in the NEW `scratch/u84c-merge-dev-sm75` builds `saguaro-ik2` rc=0 again, with the
+  three standing warnings (`Shards::num`, `g_apu`, dev's kernels' `kFaRawQ4`) - none from the merge. No GPU touched,
+  no server started.
 - **HIP**: no ROCm in this sandbox (`/opt/rocm` absent, no `hipcc`) - the full gfx1201/gfx1100 engine build is a CI
   gate, as every prior Inkling/elastic round reported. HIP-relevant checks here: the new host code (`ik2_tier.hpp`)
   compiles `-std=c++20 -Wall -Wextra` clean (HIP builds with C++20); the only `.cu` edit is `graph_exec`, which uses
   only APIs the file already calls (`cudaMemGetInfo`, `cudaGraphInstantiate/Destroy/Launch`, `cudaGetLastError`,
   `cudaErrorMemoryAllocation` - all already present), so it is HIP-safe by construction wherever the existing graph
   code compiles. `ik2_vmm.hpp` is byte-identical to elastic-3, whose HIP branches were already stub-syntax-checked.
+  Re-checked after the dev merge (its ik2 edits are the card's own mortar rows - built and run on the AMD card there -
+  and none adds an API the file did not already call): `ik2_tier.hpp` `-std=c++20 -Wall -Wextra -DMAYA_USE_HIP` clean,
+  and `ik2_vmm.hpp` `-fsyntax-only` clean through both HIP branches (the `SAGUARO_IK2_HIP_VMM` one and the no-VMM
+  fallback) against the hip stub of `scratch/hipstub/` - the members dev's new `SAGUARO_DEBUG_VA` print reads
+  (`ptr()` / `cap` / `mapped`) are plain `Range` fields, present in all three branches.
 
 ## Tests (run one at a time, exactly as the plan names)
 
-- `serve.test_server`: **197 tests, OK** (after the serve-side minimal-effort edit; 71 s).
+- `serve.test_server`: **197 tests, OK** (after the serve-side minimal-effort edit; 71 s) - re-run after the dev merge:
+  **205 tests, OK** (68 s; the +8 are dev's own, e.g. the bounded-shutdown fakes).
+- `serve.test_priority`: **94 tests, OK** after the dev merge (the merge card's named module; 86 before it - dev's
+  `TheReadKeepDriver` carries both the G5 hy4 and the G9 ik2 pins).
+- `serve.test_inkling2_frontend`: **23 tests, OK** after the dev merge - the #1129 gate the round-6 review named, and
+  its new `test_minimal_effort_thinks_and_gets_no_answer_prefill` is the server-side case it lacked (22 before it).
 - `tests/ik2_tier_test.cpp` (new, g++ `-std=c++17 -Wall -Wextra`, no GPU): **ok** - "waiting visits: whole layers 11,
   picks a byte 48". Registered in CTest (`CMakeLists.txt`, next to `hy4_plan_test`).
-- `tests/ik2_plan_test.cpp` (g++, host): **ok** (the elastic a2/a3/a4/b4 arithmetic, incl. the 64 MiB unit figures).
+- `tests/ik2_plan_test.cpp` (g++, host): **ok** (the elastic a2/a3/a4/b4 arithmetic, incl. the 64 MiB unit figures);
+  re-run after the dev merge: **ok** (dev's batch-12 straddle-the-keep-line case rides it).
 - `tests/ik2_cpu_test.cpp` + `src/ik2/ik2_cpu.cpp` (g++ `-pthread`, host): **all passed** (NVFP4 rows, the expert pool).
 - `py_compile` clean on the three edited serve files (`serve/frontend.py`, `serve/server.py`,
   `serve/test_inkling2_frontend.py`).
@@ -125,11 +141,11 @@ and verify.
 
 1. **Whole-layer VRAM placement - engine wiring (863e9b567, the "keep BOTH" step).** The helper `ik2::tier` is in
    (`step 5`). Wiring it needs, in `src/ik2/ik2_main.cu`: `order` + `alloc` params on `ExpertCache::init` and the
-   `ik2::tier::size_pools` branch before the picks-a-byte branch (init is at :1389, the picks-a-byte tier sizing at
-   :1494, the pool alloc loop at :1529 already carries the elastic b4 `Pool::n_load`); reading
+   `ik2::tier::size_pools` branch before the picks-a-byte branch (init is at :1402, the picks-a-byte tier sizing at
+   :1507, the pool alloc loop at :1542 already carries the elastic b4 `Pool::n_load`); reading
    `SAGUARO_IK2_TIER_ORDER` + `SAGUARO_IK2_LANE` at the load and computing `g_tier_rank` (via
-   `ik2::tier::layer_order`/`ranks`) before the `EC.init(...)` call at :9959; and the `g_tier_rank` guard in
-   `two_setup` (:4207) and `lend_grow` (:4417). **The reconciliation the plan asks for:** whole layers where they fit
+   `ik2::tier::layer_order`/`ranks`) before the `EC.init(...)` call at :10026; and the `g_tier_rank` guard in
+   `two_setup` (:4270) and `lend_grow` (:4480). **The reconciliation the plan asks for:** whole layers where they fit
    AND the elastic expert tier still yielding to a growing context (`kv_take` on the VMM-backed pools) - i.e. fill in
    whole-layer order but keep allocating (`alloc=false` is only the decode-mode estimate's sizing pass, which our code
    does not use). It cannot be enabled blind: which experts stay resident changes decode speed (upstream's 1.5-1.8x)
@@ -170,5 +186,6 @@ and verify.
   is what v1.1.82 picked (the helper's `lane_estimate` is the bit-for-bit arithmetic; only the inputs change).
 - Whether Maya-L / Inkling 2 Small `--tp 2` pairing (#1276, u84a open question) needs the Inkling memory report
   reconciled with the elastic `KVVRAM` tier line before the setup offers it.
-- `serve/test_inkling2_frontend.py` was edited (the `minimal` expectation moved 0 -> 0.1) but not run here (the plan
-  names only `serve.test_server`); it is the direct gate for the #1129 change and should be run on the next CI pass.
+- `serve/test_inkling2_frontend.py` was edited (the `minimal` expectation moved 0 -> 0.1) and is now **run**: 23 OK,
+  including the new server-side case for the prefill skip (`test_minimal_effort_thinks_and_gets_no_answer_prefill`)
+  the round-6 review's MEDIUM asked for - the direct gate for the #1129 change is green here.
