@@ -35,7 +35,10 @@ HAS_SAGUARO = re.compile(r"\b" + "SAGUARO" + r"_([A-Z0-9_]+)\b")
 # not settings, and not recognised as words automatically because a script or a config spells them anyway (a usage
 # example's placeholder for the metal engine's binary, and the hip build scripts' CMake variable / C++ macro names)
 ALLOW = {"MA" + "YA_METAL", "MAYA_USE_HIP", "STRATA_USE_HIP", "STRATA_HIP_ARCHS", "MAYA_HIP_ARCHS",
-         "STRATA_VISION_HIP_ARCHS", "MAYA_VISION_HIP_ARCHS"}
+         "STRATA_VISION_HIP_ARCHS", "MAYA_VISION_HIP_ARCHS",
+         # the CMake option of engines/qfn (its project keeps STRATA_ names): gone since the Pascal / Volta
+         # tier landed (S11) - tools/test_setup_qfn.py quotes it to say so and to pin its absence from the build
+         "STRATA_EXPERIMENTAL_SM60"}
 
 # ---- the internal family (tools/saguaro/rename_internal_maya.py) ------------------------------------------------
 
