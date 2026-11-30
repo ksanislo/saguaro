@@ -79,9 +79,12 @@ namespace detail {
 /// wrong answer.
 struct ReaderHolds {
     static constexpr int kMax = 8;
-    HostGate* gate[kMax] = {nullptr};
-    int32_t depth[kMax] = {0};
-    int n = 0;
+    // No default member initializers: the object below is a static-duration POD that the compiler zero-initialises
+    // per thread with NO dynamic-initialisation guard, so reading it on the hot path stays a bare TLS load (adding
+    // `= {nullptr}`/`= 0` here would force a per-access init check and cost the whole re-entrancy its speed).
+    HostGate* gate[kMax];
+    int32_t depth[kMax];
+    int n;
     int find(HostGate* g) const {
         for (int i = 0; i < n; ++i)
             if (gate[i] == g) return i;
@@ -89,7 +92,7 @@ struct ReaderHolds {
     }
 };
 inline ReaderHolds& reader_holds() {
-    static thread_local ReaderHolds h;
+    static thread_local ReaderHolds h;   // zero-initialised (gate[]/depth[] null, n == 0), guard-free
     return h;
 }
 }  // namespace detail
