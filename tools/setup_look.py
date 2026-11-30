@@ -31,6 +31,10 @@ ACCENT, ACCENT2, ACCENT_TEXT, INFO_TEXT = "#62bd7c", "#f2643c", "#93d8a7", "#7dd
 OK, OK_TEXT, WARN, DANGER, TINT = "#34d399", "#6ee7b7", "#fbbf24", "#fb7185", "#263024"
 THEME = Theme(name="desert", primary=ACCENT, secondary=ACCENT2, accent=ACCENT, foreground=INK, background=BG,
               surface="#26201b", panel="#2f2822", success=OK, warning=WARN, error=DANGER, dark=True)
+# the palette's roles under the names the boxes' CSS uses ($maya-* kept as internal names, the way the web's
+# tokens.css keeps --maya-side): every screen mixes these into its CSS variables from this one place
+SCREEN_VARS = {"maya-edge": EDGE, "maya-line": LINE, "maya-tint": TINT, "maya-muted": MUTED,
+               "maya-accent-text": ACCENT_TEXT}
 # "maya." in font8x8 (public domain: the IBM PC BIOS font), 2 x 2 of its pixels to a character cell, as binsider's
 FONT = {"m": (0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00), "a": (0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00),
         "y": (0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F), ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00),
