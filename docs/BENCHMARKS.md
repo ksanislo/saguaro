@@ -26,6 +26,7 @@ saguaro-bench.txt.
 | **RX 9070 XT 16 GB** (gfx1201, PCIe 5.0), Ryzen 7 9800X3D, 96 GB RAM | Qwen3.8-Flash-Next Q8_0, 256K context, MTP | 15.0 tokens/s (12.7-16.5) | 113 / 418 tokens/s |
 | same | Inkling 2 Mini, the one-T4 quant (every expert in VRAM), 32K context | **75.7 tokens/s** (75.3-78.2) | 1181 / 1129 tokens/s |
 | **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
+| **Apple M2 Max, 32 GB unified memory** (Metal), Saguaro 1.2.4 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, no drafting | 10.5 tokens/s (9.5-10.9) | 162 / 169 tokens/s |
 
 Several chats at once on the 4x Tesla T4 machine: total tokens/s while 1, 2 and 4 chats each write about 400 tokens on a similar
 question (our own measurement, prompt reading and queueing included, so one chat reads lower than `--bench`):

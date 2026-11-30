@@ -43,6 +43,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | 4x Tesla T4, 2x Xeon E5-2660 v2 | GLM-5.3-Flash · Maya-L IQ3_S | 1M | **17.3 tok/s** | 364 tok/s |
 | 2x Tesla T4 | Inkling 2 Mini · UD-Q4_K_XL | 128K | **72.3 tok/s** | 1456 tok/s |
 | RX 9070 XT 16 GB, 96 GB RAM | Qwen3.8-Flash-Next · UD-Q4_K_XL | 64K | **27.5-40.9 tok/s** | 524 tok/s |
+| Apple M2 Max, 32 GB unified memory | Qwen3.8-Flash-Next · GSQ-RCO IQ3_S | 256K | **10.5 tok/s** | 169 tok/s |
 
 <sub>`./saguaro.sh --bench` style: greedy 256-token answers, an 8K-token prompt. Four chats at once on the 4x T4 with
 Qwen3.8-Flash-Next: 95 tok/s together. Every figure, ours and users': [BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
