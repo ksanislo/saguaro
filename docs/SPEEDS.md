@@ -3,19 +3,20 @@
 Measured by us, on our own machines. Each cell is **writing / reading** in tokens per second: writing an answer, then
 reading a prompt. Context size is not listed because elastic memory keeps it from changing the speed.
 
-| Machine | Qwen3.8-Flash-Next | GLM-5.3-Flash | Hy4-Flash | Inkling 2 Mini |
-| :-- | :-: | :-: | :-: | :-: |
-| **4x Tesla T4** 16 GB<br><sub>2x Xeon E5-2660 v2, 251 GB RAM</sub> | **45.4** / 953<br><sub>UD-Q4_K_XL</sub><br>**26.4** / 632<br><sub>Q8_0</sub> | **17.3** / 364<br><sub>Maya-L IQ3_S</sub> | **~32** / ~590<br><sub>Maya-S IQ2_S</sub> | |
-| **2x Tesla T4** 16 GB<br><sub>tensor parallel</sub> | | | | **72.3** / 1456<br><sub>UD-Q4_K_XL</sub> |
-| **1x Tesla T4** 16 GB | | | | **~40** / ~840<br><sub>UD-Q4_K_XL</sub> |
-| **RX 9070 XT** 16 GB<br><sub>Ryzen 7 9800X3D, 96 GB RAM</sub> | **~40** / 524<br><sub>UD-Q4_K_XL</sub><br>**15.0** / 418<br><sub>Q8_0</sub> | | | **~71** / ~1670<br><sub>UD-Q4_K_XL</sub> |
-| **Tesla P40** 24 GB<br><sub>32 GB RAM</sub> | **17.8** / 411<br><sub>GSQ-RCO IQ3_S</sub> | | | |
-| **Apple M2 Max**<br><sub>32 GB unified memory</sub> | **10.5** / 169<br><sub>GSQ-RCO IQ3_S</sub> | | | |
+| Machine | Qwen3.8-Flash-Next | GLM-5.3-Flash | DeepSeek-V4.1-Flash | MiniMax-M3.1-Flash | Hy4-Flash | Inkling 2 Mini |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: |
+| **4x Tesla T4** 16 GB<br><sub>2x Xeon E5-2660 v2, 251 GB RAM</sub> | **45.4** / 953<br><sub>UD-Q4_K_XL</sub><br>**26.4** / 632<br><sub>Q8_0</sub> | **17.3** / 364<br><sub>Maya-L IQ3_S</sub> | **21.1** / 382<br><sub>GSQ-RCO IQ2_XS</sub> | **7.7** / 191<br><sub>Maya-S</sub> | **~32** / ~590<br><sub>Maya-S IQ2_S</sub> |  |
+| **2x Tesla T4** 16 GB<br><sub>one socket pair of the same machine</sub> | **25.6** / 721<br><sub>UD-Q4_K_XL</sub> |  |  |  |  | **72.3** / 1456<br><sub>UD-Q4_K_XL, tensor parallel</sub> |
+| **1x Tesla T4** 16 GB | **20.6** / 725<br><sub>UD-Q4_K_XL</sub> |  |  |  |  | **~40** / ~840<br><sub>UD-Q4_K_XL</sub> |
+| **RX 9070 XT** 16 GB<br><sub>Ryzen 7 9800X3D, 96 GB RAM</sub> | **~40** / 524<br><sub>UD-Q4_K_XL</sub><br>**15.0** / 418<br><sub>Q8_0</sub> |  |  |  |  | **~71** / ~1670<br><sub>UD-Q4_K_XL</sub> |
+| **Tesla P40** 24 GB<br><sub>32 GB RAM</sub> | **17.8** / 411<br><sub>GSQ-RCO IQ3_S</sub> |  |  |  |  |  |
+| **Apple M2 Max**<br><sub>32 GB unified memory</sub> | **10.5** / 169<br><sub>GSQ-RCO IQ3_S</sub> |  |  |  |  |  |
 
 <sub>Writing: the median of three greedy 256-token answers (`./saguaro.sh --bench`). Reading: an 8K-token prompt.
 Figures with ~ come from the model's own page, measured the same way. An empty cell means we have not measured that
-pairing yet, not that it cannot run. DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash run on the 4x T4 too; their
-measurements are still to come.</sub>
+pairing yet, not that it cannot run. With fewer cards than the model's weights need, the rest of its experts run from
+RAM: that is why one or two T4s write slower than four. T4 figures are taken with the GPU clocks locked, as the
+serving setup runs them.</sub>
 
 ## Several conversations at once
 
