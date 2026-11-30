@@ -28,6 +28,7 @@
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
+#include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
 #include "sf_codecs.h"
@@ -533,14 +534,164 @@ int g_kv_stream = -1;        // -1 auto, 0 off, 1 on
 int g_kv_resident = -1;      // full visits whose K / V stay in VRAM (-1: as many as fit)
 // (P125e a1, the elastic start step: SAGUARO_IK2_KV_START) the positions of the global layers' K / V the plan and the
 // layout commit to at the load - what a conversation uses at its start, not the --max-context ceiling (which costs
-// ~0 until used: the ceiling's rows past the commit are never written, and the engine announces the committed
-// context as the conversation's ceiling until step 2 grows them; 0: the whole ceiling, as before).  Where the
-// ceiling's cache would crowd every expert out of VRAM but the committed one leaves them room, the experts stay
-// (src/ik2/ik2_plan.hpp, ref/REPORT-p125b-ik2-vram.md); g_kv_run is the ceiling the engine then runs and says.
+// ~0 until used; 0: the whole ceiling, as before).  Where the ceiling's cache would crowd every expert out of VRAM
+// but the committed one leaves them room, the experts stay (src/ik2/ik2_plan.hpp, ref/REPORT-p125b-ik2-vram.md).
+// P125o (a2 / a3) makes the commit growable: on a VMM-backed start the global K / V is the ceiling's address range
+// with physical chunks behind the committed positions and the engine still runs and announces the whole ceiling - a
+// request commits the chunks of the positions it writes before its first pass (kv_grow below).  Without the
+// virtual memory API the fallback is the a1 start: g_kv_run drops to the commit, conversations run to it, and the
+// committed K / V is one plain allocation as before.
 int g_kv_start = ik2plan::kKvStartDefault;
-bool g_kv_elastic = false;   // the elastic start was taken (the global layers' K / V laid out for g_kv_run only)
-int g_kv_run = 0;            // the conversation's ceiling the engine announces and enforces (= ctx unless elastic)
+bool g_kv_elastic = false;   // the elastic start was taken (the global layers' K / V laid out for g_kv_commit only)
+int g_kv_run = 0;            // the conversation's ceiling the engine announces and enforces (= ctx unless the fallback lowers it)
+int g_kv_commit = 0;         // the positions of the global layers' K / V laid out at the load (= ctx unless elastic)
 std::vector<char> g_kv_host; // [visit] 1: its K / V in host RAM (set by the plan)
+// (P125o a2: the elastic global K / V as VMM ranges - one per K / V buffer of a full visit, the ceiling's address
+//  range reserved at the load, chunks of VRAM committed in position order as conversations reach them (a3).  All
+//  buffers share the geometry (the row is the same across the global visits), so one chunk counter covers them.)
+bool g_kv_vmm = false;       // the elastic K / V is VMM-backed (grows on demand; the fallback: false, a1's layout)
+struct KvVma {
+    ik2::vmm::Range k, v;
+};
+std::vector<KvVma> g_kvvma;  // the full visits' K / V ranges, in the order they were allocated
+int g_kv_rpc = 0;            // positions a committed chunk covers (4096 rounded up to the granule, ik2_plan.hpp)
+size_t g_kv_chunk_b = 0;     // bytes one chunk holds in one buffer
+// (P125u a4: the chunks as a free list, not just a count - the committed prefix [0, used) and the free rest of
+//  the ceiling's range.  kv_grow takes chunks from the list, kv_give_back (beside use_dev) returns everything a
+//  finished conversation grew above the live high-water; the unmap gives the VRAM back to the driver, and a
+//  later grow - or the experts giving way for it (kv_take, b4) - takes it again.)
+ik2plan::KvFreeChunks g_kvc;   // chunks in the ceiling's range (n_total) and holding VRAM now (used), all buffers in lockstep
+int g_kv_given = 0;            // chunks given back since the load (a4, for the stats)
+int g_kv_taken_experts = 0;    // experts demoted to host RAM since the load (b4, for the stats)
+
+cudaError_t mem_info(size_t* fr, size_t* tot);             // (the device section below: the free figures, APU cap included)
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,   // (b4: the experts give way - defined
+             size_t* gave_b = nullptr);                                     //  beside kv_give_back; the merge
+                                                                            //  review 11-29's NIT: its NOTE rides
+                                                                            //  the same caller flag give_back's
+                                                                            //  does; batch 6 step 6: gave_b is
+                                                                            //  the bytes it handed over)
+
+// (a3: put VRAM behind the chunks covering positions [0, n) of the elastic global K / V, in the position order,
+//  before anything writes one - host-side, at a request's start or where a kept conversation's rows land, never
+//  per token and never in a kernel; a no-op on every other layout.  The card row 11-29's FIX-FIRST (b4): when the
+//  card's free cannot cover the chunks, the room is taken from the expert tier first (kv_take - the coldest
+//  experts move to host RAM), and a commit the driver refuses anyway takes the shortfall it could not fit and
+//  retries once.  Only if there is nothing left to take does what this call mapped go back, the old commit stand
+//  untouched, and the caller fail just its request (the CUDA graphs stay valid either way - the base pointers
+//  never move, and the experts' tables are read from device memory, so no re-record either))
+bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
+    if (!g_kv_vmm || n <= 0) return true;
+    // (the guards at the calls clamp n to the ceiling; the range's chunk count is the belt on top of that,
+    //  as Range::commit clamps its bytes to the reserved cap)
+    const int need = std::min(ik2plan::kv_chunks_for(n, g_kv_rpc), g_kvc.n_total);
+    if (need <= g_kvc.used) return true;
+    const size_t bytes = (size_t) need * g_kv_chunk_b;
+    const size_t old = (size_t) g_kvc.used * g_kv_chunk_b;
+    // (the merge review 11-29 round 2's MEDIUM sub-case: the ranges stand in lockstep only after a give-back whose
+    //  every unmap landed; where the repair could not take the VRAM back too, a landed range waits below the count
+    //  until this call's commit remaps its [own mapped, old) span with fresh pages.  The zeroing below starts at
+    //  each range's own pre-commit mapping, not at the count, or a SAGUARO_IK2_DEPTH read of that span sees
+    //  garbage instead of zeros.  The figure equals `old` for every range that kept up - the usual case)
+    std::vector<std::pair<size_t, size_t>> was;   // (per range: k.mapped, v.mapped before any commit here)
+    was.reserve(g_kvvma.size());
+    for (auto& r : g_kvvma) was.push_back({r.k.mapped, r.v.mapped});
+    const size_t need_b = (bytes - old) * (g_kvvma.size() * 2);   // (K and V, every full visit)
+    const size_t floor_b = (size_t) 64 << 20;                     // (room kept between the tier's reach and zero)
+    auto commit_all = [&]() {
+        for (auto& r : g_kvvma)
+            if (!r.k.commit(bytes, err) || !r.v.commit(bytes, err)) return false;
+        return true;
+    };
+    auto roll_back = [&]() {
+        for (auto& r : g_kvvma) r.k.shrink(old), r.v.shrink(old);
+        cudaGetLastError();
+    };
+    // (the card's measured free, short of what the commit needs beside the floor: how much the tier must give;
+    //  mem_info caps the figure on an emulated APU, so a test start gives way at its emulated card's edge too)
+    auto short_of = [&]() {
+        size_t fr = 0, tot = 0;
+        if (mem_info(&fr, &tot) != cudaSuccess) return (size_t) 0;
+        return need_b + floor_b > fr ? need_b + floor_b - fr : (size_t) 0;
+    };
+    bool asked = false, gave = false;   // (what the tier did, for the caller's sentence - the merge review
+                                        //  11-29 round 2's INFOs: see the note on the failure below)
+    size_t tier_gave = 0;               // (the batch 6: what the tier actually handed over, for the grow's line)
+    std::string terr;
+    if (const size_t short_b = short_of()) {
+        asked = true;
+        if (kv_take(M, short_b, terr, note, &tier_gave)) gave = true;   // (its NOTE when the tier gives way -
+                                                                        //  gated on the caller's flag like
+                                                                        //  give_back's)
+        // (the batch 6's step 6 / root cause A: kv_take's WHY used to die in a local string - the row saw only
+        //  the generic sentence at the request top; print it the moment it happens)
+        else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
+    }
+    bool ok = commit_all();
+    if (!ok) {
+        // (the driver refused the commit - and the batch 6's (ii): it asks the tier NOW whatever the measured
+        //  free says, for max(short_of(), need_b + floor_b).  The old shape asked only when short_of() > 0, and
+        //  the card's 39108 read was refused although the free figure looked enough and the tier sat on 11 GiB
+        //  untouched; a refused commit IS the card saying it is short, so the ask is the whole need beside the
+        //  floor, once)
+        roll_back();
+        const size_t ask = std::max(short_of(), need_b + floor_b);
+        asked = true;
+        if (kv_take(M, ask, terr, note, &tier_gave)) {
+            gave = true;
+            ok = commit_all();
+            if (!ok) roll_back();
+        } else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
+    }
+    if (!ok) {
+        // (the merge review 11-29 round 2's INFOs 2/3, wording only: the request-top NOTE said the tier
+        //  "was asked ... and had none left to give" even where it had given some room (a kv_take returning
+        //  true frees what it can - the walk ends at the floor - and the retry then commits short), and
+        //  even where the tier was never asked at all (short_of() saw enough free; the driver refused the
+        //  commit anyway).  The facts live here, so the sentence rides the err out to every caller - the
+        //  NOTE and the ERR line carry it, and kv_take's own stderr line already prints the figures)
+        if (gave) err += " - the expert tier gave way once and the room it freed still did not fit";
+        else if (asked) err += " - the expert tier was asked and had no room left to give";
+        //  (the batch 6's step 6 made a refused commit ask unconditionally, so every grow failure has now
+        //  asked - the two clauses above are the whole story, and the never-asked shape (kept for the belt)
+        //  just rides the driver's own why in err)
+        return false;
+    }
+    // (zero the freshly committed span: cuMemCreate / hipMemCreate promise no more than cudaMalloc does about
+    //  what a new page reads as, and the load's DEPTH memset stops at the start step - while SAGUARO_IK2_DEPTH
+    //  reads the unwritten rows up to N as zeros and attention's tiles may touch a row the visit has not
+    //  written yet.  Drivers hand out zeroed pages today; this does not bet the answers on it.  One memset a
+    //  chunk on g_s, beside the commit - never per token; the span is below the ceiling's chunk count, so
+    //  inside every range's mapped bytes.  This is also what makes a chunk given back (a4) and committed
+    //  again read as zeros before it is written: the remap is fresh pages, and they are zeroed here)
+    const size_t zero_hi = std::min(bytes, (size_t) g_kvc.n_total * g_kv_chunk_b);
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    for (size_t i = 0; i < g_kvvma.size(); ++i) {
+        auto& r = g_kvvma[i];
+        if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);   // (the elastic start is one GPU's; belt and braces)
+        const size_t z0 = std::min(was[i].first, old), z1 = std::min(was[i].second, old);
+        CU(cudaMemsetAsync(r.k.ptr() + z0, 0, zero_hi - z0, g_s));
+        CU(cudaMemsetAsync(r.v.ptr() + z1, 0, zero_hi - z1, g_s));
+    }
+    cudaSetDevice(prev_dev);
+    g_kvc.commit(need);   // (the chunks taken were the free list's; ik2_plan.hpp's arithmetic)
+    if (gave) {
+        // (the batch 6's growth-row witness: the tier moved, the chunks landed - and the free figure that
+        //  proves the freed VRAM reached the card, not only the counters)
+        size_t fr3 = 0, tot3 = 0;
+        mem_info(&fr3, &tot3);
+        std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the tier gave %.2f GiB;"
+                             " free %.2f GiB\n",
+                      need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
+    }
+    // (the merge review round 7's INFO 3: commit_all wrote the refused attempt's driver sentence into err on
+    //  the way to this success (kv_grow's retry path); every caller reads err only on the false return, so no
+    //  behaviour changes today - clear it so a future caller that logs err unconditionally cannot print a
+    //  stale refusal beside a grown cache)
+    err.clear();
+    return true;
+}
 uint8_t *g_kv_stage_k = nullptr, *g_kv_stage_v = nullptr;   // a host visit's rows for a prompt chunk (VRAM)
 // The staging pair is the "swing" visit's VRAM: a full visit kept in VRAM for tokens that, while a prompt runs, has
 // its rows in RAM like the streamed ones (copied there first) and lends its VRAM to the staging - one more visit in
@@ -974,13 +1125,38 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
     for (int r = 0; r < 3; ++r) tp_part(Ly, d, r, o, b), t += b;
     return t;
 }
+// (the card row 11-29, b4: an expert pool on a growable address range, on an elastic VMM start - the same flat
+//  bytes a cudaMalloc would give (data = the range), but with its tail chunks returnable to the driver when a
+//  conversation grows past the committed start step (kv_take).  The batch 6's step 4: the unit is 64 MiB - one
+//  allocation a unit (hipMemCreate / cuMemCreate per unit, unmapped a unit at a time), the K / V uses its chunk
+//  the same way - and one commit of the whole cap, no per-step loop: the step shape was what this ROCm refused
+//  past offset 0.  Open or commit refused: no Range (close() after a failed open really unmaps now), the pool
+//  falls back to the plain allocation and only THAT pool stops being reclaimable (step 5))
+bool pool_vmm_open(int dev, size_t bytes, ik2::vmm::Range& r, std::string& err) {
+    if (!r.open(dev, bytes, (size_t) 64 << 20, err)) return false;
+    if (!r.commit(r.cap, err)) {
+        r.close();
+        return false;
+    }
+    return true;
+}
 struct ExpertCache {
     static constexpr uint8_t kMaxFreq = 7;
     struct Pool {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
         int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
+        int n_load = 0;                 // (b4, merge review 11-29 MEDIUM: the slot count at the load - kv_take's
+                                        //  keep floor comes from this, not from the shrinking n_slots, so one
+                                        //  kv_take call can never demote past the documented quarter)
         uint8_t* data = nullptr;
+        // (the card row 11-29, b4: on an elastic VMM start the pool's VRAM stands on an ik2::vmm::Range - the
+        //  same flat bytes (data = the range's, so the kernels' and the tables' addressing never moves), but its
+        //  tail chunks can go back to the driver when a conversation grows past the committed start step
+        //  (kv_take); hruns keeps the pinned host RAM the demoted experts' bytes rest in, so their slots'
+        //  table entries can point at them and their picks still run, over the bus)
+        ik2::vmm::Range resv;
+        std::vector<uint8_t*> hruns;
         std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint64_t> used;     // slot -> last tick
         std::vector<uint64_t> sseq;     // slot -> lazy batch seq (0: none)
@@ -997,6 +1173,13 @@ struct ExpertCache {
     std::vector<Pool> pools;
     std::vector<int> layer_pool;       // layer l -> pool index (-1 if on another GPU)
     std::vector<int> loc;              // l * E + e -> slot in pools[pool_of(l * E + e)], or -1
+    // (the card row 11-29, b4: set before init on an elastic VMM start: the pools stand on growable address
+    //  ranges and give their tails to a conversation that grows past the committed start step (kv_take);
+    //  host_at: a demoted expert -> its pinned host RAM, null while it is in VRAM or never demoted.  The batch
+    //  6: a pool whose range would not open now falls back ALONE (resv.base stays 0) instead of clearing this
+    //  for the whole tier - kv_take's guard is "some pool has resv.base")
+    bool pools_vmm = false;
+    std::vector<uint8_t*> host_at;
     std::vector<int> xpool;            // l * E + e -> its pool where the experts' sizes differ (init_packed); empty: the layer's
     int pool_of(int idx) const { return xpool.empty() ? layer_pool[idx / E] : xpool[idx]; }
     uint8_t* where(int idx) const {    // an expert's slot in VRAM, or null
@@ -1004,6 +1187,14 @@ struct ExpertCache {
         if (s < 0) return nullptr;
         const Pool& P = pools[pool_of(idx)];
         return P.data + (size_t) s * P.slot_bytes;
+    }
+    // (the card row 11-29 batch 14: a DEMOTED expert's pinned RAM - where kv_take's step 6 pointed the layer's
+    //  table; null while the expert is in VRAM or was never demoted. A pick of one reads these bytes through
+    //  the bus from here: no slot is taken, no copy is queued, nothing is evicted - the give-way line's own
+    //  words. host_at stands assigned-but-null for every non-elastic start, so every caller below is one
+    //  already-null load on the OFF path)
+    uint8_t* ram_at(int l, int e) const {
+        return host_at.empty() ? nullptr : host_at[(size_t) l * E + e];
     }
     std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
     int last_handle = -1;
@@ -1162,6 +1353,7 @@ struct ExpertCache {
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t) n_layers * E, -1);
         ghost_at.assign((size_t) n_layers * E, 0);
+        host_at.assign((size_t) n_layers * E, nullptr);
         xpool.assign((size_t) n_layers * E, -1);
         for (auto& kv : by_sb) {
             Pool P;
@@ -1174,7 +1366,26 @@ struct ExpertCache {
         for (int l = 0; l < n_layers; ++l) layer_pool[l] = xpool[(size_t) l * E];
         for (auto& P : pools) {
             P.prob_cap = std::max(1, P.n_slots / 5);
-            P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
+            if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc.
+                               //  The batch 6's step 5 / root cause A: ONE failed open used to clear pools_vmm
+                               //  for every pool and drop verr unheard - now only THAT pool falls back (its
+                               //  resv.base stays 0, the per-pool loop in kv_take skips it) and both outcomes
+                               //  get their line)
+                std::string verr;
+                int pd = 0;
+                cudaGetDevice(&pd);
+                const size_t pi = (size_t) (&P - pools.data());
+                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) {
+                    P.data = P.resv.ptr();
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB"
+                                         " (reclaimable)\n",
+                                 pi, P.resv.cap >> 20, P.resv.cap / P.resv.unit, P.resv.unit >> 20);
+                } else
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu not reclaimable (%s): plain allocation\n",
+                                 pi, verr.c_str());
+            }
+            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1195,6 +1406,7 @@ struct ExpertCache {
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t) n_layers * E, -1);
         ghost_at.assign((size_t) n_layers * E, 0);
+        host_at.assign((size_t) n_layers * E, nullptr);
         struct Group {
             size_t sb;
             std::vector<int> layers;
@@ -1330,7 +1542,23 @@ struct ExpertCache {
         for (size_t p = 0; p < pools.size(); ++p) {
             Pool& P = pools[p];
             P.prob_cap = std::max(1, P.n_slots / 5);
-            P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
+            if (pools_vmm) {   // (b4 / the batch 6's step 5: as in init_packed - a failed open falls back this
+                               //  pool alone (resv.base stays 0), says so with the driver's verr, and leaves the
+                               //  rest of the tier reclaimable)
+                std::string verr;
+                int pd = 0;
+                cudaGetDevice(&pd);
+                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) {
+                    P.data = P.resv.ptr();
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB"
+                                         " (reclaimable)\n",
+                                 p, P.resv.cap >> 20, P.resv.cap / P.resv.unit, P.resv.unit >> 20);
+                } else
+                    std::fprintf(stderr, "saguaro ik2: expert pool %zu not reclaimable (%s): plain allocation\n",
+                                 p, verr.c_str());
+            }
+            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1374,6 +1602,21 @@ struct ExpertCache {
         }
         ++misses;
         if (missed) *missed = true;
+        // (the card row 11-29 batch 14's FIX-FIRST: the 60K growth read died 46 s in at the die below -
+        //  "expert cache: no slot free" - on its first pick of a DEMOTED expert after the give-way. A demoted
+        //  expert's bytes stand in the tier's pinned RAM run and the layer's device table already points at
+        //  them (kv_take step 6), so its pick reads them through the bus and takes NO slot: after a demotion
+        //  the queues stand reset and the free list holds no more than it held before it (the compaction moved
+        //  the survivors into the victims' place), so alloc_slot found neither a free slot nor a victim. And
+        //  pulling the expert back into a slot was never the answer: it would evict a survivor whose address
+        //  stands in every layer's table blob - the CUDA graphs read those per token and nothing after a
+        //  kv_take rewrites them - b4's one-way rule, this time with its WHY. The same rule at the callers
+        //  that batch their misses: prefetch_layer and the prefill's exec skip demoted experts so no copy_in
+        //  is ever queued onto these bytes (they are written exactly once, by kv_take, before its stream wait))
+        if (!host_at.empty() && host_at[idx]) {
+            last_handle = -1;
+            return host_at[idx];
+        }
         const int best = alloc_slot(P, t, scan);
         if (P.owner[best] >= 0) {
             const int old_idx = P.owner[best];
@@ -1564,6 +1807,25 @@ cudaError_t mem_info(size_t* fr, size_t* tot) {
         *tot = g_emu_cap;
     }
     return e;
+}
+// (the card review 11-28 asked for the VRAM each load step takes, printed at the load: the plan line says what a
+//  context should cost, this says what the load did cost and when the card ran out.  Log lines (stderr), so the
+//  engine's protocol stream and the Monitor's NOTEs stay clean and the lines stand even in a load that dies.
+//  The first call baselines: every later one prints what the steps between took.)
+size_t g_load_fr = 0;
+void load_mem(const char* step, const std::string& extra = "") {
+    if (!g_kv_vmm) return;   // (the merge review's nit: these are the elastic start's measurement - an
+                             //  OFF-path load keeps its quiet log, the lines print where the feature runs)
+    size_t fr = 0, tot = 0;
+    if (mem_info(&fr, &tot) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    std::fprintf(stderr, "saguaro ik2: load mem %s: %.2f GiB%s (free %.2f of %.2f)\n", step,
+                 g_load_fr ? (double) (g_load_fr >= fr ? g_load_fr - fr : 0) / 1073741824.0 : 0.0,
+                 extra.c_str(), fr / 1073741824.0, tot / 1073741824.0);
+    std::fflush(stderr);
+    g_load_fr = fr;
 }
 // SAGUARO_IK2_STATS=1: per request, how many tokens the prefill's experts each ran ([0] 1, [1] 2, [2] 3-7, [3] 8+)
 uint64_t g_cnt_hist[4] = {0, 0, 0, 0};
@@ -1791,6 +2053,324 @@ void use_dev(int d) {
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
     if (g_tpn > 1) g_w16 = g_dev[d].w16;
 }
+// (P125u a4: the give-back.  A conversation that grew the commit past the start step and is over - session end,
+//  reset(), a snapshot rewind, a request that stopped far short of what its max_tokens made it commit - leaves
+//  chunks mapped under rows nothing reads any more: attention reads [0, pos), a kept conversation holds its rows
+//  in host RAM and a snapshot its rewound state there.  Everything above the live high-water (the largest
+//  position a live slot can still read, ik2_plan.hpp) goes back to the free chunks: every stream is waited for
+//  first - a give-back never races a kernel still reading a chunk - then cuMemUnmap / hipMemUnmap returns the
+//  VRAM to the driver, where the next kv_grow, the experts or another process can take it.  Host-side, between
+//  the requests and at the drafting trials' end only - never per token, never on a request's way through; the
+//  request's own commit (its kv_grow at the top) always outranks an earlier give-back.  The CUDA graphs are
+//  unaffected: the base pointer never moves and a replayed kernel reads below pos, with pages under every row
+//  it reads.  A no-op on every layout but the VMM-backed one.)
+void kv_give_back(int live_pos, bool note = false) {
+    if (!g_kv_vmm) return;
+    const int keep = ik2plan::kv_chunks_for(std::max(live_pos, 0), g_kv_rpc);
+    const int gave0 = g_kvc.give_back_to(keep);
+    if (gave0 <= 0) return;
+    // (nothing in flight may read what is being unmapped: wait for every GPU's streams - the request stream,
+    //  this device's copy stream, and the ring's.  The merge review 11-29 round 2's INFO: the comment said
+    //  every stream, cs was not among them; cs only carries load-time copies (warm / preload) and the elastic
+    //  start excludes the offload / streaming starts that queue them, so nothing is in flight there today -
+    //  the wait makes the stated rule true wherever a cs copy ever would be)
+    for (auto& D : g_dev) {
+        CU(cudaStreamSynchronize(D.s));
+        CU(cudaStreamSynchronize(D.cs));
+    }
+    if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));   // (the copy stream: only streaming creates it - belt and braces)
+    const size_t bytes = (size_t) g_kvc.used * g_kv_chunk_b;   // (after the give-back: what stands committed)
+    // (the merge review's MEDIUM: the driver's unmap answer is not discarded - Range::shrink keeps its own
+    //  `mapped` honest, the counters say what the buffers really stand behind, and both lines print the card's
+    //  measured free VRAM: a give-back the driver refused must not read as one that landed, and the next card
+    //  row must show the VRAM actually returning, not only the chunk counts moving.
+    //  The merge review 11-29 round 2's MEDIUM, the other side of that honesty: a range whose unmap LANDED
+    //  stands at `bytes` while a refused one holds the max - and a count derived from that max leaves the
+    //  landed ranges BELOW it, chunks counted committed with nothing mapped under them.  kv_grow's count-only
+    //  early return never remaps them, and the next request's rows reach those positions and write them
+    //  absolutely into unmapped VA: the manager's rule (the VA a kernel writes must hold pages), the 1.2.4-pre
+    //  crash's class.  A refusal is repaired here, between requests: the ranges that landed commit back up to
+    //  what the refused ones still map (Range::commit is idempotent from its own `mapped`, so the refused
+    //  ranges no-op), and the count is set only over the chunks EVERY range fully backs - if a refused range's
+    //  VRAM cannot be taken back either, the chunks no lockstep covers go free rather than stay counted)
+    int refused = 0, rcode = 0, remap_fail = 0;
+    size_t still = 0;
+    const size_t nbuf = g_kvvma.size() * 2;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    for (auto& r : g_kvvma) {
+        if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);
+        int code = 0;
+        if (!r.k.shrink(bytes, &code)) ++refused, rcode = code;
+        code = 0;
+        if (!r.v.shrink(bytes, &code)) ++refused, rcode = code;
+        still = std::max(still, std::max(r.k.mapped, r.v.mapped));
+    }
+    if (still > bytes)   // (put the counted chunks' pages back under every range that lost them)
+        for (auto& r : g_kvvma) {
+            if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);
+            std::string cerr;
+            if (!r.k.commit(still, cerr)) ++remap_fail;
+            if (!r.v.commit(still, cerr)) ++remap_fail;
+        }
+    cudaSetDevice(prev_dev);
+    cudaGetLastError();
+    if (still > bytes) {
+        size_t least = still;
+        for (auto& r : g_kvvma) least = std::min(least, std::min(r.k.mapped, r.v.mapped));
+        g_kvc.used = (int) (least / g_kv_chunk_b);   // (floored: every counted chunk is fully mapped everywhere)
+    }
+    const int gave = gave0 - (g_kvc.used - keep);
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    g_kv_given += gave;
+    if (refused)
+        std::fprintf(stderr, "saguaro ik2 kv: the driver refused the give-back on %d of %zu buffers (code %d): "
+                             "%d of %d chunks stay counted as mapped (free %.2f GiB)\n",
+                      refused, nbuf, rcode, g_kvc.used, g_kvc.n_total, fr / 1073741824.0);
+    if (remap_fail)
+        std::fprintf(stderr, "saguaro ik2 kv: the give-back's repair could not take the VRAM back on %d of %zu "
+                             "buffers: only the chunks every buffer fully maps stay counted (free %.2f GiB)\n",
+                      remap_fail, nbuf, fr / 1073741824.0);
+    // (the line, as the kept-conversation notes: always the log, and a NOTE for the server's Monitor - the
+    //  @-protocol reader gets its lines only; the free field is the give-back's witness on the card row)
+    std::fprintf(stderr, "saguaro ik2 kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d"
+                         " committed, %d free (%d given back since the load, free %.2f GiB)\n",
+                 gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used, g_kvc.n_total,
+                 g_kvc.free(), g_kv_given, fr / 1073741824.0);
+    if (note) {
+        std::printf("NOTE kv: gave back %d K / V chunk%s of %zu MiB above position %d: %d of %d committed, %d free"
+                    " (%d given back since the load, free %.2f GiB)\n",
+                    gave, gave == 1 ? "" : "s", g_kv_chunk_b >> 20, std::max(live_pos, 0), g_kvc.used,
+                    g_kvc.n_total, g_kvc.free(), g_kv_given, fr / 1073741824.0);
+        std::fflush(stdout);
+    }
+}
+
+// (the card row 11-29's FIX-FIRST (b4, ref/REPORT-p125b-ik2-vram.md; the sibling engine's proven ctx_take,
+//  mm3_model.cu, as the shape): a conversation that grows past the committed start step takes the room from the
+//  expert tier instead of failing it.  The coldest pool slots' bytes move to pinned host RAM, the survivors
+//  compact down one device-to-device copy each (host-side, between requests, every stream waited for first -
+//  nothing may read a slot or write the K / V while pages move), the pool's freed tail chunks go back to the
+//  driver, and every layer's expert-pointer table gets the demoted experts' new address: their RAM copies, read
+//  over the bus the way the offload path's fetch reads host memory - same bytes, same bits, so every CUDA graph
+//  keeps running: the kernels take the expert addresses from the table in device memory, which this rewrites in
+//  place; no re-record.  A pool keeps a quarter of its slots so every layer keeps a resident share, a slot with
+//  a lazy copy in flight never gives way, and a plain-cudaMalloc tier (a start that could not open the ranges)
+//  gives way not at all - the grow then fails as it did before b4)
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b) {
+    if (gave_b) *gave_b = 0;
+    if (!g_kv_vmm || bytes == 0) return false;
+    ExpertCache& EC = g_dev[0].EC;
+    // (the batch 6's step 5: pools_vmm says this start PUT its pools on ranges, not that every pool landed -
+    //  a pool whose open failed keeps resv.base 0 and is skipped below.  The tier is out of reach only when
+    //  no pool has a range at all)
+    bool any_range = false;
+    for (const auto& P : EC.pools)
+        if (P.resv.base != 0) { any_range = true; break; }
+    if (!EC.pools_vmm || EC.pools.empty() || !any_range) {
+        err = "the expert pools are not reclaimable on this start";
+        return false;
+    }
+    // (every stream waited for, the give-back's shape - cs included, the merge review 11-29 round 2's INFO)
+    for (auto& D : g_dev) {
+        CU(cudaStreamSynchronize(D.s));
+        CU(cudaStreamSynchronize(D.cs));
+    }
+    if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    CU(cudaSetDevice(0));
+    size_t freed = 0;
+    int n_taken = 0;
+    bool progress = true, refused = false;
+    std::string hterr;
+    while (freed < bytes && progress && hterr.empty() && !refused) {
+        progress = false;
+        for (size_t pi = 0; pi < EC.pools.size(); ++pi) {
+            ExpertCache::Pool& P = EC.pools[pi];
+            if (freed >= bytes || !hterr.empty()) break;
+            if (P.resv.base == 0) continue;   // (a plain cudaMalloc pool - whole tier or just this one after a
+                                              //  failed open (batch 6): nothing here can unmap its bytes)
+            // (the merge review 11-29's MEDIUM: the floor is the load-time quarter, not n_slots / 4 - n_slots
+            //  steps down with every pass, so a recomputed floor slid geometrically toward zero and one kv_take
+            //  call demoted past the documented quarter (the demotion is one-way: there is no reload path)).
+            //  The batch 6's step 4: the rounding figure is the pool's RANGE UNIT (64 MiB), not the granule -
+            //  memory leaves in whole allocations, so a straddling unit is still mapped and its slots pay
+            //  nothing: plan.freed counts whole units only, and the shrink below (which rounds its target up to
+            //  the same unit) returns exactly that many)
+            const ik2plan::TakePlan plan = ik2plan::take_plan(
+                P.freq, P.used, P.owner, P.sseq, g_seq_done, P.slot_bytes, P.resv.unit, bytes - freed,
+                std::max(P.n_load / 4, 1));
+            if (plan.slots.empty()) continue;   // (at the floor, or too small to have one: init_packed's one-slot
+                                                //  packs keep their single slot - take_plan's floor is never below
+                                                //  one - so such a pool simply never gives way; the grow's error
+                                                //  then says the tier has nothing, which is the graceful case)
+            const int n0 = P.n_slots, n1 = n0 - (int) plan.slots.size();
+            // (the card batch 12's ask: with SAGUARO_DEBUG_VA set, every copy this pool queues prints its two
+            //  spans and the extent they must sit inside - range base, cap and current mapped figure - so a
+            //  faulting row says WHERE, not only that the GPU faulted)
+            const bool dbg_va = getenv("SAGUARO_DEBUG_VA") != nullptr;
+            auto dbg_op = [&](const char* what, const void* dst, const void* src) {
+                if (!dbg_va) return;
+                std::fprintf(stderr, "saguaro ik2 kv: pool %zu queue %s dst [%p, + %zu) src [%p, + %zu)"
+                                     " (range base %p cap %zu mapped %zu)\n",
+                             pi, what, dst, P.slot_bytes, src, P.slot_bytes,
+                             (void*) P.resv.ptr(), P.resv.cap, P.resv.mapped);
+            };
+            // 1. the victims to pinned host RAM first, in the slot layout they hold: the table entry later
+            //    points straight at the copy, so the bytes are read as they stand - no reassembly
+            uint8_t* hr = nullptr;
+            const size_t rb = plan.slots.size() * P.slot_bytes;
+            if (cudaHostAlloc((void**) &hr, rb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !hr) {
+                cudaGetLastError();
+                hterr = "the host RAM for the demoted experts would not pin";
+                break;
+            }
+            P.hruns.push_back(hr);
+            for (size_t i = 0; i < plan.slots.size(); ++i) {
+                const int s = plan.slots[i];
+                EC.host_at[P.owner[s]] = hr + i * P.slot_bytes;
+                // (the mortar card 11-29 batch 8's SIGSEGV: a cudaMemcpyDeviceToHost with the pool's VMM address
+                //  as its source is taken for a host-memory copy by this ROCm's runtime - a memmove over a
+                //  device-only VA, signal 11 on the first demotion.  The GPU moves the slot instead: reading a
+                //  range's slots and writing pinned host RAM are what the kernels already do here; g_s is waited
+                //  out below, before this pool's shrink, so the RAM copy exists before the VRAM goes back)
+                dbg_op("host copy", hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
+                k::copy_span(hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes, P.slot_bytes, g_s);
+            }
+            // 2. the demoted ones leave the index AND the slot itself goes free (lend()'s shape, :1638) before the
+            //    moves overwrite the slot metadata under them.  The card batch 12's illegal access: unlink() alone
+            //    leaves owner[s] set, so a VICTIM at or above the keep line n1 = n0 - k still read as a survivor
+            //    below - and whenever any victim sat BELOW n1 the survivor list outnumbered the destination list,
+            //    below[i] read past its end, and P.data + (size_t) garbage * slot_bytes walked a queued copy_span
+            //    over a VA past the mapped units (the amdgpu MAPPING_ERROR write, surfacing at this pool's
+            //    pre-shrink wait).  Clearing owner here is what makes step 3's "sources at or above n1" hold on
+            //    true survivors only, below.size() >= above.size() hold (their difference is the pool's free-slot
+            //    count), and the demoted experts' EC.loc stay -1 so the step-6 table can never point one back at
+            //    a slot that shrink is about to unmap.
+            for (int s : plan.slots)
+                ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1, P.owner[s] = -1,
+                P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+            // 3. compact: the survivors above the keep line move down into the freed slots (destinations and
+            //    sources are disjoint: destinations are below n1, sources at or above it)
+            std::vector<int> below, above;
+            for (int s = 0; s < n1; ++s)
+                if (plan.slots.end() != std::find(plan.slots.begin(), plan.slots.end(), s) || P.owner[s] < 0)
+                    below.push_back(s);
+            for (int s = n1; s < n0; ++s)
+                if (P.owner[s] >= 0) above.push_back(s);
+            for (size_t i = 0; i < above.size(); ++i) {
+                const int d = below[i], s = above[i];
+                const int idx = P.owner[s];
+                // (the batch 8's same rule on this copy: both ends are the range's VA - the device moves the
+                //  slot, never the runtime's host-side copy path)
+                dbg_op("move", P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
+                k::copy_span(P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes,
+                             P.slot_bytes, g_s);
+                EC.loc[idx] = d;
+                P.owner[d] = idx, P.used[d] = P.used[s], P.sseq[d] = P.sseq[s], P.freq[d] = P.freq[s];
+                P.owner[s] = -1, P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+            }
+            // 4. the pool is the kept slots now: the queues were the eviction machinery of a tier that could
+            //    refill - on this start nothing refills, so they reset with the free list (b4's demotion is one
+            //    way until the tier is reloaded with the model).  The card batch 14 read this as "the cache
+            //    aborts instead of evicting" - it is the design that holds, not the reset: a survivor's slot
+            //    address stands in the layer's table blob and the CUDA graphs read it per token, so evicting
+            //    one outside a kv_take would leave a table entry on the wrong expert, and nothing on this
+            //    start needs eviction - get() hands a demoted expert's pick its host RAM copy (step 1's run,
+            //    which step 6 pointed the table at), so after a demotion no caller asks a pool for a slot.
+            //    The die at alloc_slot stayed reachable for the state that always meant a bug: a miss on a
+            //    resident-start expert with neither a free slot nor an evictable one.
+            for (int s = 0; s < n0; ++s) P.prev[s] = P.next[s] = -1, P.qid[s] = 0;
+            P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
+            P.prob_sz = P.main_sz = 0;
+            P.n_slots = P.n_active = n1;
+            P.owner.resize(n1, -1), P.used.resize(n1, 0), P.sseq.resize(n1, 0), P.qid.resize(n1, 0);
+            P.freq.resize(n1, 0), P.prev.resize(n1, -1), P.next.resize(n1, -1);   // (take_plan reads owner.size())
+            ExpertCache::rebuild_free(P);
+            // (the merge review 11-29's CRITICAL: the step-3 copies are queued on g_s and read the survivors' old
+            //  slots at or above the keep line - the very tail this shrink unmaps.  The all-streams sync at the top
+            //  waited for what existed before kv_take, not for copies kv_take itself queued: wait this pool's stream
+            //  out before its give-back, the way mm3's ctx_take waits d.s before its shrink loop (mm3_model.cu:630) -
+            //  no unmap while a queued copy can still read the chunk, the manager's rule and the 1.2.4-pre trim's class)
+            CU(cudaStreamSynchronize(g_s));
+             // 5. the tail goes back to the driver; a refused unmap leaves the bytes mapped (the experts stand
+             //    where the table says, either way) but says so in the log.  The batch 6's line: the free VRAM
+             //    measured across this pool's shrink - units out, bytes back, free rising is the proof
+             const size_t before = P.resv.mapped;
+             size_t fr0 = 0, fr1 = 0, tot9 = 0;
+             mem_info(&fr0, &tot9);
+             int code = 0;
+             const bool shrunk = P.resv.shrink((size_t) n1 * P.slot_bytes, &code);
+             mem_info(&fr1, &tot9);
+             if (!shrunk) {
+                 refused = true;
+                 std::fprintf(stderr, "saguaro ik2 kv: the pool's give-back unmap was refused (code %d): the tail "
+                                      "stays mapped; %d experts still moved to host RAM\n", code, (int) plan.slots.size());
+             }
+             const size_t got = before - P.resv.mapped;
+             std::fprintf(stderr, "saguaro ik2 kv: pool %zu gave %d experts, unmapped %zu of %zu units (%.2f GiB),"
+                                  " free %.2f -> %.2f GiB\n",
+                          pi, (int) plan.slots.size(), got / P.resv.unit, before / P.resv.unit,
+                          got / 1073741824.0, fr0 / 1073741824.0, fr1 / 1073741824.0);
+             freed += got;
+             n_taken += (int) plan.slots.size();
+            // (the merge review 11-29's MEDIUM: progress must mean VRAM actually returned - progress=true on
+            //  bookkeeping alone re-entered the walk to take another 3/4 of what was left while zero came back,
+            //  one-way, until the whole tier was demoted; the walk stops at a refusal, and the load-time floor
+            //  above caps what any single call can take even when every unmap lands)
+            progress = got > 0;
+            if (!shrunk) break;
+        }
+    }
+    // 6. the tables: survivors at their new slots, demoted ones at their RAM; the device blobs in place (the
+    //    kernels read them inside the graphs) and the host mirrors with them (a short prompt builds its groups
+    //    from tab_h), every layer, as at the load
+    if (n_taken) {
+        std::vector<const uint8_t*> tab((size_t) EC.E);
+        for (int l = 0; l < EC.n_layers; ++l) {
+            for (int e = 0; e < EC.E; ++e) {
+                const int idx = l * EC.E + e;
+                const uint8_t* p = EC.where(idx);
+                tab[e] = p ? p : EC.host_at[idx];
+            }
+            if (!M.L[l].tab_blob) continue;   // (a layer whose table is not on the device: nothing to rewrite)
+            CU(cudaMemcpy(M.L[l].tab_blob, tab.data(), (size_t) EC.E * sizeof(void*), cudaMemcpyHostToDevice));
+            M.L[l].tab_h = tab;
+        }
+    }
+    CU(cudaStreamSynchronize(g_s));
+    cudaSetDevice(prev_dev);
+    if (freed == 0) {
+        // (the merge review 11-29's MEDIUM: the floor sentence must only be said when the floor is what stopped
+        //  the walk - where the driver refused the unmaps, say that, which is what happened)
+        err = !hterr.empty() ? hterr
+              : refused ? "the driver refused the pools' give-back: the expert tier returned no VRAM"
+                        : "the expert tier has nothing left to give: every pool is at its floor";
+        return false;
+    }
+    size_t fr2 = 0, tot2 = 0;
+    mem_info(&fr2, &tot2);
+    g_kv_taken_experts += n_taken;
+    if (gave_b) *gave_b = freed;   // (what actually reached the card, for the grow's line)
+    std::fprintf(stderr, "saguaro ik2 kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB of VRAM"
+                         " returned to the card (asked %.2f GiB, free now %.2f GiB, %d slots left in VRAM,"
+                         " %d experts demoted since the load)\n",
+                 n_taken, freed / 1073741824.0, bytes / 1073741824.0, fr2 / 1073741824.0, EC.total_slots(),
+                 g_kv_taken_experts);
+    // (the merge review 11-29's NIT: the NOTE for the server's Monitor rides the caller's flag, as give_back's
+    //  does - the always-log stderr line above is its witness either way; CLI/measure starts stay as quiet here
+    //  as they are everywhere else)
+    if (note) {
+        std::printf("NOTE kv: the expert tier gave way: %d experts moved to host RAM, %.2f GiB returned to the card"
+                    " (free now %.2f GiB); their picks read through the bus until the tier is reloaded\n",
+                    n_taken, freed / 1073741824.0, fr2 / 1073741824.0);
+        std::fflush(stdout);
+    }
+    return true;
+}
+
 // --tp: a layer's attention and MoE stop at their partial sums in W.tmp (before the short convs): tp_forward
 bool g_tp_part = false;
 std::vector<std::vector<uint8_t>> g_tp_down;   // (--tp, at load: the members' columns of down, re-blocked)
@@ -2065,18 +2645,24 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f;
     const float v_scale = 32.0f;
     const float k_inv = 1.0f / k_scale, v_inv = 1.0f / v_scale;
+    // (the write epilog's ring: a VMM-backed elastic K / V holds Vi.kv_cap as the *committed* prefix of the
+    //  ceiling's range, not a layout to wrap in - a full visit writes the row of a position at that position, the
+    //  way its attention reads it (attn_kv_cap below), and a3's kv_grow has mapped that stretch before the write.
+    //  So the cap the kernels modulo by is 0 for a non-sliding visit here, as it always was for the reads; the
+    //  sliding ring and every plain layout keep Ly.kv_cap, where pos < kv_cap makes the wrap the identity)
+    const int write_kv_cap = (g_kv_vmm && !Ly.sliding) ? 0 : Ly.kv_cap;
     if (g_kv_q4) {
         k::prep_qkv_r_q4(q_p, Ly.q_clip, W.kconv, Ly.kc4, W.vconv, Ly.vc4, r_p, Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel,
                          c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha, c.n_floor, pos0,
-                         Ly.kv_cap, g_s);
+                         write_kv_cap, g_s);
     } else if (g_kv_fp8) {
         k::prep_qkv_r_fp8(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel,
                           c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha, c.n_floor, pos0,
-                          Ly.kv_cap, k_scale, v_scale, g_s);
+                          write_kv_cap, k_scale, v_scale, g_s);
     } else {
         k::prep_qkv_r_f16(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel,
                           c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha, c.n_floor, pos0,
-                          Ly.kv_cap, g_s);
+                          write_kv_cap, g_s);
     }
 
     g_pf.lap(g_pf.ph[Ly.sliding][2]);
@@ -2346,7 +2932,9 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     const double picks = (double) T * M.c.K;
     int n = 0;
     for (int e = 0; e < E; ++e) {
-        if (EC.has(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
+        // (batch 14: a demoted expert is not prefetched back either - the layer's reads find its RAM copy
+        //  through EC.ram_at/get, and a prefetch here would want a slot no pick needs)
+        if (EC.has(l, e) || EC.ram_at(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
         if (known) {
             const double pe = (U.use[(size_t) l * E + e] + 0.5) / (U.use_tot[l] + 0.5 * E);
             if (1.0 - std::pow(1.0 - pe, picks) < thr) continue;
@@ -2491,7 +3079,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (XC.has(l, e)) {
                     X.slot_ptrs[e] = XC.get(Ly, l, e, tick, cst, nullptr, false, true);
                     X.hit_exps.push_back(e);
-                } else {
+                } else if (uint8_t* ram = XC.ram_at(l, e)) {   // (batch 14: a demoted expert's pick runs on its
+                    X.slot_ptrs[e] = ram;                      //  RAM copy through the bus - no slot, and no
+                } else {                                       //  miss batch copying over it below)
                     X.slot_ptrs[e] = nullptr;
                     X.miss_exps.push_back(e);
                 }
@@ -3381,6 +3971,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         // without a window, its keys the whole context, is bound by their arithmetic)
         const bool mma = g_attn_mma == 1 || (g_attn_mma == 2 && !Ly.sliding);
         const int ring = Ly.sliding ? Ly.kv_cap : 0;
+        // (the write epilog's ring: as in forward()'s prompt path - a VMM-backed full visit writes its rows by
+        //  absolute position (ring 0), the same addressing its attention reads by; every other layout keeps
+        //  Ly.kv_cap, where the wrap is the identity)
+        const int wcap = g_kv_vmm ? ring : Ly.kv_cap;
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         uint16_t* q16 = mma ? W.x16 : nullptr;
         // (a streamed visit: the kernel's blocks slot by slot from the ring, then their combine - the same partials)
@@ -3402,7 +3996,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         };
         if (g_kv_q4) {
             k::prep_qkv_r_q4_at(q_p, Ly.q_clip, W.kconv, Ly.kc4, W.vconv, Ly.vc4, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
-                                c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16, g_s,
+                                c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, wcap, q16, g_s,
                                 Ly.sink16, W.xq, C, W.sink);
             if (mma)
                 k::attn_decode_mma_q4(q16, r_p, W.sink, Ly.kc4, Ly.vc4, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
@@ -3412,7 +4006,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                      qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         } else if (g_kv_fp8) {
             k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
-                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap,
+                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, wcap,
                                  k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             if (rung) {
                 ring_parts([&](uint8_t* kr, uint8_t* vr, int b0, int nbk) {
@@ -3433,7 +4027,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       W.o, g_s);
         } else {
             k::prep_qkv_r_f16_at(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
-                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16,
+                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, wcap, q16,
                                  g_s, Ly.sink16, W.xq, C, W.sink);
             if (rung) {
                 ring_parts([&](uint8_t* kr, uint8_t* vr, int b0, int nbk) {
@@ -4497,6 +5091,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
         const int ring = Ly.sliding ? Ly.kv_cap : 0;
+        // (the write epilog's ring, as in the token and prompt paths: a VMM-backed full visit writes absolute)
+        const int wcap = g_kv_vmm ? ring : Ly.kv_cap;
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         uint16_t* q16 = W.x16;
         if (ex) {   // (each token through fast_token_launches' own clips and attention, its position from W.pos + t)
@@ -4512,7 +5108,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 if (g_kv_fp8) {
                     k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip,
                                             T, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
-                                            c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, W.x16, g_s, Ly.sink16, W.xq,
+                                            c.alpha, c.n_floor, wcap, k_scale, v_scale, W.x16, g_s, Ly.sink16, W.xq,
                                             C, W.sink);
                     toks = k::attn_decode_mma_toks_fp8(W.x16, HD, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV,
                                                        W.pos, T, ns, qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj,
@@ -4520,7 +5116,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 } else {
                     k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T,
                                             c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
-                                            c.alpha, c.n_floor, Ly.kv_cap, W.x16, g_s, Ly.sink16, W.xq, C, W.sink);
+                                            c.alpha, c.n_floor, wcap, W.x16, g_s, Ly.sink16, W.xq, C, W.sink);
                     toks = k::attn_decode_mma_toks_f16(W.x16, HD, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos,
                                                        T, ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o,
                                                        gate_p, gate_ld, W.x16, g_s);
@@ -4536,7 +5132,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 if (g_kv_q4) {
                     k::prep_qkv_r_q4_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, Ly.kc4, W.vconv + (size_t) t * KD,
                                         Ly.vc4, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt,
-                                        !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16,
+                                        !Ly.sliding, c.alpha, c.n_floor, wcap, q16t, g_s, Ly.sink16,
                                         W.xq + (size_t) t * C, C, sk);
                     if (mma)
                         k::attn_decode_mma_q4(q16t, rt, sk, Ly.kc4, Ly.vc4, ring, c.H, c.KV, pt, 0, ns, qk_scale,
@@ -4548,7 +5144,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 } else                 if (g_kv_fp8) {
                     k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, Ly.kc8, W.vconv + (size_t) t * KD,
                                          Ly.vc8, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps,
-                                         pt, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s,
+                                         pt, !Ly.sliding, c.alpha, c.n_floor, wcap, k_scale, v_scale, q16t, g_s,
                                          Ly.sink16, W.xq + (size_t) t * C, C, sk);
                     if (mma)
                         k::attn_decode_mma_fp8(q16t, rt, sk, Ly.kc8, Ly.vc8, ring, c.H, c.KV, pt, 0, ns,
@@ -4561,7 +5157,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 } else {
                     k::prep_qkv_r_f16_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, Ly.kc, W.vconv + (size_t) t * KD,
                                          Ly.vc, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt,
-                                         !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16,
+                                         !Ly.sliding, c.alpha, c.n_floor, wcap, q16t, g_s, Ly.sink16,
                                          W.xq + (size_t) t * C, C, sk);
                     if (mma)
                         k::attn_decode_mma_f16(q16t, rt, sk, Ly.kc, Ly.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale,
@@ -4576,20 +5172,20 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         } else if (g_kv_q4) {
             k::prep_qkv_r_q4_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc4, W.vconv, Ly.vc4, r_p, r_ld, Ly.r_clip, T, c.H,
                                    c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
-                                   c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+                                   c.n_floor, wcap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             k::attn_block_q4(q16, r_p, r_ld, W.sink, Ly.kc4, Ly.vc4, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                              Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         } else if (g_kv_fp8) {
             k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip, T, c.H,
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
-                                    c.n_floor, Ly.kv_cap, k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+                                    c.n_floor, wcap, k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             k::attn_block_fp8(q16, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, T, ns, qk_scale / k_scale,
                               1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16,
                               g_s);
         } else {
             k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T, c.H,
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
-                                    c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+                                    c.n_floor, wcap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
@@ -6642,6 +7238,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             int n_urgent = 0, n_lazy = 0;
             for (int i = 0; i < S; ++i) {
                 const int e = top[i];
+                if (const uint8_t* ram = EC.ram_at(l, e)) {   // (batch 14: a demoted pick reads the tier's RAM
+                    where[i] = ram, slot_of[i] = -1, late[i] = 0;   //  copy on the bus: ready at once - no
+                    continue;                                    //  slot, no upload, no lazy batch below)
+                }
                 if (W.seen_stamp[e] == stp) {   // a second token of this call on an expert missing in it
                     late[i] = W.seen_late[e];
                     where[i] = EC.has(l, e) ? EC.get(Ly, l, e, tick, cst, nullptr, false, false) : nullptr;
@@ -7109,10 +7709,22 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 // (the anchor first): each step a plain token or a window of the drafter's or the prompt lookup's drafts (ctl.pick);
 // lk holds the text before the anchor.  The CLI's generation and --drafting auto's trials.
 void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int gen, int ctx, SpecCtl& ctl,
-                   maya::spec::SuffixDrafter& lk, std::vector<int>& out, double* t_draft) {
+                   maya::spec::SuffixDrafter& lk, std::vector<int>& out, double* t_draft, bool kv_note = false) {
     double t_exp = 0;
     const SampleCfg sc;
     std::vector<int> next;
+    // (a3: the positions this run writes get their chunks committed first - these are the --drafting auto trials
+    //  run before READY; their prompt pass runs before this hook, so trial() commits the request's whole span
+    //  there too, and what is committed here is the part the run can still reach, clamped to ctx.  VRAM short
+    //  (it should not be, trial pre-committed): out stays empty and the trial drops that request from the
+    //  measurement.  The drafter's own context rows end at the commit (a3): a trial past it runs undrafted -
+    //  on this step's VMM-backed cards only, where the run can reach past the commit; every other layout
+    //  measures drafting as P125e did)
+    std::string gerr;
+    // (the run stops at ctx, so nothing past it is ever written: commit up to the ceiling only - an oversized
+    //  SAGUARO_IK2_DRAFT_TOKENS must not count chunks the ceiling's range never holds)
+    if (!kv_grow(M, std::min(P + gen, ctx), gerr, kv_note)) return;
+    if (g_kv_vmm && drafter && P + gen > ik2::draft::context_rows(g_kv_commit)) drafter = nullptr;
     out.push_back(anchor);
     while ((int) out.size() < gen && P < ctx) {
         lk.append(anchor);
@@ -7487,7 +8099,8 @@ int main(int argc, char** argv) {
     g_depth = getenv("SAGUARO_IK2_DEPTH") ? std::max(0, std::atoi(getenv("SAGUARO_IK2_DEPTH"))) : 0;   // (tests: a long context's speed without its prompt)
     g_kv_start = getenv("SAGUARO_IK2_KV_START") ? std::max(0, std::atoi(getenv("SAGUARO_IK2_KV_START")))
                                                 : ik2plan::kKvStartDefault;   // (P125e a1: the committed K/V of the global layers)
-    g_kv_run = ctx;   // (the ceiling the engine runs and announces; the elastic start step may lower it)
+    g_kv_run = ctx;   // (the ceiling the engine runs and announces; the elastic fallback may lower it)
+    g_kv_commit = ctx;   // (the global K / V laid out at the load; the elastic start step lowers this one)
     if (drafting.empty()) drafting = draft_path.empty() ? "off" : "on";   // (--draft alone: as before, drafting on)
     if (drafting == "off") draft_path.clear();
     g_lookup = drafting != "off" && !(getenv("SAGUARO_IK2_LOOKUP") && !std::atoi(getenv("SAGUARO_IK2_LOOKUP")));
@@ -8061,15 +8674,37 @@ int main(int argc, char** argv) {
             !(getenv("SAGUARO_IK2_FAST") && !std::atoi(getenv("SAGUARO_IK2_FAST")))) {
             const double freed = kv_b > kv_b_start ? (double) (kv_b - kv_b_start) / 1073741824.0 : 0.0;
             g_kv_elastic = true;
-            g_kv_run = kv_com;
+            g_kv_commit = kv_com;
+            // (P125o a2: where this GPU backs the layout with virtual memory, the global K / V reserves the
+            //  ceiling's address range with chunks of VRAM behind the commit and a conversation commits its
+            //  chunks as it grows (a3) - so the ceiling stays the conversation's run and announced context.
+            //  Where it cannot (an old ROCm without hipMemCreate / hipMemMap), the fallback is the a1 start:
+            //  the commit laid out as one plain allocation, g_kv_run lowered to it, conversations run to it.)
+            int cur_dev = 0;
+            cudaGetDevice(&cur_dev);
+            g_kv_vmm = ik2::vmm::granule(cur_dev) > 0;
+            if (!g_kv_vmm) g_kv_run = kv_com;
             kv_b = kv_b_start;
             fits = true;
-            std::printf("NOTE context: the global layers' K / V is laid out for the first %d positions of the %d the "
-                        "ceiling allows (SAGUARO_IK2_KV_START) - the experts keep the freed %.1f GiB instead of "
-                        "leaving VRAM; conversations run to %d until the cache can grow into the ceiling "
-                        "(SAGUARO_IK2_KV_START=%d or 0 keeps the ceiling's layout)\n",
-                        kv_com, ctx, freed, kv_com, ctx);
+            if (g_kv_vmm)
+                std::printf("NOTE context: the global layers' K / V is laid out for the first %d positions of the %d "
+                            "the ceiling allows (SAGUARO_IK2_KV_START) as growable chunks of %d - a conversation "
+                            "commits the chunks it writes and runs to the ceiling; the experts keep the freed "
+                            "%.1f GiB instead of leaving VRAM (SAGUARO_IK2_KV_START=%d or 0 keeps the ceiling's "
+                            "layout)\n",
+                            kv_com, ctx, ik2plan::kKvChunkPos, freed, ctx);
+            else
+                std::printf("NOTE context: the global layers' K / V is laid out for the first %d positions of the %d "
+                            "the ceiling allows (SAGUARO_IK2_KV_START) - the experts keep the freed %.1f GiB instead "
+                            "of leaving VRAM; conversations run to %d until the cache can grow into the ceiling "
+                            "(SAGUARO_IK2_KV_START=%d or 0 keeps the ceiling's layout)\n",
+                            kv_com, ctx, freed, kv_com, ctx);
             std::fflush(stdout);
+            if (!g_kv_vmm)
+                std::fprintf(stderr, "saguaro ik2: no %s on this GPU - the global layers' K / V stays one "
+                                     "allocation of %d positions and conversations run to it (the elastic start's "
+                                     "fallback)\n",
+                             ik2::vmm::api_name(), kv_com);
         }
         // Two GPUs: where GPU 0 holds every expert, the resident path there alone (one GPU's speed, v1.1.73's path;
         // SAGUARO_IK2_TWO=1: the split anyway), else the split - GPU 0 on the offload path, GPU 1 with the next experts
@@ -8198,12 +8833,12 @@ int main(int argc, char** argv) {
             // (the drafter: its context rows in FP16, else in FP8 - SAGUARO_IK2_DRAFT_KV takes one; the load below measures)
             const char* kv_env = getenv("SAGUARO_IK2_DRAFT_KV");
             const bool only16 = kv_env && std::string(kv_env) == "f16", only8 = kv_env && std::string(kv_env) == "fp8";
-            size_t need = draft_room(model_drafter ? draft_path : std::string(), g_kv_run, chunk, c, head_rows, only8);
+            size_t need = draft_room(model_drafter ? draft_path : std::string(), g_kv_commit, chunk, c, head_rows, only8);
             std::string why;
             if (model_drafter && S.sv) why = "a Strata pack's output head is not one it reads (FP16 or planar Q8_0)";
             if (why.empty() && model_drafter && !only8 && !only16 && !room_ok(need, why, !model_drafter)) {
                 why.clear();
-                need = draft_room(draft_path, g_kv_run, chunk, c, head_rows, true);
+                need = draft_room(draft_path, g_kv_commit, chunk, c, head_rows, true);
             }
             if (why.empty() && room_ok(need, why, !model_drafter)) {
                 std::printf("drafting: %s, %.2f GiB of VRAM beside the model%s\n",
@@ -8227,6 +8862,7 @@ int main(int argc, char** argv) {
 
     // the dense weights
     const double t_dense = now();
+    load_mem("plan");   // (the review 11-28 measurement: every later line is what its step took)
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
     Model* const M0p = &M;
@@ -8465,6 +9101,7 @@ int main(int argc, char** argv) {
         }
     }
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
+    load_mem("dense weights");
     M.V.resize(c.n_visit);
     for (int v = 0; v < c.n_visit; ++v) {
         Visit& Vi = M.V[v];
@@ -8473,7 +9110,7 @@ int main(int argc, char** argv) {
         else Vi.l = v - (c.n_pass - 1) * n_core;
         const Layer& Ly = M.L[Vi.l];
         use_dev(Ly.dev);
-        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : g_kv_run;   // (elastic start: g_kv_run < ctx = the commit)
+        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : g_kv_commit;   // (elastic start: g_kv_commit < ctx = the physical layout; VMM-backed it is the committed prefix of the ceiling's range)
         const bool kv_host = v < (int) g_kv_host.size() && g_kv_host[v];
         if (g_kv_q4) {
             if (c.D != 128) die("SAGUARO_IK2_KV=q4 requires head_dim == 128");
@@ -8537,6 +9174,42 @@ int main(int argc, char** argv) {
                     CU(cudaEventCreateWithFlags(&g_ring_done[s], cudaEventDisableTiming));
                 }
             }
+        } else if (g_kv_vmm && !Ly.sliding) {   // (a2: the global visit's K / V as the ceiling's address range,
+                                                //  chunks of VRAM behind the committed positions - the DEPTH test's
+                                                //  semantics: the freshly committed span is memset at the commit
+                                                //  (kv_grow), so an unwritten row reads as zeros without trusting
+                                                //  the VMM API to hand out zeroed pages.  Here Vi.kv_cap is the
+                                                //  commit, not a ring: a full visit writes and reads [0, pos) by
+                                                //  absolute position (kv_cap 0 in the prep epilogs, as the reads
+                                                //  always passed), so the kernels see the commit at first and the
+                                                //  grown rows as a2 / a3 land pages under the same stable base;
+                                                //  only the DEPTH memset below sizes itself by the commit)
+            const size_t row_b = KD * (g_kv_fp8 ? 1 : 2);
+            if (g_kv_rpc == 0) {
+                // (the merge review's INFO: the chunk rounds to the granularity the reservation aligns to
+                //  (the recommended one where the driver reports it) - not the minimum it may be finer than)
+                const size_t gran = ik2::vmm::granule_rounding(Ly.dev);
+                g_kv_rpc = ik2plan::kv_rows_per_chunk(ik2plan::kKvChunkPos, row_b, gran);
+                g_kv_chunk_b = (size_t) g_kv_rpc * row_b;
+                g_kvc.n_total = ik2plan::kv_chunks_for(ctx, g_kv_rpc);
+                g_kvc.commit(ik2plan::kv_chunks_for(g_kv_commit, g_kv_rpc));   // (the load takes the start step's
+            }                                                                  //  chunks; a4: the rest stand free)
+            const size_t cap = (size_t) g_kvc.n_total * g_kv_chunk_b;
+            const size_t committed = (size_t) g_kvc.used * g_kv_chunk_b;
+            KvVma r;
+            std::string verr;
+            // (the batch 6's step 4: the unit is the chunk - one allocation a chunk, so a give-back's unmap is
+            //  one whole allocation and the chunk lines are exactly the unit lines)
+            if (!r.k.open(Ly.dev, cap, g_kv_chunk_b, verr)) die("elastic K / V: " + verr);
+            if (!r.v.open(Ly.dev, cap, g_kv_chunk_b, verr)) { r.k.close(); die("elastic K / V: " + verr); }
+            if (!r.k.commit(committed, verr) || !r.v.commit(committed, verr)) {
+                r.k.close(), r.v.close();
+                die("elastic K / V: the committed " + std::to_string(committed >> 20) +
+                    " MiB of the global layers' cache did not land: " + verr + " - a smaller --ctx or SAGUARO_IK2_KV_START");
+            }
+            if (g_kv_fp8) Vi.kc8 = r.k.ptr(), Vi.vc8 = r.v.ptr();
+            else Vi.kc = (uint16_t*) r.k.ptr(), Vi.vc = (uint16_t*) r.v.ptr();
+            g_kvvma.push_back(std::move(r));
         } else if (g_kv_fp8) {
             Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
             Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
@@ -8591,6 +9264,10 @@ int main(int argc, char** argv) {
     if (tpN > 1) use_dev(0);
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
     {
+        // (the line counts the laid-out rows: on a VMM-backed start Vi.kv_cap is the commit, and the commit calls
+        //  round their bytes up to whole chunks (chunks_for(commit) * chunk_b), so a start step that is not a
+        //  multiple of a chunk - SAGUARO_IK2_KV_START=10000 -> 12288 rows - maps a little more than this prints;
+        //  exact at the default 32768, and the card test's 2 % rule covers the slack)
         size_t kv_vram = 0, kv_host = 0;
         for (const auto& Vi : M.V) {
             if (g_kv_q4) {
@@ -8607,6 +9284,23 @@ int main(int argc, char** argv) {
                     kv_host ? (" + " + std::to_string((int) ((kv_host + (1 << 19)) >> 20)) + " MiB pinned-host").c_str() : "",
                     c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
+        // (and what it measured, not what it planned: the committed bytes and the ceiling's address range
+        //  behind them, per the review's 11-28 ask to print the VRAM each allocation takes at the load)
+        std::string kv_extra;
+        if (g_kv_vmm && !g_kvvma.empty()) {
+            char nb[160];
+            std::snprintf(nb, sizeof nb, " - %zu ranges, %.2f GiB committed of the %.2f GiB the ceiling reserves",
+                          g_kvvma.size() * 2,
+                          (double) g_kvvma.size() * 2 * (size_t) g_kvc.used * g_kv_chunk_b / 1073741824.0,
+                          (double) g_kvvma.size() * 2 * (size_t) g_kvc.n_total * g_kv_chunk_b / 1073741824.0);
+            kv_extra = nb;
+        }
+        load_mem("K / V", kv_extra);
+        if (g_kv_vmm && !g_kvvma.empty())
+            // (the batch 6's load witness for the growth row to line up against: the unit every buffer commits
+            //  and unmaps in, and the units standing behind each one at the start step)
+            std::fprintf(stderr, "saguaro ik2 kv: %zu buffers, unit %zu MiB, %zu units committed each\n",
+                         g_kvvma.size() * 2, g_kv_chunk_b >> 20, (size_t) g_kvc.used);
     }
     size_t fr = 0, tot = 0;
     for (int d = 0; d < n_gpu; ++d) {
@@ -9117,6 +9811,7 @@ int main(int argc, char** argv) {
     // takes one), else it is left out with a NOTE.  Measured here, not estimated: the plan reserves a fixed 1.5 GiB
     // for the work buffers, and at 262,144 tokens they take more - a drafter loaded before them took the experts'
     // last 135 MiB, and the model ran on the cache path at two thirds of its speed.
+    load_mem("work buffers");
     if (d == 0 && !draft_path.empty()) {
         size_t cache_need = 0;   // (every expert in slots, as ExpertCache::init sizes them)
         for (int l = 0; l < c.n_layer; ++l)
@@ -9177,17 +9872,51 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // (the merge review's INFO: the head lookup, the estimate and the free figure are the elastic start's
+        //  skip rule - off that start nothing is skipped by them and no line prints, so on the plain layout no
+        //  file-info lookup and no per-try measurement runs)
+        const auto* head_w = g_kv_vmm ? S.info("output.weight") : nullptr;
+        const int head_rows = head_w ? (int) (head_w->elements() / c.C) : 201024;
         for (int kv8 = kv_want == "fp8" ? 1 : 0; kv8 <= (kv_want == "f16" ? 0 : 1) && !drafter; ++kv8) {
+            // (the card review 11-28, its nit and its fail-fast: one log line per try, and a try that cannot
+            //  fit does not run - its own bytes beside every expert are the plan's own draft_room figure,
+            //  sized by the committed context rows, and the card's free is measured right here.  What cannot
+            //  fit by more than a 64 MiB tolerance is recorded short and skipped: the doomed file read, the
+            //  fold, the destroy and the next one's are off a failing load's way (the 11-28 262144 row spent
+            //  its five minutes on exactly those).  What runs is still decided by the measurement below)
+            size_t est = 0;
+            size_t fr_pre = 0, tot_pre = 0;
+            if (g_kv_vmm) {
+                est = draft_room(draft_path, g_kv_commit, chunk, c, head_rows, kv8 != 0);
+                CU(mem_info(&fr_pre, &tot_pre));
+            }
+            // (the merge review's MEDIUM: the estimate decides the skip only on the elastic start - where the
+            //  doomed tries were the five minutes - and never for a remote drafter, whose VRAM is GPU N's while
+            //  fr_pre is GPU 0's; everywhere else the measurement below is the decider, as it always was)
+            if (g_fast_want && g_kv_vmm && g_drem.dev < 0 && keep + est > fr_pre + ((size_t) 64 << 20)) {
+                short_b = keep + est - fr_pre;
+                std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: skipped, its ~%.2f GiB beside the"
+                                     " experts' %.2f GiB does not fit in %.2f GiB free (%.2f GiB short)\n",
+                             kv8, est / 1073741824.0, keep / 1073741824.0, fr_pre / 1073741824.0,
+                             short_b / 1073741824.0);
+                std::fflush(stderr);
+                continue;
+            }
+            if (g_kv_vmm)   // (the same nit: the per-try line is the elastic start's instrumentation)
+                std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: loading ~%.2f GiB beside the experts'"
+                                     " %.2f GiB, %.2f GiB free\n", kv8, est / 1073741824.0,
+                             keep / 1073741824.0, fr_pre / 1073741824.0);
+            std::fflush(stderr);
             ik2::draft::Drafter* dr = nullptr;
             try {
                 if (g_drem.dev >= 0) {
                     DevScope on(g_drem.dev);
-                    dr = ik2::draft::load(draft_path, c.C, g_kv_run, g_drem.blas, g_drem.s, kv8 != 0);
+                    dr = ik2::draft::load(draft_path, c.C, g_kv_commit, g_drem.blas, g_drem.s, kv8 != 0);
                     ik2::draft::fold_q8(dr, g_drem.q8, g_drem.q8d, c.n_rows);
                     ik2::draft::set_head_q8(dr, g_drem.q8, g_drem.q8d);
                     CU(cudaStreamSynchronize(g_drem.s));
                 } else {
-                dr = ik2::draft::load(draft_path, c.C, g_kv_run, g_blas, g_s, kv8 != 0);
+                dr = ik2::draft::load(draft_path, c.C, g_kv_commit, g_blas, g_s, kv8 != 0);
                 if (draft_head) {
                     ik2::draft::fold(dr, draft_head, c.n_rows);
                 } else {
@@ -9207,6 +9936,12 @@ int main(int argc, char** argv) {
                 break;
             }
             short_b = keep - fr_now;
+            if (g_kv_vmm)   // (the same nit: the per-try line is the elastic start's instrumentation)
+                std::fprintf(stderr, "saguaro ik2: drafter try kv8=%d: left it out, %.2f GiB measured took the"
+                                     " room the experts' %.2f GiB needs (%.2f GiB free, %.2f GiB short)\n",
+                             kv8, (double) ik2::draft::bytes(dr) / 1073741824.0, keep / 1073741824.0,
+                             fr_now / 1073741824.0, short_b / 1073741824.0);
+            std::fflush(stderr);
             ik2::draft::destroy(dr);
             CU(cudaFree(g_taps));
             g_taps = nullptr;
@@ -9249,6 +9984,11 @@ int main(int argc, char** argv) {
                     off_value.assign(cnt.begin(), cnt.end());
                 std::fclose(in);
             }
+    // (the card row 11-29, b4: on an elastic VMM start the pools stand on growable address ranges, so a context
+    //  that grows past the committed start step can take their tails back for its chunks (kv_take); the plain
+    //  layouts - no elastic start, the offload tier with its own lending machinery, split experts (--tp), two
+    //  GPUs - keep the cudaMalloc pools and the grow's old behaviour)
+    EC.pools_vmm = g_kv_vmm && d == 0 && !g_off_want && !dual() && !g_tp;
     // (a Strata pack whose experts all stay in VRAM: each expert packed in a pool of its own size)
     const bool packed = S.sv && !g_off_want && !dual() && !g_tp && EC.init_packed(M.L, c.n_layer, c.E, budget);
     if (!packed)
@@ -9260,6 +10000,7 @@ int main(int argc, char** argv) {
         std::printf("  pool %zu: %d slots of %.1f MiB (%.1f GiB, %d layers)\n", p, EC.pools[p].n_slots,
                     EC.pools[p].slot_bytes / 1048576.0,
                     (double) EC.pools[p].n_slots * EC.pools[p].slot_bytes / 1073741824.0, EC.pools[p].n_layers);
+    load_mem("expert cache");
     // (P125e b1, preload the offload tier): a card that takes the offload path with NO picks profile copied nothing
     // into its VRAM tier at the load - "offload: 0 of 3072 experts" (ref/REPORT-p125b-ik2-vram.md 2.2) - and every
     // cold expert cost a host fetch until the dynamic cache learned.  The pool is there anyway; fill it at the load
@@ -9983,10 +10724,43 @@ int main(int argc, char** argv) {
                 say("folder " + slot_dir + ": " + std::to_string(n) + " saved conversation(s)");
             }
         }
-        // the rows [0, n) of the visits without a window, to or from host memory
-        auto full_rows = [&](Conv& cv, int n, bool save) {
+        // the rows [0, n) of the visits without a window, to or from host memory.  Coming back (save: false) it may
+        // write past the committed start step of an elastic K / V - a conversation kept before, or read from the
+        // folder after a restart - so its chunks are committed first (a3).  0: done (copied, or nothing to commit);
+        // 1: VRAM short, the stretch would not commit and nothing was copied - the one failure the growable
+        //  cache can cause, which the caller fails the request on; the older reasons to give up on a kept
+        //  conversation live in unpark and still cost only the from-scratch re-read
+        auto full_rows = [&](Conv& cv, int n, bool save) -> int {
             if (save) cv.fk.assign(M.V.size(), {}), cv.fv.assign(M.V.size(), {});
-            else lend_back(M, n + 1);   // (KV lending: the experts lent below n given back before the rows land)
+            else {
+                lend_back(M, n + 1);   // (KV lending: the experts lent below n given back before the rows land)
+                std::string gerr;
+                if (!kv_grow(M, n, gerr, serve_maya)) {
+                    say("a kept conversation of " + std::to_string(n) + " positions does not fit in the committed "
+                        "context: " + gerr);
+                    return 1;
+                }
+            }
+            // (the mortar card batch 8's rule one function later: a cudaMemcpy whose device operand is a range's
+            //  VA is taken for a host-memory copy by this ROCm's runtime - a memmove over a device-only VA, signal
+            //  11 - and the park's DtoH read of the elastic K / V was still one: the full visits' bases are
+            //  r.k.ptr() / r.v.ptr() (the load's g_kv_vmm && !sliding branch).  The other directions stay the
+            //  runtime's: writes INTO a range have landed since the load (the HtoD copies, and the save=false
+            //  restore above), and every copy over a plain cudaMalloc buffer is the ordinary shape.  The rows
+            //  step out through pinned RAM the way kv_take's demotions do: copy_span lands them on the staging
+            //  run - the kernel-writes-mapped-host-RAM shape both stacks prove - and an ordinary host copy moves
+            //  them into the vectors, which are pageable and may NOT be a kernel's destination.  The wait before
+            //  each reuse is also what keeps every park read complete before the request's kv_give_back can
+            //  unmap the chunks again; the wait below still closes the runtime copies.  Elastic-save only: on
+            //  every other layout this loop is exactly what it was)
+            const bool staged_out = save && g_kv_vmm;
+            uint8_t* stage = nullptr;
+            if (staged_out) {
+                const size_t sb = (size_t) 2 * n * row_b;   // (the K and the V of one visit at a time)
+                if (cudaHostAlloc((void**) &stage, sb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !stage)
+                    die("the pinned RAM for setting a conversation's rows aside would not allocate " +
+                        std::to_string(sb >> 20) + " MiB - a smaller SAGUARO_IK2_KEEP, or SAGUARO_IK2_KEEP=0");
+            }
             for (size_t l = 0; l < M.V.size(); ++l) {
                 Layer& Ly = bind_visit(M, (int) l);
                 if (ringed(Ly)) continue;
@@ -9996,11 +10770,29 @@ int main(int argc, char** argv) {
                 if (cv.fk[l].size() < b) die("a kept conversation's rows are short");
                 uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                 uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
-                const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-                CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
-                CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                if (staged_out && !Ly.sliding) {   // (the range's K / V: only the full visits hold it, the sliding
+                    k::copy_span(stage, dk, b, g_s);   //  ones are plain VRAM even on an elastic start)
+                    k::copy_span(stage + b, dv, b, g_s);
+                    CU(cudaStreamSynchronize(g_s));   // (the staging is the next visit's destination now)
+                    std::memcpy(cv.fk[l].data(), stage, b), std::memcpy(cv.fv[l].data(), stage + b, b);
+                } else {
+                    const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+                    CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                }
             }
+            if (stage) cudaFreeHost(stage);
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            return 0;
+        };
+        // (a4: the live high-water across the slots - what kv_give_back keeps.  The cache's conversation and its
+        //  snapshots are all that can read rows: a kept conversation's rows are in host RAM until unparked (its
+        //  own kv_grow re-commits them), and --parallel - the one thing that would add a conversation per slot -
+        //  is never taken on an elastic start (ik2_plan.hpp's elastic_start), so there is exactly one cache slot)
+        auto kv_live = [&]() {
+            std::vector<int> live{(int) hist.size()};
+            for (const auto& sn : snaps) live.push_back(sn.pos);
+            return ik2plan::kv_high_water(live);
         };
         auto reset = [&]() {
             for (auto& sn : snaps) sn.pos = -1;
@@ -10077,15 +10869,19 @@ int main(int argc, char** argv) {
             trim_parked();
         };
         // a kept conversation into the cache: the whole of it (it leaves the kept ones), or its start up to a
-        // snapshot at `upto` (it stays kept: the request goes another way from there)
-        auto unpark = [&](int j, int upto) -> bool {
+        // snapshot at `upto` (it stays kept: the request goes another way from there).  0: in the cache;
+        // -1: the old reasons (a folder file that would not read, no snapshot at `upto`) - as before the
+        // growable cache these cost only the re-read, the request going on from the start; 1: its rows needed a
+        // stretch of the elastic K / V that could not be committed - the one failure the growth can cause,
+        // which fails the request
+        auto unpark = [&](int j, int upto) -> int {
             const double tp = now();
             if (!parked[j].loaded) {
                 Conv cv;
                 if (!conv_read(parked[j].file, cv, false)) {
                     say("a saved conversation could not be read: " + parked[j].file);
                     parked.erase(parked.begin() + j);
-                    return false;
+                    return -1;
                 }
                 cv.used = parked[j].used;
                 parked[j] = std::move(cv);
@@ -10096,8 +10892,9 @@ int main(int argc, char** argv) {
             int at = -1;
             for (int i = 0; i < (int) cv.snaps.size(); ++i)
                 if (cv.snaps[i].pos == n) at = i;
-            if (at < 0) return false;
-            full_rows(cv, n, false);
+            if (at < 0) return -1;
+            const int fr = full_rows(cv, n, false);       // (a3: its rows land past the committed start step only
+            if (fr) return fr;                            //  if that stretch of the K / V could be committed)
             snaps.assign(n_snaps, Snap{});
             snap_next = 0;
             if (whole) {   // (its snapshots: the latest ones that fit)
@@ -10121,7 +10918,7 @@ int main(int argc, char** argv) {
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
             if (whole) parked.erase(parked.begin() + j);
             else cv.used = ++conv_clock;
-            return true;
+            return 0;
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
@@ -10168,10 +10965,22 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 const double tm0 = now();
                 auto trial = [&](int mode, int gen_t, double& secs) {
-                    int made = 0;
+                    int made = 0, done = 0;
                     secs = 0;
                     for (const auto& ids : reqs) {
                         reset();
+                        // (a3 fix: the prompt pass below writes rows [0, ids.size()) before decode_greedy's hook
+                        //  ever runs - commit the positions this trial writes (its prompt plus its generation,
+                        //  clamped to the ceiling like the run itself) before the first forward, or an elastic
+                        //  card writes rows with nothing committed under them.  VRAM short: the measurement
+                        //  stops where it stands - an unfinished request counts no tokens and no seconds)
+                        std::string terr;
+                        if (!kv_grow(M, std::min((int) ids.size() + gen_t, ctx), terr, serve_maya)) {
+                            std::printf("NOTE saguaro ik2: the drafting measure stops at the request whose rows "
+                                        "the K / V could not commit (%s); the tok/s figure is from the %d of %zu "
+                                        "it ran\n", terr.c_str(), done, reqs.size());
+                            break;
+                        }
                         int first = 0;
                         for (size_t p0 = 0; p0 < ids.size(); p0 += chunk) {
                             const int n = (int) std::min<size_t>(chunk, ids.size() - p0);
@@ -10196,9 +11005,10 @@ int main(int argc, char** argv) {
                         std::vector<int> out;
                         const double t0 = now();
                         decode_greedy(M, mode >= 2 ? drafter : nullptr, first, (int) ids.size(), gen_t, ctx, ctl, lk1, out,
-                                      nullptr);
+                                      nullptr, serve_maya);
                         secs += now() - t0;
-                        made += (int) out.size() - 1;
+                        if (out.empty()) break;   // (its rows could not be committed: no tokens, no negative count)
+                        made += (int) out.size() - 1, ++done;
                     }
                     return made / std::max(1e-9, secs);
                 };
@@ -10210,6 +11020,8 @@ int main(int argc, char** argv) {
                 draft_choice = best;
                 draft_remember(draft_key_s, tps, best);
                 reset();
+                kv_give_back(kv_live(), serve_maya);   // (a4: the trials' grown rows are nobody's conversation - what they
+                                           //  committed above the empty cache goes back before READY)
                 std::printf("NOTE saguaro ik2: measured this PC once in %.0f s: drafting - %s (no drafting %.1f, the prompt "
                             "lookup %.1f, the drafter %.1f, both %.1f tokens/s)\n", now() - tm0, kDraftNames[best],
                             tps[0], tps[1], tps[2], tps[3]);
@@ -10265,6 +11077,21 @@ int main(int argc, char** argv) {
                             n_gpu == 1 && d == 0 ? g_dense_bytes : (size_t) 0, kv_d,
                             g_two.on && d == 1 ? g_two.bytes : g_dev[d].EC.total_bytes());
             }
+            // (P125u a4: the elastic K / V's chunk map beside the VRAM one - the ceiling's range split into the
+            //  committed prefix and the free rest.  A conversation ending gives its grown chunks back (each
+            //  give-back is a NOTE kv: line).  The load commits the start step; by READY the committed count can
+            //  sit below it - the auto-drafting trial's give-back before READY returns even the start step's
+            //  chunks to the free list, and the first conversation's kv_grow takes them again.)
+            if (g_kv_vmm && !g_kvvma.empty())
+                std::printf("KVVRAM dev=%d chunk_mib=%zu total=%zu committed=%zu free=%zu experts_demoted=%d "
+                            "pools_vmm=%d units_returned=%zu\n",
+                            g_kvvma.front().k.dev, g_kv_chunk_b >> 20, (size_t) g_kvc.n_total, (size_t) g_kvc.used,
+                            (size_t) g_kvc.free(), g_kv_taken_experts,   // (the merge review 11-29's NIT: g_kv_taken_experts
+                            //  was a stat with no print - the b4 counter stands on the map line now, as g_kv_given
+                            //  rides its give-back line)
+                            g_dev[0].EC.pools_vmm ? 1 : 0,
+                            ik2::vmm::units_returned().load());   // (batch 6: whole units the driver got back -
+                            //  K / V give-backs, the tier's tails, everything - the free-VRAM proof in numbers)
             use_dev(0);
             CU(cudaSetDevice(0));   // (GPU 1 was made current above without use_dev: g_cur still says 0)
             // (parity audit, shared/server gap: READY says its own `keepread` where the keep is real. SOLO keeps a
@@ -10343,7 +11170,7 @@ int main(int argc, char** argv) {
             char b[400];
             std::snprintf(b, sizeof b, "vram_used=%d ram_used=%d vram_gb=%.2f ram_gb=%.2f vram_hit=%.4f ram_fetch=%.2f "
                           "cpu=%.2f disk=0 promo=0 kv_used=%lld kv_cap=%d kv_gb=%.2f", nv, c.n_layer * c.E - nv, vb / 1e9,
-                          std::max(0.0, (double) g_exp_bytes - vb) / 1e9, hit, fetch, cpu, kv_used, g_kv_run, kv_total / 1e9);
+                          std::max(0.0, (double) g_exp_bytes - vb) / 1e9, hit, fetch, cpu, kv_used, g_kv_commit, kv_total / 1e9);
             return std::string(b);
         };
         // a request's expert picks found in VRAM and all of them, as counters (DONE's last two fields: the differences)
@@ -10765,6 +11592,34 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            // (a3: this request writes positions [0, ids.size() + max_new) - commit the chunks covering them now,
+            //  host-side, before its first pass (never per token, never in a kernel; a no-op unless the elastic
+            //  K / V is VMM-backed).  The card row 11-29 (b4): where the card's free cannot cover them the expert
+            //  tier gives way first (kv_take); VRAM still short - nothing left to take - the request fails
+            //  cleanly: a NOTE for the log, the ERR line the server passes on, the engine and its state untouched
+            //  (no kernel had run))
+            {
+                std::string gerr;
+                if (!kv_grow(M, (int) ids.size() + max_new, gerr, serve_maya)) {
+                    if (serve_maya) {
+                        // (the merge review 11-29 round 2's INFOs 2/3: the sentence about the expert tier no
+                        //  longer claims here what kv_grow knows - whether the tier was asked at all and
+                        //  whether it gave some room before the commit still failed - the accurate clause
+                        //  rides gerr, and the ERR line below carries the same)
+                        std::printf("NOTE kv: the context could not grow to this request's %d positions: %s - the "
+                                    "request fails (a shorter prompt or max_tokens, or a smaller --max-context)\n",
+                                    (int) ids.size() + max_new, gerr.c_str());
+                        std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                    ("the GPU ran out of memory growing the context cache for this request (" + gerr +
+                                     "; a shorter prompt or max_tokens, or a smaller --max-context)")
+                                        .c_str(),
+                                    ids.size());
+                    } else
+                        std::printf("@END error out_of_memory %zu 0 0 0\n", ids.size());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             g_img.clear();
             std::vector<uint64_t> sig(ids.size(), 0);
             if (!emb_path.empty()) {
@@ -10827,7 +11682,32 @@ int main(int argc, char** argv) {
                     int j = -1;   // (setting the other aside may have moved it)
                     for (int q = 0; q < (int) parked.size(); ++q)
                         if (parked[q].hist == key) j = q;
-                    if (j >= 0) unpark(j, fork ? r_best : -1);
+                    const int ur = j >= 0 ? unpark(j, fork ? r_best : -1) : 0;
+                    if (ur == 1) {
+                        // (a3: its rows needed a chunk the K / V could not commit - the request fails cleanly, the
+                        //  engine and the kept conversation untouched (the cache holds nothing, the next request
+                        //  reads from the start))
+                        if (serve_maya)
+                            std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                        "the GPU ran out of memory taking back the kept conversation's context (a "
+                                        "smaller --max-context or fewer conversations kept; the engine stays up for "
+                                        "the next request)",
+                                        ids.size());
+                        else
+                            std::printf("@END error out_of_memory %zu 0 0 0\n", ids.size());
+                        std::fflush(stdout);
+                        // (a4: the request is over and the cache holds nothing (the reset above) - what its
+                        //  failed commit and the old conversation had grown go back; the next request commits
+                        //  what it needs again)
+                        kv_give_back(kv_live(), serve_maya);
+                        busy = false;
+                        g_wd_busy = false;
+                        continue;
+                    }
+                    // (ur < 0: the older reasons - the folder file would not read, or no snapshot at the join.
+                    //  As before the growable cache those cost only the re-read: the cache holds nothing and the
+                    //  request goes on from the start - they are no OOM, and on a card with no VMM-backed K / V
+                    //  they never were; only the grow failure above can be one)
                 } else if (r_best < (int) hist.size() && later_turn(act_pts, r_best)) {
                     read_kept = false;   // (the conversation goes on from a snapshot: it no longer ends at a kept cut)
                     Snap cp;   // back past a later turn: the conversation as it is stays kept, this one goes on from the snapshot
@@ -10857,7 +11737,14 @@ int main(int argc, char** argv) {
             }
             // (drafting for this request: spec=1 asks for none; the prompt lookup's history its tokens; the Monitor's
             //  figures - STAT draft_acc / draft_off, DONE's kept and offered - this request's drafts)
-            const bool req_spec = spec_on && spec_key != 1;
+            // (a3: the drafter's context rows are laid out for the committed start step, not for the whole ceiling
+            //  its requests can now reach (the drafter's own growth is not part of this step): a request that may
+            //  write past the commit runs without drafting - the answers are the same, its tokens the plain ones.
+            //  Only this step's VMM-backed cards reach past the commit at all - elsewhere the rows hold every
+            //  request the guard above admits, so drafting is on as it was before the step)
+            const bool spec_rows = !g_kv_vmm || !drafter ||
+                                   ids.size() + (size_t) max_new <= (size_t) ik2::draft::context_rows(g_kv_commit);
+            const bool req_spec = spec_on && spec_key != 1 && spec_rows;
             const int req_wmax = spec_key >= 2 ? std::min(spec_key, kBlockMax) : kBlockMax;
             const uint64_t kept0 = sctl.kept(), offered0 = sctl.offered();
             uint64_t req_rounds = 0;
@@ -11050,6 +11937,9 @@ int main(int argc, char** argv) {
                 if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
                 std::fflush(stdout);
+                // (a4: the read ended back at a snapshot it kept, or at nothing - the chunks above where the
+                //  state stands (the rewind above, or the reset) are dead rows: given back, not held idle)
+                kv_give_back(kv_live(), serve_maya);
                 busy = false;
                 g_wd_busy = false;
                 continue;
@@ -11266,6 +12156,14 @@ int main(int argc, char** argv) {
             else
                 std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, now() - t1);
             std::fflush(stdout);
+            // (a4: the request is over.  What it committed above the conversation it settled into - first of all
+            //  the max_tokens slack of an ask that answered early - is dead rows until the next request, and a
+            //  next request that continues from here needs it again and re-commits it (kv_grow).  With it: the
+            //  grown VRAM goes back to the driver between the requests; a session ended by this very answer
+            //  (parked out of the cache, or the next request being a new conversation that resets) gives back
+            //  its turns here too - the reset() / rewind paths inside a request run again into that request's
+            //  own commit, so the give-back waits for this point, host-side, with the GPU idle)
+            kv_give_back(kv_live(), serve_maya);
             busy = false;
             g_wd_busy = false;
         }
@@ -11281,7 +12179,21 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once, as maya-hy4 - the OS frees the pinned runs and the driver's state)
     }
-    if (g_depth + (int) prompt.size() + gen > g_kv_run) die("prompt + gen past the context");
+    if (g_depth + (int) prompt.size() + gen > g_kv_run) die("prompt + gen past --ctx");
+    {   // (a3: the CLI run writes positions [0, depth + prompt + gen) - their chunks are committed now, before
+        //  the prompt's first pass (at load, so a failure ends the run with the load's exit code).  The drafter
+        //  drop below: only where the run can reach past the commit at all, this step's VMM-backed cards)
+        std::string gerr;
+        if (!kv_grow(M, g_depth + (int) prompt.size() + gen, gerr))
+            die("the elastic K / V could not grow for this run: " + gerr + " - a smaller --tokens/--gen or --ctx");
+    }
+    // (the same run-past-the-commit drop as the serve requests, and for the same reason, on this step's
+    //  VMM-backed cards only - every other layout drafts as before the step)
+    if (g_kv_vmm && drafter && g_depth + (int) prompt.size() + gen > ik2::draft::context_rows(g_kv_commit)) {
+        std::printf("drafting off: the drafter's context rows hold %d positions, this run reaches %d (plain tokens)\n",
+                    ik2::draft::context_rows(g_kv_commit), g_depth + (int) prompt.size() + gen);
+        drafter = nullptr;
+    }
     if (g_depth > 0 && (serve || drafter || g_lookup || g_dev[0].W.T_sup > 0)) die("SAGUARO_IK2_DEPTH: the CLI's plain path only (no drafting)");
     // the prompt
     std::vector<float> logits;
@@ -11385,6 +12297,12 @@ int main(int argc, char** argv) {
     //  records its graph, tens of ms once a process)
     if (getenv("SAGUARO_IK2_BLOCK_WARM") && std::atoi(getenv("SAGUARO_IK2_BLOCK_WARM")) && (drafter || g_lookup) && g_fast && g_block &&
         (int) prompt.size() + kBlockMax <= ctx) {
+        // (a3: the warm-up windows write rows up to prompt + a window - their chunks first, or the warm-up runs
+        //  plain (the generation itself is already covered above: gen >= 1 reaches past prompt + kBlockMax... not
+        //  always, so commit here too))
+        std::string werr;
+        if (!kv_grow(M, (int) prompt.size() + kBlockMax, werr))
+            die("the elastic K / V could not grow for the window warm-up: " + werr);
         const double tw = now();
         int tk[kBlockMax];
         for (int j = 0; j < kBlockMax; ++j) tk[j] = first_best;
