@@ -135,9 +135,20 @@ STATE = {"queued": ("Queued", MUTED), "waiting": ("Waiting", MUTED), "reading": 
 PAUSED = ("Paused", WARN)
 
 
+# the same three levels in their Monitor words (the web badge is H / N / L with the words only in its tooltip, which a
+# terminal has no way to show): the Conversations table's column says High / Normal / Low, "–" when the row has none
+PRIO_WORD = {"high": "High", "normal": "Normal", "low": "Low"}
+PRIO_W = 8                                              # (the column's fixed width: "Normal" and its dot fit in it)
+
+
 def prio_tag(p, set_here: bool = False) -> str:         # the priority badge (the web PRIO, task f1): H / N / L in
     x = PRIO.get(p)                                      # a fixed 2-cell slot ("set here" gets the dot)
     return "– " if not x else x[0] + ("•" if set_here else " ")
+
+
+def prio_word(p, set_here: bool = False) -> str:        # the priority spelled out in the web's words, in the fixed
+    w = PRIO_WORD.get(p)                                 # PRIO_W-cell slot ("set here" gets the same dot, and a row
+    return ("–" if not w else w + ("•" if set_here else "")).ljust(PRIO_W)   # with none keeps its dash)
 
 
 def prio_role(p) -> str:
@@ -367,7 +378,7 @@ def _conv_row(c, vw: int) -> Text:
     turns = str(c.get("turns")) if c.get("turns") is not None else "–"
     prio = c.get("priority_set") and c.get("priority") or t.get("priority") or c.get("priority")
     return Text.assemble((f" {word:<8}", tone), " ",
-                         (prio_tag(prio, bool(c.get("priority_set"))), prio_role(prio)), " ",
+                         (prio_word(prio, bool(c.get("priority_set"))), prio_role(prio)), " ",
                          (f"#{clip(str(c.get('id', '–')), 4):<5}", INK),
                          (clip(_words(c), vw), INK if active else MUTED),
                          (f" {clip(turns, 5):>5}", INK),
@@ -380,7 +391,9 @@ def _conv_row(c, vw: int) -> Text:
 
 def convs(m: dict, width: int):
     """The Conversations table (the web Monitor's m3): one row per conversation - live, parked in RAM, on disk -
-    five at most, active first; the resting idle ones fold behind 'N more idle'."""
+    five at most, active first; the resting idle ones fold behind 'N more idle'.  Its priority column spells the
+    level out (High / Normal / Low, "–" when the row carries none) in a fixed PRIO_W cells: a terminal has no
+    tooltip for the web badge's H / N / L, and the column never changes width."""
     allc = (m.get("live") or {}).get("conversations") or []
     if not allc:
         return Text("No conversations yet: they show here as chats open.", MUTED)
@@ -388,9 +401,12 @@ def convs(m: dict, width: int):
     idle = [c for c in allc if not c.get("turn")]
     shown = run + idle[:max(0, 5 - len(run))]
     more = allc[len(shown):]
-    vw = max(width - 66, 4)
-    out = [Text(f" {'STATE':<8} {'P':<2} {'#ID':<5} {'CONVERSATION':<{vw}} {'TURNS':>5} {'CTX':>6} {'CACHE GB':>8}"
-                f" {'OUT':>9} {'TOK/S':>6} {'TIME':>6}", f"bold {MUTED}")]
+    # the slots beside the words: the priority column took the badge's two cells; a narrow box shortens the words'
+    # header word (never a slot), so a whole row still fits the 80 columns the screen folds at
+    vw = max(width - 72, 4)
+    wc = "CONVERSATION" if vw >= 12 else "CONV"
+    out = [Text(f" {'STATE':<8} {'PRIORITY':<{PRIO_W}} {'#ID':<5} {wc:<{vw}} {'TURNS':>5} {'CTX':>6}"
+                f" {'CACHE GB':>8} {'OUT':>9} {'TOK/S':>6} {'TIME':>6}", f"bold {MUTED}")]
     out.extend(_conv_row(c, vw) for c in shown)
     if more:
         out.append(Text(f"  {sum(1 for c in more if not c.get('turn'))} more idle", FAINT))
@@ -876,7 +892,7 @@ class MonitorApp(App):
         self.base, self.key = base.rstrip("/"), key
         self.interval = max(0.2, interval)
         self.serving = {"state": "Loading the model", "since": time.monotonic(), "speed": None, "model": "",
-                        "label": None, "quant": None, "context": None, "dashboard": self.base + "/",
+                        "name": None, "quant": None, "context": None, "dashboard": self.base + "/",
                         "api": self.base + "/v1"}
 
     def get_css_variables(self) -> dict[str, str]:
@@ -907,8 +923,9 @@ class MonitorApp(App):
         if m is not None:
             eng = m.get("engine") or {}
             last = (m.get("requests") or [None])[0]
-            s.update(model=eng.get("model") or s["model"], quant=eng.get("model_quant") or s.get("quant"),
-                     label=eng.get("model_quant") or s.get("label"), context=eng.get("max_context") or s.get("context"),
+            s.update(model=eng.get("model") or s["model"], name=eng.get("model_name_pretty") or s.get("name"),
+                     quant=eng.get("model_quant") or s.get("quant"),
+                     context=eng.get("max_context") or s.get("context"),
                      state="ready", speed=(f"{last['output_tokens']} tokens at {last['decode_tok_s']} tok/s"
                                            if last and last.get("output_tokens") and last.get("decode_tok_s")
                                            else s["speed"]))

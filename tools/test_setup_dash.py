@@ -167,6 +167,19 @@ class Boxes(unittest.TestCase):
         self.assertIn("28.0 / 32 GB", text(D.gpus(m)))
         self.assertIn("383", text(D.requests(m, 116)))          # 1,533 tokens read in 4 s
 
+    def test_the_conversations_priority_is_spelled_out(self):   # (a terminal has no tooltip for the web's H / N / L)
+        """m3: the priority column says High / Normal / Low in a fixed slot, "set here" keeps its dot, and a row
+        that carries no priority keeps its dash."""
+        convs = [{"id": i, "words": f'"w{i}"', "turns": 1, "priority": p, "priority_set": s}
+                 for i, (p, s) in enumerate((("high", True), ("normal", False), ("low", True), (None, False)), 1)]
+        lines = text(D.convs({"live": {"conversations": convs}}, 112)).splitlines()
+        self.assertEqual(lines[0].index("PRIORITY"), lines[1].index("High"))     # (the word starts the header's slot)
+        self.assertIn("High•", lines[1])                     # (the dot: the level was set on this conversation)
+        self.assertIn("Normal ", lines[2])
+        self.assertIn("Low•", lines[3])
+        self.assertIn("Idle", lines[4])
+        self.assertEqual({l.index("#") for l in lines[:5]}, {lines[0].index("#ID")})   # (the column never moves)
+
     def test_a_boxes_shape_is_what_decides_its_layout(self):   # (put: laid out again only when it changes)
         a, b = D.speed(METRICS, 50), D.speed(dict(METRICS, live=dict(METRICS["live"], tok_s=31.0)), 50)
         self.assertEqual(D.shape(a), D.shape(b))                # a new reading of the same box: the same shape
@@ -483,11 +496,12 @@ class Mangonel(unittest.TestCase):
 
     def test_the_conversations_table(self):              # (m3)
         out = text(D.convs(self.m, 116))
-        for want in ("STATE", "TURNS", "CTX", "CACHE GB", "OUT", "TOK/S", "TIME",
-                     "Thinking N  #11", "Idle", "338", "328k", "3.9 GB", "448 out", "2m", "30m", "47m",
+        for want in ("STATE", "PRIORITY", "TURNS", "CTX", "CACHE GB", "OUT", "TOK/S", "TIME",
+                     "Thinking Normal   #11", "Idle", "338", "328k", "3.9 GB", "448 out", "2m", "30m", "47m",
                      "5 more idle"):
             self.assertIn(want, out)
         self.assertNotIn("#1 ", out)                     # (active rows first, and five rows at most)
+        self.assertNotIn(" N  #", out)                   # (the badge letter in a word's place: not on this screen)
 
     def test_the_requests_table(self):                   # (m3: reused %, took m:ss, the totals strip)
         out = text(D.requests(self.m, 116))
@@ -584,6 +598,10 @@ class Attach(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.query_one("#dash-gpus").display)
                 self.assertIn("Tesla T4", text(app.query_one("#dash-gpus").content))
                 self.assertIn("http://127.0.0.1:", app.query_one("#dash-card").plain)   # (the URL stays on it)
+                # (the card names the model as the web Monitor's header does - model_name_pretty, the quant as the
+                # server named it, and the context in the web's words: 1M, not 1024K)
+                self.assertIn("Model: Qwen3.8 Flash Next · UD-Q4_K_XL · 1M context",
+                              app.query_one("#dash-card").plain)
                 await pilot.press("q")
         finally:
             httpd.shutdown()

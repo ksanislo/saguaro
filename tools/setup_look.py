@@ -189,8 +189,22 @@ def setup_card(app, spin: str) -> Text:
                  ("Progress", progress)])
 
 
+def ctx_words(n) -> str:
+    """A context length in the web app's words (serve/web/lib.js ctxfmt): whole megas say M (1048576 is "1M", never
+    "1024K"), whole kilos say K, anything else the kilo count with a decimal."""
+    n = int(n)
+    if n % 1048576 == 0:
+        return f"{n // 1048576}M"
+    if n % 1024 == 0:
+        return f"{n // 1024}K"
+    return f"{n / 1000:,.0f}k" if n >= 10000 else f"{n / 1000:,.1f}k" if n >= 1000 else f"{n:,}"
+
+
 def serving_card(s: dict, spin: str) -> Text:
-    """The card while Saguaro runs on the screen: `s` is what the screen knows of its server (setup_tui, ev_serve)."""
+    """The card while Saguaro runs on the screen: `s` is what the screen knows of its server (setup_tui, ev_serve).
+    Its model line names the model first, as the web Monitor's header does (serve/web/monitor.js): /health's
+    model_name_pretty, then the quant exactly as the server named it; the setup's own card has no pretty name and says
+    what its config labelled (its label holds both parts), or the model id."""
     took = clock(time.monotonic() - s["since"])
     if s["state"] == "ready":
         status = Text.assemble(("● ", OK), ("Ready", f"bold {OK}"), (f" for {took}", MUTED),
@@ -199,8 +213,10 @@ def serving_card(s: dict, spin: str) -> Text:
         status = Text(s["state"], f"bold {DANGER}")
     else:
         status = Text.assemble((spin + " ", ACCENT), (s["state"], INK), (f" · {took}", MUTED))
-    model = " · ".join(x for x in (s.get("label") or s["model"], None if s.get("label") else s.get("quant"),
-                                   s.get("context") and f"{int(s['context']) // 1024}K context") if x)
+    pretty, label = s.get("name"), s.get("label")           # (/health's model_name_pretty; the setup's own label)
+    model = " · ".join(x for x in (pretty or label or s["model"],
+                                   s.get("quant") if pretty or not label else None,   # (the label carries the quant)
+                                   s.get("context") and f"{ctx_words(s['context'])} context") if x)
     rows = [("Model", Text(model, INK)), ("Dashboard", Text(s["dashboard"], f"bold {INFO_TEXT}")),
             ("API", Text.assemble((s["api"], INK), (" (OpenAI) · ", MUTED), ("/v1/messages", INK),
                                   (" (Anthropic)", MUTED))), ("Status", status)]

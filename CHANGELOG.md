@@ -197,6 +197,17 @@ the one item marked as such.
   Monitor's sections: per-chat against engine-total speeds, NOW per request with its priority, the Conversations and
   Requests tables for parallel contexts, the Context card), q quits; the plain frames stay for `--once`, `--plain`,
   `--vt100` and where Textual is not installed. *(docs/MONITOR.md)*
+- **The console dashboard's info box names the model:** the card above the boxes led with the quant
+  ("Model: UD-Q4_K_XL · 1024K context" - the attached Monitor passed its quant as the label), where the web Monitor's
+  header says the model's own name first: it now reads "Qwen3.8 Flash Next · UD-Q4_K_XL · 1M context" -
+  `/health`'s `model_name_pretty`, the quant exactly as the server named it, and the context in the web app's words
+  (1048576 is "1M", never "1024K"). The setup's own card keeps its config label ("MiniMax M3.1 · Maya-XS"), which
+  already says both parts. *(docs/MONITOR.md)*
+- **The dashboard's Conversations table spells its priority out:** the column showed the web badge's letter
+  ("N", and "–" for an idle row), which is a tooltip on the page and a riddle in a terminal - it now says
+  **High / Normal / Low** in a fixed eight-cell column (the dot for a level set on the conversation stays, and so does
+  the dash for a row that carries none), and the column is headed PRIORITY. NOW and the Recent requests table keep the
+  compact badge the web shows there. *(docs/MONITOR.md)*
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers

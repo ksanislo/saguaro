@@ -11,11 +11,15 @@ and draws the web Monitor's sections in the same order and wording:
 - **Now** - what every running request is doing right now (reading N of M, thinking, writing, a tool call, stepped
   aside), each with its priority badge.
 - **Conversations** - one row per conversation, parallel contexts and all: live, parked in RAM or on disk, its
-  context used, cache, output, tok/s and time; the idle rest folds into "N more idle".
+  priority spelled out (**High / Normal / Low**, "–" when the row carries none - a terminal has no tooltip for the web
+  badge's H / N / L), its context used, cache, output, tok/s and time; the idle rest folds into "N more idle".
 - **Context** and **Experts** - the context in use against the ceiling with the K/V split (VRAM / RAM / parked) and
   where the routed experts live on this engine.
 - **GPUs** and **System** - one row a card (load, VRAM, power, temp, PCIe, and an "All" totals row) over the system
   strip; **Recent requests** - the table with each one's priority, reused % and took m:ss, and the totals strip.
+
+The card above the boxes names what runs there the way the web Monitor's header does: the model's own name first, then
+its quant exactly as the server named it, then its context in the web app's words ("1M context", never "1024K").
 
 Nothing jumps: every figure sits in a fixed-width slot, "–" in the same slot when it does not apply. The loading box
 shows while the attached server still has no numbers. `q` quits, ↑↓ / PgUp PgDn scroll; it fits 100x30 and folds its

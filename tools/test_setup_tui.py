@@ -404,6 +404,21 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(set("".join(rows)) <= set(L.QUADRANTS))
         self.assertEqual(L.mix("#000000", "#ffffff", 0.5), "#808080")
 
+    def test_the_info_box_names_the_model_and_says_its_context_in_the_web_words(self):
+        """S12: the card's Model line leads with the model's own name (/health's model_name_pretty) and then the
+        quant as the server named it - the quant alone told nothing - and its context in the web app's words, where
+        1048576 is "1M" and not "1024K".  A server that says no pretty name: the model id, as before."""
+        s = {"model": "Qwen3.8-Flash-Next-UD-Q4_K_XL", "name": "Qwen3.8 Flash Next", "quant": "UD-Q4_K_XL",
+             "context": 1048576, "dashboard": "http://127.0.0.1:9/", "api": "http://127.0.0.1:9/v1",
+             "state": "ready", "since": 0, "speed": None}
+        self.assertIn("Model: Qwen3.8 Flash Next · UD-Q4_K_XL · 1M context", L.serving_card(s, "").plain)
+        s = dict(s, name=None, quant=None, context=65536)
+        self.assertIn("Model: Qwen3.8-Flash-Next-UD-Q4_K_XL · 64K context", L.serving_card(s, "").plain)
+        s = dict(s, name="GLM 5.3", quant="Maya-L", context="131072")     # (the start's INFO: the context as text)
+        self.assertIn("Model: GLM 5.3 · Maya-L · 128K context", L.serving_card(s, "").plain)
+        s = dict(s, label="GLM 5.3 · Maya-L")                             # (the setup's own label: it says both)
+        self.assertIn("Model: GLM 5.3 · Maya-L · 128K context", L.serving_card(s, "").plain)
+
     def test_the_palette_has_no_maya_hex_left(self):    # (S10: the screens took the dashboard's desert tokens)
         src = Path(L.__file__).read_text(encoding="utf-8")
         for maya_hex in ("#8b7cff", "#090a14", "#1e2240"):
