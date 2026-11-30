@@ -540,54 +540,40 @@ function qfnFields(m, d, s, ch, gpus) {
 }
 
 
-// Inkling-2-Mini's (maya-ik2: it stops at a flag it does not know, so only its own are offered).
-// Its cache's VRAM a context token: the 8 visits of the layers without a window, by its format (m.ik2_kv_bytes, the
-// setup's figures); m.ik2_fit: whether each context keeps every expert in VRAM on its card; drafting auto / DSpark / off
-function ik2Fields(m, d, ch) {
-  const kvb = (m.ik2_kv_bytes || {})[d.kv] || 16384;
-  const fit = ((m.ik2_fit || {})[d.kv] || {})[String(d.context)];
-  // (Inkling-2-Small: the setup's own verdict on its cards and this PC's RAM - [word, line]; "fast": no line)
-  const small = ((m.ik2_verdict || {})[d.kv] || {})[String(d.context)];
-  // (Inkling-2-Small - m.ik2_size "small": one GPU or more (m.ik2_max_gpus), picked in turn - the first picked holds the dense weights;
-  //  its hint and its drafter's name from the server.  Inkling-2-Mini's: one GPU, as before)
-  const two = String(m.ik2_size || "").startsWith("small");
-  const pick = (i) => {
-    if (!two) return [i];
-    if (d.gpus.includes(i)) return d.gpus.length > 1 ? d.gpus.filter((x) => x !== i) : d.gpus;
-    return d.gpus.length >= (m.ik2_max_gpus || 2) ? [...d.gpus.slice(0, -1), i] : [...d.gpus, i];
-  };
-  const gpu = html`<${Row} label="GPU" flag="gpu" changed=${ch("gpus")} hint=${m.ik2_gpu_hint || "Inkling 2 Mini runs on one GPU for now: NVIDIA 8 GB or more, AMD 12 GB or more (experts that do not fit stay in RAM), a Ryzen AI Max APU with 24 GB."}
-    below=${html`<div class="mdl-gpus" role=${two ? "group" : "radiogroup"} aria-label="GPU">${(MS.data.gpus || []).map((g) => {
-      const on = two ? d.gpus.includes(g.index) : d.gpus.length === 1 && d.gpus[0] === g.index;
-      return html`<button type="button" role=${two ? "checkbox" : "radio"} aria-checked=${String(on)} class="mdl-gpu" onClick=${() => setDraft({gpus: pick(g.index)})}>
-        <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
-        <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
-    })}</div>`}/>`;
+// Our field set for Inkling 2 (the shared GPU row above: one or two GPUs with --gpus, the Prompt chunk,
+// the CPU threads, SAGUARO_IK2_KV); its cache's bytes a position come from the running engine's INFO, never a
+// table here.  Upstream's Small-aware variant (m.ik2_size/ik2_verdict/ik2_max_gpus, its own one-GPU picker)
+// comes back with the deferred Inkling-2-Small setup entry, 1.2.6 (serve/models.py has no such fields).
+function ik2Fields(m, d, ch, gpus) {
+  const kvb = engineKvBytes(m, ch, "kv");
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, {vram: kvb}, ["kv"],
-        small ? (small[0] === "fast" ? null : `${small[1].charAt(0).toUpperCase()}${small[1].slice(1)}.`)
-        : fit && !fit.resident ? `At this size the model and its cache do not all fit on the card: about ${fmt(fit.tier_gib)} GB of the experts stay on it, the others in RAM (the offload path), and ` +
-          (fit.kv_streamed ? `about ${fmt(fit.kv_ram_gib)} GB of the cache stays in RAM too (KV streaming) - slower the deeper a chat goes.` : "the whole cache stays on the card, so the speed holds deep into a chat.")
-        : fit && fit.kv_streamed ? `At this size about ${fmt(fit.kv_ram_gib)} GB of the cache stays in RAM (KV streaming): every expert stays on the card, but each token reads that part over the bus - slower the deeper a chat goes. The same answers.` : null),
-      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
-        hint=${(m.choices.draft.includes("dspark") ? `The model's own drafter (${m.ik2_drafter || "DSpark"}) and the prompt lookup draft tokens the model checks: the same answers, faster where the drafts are kept (code, edits). ` :
-          "The prompt lookup drafts tokens the model checks (copied text): the same answers. ") +
-          "Auto measures once on this PC which is fastest, or none, and keeps it. The drafter takes VRAM only where the model's plan stays as it is."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "auto", label: "Auto"}, ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: m.ik2_drafter || "DSpark"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["kv"]),
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
-        hint=${m.choices.images ? "Reads pictures in chats: the image encoder starts when a picture arrives, no VRAM kept for it (on the GPU where its free VRAM holds it, else on the CPU). Off reads text only."
-          : "This model was set up without its image encoder: the setup adds it."}>
+        hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
+          : "This model was set up without its image encoder."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
+        hint=${m.choices.draft.length < 2 ? "Not on this GPU or layout: Pascal cards, two GPUs, an AMD card that keeps experts in RAM, a cache partly in RAM and tensor parallel decode without drafting."
+          : "The prompt lookup" + (m.choices.draft.includes("dspark") ? " and the model's own drafter (DSpark)" : "") + " draft tokens the model checks: faster where drafts are kept (on a Tesla T4 with experts in RAM the window rounds slightly differently, so an answer may differ at a near-tie). Auto measures once on this PC which is fastest."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(m.choices.draft.includes("auto") ? [{id: "auto", label: "Auto"}] : []), ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
       html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint=${"Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all, each answer a little slower. Where every expert stays on one GPU's VRAM; elsewhere (two GPUs, experts in RAM, the cache streamed) one at a time. Drafting is off while it is above 1. The same answers as one at a time."}>
+        hint="Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all. Only where one GPU holds every expert; elsewhere one at a time. Drafting is off while it is above 1.">
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
-    {label: "GPU and memory", rows: [gpu,
-      html`<${Row} label="KV cache" flag="IK2_KV" changed=${ch("kv")}
-        hint="FP8, the default: half the bytes of F16 and the faster one deep in a long context. F16: twice the VRAM a token, a little closer to the model's own numbers.">
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "fp8", label: "FP8"}, {id: "f16", label: "F16"}]}
+    {label: "GPUs and memory", rows: [gpus]},
+    {label: "Prompts and cache", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")} hint="The prompt tokens one pass reads at most. Empty: the engine picks."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="KV cache" flag="SAGUARO_IK2_KV" changed=${ch("kv")}
+        hint="The attention cache's format: FP16 is the engine's own, FP8 half the bytes (it changes some tokens).">
+        <${Seg} label="KV cache" value=${d.kv} options=${IK2_KV.map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
 }
 

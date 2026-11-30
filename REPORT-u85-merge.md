@@ -39,8 +39,8 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   there, so they took themselves).
 - **Server**: the thinking-note rewriter and streaming tool-call fixes (`serve/frontend.py`, `inkling_note`,
   `IK2_NOTE_MAX`), `IK2_HIDDEN_THINK` + `IK2_TEXT_PREFILL` in the config/prepare path, the #827 answer-cut
-  error semantics (`EngineFault`), the dashboard's Small-aware `ik2Fields`, `serve/test_inkling2_nothink.py`,
-  `tools/test_inkling2v_patch.py`, the inkling2v vision patch.
+  error semantics (`EngineFault`), `serve/test_inkling2_nothink.py`, `tools/test_inkling2v_patch.py`,
+  the inkling2v vision patch.
 
 ## Kept ours deliberately
 
@@ -49,8 +49,11 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   chain. `docs/INKLING2.md` keeps our mode-A/elastic paragraphs.
 - **serve/models.py and serve/model_pull.py: OURS whole** - our one-server catalog; upstream's reads their
   `maya.py` tables (`maya_names`, the hy4 dfly2 sizes, `hy4_ram_gb`, `machine_gpus`), which we do not have.
-  Consequence: the dashboard row carries no `ik2_size`/`ik2_verdict`/`ik2_max_gpus` fields, so upstream's
-  `ik2Fields` (models.js, theirs' kept) degrades to the mini-style single-size layout - no crash, guarded.
+  Consequence: the dashboard row carries no `ik2_size`/`ik2_verdict`/`ik2_max_gpus` fields - so the Models
+  row's `ik2Fields` is OURS (models.js, restored in the fix round): upstream's reads nothing but those
+  fields and went single-select for our Mini configs, dropping the two-card GPU row, `--chunk`, `--threads`
+  and the `SAGUARO_IK2_KV` name, and saying "FP8, the default" (ours is f16). Its Small-aware parts come back
+  with the Small entry - 1.2.6.
 - **tools/ik2_fit.py: OURS whole** (byte-identical to our HEAD): our experts_gib-parameterized fit for the
   Strata packs and the T4 quant vs upstream's `model=`/`plan_gpus`/`verdict_gpus` redesign - incompatible
   APIs; the merged call sites in serve/models.py use ours.
