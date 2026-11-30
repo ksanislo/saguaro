@@ -204,9 +204,12 @@ private:
     // than replay onto a dead mapping, and a round grows the registration under its window first
     // (host_backed_grow). Launches cross the pool's reader gate for the enqueue (host_gate.hpp).
     uint64_t host_epoch_ = 0;
-    void host_epoch_stamp() { host_epoch_ = qsa_host_gate_epoch(st_); }
-    // The comparison IS the header's host_graph_stale (review #11 nit 8: the `!=` used to be hand-rolled here).
-    bool host_graphs_stale() const { return host_epoch_ != 0 && host_graph_stale(host_epoch_, qsa_host_gate_epoch(st_)); }
+    // Review #12 nit 8: a one-state FOLD, not the raw pool epoch - the raw epoch starts at 0, the never-stamped
+    // sentinel, so graphs captured before the pool's first bump were never found stale after it. The fold is
+    // the seed with no pool (a pool appearing later is a change too) and never kHostEpochNone.
+    uint64_t host_epoch_now() const { return qsa_host_epoch_fold_step(&st_, kHostEpochFoldSeed); }
+    void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }
+    bool host_graphs_stale() const { return host_graph_stale(host_epoch_, host_epoch_now()); }
     bool host_backed_grow(int64_t end_cell, std::string& err);
     void drop_host_graphs();
     /// Review #12 F1: grow FIRST (the grow can move an alias and bump), THEN drop what is stale, so the capture

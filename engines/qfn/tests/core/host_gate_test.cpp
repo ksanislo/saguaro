@@ -66,20 +66,47 @@ static void ordering_test() {
 // 2. The epoch: every bump (with the exclusive release) is exactly what marks a graph stale.
 static void epoch_test() {
     HostGate g;
-    const uint64_t e0 = strata::core::host_gate_epoch(g);
+    strata::core::QsaState st;
+    st.host_elastic = 0;
+    st.host_gate = &g;
+    // stamps are one-state folds (what the drafter and every fold site take), never the raw epoch: a fresh
+    // pool's raw epoch is 0 = kHostEpochNone, and a graph stamped with it would never be found stale (nit 8)
+    auto stamp = [&] { return strata::core::qsa_host_epoch_fold_step(&st, strata::core::kHostEpochFoldSeed); };
+    check(strata::core::host_gate_epoch(g) == 0 && stamp() != strata::core::kHostEpochNone,
+          "a fresh pool (raw epoch 0) still stamps a real value");
+    const uint64_t e0 = stamp();
     uint64_t captured = e0;
     check(!strata::core::host_graph_stale(captured, e0), "a fresh capture is current");
     strata::core::host_gate_lock(g);
-    strata::core::host_gate_unlock(g, true);      // a remap: bump
-    const uint64_t e1 = strata::core::host_gate_epoch(g);
+    strata::core::host_gate_unlock(g, true);      // a remap: bump (the pool's FIRST bump)
+    const uint64_t e1 = stamp();
     check(e1 != e0, "the epoch moved");
+    check(!strata::core::host_graph_stale(strata::core::kHostEpochNone, e1), "a dropped (never stamped) set is not stale");
+    st.host_gate = nullptr;
+    const uint64_t none = stamp();
+    st.host_gate = &g;
+    check(none == strata::core::kHostEpochFoldSeed && none != e0, "a pool appearing under a captured set moves its stamp");
     check(strata::core::host_graph_stale(captured, e1), "the captured epoch is stale after the bump");
     check(strata::core::host_epoch_ensure(captured, e1), "ensure recaptures (reports the change)");
     check(!strata::core::host_epoch_ensure(captured, e1), "and reports nothing twice (a recaptured set stands)");
     check(captured == e1 && !strata::core::host_graph_stale(captured, e1), "recaptured is current again");
     strata::core::host_gate_lock(g);
     strata::core::host_gate_unlock(g, false);     // an unregister of bytes nobody could write to
-    check(strata::core::host_gate_epoch(g) == e1, "a release without a bump keeps the epoch");
+    check(stamp() == e1, "a release without a bump keeps the epoch");
+    // review #12 nit 6: the state fold and the raw-epoch fold are ONE formula from ONE seed
+    {
+        HostGate g2;
+        g2.epoch.store(7);
+        strata::core::QsaState a, b, c;
+        a.host_gate = &g;
+        c.host_gate = &g2;   // b: no pool (skipped by the state fold, as session_host_epoch skips it)
+        const strata::core::QsaState* sts[3] = {&a, &b, &c};
+        const uint64_t raw[2] = {strata::core::host_gate_epoch(g), 7};
+        check(strata::core::qsa_host_epoch_fold(sts, 3) == strata::core::host_epoch_fold(raw, 2),
+              "the state fold and the raw fold agree (one seed, one step)");
+        check(strata::core::qsa_host_epoch_fold(nullptr, 0) == strata::core::kHostEpochFoldSeed,
+              "the empty fold is the seed");
+    }
     const uint64_t f0 = strata::core::host_epoch_fold(nullptr, 0);
     const uint64_t one[1] = {e1};
     check(strata::core::host_epoch_fold(one, 1) != f0, "a pool with an epoch moves the fold");
@@ -201,7 +228,8 @@ static void latch_rearm_test() {
     const int f0 = bound_fails();
     check(!strata::core::host_backed_publish(g, 100), "a publish that does not widen asks for no bump");
     check(!strata::core::host_backed_publish(g, 120), "a widen with no latched failure asks for no bump");
-    const uint64_t captured = strata::core::host_gate_epoch(g);   // a graph captured now bakes the suppressed write
+    auto stamp = [&] { return strata::core::qsa_host_epoch_fold_step(&st, strata::core::kHostEpochFoldSeed); };
+    const uint64_t captured = stamp();   // a graph captured now bakes the suppressed write
     for (int tok = 0; tok < 50; ++tok)                             // 50 tokens x the check, all past `backed`
         check(!strata::core::qsa_host_write_covers(st, 150 + tok), "rows past backed are not covered");
     check(bound_fails() == f0 + 1, "a failing check records ONE ring entry per pool per epoch, not per token");
@@ -210,7 +238,7 @@ static void latch_rearm_test() {
     check(strata::core::host_backed_publish(g, 400), "a widen with the latch set at this epoch asks for a bump");
     strata::core::host_gate_lock(g);                               // what qsa_host_grow does with the answer
     strata::core::host_gate_unlock(g, /*bump=*/true);
-    check(strata::core::host_graph_stale(captured, strata::core::host_gate_epoch(g)),
+    check(strata::core::host_graph_stale(captured, stamp()),
           "the graph that baked the suppressed write is stale: it recaptures with the host write");
     check(strata::core::qsa_host_write_covers(st, 400), "the widened rows are covered");
     check(!strata::core::host_backed_publish(g, 500), "after the bump, a further widen asks for nothing more");

@@ -441,7 +441,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 // streams the states one step at a time (qsa_host_epoch_fold_step, the array fold's own formula in ordinal
 // order) - the fixed 256-entry buffer silently dropped every state past 256 from the fold.
 uint64_t session_host_epoch(const SessionState& s) {
-    uint64_t f = 1;
+    uint64_t f = strata::core::kHostEpochFoldSeed;
     if (s.qsa_states != nullptr)
         for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc; ++i)
             f = strata::core::qsa_host_epoch_fold_step(&s.qsa_states[i], f);
@@ -463,7 +463,7 @@ class SessionHostReadGuards {
     // the fold AND out of the gate set - the same silent mistake HostGateSet's vector replaced in round #10,
     // one array away. The vectors match HostGateSet's shape (the vector was that fix's accepted cost; the
     // gate list itself is uncapped since FIX-FIRST 4, so a 96-gate hold stays re-entrant).
-    std::vector<const QsaState*> fold_;     // every streamed state with an elastic gate (the fold's inputs)
+    std::vector<const QsaState*> fold_;     // every streamed state with an elastic gate (the gates to enter)
     std::vector<const QsaState*> entered_;  // one per DISTINCT pool gate (states can share a pool), enter order
 
 public:
@@ -478,11 +478,10 @@ public:
                 if (q->host_gate == st->host_gate) { dup = true; break; }
             if (!dup) { strata::core::host_gate_enter(*st->host_gate); entered_.push_back(st); }
         }
-        // the fold as of entry, under the read hold: session_host_epoch's exact steps (accumulator starts at
-        // 1, the fold's empty-list constant - NOT the 0 the member initialises to, or the two folds would
-        // disagree and every graph would read as permanently stale) from the same list.
-        epoch = 1;
-        for (const QsaState* st : fold_) epoch = strata::core::qsa_host_epoch_fold_step(st, epoch);
+        // the fold as of entry, under the read hold. Review #12 nit 6: it IS session_host_epoch (one function,
+        // so the stamp taken here and the check generate.cpp recomputes cannot disagree - cfbb7272c was two
+        // hand-kept copies with different seeds).
+        epoch = session_host_epoch(s);
     }
     ~SessionHostReadGuards() { release(); }
     /// Leaves every gate entered (idempotent, so the destructor is a no-op after an explicit release). Used by
@@ -601,7 +600,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
     strata::core::SessionHostReadGuards host_read(s);   // P125z2 FIX-FIRST 3: enter -> check -> launch, gated
-    if (gr.host_epoch != 0 && strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
+    if (strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
         err = "session_replay: the host copies were re-registered since capture";   // P125z2
         return false;
     }
@@ -621,7 +620,7 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
     strata::core::SessionHostReadGuards host_read(s);   // P125z2 FIX-FIRST 3: enter -> check -> launch, gated
-    if (gr.host_epoch != 0 && strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
+    if (strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
         err = "session_replay_full: the host copies were re-registered since capture";   // P125z2
         return false;
     }
@@ -674,7 +673,7 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     {   // P125z2 FIX-FIRST 3: the epoch check and the split launches are gated together (enter -> check -> launch);
         // the guards leave before the sync below, so none is held across it.
         strata::core::SessionHostReadGuards host_read(s);
-        if (gr.host_epoch != 0 && strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
+        if (strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
             err = "stages: the host copies were re-registered since capture";   // P125z2
             return false;
         }
@@ -732,7 +731,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
     }
     {   // P125z2 FIX-FIRST 3: the check and the sweep's launches run gated; the guards leave before the sync.
         strata::core::SessionHostReadGuards host_read(s);
-        if (gr.host_epoch != 0 && strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
+        if (strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
             cudaEventDestroy(a);
             cudaEventDestroy(b);
             err = "session_replay_stage_sweep: the host copies were re-registered since capture";   // P125z2
@@ -800,7 +799,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
     mixer_per_layer.assign((size_t) n, 0.0);
     {   // P125z2 FIX-FIRST 3: the check and the prefix launches run gated; the guards leave before the sync.
         strata::core::SessionHostReadGuards host_read(s);
-        if (gr.host_epoch != 0 && strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
+        if (strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
             err = "session_replay_stage_prefixes: the host copies were re-registered since capture";   // P125z2
             return false;
         }
@@ -949,7 +948,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     // the overlap (serving) path - only the `!overlap` comparison arm's per-layer sync, which is a benchmark
     // arm and cannot deadlock (the queued work completes while the exclusive holder waits to drain us).
     strata::core::SessionHostReadGuards host_read(s);
-    if (gr.host_epoch != 0 && strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
+    if (strata::core::host_graph_stale(gr.host_epoch, host_read.epoch)) {
         err = "session_loop: the host copies were re-registered since capture";   // P125z2
         return false;
     }
@@ -1302,7 +1301,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         // kernels with its device sync before it unregisters, and the host drives the doorbell below (which
         // completes that queued graph) WITHOUT the gate, so a give-back never waits on the host and vice versa.
         strata::core::SessionHostReadGuards host_read(s);
-        if (tg.host_epoch != 0 && strata::core::host_graph_stale(tg.host_epoch, host_read.epoch)) {
+        if (strata::core::host_graph_stale(tg.host_epoch, host_read.epoch)) {
             err = "session_run_token: the host copies were re-registered since capture";   // P125z2
             return false;
         }

@@ -686,7 +686,7 @@ private:
     void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
     // The comparison IS the header's host_graph_stale (review #11 nit 8: production used to hand-roll the
     // `!=` here, so the mechanism host_gate.hpp described was not the one that ran).
-    bool host_epoch_stale() const { return host_epoch_ != 0 && host_graph_stale(host_epoch_, host_epoch_now()); }
+    bool host_epoch_stale() const { return host_graph_stale(host_epoch_, host_epoch_now()); }   // (0: dropped, never stale)
     void drop_host_graphs();              ///< sync the stream, free every captured graph, re-stamp
     /// Review #12 F1: how often a gated launch re-captures (outside the gates) when a give-back lands between
     /// its capture and its gate entry - a race that needs a fresh give-back per try, never a routine bump.

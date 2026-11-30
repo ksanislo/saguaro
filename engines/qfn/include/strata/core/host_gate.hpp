@@ -258,9 +258,16 @@ inline HostLaunch host_gated_launch(int tries, Hold&& hold, Stale&& stale, Recap
     }
 }
 
-/// The pure epoch comparison a replay site makes against the epoch its capture recorded.
+/// The stamp of a graph set that holds nothing captured (freed, or never captured). Review #12 nit 8: the
+/// sentinel lives HERE, in the one comparison every replay site calls - it used to be re-tested by hand at each
+/// site, and the drafter's stamp (a raw pool epoch, which STARTS at 0) collided with it: graphs captured before
+/// a pool's first bump read as never-stamped and were never found stale. Stamps are folds now (never 0).
+inline constexpr uint64_t kHostEpochNone = 0;
+
+/// The pure epoch comparison a replay site makes against the stamp its capture recorded: stale when the set was
+/// stamped and the fold moved since.
 inline bool host_graph_stale(uint64_t captured_epoch, uint64_t now_epoch) {
-    return captured_epoch != now_epoch;
+    return captured_epoch != kHostEpochNone && captured_epoch != now_epoch;
 }
 
 /// The pure "re-capture or keep" decision (the test's "a graph re-captures after a bump): updates `captured`
@@ -271,11 +278,17 @@ inline bool host_epoch_ensure(uint64_t& captured, uint64_t now) {
     return true;
 }
 
-/// A fold of several pools' epochs, for a graph that baked bases from more than one state. Pure: the fold of
-/// an empty list is 0 and any pool's bump moves it.
+/// The fold of several pools' epochs, for a graph that baked bases from more than one state. Review #12 nit 6:
+/// ONE seed and ONE step, used by every fold in the tree (host_epoch_fold, layer.hpp's qsa_host_epoch_fold_step,
+/// session_host_epoch and through it the session guards) - a seeding mismatch between two copies was cfbb7272c.
+/// The seed (the fold of an empty list) is 1, never kHostEpochNone; any pool's bump moves the fold.
+inline constexpr uint64_t kHostEpochFoldSeed = 1;
+inline uint64_t host_epoch_fold_step(uint64_t f, uint64_t epoch) {
+    return f * 1099511628211ull ^ (epoch + 0x9e3779b97f4a7c15ull);
+}
 inline uint64_t host_epoch_fold(const uint64_t* epochs, int n) {
-    uint64_t f = 1;
-    for (int i = 0; i < n; ++i) f = f * 1099511628211ull ^ (epochs[i] + 0x9e3779b97f4a7c15ull);
+    uint64_t f = kHostEpochFoldSeed;
+    for (int i = 0; i < n; ++i) f = host_epoch_fold_step(f, epochs[i]);
     return f;
 }
 

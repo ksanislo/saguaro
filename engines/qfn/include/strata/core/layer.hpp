@@ -453,7 +453,8 @@ uint64_t qsa_host_backed_bytes(const QsaState& st);
 // (Review #11 nit 8: the qsa_host_gate_enter/qsa_host_gate_leave pair was dead - the manual pairs became RAII
 // HostGateGuard / HostGateSet::Guard / SessionHostReadGuards holds in FIX-FIRST 3, and the enter-time-epoch
 // the pair returned had no caller left. Same for qsa_host_backed_now_cells below.)
-/// The state's pool epoch (0: no elastic pool) - what a capture stamps and a replay compares (host_graph_stale).
+/// The state's raw pool epoch (0: no elastic pool, AND a fresh pool). Not a stamp: stamps are folds
+/// (qsa_host_epoch_fold_step from kHostEpochFoldSeed), never the kHostEpochNone sentinel (review #12 nit 8).
 inline uint64_t qsa_host_gate_epoch(const QsaState& st) {
     return st.host_gate == nullptr ? 0 : strata::core::host_gate_epoch(*st.host_gate);
 }
@@ -467,14 +468,13 @@ bool qsa_host_write_covers(const QsaState& st, int64_t end_cell);
 /// from the gate set, the same silent-truncation class round #10's finding 8 removed in HostGateSet.
 inline uint64_t qsa_host_epoch_fold_step(const QsaState* st, uint64_t f) {
     if (st == nullptr || st->host_gate == nullptr) return f;
-    return f * 1099511628211ull ^
-           (st->host_gate->epoch.load(std::memory_order_acquire) + 0x9e3779b97f4a7c15ull);
+    return strata::core::host_epoch_fold_step(f, st->host_gate->epoch.load(std::memory_order_acquire));
 }
 /// A fold of these states' pool epochs: a site that captures graphs bakes the states' host bases in records it,
 /// and compares before a replay - a bump means a base was unregistered or moved, and the graphs are captured
 /// again rather than replayed onto a dead mapping (host_graph_stale / host_epoch_ensure).
 inline uint64_t qsa_host_epoch_fold(const QsaState* const* states, int n) {
-    uint64_t f = 1;
+    uint64_t f = kHostEpochFoldSeed;
     for (int i = 0; i < n; ++i) f = qsa_host_epoch_fold_step(states[i], f);
     return f;
 }
