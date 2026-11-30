@@ -24301,6 +24301,13 @@ struct Model::Impl {
         }
         o.dspark = false;   // (a GGUF set has no draft blocks; nor a vision tower)
         o.vision = false;
+        // (one GPU a layer: tensor parallel stays out of this port; Options::tp defaults to 2, so a config that
+        //  does not name --tp takes 1 here, at the preflight, instead of the load_dense refusal after the weights)
+        if (o.tp != 1) {
+            std::fprintf(stderr, "ds4: ERNIE-5.5: tensor parallel is not covered: --tp %d -> 1 (one GPU a layer)\n",
+                         o.tp);
+            o.tp = 1;
+        }
         // (verify windows: the HCA layers' rings and compressors are backed up as V4.1's; the MLA caches are rows by
         //  position - a rejected draft's are written again by the next window)
         o.threads = false;  // (the host-routed path, one thread)
