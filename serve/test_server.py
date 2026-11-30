@@ -1469,6 +1469,142 @@ class LiveRate(unittest.TestCase):
             httpd.server_close()
 
 
+class MayaOwnReadFields(unittest.TestCase):
+    """PLAN-s5-maya-new-read (audit parity item 1): GLM, DeepSeek and MiniMax append QFN's
+    `new_read=<n> read_ms=<ms>` to their PP lines - this request's own tokens read from where its read
+    started (never the reused / restored base) over the time that read has actually run.  The driver takes
+    those as the request's own progress when a line carries them - and an engine before the fields keeps
+    the pos - reuse fallback, untouched."""
+
+    @staticmethod
+    def harness(lines, multi=False):
+        """The real StrataEngine driver behind a fake engine and canned stdout lines (multi: already routed
+        to rid 7's queue, as _route would deliver them); `got` collects every on_read call the driver makes,
+        the way the Service's hook (run()) would see it."""
+        import io
+        import queue as queue_mod
+        from types import SimpleNamespace
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+        eng.can_stop = False
+        eng.max_context = 262144
+        eng.last = {}
+        eng._tls = threading.local()
+        got = []
+        eng._tls.on_read = lambda n, ts=None, ex=False, prov=False, rms=None: got.append((n, ts, ex, prov, rms))
+        if multi:
+            eng.multi = 2
+            eng._rids = iter([7])
+            eng._routes_lock = threading.Lock()
+            eng._sent = {}
+
+            class _Routes(dict):
+                # _generate_multi registers its rid's queue here: deliver the canned lines into it the moment
+                # it exists (the pump thread would normally bring them from the engine's stdout)
+                def __setitem__(self, rid, q):
+                    super().__setitem__(rid, q)
+                    for ln in lines:
+                        q.put(ln)
+
+            eng._routes = _Routes()
+        else:
+            eng.multi = 0
+            eng.lines = queue_mod.Queue()
+            for ln in lines:
+                eng.lines.put(ln)
+        return eng, got
+
+    def run_gen(self, eng, n=1):
+        return [t for t in eng.generate(list(range(n)), 1, {}, threading.Event()) if t is not None]
+
+    def test_glm_solo_takes_the_fields_and_their_clock(self):
+        # a GLM solo read of a continued conversation: 4,000 tokens read in 1,900 ms of running time while
+        # its chunk's wall mean says 4,000/s - the row's own rate is the engine's new_read over its read_ms
+        eng, got = self.harness([
+            "PP 12000 20000 2000.0 4000.0 8000 new_read=4000 read_ms=1900.0",
+            "PP 20000 20000 3200.0 3750.0 8000 new_read=12000 read_ms=3000.0",
+            "T 99",
+            "DONE 1 20000 3200.0 5.0 stop 0 0 8000 12 20"])
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [4000, 12000])              # the engine's own counts
+        self.assertEqual([g[4] for g in got], [1900.0, 3000.0])           # ... each with its own running time
+        self.assertAlmostEqual(got[0][1], 4000 / 1.9)                     # its rate: new_read over read_ms
+        self.assertAlmostEqual(eng._tls.own_pp[1], 12000 / 3.0)           # the last step's pair is the live one
+
+    def test_ds4_solo_new_read_beats_a_wrong_reuse_field(self):
+        # a DS4 restored conversation whose read reports its own figures: a restored 200,520-token chat, 3,154
+        # tokens read - pos minus a reuse field of 0 (what the old path had to work with) would count the whole
+        # restored prefix as a read; the fields say 100 / 3,154 and the driver takes exactly those
+        eng, got = self.harness([
+            "PP 200620 203675 3000.0 450.0 0 new_read=100 read_ms=2900.0",
+            "PP 203674 203675 8000.0 480.0 0 new_read=3154 read_ms=7900.0",
+            "T 99",
+            "DONE 1 203675 8100.0 5.0 stop 0 0 200520 12 20"])
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [100, 3154])                # the engine's own counts, step by step
+        self.assertEqual(got[1][4], 7900.0)                               # its read's own running time
+        self.assertAlmostEqual(got[1][1], 3154 / 7.9)
+
+    def test_ds4_solo_engine_before_the_fields_falls_back(self):
+        # an engine before the fields: no new_read anywhere, so the pos - reuse fallback keeps working as before
+        eng, got = self.harness([
+            "PP 3000 6000 1000.0 1000.0 2000",
+            "PP 6000 6000 2500.0 2400.0 2000",
+            "T 99",
+            "DONE 1 6000 2600.0 5.0 stop 0 0 2000 12 20"])
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [1000, 4000])               # counted from the reuse base, as before
+        self.assertIsNone(got[0][4])                                      # (no engine clock on this path)
+        self.assertEqual(got[0][1], 1000.0)                               # (the line's own tok/s mean)
+
+    def test_mm3_multi_takes_the_fields_on_the_rid_tagged_line(self):
+        # MiniMax --parallel: the PP carries its rid first; the same fields after the reuse base
+        eng, got = self.harness([
+            "PP 7 200620 203675 3000.0 450.0 200520 new_read=100 read_ms=2900.0",
+            "PP 7 203674 203675 8000.0 480.0 200520 new_read=3154 read_ms=7900.0",
+            "T 7 99",
+            "DONE 7 1 203675 8100.0 5.0 stop 0 0 200520 12 20"], multi=True)
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [100, 3154])
+        self.assertEqual([g[4] for g in got], [2900.0, 7900.0])
+        self.assertAlmostEqual(got[1][1], 3154 / 7.9)
+
+    def test_mm3_multi_engine_before_the_fields_falls_back(self):
+        eng, got = self.harness([
+            "PP 7 3000 6000 1000.0 1000.0 2000",
+            "PP 7 6000 6000 2500.0 2400.0 2000",
+            "T 7 99",
+            "DONE 7 1 6000 2600.0 5.0 stop 0 0 2000 12 20"], multi=True)
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [1000, 4000])
+        self.assertIsNone(got[0][4])
+
+    def test_the_service_records_the_engine_pair(self):
+        # the copy of the QFN case at the Service level: the monitor's request row takes the read's own pair -
+        # no wall clock of the turn, no subtraction (GLM's solo shape; no RDONE line, so the steps' pair stands)
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        eng, _ = self.harness([
+            "PP 200620 203675 3000.0 450.0 0 new_read=100 read_ms=2900.0",
+            "PP 203674 203675 8000.0 480.0 0 new_read=3154 read_ms=7900.0",
+            "T 99",
+            "DONE 1 203675 8100.0 5.0 stop 0 0 200520 12 20"])
+        t = [1000.0]
+        with unittest.mock.patch("serve.server.time.time", lambda: t[0]):
+            stat = RequestStat()
+            stat.started, stat.at_engine = 1.0, True
+            svc.running.add(stat)
+            svc.status.update(busy=True)
+            svc._read_start(stat)
+            eng._tls.on_read = lambda n, ts=None, ex=False, prov=False, rms=None: svc._note_read(
+                stat, n, ts, ex, prov, rms)
+            self.run_gen(eng)
+            self.assertEqual(stat.read_pos, 3154)                         # only the read's own tokens
+            self.assertEqual(svc._read_counted(stat), 3154)
+            self.assertEqual((stat.read_eng_n, stat.read_eng_ms), (3154, 7900.0))   # its own pair
+            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154 / 7.9)
+
+
 class SharedSettings(unittest.TestCase):
     """The web app's "Use for other apps too": POST /settings makes its Chat settings every client's defaults."""
 

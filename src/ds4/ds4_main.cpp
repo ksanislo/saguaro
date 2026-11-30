@@ -1764,8 +1764,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             const double ms = P.read_ms + (P.feed_t0 > 0 ? now_ms() - P.feed_t0 : 0.0);   // (the read's own time:
             //  what its runs have spent, this one so far - the waits between pieces and before the read are out)
-            std::printf("PP%s %zu %zu %.1f %.1f %zu\n", tag.c_str(), P.done + (size_t) d, total, ms,
-                        ms > 0 ? 1000.0 * (double) (P.done + (size_t) d - from) / ms : 0.0, from);
+            // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (its reused base
+            //  never counts) and read_ms= the time it has actually run - appended key=value, an old server reads
+            //  the positional fields exactly as before)
+            const size_t reread = P.done + (size_t) d - from;
+            std::printf("PP%s %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(),
+                        P.done + (size_t) d, total, ms, ms > 0 ? 1000.0 * (double) reread / ms : 0.0, from,
+                        reread, ms);
             std::fflush(stdout);
         };
         m.set_progress(progress);
@@ -1873,8 +1878,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (ok && (P.done >= P.next_pp || P.done == total)) {
                 const double ms = P.read_ms;   // (the read's own running time, parity 2)
-                std::printf("PP%s %zu %zu %.1f %.1f %zu\n", tag.c_str(), P.done, total, ms,
-                            ms > 0 ? 1000.0 * (double) (P.done - from) / ms : 0.0, from);
+                // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                const size_t reread = P.done - from;
+                std::printf("PP%s %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), P.done,
+                            total, ms, ms > 0 ? 1000.0 * (double) reread / ms : 0.0, from, reread, ms);
                 std::fflush(stdout);
                 P.next_pp = P.done + 64;
             }
