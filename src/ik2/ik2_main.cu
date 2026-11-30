@@ -10118,10 +10118,22 @@ int main(int argc, char** argv) {
         preload_tier();   // (b1: no SAGUARO_IK2_WARM, no EP - the tier starts full rather than empty)
     }
     if (g_off_want && d == 0) {   // the offload path: the tier is what the cache holds (warmed above), tables a layer
-        if (pin_later) {   // the experts the tier does not hold: read into their blocks, then pinned a run at a time
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
+            for (int r = 0; r < 3; ++r)
+                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+        }
+        bool two_early_done = false;
+        if (pin_later && g_two.want) {   // (#1381: the split's room before the pins: it says which experts not to pin)
+            two_setup(M, EC, off_value);
+            two_early_done = true;
+        }
+        if (pin_later) {   // the experts neither GPU 0's tier nor peer GPUs hold: read into blocks, then pinned a run at a time
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
+                for (int e = 0; e < c.E; ++e)
+                    M.L[l].nopin[e] = (EC.loc[(size_t) l * c.E + e] >= 0) || (g_two.on && g_two.own[(size_t) l * c.E + e]);
 #ifdef _WIN32
             SYSTEM_INFO si{};
             GetSystemInfo(&si);
@@ -10251,12 +10263,6 @@ int main(int argc, char** argv) {
         };
         for (const auto& Ly : M.L) raw = raw && blocks(Ly.wo) && has_qkv(Ly);
         if (!raw) die("the offload path: a dense matrix is not kept as blocks");
-        for (int l = 0; l < c.n_layer; ++l) {
-            Layer& Ly = M.L[l];
-            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
-            for (int r = 0; r < 3; ++r)
-                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
-        }
         g_off = true;
         if (g_off_dynamic) {
             const size_t n_keys = (size_t) c.n_layer * c.E;
@@ -10344,7 +10350,7 @@ int main(int argc, char** argv) {
         }
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; SAGUARO_IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
-        if (g_two.want && two_setup(M, EC, off_value))
+        if (g_two.want && (two_early_done ? g_two.on : two_setup(M, EC, off_value)))
             g_graph = g_graph && g_two.link.all_peer && getenv("SAGUARO_IK2_TWO_GRAPH") && std::atoi(getenv("SAGUARO_IK2_TWO_GRAPH"));
         int n_tier = 0;
         for (int i = 0; i < c.n_layer * c.E; ++i) n_tier += EC.loc[i] >= 0;
