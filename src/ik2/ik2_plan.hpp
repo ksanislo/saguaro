@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace ik2plan {
@@ -117,5 +118,65 @@ struct KvFreeChunks {
         return gave;
     }
 };
+
+// ---- P125u card row 11-29 (b4, ref/REPORT-p125b-ik2-vram.md): the expert tier gives way.  A resident start holds
+// every expert's slot, so a conversation growing past the committed start step commits K / V chunks the free VRAM
+// cannot cover - the mortar's 262144 row refused its 60K growth read outright (ref/card-mortar-c3).  The room comes
+// from the experts instead: the coldest pool slots move their bytes to pinned host RAM, the pool compacts the
+// survivors to the bottom of its (VMM-backed) address range, and the tail chunks go back to the driver.  A demoted
+// expert stays reachable: the layer's expert-pointer table points at its RAM copy, which the GPU reads over the
+// bus - the same bytes, the same bits, PCIe speed.  The victim order walks owner / freq / used coldest-first (the
+// evict_from_main tests): a slot with a lazy copy in flight (sseq past seq_done) never gives way, and every pool
+// keeps a floor of its slots so each layer keeps a resident share.  The driver calls live in ik2_main.cu's
+// kv_take; the arithmetic is here.
+
+// the VRAM a pool stands behind: n_slots of slot_bytes rounded up to the rounding figure the caller passes -
+// since the card row 11-29 batch 6 that figure is the pool range's UNIT (one whole allocation, 64 MiB), not the
+// granule: memory leaves in whole units, so a demotion frees nothing until the kept slots drop below a unit
+// line, and the straddling unit stays mapped and counts as given back nothing.  (A figure of 0 or 1: exact bytes)
+inline size_t pool_mapped(size_t n_slots, size_t slot_bytes, size_t gran) {
+    return align_up(n_slots * slot_bytes, gran);
+}
+
+struct TakePlan {
+    std::vector<int> slots;   // the slots that give way, coldest-first (the order the demotion walks)
+    size_t freed = 0;         // bytes the unmap returns once the survivors are compacted to n0 - slots.size()
+    bool enough = false;      // the need was reached before the keep floor stopped the walk
+};
+
+// the coldest slots that give way for `need` bytes: owners only, lazy copies skipped, freq then used then slot
+// ascending; the last keep_floor slots of the pool never give way.  k slots out means the pool maps
+// pool_mapped(n0 - k) instead of pool_mapped(n0) - the plan's freed figure is that difference, so a request that
+// needs 900 MiB takes enough slots for 900 MiB of whole-unit give-back (a straddling unit counts nothing), not
+// 900 MiB / slot_bytes' worth.  `gran` is that unit (kv_take passes the pool range's, ik2_vmm.hpp).
+inline TakePlan take_plan(const std::vector<uint8_t>& freq, const std::vector<uint64_t>& used,
+                          const std::vector<int>& owner, const std::vector<uint64_t>& sseq, uint64_t seq_done,
+                          size_t slot_bytes, size_t gran, size_t need, int keep_floor) {
+    TakePlan tp;
+    tp.enough = need == 0;
+    if (need == 0 || slot_bytes == 0 || owner.empty()) return tp;
+    std::vector<int> cand;
+    for (int s = 0; s < (int) owner.size(); ++s)
+        if (owner[s] >= 0 && !(sseq.size() > (size_t) s && sseq[s] > seq_done)) cand.push_back(s);
+    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+        if (freq.size() > (size_t) a && freq.size() > (size_t) b && freq[a] != freq[b]) return freq[a] < freq[b];
+        if (used.size() > (size_t) a && used.size() > (size_t) b && used[a] != used[b]) return used[a] < used[b];
+        return a < b;
+    });
+    const int n0 = (int) owner.size();
+    const int floor_n = std::max(keep_floor, 1);
+    int keep = n0;
+    for (int s : cand) {
+        if (keep - 1 < floor_n) break;
+        --keep;
+        tp.slots.push_back(s);
+        tp.freed = pool_mapped((size_t) n0, slot_bytes, gran) - pool_mapped((size_t) keep, slot_bytes, gran);
+        if (tp.freed >= need) {
+            tp.enough = true;
+            break;
+        }
+    }
+    return tp;
+}
 
 }  // namespace ik2plan

@@ -1,8 +1,10 @@
 // tests/ik2_plan_test.cpp - the elastic start step's sizing decision (src/ik2/ik2_plan.hpp), no GPU: the committed
 // K / V of the global layers, the engine's fits arithmetic at the ceiling and at the commit, and when the elastic
 // start is taken (the mortar rows of ref/REPORT-p125b-ik2-vram.md: 32768 resident, 262144 with 0 of 3072 experts in
-// VRAM - and what a1 makes of the second row); the chunk arithmetic of the growable commit (P125o a2 / a3); and the
-// give-back's high-water arithmetic and free-chunk list (P125u a4).
+// VRAM - and what a1 makes of the second row); the chunk arithmetic of the growable commit (P125o a2 / a3); the
+// give-back's high-water arithmetic and free-chunk list (P125u a4); and the expert tier's give-way - the take
+// plan's victim order and whole-unit-rounded freed bytes for the grow short of VRAM (the card row 11-29, b4;
+// the batch 6: memory leaves in whole allocations - the 64 MiB unit, not the granule).
 #include "../src/ik2/ik2_plan.hpp"
 
 #include <cstdio>
@@ -61,6 +63,9 @@ int main() {
            "KV streaming holds the whole ceiling in host RAM: no elastic start");
     expect(!elastic_start(false, true, false, 262144, kKvStartDefault, true, false, false, false), "not two GPUs");
     expect(!elastic_start(false, true, false, 262144, kKvStartDefault, false, true, false, false), "not q4 rows");
+    expect(!elastic_start(false, true, false, 262144, kKvStartDefault, false, false, true, false),
+           "not --parallel");   // (the merge review round 3's NIT: de8a5d9bb dropped this case mid-a-commit;
+                                //  elastic_start's !parallel clause was unchanged - the gate is pinned again)
     expect(!elastic_start(false, true, false, 262144, kKvStartDefault, false, false, false, true), "not --tp");
 
     // P125o (a2 / a3): the chunked, growable commit.  Inkling's global visit: 4096 B a position in FP16 (2048 in
@@ -167,6 +172,77 @@ int main() {
         expect(fl.give_back_to(kv_chunks_for(kv_high_water({0, -1, -1}), 4096)) == 15,
                "the next request finds a new conversation: reset leaves nothing live, all 15 go back");
         expect(fl.free() == 64, "and the grown VRAM is the driver's again");
+    }
+
+    // P125u card row 11-29 (b4): the expert tier gives way.  The pool's mapped figure is its slots' bytes rounded
+    // up to what memory LEAVES IN - the range's unit (the batch 6: one 64 MiB allocation a unit, not a granule:
+    // a demotion frees nothing until the kept slots drop below a unit line, and the straddling unit stays mapped
+    // and counts as given back nothing - kv_take counts and unmaps whole units only, step 4).
+    const size_t MiB = (size_t) 1 << 20, gran2 = (size_t) 2 << 20, u64 = (size_t) 64 << 20;
+    expect(pool_mapped(0, 4 * MiB, u64) == 0, "an empty pool maps nothing");
+    expect(pool_mapped(10, 3 * MiB, u64) == 64 * MiB, "30 MiB of slots stand behind one mapped 64 MiB unit");
+    expect(pool_mapped(22, 3 * MiB, u64) == 128 * MiB, "66 MiB of slots need two units - the straddling one lands whole");
+    expect(pool_mapped(1536, 3 * MiB, u64) == 4608 * MiB, "the mortar's pool 0: 4.5 GiB, exactly 72 units");
+    expect(pool_mapped(4, 3 * MiB, 0) == 12 * MiB, "no unit: the exact bytes");
+    // the 60K growth read of the card row (ref/card-mortar-c3 / c6): the free VRAM was ~0.7 GiB and the commit
+    // wanted ~1.2 - the experts of pool 0 (1536 slots of 3 MiB) give way coldest-first, paying in whole units
+    {
+        const int n0 = 1536;
+        std::vector<uint8_t> freq(n0, 1);
+        std::vector<uint64_t> used(n0, 0), sseq(n0, 0);
+        std::vector<int> owner(n0);
+        for (int s = 0; s < n0; ++s) owner[s] = s;
+        TakePlan first = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 1 * MiB, n0 / 4);
+        expect(first.slots.size() == 22 && first.freed == 64 * MiB,
+               "one slot out frees nothing - the straddling unit stays mapped; it pays at 22 slots, the first unit line");
+        TakePlan tp = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 1200 * MiB, n0 / 4);
+        expect(tp.enough && tp.slots.size() == 406 && tp.freed == 1216 * MiB,
+               "406 slots pay the 60K read's 1.2 GiB in 19 whole units - the straddling unit counts for nothing");
+        TakePlan all = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 6000 * MiB, n0 / 4);
+        expect(!all.enough && (int) all.slots.size() == n0 - n0 / 4,
+               "a need past what the pool may give (a quarter stays) is not enough - the grow still fails, said why");
+        expect(all.freed == pool_mapped(n0, 3 * MiB, u64) - pool_mapped(n0 / 4, 3 * MiB, u64),
+               "at the floor the freed figure is what the whole-unit tail unmap returns");
+        expect(all.freed == 3456 * MiB, "and that is 54 of the 72 units - the kept 384 slots' whole 1152 MiB stay");
+        TakePlan none = take_plan(freq, used, owner, sseq, 0, 3 * MiB, u64, 0, n0 / 4);
+        expect(none.slots.empty() && none.enough, "no need: nothing gives way, and that is enough");
+    }
+    // the victim order on a small pool (8 slots of 3 MiB, the 2 MiB granule: one slot out gives 2 MiB, two give 6):
+    // freq then used then slot ascending; a free slot (owner -1) and one with a lazy copy in flight
+    // (sseq past seq_done, the evict_from_main test) never give way; the last keep_floor slots never give way
+    {
+        std::vector<uint64_t> u0(8, 0), ss(8, 0);
+        std::vector<int> own(8);
+        for (int s = 0; s < 8; ++s) own[s] = s;
+        std::vector<uint8_t> f0(8, 1);
+        std::vector<uint8_t> f1 = f0;
+        f1[2] = 0, f1[6] = 2;
+        TakePlan byfreq = take_plan(f1, u0, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(byfreq.slots.size() == 2 && byfreq.slots[0] == 2 && byfreq.slots[1] == 0,
+               "the coldest expert (the lowest freq) gives way first, then slot order; freq 2 keeps its VRAM");
+        expect(byfreq.freed == 6 * MiB, "two slots of 3 MiB return the granule-rounded 6 MiB");
+        std::vector<uint64_t> u1 = u0;
+        u1[0] = 3, u1[3] = 9, u1[5] = 7, u1[7] = 1;
+        TakePlan byused = take_plan(f0, u1, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(byused.slots[0] == 1 && byused.slots[1] == 2, "same freq: the least-used slot gives way first");
+        ss[1] = 9;   // a lazy copy still in flight (g_seq_done has not caught up)
+        TakePlan busy = take_plan(f0, u1, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(busy.slots[0] == 2 && busy.slots[1] == 4, "a slot with a lazy copy in flight never gives way");
+        ss[1] = 8;   // the copy landed: seq_done reached it, the slot is eligible again
+        TakePlan landed = take_plan(f0, u1, own, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(landed.slots[0] == 1, "a landed lazy copy is no longer in flight");
+        ss[1] = 0;
+        std::vector<int> own2 = own;
+        own2[1] = -1;   // a free slot holds no expert to demote
+        TakePlan freeslot = take_plan(f0, u1, own2, ss, 8, 3 * MiB, gran2, 4 * MiB, 2);
+        expect(freeslot.slots[0] == 2, "a free slot is not a victim");
+        TakePlan floor = take_plan(f0, u0, own, ss, 8, 3 * MiB, gran2, 8 * MiB, 6);
+        expect(floor.slots.size() == 2 && !floor.enough, "the keep floor stops the walk: a quarter of the pool stays");
+        expect(floor.freed == pool_mapped(8, 3 * MiB, gran2) - pool_mapped(6, 3 * MiB, gran2),
+               "the floor's freed figure is the tail unmap's");
+        std::vector<int> empty_own;
+        expect(take_plan(f0, u0, empty_own, ss, 0, 3 * MiB, gran2, 4 * MiB, 2).slots.empty(),
+               "no slots, no victims");
     }
 
     std::printf("ik2_plan_test: %s\n", fails ? "FAILED" : "ok");

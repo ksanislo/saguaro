@@ -66,8 +66,8 @@ port_pids() {
     true
 }
 cleanup() {
-    [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null
-    for p in $(port_pids); do kill "$p" 2>/dev/null; done
+    [ -n "${SRV_PID:-}" ] && { kill "$SRV_PID" 2>/dev/null || true; }
+    for p in $(port_pids); do kill "$p" 2>/dev/null || true; done
     true
 }
 wait_free_port() {
@@ -105,6 +105,8 @@ try:
     print(f"HTTP {r.status} {u.get('completion_tokens', '?')} {time.time() - t0:.1f}s {m.group(0).lower() if m else '-'}")
 except urllib.error.HTTPError as e:
     print(f"HTTP {e.code} - {time.time() - t0:.1f}s {e.read().decode()[:200]}")
+except urllib.error.URLError as e:   # (the merge review's nit: a refused connection - the server died mid-read -
+    print(f"HTTP down - {time.time() - t0:.1f}s {e}")   # must print its line and let the script say so, not crash
 PYEOF
 }
 
@@ -112,7 +114,7 @@ place() {   # the count of experts the engine said it keeps in VRAM ("3072", "12
     sed -ne 's/.*resident: every expert in VRAM (\([0-9]*\) copied.*/\1/p; s/.*offload: \([0-9]*\) of [0-9]* experts in VRAM.*/\1/p' "$1" | tail -1
 }
 
-declare -A PLACEMENT KVGI GROWRES GROWABLE
+declare -A PLACEMENT KVGI GROWRES GROWABLE TIERGAVE
 for CTX in $CONTEXTS; do
     wait_free_port
     SESS=$OUT/sessions-$CTX; LOG=$OUT/engine-$CTX.log; SRV=$OUT/server-$CTX.log; CFG=$OUT/config-$CTX.json
@@ -188,9 +190,13 @@ PYEOF
             echo "  (no NOTE context: line - the elastic start was not taken here, nothing is committed short)"
         fi
     fi
+    say "--max-context $CTX: the give-back and the expert tier's give-way (a4 / b4, from the engine log)"
+    GB=$(grep -E "kv: gave back|expert tier gave way" "$LOG" 2>/dev/null | tail -3 || true)
+    if [ -n "$GB" ]; then printf '%s\n' "$GB"; else echo "  (none: nothing was given back and the tier did not give way on this context)"; fi
+    grep -qE "expert tier gave way" "$LOG" 2>/dev/null && TIERGAVE[$CTX]=yes || TIERGAVE[$CTX]=no
     say "--max-context $CTX: stopping the test copy"
-    kill "$SRV_PID" 2>/dev/null
-    for p in $(port_pids); do kill "$p" 2>/dev/null; done
+    kill "$SRV_PID" 2>/dev/null || true   # (the merge review's nit: under set -eu a copy that died early must
+    for p in $(port_pids); do kill "$p" 2>/dev/null || true; done   # not take the script down with it at the stop)
     sleep 3
 done
 
@@ -198,10 +204,11 @@ say "the two contexts side by side"
 SMALL=$(echo "$CONTEXTS" | cut -d" " -f1); BIG=$(echo "$CONTEXTS" | tr " " "\n" | tail -1)
 S=${PLACEMENT[$SMALL]:--}; B=${PLACEMENT[$BIG]:--}
 KS=${KVGI[$SMALL]:--}; KB=${KVGI[$BIG]:--}
-GR=${GROWRES[$BIG]:--}; GROWS=${GROWABLE[$BIG]:-no}
+GR=${GROWRES[$BIG]:--}; GROWS=${GROWABLE[$BIG]:-no}; TG=${TIERGAVE[$BIG]:-no}
 echo "  experts in VRAM: $SMALL -> $S, $BIG -> $B"
 echo "  K / V laid out:  $SMALL -> $KS GiB, $BIG -> $KB GiB (the ceiling must cost ~0 until used)"
 echo "  the $BIG growth read of $GROW tokens: $GR (the $BIG start advertises growth: $GROWS)"
+echo "  the expert tier gave way to the grow on $BIG (b4): $TG (the engine log holds the lines either way)"
 if [ "$B" = "0" ]; then
     echo "RESULT: FAIL - the $BIG ceiling starts with no expert in VRAM (the P125b row, unfixed)"
     exit 1
