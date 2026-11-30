@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager, card batch 18): the HIP build fails - see CARD-RESULT-batch18.md.
+
 # REVIEW-RESULT - G12 (hy4 elastic K/V on HIP + mem_vs_ctx double count), diff fba6d7e02..79970cd38
 
 **MERGE-WITH-NITS**
