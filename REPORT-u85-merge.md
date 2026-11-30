@@ -46,7 +46,12 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
 
 - **The offload lane**: our B4 dynamic-offload fast block (`g_off_dynamic`, `off_cache_plan`, `cls_moe`
   split/`g_cap_ev` fork, the look-ahead) - the window/part grafts sit inside it, not on upstream's older plan
-  chain. `docs/INKLING2.md` keeps our mode-A/elastic paragraphs.
+  chain. `docs/INKLING2.md` keeps our mode-A/elastic paragraphs. Its merged upstream paragraphs arrived with
+  the bare `IK2_*` names our engine never reads (the rename tool only rewrites `MAYA_`/`STRATA_`, so `--check`
+  passed over them); the fix round prefixed all 29 bare occurrences (28 of them from the merged paragraphs,
+  one our own leftover at the drafter-couple line) with `SAGUARO_` - the names `saguaro-ik2` reads -
+  and dropped the `docs/SETTINGS.md` pointer beside `SAGUARO_IK2_PIN_CAP_GB` (our SETTINGS.md has no Inkling
+  table). Said in docs/DIVERGENCE.md's rename list.
 - **serve/models.py and serve/model_pull.py: OURS whole** - our one-server catalog; upstream's reads their
   `maya.py` tables (`maya_names`, the hy4 dfly2 sizes, `hy4_ram_gb`, `machine_gpus`), which we do not have.
   Consequence: the dashboard row carries no `ik2_size`/`ik2_verdict`/`ik2_max_gpus` fields - so the Models
@@ -75,7 +80,9 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
 
 - **Peer-direct signal mail ring** (`SAGUARO_IK2_PEER_DIRECT_SIGNAL`): as with U84c - the kernels
   (`mail_send`/`mail_wait`, `k::MailLayout`) stay in `ik2_kernels.cu/.cuh` as dead code that links, the
-  `TwoGpu` mail fields are declared but `g_peer[p].mail` is never set, and no setup or doc mentions it.
+  `TwoGpu` mail fields are declared but `g_peer[p].mail` is never set, and no setup uses it; the one place
+  that mentioned it - upstream's multi-card paragraph in `docs/INKLING2.md`, which offered
+  `IK2_PEER_DIRECT_SIGNAL=1` as a working switch - now names it only to say it arms nothing here (fix round).
 - **Session cache** (`SAGUARO_IK2_SESSION_CACHE_GB` / `_MIN`, the RTX-3090-measured conversation put-aside):
   upstream added it inside an `ik2_main.cu` serve region whose resolution kept ours; the env is read
   nowhere now. An env-name inventory (`getenv` of v1.1.86 vs the merged `src/ik2`) lists exactly these as
