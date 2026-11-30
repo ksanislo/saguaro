@@ -12,7 +12,8 @@ Everything is in `src/mm3/` and its tests; nothing else was touched, `serve/qfn_
 | (this) | the report, and the new `SAGUARO_MM3_PARK_MB` line in `docs/DIVERGENCE.md` |
 
 **Files:** `src/mm3/mm3_model.hpp` (the `park_*` API), `src/mm3/mm3_model.cu` (the same, the gate / park streams on
-`Dev`, the grown-once scratch), `src/mm3/mm3_park.hpp` (new), `src/mm3/mm3_main.cpp` (`SlotStore`, both serve
+`Dev`, the grown-once scratch), `src/mm3/mm3_park.hpp` (new), `src/mm3/mm3_meta.hpp` (new, the `.meta` layout and its
+token offset - the review round), `src/mm3/mm3_main.cpp` (`SlotStore`, both serve
 loops), `tests/mm3_park_test.cpp` (new), `CMakeLists.txt` (its test rule), `docs/DIVERGENCE.md` (the switch),
 this report. `serve/` was not touched, so `serve/qfn_engine.py` needed no re-extract.
 
@@ -187,11 +188,14 @@ Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --out
 | `mm3_slots_test` | **Passed** |
 | `mm3_lane_plan_test` | **Passed** |
 | `mm3_kv_host_growth_test` | **Passed** |
-| `mm3_sampler_test` | **Passed** (45.7 s) |
+| `mm3_sampler_test` | **Passed** (42.5 s) |
 | `mm3_lane_test` | **not runnable here**: `ILLEGAL` (SIGILL) - it is built `-mavx2 -mfma -mf16c` and this box's CPU is a Xeon E5-2660 v2 with no AVX2; none of the files it links (`mm3_cpu.cpp`, `src/kernels/cpu/exl3_cpu.cpp`) were touched |
 | `mm3_exl3_test`, `mm3_gguf_test`, `mm3_kv_test`, `mm3_kernels_test`, `mm3_link_test` | not run - GPU tests, and this box has no GPU (the plan: no GPU, no servers) |
 
-`tests/mm3_park_test.cpp` (212 lines, host-only, the copies faked) pins:
+(The review's M1: none of the runnable ones touched the `.meta` / token offset, so the fix round added the
+`meta_rules()` section below and re-ran every module above at the fixed tip - all pass.)
+
+`tests/mm3_park_test.cpp` (265 lines, host-only, the copies faked) pins:
 
 * **reuse**: a block, a second after it, both released, the next park gets the *same address* - and `base()` never
   moved, so the arena was never reallocated;
@@ -204,7 +208,12 @@ Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --out
 * **the worker**: two parks with their copies held on separate gates - `wait_copy` for the one returns while the
   other is still held, each park's own copy happens before its own write, the files land in the order queued, a
   job whose write fails is reported `ok=false` with its message, `reap()` is empty afterwards, waiting for an
-  already-finished park does not wait, and their blocks are releasable afterwards (pool empty again).
+  already-finished park does not wait, and their blocks are releasable afterwards (pool empty again);
+* **the `.meta` behind a park's state image** (`mm3_meta.hpp`, the review's H1): the bytes as the folder has always
+  held them (two magics, `il`, `ident`, `nt`, the tokens), `bytes(n)`, every token read back from
+  `block + img + toks_off()` first-to-last with nothing of the trailing magic among them - `toks_off()` is
+  `24 + ident`, and the test fails against a `32 + ident` offset - the same bytes read back through the folder's
+  reader are the same tokens, and another model's identity or a file cut short is refused.
 
 ## Build
 
@@ -214,15 +223,18 @@ Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --out
   tree, which has no `tests/CMakeLists.txt`; it was turned on to build the tests above), then
   `ninja maya-mm3` → `saguaro-mm3` linked, from a cleaned target: 62/62 steps, no errors -
   `scratch/build-sm75-final.log`. `build.ninja` passes `--generate-code ...compute_75,code=sm_75` to every CUDA
-  compile (the configure says "Saguaro: maya-mm3 for 75"). The warnings in the log are the pre-existing EXL3 /
-  sparse-attention ones; `-Wall`-level output names nothing in `mm3_main.cpp`, `mm3_model.cu` or `mm3_park.hpp`.
+   compile (the configure says "Saguaro: maya-mm3 for 75"). The warnings in the log are the pre-existing EXL3 /
+   sparse-attention ones; `-Wall`-level output names nothing in `mm3_main.cpp`, `mm3_model.cu` or `mm3_park.hpp`.
+   The review-fix round rebuilt it from the same dir (`ninja maya-mm3`: `mm3_main.cpp` + the new `mm3_meta.hpp`,
+   no warnings) and re-ran the modules above.
 * **HIP syntax check: NOT run** - `tools/hip_syntax_check.py` needs ROCm's clang and this box has none
   (`/opt/rocm/llvm/bin/clang++ not found`; no `hipcc`, `clang++` or `amdclang++` on PATH). What was checked
   instead: `tools/check_hip_compat.py` passes ("every CUDA name and header the HIP build compiles has a mapping,
   and no inline PTX"); the CUDA calls the change adds (`cudaStreamCreateWithFlags`,
   `cudaEventCreateWithFlags`, `cudaEventRecord`, `cudaEventSynchronize`, `cudaStreamWaitEvent`, `cudaMemcpyAsync`,
-  `cudaStreamSynchronize`, `cudaGetDevice` / `cudaSetDevice`) are all already used in these same files, and
-  `mm3_park.hpp` is plain C++ / std with no CUDA name at all (which is why its test builds and runs without a GPU).
+   `cudaStreamSynchronize`, `cudaGetDevice` / `cudaSetDevice`) are all already used in these same files, and
+   `mm3_park.hpp` / `mm3_meta.hpp` are plain C++ / std with no CUDA name at all (which is why their test builds and
+   runs without a GPU). Re-run after the fix round: `check_hip_compat.py` still passes.
 
 ## Open questions
 
