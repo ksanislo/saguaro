@@ -49,6 +49,7 @@
 #endif
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
+#include "maya/kernels/bf16_bits.hpp"
 #include "maya/kernels/f16_bits.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -24380,8 +24381,9 @@ struct Model::Impl {
                 const size_t row = (size_t) h * (NP + V) + i;
                 for (int c = 0; c < KL; ++c) {
                     const float v = e4m3_host(w[row * KL + c]) * sc[(row / 128) * sk + c / 128];
-                    if (i < NP) uk[((size_t) h * NP + i) * KL + c] = f32_to_bf16(v);
-                    else uv[((size_t) h * V + (i - NP)) * KL + c] = f32_to_bf16(v);
+                    const uint16_t b = maya::kernels::bf16_from_f32(v);   // (the fork's own round-to-nearest-even)
+                    if (i < NP) uk[((size_t) h * NP + i) * KL + c] = b;
+                    else uv[((size_t) h * V + (i - NP)) * KL + c] = b;
                 }
             }
         if (!dalloc(d, l.m_wuk, uk.size(), err, acct) || !dalloc(d, l.m_wuv, uv.size(), err, acct)) return false;
