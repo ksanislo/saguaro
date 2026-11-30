@@ -402,7 +402,10 @@ size_t vmm_granule(int dev) {
 // (G12) ROCm's own virtual memory API, where this ROCm ships it (SAGUARO_HY4_HIP_VMM, checked at configure, the same
 // check saguaro-ik2's growing K / V asks - CMakeLists.txt's HIP branch and src/ik2/ik2_vmm.hpp).  0: this GPU cannot
 // do it (the driver refuses the attribute or the granule), so the rows stay one whole-context allocation; else the
-// granule the reservation and each grow's bytes round to - the RECOMMENDED one, as the CUDA branch asks for.
+// granule the reservation and each grow's bytes round to - ik2's granule_rounding (src/ik2/ik2_vmm.hpp:358-380):
+// the MINIMUM is the support test and the fallback, the RECOMMENDED one joins only when it is a power of two and
+// not below the minimum, since a recommended under the minimum would pass here and then refuse every grow's
+// hipMemCreate / hipMemMap instead of starting eager.
 size_t vmm_granule(int dev) {
     int vm = 0;
     if (hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || vm == 0) {
@@ -413,12 +416,17 @@ size_t vmm_granule(int dev) {
     p.type = hipMemAllocationTypePinned;
     p.location.type = hipMemLocationTypeDevice;
     p.location.id = dev;
-    size_t g = 0;
-    if (hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
+    size_t min = 0;
+    if (hipMemGetAllocationGranularity(&min, &p, hipMemAllocationGranularityMinimum) != hipSuccess || min == 0) {
         hipGetLastError();
         return 0;
     }
-    return g;
+    size_t rec = 0;
+    if (hipMemGetAllocationGranularity(&rec, &p, hipMemAllocationGranularityRecommended) == hipSuccess && rec >= min &&
+        (rec & (rec - 1)) == 0)
+        return rec;
+    hipGetLastError();
+    return min;
 }
 #endif  // MAYA_USE_HIP && SAGUARO_HY4_HIP_VMM
 
