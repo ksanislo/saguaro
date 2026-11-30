@@ -516,13 +516,22 @@ struct SlotStore {
     }
     // ---- the park worker (S7): the copy off the serve thread, out of the pool, into files written behind it
     /// the pool's size: SAGUARO_MM3_PARK_MB MiB; else a quarter of the RAM the engine keeps pinned for its
-    /// conversations' streamed K / V (INFO kv_ram_bytes), clamped to [512 MiB, 4 GiB]; 0 turns the background park
-    /// off, and a conversation is then set aside inline on the serve thread exactly as before.
+    /// conversations' streamed K / V (INFO kv_ram_bytes), clamped to [512 MiB, 32 GiB] and to half of the RAM this
+    /// host can still give; 0 turns the background park off, and a conversation is then set aside inline on the
+    /// serve thread exactly as before.  The top clamp has to clear a whole park: a 100K-token conversation stages
+    /// 8 GB+ (the card test: 7.88 GB), and a pool that does not reach that turns every park of the exact size class
+    /// this exists for back into an inline write on the serve thread (clamping to 4 GiB did just that).  A quarter
+    /// of the engine's K/V RAM budget is RAM the host has already proven it holds for one parked conversation's
+    /// size; if the arena still cannot be opened (or touched), parks stay inline.
     void park_setup(mm3::Model& m) {
         if (!on) return;
         size_t mb;
         if (const char* v = ::mm3::env("MM3_PARK_MB")) mb = (size_t) std::max(0, std::atoi(v));
-        else mb = (size_t) std::min<long long>(4096, std::max<long long>(512, m.stats().kv_host_bytes / 4 / (1 << 20)));
+        else {
+            long long want = m.stats().kv_host_bytes / 4;
+            if (const uint64_t avail = mm3::os::ram_avail()) want = std::min(want, (long long) (avail / 2));
+            mb = (size_t) std::min<long long>(32768, std::max<long long>(512, want / (1 << 20)));
+        }
         if (mb == 0 || !pool.open(mb << 20)) return;
         park_on = true;
         char msg[160];
