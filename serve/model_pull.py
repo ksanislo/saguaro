@@ -42,8 +42,11 @@ def catalog(root: Path, glm_sizes: dict | None = None, cards: list | None = None
             continue
         if fam == "ling":   # (Ling-3.2-air: a size is offered once its files are listed and pinned by
             import saguaro as maya                        #  tools/ling/download.json's commit - as new_engine_sizes
-            if not maya.ling_published(key):              #  below and the fit notes import the setup only when they
-                continue                                  #  read it, and the size is the table's own)
+            if maya.LING_PORT_PENDING:                    #  below and the fit notes import the setup only when they
+                continue                                  #  read it - and not at all while its engine does not
+                                                        #  build (its setup stops on the same reason)
+            if not maya.ling_published(key):              #  (a size not made yet: not offered)
+                continue
             size = round(maya.ling_entry(key)["download_gb"], 1)
         else:
             size = new.get((fam, key)) if fam == "hy4" else sizes.get(key)

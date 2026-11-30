@@ -809,6 +809,12 @@ NO_ENGINE = {
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
+# Why Ling-3.2-air is offered but not settable in this version (U84b step 3): its engine's files arrived with the
+# v1.1.84 intake and its setup, Models page and server wiring landed with U84b, but src/ling does not compile against
+# this tree's src/ds4 yet, so the five saguaro-ling targets are EXCLUDE_FROM_ALL (CMakeLists.txt, and the port's three
+# items are in FIX-REPORT-u84b.md). Drop this once `cmake --build . --target saguaro-ling` gets through them.
+LING_PORT_PENDING = (f"{LING_SHOWN}'s engine ({LING_EXE.name}) does not build with this version yet - its port to "
+                     "this tree's src/ds4 is still owed (its setup, Models page and server wiring are here already)")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
@@ -1824,6 +1830,13 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
                        "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer)"), end=NOT_HERE)
+    if family == "ling":   # (said before anything is built or downloaded: its step-4 build is the one this tree
+                           #  cannot finish yet - LING_PORT_PENDING, so --model ling* stops here instead of at the build)
+        why = family_unavailable("ling", a.backend)
+        if why:
+            fail(why, "the setup can set up another model on this PC; the engine build is tracked in "
+                      "FIX-REPORT-u84b.md (the setup, Models page and server wiring for Ling are already here)",
+                 end=NOT_HERE)
     if a.backend == "hip":
         if ds4 and not gguf:   # (v1.2.1-D: no experimental label - what is measured and what is not, plainly;
                                #  the GGUFs go on to check_hip_pc with no line of theirs, as GLM's and MiniMax's)
@@ -8978,6 +8991,8 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
+    if family == "ling":   # (CUDA and HIP alike: the engine port this build waits on, LING_PORT_PENDING)
+        return LING_PORT_PENDING
     if WIN and family == "qfn":   # (engines/qfn is not built on Windows: a CUDA/HIP build only)
         return (f"the setup offers {QFN_SHOWN} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on "
                 "Windows here yet)")
@@ -10548,7 +10563,8 @@ def main() -> int:
                          f"--hy4-quant), cyber-frost = {QFN_SHOWN}'s CYBER-FROST quant, "
                          f"{Q.IK2_IDS[0]} = {IK2_SHOWN} (one or two 16 GB NVIDIA cards or a 12 GB+ AMD GPU), "
                          f"{LING_MODEL_NAME} = {LING_SHOWN} (NVIDIA from V100 / RTX 20 on or an AMD RDNA 3 / 3.5 / 4 "
-                         "GPU, its files asked; --model-dir with a GGUF of your own),"
+                         "GPU, its files asked; --model-dir with a GGUF of your own; its engine does not build with "
+                         "this version yet, so the setup stops before it downloads anything),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
     ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax or "

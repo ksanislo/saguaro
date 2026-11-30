@@ -16,7 +16,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
 - [Hy4-Flash](#hy4-flash)
-- [Ling-3.2-air](#ling-32-air)
+- [Ling-3.2-air](#ling-32-air) (its engine does not build with this version yet)
 - [Inkling 2 Mini](#inkling-2-mini)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
@@ -195,6 +195,11 @@ What it needs, the install on four cards, the clock lock for Tesla T4s and the m
 **[HY4-FLASH.md](HY4-FLASH.md)**.
 
 ## Ling-3.2-air
+
+> **Not installable with this version yet.** The setup, the Models page and the server read a `saguaro-ling` config
+> already, but the engine itself does not build against this tree's `src/ds4` yet (its five CMake targets are
+> `EXCLUDE_FROM_ALL` and its port is recorded in `FIX-REPORT-u84b.md`), so `--setup --model ling-3.2-air-maya-s`
+> stops in step 1 with that reason and nothing is built or downloaded. The section below is what it will run.
 
 **Ling-3.2-air** (inclusionAI; 512 experts a layer of which 8 run a token; MIT) on an engine of its own
 (`saguaro-ling`, upstream Maya v1.1.84's), in Project Maya's GGUF quants

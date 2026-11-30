@@ -185,15 +185,17 @@ class Picker(unittest.TestCase):
         got = {}
 
         def pick(title, intro, opts, default, yes, *x):
-            got.update(rows=[o[0] for o in opts], about={o[0]: o[2] for o in opts}, default=default)
+            got.update(rows=[o[0] for o in opts], mark={o[0]: o[1] for o in opts},
+                       about={o[0]: o[2] for o in opts}, default=default)
             return default
         with mock.patch.object(maya, "choose", pick), mock.patch.object(maya.S, "gpus", return_value=[]):
             fam = maya.choose_family(args(model=None), prev or {})
         return got, fam
 
     def test_its_row_in_the_question_and_picked(self):
-        """The row is where FAMILIES says it (between Hy4-Flash and Inkling 2 Mini, whose row stays the last), its
-        words say what runs, and a Ling config of before makes it the default."""
+        """The row is where FAMILIES says it (between Hy4-Flash and Inkling 2 Mini, whose row stays the last) and its
+        words say what runs - and while the engine does not build (LING_PORT_PENDING) the row is marked and refused
+        the way a backend without an engine is: a Ling config of before does NOT make it the default."""
         p1, p2 = with_manifest(manifest("0" * 40))
         with p1, p2:
             got, _ = self.rows()
@@ -203,8 +205,25 @@ class Picker(unittest.TestCase):
                 self.assertIn(part, got["about"]["Ling-3.2-air"])
             self.assertIn("Ling-3.2-air-Maya-M (46 GB)", got["about"]["Ling-3.2-air"])
             self.assertIn("Ling-3.2-air-Maya-L (59 GB)", got["about"]["Ling-3.2-air"])
+            self.assertEqual(got["mark"]["Ling-3.2-air"], "not on this PC's GPU yet")
+            self.assertIn(maya.LING_PORT_PENDING, got["about"]["Ling-3.2-air"])
             got, fam = self.rows({"exe": "/b/saguaro-ling", "installer": {"family": "ling"}})
-            self.assertEqual((got["rows"][got["default"]], fam), ("Ling-3.2-air", "ling"))
+            self.assertEqual((got["rows"][got["default"]], fam), ("GLM-5.3-Flash", "glm"))
+
+    def test_a_pick_of_it_is_refused(self):
+        """Picking the row stops the setup in one line, before anything is built or downloaded (NOT_HERE), as every
+        family the backend has no engine for does."""
+        def pick(title, intro, opts, default, yes, *x):
+            return maya.FAMILIES.index("ling")
+        stop = []
+
+        def boom(msg, hint=None, end=None):
+            stop.append((msg, end))
+            raise SystemExit(1)
+        with mock.patch.object(maya, "choose", pick), mock.patch.object(maya.S, "gpus", return_value=[]), \
+                mock.patch.object(maya, "fail", boom), self.assertRaises(SystemExit):
+            maya.choose_family(args(model=None), {})
+        self.assertEqual(stop[0], (maya.LING_PORT_PENDING, maya.NOT_HERE))
 
     def test_the_other_rows_are_as_before(self):
         p1, p2 = with_manifest(manifest(""))
