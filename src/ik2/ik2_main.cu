@@ -10656,6 +10656,26 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            // (the mortar card batch 8's rule one function later: a cudaMemcpy whose device operand is a range's
+            //  VA is taken for a host-memory copy by this ROCm's runtime - a memmove over a device-only VA, signal
+            //  11 - and the park's DtoH read of the elastic K / V was still one: the full visits' bases are
+            //  r.k.ptr() / r.v.ptr() (the load's g_kv_vmm && !sliding branch).  The other directions stay the
+            //  runtime's: writes INTO a range have landed since the load (the HtoD copies, and the save=false
+            //  restore above), and every copy over a plain cudaMalloc buffer is the ordinary shape.  The rows
+            //  step out through pinned RAM the way kv_take's demotions do: copy_span lands them on the staging
+            //  run - the kernel-writes-mapped-host-RAM shape both stacks prove - and an ordinary host copy moves
+            //  them into the vectors, which are pageable and may NOT be a kernel's destination.  The wait before
+            //  each reuse is also what keeps every park read complete before the request's kv_give_back can
+            //  unmap the chunks again; the wait below still closes the runtime copies.  Elastic-save only: on
+            //  every other layout this loop is exactly what it was)
+            const bool staged_out = save && g_kv_vmm;
+            uint8_t* stage = nullptr;
+            if (staged_out) {
+                const size_t sb = (size_t) 2 * n * row_b;   // (the K and the V of one visit at a time)
+                if (cudaHostAlloc((void**) &stage, sb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !stage)
+                    die("the pinned RAM for setting a conversation's rows aside would not allocate " +
+                        std::to_string(sb >> 20) + " MiB - a smaller SAGUARO_IK2_KEEP, or SAGUARO_IK2_KEEP=0");
+            }
             for (size_t l = 0; l < M.V.size(); ++l) {
                 Layer& Ly = bind_visit(M, (int) l);
                 if (ringed(Ly)) continue;
@@ -10665,10 +10685,18 @@ int main(int argc, char** argv) {
                 if (cv.fk[l].size() < b) die("a kept conversation's rows are short");
                 uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                 uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
-                const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-                CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
-                CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                if (staged_out && !Ly.sliding) {   // (the range's K / V: only the full visits hold it, the sliding
+                    k::copy_span(stage, dk, b, g_s);   //  ones are plain VRAM even on an elastic start)
+                    k::copy_span(stage + b, dv, b, g_s);
+                    CU(cudaStreamSynchronize(g_s));   // (the staging is the next visit's destination now)
+                    std::memcpy(cv.fk[l].data(), stage, b), std::memcpy(cv.fv[l].data(), stage + b, b);
+                } else {
+                    const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+                    CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                }
             }
+            if (stage) cudaFreeHost(stage);
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
             return 0;
         };
