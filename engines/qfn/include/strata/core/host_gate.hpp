@@ -41,7 +41,9 @@ struct alignas(64) HostGate {
     std::atomic<uint64_t> epoch{0};
     /// bit 63: the exclusive hold (grow/trim/reregister); bits 0..62: the enqueues in flight. A reader enters
     /// only through a CAS against a freshly-observed no-exclusive value, so a hold set after its load makes the
-    /// CAS fail and the reader wait: no enqueue overlaps an exclusive section, in either direction.
+    /// CAS fail and the reader wait: no enqueue overlaps the exclusive CRITICAL SECTION (the sync + unregister),
+    /// in either direction - the holder reaches it only after the reader count drains, which the outermost
+    /// reader leave for a thread is the last of its (possibly nested, see detail::ReaderHolds) guarded enqueues.
     std::atomic<uint64_t> lk{0};
     /// Part 2: the cells every array's registration covers (grow/trim maintain it; -1: pinned whole, no bound).
     std::atomic<int64_t> backed{0};
@@ -64,9 +66,44 @@ inline void host_gate_spin(uint64_t& spins) {
     }
 }
 
-/// The enqueue side: ONE increment, uncontended one load + one CAS. Held for the enqueue only - the caller
-/// must never cross a synchronize (or block) inside it.
+namespace detail {
+/// The gates THIS thread is a reader of, and how deep. A nested reader entry on a gate the thread already
+/// holds must NOT spin on the exclusive bit: an exclusive holder that set the bit between the outer and the
+/// inner entry is draining the OUTER reader count (which cannot drop until the outermost guard leaves), so the
+/// inner spin would wedge the thread there and - since the give sites hold `g_host_mu` across the exclusive
+/// hold (layer.cpp) - wedge every later grow/trim too. The gate is therefore re-entrant PER THREAD on the
+/// reader side: the count the exclusive holder sees is held until the OUTERMOST leave, and every guarded
+/// section is an enqueue that never crosses a synchronize, so the drain always completes. A thread holding
+/// more than this many distinct gates at once falls back to a plain (non-re-entrant) entry - it can only nest
+/// the same gate within the list, and no call site nests more than one, so a missed slot costs a wait, never a
+/// wrong answer.
+struct ReaderHolds {
+    static constexpr int kMax = 8;
+    HostGate* gate[kMax] = {nullptr};
+    int32_t depth[kMax] = {0};
+    int n = 0;
+    int find(HostGate* g) const {
+        for (int i = 0; i < n; ++i)
+            if (gate[i] == g) return i;
+        return -1;
+    }
+};
+inline ReaderHolds& reader_holds() {
+    static thread_local ReaderHolds h;
+    return h;
+}
+}  // namespace detail
+
+/// The enqueue side: uncontended one load + one CAS (plus a thread-local re-entrancy check, a few ns against
+/// the ~5-10 us a host-page fault it prevents). Held for the enqueue only - the caller must never cross a
+/// synchronize (or block) inside it. Re-entrant on a gate this thread already holds (see detail::ReaderHolds).
 inline void host_gate_enter(HostGate& g) {
+    detail::ReaderHolds& h = detail::reader_holds();
+    const int i = h.find(&g);
+    if (i >= 0) {   // already a reader on this thread: deepen, do not touch the tag (never spin on exclusive)
+        ++h.depth[i];
+        return;
+    }
     uint64_t spins = 0;
     for (;;) {
         uint64_t v = g.lk.load(std::memory_order_acquire);
@@ -74,11 +111,28 @@ inline void host_gate_enter(HostGate& g) {
             host_gate_spin(spins);
             continue;
         }
-        if (g.lk.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) return;
+        if (g.lk.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            if (h.n < detail::ReaderHolds::kMax) {   // remember this gate so a nested entry on it is free
+                h.gate[h.n] = &g;
+                h.depth[h.n] = 1;
+                ++h.n;
+            }
+            return;
+        }
     }
 }
 
-inline void host_gate_leave(HostGate& g) { g.lk.fetch_sub(1, std::memory_order_release); }
+inline void host_gate_leave(HostGate& g) {
+    detail::ReaderHolds& h = detail::reader_holds();
+    const int i = h.find(&g);
+    if (i >= 0 && --h.depth[i] > 0) return;   // an inner leave: the outermost leave releases for the thread
+    if (i >= 0) {                              // the outermost leave: pop the slot, then drop the count
+        h.gate[i] = h.gate[h.n - 1];
+        h.depth[i] = h.depth[h.n - 1];
+        --h.n;
+    }
+    g.lk.fetch_sub(1, std::memory_order_release);
+}
 
 inline uint64_t host_gate_epoch(const HostGate& g) { return g.epoch.load(std::memory_order_acquire); }
 

@@ -35,8 +35,9 @@ static void ordering_test() {
             for (int i = 0; i < kIters; ++i) {
                 strata::core::host_gate_enter(g);
                 // an enqueue that started must never see the exclusive holder in its section (the holder
-                // only gets in after every reader left - that is the P125z2 invariant)
-                if (excl_section.load(std::memory_order_relaxed)) ++violations;
+                // only gets in after every reader left - that is the P125z2 invariant). seq_cst so the oracle
+                // is sound off x86 too (finding: the relaxed flags relied on TSO).
+                if (excl_section.load(std::memory_order_seq_cst)) ++violations;
                 ++enters;
                 strata::core::host_gate_leave(g);
             }
@@ -46,9 +47,9 @@ static void ordering_test() {
         th.emplace_back([&] {
             for (int i = 0; i < kIters / 50; ++i) {
                 strata::core::host_gate_lock(g);   // the grow/trim side takes it exclusive
-                excl_section.store(true, std::memory_order_relaxed);
-                if ((g.lk.load(std::memory_order_relaxed) & kHostGateReaders) != 0) ++violations;
-                excl_section.store(false, std::memory_order_relaxed);
+                excl_section.store(true, std::memory_order_seq_cst);
+                if ((g.lk.load(std::memory_order_seq_cst) & kHostGateReaders) != 0) ++violations;
+                excl_section.store(false, std::memory_order_seq_cst);
                 strata::core::host_gate_unlock(g, /*bump=*/true);
                 std::this_thread::yield();
             }
@@ -97,10 +98,31 @@ static void bound_test() {
     check(strata::core::qsa_host_write_covers(st, 1LL << 40), "a pinned-whole copy is always covered");
 }
 
+// 4. Nested reader entry (finding 2): the decode path takes a guard, then calls qsa_kv_resolve, which takes a
+// guard on the SAME gate. If the inner entry spun on the exclusive bit while a give-back sat draining the outer
+// count, the thread - and every later grow/trim behind `g_host_mu` - would wedge. The reader side is re-entrant
+// per thread, so a nested enter returns at once even with the exclusive bit set (a give-back that arrived
+// between the two entries), and the nested pair is ONE reader count that the OUTERMOST leave drops. Single-
+// threaded and deterministic: a broken primitive spins here and the test hangs (the timeout is the signal).
+static void nesting_test() {
+    HostGate g;
+    strata::core::host_gate_enter(g);                                          // the outer (decode) guard
+    g.lk.fetch_or(kHostGateExclusive, std::memory_order_relaxed);              // a give-back set the bit, still draining
+    strata::core::host_gate_enter(g);                                          // the inner (resolve) guard: no spin
+    check((g.lk.load(std::memory_order_relaxed) & kHostGateReaders) == 1, "a nested pair is one reader count");
+    strata::core::host_gate_leave(g);                                          // the inner leave keeps the outer hold
+    check((g.lk.load(std::memory_order_relaxed) & kHostGateReaders) == 1, "the inner leave kept the reader count");
+    strata::core::host_gate_leave(g);                                          // the outermost leave releases it
+    check((g.lk.load(std::memory_order_relaxed) & kHostGateReaders) == 0, "the outermost leave dropped the count");
+    g.lk.fetch_and(static_cast<uint64_t>(~kHostGateExclusive), std::memory_order_relaxed);   // clear the hand-set bit
+    check(strata::core::host_gate_epoch(g) == 0, "no epoch moved in the nesting test");
+}
+
 int main() {
     ordering_test();
     epoch_test();
     bound_test();
+    nesting_test();
     if (g_failures.load() == 0) {
         std::printf("host_gate_test: all checks passed\n");
         return 0;
