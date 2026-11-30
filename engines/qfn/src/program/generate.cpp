@@ -1,5 +1,5 @@
 #include "strata/platform/mac_memory.hpp"
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 namespace strata::metal_engine {
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt);
 }
@@ -33,6 +33,8 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/device_error.hpp"
+#include "strata/core/host_ring.hpp"
+#include "strata/core/session.hpp"
 #include "strata/core/devnotes.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -91,16 +93,17 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
-#if defined(STRATA_PREFILL_MMQ)
+#if defined(SAGUARO_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -136,7 +139,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
-#if defined(STRATA_HAVE_QWEN35)
+#if defined(SAGUARO_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
 #if defined(_WIN32)
@@ -156,7 +159,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 namespace strata::metal_engine { void set_model_shard(const char* shard1); }   // metal/src/engine/window.cpp
 #endif
 
@@ -234,7 +237,7 @@ int elastic_slots_mode() {
         const char* v = std::getenv("SAGUARO_ELASTIC_SLOTS");
         if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
         if (std::strcmp(v, "lean") == 0) return 1;
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906) || defined(SAGUARO_GPU_METAL)
         return 1;
 #else
         return 2;
@@ -358,7 +361,7 @@ bool slot_copy_batchsync_env() {
 // Whether pin_blobs locks anything (AMD on Linux with SAGUARO_ARENA_MMAP=1): the callers only gather the swaps' spans
 // then - `blob()` is not free (it counts reads, and the file tier may assemble the blob), so the default runs skip it.
 bool pin_blobs_on() {
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
     static const bool on = std::getenv("SAGUARO_ARENA_MMAP") && std::getenv("SAGUARO_ARENA_MMAP")[0] == '1';
     return on;
 #else
@@ -371,7 +374,7 @@ bool pin_blobs_on() {
 // the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
 // be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
 cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool kernel = [] {
         const char* e = std::getenv("SAGUARO_HIP_ADAPT_KERNEL_COPY");
         const bool on = e != nullptr && e[0] == '1';
@@ -391,7 +394,7 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
 }
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
     if (!pin_blobs_on() || r.empty()) return 0;
     for (auto& [a, e] : r) { a &= ~(uintptr_t) 4095; e = (e + 4095) & ~(uintptr_t) 4095; }
     std::sort(r.begin(), r.end());
@@ -427,7 +430,7 @@ void unpin_blobs(std::vector<void*>& v) {
 // Elsewhere a no-op; `prompt` 0.
 static void metal_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt) {
     prompt = 0;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     uint64_t w = 0, k = 0, a = 0, pr = 0;
     if (strata::metal_engine::window_vram_parts(w, k, a, pr)) {
         weights = w;
@@ -771,7 +774,7 @@ struct Options {
     /// Plan v0.3 P6: speculative decoding with a verify window of this many tokens (the last accepted token and
     /// spec-1 drafts); 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for
     /// the exactness test); `spec_corrupt` N > 0 replaces every Nth draft with a wrong token.
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     int spec = 2;   // Metal: a window of 2 by default (measured best on the M5 Max; an explicit --spec wins)
 #else
     int spec = 0;
@@ -1902,7 +1905,7 @@ void pl_diag_print(std::FILE* f) {
 // raises once cudaGraphLaunch has returned, and a blocking launch returns only when the graph has finished, so the
 // first window never ends (the batched prompt path has no such wait and runs).  HIP's own switches are not checked.
 bool launch_blocking() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
     return false;
 #else
     const char* v = std::getenv("CUDA_LAUNCH_BLOCKING");
@@ -2439,7 +2442,7 @@ static bool pcie_auto_split_ok() {
 // 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
 // R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
 [[maybe_unused]] static bool decode_defaults_arch_ok() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     int dev = 0;
     cudaDeviceProp p{};
     return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
@@ -2452,7 +2455,7 @@ static bool pcie_auto_split_ok() {
 /// 0.1.44: the pipelined decode puts the drafter on the first stage's card by default where it was measured (gfx12; the HIP builds
 /// only).  SAGUARO_MTP_STAGE0=0 / 1 decides either way.
 [[maybe_unused]] static bool mtp_first_default_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     return decode_defaults_arch_ok();
 #else
     return false;
@@ -2465,7 +2468,7 @@ static bool pcie_auto_split_ok() {
 // a second report (2x RX 7900 GRE) found it never engages there (95-98% of the experts cached).  The gain is measured only on
 // gfx1201 (where it is the default, decode_defaults_arch_ok), so the other parts keep the fixed share unless asked.
 [[maybe_unused]] static bool pcie_auto_fork_arch_ok() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     const char* pfd = std::getenv("SAGUARO_PCIE_FRAC_DEFAULT");
     return pfd != nullptr && std::strcmp(pfd, "auto") == 0;
 #else
@@ -2498,7 +2501,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     std::memset(h, 0, kBytes);   // fault the pages in before timing
     cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);   // warmup: context up, copy engine primed
     float ms[kBursts] = {};
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && defined(_WIN32)
     // Windows HIP: the events do not bracket the copies there (an RX 6800 read 3,300-26,000 GB/s, so every link kept
     // the x16 share), so each burst is timed on the host between two synchronizes: 256 MiB takes ~10 ms, so the
     // synchronize around it hardly matters
@@ -2724,7 +2727,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     return el > 0 ? (double) done / el : -1.0;
 }
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
 // The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
 // lazily, as the first stream of each kind is used, and the kernel's scheduler (MES) puts a queue on one of the
 // card's compute pipes when the queue first gets work.  The loader threads reach their streams in a different order
@@ -2831,6 +2834,12 @@ static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 // not a guarantee: backtrace() and snprintf are not formally async-signal-safe (only backtrace_symbols_fd is),
 // there is no sigaltstack so a stack-overflow SIGSEGV prints nothing, and a handler that faults on an already
 // corrupted stack dies by the kernel's hand - a missing or 3-frame trace means the stack itself was the damage.
+static void saguaro_ring_trace(int) {
+    // One raw write(2) per line: no stdio lock, no allocation, whole lines (the line formatting itself is
+    // a snprintf, which no handler can promise is async-signal-safe - see host_ring.hpp). Engine keeps running.
+    strata::core::host_ring::dump(stderr, 128);
+}
+
 static void saguaro_fatal_trace(int sig) {
     void* f[64];
     const int n = backtrace(f, 64);
@@ -2850,8 +2859,16 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(__linux__)
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
+    // P125z2: SIGUSR1 dumps the host-range ring (last 128 events: reserves, pins, unpins, bound failures) to
+    // stderr. Serving with no fault never prints it; this is the on-the-spot match of a dmesg fault address
+    // to the elastic range whose unpin sits between a pin and the fault. NOTE (review #16): installing a
+    // handler replaces the process-terminating SIGUSR1 default, so an external supervisor that pings the engine
+    // with SIGUSR1 as a liveness/death probe no longer sees it die from the signal - it now just prints the
+    // ring and keeps running (intended: the ring dump is the point, and the engine's liveness is not SIGUSR1's
+    // job). Send SIGTERM/SIGKILL to a supervisor that needs to stop it.
+    std::signal(SIGUSR1, saguaro_ring_trace);
 #endif
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
         // launcher puts on PATH; make the folder part of this process's DLL search, so `strata.exe --version` run straight from the
         // package folder works.  The HIP runtime and the C++ runtime sit beside the exe and are found without it.
@@ -2876,7 +2893,7 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-#if defined(STRATA_HAVE_QWEN35)
+#if defined(SAGUARO_HAVE_QWEN35)
             std::printf("qwen4exp qwen35moe\n");
 #else
             std::printf("qwen4exp\n");
@@ -2884,7 +2901,7 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
     // AMD, a file-backed arena (SAGUARO_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
     // pages in place (a GPU userptr), and keeps them - so every expert the VRAM fill copied from the mapped
     // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
@@ -2915,7 +2932,7 @@ int main(int argc, char** argv) {
         // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
         // would otherwise silently lose to the flag).
         const char* envname = "CUDA_VISIBLE_DEVICES";
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
         envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
 #endif
         const char* prev = std::getenv(envname);
@@ -2930,7 +2947,7 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
-#if defined(STRATA_HAVE_QWEN35)
+#if defined(SAGUARO_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
     // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
@@ -2947,7 +2964,7 @@ int main(int argc, char** argv) {
         break;
     }
 #endif
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     prime_hw_queues();
 #endif
     Options o;
@@ -3122,7 +3139,7 @@ int main(int argc, char** argv) {
             o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && defined(_WIN32)
                 constexpr bool win_hip = true;
 #else
                 constexpr bool win_hip = false;
@@ -3344,7 +3361,7 @@ int main(int argc, char** argv) {
         }
         }
     }
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
         cudaDeviceProp ad{};
@@ -3386,7 +3403,7 @@ int main(int argc, char** argv) {
         } else (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_GPU_METAL)
     {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
         // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
         int nd = 0;
@@ -3404,7 +3421,7 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // gfx1200 / gfx1201 (RDNA4, Linux): a bare `--prefill auto` may reach 16384 instead of 8192 (R9700, IQ3_S / Q2_0, 16K / 32K /
         // 64K prompts: +0.5 .. +5.8%, residuals identical to 8192).  The fit scan still picks a smaller chunk when the expert cache cannot lend
@@ -3423,7 +3440,7 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     {   // #1728: the gfx906 build's kernels assume 64-lane waves; on a wave32 card they would fault or give wrong
         // numbers, so say so before the first launch (the ready-made wave32 engine is the one for those cards)
         int n_dev = 0;
@@ -3431,7 +3448,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < n_dev; ++d) {
                 cudaDeviceProp wp{};
                 if (cudaGetDeviceProperties(&wp, d) == cudaSuccess && wp.warpSize != 64) {
-                    std::fprintf(stderr, "saguaro generate: this engine was built for gfx906 (wave64, STRATA_HIP_GFX906), but GPU %d "
+                    std::fprintf(stderr, "saguaro generate: this engine was built for gfx906 (wave64, SAGUARO_HIP_GFX906), but GPU %d "
                                          "(%s) has %d-lane waves: use the ready-made engine for that card, or hide it "
                                          "(HIP_VISIBLE_DEVICES)\n", d, wp.name, wp.warpSize);
                     return 2;
@@ -3696,7 +3713,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     {
         // every GPU this run uses must be an architecture the binary has code for (a gfx1100 build on a gfx1201
         // card would otherwise fail later with "invalid device function")
@@ -3976,7 +3993,7 @@ int main(int argc, char** argv) {
     // The experimental older-CPU build (SAGUARO_ISA_FLOOR=avx|none, compiled on that PC; #394 #595 #623) has ggml-cpu
     // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
     const char* isa_floor = strata::kernels::cpu::isa_floor_build();
-#if defined(STRATA_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
+#if defined(SAGUARO_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
     strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     // the streamed expert arena ranks its slots by a profile (metal/src/engine/window.cpp, stream_arena), which it
@@ -4038,7 +4055,7 @@ int main(int argc, char** argv) {
                              f.gu_type, f.d_type);
                 return 1;
             }
-#if defined(STRATA_PREFILL_MMQ)
+#if defined(SAGUARO_PREFILL_MMQ)
             // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (SAGUARO_MMQ_KQ=1) are a library of their own on CUDA
             // (strata_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
             (void) strata::prefill::mmq::supported(f.gu_type);
@@ -4053,7 +4070,7 @@ int main(int argc, char** argv) {
         if (strata::kernels::cpu::hadamard_spec().any()) {
             std::fprintf(stderr, "saguaro generate: APR pack: Hadamard-folded experts (block %d)\n",
                          strata::kernels::cpu::hadamard_spec().block);
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
             int dev = 0;
             cudaDeviceProp p{};
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
@@ -4122,11 +4139,11 @@ int main(int argc, char** argv) {
         std::string bursts;
         const char* pfd = std::getenv("SAGUARO_PCIE_FRAC_DEFAULT");
         const bool pf_old = pfd != nullptr && std::strcmp(pfd, "old") == 0;
-#if !defined(STRATA_USE_HIP) && defined(_WIN32)
+#if !defined(SAGUARO_USE_HIP) && defined(_WIN32)
         // Windows: opt-in (SAGUARO_PCIE_AUTO_CANON=1); an RTX 5070 decoded a short Q2_0 answer 3% slower with it, code 2.5% faster
         const char* pac = std::getenv("SAGUARO_PCIE_AUTO_CANON");
         const bool pf_old_canon = pf_old || !(pac != nullptr && pac[0] == '1');
-#elif !defined(STRATA_USE_HIP)
+#elif !defined(SAGUARO_USE_HIP)
         const bool pf_old_canon = pf_old;
 #else
         const bool pf_old_canon = true;   // the canonical pack's PcieAuto is CUDA only
@@ -4140,7 +4157,7 @@ int main(int argc, char** argv) {
             o.pcie_frac = base;
             std::fprintf(stderr, "saguaro generate: PCIe probe: %.1f GB/s host->device (best of %s); the canonical pack "
                                  "starts at pcie_frac %.2f and refines it from the CPU pool's speed\n", bw, bursts.c_str(), base);
-#if !defined(STRATA_USE_HIP)
+#if !defined(SAGUARO_USE_HIP)
             o.pcie_frac_auto = o.layer_split.empty();
             o.pcie_probe_gbps = bw;
 #endif
@@ -4450,7 +4467,7 @@ int main(int argc, char** argv) {
         // #486: the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
         cudaGetLastError();
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
         // HIP sees no device at all and /dev/kfd exists but this user cannot open it: the missing render / video group,
         // not another program holding the memory (0 MiB of 0 MiB would blame the wrong thing)
         {
@@ -4856,7 +4873,7 @@ int main(int argc, char** argv) {
         const size_t min_st = am != nullptr ? (size_t) std::max(2, std::atoi(am))
                                             : (mtp_first_ok && mtp_first_default_on() ? 2 : 3);
         bool on = o.serve && multi_gpu && !split_same && split_devs.size() + 1 >= min_st && !(ae != nullptr && std::atoi(ae) == 0);
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         on = on && decode_defaults_arch_ok();
 #else
         on = false;
@@ -5946,7 +5963,7 @@ int main(int argc, char** argv) {
         bin.batch_mtp = mtp_on;
         bin.adapt_async = o.adapt_async != 0;
         { const char* ms = std::getenv("SAGUARO_BATCH_MTP_SERIAL"); bin.mtp_serial = ms != nullptr && ms[0] != '\0' && ms[0] != '0'; }
-#if !defined(STRATA_USE_HIP)
+#if !defined(SAGUARO_USE_HIP)
         { const char* nv = std::getenv("SAGUARO_BATCH_GROUPS_NV_SERIAL"); bin.nv_serial_faster = nv == nullptr || nv[0] != '0'; }   // PROPOSED 0.2.1 default (NVIDIA, 2 cards)
 #endif
         bin.piped_mtp = piped_mtp_env;
@@ -5998,8 +6015,15 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
-        const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
-                        : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
+        // MP2 (audit B8): the batch path has no Metal arm yet - the slots would be carved through the metal_compat
+        // shim, the engine would claim batch_slots= to the server and die in the first batch kernel stub.  The Mac
+        // build refuses --batch outright (said once), reports no slots, and the server answers one at a time.
+#if defined(SAGUARO_GPU_METAL)
+        const bool on_mac = true;
+#else
+        const bool on_mac = false;
+#endif
+        const char* off = strata::program::batch_gate::off_reason(on_mac, o.serve, o.batch, split_same);
         if (off != nullptr) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
@@ -6215,7 +6239,7 @@ int main(int argc, char** argv) {
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2 (CLI spec loop only)
     bool use_df2 = false;
 #endif
@@ -6244,7 +6268,7 @@ int main(int argc, char** argv) {
         mtp.set_ple_session(&ss);
         if (mtp.kv_state().host_elastic >= 0)   // SAGUARO_KV_HOST_ELASTIC: the solo drafter's copy follows its session
             (last_st && !mtp_first ? last_st->ss : ss).host_follow = &mtp.kv_state();
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
@@ -6258,12 +6282,12 @@ int main(int argc, char** argv) {
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
                     cudaDeviceProp dp{};
                     if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
                         const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
 #else
                         const bool uma = false;
 #endif
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
                         const int cc_major = 0;
 #else
                         const int cc_major = dp.major;
@@ -6274,7 +6298,7 @@ int main(int argc, char** argv) {
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
                             o.spec = cap;
                         }
-#if !defined(STRATA_USE_HIP)
+#if !defined(SAGUARO_USE_HIP)
                         if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
                             std::fprintf(stderr, "saguaro generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
                                                  "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
@@ -6513,7 +6537,7 @@ int main(int argc, char** argv) {
         const bool named = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         if (!named) cudaGetLastError();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         std::fprintf(stderr, "saguaro generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
         // the first prompt's one-time hipBLAS library loads (about 2.5 s), done on a thread while the expert arena loads
         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
@@ -6561,7 +6585,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: GPU %d: %s, compute capability %d.%d%s\n", dev, name,
                      strata::cc_major_of(p.major), strata::cc_minor_of(p.minor),
                      strata::emulated_cc() ? " (SAGUARO_EMULATE_CC: a test mode, the card is emulated)" : "");
-#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
+#if !defined(SAGUARO_HIP_GFX906) && !defined(SAGUARO_GPU_METAL)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
         {   // #542: a build whose libcudart is older than its headers (a CUDA 13 kit with a dangling libcudart.so that
             // CMake resolved to the system's CUDA 12 one) reads cudaDeviceProp shifted - silently, and slowly
             int rt = 0;
@@ -6720,7 +6744,7 @@ int main(int argc, char** argv) {
                 if (st != nullptr && std::atoi(st) != 0)
                     std::fprintf(stderr, "saguaro generate: note: SAGUARO_IO_PF_STAGE=1 (staging) measured faster only on a 32 GB-class "
                                          "box (+25%% on an RTX 3060, 32 GB); it was slower at 16 GB and on an iGPU (docs/DETAILS.md, file tier I/O)\n");
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
                 int igpu_dev = 0;
                 cudaDeviceProp igpu_p{};
                 if (cudaGetDevice(&igpu_dev) == cudaSuccess && cudaGetDeviceProperties(&igpu_p, igpu_dev) == cudaSuccess &&
@@ -6788,7 +6812,7 @@ int main(int argc, char** argv) {
                         const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
                         if (use_df2 && native_head.loaded()) mtp_b += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits
 #endif
                         if (stages.empty())
@@ -7021,7 +7045,7 @@ int main(int argc, char** argv) {
             (void) cudaGetLastError();
             free_b = strata::core::device_free_bytes();
         }
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
         {   // An integrated GPU's "free VRAM" is system RAM (the BIOS carve-out plus the GTT pool, nearly all of the RAM when the kernel was told
             // ttm.pages_limit), and the cache copies experts into that same RAM on top of the arena: sized from the pool alone it can ask for
             // more than the OS has left, and the OOM killer takes the engine or the desktop.  So the AUTO size counts that RAM once: the
@@ -7062,7 +7086,7 @@ int main(int argc, char** argv) {
         // fit); and this is said, never silent.  The cache size changes no output bit.
         constexpr int kWddmAutoReserveMib = 2560;
         if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib) {
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
+#if defined(_WIN32) && defined(SAGUARO_USE_HIP)
             size_t fb_now = 0, tb_now = 0;
             // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up
             if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (15ull << 30)) {
@@ -7094,7 +7118,7 @@ int main(int argc, char** argv) {
         // cudaGetLastError() for nothing.  Windows keeps kWddmAutoReserveMib above (the #1376 path), CUDA's
         // free figure measures honest with the same reserve (#1376's A/B arm), and vram_policy_test still
         // drives the header's CUDA/Windows arms directly.
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
         {
             const char* floor_env = std::getenv("SAGUARO_VRAM_RESERVE_FLOOR");
             const bool floor_on = floor_env == nullptr || std::string(floor_env) != "0";
@@ -7132,14 +7156,14 @@ int main(int argc, char** argv) {
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
         // a 32 GB Mac) only held the memory the arena and the prompt buffers need, left 85 MiB free at the first request, and was touched
@@ -7156,7 +7180,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
         // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
         // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
         // for nearly all RAM (PR #895). A warning, not a cap: the cache stays as asked, and --expert-cache N chooses.
@@ -7378,7 +7402,7 @@ int main(int argc, char** argv) {
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         if (why == nullptr) why = "it is NVIDIA-only for now";
 #endif
         if (why != nullptr) {
@@ -8085,6 +8109,31 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // P125z2: re-capture if the elastic host copies moved while the graphs were not running (the captured
+    // graphs bake the host bases; a give-back's epoch bump says they are stale - refuse to replay them).
+    // Review #11 F6: a FAILED re-capture no longer ends the engine. A capture failure is transient company
+    // (a hiccup that the gated capture now keeps a give-back's device sync out of, a VRAM/pin moment), so
+    // try once more after a short pause; if that fails too, keep serving: the token graph does not use gr,
+    // and the NEXT token retries the capture (the uncaptured gr is re-captured here on sight, so a hiccup
+    // costs a detour, not a restart - the shape token_graphs_stale already gives the token graph). Only
+    // when neither graph can serve the token at all does the caller's `return 1` remain reachable.
+    auto graphs_stale = [&ss, &gr, &wt, &g, &d_parts, &o, multi_gpu, &split_at]() {
+        if (gr.captured && gr.host_epoch != 0 &&
+            !strata::core::host_graph_stale(gr.host_epoch, strata::core::session_host_epoch(ss)))
+            return false;   // current
+        if (gr.captured) strata::core::session_graphs_free(gr);
+        std::string e2;
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the one retry (a transient hiccup)
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::fprintf(stderr, "saguaro generate: the layer graphs re-capture failed (%s); retrying next token\n",
+                     e2.c_str());
+        return true;
+    };
 
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
     //
@@ -8592,8 +8641,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
-    if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
+    // P125z2 FIX-FIRST 4: whether this run wants a token graph at all - the initial capture below and the
+    // per-token re-capture in `token_graphs_stale` share one predicate, so a graph dropped by a fallback is
+    // rebuilt (not left uncaptured for the rest of the conversation).
+    const bool want_token_graph = !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
+        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu;   // a split's token graph cannot span stages
+    if (want_token_graph) {
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
@@ -8601,6 +8654,26 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "saguaro generate: token graph captured (48 layers, one launch per token)\n");
     }
+    // P125z2 FIX-FIRST 4: the token graph is captured ONCE (unlike `gr`, whose re-capture the `graphs_stale`
+    // lambda above does). Prefix-mode grows bump whenever the alias moves and trims always bump, so an ordinary
+    // grow/trim during a served conversation would otherwise make session_run_token refuse at the next token and
+    // the decode loop would `return 1` - killing and restarting the engine. Re-capture the token graph at the
+    // current bases here (the same way `gr` is re-captured), so a give-back costs a re-capture and not a restart;
+    // if the re-capture itself fails the graph is left uncaptured and this token runs the layer-graph loop.
+    auto token_graphs_stale = [&]() {
+        if (!want_token_graph) return;
+        // Re-capture when the run wants a token graph but does not currently hold a current one: never captured
+        // (or freed by a staleness fallback), or captured but the pools' epoch moved since. Re-capturing keeps
+        // serve on the token graph across grow/trim rounds instead of restarting the engine or losing it.
+        const bool stale = tgraph.captured &&
+                           strata::core::host_graph_stale(tgraph.host_epoch, strata::core::session_host_epoch(ss));
+        if (tgraph.captured && !stale) return;
+        if (tgraph.captured) strata::core::token_graph_free(tgraph);
+        std::string e2;
+        if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
+                                                 tgraph, e2, thits.on() ? &thits : nullptr))
+            std::fprintf(stderr, "saguaro generate: token graph re-capture: %s\n", e2.c_str());
+    };
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
     //
@@ -9685,7 +9758,7 @@ int main(int argc, char** argv) {
                                      "no slot decodes\n", std::getenv("SAGUARO_STAGE_SERVE") ? "s (each stage its own)" : "");
             }
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906) && !defined(SAGUARO_GPU_METAL)
         // Pascal (cc 6.x), one GPU: the default share covers staged chunks up to 3072 tokens, not 1024 (upstream
         // c4082ce8c: P100 prompt +25% at 1K, +13% at 2K, 4K+ unchanged); SAGUARO_PREFILL_CPU_SHARE_MAX still wins
         if (share_pool && stages.empty() && !multi_gpu && share_has_work) {
@@ -10002,7 +10075,7 @@ int main(int argc, char** argv) {
                                  "%lld MiB free\n",
                          (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (long long) (free_b >> 20));
         }
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
         // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
         // no loan of expert-cache slots.  Taking one anyway made short prompts end in `Prefill::relayout` ("a chunk of at most 0": the Metal
         // Prefill has no borrowed layout) and long ones refill "lent" slots through a copy into device allocations the Metal window had given back.
@@ -11065,7 +11138,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!config_fp) {
                 strata::core::SessionConfig c;
                 c.engine_version = STRATA_VERSION;
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
                 c.backend = "hip";
 #else
                 c.backend = "cuda";
@@ -12154,7 +12227,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (int32_t r : host_res) cached_experts += r >= 0 ? 1 : 0;
             // (SAGUARO_TAIL_SKIP_MAX_CACHED=<percent>, default 90, moves the line; 101 = never).  0.1.43: 60 on a HIP layer split, where
             // 2x R9700 (5 pairs, skip on vs off): Q2_0 story -6.2% at 70% cached, -1.8% at 60%; IQ3_S +6..15% at 44-52%, about 0 at 60%.
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
             const double max_cached_default = n_stages > 1 ? 0.60 : 0.90;
 #else
             const double max_cached_default = 0.90;
@@ -13448,7 +13521,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (prompt) std::snprintf(extra, sizeof extra, " prompt=%llu", (unsigned long long) prompt);
                 uint64_t used = vt > vf ? (uint64_t) (vt - vf) : 0;
                 const uint64_t known = weights + kv + pool + drafter + prompt;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
                 // the free figure is the working set less what is allocated, floored at 0: the real allocation (it
                 // may pass the working set, which is a recommendation) - and the total widened to hold it
                 // (less what was given back: a purged buffer still counts in the allocated size, holding nothing)
@@ -13697,7 +13770,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (prompt) std::snprintf(extra, sizeof extra, " prompt=%llu", (unsigned long long) prompt);
                     uint64_t used = vt > vf ? (uint64_t) (vt - vf) : 0;
                     const uint64_t known = w + kv + pool + c.dft + prompt;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
                     used = strata::gpu::allocated_bytes();   // (as in the start's line)
                     used -= std::min(used, strata::gpu::purged_bytes());
                     if (used > vt) vt = (size_t) used;
@@ -21272,7 +21345,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<uint64_t> restore_free;
                 std::vector<uint8_t> restore_ready;
                 int tight = -1;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
                 // Metal: the restore is a memcpy into the decode window's own buffers - no copy stream, nothing
                 // allocated on the GPU (and its free figure is the working set's, full of the expert arena by design)
                 bool sampled = false;
@@ -24063,10 +24136,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                         // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
                         mtp.set_source_R(V1(A).final_R(0));
                         chain_n = std::min(strata::kernels::kVerifyMaxT - 1, B.T + S_mtp - 1);
-                        if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
+                        if (mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err)) {
+                            chain_kind = 1;
+                            tre("CL", A.seq, 1);
+                        } else if (mtp.chain_refused()) {
+                            // P125z2 review #12 F1: the drafter's host copy could not be grown or kept moving under
+                            // every recapture - nothing launched. B (now A) is already on stage 0; no window is made
+                            // behind it, and its verdict starts a fresh chain.
+                            chain_kind = 0;
+                            tre("CR", A.seq, 1);
+                        } else {
                             return die(err);
-                        chain_kind = 1;
-                        tre("CL", A.seq, 1);
+                        }
                         early_used = false;
                         b_done = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
@@ -24092,16 +24173,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             chain_n = strata::kernels::kVerifyMaxT - 1;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 2;
-                            tre("CL", A.seq, 2);
+                            const bool chained = mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err);
+                            if (!chained && !mtp.chain_refused()) return die(err);
+                            chain_kind = chained ? 2 : 0;
+                            tre(chained ? "CL" : "CR", A.seq, 2);
                             early_used = false;
                             b_done = false;
                             PW nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
                             nA.tok[0] = outp[(size_t) a];
+                            // P125z2 review #12 F1: a refused chain (see above) drafts nothing: the next window is
+                            // the bonus token alone, ready at once
+                            if (!chained) { nA.T = 1; nA.ready = true; }
                             A = nA;
                         }
                     }
@@ -25277,7 +25361,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                              sdir->files(), (unsigned long long) (sdir->bytes() >> 20));
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
         std::fflush(stdout);
@@ -25350,7 +25434,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
             }
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
             k = 0;   // Metal: no loan of expert-cache slots (the prompt buffers are the Metal window's own); the refill after it copied into given-back allocations
 #endif
             if (k > 0) {   // the lent slots are refilled after the prompt
@@ -25394,7 +25478,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
             };
         }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
             prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
@@ -25437,7 +25521,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fprintf(stderr, "saguaro generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         prefill.clear_taps();
 #endif
         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
@@ -25530,12 +25614,36 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return 1;
             }
         } else {
+            if (graphs_stale()) {
+                // P125z2; review #11 F6: the re-capture failed even after its retry. The token graph serves
+                // this token without gr (session_run_token never touches it) and the next token retries the
+                // capture; only with nothing able to serve the token does the run end here.
+                if (!tgraph.captured) return 1;
+                std::fprintf(stderr, "saguaro generate: serving this token on the token graph "
+                                     "(layer-graph capture failed, re-trying next token)\n");
+            }
+            token_graphs_stale();           // P125z2 FIX-FIRST 4: re-capture the token graph if the copies moved
             strata::core::doorbell_reset(db);
             if (tgraph.captured) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
                                                      loop_scratch.y_miss, main_cs, err)) {
-                    std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
-                    return 1;
+                    // FIX-FIRST 4: session_run_token refuses a moved-copy BEFORE any launch (its gated check runs
+                    // first), so a staleness refusal left the token untouched - drop to the layer-graph loop for
+                    // this token instead of exiting. A non-staleness failure (a real graph error) still exits.
+                    if (strata::core::host_graph_stale(tgraph.host_epoch,
+                                                                                 strata::core::session_host_epoch(ss))) {
+                        std::fprintf(stderr, "saguaro generate: %s (token graph re-registering, using session_loop)\n",
+                                     err.c_str());
+                        strata::core::token_graph_free(tgraph);
+                        if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user,
+                                                        /*overlap=*/true, main_cs, err, layer_stage, &loop_scratch)) {
+                            std::fprintf(stderr, "saguaro generate: session_loop: %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else {
+                        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
             } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
                                         err, layer_stage, &loop_scratch)) {
@@ -25727,7 +25835,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
@@ -25739,7 +25847,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
             return 1;
         }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
             std::fprintf(stderr, "saguaro generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
             use_df2 = false;
@@ -26087,7 +26195,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         }
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
             if (use_df2) {
                 static const bool wait_commit_first = std::getenv("SAGUARO_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
@@ -26135,7 +26243,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
             if (use_df2 && o.draft_conf > 0.0) {   // DFlash2's own confidence: the chance that every draft so far holds, from the selector's probabilities
                 T = 1;
                 double chain = 1.0;
@@ -26422,7 +26530,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         1000 * pm.g0, 1000 * pm.g);
         }
         (void) pool_ms0;
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
                         (long long) df2.rounds, df2.ms_gpu / (double) df2.rounds, (double) df2.vram_bytes() / 1048576.0);

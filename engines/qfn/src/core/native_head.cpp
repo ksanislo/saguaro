@@ -173,7 +173,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         } else {
             std::memcpy(host_, gguf.tensor_data(*t), bytes_);
             void* d = nullptr;
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
             // one, it is the host address itself - unified addressing; kernels read it correctly there, a
             // device-to-device copy into it does not land: tests/hip/mapped_alias). The table is only gathered from,

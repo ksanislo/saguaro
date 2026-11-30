@@ -521,8 +521,8 @@ int gdn_chunk_cc() {
 }  // namespace
 
 bool gdn_chunk_available() {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
-    return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
+#if defined(__HIPCC__) || !defined(SAGUARO_PRE75_BUILD)
+    return false;  // the chunked path is compiled and dispatched only in the Volta pre-sm_75 build
 #else
     return gdn_chunk_cc() == 70;
 #endif

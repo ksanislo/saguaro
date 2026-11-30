@@ -7,7 +7,7 @@
 // double-buffered, one barrier a step.  The F32 FMA tile of today (set_kernel) decodes the weights once per 64 rows and does
 // scalar FMAs.  Default ON for gfx12, SAGUARO_DS4_HIPK=0 switches it off (gfx12 only, the types below, experts of more than 16 rows).
 #pragma once
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
 
 namespace hipk {
 constexpr int kStH = 72;   // halves a shared row: 64 + 8 (the pad spreads the banks; rows stay 16-byte aligned)

@@ -15,11 +15,11 @@
 #include <cstdlib>
 #include <cstring>
 
-// STRATA_AVXVNNI (CMake: the compiler has the AVX-VNNI intrinsics), as in iq_avx2.cpp
-#if !defined(STRATA_AVXVNNI)
-#define STRATA_AVXVNNI 0
+// SAGUARO_AVXVNNI (CMake: the compiler has the AVX-VNNI intrinsics), as in iq_avx2.cpp
+#if !defined(SAGUARO_AVXVNNI)
+#define SAGUARO_AVXVNNI 0
 #endif
-#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
+#if SAGUARO_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
 #define STRATA_AVXVNNI_FN __attribute__((target("avxvnni")))
 #else
 #define STRATA_AVXVNNI_FN
@@ -54,7 +54,7 @@ namespace plain {
 #define STRATA_ROWS_FN
 #include "q2_avx2_rows.inl"
 }  // namespace plain
-#if STRATA_AVXVNNI
+#if SAGUARO_AVXVNNI
 namespace vnni {
 #define STRATA_ROWS_VNNI 1
 #define STRATA_ROWS_FN STRATA_AVXVNNI_FN
@@ -154,7 +154,7 @@ bool q2_bitplane_enabled() { return kBitplane; }
 
 void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
                                  int nt, float* const* out, int r0, int r1) {
-#if STRATA_AVXVNNI
+#if SAGUARO_AVXVNNI
     if (vnni_rows) {
         vnni::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
         return;
@@ -166,7 +166,7 @@ void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const uint8_t* w, size_t row_by
 
 void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                       float* const* out, int r0, int r1) {
-    q2_0_gguf_rows_multi_avx2_v(STRATA_AVXVNNI && cpu_avxvnni_ok(), w, row_bytes, nblocks, a, nt, out, r0, r1);
+    q2_0_gguf_rows_multi_avx2_v(SAGUARO_AVXVNNI && cpu_avxvnni_ok(), w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,

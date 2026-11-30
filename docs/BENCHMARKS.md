@@ -21,10 +21,15 @@ saguaro-bench.txt.
 | **4x Tesla T4 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2660 v2, 251 GB RAM | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP | **45.4 tokens/s** (44.5-45.7) | 649 / 953 tokens/s |
 | same | Qwen3.8-Flash-Next Q8_0, 1M context, MTP | 26.4 tokens/s (26.4-29.8) | 418 / 632 tokens/s |
 | same | GLM-5.3-Flash Maya-L IQ3_S, 1M context, MTP | 17.3 tokens/s (16.4-17.8) | 145 / 364 tokens/s |
+| same (v1.2.5-dev e4bd70e19, clocks locked) | DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XS, 1M context, DSpark | 21.1 tokens/s (17.9-21.6) | 171 / 382 tokens/s |
+| same (v1.2.5-dev e4bd70e19, clocks locked) | MiniMax-M3.1-Flash Maya-S, 262K context | 7.7 tokens/s (6.8-8.0) | 179 / 191 tokens/s |
 | **2x Tesla T4 16 GB** (of the same machine) | Inkling 2 Mini UD-Q4_K_XL, tensor parallel 2, 128K context, no drafting | **72.3 tokens/s** (72.1-72.5) | 976 / 1456 tokens/s |
+| **2x Tesla T4 16 GB** (one socket pair of the same machine; v1.2.5-dev e4bd70e19, clocks locked) | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP, layer split, the other experts from RAM | 25.6 tokens/s (25.4-27.1) | 459 / 721 tokens/s |
+| **1x Tesla T4 16 GB** (of the same machine; v1.2.5-dev e4bd70e19, clocks locked) | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP, the other experts from RAM | 20.6 tokens/s (20.4-20.6, two runs) | 278 / 725 tokens/s |
 | **2x Tesla T4 16 GB**, ECC on, Xeon Gold 6152, 252 GB RAM (a Reddit user's report, Saguaro 1.2.0) | Qwen3.8-Flash-Next CYBER-FROST-3.8 Q5_K_M, 256K context, MTP | 32.0 tokens/s (26.1-35.4) | 446 / 633 tokens/s |
 | **RX 9070 XT 16 GB** (gfx1201, PCIe 5.0), Ryzen 7 9800X3D, 96 GB RAM | Qwen3.8-Flash-Next Q8_0, 256K context, MTP | 15.0 tokens/s (12.7-16.5) | 113 / 418 tokens/s |
 | same | Inkling 2 Mini, the one-T4 quant (every expert in VRAM), 32K context | **75.7 tokens/s** (75.3-78.2) | 1181 / 1129 tokens/s |
+| same | Hy4-Flash Maya-S IQ2_S (Saguaro 1.2.5), one GPU, the engine's own card split | 17.3 tokens/s | 445 tokens/s reading a 20K and a 78K-token prompt |
 | **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
 | **Apple M2 Max, 32 GB unified memory** (Metal), Saguaro 1.2.4 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, no drafting | 10.5 tokens/s (9.5-10.9) | 162 / 169 tokens/s |
 

@@ -381,17 +381,25 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
    in a granule arena per indexed layer (`kv_host_rows()` / `kv_host_grow()` / `kv_host_give_back()` in
    `src/hy4/hy4_model.cu`, `include/maya/core/granule_arena.hpp` - GLM's P125g arena), a granule registered when a
    conversation's rows first land in it; the step is QFN's host-growth rule (`src/hy4/hy4_elastic.hpp`,
-   `HY4_KV_HOST_STEP` cells). VRAM: the off-streaming branch of `caches()` reserves each indexed layer's
-   whole-context rows as a CUDA VMM range and maps a doubling region under it as the conversation reaches those
-   positions (`kv_reserve_rows()` / `kv_grow_rows()`; the reservation stays charged to the plan, so the layout, the
-   VRAM lines and the room report do not move). Switch and default: both on (`=0` pins / allocates the whole
-   context as before; a device that cannot register granules or has no virtual memory management falls back by
-   itself). `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
+   `HY4_KV_HOST_STEP` cells). The gate is `maya::core::lazy_wanted` since P125w: the CUDA promise
+   (`CanUseHostPointerForRegisteredMem`) or a probe proving a registered page keeps its host address - which is how
+   HIP opens it, ROCm refusing the attribute while its flat VA keeps the address (G12, GLM's P125w precedent). VRAM:
+   the off-streaming branch of `caches()` reserves each indexed layer's whole-context rows as a virtual range -
+   CUDA's `cuMem*` or, since G12, ROCm's `hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` (checked at the
+   configure as `SAGUARO_HY4_HIP_VMM`, the shape saguaro-ik2's growing K/V proved on AMD: one allocation a grow
+   mapped whole at its own offset, freshly mapped spans zeroed) - and maps a doubling region under it as the
+   conversation reaches those positions (`kv_reserve_rows()` / `kv_grow_rows()`; the reservation stays charged to the
+   plan, so the layout, the VRAM lines and the room report do not move). Switch and default: both on (`=0` pins /
+   allocates the whole context as before; a device that cannot register granules, or has no virtual memory
+   management - a ROCm without `hipMemCreate`, or a GPU refusing it - falls back by itself and says so once).
+   `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
    `tools/mem_vs_ctx.py <config> --contexts 32768,131072`). Exact - the same rows and the same kernels; only where
    and when the memory is pinned and mapped moves.
-8. **Not on AMD, not on Pascal, and one gap the Monitor shows.** `saguaro.py:772` keeps Hy4 out of the AMD picker
-   ("its engine has not run on an AMD GPU yet"); it compiles for gfx1201 and would need the same card check DS4 and
-   MM3 got, plus the two memory traps MiniMax hit (ref/reports/REPORT-amd-ds4-mm3.md:196-210). On Pascal it needs a
+8. **On AMD since G11, not on Pascal, and one gap the Monitor shows.** The setup offers saguaro-hy4 for HIP since G11
+   and mortar batch 16 ran it on an RX 9070 XT; the four-equal-cards *recommendation* waits on one flag,
+   `HY4_AMD_RECOMMENDED` in `saguaro.py` (G12), on that card's memory re-run; the model list's line and
+   docs/AMD_SAGUARO.md's row now say it ran (Maya-S IQ2_S on the RX 9070 XT, 17.3 tok/s writing, 445 reading).
+   On Pascal it needs a
    `__nanosleep` guard and WMMA guards in `src/hy4/ds4/ds4_iq.cu` before it builds at all, and the model is 117 GB on
    four cards (ref/reports/REPORT-p40.md:76). Hy4 (and Inkling) never report `kv_bytes_token`, so the Monitor's
    Context bar has no K/V figure for them - true on main too (ref/reports/REPORT-upstream-v1.1.75.md:31-32).
@@ -639,9 +647,10 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `saguaro/amd-ds4mm3` lineage, together with the CONTRIBUTING change that makes AMD a supported platform. Reverting
    the 11-22 fixes, the syntax check reported exactly those 12 errors plus MiniMax's `'+f'` asm constraint, which the
    name scan missed (ref/reports/REPORT-amd-ds4-mm3.md:30).
-4. **QFN built inside the top project.** Where: `CMakeLists.txt:1787-1808` - `-DSAGUARO_QFN=ON` builds `engines/qfn`
-   with this configure's generator, compilers and CPU ISA floor (`-DSTRATA_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
-   and takes the pre-Turing path (`STRATA_EXPERIMENTAL_SM60`) only when every arch is < 75 - so a mixed `--gpus` list
+4. **QFN built inside the top project.** Where: the `qfn_engine` section of `CMakeLists.txt` (the `SAGUARO_QFN`
+   block) - `-DSAGUARO_QFN=ON` builds `engines/qfn`
+   with this configure's generator, compilers and CPU ISA floor (`-DSAGUARO_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
+   and names the pre-Turing archs (their sub-list) only when every arch is < 75 - so a mixed `--gpus` list
    warns instead of building a binary with no kernel image for the old card, and the sub-build inherits the setup's
    ninja (`CMAKE_MAKE_PROGRAM`), which a PC without ninja on PATH needs. Helpers: `tools/qfn/build.sh`,
    `tools/qfn/build_hip.sh`, the `qfn-hip-compile` CI job (`.github/workflows/tests.yml:53`), `tools/qfn/kl.py` (the
@@ -654,8 +663,9 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `SAGUARO_MTP_Q8_SM60=1`, and `SAGUARO_DENSE_F32=1` only for GSQ IQ3_S (measured exact there). It refuses only what
    cannot run, says so with numbers, and warns then scales down (drafting off, `--kv-resident`, 32K) behind a confirm
    that `--yes` skips. Gain: the RAM tier is decode +32 % / 8K read +20 % (ref/PERF-LEDGER.md:866-867).
-6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:771`: Hy4 not on AMD, Metal
-   GLM-only, and saguaro-qfn on NVIDIA since T2 - one card, or the layers split across up to four - so the old
+6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:789`: Metal
+   GLM-only - Hy4 joined HIP at G11 so the hip list is empty now, and saguaro-qfn on NVIDIA since T2 - one card, or
+   the layers split across up to four - so the old
    "set up by hand there" note is out of date); `tools/ik2_fit.py:pascal()` (`:364`) with `layout()` (`:373`) leaving
    `--chunk` out on Pascal where one card holds every expert (the engine's `auto` then applies; the Models page reads
    `--chunk` as a number, so a literal `auto` would be dropped at the next save); and `serve/model_pull.py`'s measured
@@ -729,8 +739,20 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   `maya_llamacpp` everywhere, and our copies of a92df34f6 / 7f8804760 test `MAYA_USE_HIP` (upstream's own test still
   tests `STRATA_USE_HIP` after its rename, which turns GLM decode graphs on by default in its HIP builds).
   ref/reports/REPORT-upstream-v1.1.75.md:34-68.
+- **engines/qfn's CMake options (1.2.5)**: every `STRATA_X` build option, cache variable and the compile-time
+  defines derived from them in Strata's own project became `SAGUARO_X` (`-DSAGUARO_ENABLE_CUDA`, `-DSAGUARO_GGML_DIR`,
+  ...), and - unlike the top project's v1.1.75 step - with no alias: a configure passed an old `-DSTRATA_X`, or an
+  old build folder whose cache still holds one, fails with one line per name naming its `SAGUARO_X` replacement
+  (`engines/qfn/cmake/saguaro_old_names.cmake`). Target and output names (`strata` -> `saguaro-qfn`, the
+  `libstrata_kq*` ABI), the `strata_*` target names, the engine's version string and its `STRATA_VERSION` define,
+  and the C++'s internal macros are unchanged. The same release dropped upstream's
+  `-DSTRATA_EXPERIMENTAL_SM60` opt-in gate for GPUs below compute capability 7.5: for Saguaro the P40 (sm_61) is a
+  supported, tested tier and the V100 (sm_70) is kept, so naming sm_60/61/70 in `CMAKE_CUDA_ARCHITECTURES` builds
+  them with no flag and what the gate switched on (the pre-Turing code paths, the MSVC shared-CUDA-runtime line)
+  follows the arch list instead (`SAGUARO_PRE75_BUILD`, from `_strata_pre75`).
 - **Left with the old names on purpose**: `engines/qfn`, `tools/qfn` and the generated `serve/qfn_engine.py` (QFN is
-  Strata's own CMake project, so its `SAGUARO_QFN` sub-build keeps its `-DSTRATA_*` arguments); the Strata pack format
+  Strata's own CMake project: its targets keep upstream's names; its build options moved to `SAGUARO_*` with 1.2.5,
+  see the item above); the Strata pack format
   (`src/strata_fmt`), `tools/strata/` and the Python module names; the quant names; the browser's `maya.*` keys; and
   `tools/maya_bench.py`, whose filename is kept to ease merges. ref/reports/REPORT-upstream-v1.1.75.md:50-57, 86.
 - **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5), and

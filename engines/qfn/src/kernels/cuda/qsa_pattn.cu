@@ -22,8 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-#define STRATA_PATTN_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only (not HIP, not Metal)
+#if !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
+#define STRATA_PATTN_BUILT 1   // the CUDA build with SAGUARO_PRE75_BUILD only (not HIP, not Metal)
 #include <cuda_fp16.h>
 #else
 #define STRATA_PATTN_BUILT 0
@@ -43,7 +43,7 @@ int pattn_mode() {
         return 1;
 #else
         std::fprintf(stderr, "saguaro pattn: SAGUARO_PATTN_SM60 is set, but this build has no sm_6x kernels "
-                             "(CUDA with STRATA_EXPERIMENTAL_SM60 only); the usual attention runs\n");
+                             "(CUDA with SAGUARO_PRE75_BUILD only); the usual attention runs\n");
         return 0;
 #endif
     }();
@@ -448,7 +448,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     return true;
 }
 
-#else  // not the experimental sm_60 CUDA build
+#else  // not a pre-sm_75 CUDA build
 bool qsa_pattn_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
                      float*, uint64_t, float*, int64_t, void*) { return false; }
 bool qsa_pattn_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,

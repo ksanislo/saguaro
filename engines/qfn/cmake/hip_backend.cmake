@@ -16,7 +16,7 @@ set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1
 # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
 # spaces, which foreach(IN LISTS) would otherwise treat as one element.
 string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
-set(STRATA_HIP_ARCH_LIST "")
+set(SAGUARO_HIP_ARCH_LIST "")
 foreach(_arch IN LISTS _strata_hip_norm)
   if(_arch STREQUAL "")
     continue()
@@ -32,15 +32,15 @@ foreach(_arch IN LISTS _strata_hip_norm)
       "Strata HIP supports wave32 gfx1100, gfx1101, gfx1200 and gfx1201 (unvalidated: ${_strata_hip_unvalidated}); "
       "CMAKE_HIP_ARCHITECTURES is '${CMAKE_HIP_ARCHITECTURES}'")
   endif()
-  list(APPEND STRATA_HIP_ARCH_LIST "${_base}")
+  list(APPEND SAGUARO_HIP_ARCH_LIST "${_base}")
 endforeach()
-list(REMOVE_DUPLICATES STRATA_HIP_ARCH_LIST)
-if(NOT STRATA_HIP_ARCH_LIST)
+list(REMOVE_DUPLICATES SAGUARO_HIP_ARCH_LIST)
+if(NOT SAGUARO_HIP_ARCH_LIST)
   message(FATAL_ERROR "Strata HIP: CMAKE_HIP_ARCHITECTURES is empty")
 endif()
 # The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1100,gfx1201": a binary
 # carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
-string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
+string(REPLACE ";" "," SAGUARO_HIP_ARCHS "${SAGUARO_HIP_ARCH_LIST}")
 
 enable_language(HIP)
 # CMake caches CMAKE_HIP_FLAGS_<CONFIG> while it enables HIP, before it tests the compiler.  A configure that stopped
@@ -59,12 +59,12 @@ find_package(hip CONFIG REQUIRED)
 find_package(hipblas CONFIG REQUIRED)
 # Older distro hipBLAS has no workspace API. The compatibility shim uses
 # rocBLAS directly for that version; newer hipBLAS keeps its existing path.
-set(STRATA_HIP_BLAS_TARGETS roc::hipblas)
+set(SAGUARO_HIP_BLAS_TARGETS roc::hipblas)
 if(hipblas_VERSION VERSION_LESS "1.0")
   find_package(rocblas CONFIG REQUIRED)
-  list(APPEND STRATA_HIP_BLAS_TARGETS roc::rocblas)
+  list(APPEND SAGUARO_HIP_BLAS_TARGETS roc::rocblas)
 else()
-  # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING, gfx103x) calls rocBLAS by name
+  # the prompt path's rocBLAS solution table (SAGUARO_ROCBLAS_TUNING, gfx103x) calls rocBLAS by name
   find_package(rocblas CONFIG QUIET)
 endif()
 find_package(hipblaslt CONFIG QUIET)
@@ -76,15 +76,15 @@ if(NOT TARGET roc::hipblas)
   message(FATAL_ERROR "The ROCm hipblas CMake package did not provide roc::hipblas")
 endif()
 if(TARGET roc::hipblaslt)
-  set(STRATA_HIPBLASLT_AVAILABLE ON)
+  set(SAGUARO_HIPBLASLT_AVAILABLE ON)
 else()
-  set(STRATA_HIPBLASLT_AVAILABLE OFF)
+  set(SAGUARO_HIPBLASLT_AVAILABLE OFF)
   message(STATUS "Strata: hipBLASLt not found; solution-table dispatch is unavailable")
 endif()
 if(TARGET roc::rocblas)
-  set(STRATA_ROCBLAS_AVAILABLE ON)
+  set(SAGUARO_ROCBLAS_AVAILABLE ON)
 else()
-  set(STRATA_ROCBLAS_AVAILABLE OFF)
+  set(SAGUARO_ROCBLAS_AVAILABLE OFF)
   message(STATUS "Strata: rocBLAS CMake package not found; the rocBLAS solution table (gfx103x) is unavailable")
 endif()
 
@@ -95,23 +95,23 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # engine's HIP build); SAGUARO_HIP_COMPAT_DIR points elsewhere for a tree built on its own.
 set(SAGUARO_HIP_COMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include/maya/hip_compat" CACHE PATH
     "Saguaro's shared CUDA-to-HIP compat headers")
-get_filename_component(STRATA_HIP_COMPAT_INCLUDE_DIR "${SAGUARO_HIP_COMPAT_DIR}" ABSOLUTE)
-if(NOT EXISTS "${STRATA_HIP_COMPAT_INCLUDE_DIR}/cuda_runtime.h")
-  message(FATAL_ERROR "engines/qfn's HIP build takes Saguaro's include/maya/hip_compat; not found at ${STRATA_HIP_COMPAT_INCLUDE_DIR} "
+get_filename_component(SAGUARO_HIP_COMPAT_INCLUDE_DIR "${SAGUARO_HIP_COMPAT_DIR}" ABSOLUTE)
+if(NOT EXISTS "${SAGUARO_HIP_COMPAT_INCLUDE_DIR}/cuda_runtime.h")
+  message(FATAL_ERROR "engines/qfn's HIP build takes Saguaro's include/maya/hip_compat; not found at ${SAGUARO_HIP_COMPAT_INCLUDE_DIR} "
                       "(set SAGUARO_HIP_COMPAT_DIR)")
 endif()
 add_library(strata_hip_runtime INTERFACE)
 target_include_directories(strata_hip_runtime BEFORE INTERFACE
-  "${STRATA_HIP_COMPAT_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_compile_definitions(strata_hip_runtime INTERFACE STRATA_USE_HIP=1 "STRATA_HIP_ARCHS=\"${STRATA_HIP_ARCHS}\"")
-option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on gfx1012" OFF)
-if(STRATA_GFX1012_PORTABLE_DOT)
-  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
+  "${SAGUARO_HIP_COMPAT_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_USE_HIP=1 "SAGUARO_HIP_ARCHS=\"${SAGUARO_HIP_ARCHS}\"")
+option(SAGUARO_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on gfx1012" OFF)
+if(SAGUARO_GFX1012_PORTABLE_DOT)
+  target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_GFX1012_PORTABLE_DOT=1)
 endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
-  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_WMMA_GFX11=1)
+  target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_WMMA_GFX11=1)
 endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
 # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
@@ -121,7 +121,7 @@ target_link_libraries(strata_hip_runtime INTERFACE hip::host)
 # Saguaro's shared shim sits between this engine's own two (include/strata/hip_qfn_pre.h: lean windows.h;
 # hip_qfn_post.h: the Windows WDDM-budgeted free VRAM).  SHELL: keeps the three -include pairs from being de-duplicated.
 file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_qfn_pre.h" _strata_hip_pre)
-file(TO_CMAKE_PATH "${STRATA_HIP_COMPAT_INCLUDE_DIR}/cuda_runtime.h" _strata_hip_force)
+file(TO_CMAKE_PATH "${SAGUARO_HIP_COMPAT_INCLUDE_DIR}/cuda_runtime.h" _strata_hip_force)
 file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_qfn_post.h" _strata_hip_post)
 foreach(_h IN ITEMS "${_strata_hip_pre}" "${_strata_hip_force}" "${_strata_hip_post}")
   if(MSVC)
@@ -146,4 +146,4 @@ foreach(_source IN ITEMS tests/hip/intrinsics.cpp tests/hip/native_qsa_score.cpp
   endif()
 endforeach()
 
-message(STATUS "Strata: HIP enabled, arch ${STRATA_HIP_ARCHS}")
+message(STATUS "Strata: HIP enabled, arch ${SAGUARO_HIP_ARCHS}")

@@ -1,7 +1,7 @@
 // third_party/ggml/ggml-common-tq.h - the trellis (APR) expert formats of Agention's llama.cpp fork
 // (agentionai/llama.cpp 073bc9e68, ggml/src/ggml-common.h; MIT, the same license as the rest of third_party/ggml).
 // The block structs and the 2048-point "Hyb" codebook, unchanged, for Strata's device kernels and its CPU trellis
-// kernels (src/kernels/cpu/tq_*.cpp).  ggml-cpu takes them from the fork itself (-DSTRATA_GGML_DIR).
+// kernels (src/kernels/cpu/tq_*.cpp).  ggml-cpu takes them from the fork itself (-DSAGUARO_GGML_DIR).
 //
 // TQ2_T / TQK6 / TQK7: 128 weights per block, {fp16 d; qs}.  qs is 32 trellis steps of K bits (K = 8 / 6 / 7;
 // TQ2_T byte-aligned, TQK bit-packed LSB-first, circular, step t's 16-bit window at bit (31 - t)*K; TQ2_T's state

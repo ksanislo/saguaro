@@ -26,7 +26,7 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
-#elif defined(STRATA_VISION_HIP)
+#elif defined(SAGUARO_VISION_HIP)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -69,7 +69,7 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if defined(_WIN32) && defined(STRATA_VISION_HIP)
+#if defined(_WIN32) && defined(SAGUARO_VISION_HIP)
     // hipblas.dll is delay-loaded (tools/vision/CMakeLists.txt): it and the ROCm DLLs behind it (rocblas.dll finds its kernel
     // library and ../.kpack beside itself) stay in rocm\bin of the engine package, which is not on the DLL search path of a
     // program started with nothing but System32 in PATH.  Put that folder on it before the first call.
@@ -101,11 +101,11 @@ int main(int argc, char** argv) {
         else if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
         else if (a == "--version") {
-#ifdef STRATA_VISION_HIP
-            std::printf("saguaro vision hip (GPU architectures: %s)\n", STRATA_VISION_HIP_ARCHS);
-#elif defined(STRATA_VISION_METAL)
+#ifdef SAGUARO_VISION_HIP
+            std::printf("saguaro vision hip (GPU architectures: %s)\n", SAGUARO_VISION_HIP_ARCHS);
+#elif defined(SAGUARO_VISION_METAL)
             std::printf("saguaro vision metal\n");
-#elif defined(STRATA_VISION_SYCL)
+#elif defined(SAGUARO_VISION_SYCL)
             std::printf("saguaro vision sycl (Intel GPU)\n");
 #else
             std::printf("vision-qfn\n");
@@ -143,11 +143,11 @@ int main(int argc, char** argv) {
     llama_log_set(quiet_log, nullptr);
     mtmd_helper_log_set(quiet_log, nullptr);
     llama_backend_init();
-#if defined(STRATA_VISION_HIP) || defined(STRATA_VISION_SYCL)
-#ifdef STRATA_VISION_SYCL
+#if defined(SAGUARO_VISION_HIP) || defined(SAGUARO_VISION_SYCL)
+#ifdef SAGUARO_VISION_SYCL
 #define STRATA_VISION_BUILT_FOR "Intel GPUs"
 #else
-#define STRATA_VISION_BUILT_FOR STRATA_VISION_HIP_ARCHS
+#define STRATA_VISION_BUILT_FOR SAGUARO_VISION_HIP_ARCHS
 #endif
     if (gpu) {
         // The AMD / Intel GPU reader: starting the backends prints the GPU line.  With --gpu and no GPU, mtmd would quietly use the CPU
@@ -163,19 +163,19 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             return 3;
         }
-#ifdef STRATA_VISION_HIP
+#ifdef SAGUARO_VISION_HIP
         const char* check = std::getenv("SAGUARO_VISION_ARCH_CHECK");
         if (!g_gfx.empty() && (check == nullptr || std::atoi(check) != 0) &&
-            !strata_arch_listed(STRATA_VISION_HIP_ARCHS, g_gfx.front())) {
+            !strata_arch_listed(SAGUARO_VISION_HIP_ARCHS, g_gfx.front())) {
             std::printf("ERR this GPU (%s) is not in the picture reader's build (%s)\n", g_gfx.front().c_str(),
-                        STRATA_VISION_HIP_ARCHS);
+                        SAGUARO_VISION_HIP_ARCHS);
             std::fflush(stdout);
             return 3;
         }
 #endif
     }
 #endif
-#ifdef STRATA_VISION_METAL
+#ifdef SAGUARO_VISION_METAL
     if (gpu) {
         // The Mac: the same program reads on the GPU (--gpu, ggml's Metal backend) or on the CPU.  With --gpu and no Metal device (a
         // virtual machine without a GPU, say), mtmd would quietly use the CPU, which reads a picture in ~50 s: say so instead, and

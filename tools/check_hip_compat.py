@@ -7,6 +7,10 @@ device queries from #44 (fixed in v1.0.22 by #52).  No ROCm or GPU is needed: it
 
 Names inside CUDA-only code (#ifndef MAYA_USE_HIP, #if !defined(MAYA_USE_HIP), the #else of a MAYA_USE_HIP
 block), comments and string literals are not counted.
+
+The same reading refuses a pointer walked through a void* (G12, the card's batch 18: ROCm's clang says "error:
+arithmetic on a pointer to void" where nvcc takes the GNU extension, so the CUDA build never sees it); hipDeviceptr_t
+IS a void* there.
 """
 from __future__ import annotations
 
@@ -115,6 +119,10 @@ PTX = re.compile(r"\b(mma\.sync|ldmatrix|cp\.async|mov\.[usb]\d|ld\.(global|shar
 ASM = re.compile(r"\b(asm|__asm__)\s*(volatile\s*|__volatile__\s*)?\(")
 # CUDA headers the HIP build must find (the compat folder is on its include path, ROCm provides <mma.h>-free code)
 HEADER = re.compile(r"#\s*include\s*<((cuda|cublas|cufft|curand|cusparse|nvtx|mma)[\w./]*)>")
+# a pointer walked through a void* (G12, the card's batch 18): a cast to a void-ish type, then +/- before anything
+# realigns it.  hipDeviceptr_t IS a void* on ROCm; the walk's own `->` / index and a cast that closes around the
+# sum (ik2's (hipDeviceptr_t) (base + i * unit)) are not this.  += / -= walk the same way.
+VOID_ARITH = re.compile(r"\((?:void\s*\*|hipDeviceptr_t)\)\s*[\w.]+(?:->[\w.]+)*(\[[^\]]*\])?\s*[-+](?!>)")
 
 
 def raw_asm_text(lines: list, no: int) -> str:
@@ -225,6 +233,20 @@ def missing_headers(repo: Path) -> list:
     return sorted(found)
 
 
+def void_arith(repo: Path) -> list:
+    """[(file, line)] for each pointer walked through a void* on a line the HIP build compiles - nvcc takes the
+    GNU extension, ROCm's clang refuses it (batch 18 stopped the HIP build on five of them in src/hy4)"""
+    found = set()
+    for top in ("src", "include", "tests"):
+        for pat in SOURCES:
+            for f in sorted((repo / top).rglob(pat)):
+                text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
+                for no, line in hip_lines(text):
+                    if VOID_ARITH.search(line):
+                        found.add((str(f.relative_to(repo)), no))
+    return sorted(found)
+
+
 def _strip_keep_includes(text: str) -> str:
     """comments blanked, strings kept (an #include <...> line is all the header check reads)"""
     return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), re.sub(r"//[^\n]*", "", text), flags=re.S)
@@ -241,9 +263,14 @@ def main() -> int:
     hdr = missing_headers(repo)
     for f, no, h in hdr:
         print(f"{f}:{no}: <{h}> is not in include/maya/hip_compat/ (the AMD build will not find it)")
-    if not bad and not ptx and not hdr:
-        print("hip_compat: every CUDA name and header the HIP build compiles has a mapping, and no inline PTX")
-    return 1 if bad or ptx or hdr else 0
+    ar = void_arith(repo)
+    for f, no in ar:
+        print(f"{f}:{no}: arithmetic on a void* (hipDeviceptr_t is one) - ROCm's clang refuses it; walk the bytes "
+              f"as a (char*) / (uint8_t*) and cast the sum")
+    if not bad and not ptx and not hdr and not ar:
+        print("hip_compat: every CUDA name and header the HIP build compiles has a mapping, no inline PTX, "
+              "and no void* arithmetic")
+    return 1 if bad or ptx or hdr or ar else 0
 
 
 if __name__ == "__main__":

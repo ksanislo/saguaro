@@ -1,4 +1,5 @@
-"""main and the entry points: the argument handling and the --once / --plain output (CLI3).
+"""main and the entry points: the argument handling, the --once / --plain output (CLI3) and the S10 dispatch:
+the dashboard screen by default, the plain renderer for --once / --plain / --vt100 and without Textual.
 
 No server is started and no port is opened: the fetch is stubbed to the real payload
 (ref/metrics-mangonel.json + ref/health-mangonel.json), and the live checks run
@@ -208,6 +209,57 @@ class Keys(unittest.TestCase):
         k.start()
         self.assertIsNone(k.poll(0))
         k.stop()                                              # no termios, no exception
+
+
+class Dashboard(unittest.TestCase):
+    """S10: the default `monitor` opens the dashboard screen attached to the server; the plain renderer stays
+    exactly for --once / --plain / --vt100, and is the fallback when Textual is missing (one line says so)."""
+
+    def test_the_default_opens_the_dashboard_screen(self):
+        made = []
+
+        class Fake:
+            def run(self):
+                made.append("ran")
+                return 0
+        with mock.patch("tools.saguaro_top.main.dashboard_app",
+                        lambda b, k, i: made.append((b, k, i)) or Fake()):
+            self.assertEqual(run(parse_args(["--key", "K", "--port", "43210"])), 0)
+        self.assertEqual(made[0], ("http://127.0.0.1:43210", "K", 1.0))
+        self.assertEqual(made[1], "ran")
+
+    def test_the_plain_flags_never_touch_the_dashboard(self):
+        boom = lambda *a: (_ for _ in ()).throw(AssertionError("the dashboard must not open"))  # noqa: E731
+        with mock.patch("tools.saguaro_top.main.dashboard_app", side_effect=boom), \
+                TERM, mock.patch.object(fetch, "get_json", recording_fetch([])), redirect_stdout(io.StringIO()):
+            self.assertEqual(run(parse_args(["--once", "--colors", "none", "--graph", "ascii"])), 1)
+            self.assertEqual(run(parse_args(["--once", "--vt100"])), 1)     # --vt100: no Textual, plain frame
+        with mock.patch("tools.saguaro_top.main.dashboard_app", side_effect=boom), \
+                TERM, mock.patch.object(fetch, "get_json", ok_fetch(*payload())), \
+                mock.patch("time.sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt())), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(run(parse_args(["--plain", "--interval", "5"])), 0)
+
+    def test_plain_frames_are_unchanged_on_the_way_in(self):
+        # --once keeps printing exactly view.build's frame (the plain output did not move into the dispatch)
+        m, h = payload()
+        out = io.StringIO()
+        with TERM, mock.patch.object(fetch, "get_json", ok_fetch(m, h)), redirect_stdout(out):
+            rc = run(parse_args(["--once", "--colors", "none", "--graph", "ascii"]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(),
+                         "\n".join(view.build(m, h, Renderer("none"), "ascii", 80, 24)) + "\n")
+
+    def test_without_textual_one_line_says_so_and_the_plain_loop_runs(self):
+        with mock.patch("tools.saguaro_top.main.dashboard_app", side_effect=ImportError("no textual")), \
+                mock.patch("tools.saguaro_top.main.plain_run", return_value=7) as plain, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(parse_args(["--url", "http://h:9"])), 7)
+        plain.assert_called_once()
+        said = out.getvalue().splitlines()
+        self.assertEqual(len(said), 1)                        # the note is one line
+        self.assertIn("Textual", said[0])
+        self.assertIn("plain", said[0])
 
 
 class EntryPoints(unittest.TestCase):

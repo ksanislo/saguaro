@@ -354,7 +354,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13,
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SAGUARO_Q6K_EXPERTS
                    14,
 #endif
                    8})        // STRATA_GU_FMTS

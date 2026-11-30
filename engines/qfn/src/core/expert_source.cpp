@@ -2,6 +2,14 @@
 #include "strata/platform/mac_memory.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/host_gate.hpp"
+#include "strata/core/host_ring.hpp"
+
+namespace {   // P125z2: the complement registered prefix as gate + ring event (host_gate.hpp)
+void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const char* what) {
+    strata::core::host_ring::record(op, dev, -1, 0, base, size, 0, what);
+}
+}  // namespace
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -910,7 +918,7 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
     // backend keeps the old room >= read_bytes rule.  Other HIP cards (gfx1201 measured: not affected) keep the new
     // rule; SAGUARO_FILE_CACHE_OLD_RULE=1 / 0 forces the old rule on / off on any Linux build.
     bool old_rule = false;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     old_rule = true;
 #endif
     if (const char* r = std::getenv("SAGUARO_FILE_CACHE_OLD_RULE"); r != nullptr && r[0] != '\0') old_rule = r[0] != '0';
@@ -3631,7 +3639,23 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
             complement_registered_ = false;
             complement_partial_ = false;
             complement_pin_limit_ = 0;
-            if (cudaHostUnregister(complement_arena_) == cudaSuccess) {
+            // P125z2: the arena is a GPU-mapped host range like the elastic copies, so the give-way rings the
+            // event and takes complement_gate_ exclusive here and at re_register_prefix().  Read this honestly
+            // (P125z2 review #5): NO launch site enters complement_gate_ as a reader, so the exclusive hold does
+            // NOT fence expert kernels against this unregister the way the K/V gate fences the elastic copies -
+            // and no device sync is taken under the hold either. What actually protects the alias is the comment
+            // above: the caller synced the cards, nulls complement_device_/pinned_ BEFORE the unregister, and
+            // nothing new launches while the serve thread is parked (park_tick's idle gate). complement_gate_
+            // here is (redundant-but-cheap) mutual exclusion of the two give-back writers, which complement_mu_
+            // already serialises; wiring the expert-complement launches under a reader gate + a sync stays OPEN
+            // (report writer table). Do not read "(kernels launch under the reader gate)" as an invariant.
+            strata::core::host_gate_lock(complement_gate_);
+            const uint64_t unreg_bytes = complement_bytes_;
+            const cudaError_t ureg = cudaHostUnregister(complement_arena_);
+            strata::core::host_gate_unlock(complement_gate_, /*bump=*/true);
+            if (ureg == cudaSuccess) {
+                host_ring_record_arena(strata::core::host_ring::kUnpin, -1,
+                                       (uint64_t) (uintptr_t) complement_arena_, unreg_bytes, "kv expert arena");
                 unpinned = true;
                 give(0);
             } else {
@@ -3698,11 +3722,20 @@ bool FileExpertSource::re_register_prefix(uint64_t want) {
         if (complement_offsets_[i] < w && complement_offsets_[i] + b > w) { w = complement_offsets_[i]; break; }
     }
     if (w == 0) return false;
-    if (cudaHostRegister(complement_arena_, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) !=
-        cudaSuccess) {
+    // P125z2: the registration rings the range (Part 3) and takes complement_gate_ exclusive to sit against the
+    // give-way's unregister above.  As noted there: no launch enters complement_gate_ as a reader, so this is the
+    // two writers' mutual exclusion (complement_mu_ already holds both), NOT a fence on the expert kernels - the
+    // idle-gate invariant covers those.  The launch-side gating of the complement (report candidate #5) stays open.
+    strata::core::host_gate_lock(complement_gate_);
+    const cudaError_t hreg =
+        cudaHostRegister(complement_arena_, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    strata::core::host_gate_unlock(complement_gate_, /*bump=*/true);
+    if (hreg != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
+    host_ring_record_arena(strata::core::host_ring::kPin, -1,
+                           (uint64_t) (uintptr_t) complement_arena_, w, "kv expert arena");
     void* alias = nullptr;
     if (cudaHostGetDevicePointer(&alias, complement_arena_, 0) != cudaSuccess || alias == nullptr) {
         (void) cudaGetLastError();

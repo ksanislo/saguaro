@@ -197,9 +197,8 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
     group = HY4F.equal_group(cards) if len(cards) >= HY4F.T4_GROUP and not amd else []
     hy4 = out[("hy4", None)]
     if amd:
-        hy4["fit"] = ("This PC: the engine builds for AMD (HIP) and the setup offers it here - its engine has not run "
-                      "on an AMD GPU yet, so nothing about this PC's speed is measured (the engine's own card split, "
-                      "a 32K context)") + (
+        hy4["fit"] = ("This PC: Hy4-Flash runs on AMD (HIP): measured on an RX 9070 XT, Maya-S IQ2_S - "
+                      "17.3 tok/s writing, 445 tok/s reading (the engine's own card split, a 32K context)") + (
             "; Inkling 2 Mini is the model for this PC" if ik2["recommended"] else "")
     elif group and small:
         said = "four equal cards: tensor parallel over them"

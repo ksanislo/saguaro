@@ -9,7 +9,7 @@ fails. Back to the
 | | |
 | --- | --- |
 | **GPU - NVIDIA** | compute capability 7.0 or newer, measured from the V100 / RTX 20 on: one card, or up to 16 that share the model; more VRAM is faster. Pascal (Tesla P40 / P100, GTX 10) runs Qwen3.8-Flash-Next, GLM-5.3-Flash and Inkling 2 Mini with its own kernels (Qwen on a P40: 17.8 tok/s, users' 2x Tesla P40 at 28.0 tok/s and 3x Tesla P100 at 17.9 tok/s with GLM, #212/#214 and #479/#504 - [docs/BENCHMARKS.md](BENCHMARKS.md#measured-on-saguaro)). Qwen3.8-Flash-Next takes one card of 16 GB or more, or up to four equal ones |
-| **GPU - AMD** | RDNA 3 (RX 7900 XT / XTX), RDNA 4 (Radeon AI PRO R9700 / RX 9070) and the Strix Halo / Gorgon Halo APUs (Radeon 8060S / 8065S) with ROCm 7: GLM-5.3-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini build and run there (measured on an RX 9070 XT, gfx1201, ROCm 7.1); the DeepSeek and MiniMax engines compile for HIP and have not run on a card yet; Hy4-Flash is not offered on AMD. RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800) builds with the portable kernels - run once on a PRO V620. Which models build today, with pictures: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd) |
+| **GPU - AMD** | RDNA 3 (RX 7900 XT / XTX), RDNA 4 (Radeon AI PRO R9700 / RX 9070) and the Strix Halo / Gorgon Halo APUs (Radeon 8060S / 8065S) with ROCm 7: GLM-5.3-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini build and run there (measured on an RX 9070 XT, gfx1201, ROCm 7.1); the DeepSeek and MiniMax engines compile for HIP and have not run on a card yet; Hy4-Flash builds for HIP, is offered there and has run on an RX 9070 XT (Maya-S IQ2_S: 17.3 tokens/s writing, 445 reading). RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800) builds with the portable kernels - run once on a PRO V620. Which models build today, with pictures: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd) |
 | **Windows** | 10 / 11 native (not WSL2): `START-SAGUARO.bat`, with the GLM-5.3-Flash, DeepSeek and MiniMax engines ([docs/WINDOWS.md](WINDOWS.md)); the other engines are Linux only for now. AMD on Windows incl. Strix Halo / Gorgon Halo: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md) |
 | **Mac** | Apple Silicon: `./saguaro.sh --backend metal`, GLM-5.3-Flash only ([docs/METAL.md](METAL.md)); built and unit-tested on GitHub's Macs, not run with the real model by us (we have no Mac) - if you run it, please tell us how it went in an issue |
 | **RAM** | More RAM keeps more experts close and is faster; Qwen3.8-Flash-Next wants about 96 GB beside its 16 GB card |
@@ -69,7 +69,7 @@ It first asks which model to set up:
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
   99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.
 - **Hy4-Flash** (`--model hy4-flash-maya-s`, or `hy4-flash` to be asked the size; `--hy4-quant maya-xs|maya-s|maya-m|maya-l`)
-  - Project Maya's GGUF quants of Tencent's model on its own engine (`build/saguaro-hy4`): NVIDIA, Linux. The setup
+  - Project Maya's GGUF quants of Tencent's model on its own engine (`build/saguaro-hy4`): NVIDIA and AMD, Linux. The setup
   downloads the size's trunk, the n-gram table every size shares (63 GB, linked from another size's folder when one has
   it) and the vision tower - pinned and sha256-checked, `tools/hy4/download.json` - builds the pack
   (`tools/hy4/pack_gguf.py`) and writes the config for the cards chosen: four equal 16 GB cards get the layout measured

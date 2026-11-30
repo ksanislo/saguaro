@@ -21,11 +21,11 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP) && !defined(DS4_TQ_PORTABLE) && (defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(SAGUARO_USE_HIP) && !defined(DS4_TQ_PORTABLE) && (defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define DS4_TQ_WMMA 1
 #endif
 
-#if !defined(STRATA_USE_HIP) && defined(__CUDACC__)   // (HIP's non-sync shuffle name, for the portable lane on CUDA)
+#if !defined(SAGUARO_USE_HIP) && defined(__CUDACC__)   // (HIP's non-sync shuffle name, for the portable lane on CUDA)
 #define __shfl_xor(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
 #endif
 namespace strata::ds4::gguf::iq::tq {

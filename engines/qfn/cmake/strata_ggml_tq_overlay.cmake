@@ -9,12 +9,12 @@
 # instances are compiled from the untouched pinned files, and the additions are additive (identity gate: Q2_0, IQ3_XXS).
 #
 # Every edit is anchored on pinned text; if an anchor is missing (another llama.cpp), the script says so and the trellis
-# MMQ stays off (STRATA_TQ_OVERLAY_OK=OFF): the engine then reads trellis prompts through the FP16 path, as before.
+# MMQ stays off (SAGUARO_TQ_OVERLAY_OK=OFF): the engine then reads trellis prompts through the FP16 path, as before.
 #
-#   strata_ggml_tq_overlay(<llama.cpp dir> <out dir>)  ->  STRATA_TQ_OVERLAY_OK (parent scope)
+#   strata_ggml_tq_overlay(<llama.cpp dir> <out dir>)  ->  SAGUARO_TQ_OVERLAY_OK (parent scope)
 
 function(strata_ggml_tq_overlay LLAMA OUT)
-  set(STRATA_TQ_OVERLAY_OK OFF PARENT_SCOPE)
+  set(SAGUARO_TQ_OVERLAY_OK OFF PARENT_SCOPE)
   set(_cu "${LLAMA}/ggml/src/ggml-cuda")
   set(_inc "${LLAMA}/ggml/include")
   set(_tq "${CMAKE_SOURCE_DIR}/third_party/ggml-tq")
@@ -152,5 +152,5 @@ function(strata_ggml_tq_overlay LLAMA OUT)
     message(STATUS "trellis MMQ overlay off: ${_tq_fail}")
     return()
   endif()
-  set(STRATA_TQ_OVERLAY_OK ON PARENT_SCOPE)
+  set(SAGUARO_TQ_OVERLAY_OK ON PARENT_SCOPE)
 endfunction()

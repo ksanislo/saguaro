@@ -6002,7 +6002,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False))
+        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -6735,17 +6735,20 @@ class Service:
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=(getattr(self.template, "deepseek", False) or   # (P124q: every engine
-                                                # whose model ends thinking with a SINGLE token closes on the token
-                                                # alone - QFN's </think> is its token 248069 at every turn's end,
-                                                # GLM's is its </think> (the thinking budget's forced close sends
-                                                # that very id), MiniMax's is </mm:think>, Hy4's the suffixed
-                                                # </think:..> the pack renames to </think>.  A quote of the tag in
-                                                # the thinking - an agent reading this server's code - is text, not
-                                                # its end.  Inkling 2 has no such token: its segment marks end the
-                                                # reasoning, so it keeps the text search)
-                                                getattr(self, "engine_kind", None) in ("qfn", "glm",
-                                                                                        "minimax", "hy4")
+                                token_only_end=((getattr(self.template, "deepseek", False) or   # (P124q: every engine
+                                                 # whose model ends thinking with a SINGLE token closes on the token
+                                                 # alone - QFN's </think> is its token 248069 at every turn's end,
+                                                 # GLM's is its </think> (the thinking budget's forced close sends
+                                                 # that very id), MiniMax's is </mm:think>, Hy4's the suffixed
+                                                 # </think:..> the pack renames to </think>.  A quote of the tag in
+                                                 # the thinking - an agent reading this server's code - is text, not
+                                                 # its end.  Inkling 2 has no such token: its segment marks end the
+                                                 # reasoning, so it keeps the text search; and the whole rule needs
+                                                 # the token to EXIST (think_end_id): with a tokenizer that has no
+                                                 # end-of-thinking token the engine can never send one, so the text
+                                                 # </think> closes the reasoning after all)
+                                                 getattr(self, "engine_kind", None) in ("qfn", "glm",
+                                                                                         "minimax", "hy4"))
                                                 and self.think_end_id is not None),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
@@ -8504,7 +8507,7 @@ def make_handler(svc: Service):
             oreq["_api"] = "openai"
             self._priority_header(oreq)
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -9436,7 +9439,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling)
+            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -9473,7 +9476,7 @@ def make_handler(svc: Service):
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             self._priority_header(req)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -9586,7 +9589,7 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             self._priority_header(req)
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer

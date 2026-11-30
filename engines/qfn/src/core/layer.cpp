@@ -3,6 +3,7 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/devnotes.hpp"
+#include "strata/core/host_ring.hpp"   // P125z2: the silent host-range event ring (pins, unpins, bound failures)
 #include "strata/core/kv_host_growth.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/on_device.hpp"
@@ -122,7 +123,7 @@ void project_bf16(const float* x, const uint16_t* x_bf16, const uint16_t* weight
     else if (split) bf16_gemv_split(x_bf16, weights, out, n_in, n_out, TPR, stream);
     else bf16_gemv(x_bf16, weights, out, n_in, n_out, stream);
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
 // TWO BF16 projections of the SAME x in ONE kernel (`ssm_alpha`/`ssm_beta`, `indexer.q`/`indexer.k`).
 // `bf16_gemv_pair` reproduces the warp-per-row accumulation, which is what `bf16_gemv_split` at TPR 32
 // always runs and what plain `bf16_gemv` runs at n_out >= 64 - below that the plain entry uses the naive
@@ -276,7 +277,7 @@ const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm
 st_begin(layer, 8, stream);
     // Plan v0.3 P3: the canonical activation images only when a canonical projection reads them.
     if (!w_qkv->native_data || !w_gate->native_data) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     if (strata::kernels::fuse_decode()) {
         quantize_act_images(mixed, g.n_embd, b.x_q8_0, b.x_q8k, nullptr, stream);   // ONE pass, was two kernels
     } else
@@ -338,7 +339,7 @@ st_begin(layer, 12, stream);
                      (int) g.n_embd, (int) g.ssm_v_heads, stream);
     } else {
     if (!native_bf16_projections) f32_to_bf16_bulk(mixed, b.x_bf16, g.n_embd, stream);
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     if (strata::kernels::fuse_decode()) {
     project_bf16_pair(mixed, b.x_bf16, (const uint16_t*) w_alpha->data, b.alpha, g.ssm_v_heads,
                       (const uint16_t*) w_beta->data, b.beta, g.ssm_v_heads, g.n_embd, true, stream);
@@ -386,7 +387,7 @@ st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
     if (!w_out->native_data) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     if (strata::kernels::fuse_decode()) {
         quantize_act_images(b.y, g.ssm_value_dim, b.y_q8_0, b.y_q8k, nullptr, stream);   // ONE pass, was two
     } else
@@ -501,7 +502,7 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
 // ONE pass over `x` produces the bf16 image and both quantized images (was three kernels): which quantized
 // one is wanted is a property of the TENSOR and the pack mixes them by layer, so both are produced.
     if (!w_sgate->native_data || !w_sup->native_data) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     if (strata::kernels::fuse_decode()) {
         quantize_act_images(x, g.n_embd, b.x_q8_0, b.x_q8k, b.x_bf16, stream);   // ONE pass, was three kernels
     } else
@@ -673,6 +674,10 @@ struct HostPool {
     std::vector<uint8_t*> d;          // each array's device base (null: nothing registered)
     QsaState* owner = nullptr;        // the state whose `host` follows the prefixes (rewrite on every remap)
     bool fmt_hybrid = false, fmt_q4 = false, fmt_int8 = false;   // kv_per_slot's order for the owner
+    // P125z2 Part 1: the pool's gate - enqueues that may touch these bytes cross it for the enqueue only; the
+    // give-backs (grow/trim/reregister) hold it exclusive across the device sync and the (un)registrations.
+    // Its `backed` is the Part-2 bound (cells), its `epoch` what a captured graph compares before replay.
+    strata::core::HostGate gate;
 };
 // pinned in pieces of kHostPiece bytes at kHostPiece-aligned addresses: the bulk copies split at the same boundaries
 // (kernels::memcpy_async_split), so no copy spans two registrations (one cudaMemcpyAsync across two is refused)
@@ -811,11 +816,32 @@ int32_t host_pool_make(const std::vector<uint64_t>& per, int64_t pages, int64_t 
     va_log("reserve", pool->dev, (uint64_t) (uintptr_t) pool->base, pool->total, "kv host copy VA (elastic)");
     std::lock_guard<std::mutex> lk(g_host_mu);
     g_host_pools.push_back(std::move(pool));
-    return (int32_t) g_host_pools.size() - 1;
+    const int32_t idx = (int32_t) g_host_pools.size() - 1;
+    HostPool& made = *g_host_pools[(size_t) idx];
+    // P125z2 Part 1: the owner's writes cross THIS pool's gate, and a launch that writes rows checks its backed
+    // bound (0 now: the first qsa_host_grow publishes the start step) before queueing.
+    st.host_gate = &made.gate;
+    made.gate.backed.store(0, std::memory_order_relaxed);
+    // P125z2 Part 3: the ring sees the address range before anything of it is registered
+    strata::core::host_ring::record(strata::core::host_ring::kReserve, made.dev, idx, 0,
+                                    (uint64_t) (uintptr_t) made.base, made.total, 0, "kv host copy VA (elastic)");
+    return idx;
 }
 // array i's pieces for the first `pages` pages, rounded up to whole growth steps
 int64_t host_pieces(const HostPool& p, size_t i, int64_t pages) {
     return kv_host_pieces(pages, p.unit, p.pages, p.per[i], kHostPiece);
+}
+// P125z2 Part 3: the pool's range events into the silent ring (reserve/pin/unpin; re-registrations log as the
+// unpin+pin pair they are).  Called with g_host_mu held, so the registry - and the index it answers - is stable.
+int32_t host_pool_index(const HostPool& p) {
+    for (size_t i = 0; i < g_host_pools.size(); ++i)
+        if (g_host_pools[i].get() == &p) return (int32_t) i;
+    return -1;
+}
+void host_ring_record(const HostPool& p, int32_t op, uint64_t base, uint64_t size, uint64_t dptr,
+                      const char* what) {
+    strata::core::host_ring::record(op, p.dev, host_pool_index(p),
+                                    p.gate.epoch.load(std::memory_order_relaxed), base, size, dptr, what);
 }
 void host_unpin_locked(HostPool& p, int64_t pages) {
     for (size_t i = 0; i < p.per.size(); ++i) {
@@ -825,6 +851,8 @@ void host_unpin_locked(HostPool& p, int64_t pages) {
             (void) cudaHostUnregister(a);
             (void) cudaGetLastError();
             va_log("unpin", p.dev, (uint64_t) (uintptr_t) a, kHostPiece, "kv host piece");   // (SAGUARO_DEBUG_VA)
+            host_ring_record(p, strata::core::host_ring::kUnpin, (uint64_t) (uintptr_t) a, kHostPiece, 0,
+                             "kv host piece");   // (P125z2 ring: silent, no I/O)
             (void) madvise(a, (size_t) kHostPiece, MADV_DONTNEED);
             g_kv_host_bytes -= kHostPiece;
         }
@@ -856,16 +884,32 @@ void host_apply(HostPool& p, uint8_t* const* a) {
 // launches this state's copies (its session's admit thread, via session_slot_fit/session_host_fit - the serve
 // paths guarantee it) and no other thread may launch a copy for this state while grow/trim runs: the device
 // sync drains queued GPU work, but a CPU thread that latched an old base just before host_apply would copy
-// through a dead device mapping (prefix mode: d != a).  Nothing here enforces the rule, and the mistake is
-// silent - keep any new caller on the owning session's thread.
+// through a dead device mapping (prefix mode: d != a).  P125z2: the rule is now ENFORCED, not a comment - the
+// grow/trim callers hold the pool's HostGate exclusive across the sync and this function (host_gate.hpp), so no
+// thread can start an enqueue against an old base while the remap runs, and the pool epoch bumps (when an alias
+// moved) so graphs that baked a base notice before replaying it.  `alias_changed` (P125z2) reports whether any
+// device base the kernels were given moved - the grow caller bumps the epoch only then, so a grow that keeps the
+// aliases (flat-VA cards) does not invalidate the captured graphs.
 // `announce`: log the "the host copy backs N cells now (... ms)" step - grows only; a trim gives memory BACK and
 // the card script greps that line for growth-step timings, so a park must not print it (P124e nit).
 // A `pages` smaller than what is backed also MADV_DONTNEEDs the run the new prefix no longer covers: unregistering
 // alone leaves the populated NORESERVE pages resident, and the trim would report RAM the process still holds.
 uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, bool announce = true,
-                                       cudaError_t* err = nullptr) {   // (P124e nit: the CUDA string of the refusal)
+                                       cudaError_t* err = nullptr, bool* alias_changed = nullptr) {   // (P124e nit: the CUDA string of the refusal; P125z2: did a device alias move?)
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t old_backed = p.backed;
+    // P125z2: a fold of the device bases the kernels hold NOW - if the new prefixes answer the same aliases,
+    // graphs that baked them stay valid and the caller need not bump the pool epoch.
+    auto fold_of = [](const std::vector<uint8_t*>& v) {
+        uint64_t f = 1469598103934665603ull;
+        for (const uint8_t* x : v) f = (f ^ (uint64_t) (uintptr_t) x) * 1099511628211ull;
+        return f;
+    };
+    const uint64_t old_fold = fold_of(p.d);
+    auto done = [&](bool whole_now) {
+        if (alias_changed != nullptr) *alias_changed = old_fold != fold_of(p.d);
+        (void) whole_now;
+    };
     const uint64_t had = host_prefix_bytes(p, old_backed);
     g_kv_host_bytes -= had;
     for (size_t i = 0; i < p.d.size(); ++i) {
@@ -875,6 +919,9 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         va_log_ptr("unpin", p.dev, (uint64_t) (uintptr_t) (p.base + p.off[i]),
                    kv_host_prefix_bytes(old_backed, p.per[i], 4096), (uint64_t) (uintptr_t) p.d[i],
                    "kv host prefix");   // (SAGUARO_DEBUG_VA: d= the alias the kernels were reading - P125z)
+        host_ring_record(p, strata::core::host_ring::kUnpin, (uint64_t) (uintptr_t) (p.base + p.off[i]),
+                         kv_host_prefix_bytes(old_backed, p.per[i], 4096), (uint64_t) (uintptr_t) p.d[i],
+                         "kv host prefix");   // (P125z2 ring: the alias that just died - a replay must not use it)
         p.d[i] = nullptr;
         if (pages < old_backed) {   // P124e review finding 2: unpinning is not releasing - the range is a
                                     // MAP_NORESERVE mapping whose pages STAY populated once touched, so a trim
@@ -892,6 +939,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                         // answer "already backed" with null pointers (P124e review: the booby trap)
         p.backed = 0;
         host_apply(p, p.d.data());
+        done(false);
         ok = true;
         return 0;
     }
@@ -909,6 +957,8 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
             got += bytes;
             va_log_ptr("pin", p.dev, (uint64_t) (uintptr_t) at, bytes, (uint64_t) (uintptr_t) d,
                        "kv host prefix");   // (SAGUARO_DEBUG_VA: prefix mode's kernels use d, not at - P125z)
+            host_ring_record(p, strata::core::host_ring::kPin, (uint64_t) (uintptr_t) at, bytes,
+                             (uint64_t) (uintptr_t) d, "kv host prefix");   // (P125z2 ring: the new alias)
         } else {
             whole = false;
             if (err != nullptr && *err == cudaSuccess)
@@ -921,6 +971,8 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
             if (e == cudaSuccess) {
                 (void) cudaHostUnregister(at);
                 va_log("unpin", p.dev, (uint64_t) (uintptr_t) at, bytes, "kv host prefix (no alias)");   // (SAGUARO_DEBUG_VA)
+                host_ring_record(p, strata::core::host_ring::kUnpin, (uint64_t) (uintptr_t) at, bytes, 0,
+                                 "kv host prefix (no alias)");   // (P125z2 ring)
             }
             (void) cudaGetLastError();
             break;
@@ -965,6 +1017,8 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                     // (P125z: the walk-down's re-registration is a pin too - the log must not lose an alias)
                     va_log_ptr("pin", p.dev, (uint64_t) (uintptr_t) at, bytes, (uint64_t) (uintptr_t) d,
                                "kv host prefix (retry)");   // (SAGUARO_DEBUG_VA)
+                    host_ring_record(p, strata::core::host_ring::kPin, (uint64_t) (uintptr_t) at, bytes,
+                                     (uint64_t) (uintptr_t) d, "kv host prefix (retry)");   // (P125z2 ring)
                 } else {
                     // P124e r3 finding 2 (here too): the array whose registration this step brought in but whose
                     // alias was refused must not stay registered - the give-back loop below walks the arrays that
@@ -973,6 +1027,8 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                     if (e == cudaSuccess) {
                         (void) cudaHostUnregister(at);
                         va_log("unpin", p.dev, (uint64_t) (uintptr_t) at, bytes, "kv host prefix (no alias)");   // (SAGUARO_DEBUG_VA)
+                        host_ring_record(p, strata::core::host_ring::kUnpin, (uint64_t) (uintptr_t) at, bytes, 0,
+                                         "kv host prefix (no alias)");   // (P125z2 ring)
                     }
                     (void) cudaGetLastError();
                     fits = false;
@@ -983,6 +1039,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                 p.backed = pg;
                 g_kv_host_bytes += rb;
                 host_apply(p, p.d.data());
+                done(false);
                 ok = false;
                 return rb;
             }
@@ -994,6 +1051,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         }
         p.backed = 0;
         host_apply(p, p.d.data());
+        done(false);
         ok = false;
         return 0;
     }
@@ -1001,6 +1059,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
     p.backed = pages;
     g_kv_host_bytes += got;
     host_apply(p, p.d.data());
+    done(true);
     ok = true;
     if (announce)
         std::fprintf(stderr, "saguaro: KV streaming: the host copy backs %lld cells now (%.2f GiB pinned for K/V in "
@@ -1009,6 +1068,15 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                      (long long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
                          .count());
     return got;
+}
+// P125z2 Part 2: the cells every pieces-mode array has pinned, in whole pages (the arrays grow in lockstep; a
+// failed step rolls them back equal, so the min is what every array backs - qsa_host_backed_cells' formula,
+// published to the gate so a writer's launch site can check it with one relaxed load).
+int64_t pieces_backed_cells(const HostPool& p) {
+    int64_t pg = p.pages;
+    for (size_t i = 0; i < p.per.size(); ++i)
+        pg = std::min(pg, p.per[i] > 0 ? (int64_t) ((uint64_t) p.pinned[i] * kHostPiece / p.per[i]) : (int64_t) 0);
+    return pg * p.page_size;
 }
 #endif
 // P124e: Linux lets a pin succeed while ANY RAM is left, so the reactive relief below (on a refused pin) came too
@@ -1030,6 +1098,29 @@ void host_make_room(uint64_t bytes) {
                  (double) *av / 1073741824.0, (double) got / 1073741824.0, (double) ask / 1073741824.0);
 }
 }  // namespace
+// P125z2 Part 2: the launch sites' cheap backed check.  TRUE: a host write up to (exclusive) `end_cell` lands
+// inside what every array's registration covers now (or the copy is pinned whole: always covered).  FALSE: the
+// rows would leave the registration into the still-mmap'd but UNREGISTERED tail - the P125z candidate 2 fault
+// (RW:1 past `backed`).  The caller must then SUPPRESS the host write (launch with no host pools); the event
+// goes to the ring (silent, one compare and a relaxed load when it passes - no logging, no I/O on a pass).
+// Review #11 F5: the failure is LATCHED per pool per epoch.  The check runs once per layer per decode token
+// (and per prompt chunk), so recording every failing check - the mode where a copy genuinely runs short is
+// exactly the `SAGUARO_KV_HOST_MIB` cap or a refused grow - wrote n_layers events per token: the 512-slot ring
+// turned over within a couple of tokens (the reserve/pin/unpin history it exists to keep was gone before
+// anything printed it) and every token paid a clock + a thread-id hash + an atomic RMW.  One entry per pool
+// per epoch keeps the history, and a still-failing check after the latch is one relaxed load and a compare.
+bool qsa_host_write_covers(const QsaState& st, int64_t end_cell) {
+    if (st.host_gate == nullptr) return true;
+    strata::core::HostGate& g = *st.host_gate;
+    if (end_cell <= g.backed.load(std::memory_order_relaxed)) return true;
+    const uint64_t ep = strata::core::host_gate_epoch(g);
+    uint64_t prev = g.bound_fail_epoch.load(std::memory_order_relaxed);
+    if (prev != ep && g.bound_fail_epoch.compare_exchange_strong(prev, ep, std::memory_order_relaxed))
+        strata::core::host_ring::record(strata::core::host_ring::kBoundFail, -1, st.host_elastic, ep, 0,
+                                        (uint64_t) end_cell, 0,
+                                        end_cell > 0 ? "host write past backed: suppressed" : "host write past backed");
+    return false;
+}
 bool qsa_host_grow(const QsaState& st, int64_t cells) {
 #ifndef _WIN32
     if (st.host_elastic < 0) return true;
@@ -1045,6 +1136,10 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         const uint64_t have = host_prefix_bytes(p, p.backed);
         const bool capped = host_cap() > 0 && g_kv_host_bytes.load() + (want - have) > host_cap();
         if (!capped) host_make_room(want - have);   // (P124e: room first, not after a refused pin)
+        // P125z2 Part 1: take the pool gate EXCLUSIVE before stopping the card - no enqueue that may touch these
+        // bytes can start anywhere after this point, and the ones already in the gate leave at the end of their
+        // launch (never across a sync), so the device sync below really is the last queued writer.
+        if (!capped) strata::core::host_gate_lock(p.gate);
         if (!capped) {   // (the card may be reading the current prefixes: stop it before the remap)
             const strata::core::OnDevice on(p.dev);
             (void) cudaDeviceSynchronize();
@@ -1052,14 +1147,25 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         }
         bool ok = false;
         cudaError_t why = cudaSuccess;   // (P124e nit: the prefix line names the refusal too, as the pieces one does)
-        if (!capped) (void) host_prefix_reregister_locked(p, target, ok, true, &why);
+        bool alias_moved = false;
+        if (!capped) (void) host_prefix_reregister_locked(p, target, ok, true, &why, &alias_moved);
         if (!ok && !capped) {   // the expert RAM tier gives way, then one try more
             if (host_relief(want - have) > 0) {
                 const strata::core::OnDevice on(p.dev);
                 (void) cudaDeviceSynchronize();
                 (void) cudaGetLastError();
-                (void) host_prefix_reregister_locked(p, target, ok, true, &why);
+                (void) host_prefix_reregister_locked(p, target, ok, true, &why, &alias_moved);
             }
+        }
+        if (!capped) {
+            // the new extent is publishable only now (nothing registered is below it that a launch may target),
+            // and the epoch bumps only when a device base the kernels hold actually moved: graphs that baked the
+            // old alias re-capture, a grow that kept the aliases (flat-VA) leaves them valid.
+            // review #12 F3: a widen after a latched bound-fail bumps too (the graphs that baked the suppressed
+            // write recapture with it)
+            const bool rearm = strata::core::host_backed_publish(p.gate, p.backed * p.page_size);
+            if (rearm) host_ring_record(p, strata::core::host_ring::kRearm, 0, 0, 0, "backed widened after a bound-fail");
+            strata::core::host_gate_unlock(p.gate, /*bump=*/alias_moved || rearm);
         }
         if (!ok) {
             const std::string err = capped ? std::string("SAGUARO_KV_HOST_MIB reached")
@@ -1098,6 +1204,8 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                     if (e == cudaSuccess) {
                         (void) cudaHostUnregister(a);   // (the device address is not the host's)
                         va_log("unpin", p.dev, (uint64_t) (uintptr_t) a, kHostPiece, "kv host piece (no alias)");   // (SAGUARO_DEBUG_VA)
+                        host_ring_record(p, strata::core::host_ring::kUnpin, (uint64_t) (uintptr_t) a, kHostPiece,
+                                         0, "kv host piece (no alias)");   // (P125z2 ring)
                     }
                     (void) cudaGetLastError();
                     failed = true;
@@ -1106,6 +1214,8 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                 ++p.pinned[i];
                 g_kv_host_bytes += kHostPiece;
                 va_log("pin", p.dev, (uint64_t) (uintptr_t) a, kHostPiece, "kv host piece");   // (SAGUARO_DEBUG_VA)
+                host_ring_record(p, strata::core::host_ring::kPin, (uint64_t) (uintptr_t) a, kHostPiece,
+                                 (uint64_t) (uintptr_t) a, "kv host piece");   // (P125z2 ring: pieces: d == a)
             }
         }
         if (!failed) {
@@ -1116,6 +1226,16 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                              (double) g_kv_host_bytes.load() / 1073741824.0,
                              (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
                                              std::chrono::steady_clock::now() - t0).count());
+            // P125z2 Part 2: publish the wider extent AFTER the registrations it describes are in place (release),
+            // so a launch that sees it can reach the new bytes.  No exclusive hold and no epoch bump: pieces grow
+            // registers new pieces, moves no pointer and unregisters nothing, so no base a kernel holds moved.
+            // Review #12 F3: unless a bound-fail is latched at this epoch - graphs captured while it failed baked
+            // the suppressed write, so the widen bumps (a short exclusive hold, no device sync: no base moved).
+            if (strata::core::host_backed_publish(p.gate, pieces_backed_cells(p))) {
+                strata::core::host_gate_lock(p.gate);
+                host_ring_record(p, strata::core::host_ring::kRearm, 0, 0, 0, "backed widened after a bound-fail");
+                strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            }
             g_host_failed = false;
             return true;
         }
@@ -1155,6 +1275,10 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
                       // rule as the grow above: park/reset/end run on the thread that launches this state's copies
         const int64_t keep = kv_host_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit);
         if (keep >= p.backed) return 0;
+        // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
+        // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
+        // graphs baked against the old extent re-capture rather than write past the smaller mapping.
+        strata::core::host_gate_lock(p.gate);
         {   // nothing on the card may still read or write the bytes given back
             const strata::core::OnDevice on(p.dev);
             (void) cudaDeviceSynchronize();
@@ -1163,6 +1287,8 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
         const uint64_t before = g_kv_host_bytes.load();
         bool ok = false;
         (void) host_prefix_reregister_locked(p, keep, ok, false);   // a trim is not a growth step (no announce)
+        p.gate.backed.store(p.backed * p.page_size, std::memory_order_release);   // the new (smaller) bound
+        strata::core::host_gate_unlock(p.gate, /*bump=*/true);
         if (!ok)   // the smaller prefix was refused: the fallback left the copy standing on MORE pages than the
                    // park needs (or none) - the conversation keeps running, but the room did not come back (nit)
             std::fprintf(stderr, "saguaro: KV streaming: giving K/V pages back failed to re-register the smaller "
@@ -1173,12 +1299,18 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     bool more = false;
     for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pages));
     if (!more) return 0;
+    // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
+    // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
+    // bumps so a replayed graph re-checks its backed bound.
+    strata::core::host_gate_lock(p.gate);
     {   // nothing on the card may still read or write the pages given back
         const strata::core::OnDevice on(p.dev);
         (void) cudaDeviceSynchronize();
     }
     const uint64_t before = g_kv_host_bytes.load();
     host_unpin_locked(p, pages);
+    p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
+    strata::core::host_gate_unlock(p.gate, /*bump=*/true);
     return before - g_kv_host_bytes.load();
 #else
     (void) st; (void) cells;
@@ -2471,17 +2603,31 @@ bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaStat
             }
             const int64_t nb = (cells + s.page_size - 1) / s.page_size;
             const int64_t lim = std::min<int64_t>(n, cells - p0);
-            if (st.host.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.host.k_q, st.host.k_scale, nullptr, 0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
-            else if (st.host.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.host.k_pool, nullptr, 0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
-            if (st.kv_mode != 1) {   // a streamed state's VRAM refills from its host copy (reset below)
-                const int64_t b0 = st.kv_mode == 2 ? std::max<int64_t>(0, nb - st.n_slots) : 0;
-                if (st.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.k_q, st.k_scale, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
-                else if (st.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.k_pool, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
-            }
-            if (st.idx_pooled_rows > 2 && st.idx_pooled != nullptr) {
-                strata::kernels::idx_pooled_rerotate(st.idx_pooled, 0, std::min<int64_t>(cells / s.idx_block, st.idx_pooled_rows),
-                                                     p0, lim, tab_dev, (int) s.idx_dim, cs, pthw_dev, pb);
-                if (p0 == 0) strata::kernels::idx_pooled_rerotate(st.idx_dead, 0, 1, 0, 1, tab_dev, (int) s.idx_dim, cs, nullptr, pb);
+            // P125z2 (candidate 3, Part 1 + Part 2): the re-rotation rewrites host rows through the state's
+            // host pointers - elastic copies only cover `backed` - so the host half is clamped to the live
+            // registration (rows past it hold nothing: their pages were given back) and the enqueue crosses
+            // the pool's gate. A pass that reaches past `backed` records one ring event.
+            {   // P125z2 FIX-FIRST 6: the guard covers the re-rotation ENQUEUE only. The cudaStreamSynchronize below
+                // is OUTSIDE the hold (the plan rule: never a guard across a synchronize) - a give-back waiting to
+                // drain this thread's reader count would otherwise stall for the whole re-rotation.
+                strata::core::HostGateGuard host_guard(st.host_gate);
+                // review #12 F2: bound and clamp read INSIDE the gate - a trim cannot shrink `backed` before the enqueue
+                (void) qsa_host_write_covers(st, p0 + lim);
+                const int64_t hlim = st.host_gate == nullptr
+                                         ? lim
+                                         : std::max<int64_t>(0, std::min<int64_t>(lim, st.host_gate->backed.load(std::memory_order_relaxed) - p0));
+                if (hlim > 0 && st.host.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.host.k_q, st.host.k_scale, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
+                else if (hlim > 0 && st.host.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.host.k_pool, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
+                if (st.kv_mode != 1) {   // a streamed state's VRAM refills from its host copy (reset below)
+                    const int64_t b0 = st.kv_mode == 2 ? std::max<int64_t>(0, nb - st.n_slots) : 0;
+                    if (st.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.k_q, st.k_scale, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
+                    else if (st.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.k_pool, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
+                }
+                if (st.idx_pooled_rows > 2 && st.idx_pooled != nullptr) {
+                    strata::kernels::idx_pooled_rerotate(st.idx_pooled, 0, std::min<int64_t>(cells / s.idx_block, st.idx_pooled_rows),
+                                                         p0, lim, tab_dev, (int) s.idx_dim, cs, pthw_dev, pb);
+                    if (p0 == 0) strata::kernels::idx_pooled_rerotate(st.idx_dead, 0, 1, 0, 1, tab_dev, (int) s.idx_dim, cs, nullptr, pb);
+                }
             }
             if (cudaStreamSynchronize(cs) != cudaSuccess) { ok = false; break; }
         }
@@ -2797,6 +2943,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         //  address maps to this range only if the log line names d as well)
         va_log_ptr("pin", -1, (uint64_t) (uintptr_t) h, bytes, (uint64_t) (uintptr_t) d,
                    "kv host copy (pinned whole)");   // (SAGUARO_DEBUG_VA)
+        // P125z2: the ring knows the static ranges too (pool -1): a fault address that is NOT in any
+        // elastic range is then provably in a pinned-whole copy or outside every mapping.
+        strata::core::host_ring::record(strata::core::host_ring::kPin, -1, -1, 0, (uint64_t) (uintptr_t) h,
+                                        bytes, (uint64_t) (uintptr_t) d, "kv host copy (pinned whole)");
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -2967,6 +3117,9 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+    // P125z2 Part 1: the miss-resolve kernel READS the host copy - the RW:0 class of the same fault.  The
+    // enqueue crosses the pool's gate (a pinned-whole copy pays one null test; never held across a sync).
+    strata::core::HostGateGuard host_guard(st.host_gate);
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
 }
@@ -3110,7 +3263,7 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
 bool images_fused = false;
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
 if (strata::kernels::fuse_decode() && (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data)) {
     quantize_act_images(x, g.n_embd, b.x_q8_0, b.x_q8k,
                         native_bf16_projections ? nullptr : b.x_bf16, stream);   // ONE pass, was two or three
@@ -3142,7 +3295,7 @@ if (!images_fused) {
         if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }    }
 // ---- 3. the indexer's RAW key (and, with the V100 switch, its QUERY in the same kernel; was two launches)
 bool idx_pair = false;
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
 if (strata::kernels::fuse_decode()) {
     // two BF16 projections of the same x in ONE kernel: the query is needed only at step 7 and nothing in between
     // touches it, so computing it here changes no order that matters; `idx_raw` is still appended at step 5.
@@ -3166,6 +3319,12 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
+// P125z2 Parts 1+2: the append below writes this token's row of the elastic host copy (the kernel takes the
+// row from `st.step` - position `pos`), and the resolve further down READS the host copy on a cache miss:
+// the enqueues cross the pool's gate (never across a sync; a pinned-whole copy pays one null test), and the
+// host write is suppressed - with a ring event - if the registration does not cover this row.
+strata::core::HostGateGuard host_guard(st.host_gate);
+const bool host_covers = qsa_host_write_covers(st, pos + 1);
 if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
@@ -3174,7 +3333,7 @@ if (st.kv_hybrid) {
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
     const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
                                        hv = strata::kernels::kv_hybrid_v_half(st.host);
-    const bool mirror = st.host.present();
+    const bool mirror = st.host.present() && host_covers;   // P125z2: suppressed past the registration
     kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, st.step, b.kcur, b.kcur, s, stream,
                       mirror ? &hk : nullptr);
     strata::kernels::kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, st.step, b.vcur, b.vcur, s, stream,
@@ -3185,8 +3344,8 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with SAGUARO_K
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
 if (st.kv_q4) {
-    strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
+    strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, host_covers ? &st.host : nullptr);
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, host_covers ? &st.host : nullptr);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, host_covers ? &st.host : nullptr); }   /* not K8V4; P125z2: rows past the registration suppressed */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);

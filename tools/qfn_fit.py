@@ -34,10 +34,10 @@ MIN_RAM_GB = 88.0                                     # ... and RAM: the layout 
 #                                                     #  comfortable(): a quant with fewer experts than this is not
 #                                                     #  called slow by thin RAM alone)
 MIN_CC = 61                                           # NVIDIA, v1.2.1-B: Pascal and newer (a Tesla P40 ran QFN by
-#                                                     #  hand: sm_61, 24 GB, 32 GB RAM, UD-Q4 ~4-5 tok/s) - sm_6x /
-#                                                     #  sm_70 build through engines/qfn's experimental pre-Turing
-#                                                     #  path (STRATA_EXPERIMENTAL_SM60), which needs a CUDA 12.x
-#                                                     #  toolkit: CUDA 13 dropped Pascal (saguaro.py's nvcc_range)
+#                                                     #  hand: sm_61, 24 GB, 32 GB RAM, UD-Q4 ~4-5 tok/s) - engines/qfn
+#                                                     #  builds the sm_6x / sm_70 archs its arch list names, which
+#                                                     #  needs a CUDA 12.x toolkit: CUDA 13 dropped Pascal
+#                                                     #  (saguaro.py's nvcc_range)
 # v1.2.1-B: the TRUE minimum, measured on one card (the 9070 XT box's Monitor, UD-Q4_K_XL): dense weights 3.9 GB (a
 # layer
 # split shares them by the split), the resident K/V window of --kv-resident N (its own bytes: the engine's INFO

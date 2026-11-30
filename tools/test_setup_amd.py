@@ -71,7 +71,8 @@ class Picker(unittest.TestCase):
 
     def test_no_model_is_marked_off_on_amd_anymore(self):
         # (G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines - nothing is engine-less on AMD now;
-        #  its row says its engine has not run on a card, which the README and AMD_SAGUARO.md carry, not a stop)
+        #  its row stays "new", not a stop: offered and run on the 9070 XT (Maya-S IQ2_S, 17.3 writing / 445 reading),
+        #  the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED)
         _, got = self.pick([rx9070()])
         for fam in maya.FAMILIES:
             self.assertNotEqual(got["rows"][maya.FAMILIES.index(fam)][1], "not on this PC's GPU yet")
@@ -100,7 +101,7 @@ class Picker(unittest.TestCase):
     def test_unavailable(self):
         with patch.object(maya, "WIN", False):
             self.assertIsNone(maya.family_unavailable("glm", "hip"))
-            self.assertIsNone(maya.family_unavailable("hy4", "hip"))   # (G11: the HIP build is there; a card run is not)
+            self.assertIsNone(maya.family_unavailable("hy4", "hip"))   # (G11: the HIP build is there; the 9070 XT card run joined it)
             self.assertIsNone(maya.family_unavailable("ik2", "hip"))
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
             self.assertIn("GLM-5.3-Flash and Qwen3.8-Flash-Next only", maya.family_unavailable("deepseek", "metal"))

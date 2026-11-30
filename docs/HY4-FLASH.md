@@ -152,7 +152,7 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   `elastic KV rows: ... cannot back ...` and the engine lives. Both are on; `HY4_KV_HOST_ELASTIC=0` /
   `HY4_KV_VRAM_ELASTIC=0` pin / allocate the whole context as before (and the plan then charges the whole context
   too). The rows, the pools, the kernels and the answers are the same either way. On a context of several hundred
-   K, `--kv-spill` is the RAM's ceiling: the newest rows in RAM, the rest on the drive.
+  K, `--kv-spill` is the RAM's ceiling: the newest rows in RAM, the rest on the drive.
 - **The cache's room lent to the experts (`HY4_KV_GROW=1`: on; off by default, one GPU):** where the latent cache
   stays in VRAM (no KV streaming, no tensor parallel), its room past the conversation - and 16,384 positions more -
   takes the layer's most routed experts of the CPU lane between answers (`HY4_HOT`'s scores); a window that would
@@ -160,6 +160,17 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   every position as before. The experts in VRAM change between answers only, as with `HY4_HOT`, so one answer runs on
   one placement - but an expert that moves between the VRAM and the CPU lane changes the answers' last bits, so
   answers can differ from the same requests with the switch off.
+- **Elastic K/V on AMD (G12).** Both halves work on HIP too. The host rows: a driver that *refuses the promise*
+  (`CanUseHostPointerForRegisteredMem`, which every ROCm so far does) still gets the arena when a probe proves a
+  registered page keeps its host address - the same gate GLM's cache has since P125w, and the line
+  `NOTE the host-pointer attribute is refused here, but a registered page answers with its own address: the rows'
+  pin grows with use` says when the probe carried it. The VRAM rows and the pooled keys ride ROCm's own virtual
+  memory API (`hipMemAddressReserve` / `hipMemCreate` / `hipMemMap`), found at the configure like saguaro-ik2's
+  growing K/V finds it. **Where ROCm cannot do it** - a ROCm without those calls, or a GPU refusing virtual memory
+  management - the rows and pools stay one whole-context allocation, the plan charges the context (so the experts
+  do move with the ceiling there), and the engine says which of the two it is exactly once at the load:
+  `NOTE elastic KV rows off: this ROCm has no hipMemCreate / hipMemMap - ...` or
+  `NOTE elastic KV rows off: HIP0: no virtual memory management - ...`.
 - **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
   the members' wire in 16 bits, and past 65536 pools it does not fit): the same picks and the same answers, a
   little more work per prompt chunk.
@@ -167,8 +178,11 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   and a test copy arrives right, else through pinned host memory (`HY4_HOST_STAGE=1` always, `HY4_STAGE_MB` its
   pieces). Tensor parallel turns no peer access on.
 - AMD: compiles for HIP (gfx1201 checked) and the setup offers it there (`--model hy4-flash-maya-s`, Linux, the engine's
-  own card split at a 32K context), but its engine has not run on an AMD GPU yet - the RX 9070 XT still has to be
-  loaded and asked a prompt ([AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)). The vision tower picks FP16 GEMMs by
+  own card split at a 32K context). It has run there since: mortar batch 16 loaded Maya-S IQ2_S on an RX 9070 XT with
+  96 GB of RAM and answered a 20K and a 78K-token read (about 445 tok/s read, 17.3 tok/s decode), and its K/V is
+  elastic there too ([Limits](#limits) above - the start's memory no longer moving with the context is what the
+  card's next run checks; `saguaro.py`'s `HY4_AMD_RECOMMENDED` is the one line that turns on the four-equal-cards
+  recommendation after that - [AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)). The vision tower picks FP16 GEMMs by
   itself on gfx906 / RDNA 1-2 (no BF16 matrix math); BF16 stays on RDNA 3 / 3.5 / 4 and newer CDNA.
   Windows and Mac: not built.
 

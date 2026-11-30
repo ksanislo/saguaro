@@ -13,7 +13,7 @@ namespace strata::prefill::mmq {
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
 /// MMQ covers this ggml type (the i-quants and Q2_0 the packs use, Q8_0, NVFP4 unless fp16, and with
-/// STRATA_MMQ_KQUANTS the K-quants Q4_K / Q5_K / Q5_1 / Q6_K: Unsloth's UD-Q4_K_XL experts (CUDA), and the dense GGUF
+/// SAGUARO_MMQ_KQUANTS the K-quants Q4_K / Q5_K / Q5_1 / Q6_K: Unsloth's UD-Q4_K_XL experts (CUDA), and the dense GGUF
 /// projections of the mixed-quant packs through Gemm::native's SAGUARO_DENSE_MMQ path (HIP); IQ1_M is not covered).
 bool supported(int ggml_type);
 /// #420: `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
@@ -144,13 +144,13 @@ void f16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 void set_bounds(int32_t* dst, int32_t rows, void* stream);
 
 // ---- SAGUARO_MMQ_DIRECT: the prompt MMQ reads resident experts in place (docs/DETAILS.md, "SAGUARO_MMQ_DIRECT") ----
-/// This build has the pointer-table MMQ (CUDA, the build option STRATA_MMQ_TAB on - off by default - and the
+/// This build has the pointer-table MMQ (CUDA, the build option SAGUARO_MMQ_TAB on - off by default - and the
 /// llama.cpp tree matched the mirrored scheduler's fingerprint).  false under HIP, gfx906, SYCL and builds without MMQ.
 bool tab_built();
 /// `tab_built`, `fits`, rows a multiple of 128 (no fallback tiles) and a pointer-table instance for the type (the
-/// engine's: CMake's STRATA_MMQ_TAB_TYPES, by default the native packs' nine Q2_0 IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S
+/// engine's: CMake's SAGUARO_MMQ_TAB_TYPES, by default the native packs' nine Q2_0 IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S
 /// IQ4_NL IQ4_XS Q8_0; then strata_kq_tab's, open with SAGUARO_MMQ_KQ=1 SAGUARO_MMQ_DIRECT=1: Q4_K Q5_K Q5_1 Q6_K and
-/// optionally Q8_0, STRATA_MMQ_TAB_KQ_TYPES; never Q5_0).
+/// optionally Q8_0, SAGUARO_MMQ_TAB_KQ_TYPES; never Q5_0).
 bool tab_fits(int ggml_type, int64_t w_rows);
 /// The bytes past a [rows, cols] matrix that its last row's final K tile reads (the largest over-read of any
 /// config on any visible GPU): 72 for IQ4_NL and 136 for Q8_0 at 640 columns, 0 for IQ3_S at 2560 (sm_86).  0 without MMQ.

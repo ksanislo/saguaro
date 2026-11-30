@@ -167,7 +167,7 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     return true;
 }
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 }  // namespace strata::core
 namespace strata::metal_engine {
 // the Metal decode window's own payload layout (window.cpp): no per-layer block positions, and its own row sizes
@@ -182,7 +182,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
                                       const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     // the running state is the window's (conversation_checkpoint_save below), not the session buffers' layout
     if (!image_keys(c.imgs, c.ids.size())) return fail(error, "invalid checkpoint running-state payload");
     return strata::metal_engine::window_checkpoint_check(c, error);
@@ -195,7 +195,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     return true;
 }
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 }  // namespace strata::core
 namespace strata::metal_engine {
 // the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers
@@ -207,7 +207,7 @@ namespace strata::core {
 
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
                                   const ModelGeometry& g, std::string& error) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) ss; (void) g;
     return strata::metal_engine::window_checkpoint_save(c, error);
 #endif
@@ -243,7 +243,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
 
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) g;
     if (!strata::metal_engine::window_checkpoint_restore(c, error)) return false;
     ss.ple_prev[0] = c.ids.size() >= 2 ? c.ids[c.ids.size() - 2] : -1;
@@ -543,7 +543,7 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.geometry = geometry_key(g);
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
     l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     // a Metal checkpoint is the decode window's running state (conversation_checkpoint_save), not the session's
     if (std::array<uint64_t, 5> w{}; strata::metal_engine::window_checkpoint_sizes(w)) l.max_state_bytes = w;
 #endif

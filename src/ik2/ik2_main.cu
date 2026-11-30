@@ -3693,6 +3693,10 @@ constexpr int kTwoWin = 8;   // a verify window's tokens at most (kBlockMax)
 // g_fhold_d (GPU 0, 2+ peers): g_held with the fetched ones added, the token path's takes.  Windows and prompts keep
 // g_held (a verify window fetches its misses on GPU 0, a prompt streams them there).
 bool g_pfetch = false;
+// (#1381's early two_setup, run before the load's pins: pfetch_setup's timing copies from the pinned host experts,
+//  which do not exist that early - its call rides over to the split's entry in main, where the pins are done)
+bool g_pfetch_def = false;
+std::vector<char> g_pfetch_tier;
 std::vector<uint8_t> g_fby;
 // The split's misses in parts (SAGUARO_IK2_PART, on by default where it applies: mode A, every GPU fetching, the experts'
 // kernels the plain ones - not the NVFP4 tensor cores' - and every layer's rows dividing evenly).  An expert in host
@@ -5291,7 +5295,9 @@ void off_tables(Model& M) {
 // tables, scales, router bias and token buffers, the link between the two GPUs (mm3_link.cuh) and GPU 0's tables
 // with GPU 1's experts marked.  False: GPU 1 holds none (GPU 0 alone then).
 // (--gpus N: GPUs 1 .. N-1 in turn, each taking the next of the same order as its memory holds - GPU 1's share is the
-// two-GPU split's; a GPU that holds none is left out; g_hold_d says which GPU holds which expert)
+// two-GPU split's; a GPU that holds none is left out; g_hold_d says which GPU holds which expert.  early (#1381):
+// the call before the load's pins, so g_two.own / g_held say which experts NOT to pin - theirs is copied straight
+// from the files' mapping; its pfetch timing defers to main, where the pinned host experts exist)
 bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
                    int cls0, bool whole_gib, double& v_got, size_t reserve);
 size_t two_room(int cls0, bool whole_gib, size_t* free_out);
@@ -5299,7 +5305,7 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
 }  // namespace (split_pin_rest: defined with the SAGUARO_IK2_HOT code, outside it)
 void split_pin_rest(Model& M, ExpertCache& EC);
 namespace {
-bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
+bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value, bool early) {
     const Config& c = M.c;
     const int E = c.E, nE = c.n_layer * c.E;
     CU(cudaSetDevice(0));
@@ -5382,7 +5388,12 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     }
     for (int p = 0; p < g_n_peer; ++p) g_peer[p].on = true;
     split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned before anything reads them)
-    if (reserve) pfetch_setup(M, tier, value);
+    // (early = #1381's call before the load's pins: pfetch_setup's timing copies from g_offs.host, which points at
+    //  the pinned experts only after them - the room was held out all the same, main runs the timing once they exist)
+    if (reserve) {
+        if (early) g_pfetch_def = true, g_pfetch_tier = tier;
+        else pfetch_setup(M, tier, value);
+    }
     g_offs.tick = ~0ull;   // (GPU 0's tables again: the other GPUs' experts marked)
     off_tables(M);
     if (g_n_peer > 1) {
@@ -12613,12 +12624,32 @@ int main(int argc, char** argv) {
         preload_tier();   // (b1: no SAGUARO_IK2_WARM, no EP - the tier starts full rather than empty)
     }
     bool off_cache = false;   // (the experts the tier does not hold not all pinned: the cache path instead, below)
+    bool two_early_done = false;   // (#1381: the split set up before the pins below - where it ran, its entry at the
+    //  lane takes its result instead of setting up again, so the flag is read past this block)
     if (g_off_want && d == 0) {   // the offload path: the tier is what the cache holds (warmed above), tables a layer
-        if (pin_later) {   // the experts the tier does not hold: read into their blocks, then pinned a run at a time
+        for (int l = 0; l < c.n_layer; ++l) {   // (its tables before the early split: two_setup's off_tables fills them)
+            Layer& Ly = M.L[l];
+            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
+            for (int r = 0; r < 3; ++r)
+                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+        }
+        if (pin_later && g_two.want) {   // (#1381: the split's room before the pins: it says which experts not to pin)
+            two_setup(M, EC, off_value, true);
+            two_early_done = true;
+        }
+        if (pin_later) {   // the experts neither GPU 0's tier nor peer GPUs hold: read into blocks, then pinned a run at a time
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
-            g_split_unpin = split_unpin_plan(M, off_value);   // (the split's share out of RAM where it does not fit)
+                for (int e = 0; e < c.E; ++e) {
+                    const size_t i = (size_t) l * c.E + e;
+                    // (#1381 kept with upstream's plan below: where the early two_setup armed the split, the experts
+                    //  a peer GPU holds (g_held: every peer's own, not GPU 1's alone) are not read into the host
+                    //  blocks either - its copy_in took them straight from the files' mapping)
+                    M.L[l].nopin[e] = (EC.loc[i] >= 0) || (g_two.on && !g_held.empty() && g_held[i]);
+                }
+            // (the split's share out of RAM where it does not fit - only where the split has yet to be set up:
+            //  #1381's early one marked its own experts above and two_setup will not run a second time)
+            g_split_unpin = two_early_done ? 0 : split_unpin_plan(M, off_value);
 #ifndef _WIN32
             {   // (the RAM for them checked first: a PC short of it told so in one line, not ended by the system)
                 size_t need = 0;
@@ -12918,12 +12949,6 @@ int main(int argc, char** argv) {
         };
         for (const auto& Ly : M.L) raw = raw && blocks(Ly.wo) && has_qkv(Ly);
         if (!raw) die("the offload path: a dense matrix is not kept as blocks");
-        for (int l = 0; l < c.n_layer; ++l) {
-            Layer& Ly = M.L[l];
-            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
-            for (int r = 0; r < 3; ++r)
-                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
-        }
         g_off = true;
         if (g_off_dynamic) {
             const size_t n_keys = (size_t) c.n_layer * c.E;
@@ -13014,7 +13039,15 @@ int main(int argc, char** argv) {
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; SAGUARO_IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
         if (g_two.want) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
-        if (g_two.want && two_setup(M, EC, off_value)) {
+        // (#1381: where the split was set up before the pins, its result is taken as it stands - a second two_setup
+        //  would plan the room against its own allocations; the fetch timing it deferred runs here, where the host
+        //  experts are pinned and g_offs.host points at them)
+        if (g_two.want && (two_early_done ? g_two.on : two_setup(M, EC, off_value, false))) {
+            if (g_pfetch_def) {
+                g_pfetch_def = false;
+                pfetch_setup(M, g_pfetch_tier, off_value);
+                g_pfetch_tier.clear();
+            }
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
             for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
             // (SAGUARO_IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x

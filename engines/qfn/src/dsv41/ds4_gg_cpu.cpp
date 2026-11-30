@@ -9,7 +9,7 @@
 #include <cstring>
 #include <string>
 
-#if defined(STRATA_DSV41_TQ_CPU)
+#if defined(SAGUARO_DSV41_TQ_CPU)
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "strata/kernels/cpu/expert_layout.hpp"

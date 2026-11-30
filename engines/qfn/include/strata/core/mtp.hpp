@@ -165,6 +165,10 @@ public:
     /// spec_min_p ends it), so the next launch need not wait for all of them.
     int chain_outputs_ready(std::string& err);
     bool chain_live() const { return chain_live_; }
+    /// Review #12 F1: the last chain_launch returned false WITHOUT an error - the drafter's host copy could not
+    /// be grown under the chain's rows, or kept being re-registered under every recapture. Nothing was launched;
+    /// the caller serves on without this chain (no drafts from it) instead of ending the engine.
+    bool chain_refused() const { return chain_refused_; }
     const int32_t* chain_tok() const { return chain_tok_; }
     const float* chain_prob() const { return chain_prob_; }
 
@@ -195,6 +199,30 @@ private:
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
+    // ---- P125z2 (the host K/V race): the drafter graphs bake the elastic host-copy bases of st_ ----
+    // qsa_host_trim moves one and bumps its epoch: the graphs then re-capture (drop_host_graphs) rather
+    // than replay onto a dead mapping, and a round grows the registration under its window first
+    // (host_backed_grow). Launches cross the pool's reader gate for the enqueue (host_gate.hpp).
+    uint64_t host_epoch_ = 0;
+    // Review #12 nit 8: a one-state FOLD, not the raw pool epoch - the raw epoch starts at 0, the never-stamped
+    // sentinel, so graphs captured before the pool's first bump were never found stale after it. The fold is
+    // the seed with no pool (a pool appearing later is a change too) and never kHostEpochNone.
+    uint64_t host_epoch_now() const { return qsa_host_epoch_fold_step(&st_, kHostEpochFoldSeed); }
+    void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }
+    bool host_graphs_stale() const { return host_graph_stale(host_epoch_, host_epoch_now()); }
+    bool host_backed_grow(int64_t end_cell, std::string& err);
+    void drop_host_graphs();
+    /// Review #12 F1: grow FIRST (the grow can move an alias and bump), THEN drop what is stale, so the capture
+    /// that follows stamps an epoch no bump of this call's own can leave behind.
+    bool host_graphs_current(int64_t end_cell, std::string& err);
+    /// The round graph for T and step graphs 1..n_steps-1 (each a no-op when already captured).
+    bool capture_set(int T, bool coupled, int n_steps, std::string& err);
+    /// How often a gated launch re-captures when a give-back lands between its capture and its gate entry.
+    static constexpr int kHostRecaptureTries = 3;
+    template <class Launch>   // (a template, not std::function: no allocation per launch; defined in mtp.cpp)
+    strata::core::HostLaunch host_launch(int T, bool coupled, int n_steps, Launch&& launch, std::string& err);
+    bool launch_round_steps(int T, bool coupled, int n_steps, std::string& err);   ///< the round, then steps 1..n_steps-1
+    bool chain_refused_ = false;
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);

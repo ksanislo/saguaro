@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/host_gate.hpp"   // P125z2: complement_gate_
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -1234,6 +1235,8 @@ private:
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;
     std::vector<uint64_t> complement_offsets_;
+    strata::core::HostGate complement_gate_;   // P125z2: exclusive hold across the complement unregister/re-register;
+                                               // no reader enters it (the launch-side gate stays open - review #5)
     mutable std::mutex complement_mu_;          ///< P124e r2: relief's phase-1 offset trims (relieve_ram) are excluded
                                                 ///< with every complement_offsets_ writer (commit_exchanges,
                                                 ///< commit_flip, install_resident), or a writer adopts a just-freed

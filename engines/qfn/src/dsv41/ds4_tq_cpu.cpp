@@ -11,13 +11,13 @@
 #include <string>
 #include <vector>
 
-#if defined(STRATA_DSV41_TQ_CPU)
+#if defined(SAGUARO_DSV41_TQ_CPU)
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #endif
 
 namespace strata::ds4::gguf {
 
-#if defined(STRATA_DSV41_TQ_CPU)
+#if defined(SAGUARO_DSV41_TQ_CPU)
 namespace kc = strata::kernels::cpu;
 namespace {
 

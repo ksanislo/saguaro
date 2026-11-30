@@ -1,17 +1,34 @@
 # The terminal Monitor: `saguaro monitor`
 
-`./saguaro.sh monitor` - alias `stats`; `saguaro.py --monitor`, `START-SAGUARO.bat monitor` - shows the dashboard's
-Monitor figures in a terminal, refreshing once a second: the decode and prefill speeds with
-their history graphs and peaks, what is running right now, the conversations, the GPUs with
-each card's memory split by what fills it, the experts tiers and the context, the system
-strip. The same discipline as the redesigned web Monitor: every live figure in a fixed-width
-slot, "-" where a figure does not apply, nothing jumps. The terminal core is
-`tools/saguaro_top`, Python stdlib only.
+`./saguaro.sh monitor` - alias `stats`; `saguaro.py --monitor`, `START-SAGUARO.bat monitor` - opens **Saguaro's own
+dashboard** in the terminal: the same screen the foreground run shows (tools/setup_dash.py, the boxes and big digits
+in the dashboard's desert colours), attached to a running server. It polls the server's `GET /metrics` once a second
+and draws the web Monitor's sections in the same order and wording:
 
-It reads the engine server's own `GET /health` and `GET /metrics` - both answer from the
-server's bookkeeping - so it **never wakes an unloaded model**: the GPU stays parked while you
-watch. Saguaro itself has to be running (the usual `./saguaro.sh` starts the model and its
-server); `monitor` is only a viewer, it starts nothing.
+- **Throughput** - the decode speed big (one answer's own, the engine's total while several chats write), prefill
+  beside it, both over the last minute: chats · peak · all chats; the time per token, the VRAM hit, the drafts kept
+  and the request count in fixed slots.
+- **Now** - what every running request is doing right now (reading N of M, thinking, writing, a tool call, stepped
+  aside), each with its priority badge.
+- **Conversations** - one row per conversation, parallel contexts and all: live, parked in RAM or on disk, its
+  priority spelled out (**High / Normal / Low**, "–" when the row carries none - a terminal has no tooltip for the web
+  badge's H / N / L), its context used, cache, output, tok/s and time; the idle rest folds into "N more idle".
+- **Context** and **Experts** - the context in use against the ceiling with the K/V split (VRAM / RAM / parked) and
+  where the routed experts live on this engine.
+- **GPUs** and **System** - one row a card (load, VRAM, power, temp, PCIe, and an "All" totals row) over the system
+  strip; **Recent requests** - the table with each one's priority, reused % and took m:ss, and the totals strip.
+
+The card above the boxes names what runs there the way the web Monitor's header does: the model's own name first, then
+its quant exactly as the server named it, then its context in the web app's words ("1M context", never "1024K").
+
+Nothing jumps: every figure sits in a fixed-width slot, "–" in the same slot when it does not apply. The loading box
+shows while the attached server still has no numbers. `q` quits, ↑↓ / PgUp PgDn scroll; it fits 100x30 and folds its
+rows on 80 columns.
+
+It reads `GET /health` and `GET /metrics` - both answer from the server's bookkeeping - so it **never wakes an
+unloaded model**: the GPU stays parked while you watch. Saguaro itself has to be running (the usual `./saguaro.sh`
+starts the model and its server); `monitor` is only a viewer, it starts nothing. Textual (MIT, in the venv from the
+setup) draws the screen; where Textual is not installed, one line says so and the plain renderer takes over.
 
 ```
     ./saguaro.sh monitor                    the usual case: the run config gives the port and the key
@@ -19,88 +36,33 @@ server); `monitor` is only a viewer, it starts nothing.
     ./saguaro.sh monitor --url http://127.0.0.1:8080
     ./saguaro.sh monitor --host 192.168.1.20 --port 8080 --key SECRET
     SAGUARO_API_KEY=... ./saguaro.sh monitor    the key from the environment instead
-    ./saguaro.sh monitor --interval 2           refresh every 2 s
-    ./saguaro.sh monitor --once --plain >> saguaro-monitor.log    one plain frame, for logs
-    ./saguaro.sh monitor --vt100                a vintage terminal: no colour, ASCII graphs, VT100 codes only
 ```
 
-On a **llama-swap** host, point it at the engine's own port - `--url http://127.0.0.1:<the
-engine's port>`. The swap's port answers for every model and does not have `/metrics`; the
-engine's does. `--help` (`monitor --help`) says this too.
+On a **llama-swap** host, point it at the engine's own port - `--url http://127.0.0.1:<the engine's port>`. The
+swap's port answers for every model and does not have `/metrics`; the engine's does. `--help`
+(`monitor --help`) says this too.
 
-## What it looks like
+## The plain renderer: `--once`, `--plain`, `--vt100`
 
-Qwen3.8-Flash-Next UD-Q4_K_XL on 4x Tesla T4, two agent conversations writing:
+The old btop-style plain frames (the stdlib-only core in `tools/saguaro_top`) stay for scripts, logs and vintage
+terminals, and as the fallback without Textual. Its output is unchanged: one dense screenful of the same figures -
+the header pill, the decode and prefill numbers with their history graphs, NOW, the conversations, the GPUs, the
+experts and context bars and the system strip. Every live figure sits in a fixed-width slot, "-" where a figure does
+not apply, nothing jumps.
 
-```text
-saguaro-top Saguaro 1.2.4-pre                                                                          [ Writing · 2   ]
-Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16
-
-DECODE · TOK/S                                              PREFILL · TOK/S
- 49.6                                                       0.0        
- 2 chats · peak   107 · all chats   32.6                    last   70.8 · peak  134k
-                                                            ⡐⠒⠊⠊⠉⠉⠉⠢⢂⠤⣀⢁⡠⠤⢄⢄⠔⠉⠑⠒⠒⠉⠉⠔⢂⠤⠤⡈⠒⠑⠑⠒⠤⠤⠊⠑⠒⠒⠑⠑⠒⢂⠤⠤⠤⠒⠉⠉⠑⠉⠑⠊⠉⠑⠢⠤⡠⠤⠤⡐
-                                                                                          ⢄⣀⣀⣀⣀⠤⠢⢄⣀⣀⣀⣀⣀⣀⡈⠒⠒⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⡠⠤⢄
- Time/token   16.3  VRAM hit   98.4%  MTP kept  30/66   Requests    743
-
- NOW   Writing  2  Reading  0  Queued  0
- thinking N #11   "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and carry it…   21.7 ░░░░░░░░░░   136/32.0k    0:11
- thinking N #10   "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PLAN-ds…   27.9 ░░░░░░░░░░    46/32.0k    0:06
-
- STATE    P #ID   CONVERSATION                                                TURNS    CTX     CACHE   OUT  TOK/S   TIME
- thinking N #11   "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car…     6   334k   0.4+3.6   136   21.7   0:11
- thinking N #10   "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL…    42   105k   0.4+0.9    46   27.9   0:06
- Idle     - #5    "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car…   338   328k   0.4+3.5   448      -     2m
- Idle     - #4    "Read ./PLAN-ds4-elastic.md (and ./ref/ if present) and ca…   153   260k   0.4+2.7   469      -    30m
- Idle     - #9    "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL…    51   121k   0.4+1.0   440      -    47m
-  +5 more conversations
-
- GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s
- GPU 0  0-10   ████████████████ 15.7/16.0  40% 70.9/70    58°C         2
- GPU 1  11-23  ████████████████ 15.7/16.0  42% 50.4/70    63°C         2
- GPU 2  24-35  ████████████████ 15.7/16.0  36% 44.6/70    55°C         1
- GPU 3  36-47  ████████████████ 15.7/16.0  61% 66.9/70    61°C       288
- All           ████████████████ 62.9/64.0   45%  233/280   63°C       293
-
- EXPERTS  67.9% VRAM ████████████████████████████████████████████████   61.2 tok/s ·  12.1 ms/tok RAM ·   0.0 tok/s SSD
- CONTEXT  19.3% 1.62M/8.39M █████████████████████░░░░░░░░░░░░░░░░░░░░░░  300k VRAM 1.32M RAM 2.22M parked ×9  4.56M free
- SYSTEM CPU  46% · RAM 165.3/ 251.9 GB · disk r     3 w     1 MB/s
+```
+    ./saguaro.sh monitor --once >> saguaro-monitor.log    one frame and exit (1 when the fetch failed)
+    ./saguaro.sh monitor --plain --interval 60            one plain frame a minute into a log: no escape code at all
+    ./saguaro.sh monitor --vt100                          a vintage terminal: no Textual, no colour, ASCII, VT100 codes
+    python3 -m tools.saguaro_top --once ...               the same view as a library
 ```
 
-## Keys
-
-| key | what |
-| --- | --- |
-| `q` | quit (Ctrl+C does the same; the terminal is left as it was) |
-| `c` | cycle the colour level: truecolor, 256, 16, none |
-| `g` | cycle the graph mode: braille, block, ascii |
-| `p` | pause the refresh (the port rests, the frame holds); `p` again resumes |
-| `?` | the keys' help line, pinned at the bottom, with the current levels |
-
-## Your terminal
-
-The levels detect themselves and `c` / `g` override them live:
-
-- **Colour**: `COLORTERM=truecolor` (or `24bit`) for truecolor, a `*256color*` TERM for 256,
-  a colour-capable TERM for 16; `NO_COLOR`, `TERM=dumb` or an empty TERM, or not a terminal
-  at all: no colour. The palette is the web Monitor's dark tokens, mapped per level.
-- **Graphs**: braille dots when the output can carry UTF-8, ASCII otherwise; `block`
-  (Unicode eighth-blocks) sits between them.
-- **`--vt100`** is the vintage-terminal pin: no colour, ASCII graphs, and only the escape
-  codes a real VT100 has (no alternate screen, no cursor codes). `TERM=vt52/vt100/vt220/
-  vt320` already come up colourless.
-
-The frame needs at least 80 columns and 24 rows; on shorter screens whole sections drop in a
-fixed order (the system strip, then Experts and Context, then the Conversations table), and
-on taller ones more of them appear.
-
-## For scripts and logs
-
-- `--once` fetches once, prints one frame, and exits 0 - or 1 when the fetch failed, with the
-  pill reading "down" - for cron'd snapshots and tests.
-- `--plain` prints a frame per interval and never emits an escape code at all (colours are
-  pinned to none, the screen driver never runs), so the log reads as plain text.
-- The same view is a library: `python3 -m tools.saguaro_top --once ...`.
+Plain-mode keys: `q` quit, `c` the colour level (truecolor / 256 / 16 / none), `g` the graph mode
+(braille / block / ascii), `p` pause the refresh, `?` the keys' help line with the current levels. The levels detect
+themselves: `COLORTERM=truecolor` for truecolor, a `*256color*` TERM for 256; `NO_COLOR`, `TERM=dumb`, a vt52-vt320
+TERM or not a terminal at all: no colour; braille dots when the output carries UTF-8, ASCII otherwise. The plain
+frame needs at least 80 columns and 24 rows; on shorter screens whole sections drop in a fixed order (the system
+strip, then Experts and Context, then the Conversations table).
 
 ## Options
 
@@ -111,8 +73,8 @@ on taller ones more of them appear.
 | `--host H` `--port N` | default `127.0.0.1` and the config's port (else 8080); `--port` beats the config |
 | `--key K` | the server's API key; beats the config and `$SAGUARO_API_KEY` |
 | `--interval S` | refresh seconds (default 1) |
-| `--timeout S` | fetch timeout seconds (default 4) |
-| `--colors truecolor\|256\|16\|none`, `--graph braille\|block\|ascii` | pin what would be detected |
-| `--vt100` | vintage: no colour, ASCII graphs, VT100 escape codes only |
-| `--once` | one frame and exit (1 if the fetch failed) |
-| `--plain` | no escape codes at all, one frame per interval (logs) |
+| `--timeout S` | fetch timeout seconds (plain frames; default 4) |
+| `--colors truecolor\|256\|16\|none`, `--graph braille\|block\|ascii` | plain frames: pin what would be detected |
+| `--vt100` | vintage: no Textual - no colour, ASCII graphs, VT100 escape codes only |
+| `--once` | one plain frame and exit (1 if the fetch failed): for scripts, tests and logs |
+| `--plain` | no escape codes at all, one plain frame per interval (for logs) |

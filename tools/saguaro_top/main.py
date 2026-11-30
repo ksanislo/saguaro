@@ -1,4 +1,4 @@
-"""tools/saguaro_top/main.py - the run loop (CLI1 step 4; CLI3 the entry points).
+"""tools/saguaro_top/main.py - the run loop (CLI1 step 4; CLI3 the entry points; S10 the dashboard).
 
     ./saguaro.sh monitor    saguaro.py --monitor    python3 -m tools.saguaro_top
     (`monitor`'s alias is `stats`, the flag `--stats`)
@@ -6,6 +6,12 @@
     [--host 127.0.0.1] [--port 8080] [--key K | $SAGUARO_API_KEY]
     [--interval 1] [--colors truecolor|256|16|none]
     [--graph braille|block|ascii] [--vt100] [--once]
+
+By default the Monitor opens Saguaro's own dashboard screen (tools/setup_dash.py's Dashboard, the same look as the
+foreground screen) attached to the running server, refreshing once a second; q quits.  The plain renderer in this
+package (stdlib only) stays for `--once` and `--plain` (one frame / log lines with no escape code at all) and for
+`--vt100` (no Textual), and it is the fallback when Textual is not installed - one line says so, its output is
+unchanged.
 
 Every tick: GET /health then GET /metrics on the engine's own port - the server's bookkeeping
 answers, the model is never woken.  A failed fetch keeps the last frame and marks it
@@ -16,11 +22,10 @@ restores the terminal cleanly.
 On a llama-swap host point --url at the engine's own port, not the swap's - /metrics is the
 engine's, and the swap answers for every model without it.
 
-Keys (keys.py): q quit, c the colour level, g the graph mode, p pause the refresh, ? a help
-line pinned to the bottom; the current levels show in it.  --once prints one frame and exits
-(exit 1 when the fetch failed - for scripts, tests and logs); --plain pins the colours to none
-and writes one plain frame per interval without ever touching the screen driver, so the output
-holds no escape code at all (for logs).
+Keys (keys.py, plain frames): q quit, c the colour level, g the graph mode, p pause the refresh, ? a help
+line pinned to the bottom; the current levels show in it.  --once prints one frame and exits (exit 1 when the
+fetch failed - for scripts, tests and logs); --plain pins the colours to none and writes one plain frame per
+interval without ever touching the screen driver, so the output holds no escape code at all (for logs).
 """
 from __future__ import annotations
 
@@ -28,16 +33,26 @@ import argparse
 import shutil
 import sys
 import time
+from pathlib import Path
 
 from . import caps, fetch, keys, render, screen, view
+
+
+def dashboard_app(base: str, key: str, interval: float):
+    """The dashboard screen of tools/setup_dash.py as a standalone app (ImportError without Textual)."""
+    tools_dir = str(Path(__file__).resolve().parents[1])
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import setup_dash                                    # noqa: PLC0415 - only when Textual is there
+    return setup_dash.MonitorApp(base, key, interval)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="saguaro-monitor",
-        description="a btop-style terminal view of the Saguaro engine's Monitor figures, read "
-                    "from its own port (the run config gives the port and the key; on a "
-                    "llama-swap host, point --url at the engine's own port, not the swap's)")
+        description="a terminal Monitor for the Saguaro engine: its dashboard screen attached to a running server "
+                    "(-once / --plain / --vt100 use the plain renderer instead; the run config gives the port and "
+                    "the key; on a llama-swap host, point --url at the engine's own port, not the swap's)")
     ap.add_argument("--url", help="the engine's base URL (default http://HOST:PORT)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int,
@@ -47,24 +62,19 @@ def parse_args(argv=None) -> argparse.Namespace:
                                      "\"api_key\" are used for the connection")
     ap.add_argument("--interval", type=float, default=1.0, help="refresh seconds (default 1)")
     ap.add_argument("--timeout", type=float, default=4.0, help="fetch timeout seconds")
-    ap.add_argument("--colors", choices=caps.COLOR_LEVELS, help="force a colour level")
-    ap.add_argument("--graph", choices=caps.GRAPH_MODES, help="force a graph mode")
+    ap.add_argument("--colors", choices=caps.COLOR_LEVELS, help="force a colour level (plain frames)")
+    ap.add_argument("--graph", choices=caps.GRAPH_MODES, help="force a graph mode (plain frames)")
     ap.add_argument("--vt100", action="store_true",
-                    help="vintage terminal: no colour, ascii graphs, VT100 escape codes only")
+                    help="vintage terminal: no Textual - no colour, ascii graphs, VT100 escape codes only")
     ap.add_argument("--once", action="store_true",
-                    help="print one frame and exit (for scripts, tests and logs)")
+                    help="print one plain frame and exit (for scripts, tests and logs)")
     ap.add_argument("--plain", action="store_true",
                     help="no escape codes at all: one plain frame per interval (for logs)")
     return ap.parse_args(argv)
 
 
-def run(args: argparse.Namespace) -> int:
-    cfg = fetch.pick_config(args.config)          # the run config gives the port and the key
-    port = args.port or (cfg.get("port") if isinstance(cfg.get("port"), int) else None) or 8080
-    base = (args.url or f"http://{args.host}:{port}").rstrip("/")
-    key = fetch.pick_key(args.key, args.config)
-    c = caps.detect(colors=args.colors, graph=args.graph, vt100=args.vt100)
-
+def plain_run(args: argparse.Namespace, base: str, key: str, c: caps.Caps) -> int:
+    """The plain renderer (this package, stdlib only): the frames view.build draws, unchanged since CLI3."""
     state = {"health": None, "metrics": None, "error": None}
 
     def fetch_tick() -> None:
@@ -130,6 +140,25 @@ def run(args: argparse.Namespace) -> int:
         keyboard.stop()
         scr.stop()
         sys.stdout.write("\n")
+
+
+def run(args: argparse.Namespace) -> int:
+    cfg = fetch.pick_config(args.config)          # the run config gives the port and the key
+    port = args.port or (cfg.get("port") if isinstance(cfg.get("port"), int) else None) or 8080
+    base = (args.url or f"http://{args.host}:{port}").rstrip("/")
+    key = fetch.pick_key(args.key, args.config)
+    if args.once or args.plain or args.vt100:
+        # the plain renderer stays exactly for these: log lines and vintage terminals (S10)
+        c = caps.detect(colors=args.colors, graph=args.graph, vt100=args.vt100)
+        return plain_run(args, base, key, c)
+    try:
+        app = dashboard_app(base, key, args.interval)
+    except ImportError:
+        print("Textual is not installed (./saguaro.sh --setup installs it): the plain Monitor instead")
+    else:
+        return app.run() or 0
+    c = caps.detect(colors=args.colors, graph=args.graph, vt100=args.vt100)
+    return plain_run(args, base, key, c)
 
 
 def _status(cur: dict) -> str:

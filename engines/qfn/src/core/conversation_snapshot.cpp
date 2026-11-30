@@ -18,7 +18,7 @@
 #include <mutex>
 #include <cstdio>
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 namespace strata::metal_engine {
 // The Metal decode window (metal/src/engine/window.cpp) holds the QSA layers' K/V itself; the session's own K/V
 // buffers are given back at load.  This hands out the window's CPU-visible buffers for one of the session's QSA
@@ -29,7 +29,7 @@ bool window_kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& poo
 
 namespace strata::core {
 namespace {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 // the window's K/V: INT8 [cell][head][head_dim] with an fp16 scale per 64 values, one pooled index row per idx_block
 // cells - its own format id, so a Metal image never restores into a CUDA state or the reverse
 constexpr int kMetalKvFormat = 0x4D00 | 1;
@@ -51,7 +51,7 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     {
         const auto s = strata::kernels::qsa_real_shapes();
         if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim % 64 || g.idx_key_dim <= 0) {
@@ -118,7 +118,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) resident;
     std::array<void*, 5> w{};
     if (!strata::metal_engine::window_kv_pools(&st, w)) w = {};
@@ -137,7 +137,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     // the window's buffers (pools above): the session's paging fields describe buffers Metal does not use
     std::array<void*, 5> w{};
     if (upto < 0 || upto > st.max_cells || !strata::metal_engine::window_kv_pools(&st, w) ||
@@ -192,7 +192,7 @@ bool host_both(const void* dst, const void* src) {
 // default) maps those bytes from both sides.  An unknown pointer still counts as host for everything else - the
 // parked image's own buffers are plain memory, and their threaded copy is the 11-19 park-stall fix.
 bool host_end_is_cpu(const QsaState& st) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) st;
     return true;   // the window's buffers are CPU-visible (unified memory)
 #endif
@@ -259,7 +259,7 @@ bool host_copy_threaded(void* dst, const void* src, size_t n) {
 bool transfer(void* dst, const void* src, size_t n, std::string& error, bool cpu_ends = true) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     // both ends are CPU memory on Metal: the window's buffers (pools) and the host image
     (void) cpu_ends;
     if (!host_copy_threaded(dst, src, n)) std::memcpy(dst, src, n);
@@ -409,7 +409,7 @@ namespace {
 // before (its caller's device sync, and in queued mode the ordering event, are its completion).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
                        void* stream, bool wait_on_null) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) st; (void) g; (void) upto; (void) error; (void) stream; (void) wait_on_null;
     return true;   // the window reads its K/V in place: nothing is resident elsewhere
 #endif
@@ -420,8 +420,12 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
-        strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
+        {   // P125z2 Part 1: the restore refresh READS the host copy through the kernels - the enqueue
+            // crosses the pool's gate (the wait below it stays outside; a pinned-whole copy: one null test).
+            strata::core::HostGateGuard host_guard(st.host_gate);
+            strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                            std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
+        }
     }
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) {
@@ -470,7 +474,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
         if (src[i] != dst[i]) std::memcpy(dst[i], src[i], sizes[i]);
         continue;
 #endif
