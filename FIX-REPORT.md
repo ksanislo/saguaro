@@ -604,9 +604,12 @@ Changed, the review's first shape - park through a pinned staging run, the vecto
   no park read stands when the request's `reset()` or the request-end `kv_give_back` unmaps; the staging is
   freed after the loop, before the final wait.
 - A staging allocation failure `die`s with the pinned-RAM sentence (the load's KV-streaming die is the
-  precedent): the park has already committed 2*b*nlayers of pageable RAM by then (the resizes), so only a
-  pinned-limit refusal gets this far, and the alternative - falling back to the runtime copy - re-arms the
-  very fault, on exactly the stack that faults.
+  precedent): the only alternative - falling back to the runtime copy - re-arms the very fault this commit
+  removes, on exactly the stack that faults, and the die prints its remedy (`SAGUARO_IK2_KEEP=0`).
+  (The sentence's original ground - "the park has already committed 2*b*nlayers of pageable RAM by then (the
+  resizes)" - had its order backwards, round-6 INFO 1: the die site runs BEFORE the loop and the resizes, so
+  the vectors hold nothing at the die; the conclusion stands on the re-arm argument above. Wording fixed when
+  the report was next touched, no code change.)
 - Re-checked the review's bar ("nothing should reach the runtime's copy path over a range VA at all") across the
   file: `snap_copy`'s runtime copies touch only RINGED visits (their K / V is dalloc'd even on elastic) and the
   HtoD loads write; `full_rows` was the last copy OUT of a range. Pinned-not-pageable (option 2) means making
