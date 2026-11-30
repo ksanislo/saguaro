@@ -1,120 +1,132 @@
-# U84a manager FIX-FIRST - merge with today's dev: finding -> what was done (FIX-REPORT)
+# U84b FIX-REPORT - round 2 (review of the Ling-3.2-air wiring, bccf5698f..ae5f3124b)
 
-Branch `saguaro/q1-u84a-merge`, on top of `d007047a8`, answering the REVIEW-RESULT.md top line
-("**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md") and
-MERGE-RESULT.md. The round-4 code review itself says MERGE, and its Observations section requires
-no action, so the only finding is the conflict reconcile. The merge is `6bbb9f7c4`
-(`git merge saguaro/qfn-first`, 7ff578d52, no rebase); this file is the last commit. Earlier
-rounds' reports stay in `0ee952a73:FIX-REPORT.md` (round 1), `53d5e6dd4:FIX-REPORT.md` (round 2)
-and `30fe793b0:FIX-REPORT.md` (round 3).
+Finding -> what was done, which commit, how it was checked. `REVIEW-RESULT.md` round 2's verdict was FIX-FIRST.
+The records this one replaces stay where they are: round 1's coder record is `FIX-REPORT-u84b.md` (untracked until
+this round committed it, with its item 4 and its test counts corrected), and the U84a manager report - with the
+manager's "Round 1 review" section appended to it in `d1a0c9cd4`, whose item 4 named the three gaps and whose last
+line counted `tools.test_maya_quants` at 32 - is `d1a0c9cd4:FIX-REPORT.md` (rounds before it: `30fe793b0`,
+`ab7203c8b`); both are superseded here and in `REPORT-u84b-ling.md` step 3, which carry the corrected list and
+counts. Every step below was committed on its own; the test modules were run one at a time and the builds only through
+CMake; nothing outside this worktree was touched (scratch logs: `scratch/r2-objcheck.log`,
+`scratch/r2-ling-target.log`, `scratch/r2-ling-target2.log`, `scratch/r2-recfg.log`, `scratch/r2-catalog.py`,
+`scratch/r2-gguf-probe.py`).
 
-## Finding: merging today's dev conflicts in 3 files - keep BOTH sides' intent in every hunk
+## 1. "The gate record and the port tracker are outside the repo" - fixed (`b433bd0e6`, `95732e893`)
 
-Fixed in `6bbb9f7c4` (one merge commit; the files it touched are exactly the three conflicts plus
-two that belong to their resolution, `include/maya/core/glm_model.hpp` and `docs/BENCHMARKS.md`).
+- `REPORT-u84b-ling.md` step 3 is written instead of "(see below)": the default build (338 targets, no ling among
+  them), `saguaro-hy4` compiling and linking at sm_75, `saguaro-ling` not building with its two real port items, the
+  HIP syntax check owed (no ROCm here, now doubly), `--setup --dry-run` not existing in `saguaro.py` (so
+  `tools/test_setup_ling` stands in, and the refusal in `check_pc` is the dry run users actually get), and the six
+  modules with the counts this HEAD prints.
+- `FIX-REPORT-u84b.md` - the file `CMakeLists.txt` sends its reader to - is committed, with its item 4 rewritten into
+  the list a port engineer can follow: (i) `ling_model.cu` wants `maya::ds4::gguf::iq::mv_heads` at :2127, :2142,
+  :4108, :4130 while the flat `src/ds4/ds4_iq.cuh` its `#include "ds4_iq.cuh"` resolves to declares `mv` alone
+  (this tree carries `mv_heads` only in the nested `src/hy4/ds4/ds4_iq.cuh:168`, where upstream's flat header has it
+  at `v1.1.84:src/ds4/ds4_iq.cuh:168`); (ii) `ling_parity.cpp` reads both copies of `ds4_gguf_cpu.hpp` in one TU
+  (its own include the flat `src/ds4` one, `ling_parity.hpp:5` -> `src/hy4/hy4_lane.hpp:15` the nested one) and the
+  two define `maya::ds4::gguf`'s `kMxCpuMaxN`, `IqCpu`, `MxTier`, `mx_act_bytes`, `mx_quant` twice, plus
+  `mx_rows_tier`'s default argument.
+- The two claims that were wrong are named as wrong, not quietly dropped: `ds4_iq::mma_run` is called nowhere in
+  `src/ling` (`grep -rn "mma_run\|dsmm_run" src/ling` empty), and `ds4_iq.cuh` is on this target's include path
+  (`src/ds4` in `target_include_directories`, `CMakeLists.txt:1155`, the same list `v1.1.84:CMakeLists.txt:1248`
+  gives). The third round-1 item (what `ling_parity.cpp` wants is the nested copy's `iq_cpu_q4x_*` lane, declared at
+  `src/hy4/ds4/ds4_gguf_cpu.hpp:86` and not called from `src/ling` at all) is restated as the header-collision item.
+- `scratch/ling-final.rc` is `RC=124`: recorded in both files, so the round-1 "final" pass is not read as a clean run.
+- `CMakeLists.txt`'s EXCLUDE_FROM_ALL note now states what the tree shows (and the count: fourteen objects, twelve
+  compile, two fail - the `9254cdda0` message's "13" was my miscount). Re-configured over the edited file: rc=0, and
+  `ninja -n` still plans no `saguaro-ling` target.
 
-**1. `src/core/glm_fast_path.cu` - fast_setup's pool-lend block (1 hunk).**
-- Dev's side is P125w (29c3da43f + 705801fdd): `k_keep0`/`k_setup_keep` (lend against the keep
-  `prefill_setup` picked, `prefill_keep_slots()`), the `k_floor`, and `prompt_lend_keep` deepening
-  a starved pool's lend to the floor - the fix for the 12.43x token-by-token read when a pool
-  lands ON the keep or affords only sub-`kPromptAmortChunk` chunks. Upstream's side is #1254
-  (42dba3eab): one `prefill_fit_pool(per)` reprice of prestage + Auto's chunk against the measured
-  pool, replacing the `prefill_trim_prestage`/`prefill_trim_chunk` pair the P125w `lend_of` lambda
-  still called - functions #1254 deleted, so the sides cannot ride along unchanged.
-- Resolution: P125w's keep logic in full (setup keep, floor, `k_deep`, the deep-when-shallow-fails
-  `k_try` and its one-way-reprice comment) kept, and its two trims become the one
-  `prefill_fit_pool(per, k_try)` under the same guard shape (`per - k_extra < k_try`, with the old
-  `k_max > 0` shape as `per - k_try > 0`). Dev's cliff fix therefore still deepens the lend where
-  it did: `prefill_fit_pool` gained a second argument (`lend_keep`, -1 = the keep
-  `prefill_setup` picked; declared at `include/maya/core/glm_model.hpp:1167`, applied at
-  `src/core/glm_prefill.cu:1524`) and the choose lambda's measured-pool branch prices its loan off
-  `S->keep_slots`, so the deepened keep is what the reprice lends against. HEAD's richer give-up
-  line stays (`%d kept`, `%zu MiB available`), now quoting the keep the lend failed against
-  (`k_deep`). Behaviour per case matches both sides' flows: no reprice when the borrow already
-  fits the keep (HEAD's `k_extra > k_max` is the same test), one reprice against the deeper keep
-  when it does not (dev's `k_try`), give up only past `k_deep`.
+## 2. "`glm_env.hpp:16` includes `maya/platform/env_alias.hpp`, which this tree does not have" - fixed (`9254cdda0`)
 
-**2. `src/core/glm_prefill.cu` - prefill_setup's `choose` lambda (2 hunks).**
-- Header hunk: HEAD's `PrefillPoolFit`-typed lambda (with the `measured_per` early exit into
-  `prefill_pool_loan`/`prefill_pool_fit`) keeps dev's `S->keep_slots = keep` line above it and the
-  body's `per - S->keep_slots` (auto-merged), and the measured-pool loan is priced off
-  `S->keep_slots` instead of the captured pool keep - the same rule through both worlds.
-- Pick hunk: dev's starved-chunk deepening (the `keep_floor` retry that prints the prompt-keeps-
-  floor line, sets `S->keep_slots = keep_floor` and re-picks) kept verbatim in HEAD's shape:
-  `pick.chunk` where dev read `pick.first`, `auto pick` for the reassignment; the rest
-  (`pick.prestage`, `pick.bytes`) is HEAD's `PrefillPoolFit` tail.
-- `glm_memory_test` covers both pure helpers unchanged (`check_lend_keep_floor`,
-  `check_prompt_lend_keep`); #1254's `prefill_pool_fit`/`prefill_pool_loan` and
-  `prefill_settle` ride the same `choose` unchanged.
+`include/maya/platform/env_alias.hpp` is taken from the renamed intake (`ed251f755`, v1.1.84 + the Saguaro rename
+layer), byte-identical to it - the same provenance its six siblings have, so the next intake merges here without a
+conflict and nothing is hand-renamed in the tree (`docs/UPSTREAM.md` section 2: a missed name is a tool bug, never a
+hand edit). The intake's header comment reads oddly where the rename tool rewrote the prefix words in prose
+("Maya's settings are SAGUARO_X; the older SAGUARO_X still works as a fallback") while its code still aliases
+`STRATA_*` to `MAYA_*`, which nothing here reads: left exactly as the tool wrote it and flagged here rather than
+fixed by hand - the tool's rule table (`tools/saguaro/rename_rules.py`) is where that belongs, and the alias itself
+is inert for Saguaro.
+Checked with the target's own flags: `glmd_dec.cu.o` and `glmd_batch.cu.o` compile (RC=0), and `ninja saguaro-ling`
+now gets through 12 of its 14 objects - the fatal include is gone and what is left is the port. Nothing else in the
+tree includes the header (only `src/kernels/cuda/glmd_dec.cu` / `glmd_batch.cu`, which build only into
+`saguaro-ling`), so no other engine's environment handling moves.
 
-**3. `README.md` - 1 hunk inside dev's new saguaro-top frame.**
-- Dev (7e8eed187 etc.) restructured the README: the per-model benchmark tables moved to
-  `docs/BENCHMARKS.md` and a "In the terminal: `./saguaro.sh top`" section with its frame took
-  their place; the hunk is dev's frame lines where HEAD's side is the DeepSeek table with
-  upstream's two v1.1.76 rows added (`@kyle-see` #1242 47.2 tok/s, `@handmade0octopus` #1006
-  43.7 tok/s).
-- Resolution: dev's restructure wins in README.md (the hunk is dev's frame), and the two upstream
-  rows - the intake's own content - moved into `docs/BENCHMARKS.md`' DeepSeek table at their
-  decode-order positions, exactly the rows upstream merged. The Strata credit (HEAD's other README
-  change) auto-merged and stands.
+## 3. "The branch offers a setup that cannot complete anywhere today" - fixed (`eea53eb7b`)
 
-## Verification on the merged HEAD (`6bbb9f7c4`)
+The sizes stay pinned and the wiring stays; the promise is taken back, through the mechanism the review named:
 
-- sm_75 build gate, as round 3's: new dir `scratch/u84a-merge-dev-sm75` (Release,
-  `CMAKE_CUDA_ARCHITECTURES=75`, CUDA on / HIP / Metal off, nvcc 13.1),
-  `make maya maya-ds4 maya-hy4 maya-mm3 glm_memory_test granule_arena_test` -> **rc=0**
-  (`scratch/u84a-merge-dev-gate.rc`, log `scratch/u84a-merge-dev-build.log`), all four engines
-  linked: saguaro-glm, saguaro-ds4, saguaro-hy4, saguaro-mm3. Zero errors; the only warnings from
-  a touched file are `glm_fast_path.cu`'s standing 5408/10303 pair shifted to 5431/10339 by the
-  added lines (P125w logged the same shift), plus hy4's standing `-Wreturn-type` (upstream's
-  `streamed_pipe`, maintainer gates - no action, as round 3's report says).
-- The GLM unit tests, one at a time: `glm_memory_test` rc=0 ("GLM memory policy checks passed"),
-  `granule_arena_test` rc=0 (50 checks) - the pair P125w pinned its fixes with.
-- The plan's four modules, one at a time: `serve.test_server` OK **197**; `serve.test_priority` OK
-  **85**; `serve.test_tools` Ran 29, errors=1 - only the pre-existing `JsonMode`
-  `test_schema_reaches_the_model` on `tools/ds4/chat_template.jinja` (template and test both
-  zero-diff vs dev); `tools/run_qfn_serve_tests.py` OK 13. The 183->197 and 80->85 are dev's own
-  test additions arriving with the merge (`serve/test_server.py` +180, `serve/test_priority.py`
-  +299 lines vs the branch), not failures turned off - everything that runs is green.
-- HIP: `tools/hip_syntax_check.py` still cannot run on this box (`FileNotFoundError:
-  /opt/rocm/llvm/bin/clang++ not found`, no ROCm install), same as every earlier round and the P125w
-  commits themselves; the HIP path stays a CI gate.
-- Standing gates re-checked at this HEAD: `setup.py`, `tools/test_setup_vswhere.py`,
-  `tools/test_maya_quants.py`, `tools/test_maya_refresh_targets.py`, `tools/test_bench.py` and
-  `serve/test_read_rate_true.py` are zero-diff vs BOTH dev and `ab28e4d4a` - dev did not move any
-  of the deferred files, so rounds 2-3's deferrals and their CI reasoning are unchanged. No
-  conflict markers anywhere; `prefill_trim_prestage`/`prefill_trim_chunk` referenced nowhere.
+- `saguaro.py`: `LING_PORT_PENDING` (one plain line beside `NO_ENGINE`) is what `family_unavailable("ling", ...)`
+  returns for CUDA and HIP (Metal keeps its `NO_ENGINE` line, checked first) - so the picker row is marked
+  "not on this PC's GPU yet" with the reason, picking it stops the setup with `NOT_HERE` before anything is built or
+  downloaded, and an earlier Ling config no longer becomes the default; `check_pc` says the same for
+  `--setup --model ling*` in step 1, beside the `hy4` / `ik2` arms, so the command line cannot reach the failing
+  build either; `--model`'s help says its engine does not build with this version yet.
+- `serve/model_pull.py`: the Models-page catalog lists no ling sizes while the port is owed, so neither the page nor
+  `/api/pull` offers a download whose setup would refuse it. `ling_published` keeps its table meaning.
+- `README.md`'s table row, `docs/MODELS.md` (TOC line plus a note above the section) and `docs/AMD_SAGUARO.md` (the
+  what-runs-on-AMD table, whose own header asks it to track `NO_ENGINE`, and a note under its section) say it plainly.
+- `tools/test_setup_ling.py`: the picker test asserts the mark and the reason and the demoted default, and a new test
+  asserts a pick of the row fails with `LING_PORT_PENDING` / `NOT_HERE`. 33 OK (1 Windows-only skip).
+- Feature-off check: `family_unavailable` gains a `family == "ling"` arm after the `NO_ENGINE` lookup, `check_pc` a
+  `family == "ling"` arm, `catalog()` one `fam == "ling"` line - every other family's path is the same code as before.
 
-## Observations (no action, per the review) and why
+## 4. "The 2c Models-page/server changes have no test at all" - fixed (`73fe7b188`, with nit 1's `7a348bf9c`)
 
-- `tools/strata_tokenizer.py`'s unknown-scheme `ValueError` "known:" list missing `bailingmoe2`:
-  left as-is. It is upstream's text, error-wording only, the review lists it under
-  "non-blocking, no action required", and changing it here would move a kept-upstream file off its
-  upstream text for nothing - the U84b-side tokenizer reconciliation owns that file's wording.
-- The REPORT's open questions (Volta default, #1290, #1271, the Maya-L `--tp 2` reconciliation)
-  and the KL card list stay U84b/U84c/manager cards, as the review states.
+`tools/test_ling_fit.py`'s set-aside line is gone and its `serve/models.py` parity class is here. Upstream's
+(`v1.1.84:tools/test_ling_fit.py:96`) rides along in shape - the shown settings, the one-at-a-time refusal, a `--kv`
+rewrite - and the rest covers what this tree's 2c actually wrote: the config `write_config_ling` writes read back
+(context `--max-context` and `--ctx`, `--kv fp16` -> f16, `--drafting auto` shown as on, pictures from `--mmproj`,
+parallel 1); `choices` are the engine's own (draft on/none, kv f16/q8, images only with the mmproj); `apply` writes
+only flags `saguaro-ling` parses (`--kv`, `--drafting`, `--vision`, `--gpus 0,1`, `--prefill-chunk`, `--cpu-threads`,
+asserted against the engine's flag set), leaves a config alone when nothing changed, and refuses a KV it has not
+got, `dspark` as its drafter and a key that is not a ling setting; `ONE_AT_A_TIME` refuses `parallel: 2` and takes
+`parallel: 1` without a flag; and `describe` gives the card family `ling`, `ok` with its files, `LING_CONTEXTS` and a
+Context range of the `ling` engine kind with the GGUF's trained 262,144 top. 12 OK.
+Checked that it bites: passing the `--gguf` file where the folder is asked for and writing `--kv` under an unknown
+flag both fail here (4 failures), with `serve/models.py` unchanged afterwards.
+What is *not* covered: `serve/server.py`'s ling hunks. They are the same three lines of plumbing the review listed
+(`REPORT_LINES`, `NO_LIVE_TURBO`, `--ctx`/`--layer-split` at the two start sites, `INFO spec=`), and this branch's
+serve tests exercise no ling path in the server; the Models-page half - the part U84a deferred a test for - is the
+one that now has one. Adding server-level ling starts would mean new fixtures rather than restoring a deferred test,
+which is a different piece of work.
 
-## Answer-affecting note for the KL cards (addition to round 2's list, from the merge itself)
+## 5. Nit 1 (`trained_context_of` passed the file to a directory glob) - fixed (`7a348bf9c`)
 
-- The merged `prefill_fit_pool(per, lend_keep)` path can pick a **deeper lend (smaller main keep)**
-  than dev's P125w or upstream's #1254 alone on cards where the shallow keep strands the chunk:
-  which chunk and prestage ring a prompt runs with can differ from either parent on such a card -
-  answers should not change (chunking is exact), this is a speed shape, same family as #1254's
-  entry already on the KL list.
+`serve/models.py` passes `gp.parent` in both cases, as the GLM arm above it does; a shard set has its
+`-00001-of-NNNNN` there anyway. Before: `trained_context("<file>")` is None (`serve/models.py:280` globs a
+directory), so every ling config's slider showed `CONTEXT_FALLBACK_MAX` by coincidence and no `trained` top;
+`scratch/r2-gguf-probe.py` shows the two sides (dir -> 262144, file -> None). Covered by the parity class's
+trained-context test.
 
-## Round 1 review (REVIEW-RESULT 11-29 16:56) -> changes (section written by the manager from the round's commits;
-## the coder finished the work but did not rewrite this file)
-1. Plan not implemented at HEAD -> f9b953f24 (step 2b-1: CMake saguaro-ling target), 88708b366 (step 2b-2: saguaro.py
-   Ling wiring), 8f4fa5b3a (step 2c: Models page + server understand a saguaro-ling config).
-2. `--model ling*` set up MiniMax -> 88708b366 (the LING_* constants and the setup branch; tools.test_setup_ling re-taken
-   from upstream and adapted).
-3. CI tools step (test_setup_ids) -> 88708b366 (the ids line up with the quant table).
-4. The hard merge conflict never compiled -> the last commit: saguaro-ling's five targets are EXCLUDE_FROM_ALL, because
-   upstream's src/ling does not compile against our src/ds4 (ds4_iq::mma_run era, the iq_cpu_q4x_* lane declared only in
-   src/hy4/ds4, ds4_iq.cuh missing from the include path). The default build and every other engine are unaffected; the
-   Ling engine port is follow-up work (1.2.6 L1-L3). The reviewer should confirm that is acceptable for this task.
-5 / 7. Report fact + anchors -> REPORT-u84b-ling.md corrections (same commit).
-6. serve.test_server's unittest.main() in the middle of the file -> 0953fc94e.
-Decision 2 (MAYA_LING_WINDOWS -> SAGUARO_LING_WINDOWS) -> b976d3eaa.
-Tests the coder ran (its last message): tools.test_maya_quants (32), tools.test_setup_ling, tools.test_maya_refresh_targets,
-the docs test.
+## 6. Nit 2 (the record's test counts) - fixed (`b433bd0e6`)
+
+`tools.test_maya_quants` runs 26 (1 env skip), not the 32 the round-1 record's module list said. The counts now in
+`FIX-REPORT-u84b.md` and `REPORT-u84b-ling.md` step 3 are the ones this HEAD prints: 26 / 33 / 3 / 197 / 7 / 12.
+
+## 7. Nit 3 (`catalog()` re-imported `saguaro` inside the per-row loop) - fixed (`62e2a305b`)
+
+Read once for the loop, and only when the table has a ling row at all, matching the file's other three lazy
+imports. Checked both ways: no ling ids today; with `LING_PORT_PENDING` patched empty the three sizes come back at
+their `download.json` sizes (36.9 / 46.0 / 59.2).
+
+## Observations - no code change, noted where they belong
+
+- `--setup --dry-run`: no such flag; recorded in step 3 rather than invented.
+- The HIP syntax check stays owed (no ROCm on this box) and step 3 now says it is doubly owed; whoever lands the
+  port runs CUDA sm_75 and `gfx1100` / `gfx1201` together.
+- `serve/web/lib.js`'s `NAME_WORDS` without "ling" is upstream v1.1.84's behavior too - cosmetic, left alone.
+- `saguaro.py`'s `FAMILIES` order (`ling` between `hy4` and `ik2`) vs `tools/maya_quants.py:19` (ling last): nothing
+  pairs the two lists, as the review verified; left as the picker's order.
+
+## Verification (one module at a time, as the plan names them)
+
+- `python -m unittest serve.test_server` - Ran 197, OK.
+- `python -m unittest tools.test_maya_quants` - Ran 26, OK (1 env skip).
+- `python -m unittest tools.test_setup_ling` - Ran 33, OK (1 Windows-only skip).
+- `python -m unittest tools.test_maya_refresh_targets` - Ran 3, OK.
+- `python -m unittest tools.test_docs_new_engines` - Ran 7, OK.
+- `python -m unittest tools.test_ling_fit` - Ran 12, OK (planner + the restored `serve/models.py` parity).
+- `python tools/saguaro/extract_qfn_engine.py` reproduces `serve/qfn_engine.py` byte-identical; the tree stayed
+  clean afterwards (it was not hand-edited).
+- CMake: re-configuring `scratch/u84b-review-cfg` over the edited `CMakeLists.txt` - rc=0, default plan still free of
+  ling; `ninja -k 0 saguaro-ling` - 12 of 14 objects, the two port failures as recorded.
