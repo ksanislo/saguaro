@@ -1470,9 +1470,10 @@ class TheReadKeepDriver(Env):
     def test_the_three_engines_print_the_word_the_driver_reads(self):
         # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
         # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line only, where its keep
-        # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP: ik2_main.cu:10923) - its --parallel READY
-        # says no word, since that loop slot_resets a stopped reader (:10516-10525).  saguaro-hy4's line says
-        # `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does (hy4_main.cpp's Lines reader)
+        # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) - G9 gives that engine PAUSE, so both its
+        # lines say `pause` as GLM's does; the --parallel one says no keepread, since a plain STOP there still
+        # slot_resets a stopped reader (the read's keep there arms on PAUSE alone, the cut the pause word gives it).
+        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does
         mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
         self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
         self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
@@ -1480,8 +1481,8 @@ class TheReadKeepDriver(Env):
         self.assertIn('"READY %lld stop pause keepread\\n"', hy4)    # (hy4_main.cpp:983)
         self.assertIn('l == "PAUSE" || l == "PAUSE keep"', hy4)      # (its Lines reader takes the wire)
         ik2 = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
-        self.assertIn('"READY %d stop multi=%d\\n"', ik2)            # (ik2_main.cu:10186: no word, no keep there)
-        self.assertIn('"READY %d stop%s\\n"', ik2)                   # (:10187: solo, the word behind its keep's gate)
+        self.assertIn('"READY %d stop pause multi=%d\\n"', ik2)      # (no keepread: STOP slot_resets a reader there)
+        self.assertIn('"READY %d stop pause%s\\n"', ik2)             # (solo: keepread rides behind its keep's gate)
         self.assertIn('keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread"', ik2)
 
     def test_the_keepread_word_gives_it_to_any_engine(self):
@@ -1502,6 +1503,26 @@ class TheReadKeepDriver(Env):
             eng.close()
         eng = self.start("some-new-line-engine", "stop keepread")   # a name the driver never heard: the word holds
         try:
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+
+    def test_the_pause_word_gives_the_cut_and_the_keep(self):
+        # G9: saguaro-ik2's READY says `stop pause` (solo, and `stop pause multi=n` with --parallel) as GLM's does -
+        # the driver gives can_pause from the word and can_pause carries the keep (server.py:1522), so the fair
+        # slices and R122 preemptions cut this engine's requests with PAUSE: an answer keeps its conversation at
+        # the token reached, a multi read keeps what it read (ik2_main.cu takes PAUSE / PAUSE keep / PAUSE <rid>)
+        eng = self.start("ik2", "stop pause")
+        try:
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
+            self.assertEqual(eng.multi, 0)
+        finally:
+            eng.close()
+        eng = self.start("ik2", "stop pause multi=4")  # the read preemption there gates on can_pause and multi
+        try:
+            self.assertEqual(eng.multi, 4)
+            self.assertTrue(eng.can_pause)
             self.assertTrue(eng.keeps_stopped_read)
         finally:
             eng.close()

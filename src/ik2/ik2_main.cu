@@ -1795,6 +1795,14 @@ struct Work {
 
 // --serve: SIGUSR1 asks the request running to stop (its client went away) at its next token or prompt chunk
 volatile std::sig_atomic_t g_cancel = 0;
+// PAUSE (serve/server.py's fair slices and R122 preemptions, the wire as GLM's generate.cpp:1248-1321 has it): a
+// STOP that keeps its state.  Set with g_cancel by the stdin thread when the line said PAUSE / PAUSE keep (solo)
+// or taken per rid by the --parallel loop; read after the request's loop ends to tell a pause from a plain STOP:
+// a paused answer stands at the token it reached (hist holds it, the next request feeds only its last token), a
+// paused prompt read stands at the chunk its passes finished (the rows written are kept behind a snapshot, the
+// request that resumes the prompt reads only the rest).  `keep` (a request's first slice): the prompt's own state
+// is already held by the snapshot its read took at the prompt's end - the word is accepted, the cut is the same.
+volatile std::sig_atomic_t g_pause = 0, g_pause_keep = 0;
 bool g_apu = false;   // (AMD: an APU whose memory is the RAM - Strix / Gorgon Halo; set at the plan, AMD only)
 // SAGUARO_IK2_VRAM_GB on an AMD APU (tests): its memory is the RAM, so a ballast would take the RAM the offload path
 // pins - instead every free figure the engine reads is capped: the emulated card less what the engine took since the start
@@ -11094,14 +11102,21 @@ int main(int argc, char** argv) {
                             //  K / V give-backs, the tier's tails, everything - the free-VRAM proof in numbers)
             use_dev(0);
             CU(cudaSetDevice(0));   // (GPU 1 was made current above without use_dev: g_cur still says 0)
-            // (parity audit, shared/server gap: READY says its own `keepread` where the keep is real. SOLO keeps a
-            //  STOPped read at the chunk boundary its passes had run to (read_pos: the cancelled branch below, P125l),
-            //  which needs the conversation keeping (keep_n > 0 - not with SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4)
-            //  and, with a drafter, SAGUARO_IK2_DRAFT_SNAP; --parallel slot_resets a stopped reader ("nothing of its
-            //  prompt is kept", the act loop below), so its line says no word.  serve/server.py reads the word; its
-            //  engine_kind=ik2 + solo rule is only the fallback for a binary predating the word.)
-            if (g_par > 1) std::printf("READY %d stop multi=%d\n", ctx_s, g_par);
-            else std::printf("READY %d stop%s\n", g_kv_run,
+            // (the words are what serve/server.py reads, and each says only what this line's engine does:
+            //  `pause` (G9, GLM's word, generate.cpp:5007-5008) - the server's fair slices and priority
+            //  preemptions cut a request with PAUSE instead of STOP where the engine keeps the state: an answer
+            //  at the token it wrote (both paths, always), a prompt read at the chunk it reached.
+            //  `keepread` (P125l, the parity audit's shared/server gap) - a read that a STOP *or* a PAUSE ends
+            //  keeps what it read at read_pos (the cancelled branch below, ONE mechanism for both words), which
+            //  needs the conversation keeping (keep_n > 0 - not with SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4)
+            //  and, with a drafter, SAGUARO_IK2_DRAFT_SNAP.  SOLO says both words where both are real; its
+            //  engine_kind=ik2 + solo rule in server.py is only the fallback for a binary predating the words.
+            //  MULTI (G9's PAUSE <rid>, take() below): a PAUSE keeps a WRITER's conversation live at the token
+            //  reached and a READER's read at its last finished pass - a plain STOP still slot_resets a stopped
+            //  reader ("nothing of its prompt is kept", the act loop), so the multi line says `pause` and no
+            //  keepread: the server cuts a multi read by the pause word (can_pause + multi), never by keepread.)
+            if (g_par > 1) std::printf("READY %d stop pause multi=%d\n", ctx_s, g_par);
+            else std::printf("READY %d stop pause%s\n", g_kv_run,
                              (keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread" : "");
         } else {
             std::printf("@READY ctx %d\n", g_kv_run);
@@ -11119,6 +11134,23 @@ int main(int argc, char** argv) {
             while (std::getline(std::cin, l)) {
                 if ((l == "STOP" || l.rfind("STOP ", 0) == 0) && g_par == 1) {   // (--parallel: the loop's, by rid)
                     if (busy) g_cancel = 1;
+                    continue;
+                }
+                // PAUSE (the fair slices, GLM's wire): a STOP whose state stands with what the request reached.
+                // SOLO the cut itself is P125l's stop's - the cancelled read's keep below takes its shape for
+                // both words under the keep's conditions, an answer already ends live at the token it wrote -
+                // so g_pause only tells the two apart in the log from there on.  "PAUSE keep" (a request's
+                // first slice): GLM sets its prompt's state aside for the chat's next turn, whose history drops
+                // the written answer; this engine's read already left that state in a snapshot at the prompt's
+                // end, so the cut and the kept state are the plain pause's.  --parallel is where the words
+                // differ: a paused reader keeps its read where the STOP there slot_resets it.  PAUSE carries a
+                // rid and goes to the loop's take(), as its STOP <rid> lines do.
+                if (g_par == 1 && (l == "PAUSE" || l == "PAUSE keep")) {
+                    if (busy) {
+                        g_pause_keep = (l == "PAUSE keep") ? 1 : 0;
+                        g_pause = 1;
+                        g_cancel = 1;
+                    }
                     continue;
                 }
                 std::lock_guard<std::mutex> lk(in_m);
@@ -11208,6 +11240,7 @@ int main(int argc, char** argv) {
                 int cached = 0, n_out = 0, tok = -1;
                 double t0 = 0, t1 = 0;
                 bool cancel = false;
+                bool pause = false;   // (PAUSE <rid>: the cancel that keeps its state - a reader keeps the rows it read)
             };
             struct SlotH {
                 std::vector<int> hist;
@@ -11357,6 +11390,23 @@ int main(int argc, char** argv) {
                         }
                     return;
                 }
+                if (cmd == "PAUSE") {   // (the fair slices, GLM's wire: "PAUSE <rid> [keep]" ends ONE request and
+                    std::string w, kw;  //  keeps its state: a writer as the STOP does, a reader keeps its read -
+                    if (!(in >> w)) return;   //  GLM needs the rid here too, generate.cpp:1303-1317)
+                    const int rid = std::atoi(w.c_str());
+                    if (rid <= 0) return;   // (no request id there: nothing to pause)
+                    in >> kw;               // ("keep": as solo's - the prompt's own state is already in the snapshot)
+                    for (auto& r : act)
+                        if (r.rid == rid) r.cancel = true, r.pause = true;
+                    for (auto it = waiting.begin(); it != waiting.end();)
+                        if (it->rid == rid) {   // (queued, never admitted: nothing was read of it - end it, as a STOP)
+                            std::printf("DONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", it->rid, it->ids.size());
+                            it = waiting.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    return;
+                }
                 const bool geni = cmd == "GENI";
                 if (cmd != "GEN" && !geni) return;
                 Req r;
@@ -11430,10 +11480,43 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
-                // a reader stopped: nothing of its prompt is kept
+                // a reader stopped: a plain STOP drops its prompt (nothing of it is kept, as ever); a PAUSE
+                // keeps what its passes read (GLM's PAUSE on a read): the slot's state stands at r.p0 - the
+                // passes wrote the rows up to there - so its conversation takes those tokens and a snapshot
+                // holds the state, and the request that resumes this prompt is admitted onto them and reads
+                // only the rest (the same pass a conversation that finished its read gives its next turn).
+                // What each path keeps (G9 x P125l, one mechanism, said in READY's words): SOLO a STOP *or* a
+                // PAUSE that ends a read keeps it at read_pos under the keep's conditions (keep_n > 0, no
+                // drafter without SAGUARO_IK2_DRAFT_SNAP) and says `keepread` when those hold; here in
+                // --parallel the keep's conditions are the slots' own - the mechanism is always on (there is
+                // no SAGUARO_IK2_KEEP=0 for a slot) and drafting is off (a drafter's state is one
+                // conversation's), so the drafter gate never bites and only PAUSE arms the cut; its READY
+                // therefore says `pause` and no `keepread` - the server cuts a multi read on can_pause alone
+                // (Service._sliced: can_pause and multi).  A multi answer keeps on either word, as solo's does.
                 for (auto it = act.begin(); it != act.end();) {
                     if (it->phase == 1 && it->cancel) {
-                        slot_reset(it->slot);
+                        if (it->pause && it->p0 > 0) {
+                            SlotH& S = sh[it->slot];
+                            S.hist.assign(it->ids.begin(), it->ids.begin() + it->p0);
+                            S.sig = it->sig;
+                            if (S.sig.size() > it->p0) S.sig.resize(it->p0);
+                            S.last.clear();   // (a prompt not fully read: no logits to answer the same tokens again)
+                            bind_slot(M, it->slot);
+                            Snap& sn = snaps[snap_next];
+                            snap_next = (snap_next + 1) % (int) snaps.size();
+                            sn.pos = (int) it->p0, sn.slot = it->slot;
+                            sn.last.clear();
+                            snap_copy(sn, true);
+                            std::fprintf(stderr, "ik2: paused rid %d in the read at %zu of %zu prompt tokens: the "
+                                         "rows it wrote are kept there, the rest reads when the request comes back\n",
+                                         it->rid, it->p0, it->ids.size());
+                        } else {
+                            slot_reset(it->slot);   // (STOP, or a PAUSE before its first pass: nothing to keep)
+                            if (it->pause)
+                                std::fprintf(stderr, "ik2: paused rid %d in the read at %zu of %zu prompt tokens: "
+                                             "nothing was read, the slot holds nothing of it\n",
+                                             it->rid, it->p0, it->ids.size());
+                        }
                         done_line(*it, "cancel");
                         it = act.erase(it);
                     } else {
@@ -11637,6 +11720,8 @@ int main(int argc, char** argv) {
             if (seed >= 0) rng.seed((uint64_t) seed);
             const uint64_t req_salt = rng();   // (the request's noise for its windows' tokens: its seed's, or a new one)
             g_cancel = 0;
+            g_pause = 0;
+            g_pause_keep = 0;   // (a PAUSE for the request before this one is nobody's anymore)
             if (keep_n > 0) {
                 // which conversation the request continues: the one in the cache or a kept one - the one it can go on
                 // from furthest (its shared start, back to a snapshot unless it is all of the conversation)
@@ -11807,8 +11892,12 @@ int main(int argc, char** argv) {
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
             bool cancelled = false;
-            int read_pos = 0;   // (P125l: where a stopped read ended - the chunk boundary its passes had run to,
-            //  caught at the two g_cancel checks below; the stop keeps the conversation exactly there)
+            int read_pos = 0;   // (ONE read_pos for both words, P125l's type and meaning: where a read a STOP or a
+            //  PAUSE ended stands - the chunk boundary its passes had run to, caught at the two g_cancel checks
+            //  below (p0 there is exactly the end of the last pass run), 0 = nothing of this prompt was read.
+            //  int because that is what snaps[].pos is and the keep's snapshot test compares against it; G9's
+            //  size_t from L, updated after every pass, held the same number at the decision point - it just had
+            //  more writers for it, and an L-relative one that could not say "nothing read" when L > 0)
             // (with the drafter only under SAGUARO_IK2_DRAFT_SNAP=1: after a restore its windowed layers' rings may
             //  hold rows of the dropped continuation - the drafts' context only, never an answer's; the gate arms
             //  the p_ms snapshot below and - P125l review nit - the stopped read's keep snapshot alike)
@@ -11887,16 +11976,25 @@ int main(int argc, char** argv) {
                     s0 = s1;
                 }
             }
-            if (cancelled) {   // (back to the latest snapshot the request kept, else nothing is kept)
-                // P125l: with conversation keeping the stopped read KEEPS what it read: the conversation stays at
-                // read_pos - every pass up to it ran, none half-run, their rows are still the cache's (nothing has
-                // run between the STOP and here) - and takes a snapshot there, the same save park_active takes at
-                // a conversation's end (the conv states and the sliding visits' windows; the full visits' rows
-                // need none, they rewrite cleanly). The request coming back for the rest matches its end exactly
-                // and its PP/DONE report cached = read_pos as the reused figure; a DIFFERENT conversation parks it
-                // whole (the r_best == 0 leg and, on this read_kept shape, the leg above) instead of reading over
-                // its rows. Without keeping (SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4: keep_n 0; or a drafter
-                // without SAGUARO_IK2_DRAFT_SNAP) the old shape below stands.
+            if (cancelled) {   // (a STOP or a PAUSE ended the read: with the keep on it KEEPS what it read,
+                               //  else back to the latest snapshot the request kept, else nothing is kept)
+                // P125l's keep and G9's PAUSE as ONE mechanism: a STOP or a PAUSE that ends this read keeps it
+                // at read_pos under the SAME conditions - conversation keeping on (keep_n > 0: not with
+                // SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4) and, with a drafter, SAGUARO_IK2_DRAFT_SNAP (its
+                // windowed rings may hold rows of the dropped continuation).  The read's passes leave the device
+                // state exactly at read_pos - every pass up to it ran, none half-run, their rows are still the
+                // cache's (nothing has run between the cancel and here) - so hist up to there and ONE snapshot
+                // there, the same save park_active takes at a conversation's end (the conv states and the
+                // sliding visits' windows; the full visits' rows need none, they rewrite cleanly), reusing the
+                // segment's own snapshot where one already stands at read_pos, is the whole keep (GLM's PAUSE,
+                // whose snapshot moves to the last chunk fed, generate.cpp:2328-2361).  The request coming back
+                // for the rest matches its end exactly and its PP/DONE report cached = read_pos as the reused
+                // figure; a DIFFERENT conversation parks it whole (the r_best == 0 leg and, on this read_kept
+                // shape, the leg above) instead of reading over its rows.  Where the keep is OFF (keep_n 0, or a
+                // drafter without SAGUARO_IK2_DRAFT_SNAP) or nothing was read, both words take the old rewind
+                // below alike - G9's PAUSE shares P125l's stop's conditions AND its fallback shape.  `paused`
+                // only tells the log which word was said.
+                const bool paused = g_pause != 0;   // (looked at before DONE: after it, the flag is nobody's)
                 if (keep_n > 0 && read_pos > 0 && (!drafter || draft_snap)) {   // (with a drafter and no
                     //  SAGUARO_IK2_DRAFT_SNAP the keep's snapshot would carry the same dropped-continuation risk
                     //  the p_ms gate above documents: the old rollback shape below stands instead - REPORT's
@@ -11905,7 +12003,7 @@ int main(int argc, char** argv) {
                     //  different-conversation leg above parks instead of rolling back over)
                     hist.assign(ids.begin(), ids.begin() + read_pos);
                     hist_sig.assign(sig.begin(), sig.begin() + read_pos);
-                    last.clear();
+                    last.clear();   // (a prompt not fully read: no logits to answer the same tokens again)
                     bool have = false;   // (a stop exactly at a segment's snapshot: that one is it)
                     for (const auto& sn : snaps) have = have || sn.pos == read_pos;
                     if (!have) {
@@ -11915,8 +12013,17 @@ int main(int argc, char** argv) {
                         sn.last.clear();
                         snap_copy(sn, true);
                     }
-                } else {   // (no keeping: the shape before - back to the latest snapshot at or below the prompt)
+                    if (paused && serve_maya)
+                        std::fprintf(stderr, "ik2: paused in the read at %d of %zu prompt tokens: the rows it "
+                                     "wrote are kept there, the rest reads when the request comes back%s\n",
+                                     read_pos, ids.size(), g_pause_keep ? " (keep)" : "");
+                } else {   // (no keeping - the keep is off, the drafter's gate, or nothing read: the shape before
+                           //  this change, for a PAUSE exactly as for a STOP)
                     read_kept = false;
+                    if (paused && serve_maya)
+                        std::fprintf(stderr, "ik2: paused in the read at %d of %zu prompt tokens: nothing is kept "
+                                     "there (the keep is off, or nothing was read); the cache rewinds\n",
+                                     read_pos, ids.size());
                     int best = -1;
                     for (int i = 0; i < n_snaps; ++i)
                         if (snaps[i].pos >= 0 && snaps[i].pos <= (int) ids.size() &&
@@ -11938,7 +12045,9 @@ int main(int argc, char** argv) {
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
                 std::fflush(stdout);
                 // (a4: the read ended back at a snapshot it kept, or at nothing - the chunks above where the
-                //  state stands (the rewind above, or the reset) are dead rows: given back, not held idle)
+                //  state stands (the rewind above, or the reset) are dead rows: given back, not held idle.  A
+                //  read kept at read_pos - by a STOP or by a PAUSE, the same keep - stands where kv_live()
+                //  covers it, so its rows' chunks stay committed.)
                 kv_give_back(kv_live(), serve_maya);
                 busy = false;
                 g_wd_busy = false;
@@ -12156,6 +12265,16 @@ int main(int argc, char** argv) {
             else
                 std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, now() - t1);
             std::fflush(stdout);
+            // PAUSE mid-answer (the fair slices, GLM's "glm slots: paused at N tokens ... the state is kept
+            // there", generate.cpp:2354): the decode stopped at the top of its step, so hist ends at the last
+            // token fed and the conversation stands live with what the request wrote - a request that comes back
+            // with prompt + these tokens feeds only its last one.  The tokens a speculative window wrote after
+            // the pause arrived are in hist and were all fed by the window, so the state matches hist exactly.
+            if (serve_maya && g_pause && std::strcmp(reason, "cancelled") == 0)
+                std::fprintf(stderr, "ik2: paused at %d tokens (%d written): the conversation is kept there%s\n",
+                             (int) hist.size(), n_out,
+                             g_pause_keep ? " (keep: the prompt's own state stands at the prompt's end, in its snapshot)"
+                                          : "");
             // (a4: the request is over.  What it committed above the conversation it settled into - first of all
             //  the max_tokens slack of an ask that answered early - is dead rows until the next request, and a
             //  next request that continues from here needs it again and re-commits it (kv_grow).  With it: the
