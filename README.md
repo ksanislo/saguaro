@@ -23,8 +23,8 @@
 | **Fits the machine you have** | **Elastic memory** |
 | :-- | :-- |
 | The setup measures your GPUs, RAM and SSD and picks the model, quant and layout. NVIDIA and AMD are equals, with kernels tuned for each. | Experts live in VRAM, then RAM, then NVMe, and move as you chat. Context you don't use costs nothing - up to 1M tokens. |
-| **Serves many at once** | **One server for everything** |
-| Several conversations decode together, each with its own priority (your chat goes first, background agents yield), and every one is saved and resumed where it left off. | Web chat, a live Monitor, `saguaro top` in the terminal, and OpenAI- and Anthropic-compatible APIs with tool calls. |
+| **Serves many at once** | **One server, many users** |
+| Built for multi-user serving: several conversations decode together, each with its own priority (your chat goes first, background agents yield), and every one is saved and resumed where it left off. One model, a whole team or a fleet of agents, as many at once as your memory holds. | Web chat, a live Monitor in the browser and the terminal, and OpenAI- and Anthropic-compatible APIs with tool calls, serving many clients at once with fair scheduling and per-request priority. |
 
 ## Quick start
 
