@@ -3687,9 +3687,12 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // a one-token window has advanced the state itself (record_window): no commit graph
     } else {
         // P125z2: the commit graph bakes the host bases it writes the kept rows through - if a give-back moved
-        // them since the capture, take the graph again at the current bases before launching it. The check, the
-        // recapture and the launch all run inside the pools' reader gates (FIX-FIRST 3), so a give-back cannot
-        // move a base between the recapture and the launch: while we hold the readers the epoch cannot move.
+        // them since the capture, take the graph again at the current bases before launching it. Review #11
+        // F2: the re-capture runs OUTSIDE the pools' reader gates (drop_host_graphs and the recapture
+        // synchronise, and a give-back waiting on the exclusive bit holds g_host_mu - it must never wait on
+        // a sync); the epoch check and the launch run INSIDE them (FIX-FIRST 3: enter -> check -> launch),
+        // retried when a give-back lands between the recapture and the gate entry, so the replay still
+        // cannot reach a base the recapture did not see.
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // SAGUARO_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
         // next commit, when the pair has long completed); printed every 300 commits
@@ -3711,16 +3714,20 @@ bool Verifier::commit(int n_keep, std::string& err) {
                              (long long) ct.n);
         }
         cudaError_t le = cudaSuccess;
-        {
-            const HostGateSet gates = host_gates_solo();   // (P125z2: the commit enqueue is inside the pools' gates)
-            HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: check + recapture + launch under the same hold
-            if (host_epoch_stale()) {
+        for (int attempt = 0;; ++attempt) {
+            if (host_epoch_stale()) {   // (outside the gates: this path synchronises and re-captures)
                 drop_host_graphs();
                 if (!capture_commit(err)) return false;
                 if (commit_exec_[lv()] == nullptr) { err = "verify: the commit graph could not be recaptured"; return false; }
             }
-            if (ct.on) cudaEventRecord(ct.b, cs_);
-            le = cudaGraphLaunch(commit_exec_[lv()], cs_);
+            const HostGateSet gates = host_gates_solo();   // (P125z2: the commit enqueue is inside the pools' gates)
+            HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: check + launch under one hold
+            if (!host_epoch_stale()) {
+                if (ct.on) cudaEventRecord(ct.b, cs_);
+                le = cudaGraphLaunch(commit_exec_[lv()], cs_);
+                break;
+            }
+            if (attempt >= 2) { err = "verify: commit found the host copies re-registered since capture"; return false; }
         }
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
@@ -4408,16 +4415,25 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        // P125z2: the batch commit graph writes through the captured host bases: re-capture it if the pools
-        // moved since, and enqueue it inside the rows' slots' pool gates. The check, the recapture and the
-        // launch share one hold (FIX-FIRST 3), so a base cannot move between the recapture and the launch.
-        const HostGateSet gates = host_gates_rows(last_rows_, S);
-        HostGateSet::Guard gate_guard(gates);
-        if (host_epoch_stale()) {
-            drop_host_graphs();
-            if (!capture_commit_batch(last_rows_, S, row_base_, err)) return false;
+        // P125z2 review #11 F2: as in commit()/run() - the re-capture (drop + capture, both of which
+        // synchronise) runs OUTSIDE the rows' slots' pool gates; the epoch check and the launch run INSIDE
+        // them (enter -> check -> launch, retried when a give-back lands between the recapture and the gate
+        // entry). This site's own cudaStreamSynchronize below - inside the hold even on the ordinary path -
+        // is outside it now too.
+        cudaError_t le = cudaSuccess;
+        for (int attempt = 0;; ++attempt) {
+            if (host_epoch_stale()) {
+                drop_host_graphs();
+                if (!capture_commit_batch(last_rows_, S, row_base_, err)) return false;
+            }
+            const HostGateSet gates = host_gates_rows(last_rows_, S);
+            HostGateSet::Guard gate_guard(gates);
+            if (!host_epoch_stale()) {
+                le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+                break;
+            }
+            if (attempt >= 2) { err = "verify: the batch commit found the host copies re-registered since capture"; return false; }
         }
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
@@ -4612,28 +4628,33 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
         for (int j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) w.pos[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    // P125z2: the deferred commit graph writes through the captured host bases: re-capture it if the pools
-    // moved since it was saved up (the key still names the row layout), then enqueue inside the gates. The
-    // check, the recapture, the graph lookup and the launch share one hold (FIX-FIRST 3) - a give-back cannot
-    // move a base or clear commit_bm_ between the recapture and the launch (and `ce` is taken AFTER a possible
-    // drop_host_graphs(), which would otherwise invalidate it).
+    // P125z2 review #11 F2: the deferred commit graph writes through the captured host bases: re-capture it
+    // if the pools moved since it was saved up (the key still names the row layout) - OUTSIDE the gates,
+    // because the drop and the recapture synchronise. The epoch check, the graph lookup and the launch run
+    // INSIDE them (a give-back cannot move a base between the check and the launch), retried when a
+    // give-back lands between the recapture and the gate entry; `ce` is still taken after a possible
+    // drop_host_graphs(), which would otherwise invalidate it.
     cudaEvent_t& ev = dcommit_ev_[hbase];
     if (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
         ev = nullptr;
         err = "verify: event creation failed";
         return false;
     }
-    cudaError_t le;
-    {
-        const HostGateSet gates = host_gates_rows(w.rows, w.S);
-        HostGateSet::Guard gate_guard(gates);
+    cudaError_t le = cudaSuccess;
+    for (int attempt = 0;; ++attempt) {
         if (host_epoch_stale()) {
             drop_host_graphs();
             if (!capture_commit_batch(w.rows, w.S, hbase, err)) return false;
         }
-        const auto ce = commit_bm_.find(w.key);
-        if (ce == commit_bm_.end() || ce->second == nullptr) { err = "verify: a deferred window lost its commit graph"; return false; }
-        le = cudaGraphLaunch(ce->second, cs_);
+        const HostGateSet gates = host_gates_rows(w.rows, w.S);
+        HostGateSet::Guard gate_guard(gates);
+        if (!host_epoch_stale()) {
+            const auto ce = commit_bm_.find(w.key);
+            if (ce == commit_bm_.end() || ce->second == nullptr) { err = "verify: a deferred window lost its commit graph"; return false; }
+            le = cudaGraphLaunch(ce->second, cs_);
+            break;
+        }
+        if (attempt >= 2) { err = "verify: the deferred batch commit found the host copies re-registered since capture"; return false; }
     }
     if (le == cudaSuccess) le = cudaEventRecord(ev, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(le); return false; }
@@ -5236,14 +5257,13 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    // P125z2: as in commit(): the pipelined commit graph writes through the captured host bases. The check, the
-    // recapture and the launch run inside the pools' reader gates (FIX-FIRST 3): while the readers are held the
-    // epoch cannot move, so a base cannot be given back between the recapture and the launch.
+    // P125z2 review #11 F2: as in commit() - the re-capture (drop + capture, both of which synchronise) runs
+    // OUTSIDE the pools' reader gates, so a give-back never waits on a sync while it holds g_host_mu; the
+    // epoch check and the launch run INSIDE them (FIX-FIRST 3: enter -> check -> launch), retried when a
+    // give-back lands between the recapture and the gate entry.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     cudaError_t le = cudaSuccess;
-    {
-        const HostGateSet gates = host_gates_solo();   // (P125z2: the enqueue is inside the pools' gates)
-        HostGateSet::Guard gate_guard(gates);
+    for (int attempt = 0;; ++attempt) {
         if (host_epoch_stale()) {
             drop_host_graphs();
             if (!capture_commit(err) || commit_exec_[lv()] == nullptr) {
@@ -5251,7 +5271,10 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
                 return false;
             }
         }
-        le = cudaGraphLaunch(commit_exec_[lv()], cs_);
+        const HostGateSet gates = host_gates_solo();   // (P125z2: the enqueue is inside the pools' gates)
+        HostGateSet::Guard gate_guard(gates);
+        if (!host_epoch_stale()) { le = cudaGraphLaunch(commit_exec_[lv()], cs_); break; }
+        if (attempt >= 2) { err = "verify: the pipelined commit found the host copies re-registered since capture"; return false; }
     }
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
