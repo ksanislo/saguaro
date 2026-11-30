@@ -437,13 +437,15 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     }
 }
 
-// P125z2: the fold over the session's streamed states' elastic-pool epochs (0: no elastic copy).
+// P125z2: the fold over the session's streamed states' elastic-pool epochs. Review #11 nit 7: the fold
+// streams the states one step at a time (qsa_host_epoch_fold_step, the array fold's own formula in ordinal
+// order) - the fixed 256-entry buffer silently dropped every state past 256 from the fold.
 uint64_t session_host_epoch(const SessionState& s) {
-    const QsaState* sts[256];
-    int n = 0;
+    uint64_t f = 1;
     if (s.qsa_states != nullptr)
-        for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc && n < 256; ++i) sts[n++] = &s.qsa_states[i];
-    return qsa_host_epoch_fold(sts, n);
+        for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc; ++i)
+            f = strata::core::qsa_host_epoch_fold_step(&s.qsa_states[i], f);
+    return f;
 }
 
 // P125z2 FIX-FIRST 3: the stale-epoch check only closes the replay race when it runs INSIDE the pools' reader
@@ -457,31 +459,36 @@ uint64_t session_host_epoch(const SessionState& s) {
 // nests another guarded enqueue is safe. With the feature OFF every host_gate is null: zero gates entered, the
 // fold is the constant, and every check below is inert exactly as before.
 class SessionHostReadGuards {
-    const QsaState* sts_[256];
-    int n_ = 0;
-    bool entered_[256] = {false};
+    // Review #11 nit 7: no cap. The fixed sts_[256]/entered_[256] silently left every state past 256 out of
+    // the fold AND out of the gate set - the same silent mistake HostGateSet's vector replaced in round #10,
+    // one array away. The vectors match HostGateSet's shape (the vector was that fix's accepted cost; the
+    // gate list itself is uncapped since FIX-FIRST 4, so a 96-gate hold stays re-entrant).
+    std::vector<const QsaState*> fold_;     // every streamed state with an elastic gate (the fold's inputs)
+    std::vector<const QsaState*> entered_;  // one per DISTINCT pool gate (states can share a pool), enter order
 
 public:
     uint64_t epoch = 0;
     explicit SessionHostReadGuards(const SessionState& s) {
         if (s.qsa_states != nullptr)
-            for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc && n_ < 256; ++i)
-                if (s.qsa_states[i].host_gate != nullptr) sts_[n_++] = &s.qsa_states[i];
-        for (int i = 0; i < n_; ++i) {   // one enter per DISTINCT pool gate (states can share a pool)
+            for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc; ++i)
+                if (s.qsa_states[i].host_gate != nullptr) fold_.push_back(&s.qsa_states[i]);
+        for (const QsaState* st : fold_) {   // one enter per DISTINCT pool gate
             bool dup = false;
-            for (int j = 0; j < i; ++j)
-                if (sts_[j]->host_gate == sts_[i]->host_gate) { dup = true; break; }
-            if (!dup) { strata::core::host_gate_enter(*sts_[i]->host_gate); entered_[i] = true; }
+            for (const QsaState* q : entered_)
+                if (q->host_gate == st->host_gate) { dup = true; break; }
+            if (!dup) { strata::core::host_gate_enter(*st->host_gate); entered_.push_back(st); }
         }
-        epoch = session_host_epoch(s);   // the fold as of entry, under the read hold
+        // the fold as of entry, under the read hold (the same steps as session_host_epoch, from the same list)
+        for (const QsaState* st : fold_) epoch = strata::core::qsa_host_epoch_fold_step(st, epoch);
     }
     ~SessionHostReadGuards() { release(); }
     /// Leaves every gate entered (idempotent, so the destructor is a no-op after an explicit release). Used by
     /// the loops that enqueue across several launches and then synchronise once: they release right before that
     /// final sync so no guard is held across it.
     void release() {
-        for (int i = n_ - 1; i >= 0; --i)
-            if (entered_[i]) { strata::core::host_gate_leave(*sts_[i]->host_gate); entered_[i] = false; }
+        for (size_t i = entered_.size(); i-- > 0; )
+            strata::core::host_gate_leave(*entered_[i]->host_gate);
+        entered_.clear();
     }
     SessionHostReadGuards(const SessionHostReadGuards&) = delete;
     SessionHostReadGuards& operator=(const SessionHostReadGuards&) = delete;

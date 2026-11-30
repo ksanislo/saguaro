@@ -477,15 +477,21 @@ inline int64_t qsa_host_backed_now_cells(const QsaState& st) {
                ? INT64_MAX
                : st.host_gate->backed.load(std::memory_order_relaxed);
 }
+/// One state's step of the epoch fold (its contribution, or `f` unchanged when the state has no elastic
+/// pool). Exposed so a fold can STREAM its states in ordinal order with no array and no cap - review #11
+/// nit 7: session.cpp's fixed 256-entry arrays silently dropped every state past 256 from the fold AND
+/// from the gate set, the same silent-truncation class round #10's finding 8 removed in HostGateSet.
+inline uint64_t qsa_host_epoch_fold_step(const QsaState* st, uint64_t f) {
+    if (st == nullptr || st->host_gate == nullptr) return f;
+    return f * 1099511628211ull ^
+           (st->host_gate->epoch.load(std::memory_order_acquire) + 0x9e3779b97f4a7c15ull);
+}
 /// A fold of these states' pool epochs: a site that captures graphs bakes the states' host bases in records it,
 /// and compares before a replay - a bump means a base was unregistered or moved, and the graphs are captured
 /// again rather than replayed onto a dead mapping (host_graph_stale / host_epoch_ensure).
 inline uint64_t qsa_host_epoch_fold(const QsaState* const* states, int n) {
     uint64_t f = 1;
-    for (int i = 0; i < n; ++i)
-        if (states[i] != nullptr && states[i]->host_gate != nullptr)
-            f = f * 1099511628211ull ^
-                (states[i]->host_gate->epoch.load(std::memory_order_acquire) + 0x9e3779b97f4a7c15ull);
+    for (int i = 0; i < n; ++i) f = qsa_host_epoch_fold_step(states[i], f);
     return f;
 }
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
