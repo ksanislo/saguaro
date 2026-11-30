@@ -577,42 +577,10 @@ function ik2Fields(m, d, ch, gpus) {
   ];
 }
 
-// Ling-3.2-air's (maya-ling: it stops at a flag it does not know, so only its own are offered - the server's LING_KEYS;
-// text only for now, one answer at a time).  Its cache's VRAM a context token: the 7 attention layers' rows by its format
-// (m.ling_kv_bytes, tools/ling_fit.py's figures); m.ling_fit: the planner's split for the config's GPUs at each context.
-// Drafting: On (--drafting on; a setup's --drafting auto - measured once on this PC, the faster kept - shows as On and
-// stays auto until one is picked) or Off (--drafting off): the server's ling_draft_of
-export function lingFitNote(fit) {
-  if (!fit) return null;
-  if (fit.fits_trunk === false) return "At this size the model's layers and their cache do not fit on these GPUs: a smaller context, the 8-bit cache or another GPU.";
-  if (fit.resident === false) return `At this size about ${fmt(fit.vram_pct, 0)}% of the experts fit in VRAM; the others are taken from RAM${fit.ssd_gib > 0 ? " and the SSD" : ""} - slower answers.`;
-  return null;
-}
-export const lingDraftOptions = () => [{id: "on", label: "On"}, {id: "none", label: "Off"}];
-function lingFields(m, d, s, ch, gpus) {
-  const kvb = (m.ling_kv_bytes || {})[d.kv] || 8064;
-  const fit = same(d.gpus, s.gpus) ? ((m.ling_fit || {})[d.kv] || {})[String(d.context)] : null;   // (worked out for the config's GPUs)
-  return [
-    {label: "Model", rows: [
-      contextRow(m, d, ch, {vram: kvb}, ["kv"], lingFitNote(fit)),
-      html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "on" ? "on" : "off")} changed=${ch("draft")}
-        hint="The model's own draft block (MTP) and the prompt lookup propose tokens, and the model checks every one: the same answers, on or off. A new setup's drafting (auto: measured once on this PC, the faster kept) shows as On. A model file without the draft block runs without it.">
-        <${Seg} label="Drafting" value=${d.draft} options=${lingDraftOptions()} onChange=${(v) => setDraft({draft: v})}/><//>`]},
-    {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${`F16, the default: ${fmt((m.ling_kv_bytes || {}).f16 || 8064)} bytes a context token. 8-bit: ${fmt((m.ling_kv_bytes || {}).q8 || 4704)} bytes a token, more VRAM left to the experts; the engine has no measured choice between the two yet.`}>
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "8-bit"}]}
-          onChange=${(v) => setDraft({kv: v})}/><//>`]},
-    {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
-        hint="The prompt tokens one pass reads at most, from 64 to 8,192: larger reads long prompts faster and takes more VRAM. Empty: the engine's own, 2,048 or less where the VRAM is short."
-        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The threads that compute the experts VRAM does not hold. Empty: the engine picks (the physical cores less two)."
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
-  ];
-}
+// Ling-3.2-air's field set (its own LING_KEYS, tools/ling_fit.py's figures, its On/Off drafting) is not here:
+// the Ling wiring stays deferred with the 1.2.6 list (REPORT-u85-merge.md), and fieldsOf has no ling
+// dispatch - upstream's lingFields/lingFitNote/lingDraftOptions came in with the merge as dead code and went
+// out with it; 1.2.6 brings the three back beside the dispatch that calls them.
 
 // the command as "--flag value" pairs, one a line; the pairs the saved command does not have are the changes
 function pairs(args) {
