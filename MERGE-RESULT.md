@@ -1,9 +1,7 @@
-# u84a - manager's merge into dev (saguaro/qfn-first 7ff578d52): CONFLICTS - one reconcile round, then MERGE
-
-Review round 4 passed (MERGE). Merging into today's dev conflicts in 3 files (dev moved since this branch's base):
-- src/core/glm_fast_path.cu (1 hunk), src/core/glm_prefill.cu (2 hunks): dev's P125w fixes 29c3da43f + 705801fdd
-  (the 262144 read slower in the engine; the 40 s are in the chunk) against upstream v1.1.79-84's GLM changes.
-- README.md (1 hunk).
-Do: `git merge saguaro/qfn-first` into this branch (NOT a rebase), resolve each hunk keeping BOTH sides' intent (P125w's
-fix must survive; upstream's change must land), sm_75 build of the four engines (as round 3's gate), the GLM unit tests,
-commit, FIX-REPORT.md with each hunk's resolution. Do not touch anything else.
+# u84c - manager's merge onto today's dev: CONFLICTS - one reconcile round, then a mortar Inkling card run
+Review passed (MERGE-WITH-NITS). Dev now carries p125u (Inkling's elastic K / V + give-way) and g9 (Inkling PAUSE), so this
+branch conflicts with dev in serve/test_priority.py (3 hunks) and possibly in src/ik2/ (p125u rewrote kv_take / the VMM pools).
+Do: `git merge saguaro/qfn-first` into this branch (NOT a rebase); keep BOTH sides (upstream's Inkling changes land; p125u's
+VMM units / give-way and g9's PAUSE survive - when an upstream hunk touches the code p125u replaced, port the upstream change
+onto p125u's version and say so); build saguaro-ik2 for CUDA sm_75 in a NEW scratch/ dir + HIP syntax check; run ik2_plan_test
+and serve.test_priority; commit; FIX-REPORT.md with each hunk's resolution. Stay inside your worktree. Nothing else.

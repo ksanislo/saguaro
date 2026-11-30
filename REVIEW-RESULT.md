@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review below).
+
 **MERGE-WITH-NITS**
 
 # Code review - U84c upstream v1.1.79-84 Inkling reconcile (diff bccf5698f..91fe06129, round 6)
