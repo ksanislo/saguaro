@@ -55,9 +55,12 @@ export function PrioCell({c}) {       // (exported: a page-logic test can render
   const toggle = () => { prioOpen = open ? null : c.id; emit(); };
   const pick = (lvl) => {
     prioOpen = null;
-    if (lvl !== p) api(`api/conversations/${c.id}/priority`, {method: "POST", body: {priority: lvl}})
-      .then((j) => {                          // the row shows the new level now (the next tick confirms it:
-        const rows = ((S.metrics || {}).live || {}).conversations || [];   //  same answer, nothing to move)
+    // (round-1 finding 2) the pick ALWAYS posts: the shown letter can be the running turn's OWN level, and
+    // picking that same letter is the pin - the override takes it now, the dot appears, and it sticks when
+    // the turn ends instead of reverting to whatever the next request asks for
+    api(`api/conversations/${c.id}/priority`, {method: "POST", body: {priority: lvl}})
+      .then((j) => {                          // the row shows the server's answer now (the next tick confirms
+        const rows = ((S.metrics || {}).live || {}).conversations || [];   //  it: the same level, and the dot)
         const me = rows.find((y) => y.id === c.id);
         if (me) { me.priority = j.priority; me.priority_set = j.priority_set; }
         emit();

@@ -130,6 +130,11 @@ the two dashboard tests changed. `serve/qfn_engine.py` untouched.
 - **"API key required"** is read as every other endpoint reads it: `401` when the server has a key and the
   request carries none, no gate when no key is configured (a keyless local server keeps working, the
   Monitor sends its Settings key). Pinned in `test_the_endpoint_is_behind_the_api_key`.
+- **The control has no way to clear an override, and a pick of the shown letter posts too** (round-1
+  finding 2's conscious half): the plan gave the endpoint exactly the three names, so un-setting is an API
+  change it did not ask for, and setting a level equal to the requests' own achieves the same run-level
+  with the dot on. The other half was a bug-shaped no-op: the shown letter is the running turn's own level
+  without an override, so tapping it - the pin, "make this level stick" - now POSTs like any other pick.
 - **A live row's `priority` without an override is its running turn's level** (the request's own), not
   `null` - the badge then shows the level the conversation is actually running at, and `priority_set`
   (the dot) is what says it was set here. An idle row with no override is `null` → "–".
