@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager, card batch 13): see CARD-RESULT-batch13.md - the VRAM plan overcommits one 16 GB AMD card.
+
 # G11 code review, round 4 (local agent) - Hy4-Flash on AMD (HIP): the merge and the last nit
 
 MERGE-WITH-NITS
