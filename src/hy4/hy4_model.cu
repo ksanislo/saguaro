@@ -321,7 +321,7 @@ maya::core::Pinner& kv_pinner() {
 // One backed page, registered with KvPinner's own flags, says which world this driver lives in.  Windows never
 // registers host copies (WDDM moves the address), so the probe answers there without the round trip.
 bool probe_registered_host_pointer() {
-#if !defined(__linux__)
+#if defined(_WIN32)   // (GLM's identical probe names Windows, not "not Linux" - src/core/glm_model.cu)
     return false;
 #else
     const uint64_t page = maya::core::granule_detail::kPageSize;
