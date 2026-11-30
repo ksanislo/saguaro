@@ -1312,6 +1312,49 @@ console.log(JSON.stringify({off, log: log.slice(), turbo: {supported: st.S.turbo
         self.assertTrue(got["turbo"]["supported"])                  # (the state is here as soon as it may be asked)
         self.assertFalse(got["turbo"]["unavailable"])
 
+    def test_the_models_page_lists_from_running_and_never_asks_v1_models(self):
+        # W1 (mangonel 11-30): reloading the Models page woke an unloaded model.  The page's SupervisedModels
+        # fetched <root>v1/models - a /v1/* path, which llama-swap routes to a model and starts it for, so the
+        # open-or-reload loaded it and it served only the listing ("came up ready, served no request"); the page's
+        # gate never caught it, because the ask is at the origin root, not under /upstream/.  The list now comes
+        # from llama-swap's own GET <root>running (which loads nothing); opening a model is a click that starts it.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const log = [];
+globalThis.fetch = async (u) => { log.push(String(u));
+  return {ok: true, status: 200, json: async () => ({running:
+    [{model: "glm-5.3-flash", state: "ready"}, {model: "deepseek-v4.1-flash", state: "starting"}]})}; };
+const r = await sv.loadSwapModels();
+console.log(JSON.stringify({log, id: r.id, root: r.root, models: r.models}));""")
+        self.assertEqual(got["log"], ["/running"])                  # (llama-swap's own, loads nothing - no /v1/* ask)
+        self.assertEqual((got["id"], got["root"]), ("glm-5.3-flash", "/"))
+        self.assertEqual([(m["model"], m["state"]) for m in got["models"]],
+                         [("deepseek-v4.1-flash", "starting"), ("glm-5.3-flash", "ready")])
+        # and the page itself never sends a model-routed /v1/* request on the Models view: the only v1/* left in the
+        # page are a chat send and a stream (user actions), and the Models page reads llama-swap's /running instead.
+        for name in ("models.js", "server.js"):
+            src = (ROOT / "serve" / "web" / name).read_text(encoding="utf-8")
+            self.assertNotIn("fetch(`${root}v1/models`", src, name)  # (the W1 warm-up that woke the model is gone)
+            self.assertNotIn("v1/models`", src, name)                # (nothing in the page fetches the model list)
+
+    def test_the_models_page_shows_not_loaded_when_running_refuses(self):
+        # W1: the old ask was a /v1/models that a refusing supervisor answered with an error line ("The model list did
+        # not load (...)"), after loading the model to answer it.  Read from /running, a 404 there means "no gate
+        # here": loadSwapModels returns null (the page then says the model is not loaded and starts when you send a
+        # message) and it sent no model-routed request on the way.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const log = [];
+globalThis.fetch = async (u) => { log.push(String(u)); return {ok: false, status: 404, json: async () => ({})}; };
+const r = await sv.loadSwapModels();
+console.log(JSON.stringify({log, r}));""")
+        self.assertEqual(got["log"], ["/running"])                  # (the loads-nothing probe; never a /v1/* ask)
+        self.assertIsNone(got["r"])                                 # (no gate / refused: the page's unloaded branch)
+        page = (ROOT / "serve" / "web" / "models.js").read_text(encoding="utf-8")
+        self.assertIn("Model not loaded - it starts when you send a message", page)   # (the sentence, not an error)
+
     def test_a_resumed_answer_waits_out_the_closed_gate(self):
         # P125n: an answer cut off by a reload - or one whose stream died when llama-swap unloaded the model - took
         # itself back up through v1/strata/stream every 2 s for ten minutes, and behind llama-swap every one of

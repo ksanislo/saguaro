@@ -199,6 +199,26 @@ async function swapRunning(swap, was) {
   return at === undefined ? was : at === null ? null : at === "ready";   // (a blip is not "no gate": one opening the
 }                                                                        //  closed gate would load the model back)
 
+// W1: the Models page's model list, read the way the gate already reads llama-swap - from its own GET <root>running,
+// which loads nothing.  The page used to fetch <root>v1/models, a /v1/* path; where the proxy routes every /v1/* to a
+// model (llama-swap starts one for it), that open-or-reload of the Models page woke an unloaded model and, when it
+// refused, showed an error instead.  /running gives the models llama-swap holds; "open" is a click, and that click is
+// the deliberate request that starts the model the user asked for.  null: no gate here (not behind llama-swap, or its
+// /running does not answer with the llama-swap shape) - the Models page shows the unloaded sentence, never a /v1/* ask.
+export async function loadSwapModels() {
+  const swap = swapAt();
+  if (!swap) return null;                                   // (not behind llama-swap: the Models page lists its own)
+  try {
+    const r = await fetch(`${swap.root}running`, {headers: headers()});
+    if (r.status === 404 || r.status === 401 || r.status === 403) return null;
+    if (!r.ok) return {models: null, root: swap.root, id: swap.id, error: `HTTP ${r.status}`};
+    const j = await r.json();
+    if (!j || !Array.isArray(j.running)) return null;       // (not llama-swap's shape: no gate - never a model ask)
+    return {models: j.running.map((m) => ({model: m.model, state: m.state})).sort((a, b) => String(a.model).localeCompare(String(b.model))),
+            root: swap.root, id: swap.id};
+  } catch (e) { return null; }                              // (a blip: the page keeps its last list, asks no model)
+}
+
 // the unloaded Monitor's Load button: ONE deliberate request under /upstream/ - llama-swap starts the model for it and
 // holds the request until it answers.  Until /running says ready the page stays in its quiet state; the polls never
 // load the model by themselves.
