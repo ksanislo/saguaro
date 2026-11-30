@@ -1095,10 +1095,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # GEMVs (src/ds4/ds4_iq), saguaro-hy4's small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_70+ on Linux and
   # Windows, AMD (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
   # kernel is CUDA's only) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
-  # MAYA_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
-  option(MAYA_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
+  # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
+  option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
   set(_ling_os OFF)
-  if(NOT WIN32 OR MAYA_LING_WINDOWS)
+  if(NOT WIN32 OR SAGUARO_LING_WINDOWS)
     set(_ling_os ON)
   endif()
   set(_ling_archs "")
@@ -1127,7 +1127,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       message(STATUS "Saguaro: saguaro-ling not built - it needs sm_70 or newer, arch ${_maya_archs}")
     endif()
   elseif(MAYA_ENABLE_CUDA AND NOT _ling_os)
-    message(STATUS "Saguaro: saguaro-ling not built on Windows (MAYA_LING_WINDOWS=OFF)")
+    message(STATUS "Saguaro: saguaro-ling not built on Windows (SAGUARO_LING_WINDOWS=OFF)")
   endif()
   if(MAYA_ENABLE_HIP AND WIN32)
     message(STATUS "Saguaro: saguaro-ling not built for AMD on Windows for now")

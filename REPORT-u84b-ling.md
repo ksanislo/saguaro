@@ -48,18 +48,19 @@ Upstream references are `v1.1.84` (the tag U84a took); ours are this branch's fi
   :2105; `choose_family` :2121; the model-question row :2190-2193 (`ling_published`, `ling_about`);
   `ENGINE_TARGETS` :3254; `mixed_builds` :3404,3439-3455; `refresh_mixed_builds` target map :3481-3483;
   `ENGINE_PROCESSES` :5448; reset-calibration dispatch :5517-5518 (`reset_ling_calibration`); the start check's
-  `--gguf` flag :6802-6807; the log's report-line regex `^maya-ling:|^ling ` :7071; family -> build target
-  :7282; the thinking-off chat template for the tokenizer check :7310-7313; the `set_up` dispatch :7752-7753;
-  and the whole section :12188-12662: `ling_table`/`ling_listed`/`ling_published`, `named_quants`, `ling_entry`,
+   `--gguf` flag :6802-6807; the log's report-line regex `^maya-ling:|^ling ` :7071; family -> build target
+   :7282; the thinking-off chat template for the tokenizer check :7310-7313; the `set_up` dispatch :7752-7753;
+   and the whole section :12188-12616 (the Ling block runs to the end of `set_up_and_serve`; the
+   `main` header follows at :12619): `ling_table`/`ling_listed`/`ling_published`, `named_quants`, `ling_entry`,
   `ling_about`, `ling_choose_quant`, `ling_model_step`, `ling_avx2_available`,
   `ling_find_gguf_and_mmproj`, `ling_tokenizer_step`, `LING_KEPT_FLAGS`, `ling_drafting`, `ling_memory`,
   `ling_gguf_gib`, `write_config_ling` (config `maya-ling-3.2-air-<size>.json` via `Q.config_stem`),
   `reset_ling_calibration`, `set_up_ling` (steps 1-8), `ling_vision_model`, `ling_vision_step`; `model_option`
-  ling branch :12619-12627.
+  ling branch :12655-12662 (`def model_option` itself starts at :12624).
 - **Quant names** `v1.1.84:tools/maya_quants.py`: `FAMILIES` + `"ling"` :19, `MODEL` :24, `SHOWN` :27,
   `MODEL_DEFAULTS["ling"]` (temperature 1.0, top-p 0.95, top-k 20; effort "high") :65-69, `QUANTS` rows
   :226-228 (`ling-3.2-air-maya-s/-m/-l`), `config_stem` :302-303 (`maya-ling-3.2-air-maya-s`), `resolve`
-  :330-331, `family_of` :348-349 (`exe.startswith("maya-ling")`), `tier_of` :380-381.
+  :330-331, `family_of` :348-349 (`exe.startswith("maya-ling")`), the `config_key` ling hunk :380-381 (`tier_of` :148 has no Ling code).
 - **Models page** `v1.1.84:serve/models.py`: `CONTEXT_TESTED["ling"]=262144` :55; `ling_fit` import +
   `LING_CONTEXTS` + `LING_KEYS` :93-95; `LING_NOT_YET` (:1159-1175); `LING_OFF` (:1142); model dir from
   `--gguf/-m` :173-174; trained context :215; context from `--gguf/--model/-m` :259-262; `ling_draft_of`
@@ -127,9 +128,11 @@ Upstream references are `v1.1.84` (the tag U84a took); ours are this branch's fi
    be understood for the server to run it. The upstream restore-points/`ling_vision` picture pipeline and
    thinking-level plumbing ride with the deeper serve port (#1271 etc. in the U84a list), not with this plan;
    pictures come later the same way Inkling's took their turn.
-4. **docs/MODELS.md row: yes; docs/MEMORY.md: no such file here** (upstream has one, :48/:60/:62; this tree
-   never carried it past the rename - `git log --follow` finds no deletion commit and no content successor;
-   the README table + `docs/MODELS.md` carry those facts here). The Ling row goes there instead, and the
+4. **docs/MODELS.md row: yes; docs/MEMORY.md: no such file here** (upstream has one, :48/:60/:62, and this branch's tree has had it twice: the v1.1.84 intake brought it in
+   with the rename applied and the Ling rows (`git cat-file -e 82193cf5a^2:docs/MEMORY.md` succeeds; the intake
+   commits are ed251f755 and 188caf9d3), and the step-0 merge 82193cf5a dropped it again - `git log --follow`
+   hides merge-side drops, which is why the first draft's check came up empty. So the file's absence here is a
+   merge decision, not a rename casualty; the README table + `docs/MODELS.md` carry those facts here). The Ling row goes there instead, and the
    README table gets one too; open question: whether the manager wants `docs/MEMORY.md` revived.
 5. **Setup deferrals from U84a that step 2 resolves**: `tools/test_setup_ling.py` re-taken *with* the wiring
    it tests (adapted: `import saguaro as maya` is what our tools tests already do - see
@@ -143,4 +146,46 @@ Upstream references are `v1.1.84` (the tag U84a took); ours are this branch's fi
 
 ## Step 2 - the wiring
 
-(lands in the next commits; this file records the result as it goes)
+Landed as `f9b953f24` (2b-1: CMake + the six headers), `88708b366` (2b-2: saguaro.py + the tools tests),
+`8f4fa5b3a` (2c: serve + docs) and `0953fc94e` (nit 6: serve/test_server.py's main block to EOF), on the review's
+decisions with these adaptations to this tree (each said where it differs from v1.1.84):
+
+- **2b-1**: the `saguaro-ling` block is upstream's `maya-ling` block with the target and exe renamed and decision 2
+  carried out - the Windows option is `SAGUARO_LING_WINDOWS` (a build option: nothing gates it as an env knob) -
+  the sm_70+ arch filter, the three GPU tests + `ling_unit_test` + `ling_gu_clamp_test` beside the ds4
+  CPU rows; the six headers arrived with it (glm_env.hpp with the `SAGUARO_GLM_NO_REUSE` and `saguaro:` renames,
+  glmd_f16_guard/glmd_route.hpp, glmd_arch/glmd_had/glmd_rope.cuh - each diff-checked against `82193cf5a^2`:
+  identical but for the rename layer).
+- **2b-2 (saguaro.py)**: `LING_*` constants after the IK2 block (exe `saguaro-ling`, target `saguaro-ling`, folder
+  `saguaro-ling`, config stem via `Q.config_stem` -> `saguaro-ling-3.2-air-maya-s.json`); `ling` in `FAMILIES`
+  between `hy4` and `ik2` (its picker row there, `FAMILY_SHOWN` with it, `NO_ENGINE["metal"]` covers it by the
+  existing comprehension - decision 6); `exe_for_target`/`family_target`/`refresh_engine`'s own-map; `check_pc`'s
+  min_cc arm (`LINGF.MIN_CC` = 70); the whole setup section ported and adapted: no `fit_recommendation` here
+  (`ling_choose_quant` sizes by VRAM+RAM itself), no `hy4_apu_gib`/`hip_reserve_mib`/`apu_margin_gb` here
+  (`ling_memory` and the AMD `--reserve-gb` use this tree's `ik2_amd_room` + `gpu_reserve_mib`, the max(8 GB, 10%)
+  APU margin inline), no `keep_server_settings`/`keep_config_backups`/`N.env_out` here (`write_config_ling` keeps
+  port/host/key/env/the kept flags the way `write_config_ik2` does - one deviation worth saying: upstream also
+  writes a `.bak` of the config before; this tree keeps none for any model, so none for Ling); `model_option`'s
+  ling branch carries upstream's guard whole (v1.1.84 maya.py:12655-12662 - the MiniMax fallback of review fix 2 is
+  unreachable from a `ling*` name now, and an unlisted size is refused by name with the `--model-dir` way out);
+  `named_quants()` now gates both the --model error list and the --model help (the review's "widened strings");
+  the start check's `--gguf`, `REPORT_LINES`'s `^saguaro ling:|^ling ...` (what our engine prints), the thinking-off
+  chat-template arm, `calibrate_config` -> `reset_ling_calibration`, the speed-calibration skip.
+- **2c (serve + docs)**: the Models page reads and writes a `saguaro-ling` config (settings/options/apply limited to
+  the flags the engine parses - `--gpus`, `--kv`, `--drafting`, `--vision`, `--prefill-chunk`, `--cpu-threads`;
+  `--ctx` as its other context flag; one-at-a-time through this tree's `ONE_AT_A_TIME`, the shape of upstream's
+  `LING_OFF`/`LING_NOT_YET` here); the server's `engine_kind` stays "line" for it (its doc says so), REPORT_LINES,
+  `NO_LIVE_TURBO` (its GEN keys are plain sampling - no `cvec=`), `speculation_modes` reading its `INFO spec=`,
+  `--ctx` in the two context-save sites, and `--layer-split` kept out of its starts at both sites (like `saguaro-ik2`);
+  `serve/model_pull.py`'s catalog rows appear only once a size is pinned, sized from the table (36.9/46.0/59.2 GB).
+  Not ported with this scope decision: upstream's `ling_fit` fit panel on the Models page (this tree's page renders
+  no fit panel for any model) and the restore-points / picture-pipeline serve work (decision 3 - later, as
+  Inkling's pictures took their turn).
+- **Tests**: `tools/test_maya_quants.py` IDS gets the three ling rows (the CI tools step of review fix 3 is green -
+  26 OK), `tools/test_maya_refresh_targets.py` gets the ling target hunk (3 OK), and `tools/test_setup_ling.py` is
+  re-taken from upstream (0962546bb) adapted to this tree: 32 tests OK (its `Catalog` class stays out - this tree's
+  `model_pull.catalog` has a different signature and gets its ling rows in 2c, not upstream's table test).
+
+## Step 3 - the gate
+
+(see below; runs on the HEAD above)
