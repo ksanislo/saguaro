@@ -329,13 +329,45 @@ def budget_lines(text: str) -> list[str]:
     return out
 
 
+# the server's own copy of an engine line in the log (G12): the time (serve/logctx.py's stamp, with the request's
+# brackets when one is running) and the "[saguaro]" prefix the server puts in front of what it echoes.  The engine's
+# INFO lines therefore sit in the log TWICE - once as the engine wrote them, once stamped here - and a pattern that
+# sums its matches counts them both (mortar batch 16 read "experts in VRAM 5002" for a log saying 2501 twice).
+SERVER_ECHO = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? (?:\[[^\]]*\]\s+)*\[saguaro\]\s+")
+
+
+def dedupe_engine_lines(text: str) -> str:
+    """The log with the engine's lines counted ONCE: a stamped "[saguaro]" copy of a message the log also holds as
+    the engine wrote it is dropped, and a message that exists only stamped (a server that pipes the engine through
+    its own logger, so the raw copy never reaches this file) is kept once, stamp off, and its further copies dropped
+    with it.  Lines the engine wrote itself are left exactly as they are - two identical ones are two cards, and DS4
+    prints one placement line a card - so only the echoes go."""
+    lines = text.splitlines()
+    plain = {ln.strip() for ln in lines if not SERVER_ECHO.match(ln)}
+    out, seen = [], set()
+    for ln in lines:
+        m = SERVER_ECHO.match(ln)
+        if not m:
+            out.append(ln)
+            continue
+        body = ln[m.end():].strip()
+        if body in plain or body in seen:
+            continue
+        seen.add(body)
+        out.append(body)
+    return "\n".join(out)
+
+
 def parse_placement(text: str) -> dict:
     """The engine's own expert-placement lines read into figures: the experts in the VRAM cache (count, the
     matches summed - DS4 prints one line a card), the experts in RAM / pinned (the largest GiB/GB stated),
     the GB left for the expert pool (per "VRAM before the expert pool: A of T GB in use", summed over the
     cards - GLM states no count, its expert pool IS its experts in VRAM), and the largest GB/GiB of pinned
     RAM the engine declares. A figure the log said nothing about is None: compared only where two contexts
-    both state it."""
+    both state it.  (G12: read over dedupe_engine_lines, so the server's stamped echo of a line does not double
+    a summed figure.)"""
+    text = dedupe_engine_lines(text)
+
     def nums(pats):
         return [float(m.group(1).replace(",", "")) for p in pats for m in p.finditer(text)]
     out = {"experts_vram": None, "experts_ram_gib": None, "expert_pool_gb": None, "pinned_declared_gib": None,
