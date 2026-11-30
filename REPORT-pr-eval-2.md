@@ -31,11 +31,14 @@ that is how **#1307** fell through: it is now evaluated (fetched as `pr-1307`, d
 
 ## Method (read-only; nothing built, no server, no GPU; **tests run: none** - the plan names no module)
 
-- `gh api repos/mw00/project-maya/pulls/<n>` for state/updated/head of all 80 -> `scratch/prs/state.tsv`; heads
-  compared against the last pass; body -> `scratch/prs/pr<n>.body.md`.
+- `gh api repos/mw00/project-maya/pulls/<n>` for state/updated/head of all 80 -> `scratch/prs/state.tsv` (80 rows);
+  heads compared against the last pass; body -> `scratch/prs/pr<n>.body.md` for the 68 whose description was read -
+  the 12 carried-decision/U85 rows `1243 1299 1310 1312 1316 1334 1335 1337 1345 1347 1355 1371` have no body file
+  (decided on the last pass' text plus the head/merge state; #1256 is not in the open list at all).
 - `git fetch origin pull/<n>/head:pr-<n>` for all 80; diff = `git diff $(git merge-base origin/main pr-<n>) pr-<n>`
-  -> `scratch/prs/pr<n>.diff` + stat.
-- `git apply --check` against this worktree (dev HEAD) -> `scratch/prs/apply.tsv`; the same through a scratch index
+  -> `scratch/prs/pr<n>.diff` + stat (80 refs, 80 diffs).
+- `git apply --check` against this worktree (dev HEAD) -> `scratch/prs/apply.tsv`, 79 rows - every PR on the list but
+  **#1335**, which dev already carries (`2e8c27a49`), so nothing was checked for it; the same through a scratch index
   (`GIT_INDEX_FILE`) against the committed **u84b** and **u84c** trees for the Ling PRs and the ik2/ds4 cluster.
   `docs/SETTINGS.md` / `docs/INKLING2.md` hunks fail on every PR by design (our `MAYA_`->`SAGUARO_` rename layer),
   noted once here instead of per row.
