@@ -69,9 +69,12 @@ a read-before-adding-row step, and this pass ran no card work.
 
 ## Verified-clean items - nothing done, checked still true after the fixes
 
-Diff scope is still report-only (no code, no test files, `serve/qfn_engine.py` untouched, so the feature-OFF,
-lock/thread/stdout and generated-file checks stay vacuous); read-only respected - `pr-1307` is a fetched ref and
-`git branch --merged HEAD` still shows only this branch and `saguaro/q1-pr-take-1`; no tests run, as before; the
+Diff scope is still report-only (`git diff --stat 5e5ca2ada..HEAD` = the report + this file, no code, no test files,
+`serve/qfn_engine.py` untouched, so the feature-OFF, lock/thread/stdout and generated-file checks stay vacuous);
+read-only respected - no `pr-<n>` ref is merged (`git branch --merged HEAD | grep -cE '(^| )pr-[0-9]+$'` = 0, and
+`git merge-base --is-ancestor pr-1307 HEAD` says no). The review's parenthetical there ("only the current branch and
+`saguaro/q1-pr-take-1`") is imprecise - `--merged HEAD` lists 258 local branches whose tips dev already carries - but
+its point stands and nothing needed changing; no tests run, as before; the
 cited commits, the file:line spot checks and the apply-status claims are untouched by these edits, and
 `scratch/prs/apply.tsv` still reads CLEAN for #1241/#1355/#1386/#1369 and FAIL for #1382/#1381/#1395/#1371.
 
