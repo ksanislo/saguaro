@@ -573,3 +573,98 @@ pointless", "a note or a smaller unit ... closes it", "would read true", "the ca
 the runtime's copy path over a range VA at all. If anything still refuses, the line carries the driver's code;
 and after FIX-FIRST 1, a CUDA give-back that partly fails must show `still > bytes` plus its refusal line and
 stay up - never a wrong unit unmapped.
+
+
+# FIX-REPORT - P125u merge review 11-29 round 5 (FIX-FIRST) - the park stops reading the ranges through the runtime
+
+Reviewed: `REVIEW-RESULT.md` (round 5, verdict FIX-FIRST: one HIGH AMD-only finding, two INFOs, no new nits;
+the four round-4 fixes verified as ordered). Two commits: `213888146` (FIX-FIRST 1, the only code defect) and
+`af5829e6a` (the review's next-row item (a) taken in the card script, cheap as promised). Nothing else the
+review verified or filed as an INFO was touched.
+
+## Round-5 FIX-FIRST 1 -> fixed (`213888146`): the park's rows leave the elastic K / V through pinned RAM
+
+Where (ik2_main.cu, full_rows' save direction): `cudaMemcpyAsync(cv.fk[l].data(), dk, b, DtoH)` with
+`dk = Ly.kc` - the full visits' base is `r.k.ptr()`, a reserved range's VA (the load's `g_kv_vmm && !sliding`
+branch) - the operand shape batch 8 died on, one function after the function that fixed batch 8. Not a missing
+wait: the ENGINE. The keep feature is default-on (`conv_ok` gates only on `--parallel` / streaming / q4,
+`keep_n` 4), so the first request that serves a DIFFERENT conversation parks the active one (park_active at the
+request start, the later-turn rewind and the folder park at engine end) and the runtime memmoves over a
+device-only VA between requests. Benign on CUDA; the shipping card SIGSEGVs in its core multi-conversation flow.
+
+Changed, the review's first shape - park through a pinned staging run, the vector never a kernel's target:
+- `save && g_kv_vmm` allocates ONE pinned run of 2*b (`cudaHostAllocPortable | cudaHostAllocMapped`, the
+  kv_take :2185 shape) per full_rows call; every other layout - and the unpark direction, a write INTO a
+  range, which has landed since the load - keeps the runtime copies line for line as they were.
+- Per full visit (the same `!Ly.sliding` predicate the load used to put that visit's K / V on a range; the
+  sliding ones hold plain dalloc'd VRAM even on an elastic start): `k::copy_span` lands K and V on the staging
+  run on `g_s` (the kernel-writes-mapped-host-RAM shape both stacks prove daily), one `cudaStreamSynchronize`
+  closes each reuse, and two plain `std::memcpy`s move them into the (pageable) vectors.
+- Ordering, the manager's rule, for free: the per-visit waits plus the kept all-`D.s` wait before returning mean
+  no park read stands when the request's `reset()` or the request-end `kv_give_back` unmaps; the staging is
+  freed after the loop, before the final wait.
+- A staging allocation failure `die`s with the pinned-RAM sentence (the load's KV-streaming die is the
+  precedent): the park has already committed 2*b*nlayers of pageable RAM by then (the resizes), so only a
+  pinned-limit refusal gets this far, and the alternative - falling back to the runtime copy - re-arms the
+  very fault, on exactly the stack that faults.
+- Re-checked the review's bar ("nothing should reach the runtime's copy path over a range VA at all") across the
+  file: `snap_copy`'s runtime copies touch only RINGED visits (their K / V is dalloc'd even on elastic) and the
+  HtoD loads write; `full_rows` was the last copy OUT of a range. Pinned-not-pageable (option 2) means making
+  `Conv::fk/fv` pinned runs - `bytes()`, `conv_write`, `trim_parked` all follow - for no behavior the staging
+  shape does not give; not taken.
+
+## Round-5 INFO 1 -> not changed (the card carries it now): the runtime MEMSET over a range wants its first evidence
+
+kv_grow's zeroing (`cudaMemsetAsync` over the freshly committed span) and the DEPTH memset are unproven on this
+ROCm exactly as filed - and a fill dispatches differently from a copy and probably lands as a device-side
+kernel. Replacing a memset no card has faulted on with a fill kernel now would spend the one change budget the
+round has on a guess, and the review priced it the same way ("the burden is on the card, not on the
+assumption"). The next row is its first evidence either way; what changed is that the row will READ the evidence
+right: ik2_kv_start.sh's grow-failure note (`af5829e6a`) now says a growth read that dies AFTER the log's
+`pool N gave` line is that memset, not the copy class. `CU()` at :673 prints the refusing line itself.
+
+## Round-5 INFO 2 -> not changed: recorded as owned, per its own filing
+
+The refused-rollback-disarms-the-range note is the direct consequence of the shape the round-4 review
+prescribed, driver-refusal-only, everything in the safe direction and every event printed; "the tidy follow-up
+is to remember the dirty unit line... today nothing arms it." Nothing observed has armed it, and a repair for
+an unobserved refusal is exactly what round-4's INFO 1 reasoning declined. If a card row ever prints
+`commit rollback unmap refused`, the repair is that row's follow-up with its code in hand - ik2_vmm.hpp is
+untouched this round, so the round-4 verification of that file stands untouched too.
+
+## The review's other items
+
+- The four verified fixes (`b64c96b10`, `b918f74b8`, `700f9c053`, `e9225cc7e`) and round-4 INFOs 1-4: no change -
+  round 5 confirmed them correct / accepted-as-declined, and nothing here re-raises them.
+- Next-card-row (a) - the row cannot see the park fix unless its asks switch conversations - TAKEN
+  (`af5829e6a`): after the growth read the script asks one prompt that continues nothing ("Reply with the single
+  word: ok" - no shared token with the reference conversation, so `reach` hits 0 and park_active fires), prints
+  its answer and greps the engine log for the park's `set aside` witness. The verdict: grown-and-answered, then
+  the switch must answer 200 (unfixed: the server dies in full_rows, `ask` prints its HTTP-down line, the row
+  FAILs naming this class) AND the log must hold `set aside` (a silent non-park FAILs too - the path was not
+  exercised). The header tells the row why the switch exists.
+- Next-card-row (b), the memset watch: taken, inside the same commit (above). The CUDA give-back watch (a
+  partly failed CUDA unmap shows `still > bytes` plus its refusal line, never a wrong unit unmapped) is an
+  operator check on a row's log, not a script assertion - left as the review worded it.
+
+## Verification (this round's changes, one module at a time; no GPU, no server)
+
+- `tests/ik2_plan_test.cpp` alone (`g++ -std=c++17 -Wall -Wextra -O1 -o scratch/ik2_plan_test_r6b`) ->
+  `ik2_plan_test: ok`, exit 0 - run before the code commit and again on the final tree; the plan's arithmetic
+  is untouched by either commit.
+- FRESH `scratch/build-ik2-elastic-3n` (CUDA 13.1, sm_75, Release, `-DMAYA_ENABLE_CUDA=ON`,
+  `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc` - nvcc is not on PATH here), `cmake --build ... --target
+  saguaro-ik2 -j 8` -> exit 0, linked, only the three standing warnings (`kFaRawQ4`, `Shards::num`, `g_apu`);
+  no warning touches full_rows or copy_span. `scratch/build3n-configure.log`, `scratch/build3n.log`.
+- `ik2_vmm.hpp` untouched this round: the round-5 CUDA-header and both HIP-branch `-fsyntax-only` results stand
+  verbatim. The new code uses only what this file already does on both stacks: `copy_span` (common CUDA/HIP
+  code per batch 8), `cudaHostAlloc` / `cudaFreeHost` / `cudaStreamSynchronize` (kv_take, the load),
+  `std::memcpy` (<cstring> already in), no new VMM call, no lock, no new stdout.
+- Card script: `bash -n` clean; the final verdict python extracted and run standalone over every branch -
+  switch 200 + witness PASSes, `HTTP down` FAILs, missing witness FAILs, unset switch answer FAILs (exit 1 each).
+- Generated file and the standing checks: `git log --oneline 37c7523ca..HEAD -- engines serve/qfn_engine.py
+  tools/saguaro` is empty - no Python changed, nothing for extract_qfn_engine.py to regenerate; tests/ byte-
+  identical since the review commit; no path, key or host string in either diff.
+- No GPU here: the driver-side proof is the next mortar row - the 60K read answers `alpha`, the switched
+  conversation parks with its `set aside` line and answers, and the grow's zeroing is seen to land (or its line
+  prints its refusal).
