@@ -717,8 +717,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         const int C = std::max(1, m.chunk() > 0 ? m.chunk() : chunk);   // (the model's: prefill-tune.txt applies there)
         auto pp_line = [&](size_t done) {
             const double ms = now() * 1e3 - t0;
-            std::printf("PP %zu %zu %.1f %.1f %zu\n", done, r.ids.size(), ms,
-                        ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from);
+            // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (its reused base
+            //  never counts) and read_ms= the time it has actually run, parity 2's clock - appended key=value,
+            //  an old server reads the positional fields exactly as before)
+            std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done, r.ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from, done - from, ms);
             std::fflush(stdout);
         };
         for (size_t a = from; a < r.ids.size();) {
@@ -1456,8 +1459,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             S.state.insert(S.state.end(), ids.begin() + (long) a, ids.begin() + (long) a + T);
             a += (size_t) T;
             const double ms = now() * 1e3 - g.t0 - g.gap_ms;   // (the read's own time: the steps between are out)
-            std::printf("PP %d %zu %zu %.1f %.1f %zu\n", g.rid, a, ids.size(), ms,
-                        ms > 0 ? 1000.0 * (double) (a - bfrom2) / ms : 0.0, bfrom2);
+            // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+            std::printf("PP %d %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", g.rid, a, ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (a - bfrom2) / ms : 0.0, bfrom2, a - bfrom2, ms);
             std::fflush(stdout);
             // (P124j: the STOP is taken after the LAST chunk too - before, `last` broke to decode first;
             //  the cancel path below keeps what this request read)
