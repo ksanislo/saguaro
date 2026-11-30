@@ -10037,14 +10037,15 @@ MONITOR_WORDS = ("monitor", "stats")        # (`monitor`, alias `stats`; `top` w
 
 def monitor_view(argv: list) -> int:
     """`./saguaro.sh monitor` / `START-SAGUARO.bat monitor` / `saguaro.py --monitor` (CLI3; the
-    alias is `stats` / `--stats`): the dashboard's Monitor figures in the terminal - a live view
-    of the running model (tools/saguaro_top, docs/MONITOR.md).  It reads the server's own
-    GET /health and GET /metrics, so it never wakes
-    an unloaded model, and it is stdlib only: no setup, no config question, no venv packages -
-    the model is never started by it, so this runs before everything else in main().
-    Its options: --config (the run config: its port and key), --url, --key, --once, --plain,
-    --interval, --colors, --graph, --vt100 - `monitor --help` lists them; on a llama-swap host,
-    --url wants the engine's own port, not the swap's.  Keys: q, c, g, p, ?."""
+    alias is `stats` / `--stats`): Saguaro's dashboard screen attached to the running model
+    (tools/setup_dash.py; docs/MONITOR.md) - the same look as the foreground screen, the same
+    sections as the web Monitor, refreshing from its GET /metrics once a second; q quits.
+    It reads the server's own GET /health and GET /metrics, so it never wakes an unloaded
+    model, and it starts nothing, so this runs before everything else in main().  --once,
+    --plain and --vt100 (and where Textual is not installed) keep the stdlib-only plain
+    frames (tools/saguaro_top).  Its options: --config (the run config: its port and key),
+    --url, --host, --port, --key, --interval; on a llama-swap host, --url wants the engine's
+    own port, not the swap's.  Keys: q (the plain frames also take c, g, p and ?)."""
     from tools.saguaro_top import main as top_main     # (the module: its main(argv) runs it)
     args = list(argv)
     if args and args[0] in MONITOR_WORDS:
