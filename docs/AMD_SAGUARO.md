@@ -8,8 +8,8 @@ The state of this version (keep this table, the setup's `NO_ENGINE` list in `sag
 | --- | --- | --- |
 | GLM-5.3-Flash | `saguaro-glm` (`maya`) | builds and runs; its GPU self-tests pass on an RX 9070 XT (gfx1201, ROCm 7.1). The quant that fits a 16 GB card + 96 GB of RAM is Maya-XS (73 GB); the setup recommends the largest one that fits VRAM + RAM |
 | Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL / Q8_0; Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own) | `saguaro-qfn` (`engines/qfn`) | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1) with 96 GB of RAM (27-41 tok/s answers, 520-1,080 tok/s 8K-16K prompt reads); the setup offers it (`--model qwen3.8-flash-next`, `--model cyber-frost` for the fine-tune) for one RDNA GPU (the layout it was measured on: 16 GB or more with ~96 GB of RAM; smaller cards and less RAM run it too, slowly - only a PC that cannot hold the model at all is refused): the experts the card does not hold in a pinned RAM tier and the rest read from the SSD - [below](#qwen38-flash-next-on-the-saguaro-qfn-engine) |
-| DeepSeek-V4.1-Flash-1017 | `saguaro-ds4` (`maya-ds4`) | compiles for HIP (gfx1201 checked); not yet run on an AMD GPU |
-| MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | compiles for HIP (gfx1201 checked); not yet run on an AMD GPU |
+| DeepSeek-V4.1-Flash-1017 | `saguaro-ds4` (`maya-ds4`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with GGUF quants: ISTA-DASLab's GSQ-RCO IQ2_XS (252 GB of files) on 16 GB + 91 GB of RAM reads prompts at 160-1100 tok/s (2K-32K) and writes 14-31 tok/s (1.2.5-dev, 11-30), pictures too ([below](#deepseek-v41-flash-on-amd)); the EXL3 quants have not run on AMD |
+| MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with Saguaro's GGUF quants: Maya-S on 16 GB + 91 GB of RAM reads prompts at 69-118 tok/s (2K-8K) and writes ~5.5 tok/s (1.2.5-dev, 11-30), a third of its experts read from the SSD ([below](#minimax-m31-flash-on-amd)); the EXL3 quant has not run on AMD |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | builds and runs on an RX 9070 XT (gfx1201): Maya-S IQ2_S loaded and answered a 20K and a 78K-token prompt, 17.3 tok/s writing, 445 reading; the setup offers it (`--model hy4-flash-maya-s`, the engine's own card split at a 32K context), the vision tower's FP16 fallback picked per card (BF16 GEMMs need matrix BF16: gfx906 and RDNA 1 / 2 run them in FP16); it stays offered as a choice, not the recommendation (`HY4_AMD_RECOMMENDED` in `saguaro.py`) |
 | Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card |
 
@@ -308,7 +308,49 @@ or a Strix Halo / Gorgon Halo, whose memory is the RAM (the setup counts what th
 and the engine keeps that much free beside its expert pool). Run by Maya's team on a Radeon 8065S (Gorgon Halo,
 Ubuntu, ROCm 7.14); Radeon RX 7000 / 9000 cards build the same engine but have not been run here yet. Several AMD GPUs,
 older AMD GPUs and AMD under Windows are refused by the setup in one line. docs/LING.md has the rest.
+## DeepSeek-V4.1-Flash on AMD
 
+`./saguaro.sh --setup --backend hip --model DeepSeek-V4.1-Flash-1017` with a GGUF quant (Linux). Its engine
+(`saguaro-ds4`) runs on one RDNA 4 GPU (measured on the RX 9070 XT; gfx1100 has the compiler check only) with the model far bigger than VRAM + RAM: the dense part and the
+most-routed experts in VRAM, the next ones in the RAM store (`--ssd-cache auto`, which the setup writes on AMD: read
+past the page cache, least recently used giving way), the rest read from the SSD; the CPU lane computes the experts
+not in VRAM. Checked on an RX 9070 XT (16 GB, gfx1201, ROCm 7.1, PCIe 5) with a Ryzen 7 9800X3D, 91 GB of RAM and a
+PCIe 5 SSD, ISTA-DASLab's GSQ-RCO IQ2_XS (252 GB of files, 110 GB of them the Engram tables, read row by row):
+
+| | |
+| --- | --- |
+| load | under a minute (the 69 GB RAM store read at ~7 GB/s) |
+| where the experts are | ~910 of 15,360 in VRAM (9 GB beside 5.7 GB of other weights), 5,720 in the RAM store (69 GB), the rest on the SSD |
+| prompt read (4K windows) | 2K: 118 tok/s; 8K: 210 tok/s; 32K: 200 tok/s |
+| decode | 13.2 tok/s after a short prompt, 12.4 at 8K, 13.1 at 32K; 0.18-0.26 GB read from the SSD a token |
+| re-measured 11-30 (1.2.5-dev, the landed AMD switches, `tools/card_tests/amd_ds4mm3_rerun.sh`, 64K) | prompt read 2K 160 / 8K 619 / 32K 1097 tok/s; 128-token answers 14-31 tok/s; RSS 78.7 GB flat, no swap |
+| pictures | the vision tower on the GPU (a 448x448 picture in ~0.2 s) |
+
+Without the RAM store (the experts read through the page cache) the same PC decodes at 4.4 tok/s. Against the Tesla
+T4 build the logits differ as little as the T4 build differs from itself run to run (KL 0.013-0.025 against a T4 floor
+of 0.009-0.020), and the top-1 accuracy and log-likelihood on the prompts' own next tokens are the same.
+
+## MiniMax-M3.1-Flash on AMD
+
+`./saguaro.sh --setup --backend hip --model minimax-maya-s` (or `minimax-maya-xs`; Linux). Its engine (`saguaro-mm3`)
+runs Saguaro's GGUF quants on one RDNA 4 GPU (measured on the RX 9070 XT; gfx1100 has the compiler check only): the dense part in VRAM, the most-routed experts in a pinned RAM pool,
+the rest read from the model's files on the SSD (unbuffered, `SAGUARO_MM3_DIRECT`), the CPU lane computing the experts
+that are not copied to the GPU. Checked on an RX 9070 XT (16 GB, gfx1201, ROCm 7.1, PCIe 5) with a Ryzen 7 9800X3D,
+91 GB of RAM and a PCIe 5 SSD, Maya-S (118 GB of files):
+
+| | |
+| --- | --- |
+| load | 20-70 s (the 69 GB pool read from the SSD) |
+| where the experts are | 75 of 7,296 in VRAM (the dense part takes 14 GB of the 16), ~4,950 in the pinned pool (69 GB), ~2,300 on the SSD |
+| context | 16K at most on a 16 GB card (VRAM: the dense part and the chunk's buffers) |
+| prompt read | 1K: 29-47 tok/s; 2K: 45 tok/s; 8K: 45 tok/s; 16K: 44 tok/s |
+| decode | 3.3-4.6 tok/s, 4.1 at 8K deep, 4.0 at 16K; 0.4-0.9 GB read from the SSD a token |
+| re-measured 11-30 (1.2.5-dev, the landed AMD switches, `tools/card_tests/amd_ds4mm3_rerun.sh`, 16K, `--reserve-gb 0.5`) | prompt read 2K 69 / 8K 118 tok/s; 128-token answers 5.5-5.6 tok/s; RSS 83.8 GB, no swap |
+
+The answers are the same from run to run (the same logits twice). Against the Tesla T4 build the logits differ about
+as much as the T4 build differs from itself with another prompt chunk or another prompt length (MiniMax's prompt path
+moves its logits that much on small rounding changes, on any GPU), and the top-1 accuracy and log-likelihood on the
+prompts' own next tokens match the T4's. Maya-XS (93 GB) has not been measured here.
 ## Instinct MI300X / MI325X
 
 AMD Instinct MI300X / MI325X (`gfx942`, CDNA3) is accepted, on one GPU; the MI325X has been benched below, the MI300X itself has not

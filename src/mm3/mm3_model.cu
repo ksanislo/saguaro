@@ -30,6 +30,7 @@
 #include <tuple>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -168,6 +169,7 @@ struct Dev {
     };
     std::vector<Promo> promo_q;          // the promotions a forward chose, copied at its end (its own copies done)
     uint8_t* pin = nullptr;              // a pinned blob for the copies
+    std::vector<uint8_t*> fring;         // (file_readers: pinned blobs a prompt pass's file experts are read into, side by side)
     unsigned long long* plan_h = nullptr;   // pinned: the token's plan (8 pointers, then 8 weights)
     unsigned long long* plan_d = nullptr;
     unsigned char* turbo_h = nullptr;   // PLAN-turbo-live: pinned, then on the device: a byte per conversation
@@ -430,6 +432,42 @@ static void numa_unmap(uint8_t* p, size_t bytes) {
     if (p) ::munmap(p, bytes);
 #else
     (void) p, (void) bytes;
+#endif
+}
+// The pinned pool as anonymous memory registered with the GPU (cudaHostRegister), not cudaHostAlloc's: on AMD,
+// hipHostMalloc's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps them out -
+// a 69 GB pool on a 91 GB PC swapped in and out at 100-400 MB/s and read a 1K prompt at 3.5 tok/s; registered memory
+// stays out of that accounting (the GLM engine's RAM tier, the same way; not VmPin-pinned on this ROCm either - the
+// win is measured with SAGUARO_MM3_FILE_EVICT keeping the page cache off the pool).  SAGUARO_MM3_POOL_REGISTER=1/0;
+// AMD Linux's default 1, NVIDIA's and Windows HIP's 0 (cudaHostAlloc as before - reg_map is Linux-only).
+static bool pool_register() {
+    static const bool on = [] {
+#if !defined(__linux__)
+        return false;   // (reg_map is Linux-only: the pool stays cudaHostAlloc's, on Windows HIP as before)
+#else
+        const char* v = ::mm3::env("MM3_POOL_REGISTER");
+#if defined(MAYA_USE_HIP)
+        return v == nullptr || std::atoi(v) != 0;
+#else
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+#endif
+    }();
+    return on;
+}
+static uint8_t* reg_map(size_t bytes) {
+#if defined(__linux__)
+    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
+        cudaGetLastError();
+        ::munmap(m, bytes);
+        return nullptr;
+    }
+    return (uint8_t*) m;
+#else
+    (void) bytes;
+    return nullptr;
 #endif
 }
 
@@ -1021,6 +1059,7 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
+    size_t pool_reg = 0;             // (pool_register(): its bytes, mapped + registered; 0: cudaHostAlloc's)
     std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
@@ -1202,7 +1241,14 @@ struct Model::Impl {
         for (auto& kv : ov_events)
             for (cudaEvent_t e : kv.second) cudaEventDestroy(e);
         for (auto& kv : help_ev) cudaEventDestroy(kv.second);
-        if (pool && node_pools.empty()) cudaFreeHost(pool);
+        if (pool && node_pools.empty()) {
+            if (pool_reg) {
+                cudaHostUnregister(pool);
+                numa_unmap(pool, pool_reg);
+            } else {
+                cudaFreeHost(pool);
+            }
+        }
         for (auto& np : node_pools) {
             cudaHostUnregister(np.first);
             numa_unmap(np.first, np.second);
@@ -1240,6 +1286,7 @@ struct Model::Impl {
             if (d.win_plan_h) cudaFreeHost(d.win_plan_h);
             if (d.win_cpu) cudaFreeHost(d.win_cpu);
             if (d.pin) cudaFreeHost(d.pin);
+            for (uint8_t* b : d.fring) cudaFreeHost(b);
             if (d.blas) cublasDestroy(d.blas);
             if (d.hop) cudaEventDestroy(d.hop);
             if (d.fev) cudaEventDestroy(d.fev);
@@ -1379,6 +1426,215 @@ struct Model::Impl {
 
     // expert e's pieces dropped from the mapped files' pages once copied (MM3_LOAD_DROP_PAGES=0: kept - a restart then
     // starts warm and a pack that fits in RAM loads a few seconds faster without the calls)
+    // the experts the pinned pool leaves to the model's files: their pages evicted once read (a staging copy assembled,
+    // the CPU lane's sums done), so the page cache never grows past them.  Kept, a pool that holds most of the RAM plus
+    // the files' pages over-commit it, and the kernel swaps the pool itself (91 GB RX 9070 XT PC, Maya-S: 27 GB swapped
+    // in and out for a 1K prompt and 64 tokens, 0.39 tok/s); each such expert is read from the SSD at each use instead.
+    // SAGUARO_MM3_FILE_EVICT=1/0; AMD's default 1, NVIDIA's 0 (as before).  Nothing to do when the pool holds them all.
+    static bool file_evict() {
+        static const bool on = [] {
+            const char* v = ::mm3::env("MM3_FILE_EVICT");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        return on;
+    }
+    // ---- the experts the pool leaves to the files, read unbuffered (O_DIRECT, as GLM's fast path) into pinned staging or
+    // the CPU lane's own blobs: through the page cache (a page fault at a time, the cache reclaimed beside a pool that
+    // holds most of the RAM) they came in at ~0.3 GB/s from an SSD that reads 10 GB/s.  SAGUARO_MM3_DIRECT=1/0; AMD's
+    // default 1, NVIDIA's 0 (the mapping, as before); a file the OS will not open unbuffered keeps the mapping.
+    struct DFile {
+        const uint8_t* base = nullptr;
+        size_t bytes = 0;
+        int fd = -1;
+    };
+    std::vector<DFile> dfiles;
+    std::once_flag dfiles_once;
+    static bool direct_wanted() {
+        static const bool on = [] {
+            const char* v = ::mm3::env("MM3_DIRECT");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        return on;
+    }
+    bool direct() {
+#if defined(__linux__) && defined(O_DIRECT)
+        if (!direct_wanted()) return false;
+        std::call_once(dfiles_once, [&] {
+            for (size_t i = 0; i < pk.files.size(); ++i) {
+                const int fd = ::open((pk.model_dir + "/" + pk.files[i]).c_str(), O_RDONLY | O_DIRECT);
+                if (fd < 0) continue;   // (a file the OS will not open unbuffered keeps its mapping: dread has no
+                                        //  handle for it, its experts are read through the mapping and evicted after)
+                DFile f;
+                f.base = pk.map[i];
+                f.bytes = pk.map_bytes[i];
+                f.fd = fd;
+                dfiles.push_back(f);
+            }
+        });
+        return !dfiles.empty();
+#else
+        return false;
+#endif
+    }
+    // (an expert's pieces all have an unbuffered handle: its read will not touch the page cache)
+    bool direct_covers(const Src& s) const {
+#if defined(__linux__) && defined(O_DIRECT)
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) {
+                const DFile* f = nullptr;
+                for (const DFile& x : dfiles)
+                    if (s.p[i] >= x.base && s.p[i] + s.n[i] <= x.base + x.bytes) f = &x;
+                if (f == nullptr) return false;
+            }
+        return true;
+#else
+        (void) s;
+        return false;
+#endif
+    }
+    // [p, p + n) of a mapped file into dst: the 4 KB-aligned span around it read unbuffered into this thread's bounce
+    // buffer, the bytes copied out (false: no unbuffered handle for that file - the caller reads the mapping)
+    bool dread(const uint8_t* p, size_t n, uint8_t* dst) {
+#if defined(__linux__) && defined(O_DIRECT)
+        const DFile* f = nullptr;
+        for (const DFile& x : dfiles)
+            if (p >= x.base && p + n <= x.base + x.bytes) f = &x;
+        if (f == nullptr || f->fd < 0) return false;
+        const uint64_t off = (uint64_t) (p - f->base), a = off & ~(uint64_t) 4095;
+        const size_t len = (size_t) (((off + n + 4095) & ~(uint64_t) 4095) - a);
+        struct Bounce {   // (freed with its thread: the readers are short-lived threads)
+            uint8_t* p = nullptr;
+            size_t cap = 0;
+            ~Bounce() { std::free(p); }
+        };
+        thread_local Bounce bb;
+        if (bb.cap < len) {
+            std::free(bb.p);
+            bb.p = nullptr;
+            bb.cap = 0;
+            if (posix_memalign((void**) &bb.p, 4096, len) != 0) return false;
+            bb.cap = len;
+        }
+        uint8_t* const buf = bb.p;
+        size_t got = 0;
+        while (got < (size_t) (off - a) + n) {
+            const ssize_t r = ::pread(f->fd, buf + got, len - got, (off_t) (a + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            got += (size_t) r;
+        }
+        std::memcpy(dst, buf + (off - a), n);
+        return true;
+#else
+        (void) p, (void) n, (void) dst;
+        return false;
+#endif
+    }
+    // expert e's blob assembled from the files unbuffered (false: read it through the mapping)
+    bool assemble_direct(const Layer& l, int e, uint8_t* dst) {
+        if (!direct()) return false;
+        const Src& s = l.src[(size_t) e];
+        const size_t* at[3] = {l.lay.trellis, l.lay.suh, l.lay.svh};
+        for (int r = 0; r < 3; ++r)
+            for (int k = 0; k < 3; ++k)
+                if (s.n[r * 3 + k] > 0 && !dread(s.p[r * 3 + k], s.n[r * 3 + k], dst + at[k][r])) return false;
+        return true;
+    }
+    // the CPU lane's file experts of one call read side by side into lane_blobs (unbuffered), their CpuExperts pointed
+    // there; the answer says which were (ok[i]: read unbuffered - the rest stay on the mapping, and the caller evicts
+    // their pages after the lane's sums).  At most file_readers() threads at a time, as stage_files is capped.
+    std::vector<std::vector<uint8_t>> lane_blobs;
+    std::vector<char> lane_direct(const Layer& l, const std::vector<int>& es, std::vector<CpuExpert>& cpu,
+                                  const std::vector<int>& slot) {
+        std::vector<char> ok(es.size(), 0);
+        if (es.empty() || !gguf || !direct()) return ok;
+        if (lane_blobs.size() < es.size()) lane_blobs.resize(es.size());
+        const size_t K = (size_t) std::max(1, file_readers());
+        for (size_t w0 = 0; w0 < es.size(); w0 += K) {
+            std::vector<std::thread> th;
+            for (size_t i = w0; i < std::min(es.size(), w0 + K); ++i) {
+                if (lane_blobs[i].size() < l.blob) lane_blobs[i].resize(l.blob);
+                th.emplace_back([&, i] { ok[i] = assemble_direct(l, es[i], lane_blobs[i].data()); });
+            }
+            for (auto& t : th) t.join();
+        }
+        for (size_t i = 0; i < es.size(); ++i)
+            if (ok[i]) {
+                CpuExpert& c = cpu[(size_t) slot[i]];
+                for (int r = 0; r < 3; ++r) c.gg[r] = lane_blobs[i].data() + l.lay.trellis[r];
+            }
+        return ok;
+    }
+    // (file_evict: an expert about to be read from the files asked for at once - MADV_WILLNEED starts the reads of its
+    //  pieces, so the few a token or a prompt pass needs come in side by side instead of one page fault after another)
+    void willneed_src(const Layer& l, int e) const {
+#if defined(__linux__)
+        const Src& s = l.src[(size_t) e];
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) {
+                const uintptr_t a = (uintptr_t) s.p[i] & ~(uintptr_t) 4095;
+                (void) ::madvise((void*) a, (size_t) ((uintptr_t) s.p[i] + s.n[i] - a), MADV_WILLNEED);
+            }
+#else
+        (void) l, (void) e;
+#endif
+    }
+    // (file_evict: a prompt pass's experts from the files read by this many threads side by side into pinned blobs, then
+    //  copied - one at a time through d.pin, each copy waited for, the SSD sat mostly idle: ~0.4 GB/s.
+    //  SAGUARO_MM3_FILE_READERS=N, 0: one at a time as before; default 8)
+    static int file_readers() {
+        static const int n = [] {
+            const char* v = ::mm3::env("MM3_FILE_READERS");
+            return std::max(0, std::min(32, v ? std::atoi(v) : 8));
+        }();
+        return file_evict() ? n : 0;
+    }
+    // a staged pass's experts the files serve (slot, expert), read by file_readers() threads at a time into d.fring and
+    // copied into their slots on cs; their slots then belong to them (the pass's loop finds them staged).  An expert
+    // whose unbuffered read fails is assembled through the mapping and evicted (per file, as the CPU lane's does).
+    bool stage_files(const Layer& l, Dev& d, int lid, const std::vector<std::pair<int, int>>& fx, cudaStream_t cs,
+                     std::string& err) {
+        const size_t K = (size_t) file_readers();
+        while (d.fring.size() < K) {
+            uint8_t* b = nullptr;
+            CK(cudaMallocHost(&b, d.slot_bytes));
+            d.fring.push_back(b);
+        }
+        for (size_t w0 = 0; w0 < fx.size(); w0 += K) {
+            const size_t n = std::min(K, fx.size() - w0);
+            CK(cudaStreamSynchronize(cs));   // (the ring's last copies done)
+            std::vector<std::thread> th;
+            for (size_t i = 0; i < n; ++i)
+                th.emplace_back([&, i] {
+                    if (!assemble_direct(l, fx[w0 + i].second, d.fring[i])) {
+                        assemble(l, fx[w0 + i].second, d.fring[i]);
+                        evict_src(l, fx[w0 + i].second);
+                    }
+                });
+            for (auto& t : th) t.join();
+            for (size_t i = 0; i < n; ++i) {
+                const int s = fx[w0 + i].first;
+                CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, d.fring[i], l.blob, cudaMemcpyHostToDevice, cs));
+                d.slot_owner[(size_t) s] = lid * 1024 + fx[w0 + i].second;
+                ++st.staged;
+            }
+        }
+        return true;
+    }
+    void evict_src(const Layer& l, int e) const {
+        const Src& s = l.src[(size_t) e];
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) os::drop_mapped(s.p[i], s.n[i]);
+    }
+
     void drop_src(const Layer& l, int e) const {
         static const bool on = [] {
             const char* v = ::mm3::env("MM3_LOAD_DROP_PAGES");
@@ -1556,11 +1812,19 @@ struct Model::Impl {
                                  "VRAM is staged this session - restart when the PC is quiet, or MM3_LANE_SPLIT=0\n");
     }
 
-    // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
-    // 4 to 16 GB (8 when the RAM is not known)
+    // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads):
+    // the RAM left to the OS beside the pinned pool and KV streaming's host cache: SAGUARO_MM3_RAM_HEADROOM_GB, else a
+    // tenth of the RAM (4-16 GB); on AMD 16 GB - ROCm's pinned host memory is TTM pages the kernel swaps out under
+    // pressure (a 9 GB headroom on 91 GB with a third of the experts read from the files: swap-ins at ~400 MB/s, a 1K
+    // prompt not read in 4 minutes), and the experts read from the files need the page cache
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB")) return std::max(0.0, std::atof(h)) * (1u << 30);
+#if defined(MAYA_USE_HIP)
+        return 16.0 * (1u << 30);
+#else
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
+#endif
     }
 
     // a layer's dense tensors' bytes in VRAM (the EXL3 matrices as stored, the F32 / BF16 vectors and matrices as F32),
@@ -2630,7 +2894,9 @@ struct Model::Impl {
                 }
             }
             if (!node_pools.empty()) pool = node_pools[0].first;   // (the pool is there: its experts below, by node)
-            while (want > 0 && node_pools.empty() && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
+            while (want > 0 && node_pools.empty() &&
+                   (pool_register() ? (pool = reg_map(want)) == nullptr
+                                    : cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess)) {
                 pool = nullptr;
                 cudaGetLastError();
                 const size_t next = want / 4 * 3;
@@ -2640,6 +2906,7 @@ struct Model::Impl {
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
             }
+            if (pool != nullptr && node_pools.empty() && pool_register()) pool_reg = want;
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
                 if (total > 0)
@@ -2872,7 +3139,10 @@ struct Model::Impl {
         const uint8_t* src = l.host_blob.empty() ? nullptr : l.host_blob[(size_t) e];
         if (src == nullptr) {
             CK(cudaStreamSynchronize(cs));
-            assemble(l, e, d.pin);
+            if (!assemble_direct(l, e, d.pin)) {
+                assemble(l, e, d.pin);
+                if (file_evict()) evict_src(l, e);
+            }
             src = d.pin;
         }
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, src, l.blob, cudaMemcpyHostToDevice, cs));
@@ -2884,7 +3154,10 @@ struct Model::Impl {
         const uint8_t* src = l.host_blob.empty() ? nullptr : l.host_blob[(size_t) e];
         if (src == nullptr) {
             CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
-            assemble(l, e, d.pin);
+            if (!assemble_direct(l, e, d.pin)) {
+                assemble(l, e, d.pin);
+                if (file_evict()) evict_src(l, e);
+            }
             src = d.pin;
         }
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, src, l.blob, cudaMemcpyHostToDevice, d.s));
@@ -3128,6 +3401,7 @@ struct Model::Impl {
         int* ng = ge + kWin * 8;
         std::vector<char> busy((size_t) d.n_slots, 0);
         std::vector<CpuExpert> cpu;
+        std::vector<int> from_files, from_slot;   // (file_evict: the CPU lane's experts from the files, their cpu index)
         std::vector<std::vector<std::pair<int, float>>> users;
         std::vector<std::pair<int, int>> order;   // the CPU entries (expert, its user) token by token, slot by slot
         std::vector<int> cpu_of((size_t) g.n_exp, -1);
@@ -3172,6 +3446,11 @@ struct Model::Impl {
                     if (cpu_of[(size_t) x] < 0) consider_promotion(l, d, x);
                     if (cpu_of[(size_t) x] < 0) {
                         cpu_of[(size_t) x] = (int) cpu.size();
+                        if (!pooled(l, x) && file_evict()) {
+                            from_files.push_back(x);
+                            from_slot.push_back((int) cpu.size());
+                            if (!direct() || !direct_covers(l.src[(size_t) x])) willneed_src(l, x);
+                        }
                         cpu.push_back(cpu_expert(l, x, 1.0f));
                         users.emplace_back();
                     }
@@ -3217,7 +3496,10 @@ struct Model::Impl {
         }
         if (with_cpu) {   // the CPU lane's parts while the device runs the others; then the word it waits on
             const double tl = now();
+            const std::vector<char> lane_ok = lane_direct(l, from_files, cpu, from_slot);
             lane_run_multi(cpu, users, rx, T, cpu_rows, &order);
+            for (size_t i = 0; i < from_files.size(); ++i)   // (the ones the mapping served: evict; the unbuffered
+                if (!lane_ok[i]) evict_src(l, from_files[i]);  //  reads never entered the page cache, nothing to evict)
             for (int t = 0; t < T; ++t) cpu_flags[t] = 0;
             for (const auto& u : users)
                 for (const auto& tu : u) cpu_flags[tu.first] = 1;
@@ -3531,6 +3813,7 @@ struct Model::Impl {
         unsigned long long* ph = d.plan_h;
         float* pw = (float*) (d.plan_h + 8);
         std::vector<CpuExpert> cpu;
+        std::vector<int> from_files, from_slot;   // (file_evict: the CPU lane's experts from the files, their cpu index)
         // (of the experts the CPU lane would take, lane_split's - ones in the pinned pool - to staging slots instead)
         int to_stage = 0, to_help = 0;
         // SAGUARO_MM3_DECODE_HELP=1: the card beside d (its NUMA node) stages and computes some of them over its own link
@@ -3579,6 +3862,11 @@ struct Model::Impl {
                 ++cpu_seen[li * g.n_exp + top[i]];
                 consider_promotion(l, d, top[i]);
                 ph[i] = 0;
+                if (!pooled(l, top[i]) && file_evict()) {
+                    from_files.push_back(top[i]);
+                    from_slot.push_back((int) cpu.size());
+                    if (!direct() || !direct_covers(l.src[(size_t) top[i]])) willneed_src(l, top[i]);
+                }
                 cpu.push_back(cpu_expert(l, top[i], pw[i]));
                 continue;
             }
@@ -3631,7 +3919,10 @@ struct Model::Impl {
             int flag = 0;
             if (!cpu.empty()) {
                 const double tl = now();
+                const std::vector<char> lane_ok = lane_direct(l, from_files, cpu, from_slot);
                 lane_run(cpu, d.xh_h, part);
+                for (size_t i = 0; i < from_files.size(); ++i)   // (mapping-served: evict; unbuffered: nothing to evict)
+                    if (!lane_ok[i]) evict_src(l, from_files[i]);
                 const double dt = now() - tl;
                 st.t_lane += dt;
                 flag = 1;
@@ -3820,6 +4111,14 @@ struct Model::Impl {
             if (&c != &d) CK(cudaSetDevice(c.id));
             if (p.staged) {
                 if (ov) CK(cudaStreamWaitEvent(c.cs, ov_ev(c, 2 + p.half), 0));   // (its half's last pass computed)
+                if (file_readers() > 0) {   // (the pass's experts the files serve: read side by side, then copied)
+                    std::vector<std::pair<int, int>> fx;
+                    for (int s = 0; s < c.n_slots; ++s) {
+                        const int e = p.slot_expert[(size_t) s];
+                        if (e >= 0 && c.slot_owner[(size_t) s] != lid * 1024 + e && !pooled(l, e)) fx.push_back({s, e});
+                    }
+                    if (!fx.empty() && !stage_files(l, c, lid, fx, ov ? c.cs : c.s, err)) return false;
+                }
                 for (int s = 0; s < c.n_slots; ++s) {
                     const int e = p.slot_expert[(size_t) s];
                     if (e < 0) continue;

@@ -7038,6 +7038,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if hip:
             rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    # AMD on Linux: the experts VRAM and RAM cannot both hold kept in the RAM store, read past the page cache
+    # (--ssd-cache auto; the engine turns it off where every expert fits in RAM) - RX 9070 XT + 91 GB, GSQ-RCO IQ2_XS:
+    # decode 4.4 -> 11.1 tok/s, the same prompt speed
+    if hip and not WIN and quant not in DS4_EXL3 and "--ssd-cache" not in args[:-1]:
+        args += ["--ssd-cache", "auto"]
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,

@@ -40,7 +40,7 @@ It first asks which model to set up:
   (211 GB) or [at 3.5 bits](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) (258 GB, about
   280 GB of VRAM and RAM; `--ds4-quant exl3-3.5`, its own folder; a second quant hard-links the Engram tables from the
   first instead of downloading them) and its two Engram tables from [DeepSeek's repo](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-   (203 GB), on its own engine (`build/saguaro-ds4`): Linux, NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer); on AMD the kernels pass their tests and the whole model has had a smoke test only ([docs/EXL3_HIP.md](EXL3_HIP.md)). It is fast with about 230 GB
+   (203 GB), on its own engine (`build/saguaro-ds4`): Linux, NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer); on AMD the kernels pass their tests and the whole model has had a smoke test only ([docs/EXL3_HIP.md](EXL3_HIP.md)); the GGUF quants do run on AMD: an RX 9070 XT with 91 GB of RAM writes ~13 tok/s with ISTA-DASLab's GSQ-RCO IQ2_XS, [AMD_SAGUARO.md](AMD_SAGUARO.md#deepseek-v41-flash-on-amd). It is fast with about 230 GB
   of VRAM and RAM together; with less, the setup warns and the engine reads the experts that do not fit from the
   model's files on the SSD (`--mmap-experts auto`), much slower - one RTX 3090 with 64 GB of RAM: prompts about 50
   tokens/s, answers 4-5 tokens/s (faster with `--dspark none`). The same steps with these differences: the
@@ -91,8 +91,9 @@ It first asks which model to set up:
   (197 GB with MiniMax's DSpark drafter; every file pinned and checked, `tools/mm3/download.json`) on its own engine
   (`build/saguaro-mm3`): NVIDIA from V100 on, Linux and Windows; on AMD (as GLM's EXL3 quants there: the
   kernels pass their tests on AMD, the whole model has not run on one yet) - on AMD, Project Maya's GGUF quants
-  (`--model minimax-maya-xs` / `minimax-maya-s`: [SETTINGS.md](SETTINGS.md#minimax-m31-flash)) are the tested way
-  (whether its engine builds for AMD in this version: [AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)).
+  (`--model minimax-maya-xs` / `minimax-maya-s`: [SETTINGS.md](SETTINGS.md#minimax-m31-flash)) run on one
+  (an RX 9070 XT with 91 GB of RAM: Maya-S 69-118 tok/s prompts, ~5.5 tok/s answers,
+  [AMD_SAGUARO.md](AMD_SAGUARO.md#minimax-m31-flash-on-amd)).
   About 250 GB of VRAM
   and RAM hold all of it; with less the setup warns. The same steps with these differences: the contexts are 32K-1M,
   the recommended one the largest (up to 256K) whose KV cache fits beside the model in this PC's VRAM + RAM, its RAM

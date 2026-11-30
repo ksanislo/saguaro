@@ -410,6 +410,25 @@ class Config(unittest.TestCase):
         p, c = self.write(args(vram_reserve_mib=900))                              # (NVIDIA: no line)
         self.assertNotIn("SAGUARO_VRAM_RESERVE_SETUP_MB", c.get("env") or {})
 
+    def test_hip_ram_store(self):
+        def store(quant, old=None, win=False):
+            for name in ("maya-ds4-hip.json", "saguaro-ds4-hip.json"):   # (the one before: either family's name)
+                (self.root / name).unlink(missing_ok=True)
+            if old is not None:
+                (self.root / "maya-ds4-hip.json").write_text(json.dumps(old))
+            pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201", "name": "RX 9070 XT", "vram_gb": 16}]}
+            with patch.object(maya, "WIN", win):
+                p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                          quant)
+            a = json.loads(p.read_text())["args"]
+            return a[a.index("--ssd-cache") + 1] if "--ssd-cache" in a else None
+        self.assertEqual(store("maya-s"), "auto")                     # (AMD, Linux, a GGUF: the RAM store)
+        self.assertIsNone(store("maya-s", win=True))                  # (Windows: as before)
+        self.assertIsNone(store("exl3"))                              # (the store holds a GGUF's experts only)
+        self.assertEqual(store("maya-s", {"args": ["--ssd-cache", "40"]}), "40")   # (the user's own, kept)
+        p, c = self.write(args())                                     # (NVIDIA: as before)
+        self.assertNotIn("--ssd-cache", c["args"])
+
 
 class Calibrate(unittest.TestCase):
     """./saguaro.sh --calibrate on a DeepSeek config: tools/calibrate_ds4_tp.py's result into the config and the store."""
