@@ -1,69 +1,95 @@
-# Fix report - REVIEW-RESULT.md (round 3) against the M5 branch (PROPOSAL 6/7, ADDENDUM 6/7)
+# Fix report - REVIEW-RESULT.md (round 1) against the F1 conversation-priority branch (ADDENDUM 4)
 
-The round-3 review: one FIX-FIRST finding and two nits - all three fixed, one commit each, the behavioural one
-verified by running the pre-fix file as well as the fixed. Fix range `f2743f44e..2a556279f` (69b74f0c5,
-26f2f201f, 2a556279f); the round-2 report is history, `78989b149`.
+The round-1 review: one FIX-FIRST finding, two lows and two wording nits. All five addressed, one commit each
+(`e9dff6f70`, `304fa8008`, `baad1054b`, `946690009`, `2104c6543`); the info item needs nothing and says so below.
+`serve/qfn_engine.py` and `engines/qfn/serve/server.py` untouched and nothing owed to
+`tools/saguaro/extract_qfn_engine.py`, per the review's own check that `serve/server.py` is not its source.
 
-## Finding 1 (FIX) - the Pinned RAM cell claims a give-back that never happened on Inkling 2 - fixed (69b74f0c5)
+## Finding 1 (FIX-FIRST) - the priority popover is clipped by its own cell, the control cannot be used - fixed (e9dff6f70)
 
-`serve/web/monitor.js`: the current / full contrast is gated on `engine_kind === "qfn"` (one `ramPair` in the
-cell's rule). The review's engine gate, not the `gave > 0` gate, for its stated reason: QFN's other relief route
-(`layer.cpp:1129`) shrinks tiers with no line to sum, so a sum gate can hide a real shrink; the engine gate is
-exact, because the pair is only two views of one tier where the INFO figure *is* the tier (QFN's `generate.cpp`
-INFO and STAT), no other engine reports an INFO `ram_gb` at all, and Inkling 2's pair is structurally apart
-(server.py's `ik2_log_facts` whole pinned set against `ik2_stat`'s that minus the VRAM cache - the 14.7 against
-4.7 its own `test_server.py:3416/:3424` pin). The give-back sentence needs no second gate: its line is QFN's own
-and `ExpertRamGaveback.poll` returns 0.0 for drivers without `log_path`/`log_start`, which is every ik2 run's.
+`serve/web/monitor.css`, the review's one-line fix: `.t-conv td:first-child { overflow: visible; }`. The P cell's
+only content is the control - no text, nothing the ellipsis rule was there to hide - so letting that one td
+overflow keeps every fixed-geometry rule the review listed: `table-layout: fixed` with the `<colgroup>` still
+gives the column its 28px and the row its 40px, every other cell keeps `.t td`'s `overflow:hidden`, and the
+absolute `.pctl__opts` (containing block `.pctl`) now has no clipping ancestor between it and its block, so it
+paints and takes pointer events. The two verifications the review asked for: the `prio__set` dot
+(`top:-1px/right:-2px`) sits inside the cell's padding box - the badge's right edge is at 20px of 28px, the
+dot's at 22px - so it painted before and paints now, unchanged; and `.twrap.is-all` is a scroll container whose
+clip is its own box, while the choices open right from the first column into the table's 820px `min-width`,
+never out of that box (a row at the bottom of the 560px scrollport clips its popover the way any dropdown in a
+scroll area does - the review's "clips only outside the scroll box"). The css note that had the clipping rule
+backwards ("no cell's overflow clips the choices (a descendant keeps the hover)") now states what happens;
+`REPORT-f1-conv-priority.md`'s repeat of that claim follows the fix in the same commit.
 
-Verified by running both files through one render (scratch script after `ram-check.mjs`, over `serve/web` and a
-copy of `f2743f44e`'s `monitor.js` in `scratch/w-r3/pre|post`): pre-fix the offload page's cell reads
-`160 · 4.7 / 14.7 GB` with "Full size 14.7 GiB at the start.", and with every expert in VRAM `0 · 0.0 / 14.7 GB`
-with the same sentence - a claimed 14.7 GiB give-back on a tier holding nothing; the fixed file shows `4.7 GB`
-and `0.0 GB` with no "Full size" and no other change, and QFN's cell is untouched (`71.2 / 96.0 GB`, the full
-give-back sentence).
+No test reads the stylesheet and the page-logic renders pin DOM strings without layout - the review's own
+explanation for why 98/98 missed this - so there was nothing to pin and the dashboard suite passes unchanged
+(98, node helper PASS).
 
-The test: `test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit` (the review's second option) now
-renders a fourth page - the ik2 INFO (`ram_gb 14.7`, `cache_gb 10.0`) with the STAT its `ik2_stat` derives
-(`vram_gb 10.0`, `ram_gb 4.7`) - and pins the cell to one figure three ways: the legend cell's GB text is
-`4.7 GB`, its tooltip carries no "Full size", and the page has no `4.7 / 14.7` anywhere; the QFN page now also
-pins its pair text `71.2 / 96.0 GB` (the extraction regex was widened from the title to the whole cell, the
-round-2 assertions keep working on `[0]`). Pre-fix that test fails (the cell text is the pair, verified over the
-`pre` copy), after it passes. `REPORT-m5-monitor-context.md` follows in the same commit: the ADDENDUM bullet
-says the contrast is on QFN, and the open-question line now states the gate and why the ik2 pair can never
-contrast.
+## Finding 2 (LOW) - the displayed level cannot be pinned - the pin fixed, the clear left out on purpose (304fa8008)
 
-## Finding 2 (NIT) - the two-card row shows an empty column when one card is absent - fixed (26f2f201f)
+`serve/web/monitor.js`: `pick()` dropped the `if (lvl !== p)` guard and always POSTs. The review left both
+halves to the fixer "consciously", so, consciously: **pin** - tapping the letter the row already shows is
+exactly "make this level the conversation's own", and since `p` is the shown level (a live row's running turn's
+own without an override) the no-op meant that was impossible; the POST now sets the override, the set-here dot
+appears and the level sticks past the turn. **Clear** - not added: the plan's body is exactly
+`{"priority": "high"|"normal"|"low"}`, un-setting is an API change the plan did not ask for (a fourth name or a
+null would move the 400 contract its tests pin), and setting the level the conversation's requests already use
+gets the same run-level with the dot on. Both halves written into the report's Decisions next to the key-gate
+bullet; the page-logic tests render the control and never click it, so nothing pinned the no-op and 98/98 stands
+(verified after the change, node helper PASS).
 
-`serve/web/monitor.css`: `.row2 > :only-child { grid-column: 1 / -1; }` - the review's rule - so the lone
-Context card spans the row when the engine reports no expert tiers (dense: no STAT; the ik2 drafts-only STAT
-this branch renders at `test_dashboard.py:2117`; hy4 `experts=0`), while two cards keep the 1fr/1fr pair. The
-review's parenthetical asked for the same rule at the 1020px fold; it is deliberately not repeated there:
-`.row2` itself sits outside the media query, so the new rule already applies at the fold, where one column makes
-the span what auto-placement gives anyway - a duplicate would be a rule with no effect, the kind round-2
-finding 2 flagged. The reverse case (no `max_context`, the review calls it theoretical) needs nothing: the lone
-Experts card auto-places in the first track, and the half-width complaint was the Context card's. No test reads
-the stylesheet and no render asserts CSS, so there was nothing to pin; the page-logic renders keep passing.
+## Finding 3 (LOW) - an older queued turn never takes the override - fixed, with a test (baad1054b)
 
-## Finding 3 (NIT) - the task report trails the branch it describes - fixed (2a556279f)
+`serve/server.py`: `set_conv_priority` updates the decision level (`stat.prio`, plus the display name) of
+every turn the row carries, not just `c.stat` - `for st in list(self.waiting) + list(self.running): if st.conv
+is c` under `status_lock`, which is exactly the live turns (a stat enters `waiting` in the same locked block
+`_conv_open` names it on the row and leaves it for `running` at its turn's start, likewise under the lock). What
+was wrong: `_conv_open` hands `c.stat` to the newest request while an older one still queues, that turn decides
+at its own `stat.prio`, so it was never told and ran its whole turn at its request's level - the "moves at its
+first pause point" the report claimed only held for whoever was `c.stat`. What deliberately does NOT move:
+`stat.fifo_prio` and any queue entry - a runner keeps regrading its own held grant at its own tick/pause point
+(`regrade_held`), so the (level, thread) pairing, the `_yields` counting and the release-level logic stay
+untouched; the new turn's first tick regrades and everything balances.
 
-`REPORT-m5-monitor-context.md`: the tests-run table's final row reads `serve.test_dashboard` (97) with the note
-that that is 94 plus the three page-logic tests the fix rounds added (the review's count, verified here), and
-the "Tests updated and added" bullet names all four new `serve/test_dashboard.py` tests with what each pins -
-`test_memory_pressure_gets_a_banner` (plus its parking-off half, true since b5ad3278c),
-`test_the_context_card_is_a_headline_a_bar_a_legend_and_a_disclosure`,
-`test_tier_advice_never_prints_without_the_experts_card` (with the round-2 hy4 page) and
-`test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit` (with this round's ik2 pair) - as the plan
-asks of the report, rather than leaving them to this file alone.
+Test: `ConversationPriority.test_every_turn_of_the_row_takes_the_level_not_just_its_newest` - turn 1 of a row
+completes (its prompt parks with the row), then a blocker holds the engine while the row's two next turns
+(prefix-continuing message lists) queue behind it; the test pins the shape of the finding (the older queued
+stat is not `c.stat` - the newer is, checked by prompt length and identity under the lock), sets the row high,
+and pins: both stats' `prio`/`priority` at high, both `fifo_prio` still at the claimed level, then both turns
+run out with `_held == []`, `_yields == 0`, FIFO free. It fails on the pre-fix file - run against a
+`scratch/` copy of HEAD's `server.py`: `[(1, 'normal'), (2, 'high')] != [(2, 'high'), (2, 'high')]`, the older
+stat left behind - and passes on the fixed one.
 
-## Tests run (the plan's modules, one at a time, this checkout)
+Same commit, one test-hygiene fix the full-module run caught: the forward-race test started `b` outside its
+`redirect_stdout`, and under load A's step-aside tick printed `a low answer paused` between `b.start()` and the
+`with` - the line landed on real stdout and the assertion lost it (old flake of that pattern, not new code:
+the same test passes alone, before and after). `b.start()` moved inside the capture; the full module then ran
+green twice.
 
-`serve.test_dashboard` 97 OK (after finding 1 and at the tip; the touched test alone first, and the extended
-test over the pre-fix file in `scratch/` as described above) · `serve.test_server` 188 OK ·
-`tools/test_helper_dashboard.mjs` PASS (it renders the Tiers card and Banners the finding touched). One note:
-run as `python -m serve.test_server` that module reports "Ran 185" - the same gap reproduces at the branch base
-`f7339a90c` (185 that way, 188 as `python -m unittest serve.test_server`, checked in a scratch worktree), so it
-is a pre-existing quirk of loading that module as `__main__`, not this branch's; the review's 188 is the
-`unittest` form, which is what is quoted here.
+## Finding 4 (NIT) - "anymore" for ids never known - fixed (946690009)
 
-No change to `serve/qfn_engine.py` or `engines/qfn/serve/server.py`: all three fixes live in `serve/web/`, its
-test and the report, so nothing was owed to `tools/saguaro/extract_qfn_engine.py`.
+`serve/server.py`: the route's 404 message is now `no conversation {cid} in the cache` - the cache holds it now
+or it does not, which is the whole truth the route has either way; splitting never-known from gone-from-cache
+would need the server to remember ids it has forgotten, for a message nobody parses. The test pins the id in
+the message, not the wording, and `ConversationPriorityApi` passes.
+
+## Finding 5 (NIT) - the stray leading spaces in docs/SETTINGS.md - fixed (2104c6543)
+
+The docs commit shifted the three untouched lines of the previous paragraph by one leading space and put the
+same space on every line of its new paragraph. All of it un-shifted: the three lines are byte-for-byte the base
+again (diff against `8ae1a5df3` over the file is pure addition now), and the paragraph opens at column 0 like
+every other bold paragraph in the file. No rendering change - the review is right that it was pure churn, which
+is why it ends as no churn.
+
+## Finding 6 (INFO) - the key-gate reading - no change
+
+The review notes it and does not dispute it: 401 only when the server has a key, no gate when it has none,
+matching every other POST. Nothing to fix; it stays documented in the report's Decisions.
+
+## Tests run (the plan's modules, one at a time, at the tip `2104c6543`)
+
+`serve.test_priority` 87 OK (86 + the new race; once red mid-round from the capture flake above, green after),
+`serve.test_server` 188 OK, `serve.test_dashboard` 98 OK (after the css fix and again at the tip),
+`node tools/test_helper_dashboard.mjs .` PASS. `REPORT-f1-conv-priority.md` follows each fix: the clip claim,
+the pick's always-post, the every-turn set and its queue bullet, and the 87. Scratch material (pre/post server
+copies, run logs) lives under `scratch/` and is not part of the diff.
