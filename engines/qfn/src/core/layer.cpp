@@ -2592,18 +2592,22 @@ bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaStat
             const int64_t hlim = st.host_gate == nullptr
                                      ? lim
                                      : std::max<int64_t>(0, std::min<int64_t>(lim, st.host_gate->backed.load(std::memory_order_relaxed) - p0));
-            strata::core::HostGateGuard host_guard(st.host_gate);
-            if (hlim > 0 && st.host.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.host.k_q, st.host.k_scale, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
-            else if (hlim > 0 && st.host.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.host.k_pool, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
-            if (st.kv_mode != 1) {   // a streamed state's VRAM refills from its host copy (reset below)
-                const int64_t b0 = st.kv_mode == 2 ? std::max<int64_t>(0, nb - st.n_slots) : 0;
-                if (st.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.k_q, st.k_scale, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
-                else if (st.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.k_pool, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
-            }
-            if (st.idx_pooled_rows > 2 && st.idx_pooled != nullptr) {
-                strata::kernels::idx_pooled_rerotate(st.idx_pooled, 0, std::min<int64_t>(cells / s.idx_block, st.idx_pooled_rows),
-                                                     p0, lim, tab_dev, (int) s.idx_dim, cs, pthw_dev, pb);
-                if (p0 == 0) strata::kernels::idx_pooled_rerotate(st.idx_dead, 0, 1, 0, 1, tab_dev, (int) s.idx_dim, cs, nullptr, pb);
+            {   // P125z2 FIX-FIRST 6: the guard covers the re-rotation ENQUEUE only. The cudaStreamSynchronize below
+                // is OUTSIDE the hold (the plan rule: never a guard across a synchronize) - a give-back waiting to
+                // drain this thread's reader count would otherwise stall for the whole re-rotation.
+                strata::core::HostGateGuard host_guard(st.host_gate);
+                if (hlim > 0 && st.host.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.host.k_q, st.host.k_scale, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
+                else if (hlim > 0 && st.host.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.host.k_pool, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
+                if (st.kv_mode != 1) {   // a streamed state's VRAM refills from its host copy (reset below)
+                    const int64_t b0 = st.kv_mode == 2 ? std::max<int64_t>(0, nb - st.n_slots) : 0;
+                    if (st.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.k_q, st.k_scale, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
+                    else if (st.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.k_pool, st.page_table, b0, nb, p0, lim, tab_dev, s, cs, pthw_dev, pb);
+                }
+                if (st.idx_pooled_rows > 2 && st.idx_pooled != nullptr) {
+                    strata::kernels::idx_pooled_rerotate(st.idx_pooled, 0, std::min<int64_t>(cells / s.idx_block, st.idx_pooled_rows),
+                                                         p0, lim, tab_dev, (int) s.idx_dim, cs, pthw_dev, pb);
+                    if (p0 == 0) strata::kernels::idx_pooled_rerotate(st.idx_dead, 0, 1, 0, 1, tab_dev, (int) s.idx_dim, cs, nullptr, pb);
+                }
             }
             if (cudaStreamSynchronize(cs) != cudaSuccess) { ok = false; break; }
         }

@@ -3957,6 +3957,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool host_covers = qsa_host_write_covers(st, p0 + T + s.page_size);
                         const strata::kernels::KvHostPools* host_w =
                             (host_by_dma || !host_covers) ? nullptr : &st.host;
+                        {   // P125z2 FIX-FIRST 6: the guard spans the host-writing ENQUEUE only (the append, the DMA
+                            // and the keep/fingerprint below). It closes before the debug SAGUARO_SEL_OVERLAP /
+                            // SAGUARO_IDX_FP16_CHECK / SAGUARO_QSA_DUMP blocks, whose cudaStreamSynchronise, file I/O
+                            // and dump mutex would otherwise be held against a give-back waiting to drain this reader.
                         strata::core::HostGateGuard host_gate(st.host_gate);
                         if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                             // streamed: each half writes its part of the host copy and of the staging pool
@@ -4000,6 +4004,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::kernels::kv_pool_block_hash(pools_of(*stg, m.ident_table), st.host,
                                     core::qsa_kv_format(st), wm, s, &m.keep_hash[(size_t) keep_li], m.cs);
                         }
+                        }   // P125z2 FIX-FIRST 6: host_gate guard released here (the append/DMA enqueue is queued)
                         if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                         split_q(Qf, q, T, m.cs);
                         rms_rows(q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
