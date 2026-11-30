@@ -21,6 +21,6 @@
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
     <text x="180" y="92" font-size="66" font-weight="700" fill="#1f2328" letter-spacing="-1">Saguaro</text>
     <rect x="183" y="108" width="214" height="6" rx="3" fill="url(#bar)"/>
-    <text x="182" y="146" font-size="23" fill="#59636e">Big MoE models on the GPUs you already have</text>
+    <text x="182" y="146" font-size="23" fill="#59636e">Big models. Everyday hardware.</text>
   </g>
 </svg>

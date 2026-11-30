@@ -15,7 +15,7 @@
 
 <p align="center">
   GLM-5.3-Flash · DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Qwen3.8-Flash-Next · Hy4-Flash · Inkling 2 Mini<br>
-  on a workstation with a few 16-24 GB cards, or one card and plenty of RAM. Nothing leaves your machine.
+  on a single-GPU desktop or a multi-GPU server, with plenty of RAM or a fast SSD. Your AI stays fully local.
 </p>
 
 <br>
