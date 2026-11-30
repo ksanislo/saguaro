@@ -8101,13 +8101,28 @@ int main(int argc, char** argv) {
     }
     // P125z2: re-capture if the elastic host copies moved while the graphs were not running (the captured
     // graphs bake the host bases; a give-back's epoch bump says they are stale - refuse to replay them).
+    // Review #11 F6: a FAILED re-capture no longer ends the engine. A capture failure is transient company
+    // (a hiccup that the gated capture now keeps a give-back's device sync out of, a VRAM/pin moment), so
+    // try once more after a short pause; if that fails too, keep serving: the token graph does not use gr,
+    // and the NEXT token retries the capture (the uncaptured gr is re-captured here on sight, so a hiccup
+    // costs a detour, not a restart - the shape token_graphs_stale already gives the token graph). Only
+    // when neither graph can serve the token at all does the caller's `return 1` remain reachable.
     auto graphs_stale = [&ss, &gr, &wt, &g, &d_parts, &o, multi_gpu, &split_at]() {
-        if (!gr.captured || gr.host_epoch == 0) return false;
-        if (strata::core::session_host_epoch(ss) == gr.host_epoch) return false;
-        strata::core::session_graphs_free(gr);
+        if (gr.captured && gr.host_epoch != 0 &&
+            !strata::core::host_graph_stale(gr.host_epoch, strata::core::session_host_epoch(ss)))
+            return false;   // current
+        if (gr.captured) strata::core::session_graphs_free(gr);
         std::string e2;
-        return !strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
-                                              multi_gpu ? split_at[0] : -1);
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the one retry (a transient hiccup)
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::fprintf(stderr, "saguaro generate: the layer graphs re-capture failed (%s); retrying next token\n",
+                     e2.c_str());
+        return true;
     };
 
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
@@ -25578,7 +25593,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return 1;
             }
         } else {
-            if (graphs_stale()) return 1;   // P125z2
+            if (graphs_stale()) {
+                // P125z2; review #11 F6: the re-capture failed even after its retry. The token graph serves
+                // this token without gr (session_run_token never touches it) and the next token retries the
+                // capture; only with nothing able to serve the token does the run end here.
+                if (!tgraph.captured) return 1;
+                std::fprintf(stderr, "saguaro generate: serving this token on the token graph "
+                                     "(layer-graph capture failed, re-trying next token)\n");
+            }
             token_graphs_stale();           // P125z2 FIX-FIRST 4: re-capture the token graph if the copies moved
             strata::core::doorbell_reset(db);
             if (tgraph.captured) {
@@ -25587,7 +25609,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // FIX-FIRST 4: session_run_token refuses a moved-copy BEFORE any launch (its gated check runs
                     // first), so a staleness refusal left the token untouched - drop to the layer-graph loop for
                     // this token instead of exiting. A non-staleness failure (a real graph error) still exits.
-                    if (tgraph.host_epoch != 0 && strata::core::session_host_epoch(ss) != tgraph.host_epoch) {
+                    if (tgraph.host_epoch != 0 && strata::core::host_graph_stale(tgraph.host_epoch,
+                                                                                 strata::core::session_host_epoch(ss))) {
                         std::fprintf(stderr, "saguaro generate: %s (token graph re-registering, using session_loop)\n",
                                      err.c_str());
                         strata::core::token_graph_free(tgraph);
