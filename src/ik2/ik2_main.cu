@@ -27,6 +27,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#include "ik2_tier.hpp"  // (the VRAM tier's order: upstream v1.1.85, two_setup's cand-sort)
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
 #include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
@@ -2926,6 +2927,10 @@ struct OffState {
     std::vector<std::vector<cudaEvent_t>> ring_free, ring_full;
     std::vector<int> ring_hand;
     k::OffFetch* fl = nullptr;
+    // (drafting on the offload path: a verify window's staging - a pool a slot size of kOffWin slots, its own so
+    //  that the tokens' and the prompts' ring stay as they are - and its copies' lists)
+    std::vector<k::OffStage> wstage;
+    k::OffFetch* flw = nullptr;
     k::OffCount* cnt = nullptr;         // (device)
     uint32_t* heat = nullptr;           // [n_layer * E] (device): picks since load
     int blocks = 0;                     // off_fetch_copy's grid
@@ -3659,6 +3664,17 @@ struct TwoGpu {
     k::OffFetch* afl = nullptr;
     cudaEvent_t ev_af = nullptr, ev_ad = nullptr;
     bool apend = false;
+    // (the mail hand-off, upstream's SAGUARO_IK2_PEER_DIRECT_SIGNAL - kept from upstream, never taken here:
+    //  g_peer[p].mail is never set, so none of it runs; the kernels link as the dead code the mail blocks call)
+    bool mail = false;
+    unsigned char* mail_h = nullptr;   // the ring: pinned host memory
+    unsigned char* mail_d0 = nullptr;  // its bytes as GPU 0 addresses them
+    unsigned char* mail_d1 = nullptr;  // ... as GPU 1 does
+    float* rcv = nullptr;              // on GPU 1: a visit's x and logits, copied in from the slot
+    k::MailLayout ml;
+    unsigned long long visits = 0;    // the visits handed over; their numbers are the low 32 bits (T.n)
+    unsigned n = 0;                    // the last visit's number: a slot's words are compared with it
+    cudaEvent_t ev_mail = nullptr;     // GPU 0's stream, after a visit's message: GPU 1's stream waits it
 };
 // (a peer's table: an expert it fetches into its staging when a token picks it - off_peer_plan's mark)
 const uint8_t* const kFetchHere = (const uint8_t*) (uintptr_t) 2;
@@ -3687,6 +3703,7 @@ std::vector<uint8_t> g_fby;
 // on the whole h give its part of y, GPU 0 takes the parts into the pick's row: every value the one GPU 0 would make
 // (GPUs of one kind), mode A's answers.  g_fby: kPartBy for those experts; g_fhold_d: kPartBy, the part rows' take.
 constexpr uint8_t kPartBy = 0xFE;
+constexpr int kOffWin = 64;        // a window's picks at most (8 tokens of 8)
 // (a verify window's misses in parts too - SAGUARO_IK2_PART_WIN, on with SAGUARO_IK2_PART: the same rows of every pick, a window's
 //  picks at most kOffWin; its part groups' copies in kPartWinFl lists)
 constexpr int kPartRows = kOffWin > k::kOffMaxK ? kOffWin : k::kOffMaxK;
@@ -5137,7 +5154,6 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     }
                 }
             }
-            }
         }
         const bool fork = g_off_dynamic && (g_split_mode == 1 || g_split_mode == 2);
         const int* cls_moe = g_off_dynamic && (g_split_mode == 1 || g_split_mode == 3) ? g_offs.cls_dyn : nullptr;   // (null: unsplit)
@@ -6484,7 +6500,7 @@ bool win_by_picks(const Layer& Ly) {
 }
 // a window's groups' experts (blob / n / tok / row [S][GM], x [T][C]): h [S][F] and y [S][Cy] (Cy rows of down at
 // off_down; F rows of gate | up at blob, up at eb0) - on device d's pick arrays set (set 0 whole, 1 parts)
-void win_experts(const Layer& Ly, const Config& c, int d, int set, const uint8_t** blob, const int* n, const int* tok,
+void win_experts(const Layer& Ly, const Config& c, int d, int set, const uint8_t* const* blob, const int* n, const int* tok,
                  const int* row, int S, size_t eb0, int F, const float* x, const float* sg, const float* su,
                  uint16_t* h16, size_t off_down, const uint16_t* hin, int Cy, float* y32, cudaStream_t s, bool gu,
                  bool down) {
@@ -10467,6 +10483,8 @@ void hot_idle(Model& M, Stop&& stop) {
         hot_do(M, 8);
         if ((now() - t0) * 1e3 >= min_ms && stop()) break;
     }
+}
+
 // SAGUARO_IK2_DRAFT_SNAP: a drafter's windowed rings may hold rows of a dropped continuation, so a drafter's run keeps
 // a STOPped read only with it on.  READY's `keepread` word and the stopped read's keep ask the same question the same
 // way, so it is asked once here (the word is what serve/server.py gates its read preemption on, parity audit).
@@ -15481,7 +15499,6 @@ int main(int argc, char** argv) {
         hot_save(M);
         hot_say(stderr, "at the end");
     }
-    g_cpu.reset();
     g_offs.lane.reset();
     return 0;
 }

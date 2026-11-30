@@ -4952,6 +4952,27 @@ __global__ void mv_blocks_kernel(int type, const uint8_t* W, int N, int K, size_
     }
 }
 
+// mv_blocks_kernel for a verify window's T tokens: a block's rows for each token in turn (its x in shared memory, the
+// rows' blocks read again from the cache, not from the memory), with the one-token kernel's row dots - every token's
+// y the same to the bit, the matrix read from the memory once for the window
+template <int WARPS, int ROWS>
+__global__ void mv_blocks_rows_kernel(int type, const uint8_t* W, int N, int K, size_t rb, const float* x, int x_ld,
+                                      int T, float* y, int y_ld) {
+    extern __shared__ float xs[];
+    const int warp = threadIdx.x >> 5;
+    for (int t = 0; t < T; ++t) {
+        if (t) __syncthreads();
+        load_xs_f32(x + (size_t) t * x_ld, K, xs);
+        __syncthreads();
+        for (int j = 0; j < ROWS; ++j) {
+            const int row = (blockIdx.x * WARPS + warp) * ROWS + j;
+            if (row >= N) break;
+            const float v = row_dot(type, W + (size_t) row * rb, xs, K);
+            if ((threadIdx.x & 31) == 0) y[(size_t) t * y_ld + row] = v;
+        }
+    }
+}
+
 // one block a head, 4 warps: register Flash-Decode online softmax per warp, 1 SMEM combine
 template <class KV>
 __global__ void attn_decode_kernel(const float* q, const float* r, const float* sink, const KV* kc, const KV* vc,
@@ -8786,6 +8807,10 @@ void launch_mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, 
                                     xp_floats(K) * 4, s>>>(type, W, N, K, mv_row_bytes(type, K), x, y); else mv_blocks_kernel<WARPS, ROWS><<<(unsigned) ((N + WARPS * ROWS - 1) / (WARPS * ROWS)), WARPS * 32,
                                     xp_floats(K) * 4, s>>>(type, W, N, K, mv_row_bytes(type, K), x, y);
 }
+
+static bool q6k_cols_fits(int type, int K, const float* x, int T);
+static void q6k_cols(const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
+                     cudaStream_t s);
 
 void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* y, cudaStream_t s) {
     if (N <= 0) return;

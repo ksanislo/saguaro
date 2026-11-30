@@ -172,6 +172,7 @@ uint16_t f2bf_host(float f) {   // (round to nearest even: exact for a value tha
 struct Src {
     StFile st;                              // mtp.safetensors
     std::unique_ptr<maya::GgufFile> g;    // or the GGUF
+    bool verbatim = false;                  // (a GGUF that keeps the safetensors names, under "mtp.": arch inkling2-mtp)
 };
 
 bool is_gguf(const std::string& path) {
@@ -183,7 +184,8 @@ bool is_gguf(const std::string& path) {
     return yes;
 }
 
-std::string gguf_name(const std::string& n) {
+std::string gguf_name(const std::string& n, bool verbatim) {
+    if (verbatim) return "mtp." + n;
     static const std::map<std::string, std::string> top = {
         {"fuse_weight", "dspark_fuse.weight"},
         {"mask_embed", "mask_embd.weight"},
@@ -222,7 +224,7 @@ std::string gguf_name(const std::string& n) {
 
 // the GGUF tensor of a safetensors name, its shape checked (GGUF dims run the other way: [in, out])
 const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::vector<int64_t>& shape) {
-    const std::string gn = gguf_name(n);
+    const std::string gn = gguf_name(n, s.verbatim);
     const maya::TensorInfo* t = s.g->find(gn);
     if (!t) throw std::runtime_error("drafter: no tensor " + gn + " in the GGUF");
     bool same = t->shape.size() == shape.size();
@@ -234,8 +236,8 @@ const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::
 // the first dimension (safetensors order) of a tensor
 int64_t src_dim0(const Src& s, const std::string& n) {
     if (s.g) {
-        const maya::TensorInfo* t = s.g->find(gguf_name(n));
-        if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n));
+        const maya::TensorInfo* t = s.g->find(gguf_name(n, s.verbatim));
+        if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n, s.verbatim));
         return (int64_t) t->shape[1];
     }
     const auto it = s.st.t.find(n);
@@ -747,6 +749,8 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     for (int i = 0; i < layers; ++i)
         local[i] = mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids);
     if (f.g) {
+        const auto* arch = f.g->get("general.architecture");
+        f.verbatim = arch && arch->s == "inkling2-mtp";
         check_gguf(*f.g, C, layers, d->H, d->KV, d->F, d->taps, local);
         // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile, sm_75 on; else their
         //  values in BF16, as mtp.safetensors' are read)
