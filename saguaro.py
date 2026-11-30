@@ -614,6 +614,23 @@ DS4_UD_LISTED = ("gguf-iq1_m", "gguf-iq3_s")   # (UD-IQ3_S: close to Q8's qualit
 DS4_ABL = ("abliterated-128g", "abliterated-256g")
 DS4_ABL_ALIAS = "abliterated"
 DS4_ABL_MODEL_NAME = "deepseek-v4.1-flash-abliterated"
+# ERNIE-5.5-Flash-Preview on the same engine (upstream PR #1360, docs/ERNIE55.md): baidu's model in peasantsmith's
+# Maya GGUF quants, packed by tools/ds4/pack_ernie55.py.  A deepseek-family config of a model of its own
+# (maya_quants.ERNIE: its card and files are not DeepSeek's, saguaro-ds4 and its K/V machinery are): --model
+# ERNIE-5.5-Flash, its files asked by --ds4-quant ernie-xs / -s / -m.  The manifest lists the shards with their sizes
+# and sha256 once they are pinned - until then --model-dir takes a folder of them already on this PC.
+ERNIE = Q.ERNIE                                        # "ERNIE-5.5-Flash"
+ERNIE_MODEL_NAME = "ernie-5.5-flash-preview"           # the config's model_name (the API's id)
+ERNIE_MANIFEST = ROOT / "tools" / "ds4" / "download_ernie55.json"
+ERNIE_PACK_TOOLS = ("tools/ds4/pack_ernie55.py", "tools/strata_tokenizer.py", "tools/ds4/ernie55_chat_template.jinja")
+ERNIE_QUANTS = Q.ERNIE_QUANTS                          # ernie-xs / ernie-s / ernie-m -> Maya-XS / -S / -M
+ERNIE_ALIAS = "ernie"
+ERNIE_MEMORY_GB = {"ernie-xs": 65.0, "ernie-s": 81.0, "ernie-m": 127.0}   # VRAM + RAM holding each (docs/ERNIE55.md)
+# (the engine's ernie path stops at 128K for now - a 1M context on it is E1's "note for later")
+ERNIE_CONTEXTS = [32768, 65536, 131072]
+ERNIE_DEFAULT_CONTEXT = 32768
+ERNIE_SAMPLING = {"temperature": 1.0, "top_p": 0.95}   # baidu's generation_config.json (docs/ERNIE55.md)
+ERNIE_KV_GB = 1.1                                      # a 128K context's caches on a 12 GB card (docs/ERNIE55.md)
 DS4_DEFAULT_QUANT = "gguf-q8"
 DS4_GGUF_MIN_CC = 70
 # (the model's own reach, natively: 1M positions - its config's max_position_embeddings, nothing scaled; 512K and 1M
@@ -780,10 +797,10 @@ IK2_DIR = "saguaro-ik2"                            # (in the model's folder: tok
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: SAGUARO_IK2_WARM)
 # (the setup's model question; "qfn" is a family of its own: maya_quants.family_of reads its configs by it)
-FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ik2")
+FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ik2", "ernie")
 FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN,
                 "hy4": HY4_SHOWN,
-                "ik2": IK2_SHOWN}
+                "ik2": IK2_SHOWN, "ernie": ERNIE}
 # The models a backend has no engine for in this version (family_unavailable): the model list marks them, the setup
 # stops on them. Take one out when its engine builds and runs there - and update docs/AMD_SAGUARO.md's table with it.
 NO_ENGINE = {
@@ -2202,8 +2219,9 @@ def is_qfn_config(cfg: dict) -> bool:
 
 def setup_family(cfg: dict) -> str:
     """The setup's model choice a config came from: config_family (CYBER-FROST's old-engine config reads "qfn" too:
-    its model is QFN's quant now, migrate_cyber_frost rewrites the config)."""
-    return config_family(cfg)
+    its model is QFN's quant now, migrate_cyber_frost rewrites the config); ERNIE's config reads "ernie" (its server
+    family stays "deepseek" - one engine, its card and files are not DeepSeek's)."""
+    return "ernie" if Q.ernie_key(cfg) else config_family(cfg)
 
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
@@ -2215,8 +2233,8 @@ PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qfn")
 
 def check_parallel(a, family: str) -> None:
     if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
-        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": IK2_SHOWN, "qfn": QFN_SHOWN}.get(
-            family, Q.SHOWN.get(family, family))
+        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": IK2_SHOWN, "qfn": QFN_SHOWN,
+                 "ernie": ERNIE}.get(family, Q.SHOWN.get(family, family))
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
@@ -2226,7 +2244,7 @@ def choose_family(a, prev: dict) -> str:
     """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft), else asked - the model set up before
     is the default."""
     if a.model:
-        return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", IK2: "ik2"}.get(a.model, "glm")
+        return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", IK2: "ik2", ERNIE: "ernie"}.get(a.model, "glm")
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir and prev and setup_family(prev) not in ("glm", None, ""):   # (a setup again of a QFN / other config:
         return setup_family(prev)                      #  --gguf-dir names that model's files, not GLM's)
@@ -2270,7 +2288,12 @@ def choose_family(a, prev: dict) -> str:
             (QFN_SHOWN, (f"recommended for this PC ({Q.QFN_QUANTS[qfn_q]})" if qfn_q else None)
              if fit == "qfn" else "new", qfn_about()),
             (HY4_SHOWN, "recommended for this PC" if fit == "hy4" else "new", hy4_about(here)),
-            (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about())]
+            (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about()),
+            (ERNIE, "new",
+             "Baidu's ERNIE-5.5-Flash-Preview (~300B) on DeepSeek's engine (saguaro-ds4): peasantsmith's Maya quants "
+             "- Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB) or Maya-M IQ3_S (127 GB of VRAM + RAM), the experts "
+             "that do not fit read from RAM and the SSD; NVIDIA from V100 on and AMD, Linux; its own think blocks "
+             "and tool calls, a 128K context, and an opt-in AMD side card reading experts beside the NVIDIA one.")]
     for i, f in enumerate(FAMILIES):   # (a model this PC's GPUs have no engine for: listed, with the reason)
         why = family_unavailable(f, backend)
         if why:
@@ -6032,6 +6055,8 @@ def set_up(a, prev: dict) -> Path | None:
                      c.get("backend", "cuda") == a.backend), {})
     if family == "deepseek":
         return set_up_ds4(a, prev)
+    if family == "ernie":                              # (ERNIE-5.5-Flash on the same saguaro-ds4: its own steps)
+        return set_up_ernie(a, prev)
     if family == "minimax":
         return set_up_mm3(a, prev)
     if family == "qfn":
@@ -7080,6 +7105,8 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = choose_ds4_quant(a, prev)
+    if quant in ERNIE_QUANTS:                          # (--ds4-quant ernie-*: ERNIE on this same engine - its steps)
+        return set_up_ernie(a, prev, quant)
     gguf = quant not in DS4_EXL3
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
     step(2, "your choices")                            # 2
@@ -7173,6 +7200,265 @@ def set_up_ds4(a, prev: dict) -> Path | None:
             if S.UI is not None:
                 S.UI.step(9, "speed calibration: the DSpark drafter or none")
             speed_calibration(cfg_path)
+    return cfg_path
+
+
+# ------------------------------------------------------------------------------------------------ ERNIE-5.5-Flash (saguaro-ds4's ernie55 path, docs/ERNIE55.md)
+def ernie_recommended(vram: float, ram: float) -> str:
+    """The ERNIE quant this PC's VRAM + RAM hold: the largest of the three whose figure (ERNIE_MEMORY_GB, the PR's)
+    the PC reaches, else the smallest."""
+    fit = [k for k in ERNIE_QUANTS if vram + ram >= ERNIE_MEMORY_GB[k]]
+    return max(fit, key=lambda k: ERNIE_MEMORY_GB[k]) if fit else min(ERNIE_QUANTS, key=lambda k: ERNIE_MEMORY_GB[k])
+
+
+def choose_ernie_quant(a, prev: dict) -> str:
+    """--ds4-quant ernie-xs / ernie-s / ernie-m (--ds4-quant ernie: the one this PC's memory holds), else the one set
+    up before, else asked (the one that fits this PC recommended)."""
+    if getattr(a, "ds4_quant", None):
+        q = a.ds4_quant
+        if q == ERNIE_ALIAS:
+            try:
+                cards, have = setup_cards(getattr(a, "backend", None) or "cuda"), mem_gb()[0]
+            except Exception:  # noqa: BLE001 - no GPU tools: the smallest, the same as an unreadable PC below
+                cards, have = [], 0.0
+            return ernie_recommended(sum(g.get("vram_gb", 0) for g in cards), have)
+        return q
+    before = (prev.get("installer") or {}).get("ds4_quant")
+    keys = list(ERNIE_QUANTS)
+    default = before if before in keys else None
+    try:
+        vram = sum(g.get("vram_gb", 0) for g in setup_cards(getattr(a, "backend", None) or "cuda"))
+    except Exception:  # noqa: BLE001 - no GPU tools: no figure for this PC
+        vram = 0.0
+    rec = ernie_recommended(vram, mem_gb()[0])
+    default = default or rec
+    about = {"ernie-xs": "the experts in IQ1_S: ~65 GB of VRAM + RAM hold it - for a PC with about 80 GB",
+             "ernie-s": "the experts in IQ2_XXS: ~81 GB of VRAM + RAM hold it, the quant the engine was measured on",
+             "ernie-m": "the experts in IQ3_S: ~127 GB of VRAM + RAM hold it, the closest of the three"}
+    pick = choose(f"Which files of {ERNIE}?",
+                  ["Peasantsmith's Maya quants of baidu's ERNIE-5.5-Flash-Preview, read by saguaro-ds4 on any NVIDIA",
+                   "GPU from Volta (V100) on and on AMD: the experts that do not fit in VRAM are read from RAM and "
+                   "the SSD."],
+                  [(f"{ERNIE} {ERNIE_QUANTS[k]}", "recommended for this PC" if k == rec else None,
+                    about[k] + (f" (this PC: {vram + mem_gb()[0]:.0f} GB)" if vram else "")) for k in keys],
+                  keys.index(default), a.yes or a.check)
+    return keys[pick]
+
+
+def ernie_published(quant: str) -> bool:
+    """Whether the ERNIE quant's files are pinned in download_ernie55.json (they are listed once uploaded, the way
+    DeepSeek's are in download_gguf.json)."""
+    q = ((read_json(ERNIE_MANIFEST).get("quants") or {}).get(ERNIE_QUANTS[quant]) or {})
+    return bool(q.get("files"))
+
+
+def ernie_entry(quant: str) -> dict:
+    """A published ERNIE quant as a MODELS entry (offer_download's form, ds4_gguf_model's shape): its shards, sizes
+    and sha256 from the manifest."""
+    man = read_json(ERNIE_MANIFEST)
+    q = (man.get("quants") or {}).get(ERNIE_QUANTS[quant]) or {}
+    files = {Path(k).name: v for k, v in (q.get("files") or {}).items()}
+    return {"about": f"{ERNIE} {ERNIE_QUANTS[quant]}: {man.get('model', ERNIE)} as Maya GGUFs "
+                     f"({q.get('about', 'the experts quantized')}; {man.get('license', 'the model licence')})",
+            "format": "ds4-gguf", "repo": man["repo"], "revision": man["revision"], "folder": ERNIE_QUANTS[quant],
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "download_gb": sum(v[0] for v in files.values()) / 1e9}
+
+
+def ernie_dir(a, models: Path, prev: dict, quant: str) -> Path:
+    """The model's folder: --model-dir, else the folder of the ERNIE setup before when it still holds its shards
+    (the pack is inside it), else <models folder>/ERNIE-5.5-Flash-Maya-GGUF/<Maya-XS / -S / -M>."""
+    if a.model_dir:
+        return Path(a.model_dir).expanduser().resolve()
+    args = prev.get("args") or []
+    inst = prev.get("installer") or {}
+    if Q.ernie_key(prev) == quant:
+        cands = ([Path(args[args.index("--pack") + 1]).parent] if "--pack" in args[:-1] else []) + \
+                ([Path(inst["model_dir"])] if inst.get("model_dir") else [])
+        for d in dict.fromkeys(cands):
+            if ds4_shards(d):
+                return d
+    return models / f"{ERNIE}-Maya-GGUF" / ERNIE_QUANTS[quant]
+
+
+def ernie_model_step(a, d: Path, quant: str, announce: bool = True) -> list | None:
+    """ERNIE's GGUF shards in d: taken from the manifest's pinned files and downloaded when they are not there yet,
+    or read as they are when the PC already holds them (the repo's files are listed once they are pinned - until
+    then --model-dir / the models folder takes a folder of them, the way MiniMax's GGUF quants do)."""
+    if announce:
+        step(5, f"the model ({ERNIE})")
+    files = sorted(ds4_shards(d))
+    if not files:
+        if not ernie_published(quant):
+            man = read_json(ERNIE_MANIFEST)
+            fail(f"{ERNIE} {ERNIE_QUANTS[quant]}: {d} holds no GGUF shards, and the repo's files are not pinned in "
+                 f"{ERNIE_MANIFEST.relative_to(ROOT)} yet - they are listed with their sizes and sha256 once uploaded",
+                 f"put the {ERNIE_QUANTS[quant]} shards of {man.get('repo', '')} (a {man.get('license', 'licensed')} "
+                 f"quant of {man.get('model', ERNIE)}) into {d} and run this again"
+                 f" ({ME} --setup --model {ERNIE} --model-dir <that folder>)")
+        m = ernie_entry(quant)
+        want = [d / n for n in m["files"]]
+        if any(file_incomplete(m, f) for f in want) and not offer_download(a, ERNIE, d, want, m):
+            return None
+        files = want
+    ok(f"{ERNIE} ({ERNIE_QUANTS[quant]}): {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB "
+       f"in {d}")
+    if rotational(d):
+        warn(f"{d} is on a spinning hard disk: the engine reads the experts that do not fit in RAM from it while it "
+             "answers - use an NVMe SSD (--models-dir)")
+    return files
+
+
+def ernie_pack_step(a, d: Path, announce: bool = True) -> Path:
+    """tools/ds4/pack_ernie55.py's pack in <model>/maya-ds4: the ernie55 geometry, where every tensor sits in the
+    GGUF shards (read in place), the ernie5 tokenizer and baidu's chat template - built again when its tools or the
+    shards changed."""
+    if announce:
+        step(6, "the pack (the engine's index of the model files)")
+    pack = d / "maya-ds4"
+    tools = S.source_hash(ERNIE_PACK_TOOLS)
+    need = ("ds4.txt", "tensors.txt", "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json",
+            "tokenizer/chat_template.jinja")
+    shards = ds4_shards(d)
+    if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
+            all((pack / f).exists() for f in need) and pack_stale(pack, shards) is None:
+        ok(f"pack already built: {pack}")
+        return pack
+    if not os.access(d, os.W_OK):
+        fail(f"{d} is not writable: the pack is written inside the model's folder")
+    say("  Indexing every tensor of the GGUFs (the weights stay where they are), the ernie5 tokenizer and")
+    say("  baidu's chat template (about a minute) ...")
+    run([sys.executable, str(ROOT / "tools" / "ds4" / "pack_ernie55.py"), "--model", str(d), "--out", str(pack)])
+    missing = [f for f in need if not (pack / f).exists()]
+    if missing:
+        fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
+    stamp_pack(pack, shards)
+    rec = read_json(pack / PACK_SOURCES)
+    rec["tools"] = tools
+    (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    ok(f"pack: {pack}")
+    return pack
+
+
+def ernie_kv_gb(ctx: int) -> float:
+    """ERNIE's K/V caches for a context, in GB: its head is small - one 128K context's caches measured at 1.1 GB
+    beside a 12 GB card (docs/ERNIE55.md), the latent cache and the indexer's keys growing with the context."""
+    return ERNIE_KV_GB * ctx / 131072
+
+
+def ernie_recommended_context(vram: float, ram: float, need: float, parallel: int = 1) -> int:
+    """The context the setup recommends for ERNIE on this PC: the largest of its three (to 128K for now) whose
+    caches fit in what VRAM + RAM hold beyond the quant's files - else its smallest.  parallel: --parallel's
+    conversations, each a whole context's caches."""
+    total = vram + ram
+    if total <= 0:
+        return ERNIE_DEFAULT_CONTEXT
+    spare = total - need
+    n = max(1, int(parallel or 1))
+    fits = [c for c in ERNIE_CONTEXTS if n * ernie_kv_gb(c) <= spare]
+    return max(fits) if fits else ERNIE_CONTEXTS[0]
+
+
+def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, quant: str) -> Path:
+    """saguaro-ernie55.json and run-saguaro-ernie55.sh: the same saguaro-ds4 as DeepSeek's, reading the pack
+    tools/ds4/pack_ernie55.py wrote.  A setup again keeps what the config before says that this one does not ask.
+    No drafter and no vision tower: ERNIE-5.5-Flash-Preview drafts nothing and reads text only; the sampling is
+    baidu's (ERNIE_SAMPLING, its generation_config.json - docs/ERNIE55.md says what happens without it)."""
+    step(8, "the configuration and the start script")
+    port = a.port or 8080
+    hip = pc.get("backend") == "hip"
+    cfg_path = CN.locate(ROOT, "maya-ernie55")
+    old = read_json(cfg_path)
+    gpus = len(pc["gpus"])
+    args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", str(min(2, gpus))]
+    if gpus <= 1 and "--threads" not in args[:-1]:
+        args += ["--threads", "on"]              # (the chunked prompt path: what makes ERNIE's prompts fast)
+    if "--prefill-chunk" not in args[:-1]:
+        args += ["--prefill-chunk", "2048"]      # (the chunked path's window, docs/ERNIE55.md's config)
+    same_gpus = tp_keepable(old, pc)
+    kept = keep_args(old.get("args") or [], args, (("--tp",) if same_gpus else ()) +
+                     ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads", "--threads",
+                      "--expert-profile", "--mmap-experts", "--parallel", "--ssd-cache"))
+    rmark = None
+    if hip and (old.get("env") or {}).get("SAGUARO_DS4_RESERVE_MIB"):
+        rmark = (mark_reserve, old["env"]["SAGUARO_DS4_RESERVE_MIB"])      # (kept from the config before)
+    elif "--reserve-mib" not in args[:-1]:
+        mib = gpu_reserve_mib(pc["gpus"])
+        set_arg(args, "--reserve-mib", mib)
+        rmark = (mark_reserve, mib) if hip else None
+        ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+           **({"backend": "hip"} if hip else {}),
+           "model_name": ERNIE_MODEL_NAME,
+           "gpu": [g["index"] for g in pc["gpus"]],
+           "sampling": dict(ERNIE_SAMPLING),
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+            kept.append(k)
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if rmark is not None:
+        rmark[0](env, *rmark[1:])
+    # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
+    # engine, one rule; the folder is the model's var/slots, a folder the config before names wins
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+        env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
+        ok(f"kept conversations: {slots} (SAGUARO_DS4_SLOT_DIR; SAGUARO_DS4_SLOT_KEEP=0 turns keeping off)")
+    except OSError as e:
+        warn(f"{slots}: {e} - the kept conversations go to the engine's own folder (<pack>/slots)")
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {"family": "deepseek", "model": ERNIE, "models_dir": str(models), "quant": ERNIE,
+                        "ds4_quant": quant, "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, port)}")
+    return cfg_path
+
+
+def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
+    """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from V100 on, AMD, Linux), the quant this
+    PC's VRAM + RAM hold, the context (to 128K for now), the engine (the DeepSeek build), the GGUFs, the pack, the
+    config.  No tuning and no drafter: the engine balances its own split, and the model drafts nothing."""
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = quant or choose_ernie_quant(a, prev)
+    pc = check_pc(a, "deepseek", True, quant)          # 1 (the saguaro-ds4 check: the same engine)
+    step(2, "your choices")                            # 2
+    ok(f"files: {ERNIE} {ERNIE_QUANTS[quant]} ({ERNIE_MODEL_NAME}: docs/ERNIE55.md)")
+    vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
+    par = getattr(a, "parallel", None) or int(flag_value(prev_args, "--parallel") or 1)   # (--parallel: kept)
+    rec = ernie_recommended_context(vram, mem_gb()[0], ERNIE_MEMORY_GB[quant], par)
+    ctx = choose_context(a, prev_ctx, ERNIE_CONTEXTS, rec)
+    ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
+       (f", for each of {par} conversations at once (--parallel)" if par > 1 else "") +
+       (" (ERNIE-5.5-Flash-Preview runs up to 128K for now)" if ctx == ERNIE_CONTEXTS[-1] else ""))
+    inst = prev.get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    d = ernie_dir(a, models, prev, quant)
+    ok(f"model folder: {d}")
+    llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's tokenizer map normalizes with it)
+    meta = build_step(a, pc, llama, "maya-ds4")           # 4 (one binary: the DeepSeek engine's build)
+    files = ernie_model_step(a, d, quant)                 # 5
+    if files is None:
+        return None
+    pack = ernie_pack_step(a, d)                          # 6
+    step(7, "images (the vision tower)")                   # 7
+    ok("skipped: ERNIE-5.5-Flash-Preview reads text only (no vision tower in its GGUFs)")
+    cfg_path = write_config_ernie(a, pc, meta, pack, ctx, models, d, quant)   # 8
+    ok(f"the DS4_ERNIE_RX side card (docs/ERNIE55.md): opt-in - an AMD card reading experts beside the NVIDIA one "
+       f"({ME} --engine-env DS4_ERNIE_RX=1 DS4_ERNIE_RX_DEVICE=<index>)")
     return cfg_path
 
 
@@ -9902,7 +10188,7 @@ def model_option(a) -> str | None:
     hit = Q.resolve(a.model, list(MODELS))
     if hit is None:
         return (f"--model {a.model}: not a model Saguaro knows - one of " + ", ".join(i for _, _, _, i in Q.QUANTS) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QFN_SHOWN} CYBER-FROST quant, "
+                f", {DS4}, {MM3}, {HY4}, {ERNIE} (on saguaro-ds4: Maya-XS / -S / -M), cyber-frost = {QFN_SHOWN} CYBER-FROST quant, "
                 f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, or a "
                 "GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
@@ -9923,6 +10209,16 @@ def model_option(a) -> str | None:
             return (f"--model {Q.ik2_setup_id(key)} is {Q.shown('ik2', key)}, but --ik2-quant says {given}: give "
                     "one of them")
         a.ik2_quant = key
+        return None
+    if family == "deepseek" and (key in Q.ERNIE_QUANTS or (
+            key is None and a.model.strip().lower() in ("ernie", "ernie-5.5-flash", "ernie-5.5-flash-preview"))):
+        if key is not None:                            # (ernie-xs, ernie-maya-xs, ERNIE-5.5-Flash-Maya-S ...)
+            given = getattr(a, "ds4_quant", None)
+            if given and given not in (key, ERNIE_ALIAS):
+                return (f"--model {a.model} is {ERNIE} {Q.ERNIE_QUANTS[key]}, but --ds4-quant says {given}: give "
+                        "one of them")
+            a.ds4_quant = given if given == ERNIE_ALIAS else key
+        a.model = ERNIE                                # (choose_family and the setup read it as ERNIE's)
         return None
     a.model, flag = {"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant"))
     if key is not None:
@@ -10102,11 +10398,13 @@ def main() -> int:
                     help="which model and files (default: asked): a Saguaro quant - "
                          + ", ".join(i for _, _, _, i in Q.QUANTS) +
                          f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / "
-                         f"--hy4-quant), cyber-frost = {QFN_SHOWN}'s CYBER-FROST quant, "
+                         f"--hy4-quant), {ERNIE} (baidu's ERNIE-5.5-Flash-Preview on saguaro-ds4: its Maya-XS / -S / "
+                         "-M files asked, or --ds4-quant ernie-xs / ernie-s / ernie-m), cyber-frost = "
+                         f"{QFN_SHOWN}'s CYBER-FROST quant, "
                          f"{Q.IK2_IDS[0]} = {IK2_SHOWN} (one or two 16 GB NVIDIA cards or a 12 GB+ AMD GPU),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
-    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax or "
+    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {ERNIE} or "
                                         f"{IK2_SHOWN}: their folder (a GGUF's shards, or the EXL3 quant's files and "
                                         "the Engram shards 47 / 48 of DeepSeek's repo; Inkling: its GGUF - unsloth's "
                                         "UD-Q4_K_XL or a quant of your own such as the one-T4 quant - and "
@@ -10360,10 +10658,11 @@ def main() -> int:
         say(f"  The CYBER-FROST config is rewritten for {Q.QFN_ENGINE}: its context, port, sampling and model "   #  so it must not rewrite the config here either
             "files are kept; the setup builds the pack and drafter it reads.")
     if a.check:
-        ds4 = a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
-        quant = choose_ds4_quant(a, prev) if ds4 else None
-        fam = "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn"}.get(a.model, "glm")
-        pc = check_pc(a, fam, gguf=ds4 and quant != "exl3")
+        ds4 = a.model in (DS4, ERNIE) or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
+        ernie = a.model == ERNIE or Q.ernie_key(prev)
+        quant = (choose_ernie_quant(a, prev) if ernie else choose_ds4_quant(a, prev)) if ds4 else None
+        fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn"}.get(a.model, "glm")
+        pc = check_pc(a, "deepseek" if fam == "ernie" else fam, gguf=ds4 and quant not in DS4_EXL3)
         say()
         if fam == "ik2":                               # (what the setup would write for these cards)
             if pc.get("backend") == "hip":
@@ -10394,6 +10693,13 @@ def main() -> int:
             say(qfn_check_line(quant, lay))
             memlock_tier_warn(lay["resident_budget_gib"])   # (P3: --check says the same thing the setup's fit step
                                                             #  does: limit, tier, fix - and changes nothing)
+        elif fam == "ernie":                           # (what the setup would write for these cards: docs/ERNIE55.md)
+            have = sum(g.get("vram_gb", 0) for g in pc["gpus"]) + mem_gb()[0]
+            rec = ernie_recommended_context(sum(g.get("vram_gb", 0) for g in pc["gpus"]), mem_gb()[0],
+                                            ERNIE_MEMORY_GB[quant])
+            say(f"{ERNIE} {ERNIE_QUANTS[quant]} - about {ERNIE_MEMORY_GB[quant]:.0f} GB of VRAM + RAM hold it "
+                f"(this PC: {have:.0f} GB); a {rec} token context (its largest is 128K for now), the experts that do "
+                "not fit in VRAM read from RAM and the SSD (more RAM is faster)")
         if fam == "glm" and a.backend != "metal":
             for line in glm_fit_lines(pc["gpus"]):
                 say(line)

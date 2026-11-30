@@ -156,6 +156,16 @@ the one item marked as such.
   "minimal"` rendered as `none` (0.0) and the model answered without thinking. `minimal` now reaches its template as
   its own 0.1. *(changes answers: a request set to `minimal` now thinks before it answers.)*
 
+**ERNIE-5.5-Flash (new model)**
+- **Baidu's ERNIE-5.5-Flash-Preview runs on the DeepSeek engine** (`saguaro-ds4`, upstream PR #1360): peasantsmith's
+  Maya GGUF quants - Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB), Maya-M IQ3_S (127 GB of VRAM + RAM) - set up with
+  `--model ERNIE-5.5-Flash` (the quant asked by this PC's memory), indexed in place by `tools/ds4/pack_ernie55.py`,
+  rendered by Baidu's own chat renderer (`serve/ernie55_encoding.py`) with the ernie5 pre-tokenizer; its own think
+  blocks, tool calls, kept conversations.  Text only, one request at a time, up to a 128K context for now.  Measured
+  on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode ~18-20 tokens/s, prompts ~280-350; with an AMD card beside
+  the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`), decode 17.3-20.4 -> 20.4-21.5 and a
+  788K-token prompt read 61.3 -> 57.8 s ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](MODELS.md)).
+
 **Server, Monitor and tools**
 - **The server answers only the networks you allow:** the new `"allow"` setting (config key, `--allow`,
   `SAGUARO_ALLOW`) takes addresses or CIDR networks; every other client is closed before a byte is read and logged

@@ -151,6 +151,21 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
 # quant_name and serve/models.py's quant_label read this one map (the model-names review's nit 3: the page's
 # model_quant showed the bare key where the row's quant said "Mix-256G")
 OTHER_QUANTS = {("deepseek", "abliterated"): "Mix-256G"}
+# ERNIE-5.5-Flash-Preview on saguaro-ds4 (upstream PR #1360, docs/ERNIE55.md): baidu's model in peasantsmith's Maya
+# GGUF quants.  A deepseek-family config of a model of its own - the engine and its K/V machinery are DeepSeek's, the
+# files and the card are not: the config records installer "model": ERNIE, and its ds4_quant names the files.
+ERNIE = "ERNIE-5.5-Flash"
+ERNIE_QUANTS = {"ernie-xs": "Maya-XS", "ernie-s": "Maya-S", "ernie-m": "Maya-M"}
+OTHERS.update({("deepseek", k): f"{ERNIE} {v}" for k, v in ERNIE_QUANTS.items()})
+OTHER_QUANTS.update({("deepseek", k): v for k, v in ERNIE_QUANTS.items()})
+
+
+def ernie_key(cfg_or_inst: dict) -> str | None:
+    """The quant key of an ERNIE config (a deepseek-family config whose installer record says its model is
+    ERNIE-5.5-Flash), else None; a bare installer record works too.  What makes saguaro.py and the pages treat the
+    config as ERNIE's: its own card, name and files, on saguaro-ds4's pack like DeepSeek's."""
+    inst = cfg_or_inst.get("installer") if "installer" in cfg_or_inst else cfg_or_inst
+    return str(inst.get("ds4_quant") or "") if isinstance(inst, dict) and inst.get("model") == ERNIE else None
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by.  Since
 # the move onto saguaro-qfn (QFN-first T7) they resolve to its quant there; every id still works
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
@@ -268,6 +283,11 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
             return "ik2", k
     if low == "hy4":                                   # (the model by its short name: its size then asked)
         return "hy4", None
+    if low in ("ernie", ERNIE.lower(), "ernie-5.5-flash-preview"):
+        return "deepseek", None                        # (ERNIE on saguaro-ds4: its files then asked, or --ds4-quant)
+    for k, v in ERNIE_QUANTS.items():                  # (ernie-xs, ernie-maya-xs, ERNIE-5.5-Flash-Maya-XS ...)
+        if low in (k, f"ernie-{v.lower()}", f"ernie-5.5-flash-{v.lower()}"):
+            return "deepseek", k
     for f in ("deepseek", "minimax", "hy4"):
         if low == MODEL[f].lower():
             return f, None
@@ -332,6 +352,9 @@ def config_label(cfg: dict) -> str | None:
     if own:                                            # (an Inkling GGUF of the user's own: its name, each its config)
         rest = re.sub(r"(?i)^inkling-2-mini-?", "", re.sub(r"(?i)\.gguf$", "", str(own))) or str(own)
         return f"{SHOWN['ik2']} · {rest}"
+    ek = ernie_key(cfg)                                # (ERNIE on saguaro-ds4: its own line, not DeepSeek's)
+    if ek:
+        return f"{ERNIE} · {ERNIE_QUANTS.get(ek, ek)}"
     return shown(family_of(cfg), config_key(cfg))
 
 
@@ -370,6 +393,9 @@ def display_names(cfg: dict) -> tuple:
         if own:                                        # (an Inkling GGUF of the user's own: its name as the quant)
             rest = re.sub(r"(?i)^inkling-2-mini-?", "", re.sub(r"(?i)\.gguf$", "", str(own))) or str(own)
             return pretty_name(fam), rest
+        ek = ernie_key(cfg)                            # (ERNIE-5.5-Flash on saguaro-ds4: its own card, not DeepSeek's)
+        if ek:
+            return ERNIE.replace("-", " "), ERNIE_QUANTS.get(ek, ek)
         key = config_key(cfg)
         if key is not None:
             return pretty_name(fam), quant_name(fam, key)
