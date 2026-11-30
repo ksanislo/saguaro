@@ -1,111 +1,114 @@
-# FIX-REPORT - addressing REVIEW-RESULT.md, 2nd pass (S7, MiniMax parks/restores off the serve thread)
+# FIX-REPORT - addressing REVIEW-RESULT.md, 3rd pass (S7, MiniMax parks/restores off the serve thread)
 
-The one FIX-FIRST finding (H1, the `park_jobs` data race) is fixed, and the MEDIUM that shares its root
-cause (M1, the per-Dev CUDA events/streams) is fixed with it; both cheap nits (L1, L2) are fixed in code.
-M2 is environment-bound (no GPU on this box) and is recorded, as in the first round. Each fix is its own
-commit, on top of the review's baseline `871328f44`.
+The card result (`42fe690c3`, manager's `tools/card_tests/park_beside.sh` run on 4x T4) has ONE FIX-FIRST
+finding with four asks: check whether the 100K park took the inline fallback and say the path in the log; fix
+the pool sizing that makes the feature a no-op for 8 GB+ conversations; find and remove every wait the
+serve/decode thread hits while a park runs; say where the 0.4 GB/s save rate goes. All four are addressed; the
+answer to the first one *is* the finding: the park went inline. Each fix is its own commit on top of `42fe690c3`.
 
 Commits (newest first):
 
-| commit | finding | file(s) |
-|--------|---------|---------|
-| `0118eed75` | H1 / M1 / L1 (report) | `REPORT-s7-mm3-park-offthread.md` |
-| `c7cbf13d3` | L2 | `src/mm3/mm3_main.cpp` |
-| `7f2774f3f` | L1 | `src/mm3/mm3_main.cpp` |
-| `dd8d0e172` | M1 | `src/mm3/mm3_model.cu` |
-| `b634d11f1` | H1 | `src/mm3/mm3_model.cu` |
+| commit | ask | file(s) |
+|--------|-----|---------|
+| `7381e45e3` | report (all four, with the wait audit and the rate breakdown) | `REPORT-s7-mm3-park-offthread.md` |
+| `b44337b16` | rate / wait audit: the arena is touched at `open()` | `src/mm3/mm3_park.hpp` |
+| `f0b8c6168` | sizing: pool clamp [512 MiB, 32 GiB] under half of `ram_avail()` | `src/mm3/mm3_main.cpp` |
+| `720410013` | log: one NOTE per park naming the path it took | `src/mm3/mm3_main.cpp` |
 
-## H1 (HIGH, FIX-FIRST) - `park_jobs` raced between the serve thread and the park workers - FIXED
+## 1. "check first whether this park took the inline fallback (and say so in the log)" - ANSWERED: YES; log fixed
 
-`src/mm3/mm3_model.cu`: `ParkJob::live` is a `std::atomic<bool>` and it is the **last** word written at
-both ends of a job's life, exactly the review's second option:
+The on arm's park **did** take the inline fallback: the conversation staged 7.88 GB (`saved a conversation of
+100043 tokens (7.88 GB)`), the pool opened at 4.0 GB, `ParkPool::lease` refused a block that cannot fit (`mm3_park.hpp:110-111`,
+"the pool never grows: a park too big for it is the caller's to write inline"), and `SlotStore::save()` fell
+through to `Model::state_save` on the serve thread - which begins with a `cudaDeviceSynchronize` on every GPU
+(`mm3_model.cu:4703-4706`), so B's stall equalled the whole save (22.2 s gap vs a 19.5 s save), exactly as the
+card measured. The log could not show this: both paths end in the same `saved a conversation ...` NOTE, and the
+startup line only says the pool exists.
 
-- `park_begin` (serve thread) scans the slots with acquire loads, fills `n` / `dst` / `bytes` / `plans`,
-  records the gate, and only then stores `live = true` (release) - a CUDA failure before that leaves the
-  slot nobody's (`bail` just drops the plans).
-- `park_end` (worker, from the write lambda) empties `n` / `dst` / `bytes` / `plans` first and stores
-  `live = false` (release) **last**.
+`save()` (`src/mm3/mm3_main.cpp:689-709`, commit `720410013`) now prints, at the fork, one NOTE per park:
+`parking a conversation of N tokens: background, into the pool of X GB`, `... inline, no room in the pool of X GB`
+(lease refused), or `... inline, <why>` (`park_begin` refused, e.g. all four job slots busy). With
+`SAGUARO_MM3_PARK_MB=0` (the OFF arm) neither line prints - that arm's log stays byte-identical, as the review
+brief requires.
 
-So the window the review described - `park_begin` taking a slot whose `park_end` had set `live = false`
-but had not finished clearing, then having its fresh `plans` wiped to `n = 0` / `dst = nullptr` beside it,
-`park_capture` copying nothing and `park_write` writing `j.bytes` stale or 0 into the `.bin` that
-`commit()` stores - is closed: a slot reads free to the scan only once it is wholly empty, and
-`park_end`'s field writes happen-before the next `park_begin`'s read of the slot (release store /
-acquire load). The three job-validity checks (`park_capture` / `park_write` / `park_end`) read `live`
-with acquire too. `ParkJob` gained a move constructor (the atomic makes it non-copyable; only the
-vector's first sizing needs it - the slots never move after).
+## 2. "the pool sizing makes the feature a no-op exactly where it matters" - FIXED
 
-Why the atomic and not a mutex: a lock over the whole `park_*` API would have to be held across
-`park_end`'s `cudaStreamSynchronize` (or `park_capture`'s gate wait) to be worth anything, which puts
-the serve thread back to waiting for a copy - the very thing this branch moved off it. The only word two
-threads ever touch about a job is `live`: `park_begin` is serve-thread-only, and a job's fields are read
-by exactly one worker, reached through `ParkQueue`'s mutex (which already orders the handoff). A comment
-at the struct says this. No protocol line, file byte, or `mm3_main.cpp` call changed.
+`park_setup` (`src/mm3/mm3_main.cpp:526-545`, commit `f0b8c6168`): the default was
+`clamp(kv_host_bytes / 4, 512 MiB, 4 GiB)` and the 4 GiB top ate the card box's 7920 MiB quarter, so every 100K+
+park (8 GB+) went inline. The clamp is **`[512 MiB, 32 GiB]`** now, additionally capped at half of
+`mm3::os::ram_avail()` when known (the arena is RAM the parker must actually get; `open()` failing keeps parks
+inline, as the OFF arm). `SAGUARO_MM3_PARK_MB` still overrides everything (its absence is what the card's on arm
+ran with - `MM3_PARK_MB` appears in no config file or `serve/` code, so the on arm used the default, and this
+change is what the manager's rerun sees). On the card box the default becomes 7920 MiB = 8.3 GB of pool against
+the 7.88 GB image + ~0.4 MB `.meta`: verified by arithmetic on the box's own INFO lines
+(9412018176 + 7751073792 + 8304721920 + 7751073792 = 33218887680 / 4 = 8304721920 > 7.88e9 + fmt.bytes).
+A park larger than even that (150K+ tokens on such a box) still falls back inline - now with a log line saying so.
 
-Not pinned by a runnable test here: `park_*` is CUDA-only (`mm3_model.cu`), and this box has no GPU -
-see M2. The review's own card test (a park/restore beside a decoding chat, `SAGUARO_MM3_PARK_MB` small,
-several conversations) is what exercises it; the fix is compile-verified for sm_75.
+## 3. "find every wait the serve/decode thread can hit while a park job runs, and remove it" - AUDITED; the removable one was the inline fallback, which is removed
 
-## M1 (MEDIUM) - the per-Dev CUDA events/streams were shared across threads - FIXED
+Item by item, against the review's list (full text in the REPORT's "Card round" section):
 
-Same root cause, same file. `park_s` / `park_gate` / `park_done` move off `Dev` into `ParkJob` as
-per-device vectors (`ParkJob::park_s`, `gate`, `done`, `mm3_model.cu:511-512`): one entry per GPU, made
-at the slot's first park and kept for the next, so still no CUDA object is created per park. Now:
+* **`park_capture`'s `cudaEventSynchronize` on the job's gate** (`mm3_model.cu:4910-4918`): runs only on
+  `ParkQueue`'s copy worker - `park_capture` is called from exactly one place, the copy lambda handed to
+  `queue.post` (`mm3_main.cpp:604`); the serve thread never calls it. The gate itself is only an
+  `cudaEventRecord` on `d.s` in `park_begin` (a queue mark, not a wait).
+* **the D2H and its stream**: the only D2H a park queues is the index keys (~a few % of the image),
+  `cudaMemcpyAsync` on the job's own stream created with `cudaStreamNonBlocking`
+  (`mm3_model.cu:4882, :4948`) - it cannot serialize with the decode stream `d.s` or the legacy default stream.
+  The K/V bytes never cross PCIe at park time at all: they are read out of the host streaming copy
+  (`l.kvh.kc/vc`), which is why the card's PCIe-rate framing doesn't apply (see 4).
+* **locks**: `ParkPool::mu` and `ParkQueue::mu` are never held across a CUDA call, a copy or a write
+  (`run1` / `run2` unlock around `job.copy` / `job.write`, `mm3_park.hpp:326, :349`; `copy_done` / `release` are
+  O(blocks) under the mutex), and the decode step takes neither. The model's only mutex
+  (`mm3_model.cu:2584`) is the expert loader's - no `park_*` call takes it.
+* **device pool / allocator**: the park path allocates nothing on the device - the arena is one host allocation
+  at `open()`, and one stream + two events per job slot are created at a slot's first park and kept
+  (`mm3_model.cu:4874-4887`).
 
-- the serve thread (`park_begin`) touches only `d.s` - its own decode queue - recording the *job's* gate
-  on it;
-- one worker owns the job's stream and both its events end to end (`park_capture` waits the gate,
-  enqueues the D2H on the job's stream, records and waits the job's `done`; `park_end` synchronizes the
-  job's stream);
-- two parks in flight beside a decoding chat share no event handle, and one job's stream sync no longer
-  drains another job's copies - the coupling the review noted is gone, not just the race.
+What is *left* for the serve thread during a background park is by design and short: `wait_cache_copy(cache)`
+(`await_cache`, `mm3_main.cpp:564-568`) when a request reads into the just-parked cache - that cache's COPY
+phase only, the host-memory rule the plan mandates - and `load()`'s `queue.wait(key)` for a request whose
+restore is about to read the park's file (`mm3_main.cpp:750`). No code change can remove those without breaking
+the wait-before-overwrite rule; what was done instead is make the copy phase they bound as fast as the hardware
+allows (see 4) so B's worst remaining gap is the copy's memory-bandwidth seconds, not the save's - the card's
+acceptance (< 0.6x of the OFF arm's 19.4 s) needs < 11.7 s and leaves a wide margin.
 
-`~Impl` destroys each slot's stream and events per device, in the loop where it destroyed the GPU's
-before (`mm3_model.cu:1278-1291`); `SlotStore::finish()` has already drained every park by then, as the
-report's host-memory bullet says. The bytes a park writes are unchanged (same gate semantics: the gate
-is recorded at the same point in `d.s`'s queue; a job's `done` covers exactly its own copies).
+## 4. "the save rate is 0.4 GB/s - say where the time goes" - SAID; the fault part is fixed
 
-## L1 (LOW / NIT) - `SlotStore` member order was a latent UAF if `finish()` is bypassed - FIXED
+The measured run was the INLINE path on both arms, and there the answer is: **the file write is on the serve
+thread, and the rate is the disk's, not PCIe's.** `state_save` (`mm3_model.cu:4697-4731`) = full
+`cudaDeviceSynchronize` (this is also why B stalled, not merely slowed), then per layer four `fwrite`s straight
+out of the pinned host K/V arrays plus one synchronous index-key D2H and its `fwrite`. The 7.88 GB goes host RAM
+-> page cache -> SSD at ~0.4-0.48 GB/s; the PCIe part is only the index keys (a few % of the bytes), so the
+10 GB/s copy figure never enters. The card run additionally paid, on the background path had it run, a first-park
+page fault every 4 KiB across a fresh multi-GB arena - that slice is now gone:
 
-`src/mm3/mm3_main.cpp`: the members are now `pool`, `parks`, `queue` (was `pool`, `queue`, `parks`).
-Members destruct in reverse, so `~ParkQueue` - which joins the park threads, and whose `stop()` drains
-their queues, running the copy/write lambdas that hold a raw `Park*` and use `pool` and `fmt` - now runs
-while all of those are still alive. Normal runs are unaffected (`finish()` still flushes, reaps and
-erases `parks` first); the order is the review's cheap half of the fix, and a comment at the members
-says why it is load-bearing.
+* `ParkPool::open()` (`src/mm3/mm3_park.hpp`, commit `b44337b16`) memsets the arena and asks for
+  `MADV_HUGEPAGE` (advisory) once, at engine start: pages are backed before any park leases them, so the COPY
+  phase - the one phase a serve-thread wait still spans - is a pure memory-bandwidth pass on 2 MiB pages, and
+  the staging memcpy does not TLB-walk 4 KiB pages over 8 GB. `mm3_park_test` passes unchanged (nothing reads
+  the arena before writing it; zeroing only makes that defined).
 
-## L2 (LOW / NIT) - `load()`'s parking-conversation loop dereferenced `toks(pool)` unchecked - FIXED
+## Acceptance, build and test evidence (for the manager's rerun)
 
-`src/mm3/mm3_main.cpp`: the loop now does `if (t == nullptr) continue;`, the same guard `save()`'s
-duplicate-park check makes. Unreachable today (a park in the map holds a valid lease), but the two loops
-that read a parking conversation's tokens now read alike.
-
-## M2 (MEDIUM) - the CUDA park path is exercised by no runnable test here - NOT FIXABLE IN THIS WORKTREE
-
-No GPU (and no ROCm) on this box, so the gate, the one wait, the D2H on the job's stream and the
-byte-equality vs `state_save` stay review + compile evidence, as the review itself accepts ("acceptable
-per the plan"). What was re-done after these fixes, which *do* touch `mm3_model.cu` this time:
-
-- `ninja maya-mm3` for CUDA sm_75 in a NEW dir `scratch/c-sm75` (same configure line as `b-sm75`:
-  `-DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_BUILD_TESTS=ON`): 60/60 steps, no errors,
-  `scratch/build-sm75-c.log`; `build.ninja` passes `compute_75,code=[compute_75,sm_75]` (161 CUDA
-  compiles).
-- `tools/check_hip_compat.py` re-run: still passes ("every CUDA name and header ... has a mapping, and
-  no inline PTX") - the fix uses only CUDA calls already in these files (`cudaStreamCreateWithFlags`,
-  `cudaEventCreateWithFlags`, `cudaEventRecord`, `cudaEventSynchronize`, `cudaStreamWaitEvent`,
-  `cudaMemcpyAsync`, `cudaStreamSynchronize`, `cudaStreamDestroy`, `cudaEventDestroy`).
-  `tools/hip_syntax_check.py` still needs a ROCm install this box does not have, so the HIP compile
-  stays the ROCm box's job (report open question 1).
-
-The manager's card test remains the thing that closes H1/M1/M2 together; the review's recipe (a
-park/restore beside a decoding chat, `SAGUARO_MM3_PARK_MB` small, several conversations, ideally
-`--parallel`) is exactly the interleaving this round fixed.
-
-## Tests run (the plan's modules, one at a time, `ctest --test-dir scratch/c-sm75 -R '^<name>$'`)
-
-`mm3_park_test` Passed, `mm3_slots_test` Passed, `mm3_lane_plan_test` Passed, `mm3_kv_host_growth_test`
-Passed, `mm3_sampler_test` Passed (40.5 s). `mm3_lane_test` not run (SIGILL on this AVX2-less box; its
-sources are untouched); GPU tests not run (no GPU). `serve/` is untouched (`git diff 998bbb4d5..HEAD --
-serve/` is empty), so `serve/qfn_engine.py` owes no re-extract. Everything stayed inside the worktree;
-the new build dir and the logs are under `scratch/` (`c-sm75/`, `cfg-c-sm75.log`, `build-sm75-c.log`,
-`build-h1-cu.log`, `build-m1-cu.log`, `build-l12-main.log`, `build-l2-main.log`, `build-tests-c.log`).
+* Expected on-arm behaviour after these commits: startup says `into 7.7 GB of pooled RAM` (7920 MiB = 8.3 GB
+  decimal); the
+  100K park logs `parking ... : background ...`; B's worst gap collapses toward the copy-phase wait
+  (single-digit seconds at worst, expected ~1-3 s); the OFF arm (`SAGUARO_MM3_PARK_MB=0`) is byte-identical to
+  the card's off run, so the two arms are directly comparable.
+* Tests (the plan's modules, one at a time, `ctest --test-dir scratch/d-sm75 -R '^<name>$'`):
+  `mm3_park_test` Passed (1.2 s), `mm3_slots_test` Passed, `mm3_lane_plan_test` Passed,
+  `mm3_kv_host_growth_test` Passed, `mm3_sampler_test` Passed (41.6 s). `mm3_lane_test` not run (SIGILL:
+  AVX2-less box; its sources untouched); GPU tests not run (no GPU here).
+* Build: NEW dir `scratch/d-sm75`, CUDA 13.1, `-DCMAKE_CUDA_ARCHITECTURES=75`: `saguaro-mm3` linked clean
+  (`scratch/build-sm75-d.log`); all `src/mm3` objects recompiled from scratch into
+  `scratch/build-sm75-d-final.log` - zero errors, only the pre-existing `mm3_os.hpp` / `mm3_kernels.cu` /
+  `mm3_exl3.cu` warnings, none from the touched files. `mm3_model.cu` was NOT edited this round; the AMD side
+  is unchanged in behaviour: `tools/check_hip_compat.py` re-run at the fixed tip passes ("every CUDA name and
+  header ... has a mapping, and no inline PTX"); `tools/hip_syntax_check.py` still needs a ROCm install this box
+  does not have (unchanged situation, same as the two previous rounds - the card's "HIP syntax check must pass"
+  stays a ROCm-box/CI step, and this round's `mm3_park.hpp` additions are plain host C++ / Linux
+  `madvise`, no CUDA names).
+* `serve/` untouched (`git diff 998bbb4d5..HEAD -- serve/` empty): no `serve/qfn_engine.py` re-extract owed.
+* Everything stayed in the worktree; build dirs and logs under `scratch/` (`d-sm75/`, `cfg-d-sm75.log`,
+  `build-f1-main.log`, `build-f2-main.log`, `build-f3.log`, `build-sm75-d.log`, `build-sm75-d-final.log`).
