@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -123,6 +124,20 @@ def source_digest() -> str:
     return h.hexdigest()
 
 
+OLD_BUILD_CACHE = re.compile(r"^STRATA_[A-Z0-9_]+:", re.M)  # (build-option names of before the 1.2.5 SAGUARO_* rename)
+
+
+def fresh_build(bdir: Path) -> None:
+    """engines/qfn's and tools/vision's build options were renamed STRATA_* -> SAGUARO_* in 1.2.5, with no aliases:
+    their CMake now refuses a build folder whose cache still holds one of the old names, so it cannot re-configure in
+    place - an existing Mac install re-running setup would just get that refusal.  Drop such a folder so setup
+    configures it fresh with the new names.  (saguaro.py's fresh_qfn_build does the same on a PC.)"""
+    cache = bdir / "CMakeCache.txt"
+    if cache.exists() and OLD_BUILD_CACHE.search(cache.read_text(errors="replace")):
+        S.say(f"  {bdir.name}: the build options were renamed SAGUARO_*, re-configuring it from scratch ...")
+        shutil.rmtree(bdir, ignore_errors=True)
+
+
 def build_engine(llama: Path, jobs: int | None = None) -> Path:
     """The Metal engine from source: cmake + ninja (pip's), Apple's clang from the Command Line Tools."""
     if engine_current():
@@ -131,6 +146,7 @@ def build_engine(llama: Path, jobs: int | None = None) -> Path:
     mcpp = metal_cpp()
     S.ensure_build_tools()                                # cmake and ninja are in requirements-build.txt, not requirements.txt (#3403)
     S.say("  Building the Metal engine from source (5-15 minutes the first time) ...")
+    fresh_build(BUILD_DIR)                                # (a build-metal cache of before the SAGUARO_* rename cannot re-configure)
     BUILD_DIR.mkdir(exist_ok=True)
     log = BUILD_DIR / "build.log"
     env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
@@ -175,6 +191,7 @@ def build_vision(llama: Path) -> Path:
         pass
     S.ensure_build_tools()
     S.say("  Building the image encoder (1-3 minutes) ...")
+    fresh_build(ROOT / "build-vision")                    # (a build-vision cache of before the SAGUARO_* rename cannot re-configure)
     env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
     log = ROOT / "build-vision.log"
     with open(log, "w", encoding="utf-8") as f:
