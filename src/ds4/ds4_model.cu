@@ -3875,6 +3875,7 @@ struct Model::Impl {
             if (!(cached ? os::pread_full(pk.fds[(size_t) l.mxf(e, r)], blob + l.lay.trellis[r], mx_part_bytes(l, r), off)
                          : pk.read_at(l.mxf(e, r), off, mx_part_bytes(l, r), blob + l.lay.trellis[r])))
                 return false;
+        }
         return true;
     }
     // (l the group's first member: member m's own range [ff0, ff0 + ffn) and its own layout - whole blocks of the
