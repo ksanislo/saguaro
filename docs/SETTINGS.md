@@ -754,6 +754,13 @@ the SSD, and the threads are its queue: on Linux the default is twice the hardwa
 (a 16-thread host read real-text prompts about 21 % faster with 32 threads than with 8); on Windows 64. Rows already
 in RAM need few threads, so it matters most for Engram tables on an SSD.
 
+A prompt of one chunk (up to `--prefill-chunk` tokens: every short follow-up read) waits for all its Engram rows - both
+tables, about 35 rows a token past the row cache - before its first layer runs. `DS4_EG_LATE=1` starts the layers at
+once: the reader puts each table's rows out as soon as they are read, the first Engram layer's table first, and each
+Engram layer waits for its own. The layers before an Engram layer run while its rows are read, and the second table's
+rows arrive behind the layers in between. The same rows go in, so the answers are bit for bit the same; it pays where
+the rows come from the SSD. Off (the default): unchanged.
+
 
 ## Drafting with DFlash2
 
@@ -1178,6 +1185,10 @@ there is no switch here to change that.
 | --- | --- | --- |
 | `--cpu-threads N` (the config's engine `args`) | a thread per core | at most N threads, a thread per core; nothing is measured |
 | `SAGUARO_DS4_CPU_LANE` | measured | `cores`, `pcores`, `node` or `smt` (a thread per logical CPU): that way, nothing is measured |
+| `SAGUARO_DS4_CPU_LANE_CPUS` | unset (natural core order) | an ordered comma-separated CPU list for one CPU-lane part: listed allowed CPUs are pinned first, duplicates and disallowed CPUs are ignored, and every unlisted allowed CPU is appended in its original order. Use it to spread workers across CCD/L3 groups without applying `taskset` to the rest of the engine; only worker affinity changes, never the arithmetic. See [CPU-lane ordering](DS4_CPU_LANE_ORDER.md) for an example and measurements |
+| `SAGUARO_DS4_LANE_JOBS` (or `DS4_LANE_JOBS`) | unset (off) | a positive number: that many jobs per CPU-lane thread on the IQ and mixed IQ/MXFP4 expert paths - small calls then use fewer rows per job, down to 8 rows for IQ and 32 for MXFP4; unset or `0` keeps the stock 64 rows. The parity path is unchanged |
+| `SAGUARO_DS4_PROMPT_F16` | unset (off) | `1`: AMD `gfx103x` only (RX 6000, Radeon PRO V620) - the prompt's dense GEMMs FP16 in and FP16 out (rocBLAS is tuned there only for FP16-out GEMMs), each row widened to FP32 in place. It changes the answers slightly (each output is rounded to FP16 first); other cards and NVIDIA keep the existing path (`saguaro ds4: CUDA0 ...: the prompt's dense GEMMs FP16 in and out` per GPU) |
+| `SAGUARO_DS4_PROMPT_F16_CHECK` | unset (off) | `1`: with the above, the outputs past FP16's range (not finite after widening) are counted and said per GPU after each chunked prompt. Should read 0 |
 | `DS4_COPY_NUMA` (the config's `"env"`) | 2 parts at most | the CPU lane's RAM copies of its experts in this many NUMA parts, `1`-`4`, each on its own node with a worker pool there - so a host of three or four sockets uses them all (the default takes two). 4x Xeon E7-8880 v4 (88 cores), Maya-S + DSpark, `--mmap-experts off`: two RTX 3090s (a pair on sockets 0-1, and one on 2-3, two runs each on the first) 37-39 -> 49 tok/s decode, after a 68K prompt 24-26 -> 32-33 tok/s, the prompt read 644-655 -> 805 tok/s on the first pair (802 both ways on the second); four RTX 3090s (less on the CPU lane) unchanged |
 | `SAGUARO_DS4_LANE_SPIN_US` | 20000 | the lane's workers spin this many us idle before they sleep (0 .. 1000000): a decode hands the lane work on few layers, and on an APU a shorter spin leaves the integrated GPU more of the shared power (the answers are the same) |
 
@@ -2202,12 +2213,12 @@ change says so; the others give bitwise the same tokens.
 opt-in on Pascal until a P40 measures them - `tools/card_tests/p40_sweep.sh` is that measurement (5 interleaved
 on/off pairs per switch, a noise arm, and a greedy-token identity gate); the rest of the Pascal family
 (`SAGUARO_Q8_SM60`, `SAGUARO_MTP_Q8_SM60`, `SAGUARO_DENSE_F32`, `SAGUARO_PATTN_SM60`, `SAGUARO_GDN_CHUNK`,
-`SAGUARO_SM61_TABLE`) is the experimental pre-Turing build (`-DSTRATA_EXPERIMENTAL_SM60=ON`, CUDA 12.x) and is
+`SAGUARO_SM61_TABLE`) is the experimental pre-Turing build (`-DMAYA_EXPERIMENTAL_SM60=ON`, CUDA 12.x) and is
 described in `docs/DIVERGENCE.md` items 14 and 4.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SAGUARO_SM61_DEFAULTS` | on (its table is empty) | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `STRATA_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. Nothing is measured on a P40 yet, so the table is empty and this changes nothing either way; `tools/card_tests/p40_sweep.sh` fills it and the start-up line names what was set |
+| `SAGUARO_SM61_DEFAULTS` | on (its table is empty) | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `SAGUARO_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. Nothing is measured on a P40 yet, so the table is empty and this changes nothing either way; `tools/card_tests/p40_sweep.sh` fills it and the start-up line names what was set |
 | `SAGUARO_ATTN_V3` | Turing with `SAGUARO_SM75_PERF=1` | `1`: the INT8 decode attention on the reduced-shuffle kernel (`attn_chunk_q8_v3_kernel`), on any CUDA card including the pre-sm_75 ones, where it replaces PR #540's `attn_chunk_kernel_pre75`; `0` keeps the default kernel. The kernel is pure SIMT FP32 with the same operands in the same order, so the tokens are the same and the engine says `saguaro attn-v3:` when it took effect |
 | `SAGUARO_ARGMAX_ROWS_SM61` | off | a sm_6x card takes sm_8x's greedy row argmax in `sample_tokens` too (the pick over several blocks of one row, bitwise the one-block kernel's; the twin of `SAGUARO_ARGMAX_ROWS_SM70`, which does this for `major == 7`, and honoured for `major == 6` as that one is for `major == 7`). The token picked is the same, and the engine says `saguaro argmax-rows-sm61:` when it took effect |
 | `SAGUARO_SM61_Q8ROWS1` | off | sm_6x takes sm_86's dense Q8_0 GEMV rule of one row per block at `n_out >= 2048` (the twin of `SAGUARO_SM75_Q8ROWS1`; each row keeps its own partials and reduction, so every output is the same bits). It overlaps `SAGUARO_Q8_SM60=1`, which the setup writes for all-sm_6x PCs and which runs the packed Pascal kernel instead of these kernels: with the packed kernel on, this switch only covers the shapes it declines, so bench the two together. The engine says `saguaro q8rows1 sm61:` when it took effect |

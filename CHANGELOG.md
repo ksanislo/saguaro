@@ -21,7 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.5 (unreleased - draft)
 
-Based on Project Maya v1.1.84. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
+Based on Project Maya v1.1.86. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
 the one item marked as such.
 
 **Reliability (Qwen3.8-Flash-Next)**
@@ -184,6 +184,14 @@ the one item marked as such.
 - **The terminal Monitor's Context row keeps its columns when nothing is parked:** the parked slot reads a clean fixed-width
   `0 parked` instead of `- parked ×-`.
 
+**Upstream (Project Maya v1.1.85 - v1.1.86)**
+- **Taken in** - the full list is in the section below: Inkling 2 Mini's engine work (the split over three to eight
+  GPUs, the split's misses over every card's link, the prompt's prefix passes, the drafter borrow, the prompt
+  pass sizing from the measured room, the hot expert cache), its Small-sized file set's download and name tables
+  (the setup entry is 1.2.6), glm-dsa's one-pass indexer kernels behind the sm_80-and-up gate, DeepSeek's CPU-lane
+  job split and CPU order, and the server's thinking-note and streaming tool-call fixes. Not taken: the peer-direct
+  signal ring, the session cache and a few opt-in settings - listed in the section below.
+
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers
   (Hy4-Flash decodes about 9% faster on NVIDIA), the Ling-3.2-air engine's files arrive (not yet a model you can pick: its setup and Models-page
@@ -322,6 +330,37 @@ Based on Project Maya v1.1.78.
   README's speed tables brought to v1.1.78's and a "Measured on Saguaro" table; an upstream intake is one rename command.
 - Project Maya v1.1.76 - v1.1.78 taken in (the Maya Qwen path dropped: QFN runs on saguaro-qfn).
 - **Not run on a card in this release:** the Hy4-Flash engine (built and syntax-checked; not run on a card).
+
+### Upstream Project Maya v1.1.85 - v1.1.86 taken in (2026-11-30)
+
+- **Inkling 2 Mini's engine** (`src/ik2`, reconciled as U85 with our 1.2.5 offload and lane work): `--gpus N` for
+  three to eight GPUs (each card takes the next experts of the profile's order, a token's MoE goes to every card
+  at once, the same greedy tokens as one card), the split's misses served over every card's link, the prompt's
+  prefix passes (`IK2_PFX`, the layer-major reads for the 594B model), the drafter borrow (`SAGUARO_IK2_BORROW`),
+  the prompt pass size from GPU 0's measured room (`T_sup`), per-card VRAM caps (`SAGUARO_IK2_VRAM_GB1..8`), the
+  hot expert cache and its calibration file, and the IQ2/IQ1_S-mix kernels for Inkling 2 Small's quant - measured
+  answers unchanged on our cards (see the report's test list).
+- **Inkling 2 Small**: its files' table (`tools/ik2/download.json`'s "small", 150 GB IQ2_XXS-mix and 129.7 GB
+  IQ1_S-mix), its names and file ids (`tools/maya_quants.py`'s IK2_SMALL entries) and its expert-profile file
+  (`data/expert-profile-ik2small.bin`) arrive with this intake; its setup entry and fit numbers are 1.2.6 (the
+  setup still sets up Mini only), and the Models page shows Mini's one-size layout until then.
+- **Not taken** (deferred, in the report): the peer-direct signal ring (`IK2_PEER_DIRECT_SIGNAL` - the mail
+  hand-off, code kept only as not-built dead code), the session cache (`IK2_SESSION_CACHE_GB` / `_MIN`), the tier
+  order setting (`IK2_TIER_ORDER`) and the offload path's drafting layout it goes with, a few opt-in settings
+  (`IK2_ATTN_RDNA`, `IK2_ATTN_S8`, `IK2_BATCH_PREFILL`, `IK2_BLOCK_ROWS`, `IK2_DRAFT_PART`, `IK2_DRAFT_SPLIT`,
+  `IK2_PAR_DECODE_PCT`), Inkling-2-Mini's switch to Maya's own Maya-L quant as the setup's file (ours stays
+  unsloth's UD-Q4_K_XL and Strata's packs), and upstream's maya.py / Models-catalog layout (our one-server
+  `serve/models.py` and `serve/model_pull.py` stay).
+- **Server**: the thinking-note rewriter and its streaming tool-call fix (`serve/frontend.py`), the config's
+  `inkling_note`, the hidden-think and text-prefill settings (`IK2_HIDDEN_THINK`, `IK2_TEXT_PREFILL`), and the
+  no-think serve test (`serve/test_inkling2_nothink.py`).
+- **glm-dsa**: the one-pass indexer's kernels (`glm_dsa_indexer.cuh`, `glm_prompt_dsa*.cuh`) arrive behind their
+  sm_80-and-up, non-ROCm gate - they never build or run on the Tesla T4s, the V100s or gfx1201, and the path
+  stays off for everything else until its Saguaro wiring lands.
+- **DeepSeek**: the CPU lane's job split (`SAGUARO_DS4_LANE_JOBS`, #1336) and CPU order
+  (`SAGUARO_DS4_CPU_LANE_CPUS`, docs/DS4_CPU_LANE_ORDER.md).
+- Upstream's own reverts came in with the merge (Hy4's `attn_combine` and split kernels, DeepSeek's #1375, GLM's
+  spare wait and prestage); upstream's multilingual READMEs and its `maya_bench` "facts" stay as we left them.
 
 ### Upstream Project Maya v1.1.79 - v1.1.84 taken in (2026-11-28)
 

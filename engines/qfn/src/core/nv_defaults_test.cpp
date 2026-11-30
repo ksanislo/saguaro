@@ -35,7 +35,7 @@ int main() {
     // sm_61 (Tesla P40 / GTX 10): the key exists, the table is EMPTY until the P40 sweep measures it.  Its off switch
     // SAGUARO_SM61_DEFAULTS=0 must be honoured, must not touch sm_60's table, and must not make 6.0 answer as 6.1.
     unsetenv("SAGUARO_SM61_DEFAULTS");
-    unsetenv("STRATA_SM60_PERF");
+    unsetenv("SAGUARO_SM60_PERF");
     check(!strata::core::nv_default_env(6, 0).empty(), "sm_60 table unchanged");
     check(strata::core::nv_default_env(6, 1).empty(), "sm_61 table empty (nothing measured on a P40 yet)");
     setenv("SAGUARO_SM61_DEFAULTS", "0", 1);
