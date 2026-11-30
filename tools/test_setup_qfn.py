@@ -2190,6 +2190,82 @@ class LongContextC18(SetupFlow):
         self.assertNotIn("context: 300000 tokens", said)     # (review nit: refused before it is said)
 
 
+class MacContextG13(unittest.TestCase):
+    """G13 (A1 parity item 7): the Mac menu reaches 1M only when the Mac config writer writes the YaRN args the
+    CUDA / HIP writer passes past the trained 262144 AND the engine can act on them. The QFN Metal window cannot
+    act on them today: it rotates with its own plain cos/sin table (engines/qfn/metal/src/engine/window.cpp:563-570,
+    bound to every rope kernel at window.cpp:851/1902/2419 and prompt_chain.inc:236; the kernels read the host
+    table, engines/qfn/metal/kernels/qsa.metal:20), the shared host code's table hand-over is a no-op there
+    (engines/qfn/metal/src/engine/setup_host.cpp:151) and the elastic SAGUARO_YARN_ELASTIC re-rotation entry
+    points are missing() stubs that stop the engine with exit 86 (engines/qfn/metal/src/engine/stubs_saguaro.cpp:66-78
+    and its :8 "the Mac config must not set it"; engines/qfn/metal/src/engine/missing.cpp). The K/V IS lazily
+    backed (window.cpp:579-588, alloc_lazy per max_cells), so the ceiling is the rotation alone - and these two
+    tests are the gate: QFN_METAL_CONTEXTS (saguaro.py) grows past 262144 exactly when the writer starts
+    passing --rope-scaling yarn / --rope-scale / --yarn-orig-ctx above it (REPORT-g13-metal-qfn-1m.md sizes the
+    engine work). No Mac, no build, no downloads: the flow's steps 3-6 are stepped around like SetupFlow's."""
+
+    def setup(self, t: Path, **kw):
+        mem = kw.pop("_mem", (32.0, 28.0))                  # (the M4 Mac mini 32 GB the mp1 audit measured)
+        quant = kw.pop("_quant", "gsq-iq3_s")
+        eng = t / "build-metal" / "qfn"
+        eng.mkdir(parents=True)
+        (eng / "saguaro-qfn").write_text("")
+        models = (t / "models").resolve()                   # (the flow resolves a.models_dir: pre-create under that)
+        d = models / maya.qfn_entry(quant)["name"]
+        pack = d / "metal" / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "native_experts.txt").write_text("")        # (the pack is built: iq_pack stays out of the test)
+        (pack / "tokenizer" / "vocab.json").write_text("{}")
+        files = [t / "gguf" / f"m-0000{i}-of-00002.gguf" for i in (1, 2)]   # (two shards: no repack, no PLE hunt)
+        (t / "gguf").mkdir(parents=True)
+        for f in files:
+            f.write_text("")
+        copy = files[0].with_name(files[0].name + ".experts")               # (the experts' streaming copy: written)
+        copy.write_text("")
+        maya.S.mark(copy)
+        a = args(qfn_quant=quant, models_dir=models, **kw)
+        with patch.object(maya, "ROOT", t), patch.object(maya, "QFN_PROFILE", t / "no-profile.bin"), \
+                patch.object(maya, "qfn_exe", return_value=eng / "saguaro-qfn"), \
+                patch.object(maya, "mem_gb", return_value=mem), \
+                patch.object(maya, "tools_step", return_value=t / "llama"), \
+                patch.object(maya, "build_step", return_value={"lib_dirs": []}), \
+                patch.object(maya, "qfn_files_step", return_value=files), \
+                patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+            p = maya.set_up_qfn_metal(a, {}, {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M4",
+                                                                            "vram_gb": mem[0]}]})
+        return json.loads(p.read_text())
+
+    def test_the_menu_stops_at_the_trained_context_while_the_window_rotates_plain(self):
+        seen = []
+
+        def pick(q, intro, opts, idx, yes, *x):
+            seen.extend(opts)
+            return idx
+        with patch.object(maya, "choose", side_effect=pick):
+            with tempfile.TemporaryDirectory() as t:
+                cfg = self.setup(Path(t))
+        self.assertEqual([o[0] for o in seen],
+                         [f"{maya.context_label(c)} tokens" for c in maya.QFN_METAL_CONTEXTS])   # (the menu IS the
+        self.assertEqual(max(maya.QFN_METAL_CONTEXTS), maya.QF.YARN_ORIG_CTX)   #  list: 16K ... 256K, no YaRN sizes)
+        self.assertEqual(seen[maya.QFN_METAL_CONTEXTS.index(32768)][1], "recommended")  # (a 32 GB Mac: where it
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "32768")   #  is today, and stays)
+
+    def test_the_mac_menu_reaches_1m_only_when_the_yarn_args_are_written(self):
+        ctx = max(maya.QFN_METAL_CONTEXTS)
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t), context=ctx)
+        a = cfg["args"]
+        self.assertEqual(a[a.index("--max-context") + 1], str(ctx))
+        if ctx > maya.QF.YARN_ORIG_CTX:      # (the day the menu grows, the writer has to keep up: the factor
+            self.assertEqual(a[a.index("--rope-scaling"):a.index("--rope-scaling") + 6],   #  follows the chosen
+                             ["--rope-scaling", "yarn", "--rope-scale", maya.QF.yarn_scale_text(ctx),   #  max,
+                              "--yarn-orig-ctx", str(maya.QF.YARN_ORIG_CTX)])              #  as the CUDA writer)
+        else:
+            self.assertNotIn("--rope-scaling", a)    # (today: within the trained context - plain rotation, all
+        self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])   #  the Metal window reads; the re-rotation exits 86)
+
+
 class AnswersAtOnceC18(SetupFlow):
     """C18 step 2: the setup asks "answers at once" right after the context - the layout's default pre-set
     (1 on one card, 2 on a split, a config written before keeps its value on a split), 1 to 8, and a given
