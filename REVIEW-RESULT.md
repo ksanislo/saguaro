@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review round 3 below).
+
 **The manager's card-batch-8 item is resolved** (manager, CARD-RESULT-batch8.md): the code side is in (797b0f838, re-verified in rounds 2 and 3 below); the mortar
 rerun stays the manager's - this box has no AMD card.
 
