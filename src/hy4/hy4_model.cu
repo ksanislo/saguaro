@@ -4230,10 +4230,14 @@ struct Model::Impl {
         for (auto& ar : kv_arena)
             if (ar) { any = true; break; }
         if (!any) return;
+        int cur = -1;   // (the drain below sets a device per GPU; the caller's own is put back after it, as
+                        //  every_device_registers_at_own_address does)
+        if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); cur = -1; }
         for (Gpu& gp : G) {
             if (cudaSetDevice(gp.dev) != cudaSuccess) cudaGetLastError();
             else if (cudaDeviceSynchronize() != cudaSuccess) cudaGetLastError();
         }
+        if (cur >= 0 && cudaSetDevice(cur) != cudaSuccess) cudaGetLastError();
         for (auto& ar : kv_arena)
             if (ar) ar->release(kv_pinner());
     }
