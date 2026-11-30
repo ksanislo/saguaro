@@ -62,7 +62,10 @@ hy4's G5 assertions (`READY %lld stop pause keepread`, the `PAUSE` wire) **and**
   (`src/ik2/ik2_main.cu:3537`) instantiates a captured graph only while 256 MiB are free and its instantiate succeeds;
   on the memory refusal it drops the graph, sets `g_graph_full`, prints once (`saguaro-ik2:`) and the caller launches
   the same kernels one by one - the same answers. Applied to the `fast_token`, `fast_block` and `par_step` capture
-  sites; the batch-member graph is left as upstream left it.
+  sites; the batch-member graph is left as upstream left it. *Card test:* a near-full card, `--parallel` with more
+  conversation shapes than there is room for graphs: the `saguaro-ik2: no device memory left...` line prints exactly
+  once, every request answers (no 503), and the answers are graph-identical - byte for byte what the same requests
+  give while the graphs do instantiate (mode A unchanged).
 - **#1129 - "minimal" effort = 0.1 thinking (step 3, `serve/frontend.py`, `serve/server.py`)**: Inkling 2's own
   `chat_template.jinja` has a `minimal` level (`effort_map` `0.1`), but `effort_kwargs` read every level without a
   number as thinking off, so `reasoning_effort: "minimal"` rendered as `none` (0.0) and the model answered without
