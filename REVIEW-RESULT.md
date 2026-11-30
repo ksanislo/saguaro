@@ -1,131 +1,115 @@
-**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review below).
+**MERGE**
 
-**MERGE-WITH-NITS**
+# Code review - U84c upstream v1.1.79-84 Inkling reconcile (diff bccf5698f..55781df39, round 7)
 
-# Code review - U84c upstream v1.1.79-84 Inkling reconcile (diff bccf5698f..91fe06129, round 6)
-
-Six first-parent commits (82 in the range): the two branch merges, the two engine changes
-(#1196 graph fallback, the tier helper), the minimal-effort change and the report. No shipped
-change is wrong; every finding sits in the test-coverage / documentation column. All four plan
-modules re-run one at a time on this HEAD reproduce the REPORT's figures exactly.
+Round 7 reviews what the fix round added on top of round 6's range (`91fe06129..HEAD`): the manager's
+merge of today's dev (`4b8f32dab` + `146e0fac9`) and the four finding fixes (`bb91179ee`, `a5c24e30d`,
+`d615579e9`, `f9f3dc9b4`) with the round's FIX-REPORT (`55781df39`). Round 6's MEDIUM and all three NITs are properly closed, the
+dev merge keeps BOTH sides and verifies in both directions, and every named module re-run here on this
+HEAD reproduces the REPORT's post-merge figures. No shipped change is wrong; everything left is INFO.
 
 ## Verifications run here (one at a time, as the plan names)
 
+- `serve.test_server`: **205 tests, OK** (112.6 s - the REPORT's post-merge count).
+- `serve.test_priority`: **94 tests, OK** (134.5 s - the dev merge's named module).
+- `serve.test_inkling2_frontend`: **23 tests, OK** (2.1 s - the #1129 gate, now 23 with the new case).
 - `tests/ik2_tier_test.cpp` (g++ -std=c++17 -Wall -Wextra): **ok** - "waiting visits: whole layers 11,
-  picks a byte 48", the REPORT's line. `src/ik2/ik2_tier.hpp` additionally compiles
-  `-std=c++20 -Wall -Wextra -fsyntax-only` clean (the HIP-side claim).
-- `tests/ik2_plan_test.cpp` (same): **ok**. `tests/ik2_cpu_test.cpp + src/ik2/ik2_cpu.cpp`
-  (g++ -pthread): **all passed** (NVFP4 rows avx+scalar, the 7-thread expert pool).
-- `serve.test_server`: **197 tests, OK** (72.0 s - the REPORT said 71 s).
-- `py_compile` clean on `serve/frontend.py`, `serve/server.py`, `serve/test_inkling2_frontend.py`,
-  `serve/test_priority.py`, `serve/test_server.py`.
-- The sm_75 build the REPORT claims (rc=0, two standing warnings) is a build, not one of the plan's
-  test modules - not re-run here; nothing in the range contradicts it (the #1196 edit uses only
-  CUDA calls the file already made).
+  picks a byte 48". `tests/ik2_plan_test.cpp` (same): **ok**. `tests/ik2_cpu_test.cpp` +
+  `src/ik2/ik2_cpu.cpp` (g++ -pthread): **all passed** (NVFP4 rows avx+scalar, the 7-thread pool).
+- `tools/saguaro/extract_qfn_engine.py` re-run at HEAD: `serve/qfn_engine.py` stays **byte-identical**
+  (git status empty) - the generated file matches its source + generator here and now.
+- `src/ik2/ik2_tier.hpp` `-std=c++20 -Wall -Wextra -fsyntax-only` clean (the #pragma-once-in-main-file
+  warning is the direct-compile artifact, not a finding); `py_compile` clean on the three edited serve
+  files plus `engines/qfn/serve/server.py` and `serve/qfn_engine.py`.
+- The sm_75 build and the HIP stub checks the REPORT describes are builds, not plan modules - not
+  re-run here; nothing in the range contradicts them (the #1196 edit adds no API the file lacks:
+  `cudaMemGetInfo` :2133/:6332, `cudaGraphInstantiate` :6635, `cudaErrorMemoryAllocation` :5445).
 
-## Verified - the two merges are exactly what the REPORT says
+## Verified - the dev merge (`146e0fac9`) is exactly what the FIX-REPORT says
 
-- Both merges recomputed with `git merge-tree` and diffed against the recorded trees: the recorded
-  step 1 (`f02617f2d`) and step 2 (`4d7df0e22`) trees differ from a plain re-run ONLY in the files
-  the REPORT declares - `FIX-REPORT.md` / `REVIEW-RESULT.md` (kept at base) and `serve/test_priority.py`
-  (the one behavioural conflict). No silent evil merge anywhere else.
-- `bccf5698f..774a279c2` (base's side since the merge-base) touches `src/ik2/ik2_main.cu` ZERO times -
-  so the auto-merge "to the g9 side" could not have dropped a base change; g9 carries the reconciled
-  P125l stop-keep + G9 PAUSE as one mechanism (`49c26989b`), and both coexist with the round-2/3/4
-  elastic give-way on this HEAD (`PAUSE` 27 sites, `kv_take`/`copy_span` 26 sites, `read_pos` 17 sites).
-- `src/ik2/ik2_vmm.hpp`, `src/ik2/ik2_plan.hpp`, `tests/ik2_plan_test.cpp`, `src/ik2/ik2_kernels.cu/.cuh`
-  at HEAD are byte-identical to elastic-3's tip `c501a1972` - the REPORT's claim, confirmed by empty diff.
-- `serve/test_priority.py` keeps BOTH wires, as claimed: hy4's G5 pins (`serve/test_priority.py:1447-1448`)
-  and ik2's G9 READY pins (`:1450-1451`) + g9's driver test (`:1476`). Every static pin it asserts is
-  satisfied at HEAD (`src/ik2/ik2_main.cu:11046-11048`, `src/hy4/hy4_main.cpp`, `src/mm3/mm3_main.cpp`),
-  and the READY word-parsing it leans on (`serve/server.py:1594-1597`) is token-based, so
-  `stop pause multi=4` yields exactly can_pause + multi=4 + keeps_stopped_read as the test asserts.
-- No lock is touched by either merge: zero lock-related diff lines vs both branch tips; the engine's
-  std::mutexes (`src/ik2/ik2_main.cu:9471,10080,11055`) are exactly the ones the branch reviews covered.
+- `git merge-tree --write-tree 4b8f32dab 1c58bc3b5` recomputed: the conflicts are EXACTLY the declared
+  four - modify/delete on `FIX-REPORT.md` / `MERGE-RESULT.md` / `REVIEW-RESULT.md` (dev's exclude
+  convention deletes its copies) and ONE content conflict in `serve/test_priority.py`;
+  `src/ik2/ik2_main.cu` and `serve/server.py` auto-merge. Recorded tree vs that re-run differs ONLY in
+  the four restored reports and the resolved `test_priority.py` hunk - no silent evil merge.
+- Against dev-as-merged (`1c58bc3b5`): `src/ik2/ik2_main.cu` = EXACTLY our #1196 (32 insertions /
+  9 deletions, the `graph_exec` + three-site hunk, nothing else); `serve/server.py` = exactly 1 line
+  (the `effort_name != "minimal"` clause at :5743); `serve/test_priority.py` = the two comment edits
+  only. Against our pre-merge tip (`4b8f32dab`): dev's four card fixes ride (`ram_at`, `kv_take`
+  free-out, pinned staging, `err.clear()`).
+- `src/ik2/ik2_vmm.hpp` and `tests/ik2_plan_test.cpp` at HEAD are byte-identical to elastic-3's tip
+  (`1d83483d7...` and `31ed4d350...` by hash-object) - the step 2 claim still holds post-dev-merge.
+- `serve/test_priority.py` keeps BOTH wires: hy4's G5 pins (`:1481-1482`) and ik2's G9 READY pins
+  (`:1484-1486`) + `test_the_pause_word_gives_the_cut_and_the_keep` (`:1510`); the engine says the
+  pinned words at `src/ik2/ik2_main.cu:11141-11142`, and the 94-test run satisfies every static pin.
+- NOTE for the manager: dev moved again after `1c58bc3b5` - s9's per-API-key priority (`5e5ca2ada`),
+  s6 and g11 are not on this branch (that is why the branch's `test_priority.py` counts 94, not 95;
+  nothing on this branch depends on them). The next merge to dev must reconcile s9 - as this round
+  did - it changes nothing here.
 
-## Verified - the three upstream ports match their originals
+## Verified - the round-6 findings are closed
 
-- Step 3 vs upstream `41a7e4212`: the `serve/frontend.py` and `serve/server.py` edits are identical;
-  the upstream `tools/maya_quants.py` comment update is against upstream's own text - our kept-ours
-  comment (`tools/maya_quants.py:50-51`) carries no stale "minimal reads as off" sentence, nothing to carry.
-- Step 4 vs upstream `86bee4be0`: `graph_exec` (`src/ik2/ik2_main.cu:3474`) and all three call sites
-  (`:4715/4726`, `:5316/5323`, `:5717/5723`) are upstream line-for-line, only "maya-ik2:" -> "saguaro-ik2:"
-  on the one stderr line. The tp member graph (`:6567-6574`) is left as upstream left it, as said.
-- Step 5 vs upstream `863e9b567`: `src/ik2/ik2_tier.hpp` and `tests/ik2_tier_test.cpp` differ only by
-  the house renames (maya-ik2->saguaro-ik2, IK2_*->SAGUARO_IK2_*). The helper is referenced NOWHERE in
-  `src/ik2/ik2_main.cu` (0 hits) - the deferral really is default-unchanged; its wiring map in the
-  REPORT checks out against the code (:1389 init, :1494 picks branch, :1529-1532 pool loop with b4's
-  `n_load`, :4207 `two_setup`, :4417 `lend_grow`, :9959 `EC.init`).
+- MEDIUM 1 -> `bb91179ee`: `test_minimal_effort_thinks_and_gets_no_answer_prefill`
+  (`serve/test_inkling2_frontend.py:249-259`) is a real gate for the server half, not a restatement -
+  without the `serve/server.py:5743` clause `prepare` would prefill `<|message_model|><|content_text|>`
+  (kwargs carry `enable_thinking: False` for `minimal`), and the endswith assertion fails. It pins all
+  three: `0.1` in the prompt, no answer prefill, the reasoning segment still parsing.
+- NIT 2 -> `a5c24e30d`: every refreshed anchor checked at this HEAD: `graph_exec` at
+  `src/ik2/ik2_main.cu:3537`, READY strings :11141-11142, the capture sites :4778/4787, :5379/5384,
+  :5780/5784, `stream_tools=True` the call at `serve/server.py:6661` / keyword
+  `serve/frontend.py:1313`, `_force_tool` at `serve/server.py:5722`, `SAGUARO_IK2_FLASH_TURING`
+  `src/ik2/ik2_kernels.cu:7581` + `src/ik2/ik2_main.cu:8503`, tier-wiring map :1402/:1507/:1542/
+  :10026/:4270/:4480, CHANGELOG :154-157 - all exact.
+- NIT 3 -> `d615579e9`: `CMakeLists.txt:259-265` back to the file's two spaces, hy4's untouched lines
+  restored; `ik2_tier_test` still registered (`:264-265`) and still referenced by nothing but its own
+  test entry (grep: no engine `#include` of `ik2_tier.hpp`) - the deferred wiring really is OFF.
+- NIT 4 -> `f9f3dc9b4`: the REPORT's #1196 row carries the card line ("prints exactly once, every
+  request answers, graph-identical, mode A unchanged"), matching the code's once-only print
+  (`g_graph_full` gate at `src/ik2/ik2_main.cu:3548-3550`).
 
-## Verified - OFF paths, house rules
+## Verified - OFF paths, locks, stdout, hygiene
 
-- Effort OFF / any word but `minimal`: `effort_kwargs` returns the same dict as before
-  (`serve/frontend.py:263` adds `effort_name` for `minimal` only); `render` pops `effort_name` at its
-  top (`serve/frontend.py:107`) so it never reaches a jinja template or the GEN line; hy4/GLM/MiniMax/
-  DeepSeek read `minimal` as off exactly as before (`serve/test_server.py:366-369` still pins GLM's).
-  The inkling prefill skip (`serve/server.py:5593-5595`) can only fire on `effort_name == "minimal"`.
-- Step 4 is byte-identical until the card is near-full: at >=256 MiB free the code is the old
-  capture+instantiate; the refusal path launches the same kernels one-by-one through the shape the
-  pre-existing `!g_graph` branch already used, clears the OOM error (`cudaGetLastError`), still
-  `CU()`-aborts a non-OOM instantiate failure, and the slot-switch graph destroy (`:4708`) stays
-  `G.exec`-guarded. Single stderr line, once; `g_graph_full` is touched only on the decode thread;
-  no locks, no interleaved prints.
-- CHANGELOG says it changes answers (`CHANGELOG.md:98-101`), as the plan demanded.
-- Generated file: `serve/qfn_engine.py` and `engines/qfn` - ZERO commits in the range. No absolute
-  out-of-repo path in any added line (the only `/opt/rocm` is a report sentence); no secrets;
-  commit range carries no Co-Authored-By / Claude-Session / Assisted-by trailers.
-- "Already in base" claims all hold: `SAGUARO_IK2_FLASH_TURING` at `src/ik2/ik2_kernels.cu:7581` +
-  `src/ik2/ik2_main.cu:8436` (default = our one-tile form); `b7b0675b6` (#1263) an ancestor of base;
-  `_force_tool` at `serve/server.py:5573` + `test_required_call_opens_in_its_own_form`
-  (`serve/test_inkling2_frontend.py:221`); streamed tools live (call site below, nit 2).
+- #1129 with no `minimal` in play: `effort_kwargs` returns the identical dicts for every other word,
+  `enable_thinking: False` included (`serve/frontend.py:252-265`), and `render` pops `effort_name`
+  for every engine at :107, so non-Inkling templates, DeepSeek's encoder and the engine GEN lines
+  get exactly the kwargs they got before. The only Inkling change is `minimal` -> its own 0.1 -
+  the answer-changing item the CHANGELOG (:154-157) says so.
+- #1196 unchanged above the line: with >= 256 MiB free `graph_exec` does precisely the old
+  `CU(cudaGraphInstantiate)`; below it the fallback reuses the pre-existing `!g_graph` launch shape
+  (the same `fast_token_launches` / `fast_block_launches` / `par_launches` at :4775/:5376/:5777), and
+  the slot-change graph purge at :4769-4772 still runs before the `!g_graph_full` gate, so a stale
+  slot's graph can never launch. `g_graph_full` is only read/written by the decode loop (the stdin
+  thread never captures); the once-line is a single `fprintf(stderr, ...)` - the READY/protocol
+  stdout lines are untouched, nothing interleaves.
+- Locks: no new lock in any u84c-authored change. The merged `ExpertRamGaveback.poll`
+  (`serve/server.py:1524-1553`) takes only its own `threading.Lock` and calls nothing that takes
+  another - no nesting, no order to invert. No nested acquire of a non-reentrant lock anywhere in
+  the diff's new lines.
+- Generated file: zero first-parent commits touch `serve/qfn_engine.py` except the merge itself, and
+  there it moved only with `engines/qfn/serve/server.py` (its source pair); the extractor re-run above
+  closes the loop.
+- Hygiene: no added path outside the repo beyond the card-test convention that predates this range
+  (`PYTHON=${PYTHON:-/opt/llm/saguaro/.venv/bin/python}`, `tools/card_tests/*.sh`); the one
+  `/opt/llm/models` string is the dashboard fixture's synthetic storage path. No secrets in any
+  added line; no Co-Authored-By / Claude-Session / Assisted-by trailer in any commit of the range.
 
-## Findings (by severity)
+## Findings (INFO only)
 
-MEDIUM - 1. The server-side half of #1129 is exercised by no test this round ran, or exists.
-`serve/server.py:5593-5595` (no thinking-off prefill for `minimal`) has no case in `serve.test_server`
-(no inkling effort test at all; its `minimal` pins at `serve/test_server.py:366-369` are GLM's), and
-the file that IS the gate - the edited `serve/test_inkling2_frontend.py:113-120` - covers only the
-template mapping and was not run (the REPORT's open question 3 owns that for the frontend file, but
-is silent on the server.py half, which no test covers anywhere). Traced statically it is correct
-(`effort_kwargs` -> `serve/frontend.py:263` -> render branch `:171-172` -> effort_map 0.1 in
-`tools/ik2/chat_template.jinja:1`; and with `thinking=False` the parser still opens the reasoning
-segment through `InklingRewriter`'s `THINK_AGAIN`, `serve/frontend.py:1271` + `:1615-1621`), the
-change is per-request opt-in and `serve.test_server`'s 197 pass - hence nits, not FIX-FIRST. Before
-merge the next CI pass must run `serve.test_inkling2_frontend` (add it to the named set, or add an
-inkling `minimal` prepare case to `test_server`).
-
-NIT - 2. The new REPORT's file:line anchors drift (names and claims all correct): `graph_exec` is
-`src/ik2/ik2_main.cu:3474` (REPORT :3470, which is the `g_graph_full` line); the ik2 READY strings
-are at `:11046-11047` (REPORT :10601-10602); `OutputParser(..., stream_tools=True)` is
-`serve/server.py:6489`, not `serve/frontend.py:1313` (that is the `__init__` signature). The same
-class the round-5 review flagged; refresh them at merge.
-NIT - 3. `CMakeLists.txt:259-265`: step 5 re-indented the two untouched `hy4_plan_test` lines from
-two to three spaces - inconsistent with the file's two-space style; cosmetic.
-NIT - 4. The plan asks the REPORT for "what a card test must check"; the four deferrals carry full
-card specs, but the shipped #1196 fallback carries none. One line closes it: near-full card,
-`--parallel` with more conversation-shapes than there is room for graphs - the `saguaro-ik2:` line
-prints exactly once, every request answers, and answers are graph-identical (mode A unchanged).
-
-INFO - 5. `g_graph_full` never resets (`src/ik2/ik2_main.cu:3470/3487`): once free VRAM dips below
-256 MiB, no capture is retried even after the elastic tier gives memory back. Upstream's design.
-INFO - 6. Under `--tp` the member graph (`src/ik2/ik2_main.cu:6567-6574`) still instantiates
-unguarded, so the #1196 503 shape survives there - "left as upstream left it", as the REPORT says.
-INFO - 7. inkling + `minimal` + tiny `max_tokens`: prepare still reports `thinking=False`
-(`serve/server.py:5776`), so the Inkling thinking-answer reserve / server-close at
-`serve/server.py:6648` does not arm while the model now genuinely thinks at 0.1 - at
-`max_new <= THINK_TINY_LIMIT` the thinking can eat the answer. Upstream `41a7e4212` has the same gap.
-INFO - 8. `minimal` named through the SHARED/default config still reads as off and prints as "none":
-`serve/server.py:9908-9910` and the startup display at `:10851` pass through `effort_name`, which
-maps `minimal` -> "none" (`serve/frontend.py:241-248`); only a request's own `reasoning_effort`
-reaches the 0.1. Upstream left those paths untouched too.
-INFO - 9. Scope vs plan: five of the nine "take upstream's" items land deferred (whole-layer engine
-wiring, #1219 block types, thinking budget, ablation + Inkling 2 Small), each gated off, byte-identical
-by default, with a written spec and a card/CI requirement - the u84a staging precedent, said openly in
-the REPORT. A manager decision, not a defect.
-
-## Bottom line
-
-MERGE-WITH-NITS: the merges are lossless and exactly as documented, the three upstream ports are
-faithful, every OFF path is unchanged, the plan's four modules reproduce the reported results, and
-the generated QFN file is untouched. Clear nit 1 (run or extend the tests before shipping #1129),
-refresh the REPORT's anchors (nit 2) and its #1196 card line (nit 4), and this range merges.
+1. **Inkling `tool_choice: required` + `minimal` renders effort 0.1 under a forced-call prefill.**
+   A forced call sets `enable_thinking: False` (`serve/server.py:5724`), and at every other level the
+   Inkling branch then renders `"none"`; `minimal` matches first (`serve/frontend.py:171-173`), so
+   the prompt says `Thinking effort level: 0.1` while the prefill opens the model's message
+   (`serve/server.py:5739`). Probed at HEAD (scratch): prompt ends `<|message_model|>`, effort
+   0.1. Upstream `41a7e4212` has the identical branch order, so this is upstream's edge combination,
+   not a porting slip - leave it to upstream or fold it into the U84b decision list.
+2. `g_graph_full` never resets (a card that frees memory records no new graphs until restart) -
+   upstream's choice, unchanged.
+3. The `--tp` batch-member graph still instantiates unguarded (`src/ik2/ik2_main.cu:6635`) -
+   upstream left it out of #1196 too.
+4. `minimal` + a tiny `max_tokens` still loses the Inkling answer reserve, and a shared Chat default
+   set to `minimal` still stores as `none` (`serve/server.py:10105`, `effort_name` maps it via
+   `effort_level`) - both upstream-inherited, as round 6 recorded; the config's own
+   `reasoning_effort: "minimal"` works end to end.
+5. The four deferred takes (tier wiring, #1219 block types, thinking budget, ablation + Inkling 2
+   Small) stay deferred with their card/CI specs (`REPORT-u84c-ik2-upstream.md:139-182`) - each is
+   gated off, so nothing ships half-on; enabling them remains the manager's call, as in round 6.
