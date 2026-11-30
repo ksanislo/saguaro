@@ -41,7 +41,7 @@ DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are o
 
 - **128K on a 12 GB card**: the head is held as Q8_0 (`DS4_ERNIE_HEAD_Q8=0`: BF16) and the indexer's keys in FP16,
   which leaves the chunked prompt path its buffers beside a 128K context's caches (1.1 GB).
-- **Conversations kept** (`MAYA_DS4_SLOT_KEEP=1`,
+- **Conversations kept** (`SAGUARO_DS4_SLOT_KEEP`, on by default;
   [SETTINGS.md](SETTINGS.md#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)): a slot holds the
   MLA layers' latent caches and indexer keys beside V4.1's state, so an agent's short side requests (a title, a
   summary) no longer make its next turn read the whole prompt again (a 3091-token conversation taken back from RAM:
