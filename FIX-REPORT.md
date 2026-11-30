@@ -1,88 +1,111 @@
-# FIX-REPORT - addressing REVIEW-RESULT.md (S7, MiniMax parks/restores off the serve thread)
+# FIX-REPORT - addressing REVIEW-RESULT.md, 2nd pass (S7, MiniMax parks/restores off the serve thread)
 
-The one FIX-FIRST finding (H1) is fixed and pinned by a test; the two cheap nits (L1, L2) are fixed in
-the report; M2 is environment-bound (no GPU, no ROCm on this box) and is recorded rather than fixed.
-Each fix is its own commit, on top of the review's baseline `b72741b83`.
+The one FIX-FIRST finding (H1, the `park_jobs` data race) is fixed, and the MEDIUM that shares its root
+cause (M1, the per-Dev CUDA events/streams) is fixed with it; both cheap nits (L1, L2) are fixed in code.
+M2 is environment-bound (no GPU on this box) and is recorded, as in the first round. Each fix is its own
+commit, on top of the review's baseline `871328f44`.
 
 Commits (newest first):
 
 | commit | finding | file(s) |
 |--------|---------|---------|
-| `f1fa4998d` | M1 / M2 (record) | `REPORT-s7-mm3-park-offthread.md` |
-| `f02c58e0f` | L2 | `REPORT-s7-mm3-park-offthread.md` |
-| `afe77b751` | L1 | `REPORT-s7-mm3-park-offthread.md` |
-| `01d1ab7d7` | M1 | `src/mm3/mm3_meta.hpp` (new), `src/mm3/mm3_main.cpp`, `tests/mm3_park_test.cpp`, `CMakeLists.txt` |
-| `4291addb6` | H1 | `src/mm3/mm3_main.cpp` |
+| `0118eed75` | H1 / M1 / L1 (report) | `REPORT-s7-mm3-park-offthread.md` |
+| `c7cbf13d3` | L2 | `src/mm3/mm3_main.cpp` |
+| `7f2774f3f` | L1 | `src/mm3/mm3_main.cpp` |
+| `dd8d0e172` | M1 | `src/mm3/mm3_model.cu` |
+| `b634d11f1` | H1 | `src/mm3/mm3_model.cu` |
 
-## H1 (HIGH) - `Park::toks_off` was 8 bytes too far - FIXED
+## H1 (HIGH, FIX-FIRST) - `park_jobs` raced between the serve thread and the park workers - FIXED
 
-`src/mm3/mm3_main.cpp` now sets `p->toks_off = img + fmt.toks_off()`, and `MetaFmt::toks_off()` is
-`24 + ident.size()` - the `.meta`'s tokens begin after `magic(8) | il(8) | ident | nt(8)`, exactly as
-the review derived and as its `scratch/meta_check.cpp` showed. The first two tokens are no longer
-skipped and the trailing `kMagic` is no longer read as the last two, so `commit()` stores the parked
-conversation's real tokens, `save()`'s duplicate-park check and `load()`'s wait-for-a-parking-conversation
-match against them, and a later `load()` measures the shared prefix correctly and reads the right number
-of rows of the (always byte-correct) `.bin`.
+`src/mm3/mm3_model.cu`: `ParkJob::live` is a `std::atomic<bool>` and it is the **last** word written at
+both ends of a job's life, exactly the review's second option:
 
-The fix is not a lone literal: the layout moved to `src/mm3/mm3_meta.hpp` (`mm3::MetaFmt`, see M1), so
-the offset the park reads its tokens from and the bytes the worker writes are the same definition - the
-arithmetic that drifted at the call site is gone.
+- `park_begin` (serve thread) scans the slots with acquire loads, fills `n` / `dst` / `bytes` / `plans`,
+  records the gate, and only then stores `live = true` (release) - a CUDA failure before that leaves the
+  slot nobody's (`bail` just drops the plans).
+- `park_end` (worker, from the write lambda) empties `n` / `dst` / `bytes` / `plans` first and stores
+  `live = false` (release) **last**.
 
-## M1 (MEDIUM) - the meta / token offset was unpinned by any test - FIXED
+So the window the review described - `park_begin` taking a slot whose `park_end` had set `live = false`
+but had not finished clearing, then having its fresh `plans` wiped to `n = 0` / `dst = nullptr` beside it,
+`park_capture` copying nothing and `park_write` writing `j.bytes` stale or 0 into the `.bin` that
+`commit()` stores - is closed: a slot reads free to the scan only once it is wholly empty, and
+`park_end`'s field writes happen-before the next `park_begin`'s read of the slot (release store /
+acquire load). The three job-validity checks (`park_capture` / `park_write` / `park_end`) read `live`
+with acquire too. `ParkJob` gained a move constructor (the atomic makes it non-copyable; only the
+vector's first sizing needs it - the slots never move after).
 
-A SlotStore-level test is not buildable without a `Model` (hence a GPU), so the host-only half of
-SlotStore's `.meta` handling moved into `src/mm3/mm3_meta.hpp` (the same shape as the other testable
-mm3 headers: `mm3_slots.hpp`, `mm3_kv_host_growth.hpp`, `mm3_lane_plan.hpp`) and `SlotStore` calls it:
+Why the atomic and not a mutex: a lock over the whole `park_*` API would have to be held across
+`park_end`'s `cudaStreamSynchronize` (or `park_capture`'s gate wait) to be worth anything, which puts
+the serve thread back to waiting for a copy - the very thing this branch moved off it. The only word two
+threads ever touch about a job is `live`: `park_begin` is serve-thread-only, and a job's fields are read
+by exactly one worker, reached through `ParkQueue`'s mutex (which already orders the handoff). A comment
+at the struct says this. No protocol line, file byte, or `mm3_main.cpp` call changed.
 
-- `MetaFmt::bytes(n)` = `32 + ident + n*4` (was `SlotStore::meta_bytes`),
-- `MetaFmt::image(at, toks)` - the bytes staged behind a park's state image (was `meta_image`),
-- `MetaFmt::read(istream|path, toks)` - the folder's reader at start-up (was `meta_read`),
-- `MetaFmt::toks_off()` = `24 + ident` - new, and what `Park::toks_off` is built from.
+Not pinned by a runnable test here: `park_*` is CUDA-only (`mm3_model.cu`), and this box has no GPU -
+see M2. The review's own card test (a park/restore beside a decoding chat, `SAGUARO_MM3_PARK_MB` small,
+several conversations) is what exercises it; the fix is compile-verified for sm_75.
 
-The inline save's own six `f.write` calls were the same layout spelled a second time; they are the same
-`image()` now, so the format has one definition and the OFF path still writes the same bytes (same
-fields, same order, one `write` instead of six).
+## M1 (MEDIUM) - the per-Dev CUDA events/streams were shared across threads - FIXED
 
-`tests/mm3_park_test.cpp` grew `meta_rules()` (host-only, no GPU, no files): the bytes as the folder has
-always held them (two magics, `il`, `ident`, `nt`, the tokens), `bytes(n)`, every token read back from
-`block + img + toks_off()` first-to-last with nothing of the trailing magic among them, the round trip
-through the reader, and a foreign identity or a file cut short refused. Verified red/green: with
-`toks_off()` temporarily set back to `32 + ident` the test fails; at `24 + ident` it passes
-(`scratch/build-red.log`, `scratch/build-green.log`).
+Same root cause, same file. `park_s` / `park_gate` / `park_done` move off `Dev` into `ParkJob` as
+per-device vectors (`ParkJob::park_s`, `gate`, `done`, `mm3_model.cu:511-512`): one entry per GPU, made
+at the slot's first park and kept for the next, so still no CUDA object is created per park. Now:
 
-## L1 (LOW / NIT) - "no allocation per park on the hot path" overstated - FIXED (report)
+- the serve thread (`park_begin`) touches only `d.s` - its own decode queue - recording the *job's* gate
+  on it;
+- one worker owns the job's stream and both its events end to end (`park_capture` waits the gate,
+  enqueues the D2H on the job's stream, records and waits the job's `done`; `park_end` synchronizes the
+  job's stream);
+- two parks in flight beside a decoding chat share no event handle, and one job's stream sync no longer
+  drains another job's copies - the coupling the review noted is gone, not just the race.
 
-`REPORT-s7-mm3-park-offthread.md` step 3 now says what is gone (the conversation's own bytes: arena,
-block slots, job `plans`, the grown-once `ic_scratch` / `tag_scratch`, all opened or reserved once) and
-what a park still makes - the `Park` and its `SlotStore::parks` node (`mm3_main.cpp:665`, `:632`), one
-`shared_ptr<Entry>` and two `std::function`s in the queue (`mm3_park.hpp:194-195`, `:212`). No code
-change: those are bytes of bookkeeping beside the gigabytes the old path allocated, and pooling them
-(a free list of `Park`s, a small-vector job queue) would add state for no measurable gain - the copy
-itself allocates nothing.
+`~Impl` destroys each slot's stream and events per device, in the loop where it destroyed the GPU's
+before (`mm3_model.cu:1278-1291`); `SlotStore::finish()` has already drained every park by then, as the
+report's host-memory bullet says. The bytes a park writes are unchanged (same gate semantics: the gate
+is recorded at the same point in `d.s`'s queue; a job's `done` covers exactly its own copies).
 
-## L2 (LOW / NIT) - a background park's NOTE lands on a later request - FIXED (report), behaviour kept
+## L1 (LOW / NIT) - `SlotStore` member order was a latent UAF if `finish()` is bypassed - FIXED
 
-The behaviour is deliberate and stays: the worker prints nothing, so the serve thread prints the NOTE
-when it reaps, and every request passes `await_cache` (`mm3_main.cpp:552-556`) - which is also what
-returns the finished park's pool block promptly. Printing it from the worker would put another thread on
-the protocol stream, which the plan forbids. The report's step-4 bullet now states plainly that the
-`saved a conversation ...` line lands on the next request through `await_cache` rather than the one that
-triggered the save (wording, arguments and the one-thread stream unchanged), so the manager's card test
-knows what to expect. The stale `reap():562-578` citation in the same bullet was refreshed to `:535-548`.
+`src/mm3/mm3_main.cpp`: the members are now `pool`, `parks`, `queue` (was `pool`, `queue`, `parks`).
+Members destruct in reverse, so `~ParkQueue` - which joins the park threads, and whose `stop()` drains
+their queues, running the copy/write lambdas that hold a raw `Park*` and use `pool` and `fmt` - now runs
+while all of those are still alive. Normal runs are unaffected (`finish()` still flushes, reaps and
+erases `parks` first); the order is the review's cheap half of the fix, and a comment at the members
+says why it is load-bearing.
 
-## M2 (MEDIUM) - the CUDA park path and HIP unexercised here - NOT FIXABLE IN THIS WORKTREE
+## L2 (LOW / NIT) - `load()`'s parking-conversation loop dereferenced `toks(pool)` unchecked - FIXED
 
-No GPU and no ROCm on this box, so `mm3_model.cu`'s `park_*` / gate / `park_done` waits and the HIP
-build cannot be run here; `mm3_lane_test` SIGILLs (AVX2-less CPU, sources untouched). What was re-done
-after the fixes: `ninja maya-mm3` for sm_75 in `scratch/b-sm75` (clean, no warnings - `mm3_main.cpp` +
-the new `mm3_meta.hpp`), and `tools/check_hip_compat.py` still passes; `tools/hip_syntax_check.py` needs
-a ROCm install (`SAGUARO_HIP_SYNTAX_ROCM` unset here), so that stays the ROCm box's job, as the report's
-open question 1 says. The fix round touched no `.cu` file, so nothing about the gate or the waits changed.
+`src/mm3/mm3_main.cpp`: the loop now does `if (t == nullptr) continue;`, the same guard `save()`'s
+duplicate-park check makes. Unreachable today (a park in the map holds a valid lease), but the two loops
+that read a parking conversation's tokens now read alike.
 
-## Tests run (the plan's modules, one at a time, `ctest --test-dir scratch/b-sm75 -R '^<name>$'`)
+## M2 (MEDIUM) - the CUDA park path is exercised by no runnable test here - NOT FIXABLE IN THIS WORKTREE
 
-`mm3_park_test` Passed (now with `meta_rules()`), `mm3_slots_test` Passed, `mm3_lane_plan_test` Passed,
-`mm3_kv_host_growth_test` Passed, `mm3_sampler_test` Passed (42.5 s). `mm3_lane_test` not run (AVX2
-SIGILL, sources untouched); GPU tests not run (no GPU). `serve/` was untouched, so `serve/qfn_engine.py`
-owes no re-extract. Everything stayed inside the worktree; logs and the red/green probes are under
-`scratch/`.
+No GPU (and no ROCm) on this box, so the gate, the one wait, the D2H on the job's stream and the
+byte-equality vs `state_save` stay review + compile evidence, as the review itself accepts ("acceptable
+per the plan"). What was re-done after these fixes, which *do* touch `mm3_model.cu` this time:
+
+- `ninja maya-mm3` for CUDA sm_75 in a NEW dir `scratch/c-sm75` (same configure line as `b-sm75`:
+  `-DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_BUILD_TESTS=ON`): 60/60 steps, no errors,
+  `scratch/build-sm75-c.log`; `build.ninja` passes `compute_75,code=[compute_75,sm_75]` (161 CUDA
+  compiles).
+- `tools/check_hip_compat.py` re-run: still passes ("every CUDA name and header ... has a mapping, and
+  no inline PTX") - the fix uses only CUDA calls already in these files (`cudaStreamCreateWithFlags`,
+  `cudaEventCreateWithFlags`, `cudaEventRecord`, `cudaEventSynchronize`, `cudaStreamWaitEvent`,
+  `cudaMemcpyAsync`, `cudaStreamSynchronize`, `cudaStreamDestroy`, `cudaEventDestroy`).
+  `tools/hip_syntax_check.py` still needs a ROCm install this box does not have, so the HIP compile
+  stays the ROCm box's job (report open question 1).
+
+The manager's card test remains the thing that closes H1/M1/M2 together; the review's recipe (a
+park/restore beside a decoding chat, `SAGUARO_MM3_PARK_MB` small, several conversations, ideally
+`--parallel`) is exactly the interleaving this round fixed.
+
+## Tests run (the plan's modules, one at a time, `ctest --test-dir scratch/c-sm75 -R '^<name>$'`)
+
+`mm3_park_test` Passed, `mm3_slots_test` Passed, `mm3_lane_plan_test` Passed, `mm3_kv_host_growth_test`
+Passed, `mm3_sampler_test` Passed (40.5 s). `mm3_lane_test` not run (SIGILL on this AVX2-less box; its
+sources are untouched); GPU tests not run (no GPU). `serve/` is untouched (`git diff 998bbb4d5..HEAD --
+serve/` is empty), so `serve/qfn_engine.py` owes no re-extract. Everything stayed inside the worktree;
+the new build dir and the logs are under `scratch/` (`c-sm75/`, `cfg-c-sm75.log`, `build-sm75-c.log`,
+`build-h1-cu.log`, `build-m1-cu.log`, `build-l12-main.log`, `build-l2-main.log`, `build-tests-c.log`).
