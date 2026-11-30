@@ -1,4 +1,86 @@
-# G11 fix reports (local agent) - round 1 (review round 1 + the manager's FIX-FIRST) and round 2 (review round 2)
+# G11 fix reports (local agent) - round 1 (review round 1 + the manager's FIX-FIRST), round 2 (review round 2) and round 3 (review round 3 + the manager's merge FIX-FIRST)
+
+## Round 3 (REVIEW-RESULT.md's round-3 list + its line-1 FIX-FIRST, MERGE-RESULT.md) - finding -> fix
+
+### FIX-FIRST (manager, REVIEW-RESULT.md:1 + MERGE-RESULT.md) - merge conflicts with today's dev - FIXED (a4d60e99d)
+
+`git merge saguaro/qfn-first` (c581e882b + p40a 7feb95cf6, not a rebase) as MERGE-RESULT.md directs; three files conflicted,
+each resolved keeping both sides:
+
+1. **README.md** - git's rerere first replayed a recorded resolution that took upstream's reflowed model/hardware tables
+   whole and silently dropped all three of this branch's hy4-on-AMD lines; that replay was rejected and the three lines
+   re-applied onto upstream's restructure: the model row's `the engine compiles for HIP (gfx1201 checked); it has not
+   run on an AMD GPU yet` cell, the recommendation's `four equal 16 GB NVIDIA cards (on AMD its engine is offered but
+   not recommended until it has run on a card)`, and the GPU-AMD row's `the DeepSeek, MiniMax and Hy4-Flash engines
+   compile for HIP and have not run on a card yet` (upstream's own text in these regions was the unchanged base text,
+   so nothing of theirs was given up; the re-applied hunks are the branch's diff at its own three sites).
+2. **docs/HY4-FLASH.md** (one conflict hunk; MERGE-RESULT expected two - the second merged cleanly) - upstream's new
+   sentences (the Context menu's **1M tokens**, the elastic K/V memory rule, the dashboard's "not tested yet" mark)
+   land whole after this branch's paragraph, keeping its `four equal 16 GB NVIDIA cards`, its `HY4_VISION_F16` /
+   `HY4_VISION_FP16` parenthetical and `Any other set of cards, AMD ones included`.
+3. **src/hy4/hy4_vision.cu** (five hunks) - upstream carries #1153 itself now: a complete HIP FP16 fallback (`Impl::fp16`,
+   staging-time weight conversion `to_16_host`/`kBf16` + `bf16_to_f16_inplace_kernel`, `pack_act16` through the
+   layernorm / bias-act / to-16 / merge-gather kernels, the `gemm` dtype switch on `CUDA_R_16F`, `HY4_VISION_FP16`
+   forcing on both backends, the HIP auto on gfx906/gfx10xx, TF32 off with the auto). **That side landed whole** -
+   including its `const void* X` signatures and the `#if !defined(MAYA_USE_HIP)` guards on the CUDA-only `f16`/`to16`/
+   `w16` path, so this branch's now-redundant parallel implementation (its `f16`-carries-everything load block, the
+   de-guarded `to16`) was retired in favour of upstream's stronger one - and the branch's parts survive: the
+   `#include <cuda_fp16.h>` with the hip_compat comment, the scope notes (the switch's both-backends rule, the
+   T4-layout name), and the `vision: GEMMs on FP16 tensor cores` stderr line, which the merged code prints for the
+   `fp16` path too - upstream's prints nothing, while the card test pins the line (REPORT-g11-hy4-hip.md item 3: with
+   `HY4_VISION_FP16=1` on gfx1201 it **must** print; item 8: gfx1030's auto must show the path on), and it is not
+   doubled where `f16` already printed (`fp16 && !f16`). The net delta of the merged file over upstream's side is
+   exactly those three comments and that one guarded print.
+   Auto-merged and re-read: `lt::prepare` still before the plan's `cudaMemGetInfo` (hy4_model.cu:2280, post-merge line),
+   the GPU-opened block intact, the offer intact (NO_ENGINE has no hip key at all, `family_fit`'s `backend != "hip"`
+   keeps the four-card recommendation NVIDIA, `--check`'s conditional clause), `ds4_lt.hpp`'s `prepare`, CMake's
+   HIP-only `ds4_lt.cu` definitions and the three new hy4 test targets. `serve/qfn_engine.py` moved only as
+   upstream's own pair with `engines/qfn/serve/server.py`; `tools/saguaro/extract_qfn_engine.py` reproduces the merged
+   file byte for byte (run here: 153 definitions, git status empty) - the generated-file rule intact, nothing hand-edited.
+
+### Round-3 findings, in the review's order
+
+1. **NIT** (hy4_model.cu - the always-true `pr.gcnArchName != nullptr` on `char gcnArchName[256]`) - **FIXED (8d2598e12)**:
+   now `pr.gcnArchName[0] != '\0'` at the merged file's :2364, the exact form the review names ("closes it the way the
+   name line was closed" - and the name line's 4d9dd5ccf form sits two lines below it). Behaviour on a real read is
+   unchanged; a read that succeeds with an empty arch name now leaves `archb` empty instead of printing `", , "`.
+2. **INFO** (the CUDA-visible GPU-opened line) - **NOT CHANGED, as read**: the card's own ask (CARD-RESULT-batch8.md:15),
+   stderr-only, one line, CUDA compute byte-identical. Round-2's reading, still held.
+3. **INFO** (nothing automated exercises the HIP-only paths) - **NOT CHANGED, not fixable here**: no AMD GPU or ROCm
+   runtime on this box; the mortar rerun stays their first real run and the REPORT's items 1 and 8-9 (plus item 3's
+   pinned print for the `HY4_VISION_FP16` case, which the merged code now makes true again) say what the logs must show. The merged vision auto is upstream's
+   `fp16` path - same gfx906/gfx10xx scoping, so items 8-9's questions stand exactly as written.
+4. **INFO** (64 MB reserved when `HY4_LT=0`) - **NOT CHANGED**: not a defect, as the review itself concludes - the
+   reservation is gated by hipBLASLt's own need (the OOM batch 8 caught does not care which switch asks for the
+   product), and the plan charging itself 64 MB less is the safe direction.
+5. **INFO** (`prepare(dev)` tags `dev`, allocates on the current device) - **NOT CHANGED**: correct as used (the sole
+   caller is inside `cudaSetDevice(devs[i])` at hy4_model.cu:2273->:2280 post-merge, ds4_lt.hpp:37-40 says it), and a
+   second caller is a future change's problem to read for; no behaviour to change here.
+6. **INFO** (REPORT-g11-hy4-hip.md:73-77 prints the syntax check with the gone `../saguaro-q1-g3-hy4-elastic/scratch/rocm`)
+   - **NOT CHANGED, by the review's own reasoning**: the report is the historical record as run; rewriting the command
+   it ran would falsify it. Noted here and in this round's runs instead: the same check re-ran against
+   `../toolchains/rocm-7.1-syntax` (the copy rounds 1-3 used).
+7. **INFO** (CARD-config-mortar.json's absolute paths) - **NOT CHANGED**: the mortar run's artifact record, secret-free
+   (no api_key anywhere), read by no code line of the repo - exactly what the review holds.
+
+### Round-3 runs (the plan's modules and MERGE-RESULT's three, one at a time; no servers, no GPUs)
+
+- Merge: the build + tests below ran **at the merge commit** and again after the nit fix.
+- Fresh CUDA sm_75 build in a **new** dir, `scratch/build-g11-hy4-merge` (Release, `MAYA_ENABLE_CUDA=ON`,
+  `-DMAYA_BUILD_TESTS=ON`, ggml from `../maya/third_party/llama.cpp`): `ninja maya-hy4` - **saguaro-hy4 linked,
+  0 errors** (the pre-existing nvcc warnings only), and the eight test targets built.
+- HIP syntax check gfx1201 (`../toolchains/rocm-7.1-syntax`, `../toolchains/llama.cpp-3cf03257`): the three merge
+  files `hy4_vision.cu hy4_model.cu ds4/ds4_lt.cu` - **3 of 3 clean**; the five-file hy4 set - **5 of 5 clean**;
+  after the nit fix, `hy4_model.cu` - **1 of 1 clean**.
+- The five plan tests, one at a time: `hy4_plan_test: ok`; `hy4_populate_test: ok`; `hy4_ring_test: ok`;
+  `hy4_kernels_test` / `hy4_experts_test` under `CUDA_VISIBLE_DEVICES=` - "no GPU, skipped", rc 0. MERGE-RESULT's
+  three, one at a time: `hy4_elastic_test: ok`; `hy4_pstream_test: ok`; `hy4_snap_test: ok`. All re-run after the
+  nit fix: the same eight results.
+- `serve.test_server` (`-m unittest serve.test_server`, the module loader's count) - **Ran 197 tests, OK** - at the
+  merge commit and after the nit fix.
+- House: the merge and nit commits carry no Co-Authored-By / Claude-Session / Assisted-by lines; `serve/qfn_engine.py`
+  and `engines/qfn/` changed only through the merge's own upstream pair, extractor re-verified byte-identical;
+  relative paths only, temp files under `scratch/`.
 
 ## Round 2 (REVIEW-RESULT.md, MERGE-WITH-NITS) - finding -> fix
 
