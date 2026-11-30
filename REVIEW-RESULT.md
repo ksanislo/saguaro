@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager, card batch 14): see CARD-RESULT-batch14.md - the give-way works; then 'expert cache: no slot free' ends the read.
+
 **MERGE** - round 7 (11-29, local agent, no GPU). The round-6 MERGE holds and the one code change since it
 (`483e59c63`, the card batch-12 fix in `kv_take`) is correct as filed: the victim slot goes fully free before the
 compaction, the survivor/destination arithmetic closes, no unmap can queue behind a reader, and the straddle input
