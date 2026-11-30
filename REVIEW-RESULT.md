@@ -1,174 +1,149 @@
-# REVIEW-RESULT — P125z2 QFN host K/V gate + bound + ring (diff 1eae9403..1d4e2b05, review #12)
+# REVIEW-RESULT — P125z2 QFN host K/V gate + bound + ring (diff 1eae9403..5f7eb83f, review #13)
 
-FIX-FIRST
+MERGE-WITH-NITS
 
-Reviewed `git diff 1eae94030b4ee741c0bf8e3e50a00082cb1dca85..HEAD` (22 files, +2194/-118) against
+Reviewed `git diff 1eae94030b4ee741c0bf8e3e50a00082cb1dca85..HEAD` (22 files, +2652/-155) against
 PLAN-p125z2-qfn-host-kv-race.md / REPORT-p125z2-qfn-host-kv-race.md and FIX-REPORT.md. No code was edited.
 The three plan-named no-GPU modules were run at this tree **one at a time** (`scratch/b-p125z2`,
-`ninja -n host_gate_test` → "no work to do", i.e. the binaries are HEAD): `host_gate_test` all checks passed,
-`host_ring_test` all checks passed, `device_error_test` ok. Review #11's FIX-FIRST 1-6 and nits 7-12 all landed
-where FIX-REPORT says; what follows is what that pass left open.
-
-## High
-
-1. **An ordinary epoch bump still ends the process at two launch entries whose callers cannot rerun, and nothing
-   anywhere re-captures them there.** REPORT open question 2 (lines 132-138) claims a staleness refusal is "an
-   error the caller reruns" and that "a remap mid-serve costs one failed window, not a fault". A bump is *routine*
-   (a prefix grow that moves an alias — which is the normal prefix behaviour, `alias_changed` at layer.cpp:897-907
-   — and **every** trim, layer.cpp:1272-1282/1296-1304), and a served conversation triggers it every growth step:
-   - `MtpDrafter::chain_launch` refuses on `host_graphs_stale()` **inside** the gate (mtp.cpp:2032), and its two
-     callers do `return die(err)` (generate.cpp:24131, generate.cpp:24160) — process exit. The chain graphs are
-     captured exactly once in the process: `prepare_chain` sits behind the `pl_prepared` latch
-     (generate.cpp:10898/10906/10913), and `chain_launch` never drops or re-prepares, so the first bump makes the
-     refusal **permanent** (the same for the `round_exec_[T] == nullptr` "chain graphs not prepared" refusals at
-     mtp.cpp:1994/1996 after any `stage_round` drop, mtp.cpp:1688). `--pipeline-windows 2` turns the chain path on
-     unconditionally (`set_force_capture(true)`, generate.cpp:6258), and under SAGUARO_KV_HOST_ELASTIC the
-     drafter's copy is the slot's `host_follow` (generate.cpp:6261-6262), i.e. grown and trimmed with the slot
-     (session.cpp:269/287 grow, session.cpp:230/254/303 trim) — so `st_.host_gate` is exactly the pool that bumps.
-     Worse, it is self-inflicting: `chain_launch` calls `host_backed_grow` itself at mtp.cpp:2000, which takes the
-     pool **exclusive** and can move an alias (bump) — and the very next gated check then reads the graph it just
-     invalidated and dies. `stage_round` gets this right (drop → grow → capture, so the stamp is taken after the
-     grow, mtp.cpp:1688-1698); `chain_launch` needs the same shape, and the refusal must not be a `die`.
-   - `Verifier::prelaunch` refuses on a plain (not enter-check-launch-race) staleness at verify.cpp:3087 **without**
-     the drop-and-recapture that `run()` does at verify.cpp:3135. The refusal is carried by the chained helper
-     (`nl.ok`, verify.cpp:3253 → `if (!nl.join(err)) return false;` verify.cpp:3405) into the window callers, which
-     exit: generate.cpp:22142, generate.cpp:24471, generate.cpp:26292 (`return 1`, the only retry being "out of
-     memory"). The capturing side never invalidates `next_`'s graphs either: `next_->capture(T)` at verify.cpp:3142
-     returns early while `exec_t != nullptr` (verify.cpp:2571), so once bumped they stay stale until that
-     verifier's own `run()` happens to run first. Fix: give `prelaunch` `run()`'s shape (`if (host_epoch_stale())
-     drop_host_graphs();` before the grow/capture, gated check kept for the launch), same for the chain.
+`ninja -n host_gate_test host_ring_test device_error_test` → "no work to do", i.e. the binaries are HEAD):
+`host_gate_test` all checks passed, `host_ring_test` all checks passed, `device_error_test` ok.
+Review #12's F1/F2/F3 and nits 4-9 all landed where FIX-REPORT says; what follows is what that pass
+left open. No High finding this round.
 
 ## Medium
 
-2. **The Part-2 bound is checked OUTSIDE the pool gate at three writer sites**, so a concurrent trim can shrink the
-   registration between the answer and the enqueue — the exact RW:1-past-`backed` fault Part 2 exists for, and the
-   rule FIX-FIRST 3 applies to the epoch (enter → check → launch) simply not applied to the bound:
-   `prefill.cpp:3974` (`host_covers` computed, the `HostGateGuard` is entered at `prefill.cpp:3981`),
-   `prefill.cpp:2177` (`dhost_covers`, guard at `prefill.cpp:2178`), and `layer.cpp:2601-2604`
-   (`qsa_host_write_covers` plus the `hlim` clamp's `backed` load, guard entered at `layer.cpp:2608`).
-   `layer.cpp:3316-3317` already has the right order (guard, then check) — moving the check one line below the
-   guard declaration closes all three.
-3. **A suppressed write is baked into the captured graphs and never un-suppressed.** `host_covers` at
-   `layer.cpp:3317` chooses the graph variant at *capture* time (`host_covers ? &st.host : nullptr`,
-   layer.cpp:3326/3337/3338). A grow that keeps the aliases never bumps the epoch (pieces: layer.cpp:1226-1229;
-   prefix with a stable alias: layer.cpp:1160-1165, REPORT open question 4), so a graph captured during a
-   `capped`/refused-grow stretch keeps writing **no** host rows after `backed` widens again: the rows never reach
-   the copy, `qsa_kv_resolve` later reads stale bytes, and nothing records a further `bound-fail` (the check is not
-   re-run per token). Either bump the epoch when a grow widens `backed` for a pool whose `bound_fail_epoch` is
-   latched at the current epoch (re-arming the latch and invalidating the graphs), or state in REPORT open
-   question 3 that a latch means "this pool's host mirror is wrong until the graphs are recaptured by an
-   alias-moving grow or a restart", because today the ring says "suppressed" once while the damage continues.
+1. **Review #12 F3's re-arm is race-free on the prefix path only — the pieces-grow publish decides it
+   outside the gate.** The latch fix works where the publish runs under the exclusive hold
+   (`qsa_host_grow` prefix: lock layer.cpp:1142 → publish/unlock layer.cpp:1166-1168), but the pieces
+   branch publishes WITHOUT it: `host_backed_publish` at layer.cpp:1234 stores the widened `backed`
+   and reads `bound_fail_epoch` unsynchronised, taking the exclusive hold only afterwards (1235-1237).
+   Interleave with a failing check on a serve thread (reader, inside its gate): it loads the old
+   `backed` at layer.cpp:1115, the grow stores the new extent and loads `bound_fail_epoch` — still
+   `kNoBoundFail` (host_gate.hpp:227-230) — the reader's latch CAS then lands at layer.cpp:1118 for the
+   epoch that has just widened. Result: no bump, `bound_fail_epoch == epoch` stays set, and the graph
+   captured at that fold keeps `host_covers == false` (layer.cpp:3327 → 3337-3348) — exactly the
+   suppressed-write-baked-into-the-graph state F3 was written to end, until some later widen
+   re-evaluates the latch at layer.cpp:1234 (the next pieces grow does; a run that has reached its
+   target does not). Same-class reachability: the un-gated `qsa_host_write_covers` calls at
+   verify.cpp:3132 / verify.cpp:3150 and mtp.cpp:1658-1662 can land their latch across the same store.
+   Fix is the lock the branch already takes: hoist `host_gate_lock` above the publish at layer.cpp:1234
+   (no device sync under it, as it is today) so the widen-and-latch decision runs with the readers
+   drained. A test like `latch_rearm_test` (host_gate_test.cpp:212-247) with the publish on one thread
+   and the failing check on another fails the current build deterministically enough to pin it.
+2. **A refused grow still ends the engine at the window/round sites — the serve-on framing of REPORT
+   open questions 3/6 does not hold there.** The decode/prefill writers degrade a short registration
+   to a suppressed write plus one ring line (layer.cpp:3327, prefill.cpp:3980), which is what
+   open question 3 describes ("a later resolve reads stale bytes, visible only as a `bound-fail`
+   line", open question 6 expects "clean growth/trim rounds with the ring as the audit trail" under
+   `SAGUARO_KV_HOST_MIB` pressure). But a grow that FAILS (the `capped` path, or the driver refusing
+   RAM) is a hard refusal at the four launch sites that grow first: `host_grow_solo`
+   (verify.cpp:3125-3139) and `host_grow_rows` (verify.cpp:3141-3158) fail `Verifier::run` /
+   `prelaunch` / `stage_batch`, and `host_backed_grow` (mtp.cpp:1655-1665) fails `stage_round`
+   (mtp.cpp:1737) — and those callers die on error (generate.cpp ~22142/~24471/~26292;
+   FIX-REPORT itself: "A real launch error still dies"). Only the chain path grew a serve-through
+   refusal (`chain_refused`, mtp.cpp:2039/2078, handled at generate.cpp:24131-24165). So a
+   capped/refused-grow stretch serves until the first window or drafter round overruns `backed`,
+   then exits and restarts — the same END as the pre-card RW:1 fault (so not a regression), but the
+   REPORT should say so instead of implying the ring is the only consequence, or those sites should
+   degrade the way the decode site does (capture the no-host-pools window/commit variant when the
+   check fails, exactly as `host_covers ? &st.host : nullptr` at layer.cpp:3337-3348 does per token).
 
 ## Low / nits
 
-4. `session_loop` holds every pool's reader gate across the whole token's **host** work — the doorbell spin
-   (session.cpp:1054-1091), the `pool()` expert step (session.cpp:1095) and the `hits()` callbacks
-   (session.cpp:1092/1109) — releasing only before the final sync (session.cpp:1160). No synchronize is spanned
-   (the rule holds; the `!overlap` arm's per-layer sync at session.cpp:1133 stays disclosed), but a give-back that
-   set the exclusive bit now waits out a full expert-pool step while holding `g_host_mu`, so its stall lands on
-   every other pool's grow/trim too. It also makes an unwritten invariant load-bearing: nothing may take
-   `g_host_mu` (`qsa_host_grow`/`qsa_host_trim`/`qsa_host_backed_bytes`/`qsa_host_backed_cells`,
-   layer.cpp:1127/1262/1314/1335, e.g. via `session_slot_fit` from a `pool()` callback) while a reader gate is
-   held, or the give site's `g_host_mu` + drain-wait becomes a deadlock rather than a stall. I checked every
-   grow/trim/fit/backed call site in the tree and none is inside a guard today; host_gate.hpp:12-17 documents the
-   give-side rule only — say this half too.
-5. `Verifier::host_epoch_now()` mutates the `mutable` scratch `host_sts_` from a `const` method
-   (verify.cpp:2988-2996), and this pass made it reachable from a second thread — the chained helper calls
-   `next_->prelaunch` (verify.cpp:3253), which now calls `host_epoch_stale()` twice (verify.cpp:3087/3102). The
-   owner thread stays out of the epoch path between the spawn and the join (nothing between verify.cpp:3253 and
-   3405 touches it), so nothing races as it stands; the safety is entirely that unstated thread-affinity
-   invariant. A fixed stack buffer, or one sentence in verify.hpp:684-689, would keep the next caller honest.
-6. The fold formula now exists three times with three seedings: `host_epoch_fold` (host_gate.hpp:231-235),
-   `qsa_host_epoch_fold_step` (layer.hpp:45-49) and each caller's accumulator (session.cpp:443-449, the guard's
-   loop at session.cpp:482-486, verify.cpp:2996). Commit cfbb7272c was precisely a seeding mismatch between two of
-   them, caught by hand; the pair that must agree for every replay check to mean anything
-   (`SessionHostReadGuards::epoch` == `session_host_epoch(s)`) has no test, and the plan's epoch bullet is still
-   only tested at the pure-helper level (host_gate_test.cpp:66-85). One formula, called by all, would remove the
-   class.
-7. The bound-fail latch this round added (host_gate.hpp:54-60, layer.cpp:1113-1122) has no test of the property it
-   was written for: `bound_test` (host_gate_test.cpp:88-99) walks the covered/uncovered branches but never asserts
-   "one ring entry per pool per epoch, re-armed by a bump"; `host_ring_test` records a single `kBoundFail`
-   (host_ring_test.cpp:29). Three lines against the ring would pin the fix the plan asked for ("NO per-token
-   entries").
-8. The "never stamped" sentinel is `0` while the fold's empty value is `1` (host_gate.hpp:232), so the two differ
-   by one and every call site re-tests `!= 0` by hand (session.cpp:604/624/677/735/803/952/1305,
-   generate.cpp:8114/8661/25615, verify.hpp:689, mtp.hpp:203-205). `host_graph_stale` is the shared comparison the
-   header advertises (nit 8 made it literal) — owning the sentinel there would stop the next entry from getting it
-   wrong.
-9. `dump` ignores `write(2)`'s return (host_ring.hpp:176), so a short write (EINTR, a small pipe) silently truncates
-   a line. Fine for the `_Exit` path; less fine for the SIGUSR1 dump, which is the on-the-spot diagnostic where a
-   torn range line defeats the purpose (the test only asserts wholeness on a quiet pipe,
-   host_ring_test.cpp:122-125).
-10. Recorded against the card's framing, unchanged by this diff: Part 1 fences **GPU enqueues** only. The snapshot
-    paths read and write the elastic copy from CPU threads (`transfer`/`host_copy_threaded`,
-    conversation_snapshot.cpp:205/256/259/277), and a trim's `madvise(MADV_DONTNEED)` (layer.cpp:856/935/1241 — all inside the
-    give's exclusive hold) can still zero pages under such a reader. The ring will at least show the unpin next
-    to the wrong output now.
-11. `session_loop`'s signature re-indent (session.cpp:940-941) is whitespace-only churn in the range.
+3. **The run_token staleness fallback keys on the CURRENT epoch, not on why the call failed**
+   (generate.cpp:25622-25633). A genuine mid-token failure — a pool/hit error after some layers have
+   already run, or a doorbell timeout — that coincides with a routine bump (the give-back is free to
+   bump while `session_run_token` is in its ungated doorbell phase, session.cpp:1304-1323 releases
+   before it) reads as "re-registering", frees the token graph and re-runs the SAME token through
+   `session_loop` on a partially advanced state: the token's rows are appended twice. Needs a real
+   failure and a bump in the same window — rare, and the alternative (exit) is the old behaviour —
+   but a run-token failure object saying *where* it failed (pre-launch refusal vs mid-token) would
+   make the fallback exact.
+4. **Elastic-ON replay now heap-allocates per token on the serve path.** `SessionHostReadGuards`
+   builds two vectors per entry (session.cpp:430-447, at every token through `session_loop` /
+   `session_run_token` / the five replay entries), and `host_gates_solo`/`host_gates_rows` one or two
+   more per gated launch attempt (verify.cpp:3013-3018, 3039-3047). The OFF path is allocation-free
+   (empty vectors never grow), and these were the accepted cost of FIX-FIRST 4 / review #11 nit 7 —
+   but the report's cost section (REPORT lines 78-89) measured only the gate's ns and never mentions
+   the vectors; a reused scratch (as `host_sts_` at verify.hpp:55) or one guard set held on the
+   session would keep the ON hot path malloc-free too.
+5. **Grow from the drafter's launch sites can device-sync the front stage while a chained window is
+   in flight.** `host_graphs_current` → `host_backed_grow` → `qsa_host_grow` →
+   `cudaDeviceSynchronize` now runs on the serve thread inside `stage_round` (mtp.cpp:1737) and
+   `chain_launch` (mtp.cpp:2039), and the drafter's pool sits on the LAST stage's device
+   (generate.cpp:6254) — with `b_done = false` at generate.cpp:24135 a front-stage window can still be
+   running there, its layer doorbells CPU-served. The wait is bounded (the launch-timeout path
+   releases GPU waits at ~5 s, verify.cpp:467/547), so this is a pressure-only stall of up to seconds
+   rather than a wedge — but the three no-GPU modules cannot cover it. The manager's churn run should
+   include `--pipeline-windows 2` + elastic + RAM pressure and watch for a multi-second grow in the
+   logs. (Open question 1's un-gated helper submit, verify.cpp:3236-3248, stays documented; fine.)
+6. A `bound-fail` ring event carries `end_cell` in the `size` field with `base` 0 (layer.cpp:1119-1121),
+   so its dump line prints a "range" `[0x0, +N)` — harmless for the op name, but a reader matching a
+   dmesg fault address against the dump must know that line names a cell, not a VA. One comment in
+   host_ring.hpp:39 or recording size 0 would settle it.
 
 ## Verified good
 
-- The gate core is right and unchanged: bit 63 acquired by CAS against a freshly observed no-exclusive value,
-  readers drained before the holder proceeds, epoch bumped under the hold before the bit clears
-  (host_gate.hpp:148-208) — no enqueue overlaps the sync+unregister in either direction. The reader-hold list is
-  now uncapped with a **loud abort** instead of an unrecorded enter (host_gate.hpp:97-138), the pop-with-swap keeps
-  the slots true, and the review's wedge probe is a permanent deterministic test (host_gate_test.cpp:126-146,
-  nested case at :107-119); the guard-free zero-init TLS trick is intact.
-- Review #11's fixes really landed. FIX-FIRST 1: all three prefill reads gated, guards closing before their syncs
-  (prefill.cpp:3102-3110 before `cudaStreamSynchronize(m.kv_copy)` at :3111, prefill.cpp:3444-3455 — the event
-  record is stream-ordered, prefill.cpp:3938-3946). FIX-FIRST 2: `commit` (verify.cpp:3725-3741),
-  `commit_slot_prefixes` (verify.cpp:4432-4446), `commit_deferred` (verify.cpp:4652-4667) and `pl_commit_async`
-  (verify.cpp:5274-5287) all re-capture outside and enter→check→launch inside; the `Guard` destructs on the
-  `break`, so no guard spans the batch commit's own sync at verify.cpp:4446 or the retry loop. FIX-FIRST 3: both
-  session captures enter the read gates and stamp at entry (session.cpp:513-514, session.cpp:1235-1236) — and
-  `session_capture`'s body contains no synchronize (capture records only), so the hold spans none. FIX-FIRST 4: the
-  list is uncapped (finding 4 above is about the *documented* invariant, not the cap). FIX-FIRST 5: latched
-  (layer.cpp:1113-1122). FIX-FIRST 6: `graphs_stale` retries once and degrades to the token graph, exiting only
-  when nothing can serve the token (generate.cpp:8104-8124, generate.cpp:25598-25605). Nits 7-12 all verified: no
-  256 caps left in the gate path, `qsa_host_gate_enter`/`_leave`/`qsa_host_backed_now_cells` gone, `host_graph_stale`
-  is the literal production comparison at all 11 sites, `host_epoch_now` reuses a scratch buffer,
-  `host_ring_test` links `Threads::Threads` (engines/qfn/CMakeLists.txt:703-707) and asserts the gap line through a
-  pipe with a slot parked at `kWriting` (host_ring_test.cpp:96-129).
-- Exclusive-before-sync holds at all four give sites (layer.cpp:1142→1145, 1153→1155, 1272→1275, 1296→1299) and the
-  publishes are release-ordered after what they describe (layer.cpp:1164/1229/1281/1289). No early `return` sits
-  between `host_gate_lock` and `host_gate_unlock` on any path (checked qsa_host_grow 1124-1258 and qsa_host_trim
-  1259-1308); the `capped` path never locks and never unlocks. `backed = 0` at `host_pool_make` is honest — the pool
-  pins nothing at creation (layer.cpp:784-800) — and pieces/trim publish the same min-of-arrays extent
-  (pieces_backed_cells, layer.cpp:1075-1080). No pool is ever erased, so `st.host_gate` cannot dangle.
-- No lock nesting or inversion found: `g_host_mu` (a plain `std::mutex`) is never re-entered — `host_relief`
-  (layer.cpp:1153/1245) runs under it without locking it — and `complement_gate_` is never nested: it is released at
-  expert_source.cpp:3655 before `re_register_prefix` is called at expert_source.cpp:3689, and `re_register_prefix`
-  takes no `complement_mu_` itself (its callers do). Its exclusive holds (expert_source.cpp:3652-3655,
-  3728-3731) sit inside `complement_mu_`, and with no readers the two writers cannot wedge each other; the comment
-  now says plainly that this is not a fence on the expert kernels (report candidate #5 stays open).
-- Feature OFF is unchanged on every path I could follow: a null gate makes each guard a no-op and
-  `qsa_host_write_covers` true, so `&st.host`/`mirror` are passed exactly as before (layer.cpp:3326/3337-3338,
-  prefill.cpp:3975/3989, prefill.cpp:2180-2186); the rope clamp keeps `hlim == lim` and `cells > p0` at
-  layer.cpp:2586 guarantees `lim >= 1`, so the new `hlim > 0` conjuncts cannot skip a launch that used to run;
-  every fold degenerates to the constant `1`, so `host_epoch != 0 && stale(...)` is false at all 11 sites and
-  `graphs_stale`/`token_graphs_stale` take their old branch; the ring records pins/unpins silently and prints at
-  exactly two places (device_error.hpp:65-72 with the header flushed before the raw lines, and generate.cpp:2836-2841
-  via the SIGUSR1 install at generate.cpp:2861-2868).
-- Ring: static slots, per-slot sequence publication with a retry read (host_ring.hpp:128-143), an explicit gap line
-  instead of a torn event, allocation-free recording, and `dump` touching no FILE and no lock on POSIX
-  (host_ring.hpp:160-181). No mutex anywhere on the record path, so the exclusive holder's `host_ring_record` calls
-  (layer.cpp:843-1030, 1204-1214) cannot ABBA against a reader's bound-fail record.
-- Coverage of the writer set: every launch that touches the elastic range is either gated or an epoch-checked
-  graph. Direct enqueues — `qsa_layer`'s append/resolve (layer.cpp:3316, 3112; the eager path gets the same guard
-  because it runs through `qsa_layer`, so `session_token` at session.cpp:1165 is covered too), the prefill
-  appends/DMA/keep (prefill.cpp:2178/3981, `kv_unstage_to_host` at :4008 inside it), the three staging/keep reads
-  (:3106/3447/3942), `qsa_rope_move` (layer.cpp:2608), `MtpDrafter::kv_restore` (mtp.cpp:1443),
-  `refresh_residency` (conversation_snapshot.cpp:426). Graph launches that bake host bases: all seven session
-  entries (session.cpp:603/623/676/734/802/951/1304), every verify window/commit/batch launch (verify.cpp:3101/3195/
-  3732/4289/4438/4502/4658/5283) and every MTP round/step/chain launch (mtp.cpp:1745-1749,
-  1823-1824, 1868-1869, 1900-1901, 2028-2032) — no
-  `cudaGraphLaunch` of a host-baking graph is outside a hold.
-- Generated-file rule clean: `serve/qfn_engine.py`, `serve/server.py` and `tools/saguaro/extract_qfn_engine.py` do
-  not appear in the range, and neither does `strata/platform/hip_compat/strata_hip.h` — correct, since gate and
-  ring are pure C++ atomics with no new CUDA symbol (report's HIP note verified). No paths outside the repo and no
-  secrets anywhere in the diff; the bench artifacts stay untracked under `scratch/`.
-- Report/table accuracy at this tree: the writer table's file:line entries all resolve to the code they describe
-  (prefill.cpp:2178/3106/3447/3942/3981, layer.cpp:2608/3112/3316, mtp.cpp:1442, conversation_snapshot.cpp:425,
-  expert_source.cpp:3644/3729), `host_epoch_ensure` is honestly labelled test-only, and the SIGUSR1 note is now the
-  truthful "no stdio lock, no allocation, whole lines" rather than "async-signal-safe end to end". The only claim I
-  could not confirm is the one behind finding 1 ("the caller reruns", "a remap mid-serve costs one failed window").
+- Review #12's fixes really landed. F1: `chain_launch` grows → drops → captures on demand → gated
+  launch with bounded recapture (mtp.cpp:2039-2078), refusals served through at both callers
+  (generate.cpp:24131-24146, 24165-24180); `prelaunch`/`run`/`pl_launch` follow one shape
+  (`host_graphs_prepare` + `host_gated_launch`, host_gate.hpp:233-264), grow BEFORE the stale check so
+  the caller's own bump cannot leave a refused graph (verify.cpp:3094-3098, 3168-3172, mtp.cpp:1737);
+  a stale set re-captures OUTSIDE the gates (the `gated_launch_test` asserts the reader count is zero
+  during the recapture, host_gate_test.cpp:301-303 and it passes). F2: the bound is read inside the
+  guard at every writer site (layer.cpp:2615-2619, layer.cpp:3326-3327, prefill.cpp:2177-2178,
+  prefill.cpp:3978-3980). F3: `host_backed_publish` + the kRearm event + latch re-arm on a widen
+  (host_gate.hpp:221-231, tested at host_gate_test.cpp:212-247) — with the pieces-path hole of
+  finding 1 above. Nits: the reader-side `g_host_mu` rule is written (host_gate.hpp:16-20), the fold is
+  one formula from one seed with `kHostEpochFoldSeed`/`kHostEpochNone` in the header and
+  `SessionHostReadGuards::epoch == session_host_epoch(s)` by construction (session.cpp:440-447 —
+  cfbb7272c's class is gone), the sentinel lives in `host_graph_stale` (host_gate.hpp:266-276), the
+  drafter stamp is a fold so pre-first-bump graphs are found stale (mtp.hpp:28-30), and `dump` resumes
+  short writes and stops only on a dead fd (host_ring.hpp:178-187).
+- The gate core is right: bit 63 acquired by CAS against a freshly-observed no-exclusive value, readers
+  drained before the holder proceeds, epoch bumped under the hold before the bit clears
+  (host_gate.hpp:150-213); the reader list is uncapped with a loud abort (host_gate.hpp:125-142); the
+  nested and 40-gate wedge probes pass deterministically (host_gate_test.cpp:135-174). No lock
+  nesting: `g_host_mu` never re-entered (`host_relief`/`host_make_room` run under it without locking
+  it), `complement_gate_` unlocked at expert_source.cpp:3655 before `re_register_prefix` re-locks it at
+  3652/3729, and the two give-way writers are serialised by `complement_mu_` — the comment says
+  plainly this is not a fence on the expert kernels (candidate #5 stays open, as the report table says).
+  No early return sits between lock and unlock on any grow/trim path (checked layer.cpp:1142-1168,
+  1281-1291, 1305-1313; the `capped` branch locks and unlocks nothing).
+- No guard spans a synchronize on any serving path: every prefill guard closes before its sync
+  (prefill.cpp:3106-3111, 3447-3455, 3942-3946, and the chunk guard at the `FIX-FIRST 6` brace before
+  the `SAGUARO_SEL_OVERLAP`/`IDX_FP16_CHECK`/`QSA_DUMP` blocks at prefill.cpp:4025); rope's guard ends
+  before the per-state sync (layer.cpp:2613-2642); `kv_restore`'s before its sync (mtp.cpp:1442-1446);
+  the snapshot guard wraps the enqueue only (conversation_snapshot.cpp:423-429); the verify commit
+  entries re-capture outside and launch inside (verify.cpp:3760-3777, 4462-4487, 4675-4703,
+  5315-5334); `session_capture` holds the gates across a body that contains no synchronize (capture
+  records only) and stamps AT ENTRY (session.cpp:455-462, 1227-1235); `session_run_token` drops the
+  hold right after the single enqueue (session.cpp:1296-1322). The only sync under a hold is the
+  `!overlap` benchmark arm (session.cpp:1132-1133, disclosed at :942-946).
+- Feature OFF is unchanged on every path I could follow: null gates make every guard a no-op and
+  `qsa_host_write_covers` true (layer.cpp:1113-1114), so `&st.host`/`mirror` are passed exactly as
+  before; `lim >= 1` at layer.cpp:2586/2597 makes the new `hlim > 0` conjuncts unable to skip a launch
+  that used to run, and `hlim == lim` with a null gate; every fold degenerates to the constant 1 (never
+  the 0 sentinel), so all eleven `host_graph_stale` sites are inert and `graphs_stale` /
+  `token_graphs_stale` take their old branch; the ring records silently and prints at exactly two
+  places (device_error.hpp:65-72 with the buffered header flushed first, generate.cpp:2836-2840 via
+  the SIGUSR1 install at :2861-2868 — a supervisor-visible behaviour change the report notes).
+- Ring: static slots, per-slot sequence publication with the retry read, gap line instead of a torn
+  event, allocation-free record, whole lines through one `write(2)` per line and no FILE touched on
+  POSIX (host_ring.hpp:86-193); no mutex on the record path, so the exclusive holder's records cannot
+  ABBA a reader's bound-fail record. The dump's gap-line/wrap/order tests assert the printed output
+  through a pipe with a slot parked at `kWriting` (host_ring_test.cpp:96-129) and pass.
+- Coverage of the writer set is unchanged from review #12's verified list and re-checked: every direct
+  enqueue of the elastic range sits under a guard (decode+resolve, rope, the three prefill reads, the
+  two prefill writes + DMA + keep, `kv_restore`, the snapshot refresh), and every host-baking graph
+  launch is enter→check→launch (seven session entries, verify run/prelaunch/pl_launch/commit x4/batch
+  x2, mtp round/steps/chain). The threaded-launch residual (report open question 1) and the expert
+  complement launch-side gate (candidate #5) remain the two declared open holes.
+- Generated-file rule clean: `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and
+  `tools/saguaro/extract_qfn_engine.py` do not appear in the range (nothing to extract), and neither
+  does `strata/platform/hip_compat/strata_hip.h` — correct, since the gate and ring are pure C++
+  atomics; the only new platform calls are `write(2)`/`realloc`/`_mm_pause` under existing guards
+  (the `_mm_pause` in the CUDA-only block, verify.cpp:3240, matches the tree's x86 convention).
+  No paths outside the repo and no secrets in the diff; the bench artifacts stay untracked.
+- CMake wiring: both new tests are registered with timeouts and `Threads::Threads`
+  (engines/qfn/CMakeLists.txt:702-716); the modules ran at this HEAD, one at a time, all green.
