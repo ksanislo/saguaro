@@ -386,7 +386,13 @@ class PicturesThinkingOff(unittest.TestCase):
 
     def test_which_configs_get_it(self):   # (main(): not maya_quants.is_ik2_mini(cfg))
         Q = server.maya_quants
-        self.assertFalse(Q.is_ik2_mini(Defaults.CFG))                                    # Small: on
+        # (upstream's fixture was its Small config; ours is the Mini the setup writes here, so the Small shape is
+        #  spelled out: its file set and name, the way maya_quants.is_ik2_mini reads a hand-written config)
+        small = {"exe": "/saguaro/bin/saguaro-ik2",
+                 "args": ["--model", "/models/Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf",
+                          "--max-context", "32768"], "model_name": "inkling-2-small"}
+        self.assertFalse(Q.is_ik2_mini(small))                                            # Small: on
+        self.assertTrue(Q.is_ik2_mini(Defaults.CFG))                                      # Mini: off
         self.assertTrue(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}))   # Mini: off
 
     def test_text_requests_as_before(self):
@@ -432,6 +438,7 @@ class Defaults(unittest.TestCase):
         self.assertEqual(server.maya_quants.family_of(dict(self.CFG, exe="/x/maya-ik2")), "ik2")
         self.assertEqual(effort_kwargs("auto"), {"reasoning_effort": "auto"})
 
+    @unittest.skip("upstream's checked_config_effort (#807) is not in Saguaro's server")
     def test_config_effort(self):
         cfg = server.checked_config_effort(dict(self.CFG), public(), True)
         self.assertEqual(cfg["reasoning_effort"], "high")
