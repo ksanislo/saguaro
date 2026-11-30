@@ -18,8 +18,9 @@ deepseek-maya-xs, minimax-maya-xs ... (tools/maya_quants.py); every name used be
     ./saguaro.sh --setup         set up again (other GPUs, another context length, another model folder)
     ./saguaro.sh --check         only check this PC
     ./saguaro.sh --backend hip --gpu 0 --check    check an RX 7900 XT / XTX with system ROCm 7
-    ./saguaro.sh top         the live Monitor in the terminal: the dashboard's Monitor figures
-                             without a browser, read from the engine's own port (docs/MONITOR.md)
+    ./saguaro.sh monitor     the live Monitor in the terminal: the dashboard's Monitor figures
+                             without a browser, read from the engine's own port (docs/MONITOR.md);
+                             `stats` is an alias of it
 
 On Windows START-SAGUARO.bat takes the same options.  Both make the private Python environment (.venv) and run this
 file.  Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
@@ -10031,28 +10032,42 @@ def cyber_pack_pending(cfg: dict):
     return pack
 
 
-def top_view(argv: list) -> int:
-    """`./saguaro.sh top` / `START-SAGUARO.bat top` / `saguaro.py --top` (CLI3): the dashboard's
-    Monitor figures in the terminal - a live view of the running model (tools/saguaro_top,
-    docs/MONITOR.md).  It reads the server's own GET /health and GET /metrics, so it never wakes
+MONITOR_WORDS = ("monitor", "stats")        # (`monitor`, alias `stats`; `top` went before any release)
+
+
+def monitor_view(argv: list) -> int:
+    """`./saguaro.sh monitor` / `START-SAGUARO.bat monitor` / `saguaro.py --monitor` (CLI3; the
+    alias is `stats` / `--stats`): the dashboard's Monitor figures in the terminal - a live view
+    of the running model (tools/saguaro_top, docs/MONITOR.md).  It reads the server's own
+    GET /health and GET /metrics, so it never wakes
     an unloaded model, and it is stdlib only: no setup, no config question, no venv packages -
     the model is never started by it, so this runs before everything else in main().
     Its options: --config (the run config: its port and key), --url, --key, --once, --plain,
-    --interval, --colors, --graph, --vt100 - `top --help` lists them; on a llama-swap host,
+    --interval, --colors, --graph, --vt100 - `monitor --help` lists them; on a llama-swap host,
     --url wants the engine's own port, not the swap's.  Keys: q, c, g, p, ?."""
     from tools.saguaro_top import main as top_main     # (the module: its main(argv) runs it)
     args = list(argv)
-    if args and args[0] == "top":
+    if args and args[0] in MONITOR_WORDS:
         del args[0]
-    while "--top" in args:
-        args.remove("--top")
+    for flag in ("--monitor", "--stats"):
+        while flag in args:
+            args.remove(flag)
     return top_main.main(args)
+
+
+def monitor_requested(argv: list) -> bool:
+    return bool(argv) and (argv[0] in MONITOR_WORDS or any(f in argv for f in ("--monitor", "--stats")))
 
 
 def main() -> int:
     argv = sys.argv[1:]
+    if monitor_requested(argv):
+        return monitor_view(argv)          # (the terminal Monitor: set up nothing, start nothing)
     if (argv and argv[0] == "top") or "--top" in argv:
-        return top_view(argv)              # (the terminal Monitor: set up nothing, start nothing)
+        # (`top` never shipped in a release: it went, no alias - point at the new name in one line)
+        print("saguaro.py: `top` is now `monitor` (alias `stats`): ./saguaro.sh monitor "
+              "(docs/MONITOR.md)", file=sys.stderr)
+        return 2
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal"],

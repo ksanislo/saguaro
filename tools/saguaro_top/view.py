@@ -258,7 +258,7 @@ def _sec_head(rend, m, health, width, gone, error) -> list[str]:
         pcie = f"PCIe Gen{g} x{w_}"
     pill = _pill(rend, m.get("live") or {}, gone, error)
     room = width - 17 - 1                                   # the pill is a fixed 17 cells
-    title, rest = "saguaro-top", f" Saguaro {sv}"
+    title, rest = "saguaro-monitor", f" Saguaro {sv}"
     if len(title) + len(rest) > room:
         rest = _cut(rend, rest, max(room - len(title) - 1, 0), True)
     left = _txt(rend, title, "accent", True) + _lbl(rend, rest)

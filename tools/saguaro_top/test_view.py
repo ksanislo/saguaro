@@ -163,7 +163,7 @@ class Drops(unittest.TestCase):
         m, h = payload()
         lines = view.build(m, h, Renderer("none"), "ascii", 80, 24)
         text = "\n".join(lines)
-        self.assertIn("saguaro-top", text)
+        self.assertIn("saguaro-monitor", text)
         self.assertIn("DECODE", text)
         self.assertIn("NOW", text)
         self.assertIn("GPU 0", text)

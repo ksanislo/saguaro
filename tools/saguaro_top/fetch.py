@@ -1,7 +1,7 @@
 """tools/saguaro_top/fetch.py - the two endpoints (CLI1 step 4).
 
 GET /metrics and GET /health on the engine server's own port: both answer from the server's
-bookkeeping, so saguaro top never wakes an unloaded model.  /metrics needs the API key when the
+bookkeeping, so saguaro monitor never wakes an unloaded model.  /metrics needs the API key when the
 server has one (x-api-key, like serve/server.py's _authorized); /health is open.  Every failure -
 refused, timeout, HTTP 4xx/5xx, junk body - comes back as FetchError with a short message; the run
 loop shows "disconnected" in place and never crashes.
@@ -22,7 +22,7 @@ class FetchError(Exception):
 
 
 def get_json(url: str, api_key: str | None = None, timeout: float = 4.0) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "saguaro-top"})
+    req = urllib.request.Request(url, headers={"User-Agent": "saguaro-monitor"})
     if api_key:
         req.add_header("x-api-key", api_key)
     try:

@@ -61,7 +61,7 @@ Qwen3.8-Flash-Next: 95 tok/s together. Every figure, ours and users': [BENCHMARK
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
 
 <details>
-<summary><b>See it run</b> - <code>./saguaro.sh top</code> on the 4x T4</summary>
+<summary><b>See it run</b> - <code>./saguaro.sh monitor</code> on the 4x T4</summary>
 
 ```text
 Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16

@@ -165,13 +165,13 @@ the one item marked as such.
   files - `--resident-budget-gib 11` over an 83.6 GB IQ3_S set says 11 GiB in RAM and the rest on the SSD instead
   of "no SSD tier by design".
 - `"open_browser": false` in a config (or `SAGUARO_NO_BROWSER=1`) keeps the browser from opening on start.
-- **`./saguaro.sh top` - the Monitor in your terminal:** the dashboard's Monitor figures - the speeds with their
+- **`./saguaro.sh monitor` (alias `stats`) - the Monitor in your terminal:** the dashboard's Monitor figures - the speeds with their
   history graphs, what is running right now, the conversations, the GPUs, the experts tiers, the context - refreshed
   once a second from the server's own `/health` and `/metrics`, so it never wakes an unloaded model; truecolor / 256 /
   16 / no-colour ladders, braille, block or ASCII graphs, a VT100 mode for plain terminals, keys for the sections, and
-  `--once` / `--plain` frames for scripts and logs (`saguaro.py --top` and the Windows launcher route to it too; on a
+  `--once` / `--plain` frames for scripts and logs (`saguaro.py --monitor` / `--stats` and the Windows launcher route to it too; on a
   llama-swap host point it at the engine's own port).
-- **top's Context row keeps its columns when nothing is parked:** the parked slot reads a clean fixed-width
+- **The terminal Monitor's Context row keeps its columns when nothing is parked:** the parked slot reads a clean fixed-width
   `0 parked` instead of `- parked ×-`.
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**

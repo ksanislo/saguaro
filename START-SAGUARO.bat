@@ -1,8 +1,8 @@
 @echo off
 rem Saguaro for Windows (experimental): the first run checks the PC, compiles the engine, asks before it
 rem downloads the model, builds the pack and starts the dashboard; later runs just start it.
-rem START-SAGUARO.bat --help lists the options; START-SAGUARO.bat top shows the live Monitor's figures
-rem in the terminal (docs/MONITOR.md). Like ./saguaro.sh, nothing is installed system-wide: a missing Python,
+rem START-SAGUARO.bat --help lists the options; START-SAGUARO.bat monitor (alias stats) shows the live
+rem Monitor's figures in the terminal (docs/MONITOR.md). Like ./saguaro.sh, nothing is installed system-wide: a missing Python,
 rem compiler or CUDA toolkit is reported with where to get it.
 setlocal
 title Saguaro

@@ -1,6 +1,7 @@
 """tools/saguaro_top/main.py - the run loop (CLI1 step 4; CLI3 the entry points).
 
-    ./saguaro.sh top    saguaro.py --top    python3 -m tools.saguaro_top
+    ./saguaro.sh monitor    saguaro.py --monitor    python3 -m tools.saguaro_top
+    (`monitor`'s alias is `stats`, the flag `--stats`)
     [--config saguaro-<model>.json | --url http://host:port]
     [--host 127.0.0.1] [--port 8080] [--key K | $SAGUARO_API_KEY]
     [--interval 1] [--colors truecolor|256|16|none]
@@ -33,7 +34,7 @@ from . import caps, fetch, keys, render, screen, view
 
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        prog="saguaro-top",
+        prog="saguaro-monitor",
         description="a btop-style terminal view of the Saguaro engine's Monitor figures, read "
                     "from its own port (the run config gives the port and the key; on a "
                     "llama-swap host, point --url at the engine's own port, not the swap's)")
