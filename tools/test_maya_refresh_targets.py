@@ -55,6 +55,13 @@ class RefreshTargetsTests(unittest.TestCase):
                 maya.refresh_engine(ds4)
                 maya.refresh_engine(glm)
                 self.assertEqual(built, ["maya", "maya-ds4"])
+                ling = {"exe": str(build / "saguaro-ling"), "gpu": [0]}
+                with patch.object(maya, "LING_EXE", build / "saguaro-ling"):
+                    maya.refresh_engine(ling)         # Ling's engine too: a third one after the same pull
+                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling"])
+                    self.assertIn("saguaro-ling", json.loads(stamp.read_text())["targets"])
+                    maya.refresh_engine(ling)         # starting it again: nothing more to build
+                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling"])
 
 
 class FailedUpdateBuildTests(unittest.TestCase):
