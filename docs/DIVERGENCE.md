@@ -381,17 +381,25 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
    in a granule arena per indexed layer (`kv_host_rows()` / `kv_host_grow()` / `kv_host_give_back()` in
    `src/hy4/hy4_model.cu`, `include/maya/core/granule_arena.hpp` - GLM's P125g arena), a granule registered when a
    conversation's rows first land in it; the step is QFN's host-growth rule (`src/hy4/hy4_elastic.hpp`,
-   `HY4_KV_HOST_STEP` cells). VRAM: the off-streaming branch of `caches()` reserves each indexed layer's
-   whole-context rows as a CUDA VMM range and maps a doubling region under it as the conversation reaches those
-   positions (`kv_reserve_rows()` / `kv_grow_rows()`; the reservation stays charged to the plan, so the layout, the
-   VRAM lines and the room report do not move). Switch and default: both on (`=0` pins / allocates the whole
-   context as before; a device that cannot register granules or has no virtual memory management falls back by
-   itself). `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
+   `HY4_KV_HOST_STEP` cells). The gate is `maya::core::lazy_wanted` since P125w: the CUDA promise
+   (`CanUseHostPointerForRegisteredMem`) or a probe proving a registered page keeps its host address - which is how
+   HIP opens it, ROCm refusing the attribute while its flat VA keeps the address (G12, GLM's P125w precedent). VRAM:
+   the off-streaming branch of `caches()` reserves each indexed layer's whole-context rows as a virtual range -
+   CUDA's `cuMem*` or, since G12, ROCm's `hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` (checked at the
+   configure as `SAGUARO_HY4_HIP_VMM`, the shape saguaro-ik2's growing K/V proved on AMD: one allocation a grow
+   mapped whole at its own offset, freshly mapped spans zeroed) - and maps a doubling region under it as the
+   conversation reaches those positions (`kv_reserve_rows()` / `kv_grow_rows()`; the reservation stays charged to the
+   plan, so the layout, the VRAM lines and the room report do not move). Switch and default: both on (`=0` pins /
+   allocates the whole context as before; a device that cannot register granules, or has no virtual memory
+   management - a ROCm without `hipMemCreate`, or a GPU refusing it - falls back by itself and says so once).
+   `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
    `tools/mem_vs_ctx.py <config> --contexts 32768,131072`). Exact - the same rows and the same kernels; only where
    and when the memory is pinned and mapped moves.
-8. **Not on AMD, not on Pascal, and one gap the Monitor shows.** `saguaro.py:772` keeps Hy4 out of the AMD picker
-   ("its engine has not run on an AMD GPU yet"); it compiles for gfx1201 and would need the same card check DS4 and
-   MM3 got, plus the two memory traps MiniMax hit (ref/reports/REPORT-amd-ds4-mm3.md:196-210). On Pascal it needs a
+8. **On AMD since G11, not on Pascal, and one gap the Monitor shows.** The setup offers saguaro-hy4 for HIP since G11
+   and mortar batch 16 ran it on an RX 9070 XT; the four-equal-cards *recommendation* waits on one flag,
+   `HY4_AMD_RECOMMENDED` in `saguaro.py` (G12), on that card's memory re-run; the model list's line and
+   docs/AMD_SAGUARO.md's row still say "not yet run on an AMD GPU", which the manager's card result replaces.
+   On Pascal it needs a
    `__nanosleep` guard and WMMA guards in `src/hy4/ds4/ds4_iq.cu` before it builds at all, and the model is 117 GB on
    four cards (ref/reports/REPORT-p40.md:76). Hy4 (and Inkling) never report `kv_bytes_token`, so the Monitor's
    Context bar has no K/V figure for them - true on main too (ref/reports/REPORT-upstream-v1.1.75.md:31-32).

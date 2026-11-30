@@ -846,6 +846,45 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+      if(MAYA_ENABLE_HIP)   # (G12: the elastic K / V of the whole-context rows (src/hy4/hy4_elastic.hpp) grows on
+                            #  hipMemAddressReserve / hipMemCreate / hipMemMap when this ROCm ships them, as
+                            #  saguaro-ik2's does; where a piece is missing the engine allocates the rows whole for
+                            #  the start and says so once at the load)
+        set(_hy4_hip_vmm OFF)
+        if(TARGET hip::host)
+          include(CheckCXXSourceCompiles)
+          get_target_property(_hy4_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+          if(NOT _hy4_hip_inc OR _hy4_hip_inc MATCHES "NOTFOUND")
+            set(_hy4_hip_inc)
+          endif()
+          set(_hy4_req_inc "${CMAKE_REQUIRED_INCLUDES}")
+          set(_hy4_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+          set(CMAKE_REQUIRED_INCLUDES "${_hy4_hip_inc}")
+          set(CMAKE_REQUIRED_LIBRARIES hip::host)
+          check_cxx_source_compiles("
+#include <hip/hip_runtime.h>
+int main() {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned; p.location.type = hipMemLocationTypeDevice; p.location.id = 0;
+    size_t g = 0; hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended);
+    hipDeviceptr_t d = 0; hipMemGenericAllocationHandle_t h = 0; int vm = 0;
+    hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, 0);
+    hipMemAddressReserve(&d, g, 0, 0, 0); hipMemCreate(&h, g, &p, 0); hipMemMap(d, g, 0, h, 0);
+    hipMemAccessDesc a{}; a.location.type = hipMemLocationTypeDevice; a.location.id = 0;
+    a.flags = hipMemAccessFlagsProtReadWrite; hipMemSetAccess(d, g, &a, 1);
+    hipMemUnmap(d, g); hipMemRelease(h); hipMemAddressFree(d, g); return vm;
+}" HY4_HIP_HAS_VMM)
+          set(CMAKE_REQUIRED_INCLUDES "${_hy4_req_inc}")
+          set(CMAKE_REQUIRED_LIBRARIES "${_hy4_req_libs}")
+          set(_hy4_hip_vmm ${HY4_HIP_HAS_VMM})
+        endif()
+        if(_hy4_hip_vmm)
+          target_compile_definitions(maya-hy4 PRIVATE SAGUARO_HY4_HIP_VMM=1)
+          message(STATUS "Saguaro: saguaro-hy4 grows its K / V on HIP virtual memory")
+        else()
+          message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-hy4 keeps its K / V one allocation")
+        endif()
+      endif()
       # the CPU lane kernels' build: a hash of their sources (the engine remembers per PC whether its 4-bit expert
       # copies pay, by this too)
       file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/hy4/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc

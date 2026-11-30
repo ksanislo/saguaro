@@ -334,6 +334,34 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(p["experts_ram_gib"], 72.5)
         self.assertEqual(MV.parse_placement(self.HY4)["experts_vram"], 14678.0)
 
+    # G12 (mortar batch 16): the server echoes the engine's INFO lines into the same log with its own stamp and its
+    # "[saguaro]" prefix, so every pattern summed its matches twice - the 9070 XT's "2501 of 20992 routed experts in
+    # VRAM" read as "experts in VRAM 5002", and a context that changed nothing looked like a placement that moved.
+    HY4_ECHOED = ("INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%), the rest on 8 CPU threads from the "
+                  "model's file\n"
+                  "INFO the latent cache in 8-bit rows (--kv q8)\n"
+                  "2026-11-29 23:35:19.154 [saguaro] INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%), the "
+                  "rest on 8 CPU threads from the model's file\n"
+                  "2026-11-29 23:35:19.154 [saguaro] INFO the latent cache in 8-bit rows (--kv q8)")
+    DS4_TWO_CARDS_ECHOED = (
+        "saguaro ds4: CUDA0 layers [0, 39]: weights 3.20 GB, experts 28.00 GB (3072 of 4096 in VRAM), caches 1.10 GB\n"
+        "saguaro ds4: CUDA1 layers [39, 78]: weights 3.20 GB, experts 28.00 GB (3072 of 4096 in VRAM), caches 1.10 GB\n"
+        "2026-11-29 23:35:19.154 [req 1a2b conv 3c4d slot 0] [saguaro] saguaro ds4: CUDA0 layers [0, 39]: weights "
+        "3.20 GB, experts 28.00 GB (3072 of 4096 in VRAM), caches 1.10 GB\n"
+        "2026-11-29 23:35:19.154 [req 1a2b conv 3c4d slot 0] [saguaro] saguaro ds4: CUDA1 layers [39, 78]: weights "
+        "3.20 GB, experts 28.00 GB (3072 of 4096 in VRAM), caches 1.10 GB")
+    ECHO_ONLY = ("2026-11-29 23:35:19.154 [saguaro] INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%)\n"
+                 "2026-11-29 23:35:19.999 [saguaro] INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%)")
+
+    def test_the_servers_stamped_echo_counts_a_line_once(self):
+        self.assertEqual(MV.parse_placement(self.HY4_ECHOED)["experts_vram"], 2501.0)
+        # two CARDS printing the same figure stay two (DS4's line a card: the sum is the point) - only echoes go
+        self.assertEqual(MV.parse_placement(self.DS4_TWO_CARDS_ECHOED)["experts_vram"], 6144.0)
+        # a log that only ever saw the server's copy (the raw one never reaching the file) counts it once too
+        self.assertEqual(MV.parse_placement(self.ECHO_ONLY)["experts_vram"], 2501.0)
+        self.assertEqual(MV.dedupe_engine_lines(self.HY4_ECHOED).count("CPU lane"), 1)
+        self.assertEqual(MV.dedupe_engine_lines(self.DS4_TWO_CARDS_ECHOED).count("CUDA0 layers"), 1)
+
     def test_hy4_lazy_host_rows_declare_their_ceiling(self):
         # (G3) the lazy arena's "0 MiB at start" is what is pinned NOW - no Gi?B pattern sees it - so the
         # declared pin is the ceiling after "up to"; the eager line states none (as before G3), and neither
