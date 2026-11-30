@@ -6695,7 +6695,11 @@ class Service:
                                                 # </think:..> the pack renames to </think>.  A quote of the tag in
                                                 # the thinking - an agent reading this server's code - is text, not
                                                 # its end.  Inkling 2 has no such token: its segment marks end the
-                                                # reasoning, so it keeps the text search)
+                                                # reasoning, so it keeps the text search.  ds4's ERNIE is the known
+                                                # exception to that rule: its end IS a vocabulary token (the id of
+                                                # </ernie:think>, :3622), but ErnieRewriter turns the mark into
+                                                # text and the text search closes the reasoning, so a quote of
+                                                # the tag ends it too - it stays out of this list as merged)
                                                 getattr(self, "engine_kind", None) in ("qfn", "glm",
                                                                                         "minimax", "hy4")
                                                 and self.think_end_id is not None),
