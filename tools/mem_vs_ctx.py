@@ -330,9 +330,11 @@ def budget_lines(text: str) -> list[str]:
 
 
 # the server's own copy of an engine line in the log (G12): the time (serve/logctx.py's stamp, with the request's
-# brackets when one is running) and the "[saguaro]" prefix the server puts in front of what it echoes.  The engine's
-# INFO lines therefore sit in the log TWICE - once as the engine wrote them, once stamped here - and a pattern that
-# sums its matches counts them both (mortar batch 16 read "experts in VRAM 5002" for a log saying 2501 twice).
+# brackets when one is running) and the "[saguaro]" prefix - serve/server.py's StampedStdout clocks every line the
+# server prints that starts with it, and tee_server_log appends those lines to the file the engine's stderr is
+# already going to.  The engine's INFO lines therefore sit in the log TWICE - as the engine wrote them and stamped
+# here - and a pattern that sums its matches counts them both (mortar batch 16 read "experts in VRAM 5002" for a
+# log saying "2501 of 20992 routed experts in VRAM").
 SERVER_ECHO = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? (?:\[[^\]]*\]\s+)*\[saguaro\]\s+")
 
 
