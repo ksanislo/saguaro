@@ -157,6 +157,11 @@ struct Dev {
     // the promotions (Options::promote): a slot being filled on the copy stream (pending: its key, its event) is no
     // one's until the copy is done
     cudaStream_t cs = nullptr;
+    // S7 (a conversation parked off the serve thread): the park's own stream and its two events - `park_gate` is
+    // recorded on d.s when a park is queued (everything the parked cache could still be written by is queued
+    // before it; the park waits for that alone, never for a whole device), `park_done` ends the park's own copies
+    cudaStream_t park_s = nullptr;
+    cudaEvent_t park_gate = nullptr, park_done = nullptr;
     std::vector<cudaEvent_t> slot_ev;
     std::vector<long long> slot_pend;    // the key a pending slot will hold (-1: none)
     std::vector<long long> slot_iss;     // the forward at whose end its copy began
@@ -477,6 +482,37 @@ struct Model::Impl {
     }
     std::vector<std::string> info;
     std::vector<std::string> vram;   // the Monitor's VRAM lines (serve/gpu_map.py), measured at the load's end
+    // ---- S7: a conversation's state copied off the serve thread (SlotStore's park pool, src/mm3/mm3_park.hpp).
+    // park_begin() plans a job on the serve thread (the layers' source rows, the gate events recorded - no device
+    // wait), park_capture() is the worker's one wait and every copy, park_write() puts the image in a file.  The
+    // image is exactly what state_save() writes, in the same order, so a file is the same bytes either way.
+    static constexpr int kParkJobs = 4;   // (a park in flight per conversation at most; more queue behind)
+    struct ParkPlan {   // one layer's rows and where the image holds them
+        const uint8_t *kc = nullptr, *ks = nullptr, *vc = nullptr, *vs = nullptr;   // (the host streaming copy)
+        const uint16_t* ic_dev = nullptr;   // (the index-key rows still in VRAM: the first `rv)
+        const uint16_t* ic_host = nullptr;  // ... and the tier's rows past it (null: none)
+        uint8_t* dst = nullptr;
+        size_t rows = 0, kcb = 0, ksb = 0, vcb = 0, vsb = 0, icb = 0;   // (icb: all n rows, 2 bytes a value)
+        int rv = 0x7fffffff;   // (the index-key rows in VRAM: min(n, icr.rv))
+        int dev = 0;
+    };
+    struct ParkJob {
+        bool live = false;
+        int n = 0;
+        uint8_t* dst = nullptr;
+        size_t bytes = 0;
+        std::vector<ParkPlan> plans;   // (the layers' plans, capacity L.size() from the first park: reused every one)
+    };
+    std::vector<ParkJob> park_jobs;   // (sized at the first park, then never reallocated: no allocation per park)
+    std::vector<uint16_t> ic_scratch;   // (state_save / state_load's index-key rows: grown, not allocated per call)
+    std::vector<int> tag_scratch;       // ... and the ring's tags
+    // one layer's K / V array bytes a row (the formats in use, every head) and its index keys - the file's row
+    size_t kv_row_all() const {
+        const size_t H = (size_t) g.n_kv;
+        return (k::kv_code_bytes(o.kv_k) + k::kv_scale_bytes(o.kv_k) + k::kv_code_bytes(o.kv_v) +
+                k::kv_scale_bytes(o.kv_v)) *
+               H + (size_t) g.ix_dim * 2;
+    }
     // dalloc's bytes by what they hold, a device id's (the dense weights: upload_mat's / upload_f32's tally)
     enum { kAW, kAKV, kAAct, kAPool, kADraft, kAN };
     int acat = kAAct;
@@ -1228,6 +1264,10 @@ struct Model::Impl {
         for (auto& d : D) {
             cudaSetDevice(d.id);
             if (d.cs) cudaStreamSynchronize(d.cs);
+            if (d.park_s) cudaStreamSynchronize(d.park_s);   // (S7: a park's copies are waited for before its
+            if (d.park_gate) cudaEventDestroy(d.park_gate);  //     host buffer goes, so nothing is freed under one)
+            if (d.park_done) cudaEventDestroy(d.park_done);
+            if (d.park_s) cudaStreamDestroy(d.park_s);
             for (cudaEvent_t e : d.slot_ev) cudaEventDestroy(e);
             if (d.cs) cudaStreamDestroy(d.cs);
             if (d.plan_h) cudaFreeHost(d.plan_h);
@@ -4643,7 +4683,9 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
         cudaDeviceSynchronize();
     }
     const int H = I.g.n_kv;
-    std::vector<uint16_t> ic((size_t) n * I.g.ix_dim);
+    I.ic_scratch.resize((size_t) n * I.g.ix_dim);   // (grown once and kept: a park does not allocate it afresh)
+    uint16_t* ic = I.ic_scratch.data();
+    const size_t icn = I.ic_scratch.size();
     for (auto& l : I.L) {
         const auto& q = l.kvh.q;
         const size_t kcb = k::kv_code_bytes(I.o.kv_k) * H, ksb = k::kv_scale_bytes(I.o.kv_k) * H;
@@ -4657,9 +4699,9 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
         }
         cudaSetDevice(I.D[(size_t) l.dev].id);
         const size_t nv = (size_t) std::min(n, l.icr.rv) * I.g.ix_dim;   // (tiered: the rest from the host tier)
-        if (nv < ic.size()) std::memcpy(ic.data() + nv, l.icr.h + nv, (ic.size() - nv) * 2);
-        if (cudaMemcpy(ic.data(), l.ic, nv * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
-            std::fwrite(ic.data(), 2, ic.size(), f) != ic.size()) {
+        if (nv < icn) std::memcpy(ic + nv, l.icr.h + nv, (icn - nv) * 2);
+        if (cudaMemcpy(ic, l.ic, nv * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            std::fwrite(ic, 2, icn, f) != icn) {
             err = "saved conversations: the index keys not written";
             return false;
         }
@@ -4680,7 +4722,9 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         cudaDeviceSynchronize();
     }
     const int H = I.g.n_kv;
-    std::vector<uint16_t> ic((size_t) n * I.g.ix_dim);
+    I.ic_scratch.resize((size_t) n * I.g.ix_dim);   // (the same grown-once scratch the park path uses)
+    uint16_t* ic = I.ic_scratch.data();
+    const size_t icn = I.ic_scratch.size();
     for (auto& l : I.L) {
         auto& q = l.kvh.q;
         const size_t kcb = k::kv_code_bytes(I.o.kv_k) * H, ksb = k::kv_scale_bytes(I.o.kv_k) * H;
@@ -4689,7 +4733,7 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.kvh.vc : q.vc;
         if (!rows_io(f, kc, (size_t) n, kcb, false, sk) || (ksb && !rows_io(f, q.ks, (size_t) n, ksb, false, sk)) ||
             !rows_io(f, vc, (size_t) n, vcb, false, sk) || (vsb && !rows_io(f, q.vs, (size_t) n, vsb, false, sk)) ||
-            std::fread(ic.data(), 2, ic.size(), f) != ic.size() ||
+            std::fread(ic, 2, icn, f) != icn ||
             (sk && fseeko(f, (off_t) (sk * (size_t) I.g.ix_dim * 2), SEEK_CUR) != 0)) {
             err = "saved conversations: a read failed";
             return false;
@@ -4697,8 +4741,8 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         Dev& d = I.D[(size_t) l.dev];
         cudaSetDevice(d.id);
         const size_t nv = (size_t) std::min(n, l.icr.rv) * I.g.ix_dim;
-        if (nv < ic.size()) std::memcpy(l.icr.h + nv, ic.data() + nv, (ic.size() - nv) * 2);
-        if (cudaMemcpy(l.ic, ic.data(), nv * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (nv < icn) std::memcpy(l.icr.h + nv, ic + nv, (icn - nv) * 2);
+        if (cudaMemcpy(l.ic, ic, nv * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "saved conversations: the index keys not uploaded";
             return false;
         }
@@ -4706,7 +4750,8 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         cudaStreamSynchronize(d.s);
         // the VRAM ring: the last positions' rows, every other row's tag none
         const int R = l.kvh.ring;
-        std::vector<int> tag((size_t) R, -1);
+        I.tag_scratch.assign((size_t) R, -1);   // (grown once and kept, like the index keys' scratch)
+        int* tag = I.tag_scratch.data();
         const int p0 = std::max(0, n - R);
         uint8_t* vk = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kc : l.kvq.kc;
         uint8_t* vv = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.vc : l.kvq.vc;
@@ -4723,12 +4768,210 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
             for (int i = 0; i < m; ++i) tag[(size_t) (r + i)] = a + i;
             a += m;
         }
-        if (cudaMemcpy(l.kvh.tag, tag.data(), tag.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(l.kvh.tag, tag, (size_t) R * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "saved conversations: the ring's tags not set";
             return false;
         }
     }
     return true;
+}
+
+// ---- S7: a conversation parked off the serve thread (the pool in src/mm3/mm3_park.hpp, the worker in mm3_main.cpp).
+// The same bytes state_save writes, in the same order: staged in the caller's buffer first (park_capture, on the
+// worker), then written to the file (park_write) - so the copy and the write both run while the serve loop keeps
+// decoding the other conversations.  A park is three calls: park_begin on the serve thread (plan the rows, gate each
+// GPU's queue: no device wait), park_capture and park_write on the worker, park_end when the buffer is no longer
+// needed - park_end waits for every copy it queued, so a pooled buffer is never freed or handed to the next park
+// while a queued copy may still write it (the host-memory rule P125z's QFN fault taught).
+size_t Model::park_bytes(int n) const {
+    if (tpe || p->L.empty() || n <= 0) return 0;
+    return p->kv_row_all() * (size_t) n * p->L.size();
+}
+int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
+    if (!state_ok() || n <= 0 || n > p->o.max_ctx) {
+        err = "saved conversations: not with this model's settings";
+        return -1;
+    }
+    auto& I = *p;
+    const size_t want = park_bytes(n);
+    if (want == 0 || bytes < want) {
+        err = "saved conversations: the park buffer is smaller than the conversation";
+        return -1;
+    }
+    if (I.park_jobs.empty()) {
+        I.park_jobs.resize(Impl::kParkJobs);
+        for (auto& j : I.park_jobs) j.plans.reserve(I.L.size());   // (the one allocation these jobs ever make)
+    }
+    int id = -1;
+    for (size_t i = 0; i < I.park_jobs.size(); ++i)
+        if (!I.park_jobs[i].live) { id = (int) i; break; }
+    if (id < 0) {
+        err = "saved conversations: no park buffer free";
+        return -1;
+    }
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    j.live = true;
+    j.n = n;
+    j.dst = dst;
+    j.bytes = want;
+    j.plans.clear();
+    const size_t H = (size_t) I.g.n_kv;
+    uint8_t* at = dst;
+    for (const Layer& l : I.L) {   // (the bound conversation's caches: bind() ran before this)
+        Impl::ParkPlan pl;
+        pl.rows = (size_t) n;
+        pl.dev = l.dev;
+        pl.kcb = k::kv_code_bytes(I.o.kv_k) * H;
+        pl.ksb = k::kv_scale_bytes(I.o.kv_k) * H;
+        pl.vcb = k::kv_code_bytes(I.o.kv_v) * H;
+        pl.vsb = k::kv_scale_bytes(I.o.kv_v) * H;
+        pl.icb = (size_t) n * (size_t) I.g.ix_dim * 2;
+        pl.kc = I.o.kv_k == k::kKvBf16 ? (const uint8_t*) l.kvh.kc : l.kvh.q.kc;
+        pl.ks = l.kvh.q.ks;
+        pl.vc = I.o.kv_v == k::kKvBf16 ? (const uint8_t*) l.kvh.vc : l.kvh.q.vc;
+        pl.vs = l.kvh.q.vs;
+        pl.ic_dev = l.ic;
+        pl.ic_host = l.icr.h;
+        pl.rv = std::min(n, l.icr.rv);   // (tiered index keys: the rows below rv are the GPU's, the rest host)
+        pl.dst = at;
+        at += pl.rows * (pl.kcb + pl.ksb + pl.vcb + pl.vsb) + pl.icb;
+        j.plans.push_back(pl);
+    }
+    // the gate: what the parked caches could still be written by is in each GPU's queue at this point - the park
+    // waits for that alone (a cudaDeviceSynchronize would wait for the conversations still decoding beside it)
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prev = I.D.empty() ? 0 : I.D.front().id;
+    }
+    const auto bail = [&](const std::string& why) {
+        cudaSetDevice(prev);
+        j.live = false;
+        j.plans.clear();
+        err = why;
+        return -1;
+    };
+    for (Dev& d : I.D) {
+        if (cudaSetDevice(d.id) != cudaSuccess) return bail("park: CUDA" + std::to_string(d.id) + ": no device");
+        if (d.park_s == nullptr && cudaStreamCreateWithFlags(&d.park_s, cudaStreamNonBlocking) != cudaSuccess)
+            return bail("park: a copy stream did not start");
+        if (d.park_gate == nullptr && cudaEventCreateWithFlags(&d.park_gate, cudaEventDisableTiming) != cudaSuccess)
+            return bail("park: a gate event did not start");
+        if (d.park_done == nullptr && cudaEventCreateWithFlags(&d.park_done, cudaEventDisableTiming) != cudaSuccess)
+            return bail("park: a copy event did not start");
+        if (cudaEventRecord(d.park_gate, d.s) != cudaSuccess) return bail("park: the gate did not record");
+    }
+    cudaSetDevice(prev);
+    return id;
+}
+bool Model::park_capture(int id, std::string& err) {
+    if (tpe) return false;
+    auto& I = *p;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live) {
+        err = "park: no such job";
+        return false;
+    }
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prev = I.D.empty() ? 0 : I.D.front().id;
+    }
+    bool ok = true;
+    // (1) the one wait: the parked conversation's own last forwards are done before a row is read - and nothing
+    // the other conversations queue meanwhile, so their decode does not stop for this
+    for (Dev& d : I.D) {
+        cudaSetDevice(d.id);
+        if (d.park_gate == nullptr || cudaEventSynchronize(d.park_gate) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: waiting for the parked conversation's forwards failed";
+            ok = false;
+            break;
+        }
+    }
+    // (2) every row: the K / V arrays out of the host streaming copy, the index keys' VRAM rows on the park's stream
+    for (size_t li = 0; ok && li < j.plans.size(); ++li) {
+        const Impl::ParkPlan& pl = j.plans[li];
+        Dev& d = I.D[(size_t) pl.dev];
+        if (cudaSetDevice(d.id) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: CUDA" + std::to_string(pl.dev) + ": no device";
+            ok = false;
+            break;
+        }
+        uint8_t* at = pl.dst;
+        std::memcpy(at, pl.kc, pl.rows * pl.kcb);
+        at += pl.rows * pl.kcb;
+        if (pl.ksb != 0) {
+            std::memcpy(at, pl.ks, pl.rows * pl.ksb);
+            at += pl.rows * pl.ksb;
+        }
+        std::memcpy(at, pl.vc, pl.rows * pl.vcb);
+        at += pl.rows * pl.vcb;
+        if (pl.vsb != 0) {
+            std::memcpy(at, pl.vs, pl.rows * pl.vsb);
+            at += pl.rows * pl.vsb;
+        }
+        uint16_t* ic = (uint16_t*) at;
+        const size_t ixn = (size_t) I.g.ix_dim, nv = (size_t) pl.rv * ixn, all = pl.rows * ixn;
+        if (nv < all && pl.ic_host != nullptr) std::memcpy(ic + nv, pl.ic_host + nv, (all - nv) * 2);
+        if (cudaStreamWaitEvent(d.park_s, d.park_gate, 0) != cudaSuccess ||
+            cudaMemcpyAsync(ic, pl.ic_dev, nv * 2, cudaMemcpyDeviceToHost, d.park_s) != cudaSuccess ||
+            cudaEventRecord(d.park_done, d.park_s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: the index keys did not copy";
+            ok = false;
+            break;
+        }
+    }
+    // (3) the copies are waited for here: when this returns, no queued copy reads the rows it copied (the serve loop
+    // may write over that conversation again) and none writes the buffer (so it can be written out, freed, reused)
+    for (Dev& d : I.D) {
+        cudaSetDevice(d.id);
+        if (d.park_s == nullptr) continue;
+        if (cudaEventSynchronize(d.park_done) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: a copy did not land";
+            ok = false;
+        }
+    }
+    cudaSetDevice(prev);
+    return ok;
+}
+bool Model::park_write(int id, std::FILE* f, std::string& err) {
+    if (tpe) return false;
+    auto& I = *p;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live) {
+        err = "park: no such job";
+        return false;
+    }
+    const Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    if (std::fwrite(j.dst, 1, j.bytes, f) != j.bytes) {
+        err = "saved conversations: a write failed";
+        return false;
+    }
+    return true;
+}
+void Model::park_end(int id) {
+    if (tpe || p->D.empty()) return;
+    auto& I = *p;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live) return;
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prev = I.D.front().id;
+    }
+    for (Dev& d : I.D) {
+        cudaSetDevice(d.id);
+        if (d.park_s != nullptr) cudaStreamSynchronize(d.park_s);
+    }
+    cudaSetDevice(prev);
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    j.live = false;
+    j.n = 0;
+    j.dst = nullptr;
+    j.bytes = 0;
+    j.plans.clear();
 }
 
 int Model::chunk() const { return tpe ? 0 : p->run_chunk(); }
