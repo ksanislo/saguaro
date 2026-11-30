@@ -168,7 +168,7 @@ cols = [c for c in ["dec_" + c for c in contexts] + ["read_" + read_ctx]
         if any(r["fig"].get(c) is not None for r in runs)]
 
 def mean(sw, arm, col):
-    v = [r["fig"][col] for r in runs if r["switch"] == sw and r["arm"] == arm and r["fig"].get(col) is not None]
+    v = [r["fig"][col] for r in runs if r["switch"] == sw and r["arm"] == arm and r.get("fig", {}).get(col) is not None]
     return sum(v) / len(v) if v else None
 
 def n_runs(sw, arm):
@@ -183,14 +183,30 @@ def label(c):
     short = "0" if n == 0 else ("%dK" % (n // 1024) if n % 1024 == 0 else str(n))
     return ("dec@" if kind == "dec" else "read@") + short
 
+def idents(sw, arm):
+    """pair -> the greedy-token hash that arm recorded (a run that recorded none is no evidence of identity)."""
+    return {r["pair"]: r["ident"] for r in runs
+            if r["switch"] == sw and r["arm"] == arm and r.get("ident")}
+
+def ident_cell(both, same, n_on, n_off):
+    """the identity gate: every measured pair's on hash must equal its off hash.  Two arms of one pair that share no
+    pair key say NO PAIR MATCH rather than "no runs" (night 1 read "no runs" on every row because the pair label was
+    a pid on one arm), so a broken pairing key can never be mistaken for an unmeasured switch."""
+    if not both:
+        return "no runs" if not (n_on or n_off) else "NO PAIR MATCH"
+    if len(same) == len(both):
+        return "yes %d/%d" % (len(same), len(both))
+    return "DIFFERS %d/%d" % (len(both) - len(same), len(both))
+
 noise = {c: (lambda a, b: abs(a / b - 1.0) * 100.0 if a and b else None)(mean("NOISE", "on", c),
                                                                          mean("NOISE", "off", c)) for c in cols}
 nz = [x for x in noise.values() if x is not None]
 noise_max = max(nz) if nz else None
 head = "switch".ljust(26) + "".join(label(c).ljust(11) for c in cols) \
-    + "noise%".rjust(9) + "  identical     pairs"
+    + "noise%".rjust(9) + "  " + "identical".ljust(20) + "pairs"
 print(head)
 print("-" * len(head))
+id_diff, id_nopair = [], []
 for sw in sws:
     line = sw.ljust(26)
     for c in cols:
@@ -198,17 +214,20 @@ for sw in sws:
         line += pct((on / off - 1.0) * 100.0 if off and on else None)
     line += pct(noise_max, 9)
     gate = next((r.get("gate", "bitwise") for r in runs if r["switch"] == sw), "bitwise")
-    on_id = {r["pair"]: r["ident"] for r in runs if r["switch"] == sw and r["arm"] == "on"}
-    off_id = {r["pair"]: r["ident"] for r in runs if r["switch"] == sw and r["arm"] == "off"}
+    on_id, off_id = idents(sw, "on"), idents(sw, "off")
     both = [p for p in on_id if p in off_id]
     same = [p for p in both if on_id[p] == off_id[p]]
     if gate == "bitwise":
-        line += "  " + ("yes %d/%d" % (len(same), len(both)) if both and len(same) == len(both)
-                        else ("no  %d/%d" % (len(same), len(both)) if both else "no runs"))
+        cell = ident_cell(both, same, len(on_id), len(off_id))
+        if cell.startswith("DIFFERS"):
+            id_diff += [(sw, p, on_id[p], off_id[p]) for p in sorted(both, key=str) if on_id[p] != off_id[p]]
+        if cell == "NO PAIR MATCH":
+            id_nopair.append(sw)
+        line += "  " + cell.ljust(20)
     elif gate == "parity":
-        line += "  parity: qsa_pattn_parity"
+        line += "  " + "parity: qsa_pattn_parity".ljust(20)
     else:
-        line += "  KL: tools/qfn/kl.py"
+        line += "  " + "KL: tools/qfn/kl.py".ljust(20)
     line += "  off %d + on %d" % (n_runs(sw, "off"), n_runs(sw, "on"))
     print(line)
 print("\nabsolute means (tok/s), off | on:")
@@ -216,6 +235,16 @@ for sw in sws:
     for c in cols:
         o, n = mean(sw, "off", c), mean(sw, "on", c)
         print(("  " + sw + " " + c).ljust(48) + ("%9s |%9s" % (("%.2f" % o) if o else "-", ("%.2f" % n) if n else "-")))
+if id_diff:
+    print("\nDIFFERS: these pairs' greedy tokens are NOT the baseline's, so the switch is not bit-exact:")
+    for sw, p, a, b in id_diff:
+        print("  %-26s pair %-12s on %s != off %s" % (sw, p, a, b))
+if id_nopair:
+    print("\nNO PAIR MATCH: the on and off runs of these switches never share a pair number, so the identity gate had "
+          "nothing to compare (a pair label that is a process id is the signature - re-run those switches):")
+    for sw in id_nopair:
+        print("  %-26s on pairs %s / off pairs %s"
+              % (sw, sorted(idents(sw, "on"), key=str), sorted(idents(sw, "off"), key=str)))
 PY
 }
 
@@ -338,6 +367,11 @@ port_pids() {   # whatever still holds the port (a previous run's engine child o
 cleanup() {   # the port is ours again: this run's server and whatever still holds it (its engine child)
     [ -f "$DIR/serve.pid" ] || return 0
     kill "$(cat "$DIR/serve.pid")" 2>/dev/null
+    # `p` is LOCAL and must stay local: the sweep's own loop is `for p in $(seq 1 $PAIRS)` and run_one calls this
+    # cleanup at the end of the arm, so an un-local p left the loop variable holding the engine child's PID - the
+    # SECOND arm of every pair then recorded pair=1824531 (a pid, night 1's "pair 1824531") while the first arm
+    # recorded pair=1.  That is also why the identity column said "no runs": on and off never shared a pair key.
+    local p
     for p in $(port_pids); do kill "$p" 2>/dev/null; done
     true
 }
