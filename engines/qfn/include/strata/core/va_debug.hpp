@@ -40,4 +40,27 @@ inline void va_log(const char* op, int dev, uint64_t base, uint64_t size, const 
     std::fputs(buf, stderr);
 }
 
+/// P125z: a host range's line WITH the device pointer the kernels actually use.  `base` is the host address the
+/// registration names; `dptr` is what cudaHostGetDevicePointer answered for it - equal to base in pieces mode
+/// (that equality is the mode's requirement) and a driver-chosen alias elsewhere (prefix mode's prefixes, the
+/// pinned-whole copies: their st.host pointers ARE the alias).  A kernel faults at whichever address it was
+/// given, so mapping dmesg's fault address back to a range needs both.  `dptr` 0 or equal to base: the plain
+/// one-address line (nothing new to say).
+inline void va_debug_format_ptr(char* buf, size_t n, const char* op, int dev, uint64_t base, uint64_t size,
+                                uint64_t dptr, const char* what) {
+    if (dptr != 0 && dptr != base)
+        std::snprintf(buf, n, "saguaro va: %-8s dev %d [%#llx, +%llu) d=[%#llx, +%llu) %s\n", op, dev,
+                      (unsigned long long) base, (unsigned long long) size, (unsigned long long) dptr,
+                      (unsigned long long) size, what != nullptr ? what : "-");
+    else
+        va_debug_format(buf, n, op, dev, base, size, what);
+}
+
+inline void va_log_ptr(const char* op, int dev, uint64_t base, uint64_t size, uint64_t dptr, const char* what) {
+    if (!va_debug_on()) return;
+    char buf[256];
+    va_debug_format_ptr(buf, sizeof buf, op, dev, base, size, dptr, what);
+    std::fputs(buf, stderr);
+}
+
 }  // namespace strata::core

@@ -32,6 +32,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/device_error.hpp"
 #include "strata/core/devnotes.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -15004,6 +15005,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (strata::core::device_sync() != cudaSuccess) { e = "elastic slots: device sync failed"; return false; }
             }
             if (!ok) {
+                // P125z: a poisoned context makes every grow fail - name the fault and exit (the server
+                // restarts) rather than report a memory refusal the card never made.
+                strata::core::device_fatal_if_sticky("elastic slot fit");
                 // P124e (round 6, manager card): the grow is both halves - a device-state (VRAM) refusal is not
                 // "no RAM", and not the --batch budget's message either on a follow rig without one.
                 e = strata::core::qsa_host_pin_failed()
@@ -15053,6 +15057,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return 0;
             }
             if (r == 2) return 2;
+            strata::core::device_fatal_if_sticky("elastic slot grow");   // P125z: not a refusal if the context is dead
             const bool ram = strata::core::qsa_host_pin_failed();
             // P124e (round 6, manager card): a device-state (VRAM) refusal ends the slot as `vram`, not as RAM or length
             const bool vram = !ram && strata::core::qsa_dev_pin_failed();
@@ -20116,6 +20121,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         struct ReliefOff { ~ReliefOff() { strata::core::set_vram_relief(nullptr); } } relief_off;
         for (size_t k = 0; eslots_on && k < bslot_ss.size(); ++k) vram_floor(k);   // the floor before the first window
         for (;;) {
+            // P125z: the zombie guard, before anything else in this pass. A fault that surfaced mid-request and
+            // whose ERR line came back as a refusal (a fit check that failed because the CONTEXT was poisoned,
+            // not because memory ran out) leaves a STICKY error: every later call answers it again. Name the
+            // fault once and exit non-zero; serve/server.py starts the engine again (the conversations are on
+            // disk) instead of watching it refuse every request for minutes.
+            strata::core::device_fatal_if_sticky("the start of the request");
             line_drain_ms = 0.0;
             vlen_consume();   // review 4: a lend / reclaim the stdin reader took off stdin is pending state from here
             bool adm_direct = false;   // SAGUARO_SLOT_ADMIT: this BGEN is read beside the slots (adm_run)
@@ -20919,6 +20930,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             // goes: a reply that may run to the end of a long context does not hold it all from the start)
             int64_t solo_pin = std::min<int64_t>(o.max_context, n + (pipe ? max_new : std::min<int64_t>(max_new, kSoloPinAhead)) + 64);
             if (!solo_host_fit_r(solo_pin)) {
+                // P125z (manager card): after a sticky device fault EVERY allocation fails, so the fit check
+                // "fails" for the rest of the process's life - and this message, printed for minutes, hid the
+                // fault. If the context is poisoned, name the CUDA error and end the process (the server
+                // restarts the engine); only a living context is allowed to be told it ran out of memory.
+                strata::core::device_fatal_if_sticky("solo_host_fit_r before the request");
                 // P124e (round 6, manager card): session_host_fit grows BOTH halves - a device-state (VRAM) refusal
                 // must not answer with the RAM message (the card read "no RAM is left" with GiBs of RAM free).
                 if (strata::core::qsa_dev_pin_failed())
@@ -20934,6 +20950,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // use plus the reply's ahead-step (the same rule and the same kSoloPinAhead the host copies use,
             // `solo_pin`), so a max_new that runs to the end of a 1M context does not pin the whole RoPE table.
             if (solo_vram_fit && !solo_vram_fit(std::min<int64_t>(o.max_context, n + max_new + 64), solo_pin)) {
+                strata::core::device_fatal_if_sticky("solo_vram_fit before the request");   // P125z, as above
                 std::printf("ERR no VRAM is left for this request's context (%lld tokens)\n", (long long) (n + max_new));
                 continue;
             }
@@ -22195,6 +22212,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 return false;
                             }
                             if (!solo_host_fit_r(want)) {
+                                strata::core::device_fatal_if_sticky("solo_host_fit_r in the read");   // P125z
                                 e = std::string(strata::core::qsa_dev_pin_failed()
                                                     ? "no VRAM is left to back the read's context"
                                                     : "no RAM is left to back the read's context") +
@@ -22202,6 +22220,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 return false;
                             }
                             if (solo_vram_fit && !solo_vram_fit(req_end, want)) {
+                                strata::core::device_fatal_if_sticky("solo_vram_fit in the read");   // P125z
                                 e = "no VRAM is left to back the read's context (out of memory)";
                                 return false;
                             }
@@ -24193,6 +24212,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (p + T + 64 > solo_pin) {   // SAGUARO_KV_HOST_ELASTIC: the next stretch of the reply pinned
                     const int64_t want = std::min<int64_t>(o.max_context, std::min<int64_t>(n + max_new, p + T + kSoloPinAhead) + 64);
                     if (!solo_host_fit_r(want)) {
+                        strata::core::device_fatal_if_sticky("solo_host_fit_r growing the reply");   // P125z
                         // P124e (round 6, manager card): the grow is both halves - when the card's device state is what
                         // refused, the reply ends as `vram` (the server's no-VRAM end), not as a RAM shortage.
                         const bool vram = strata::core::qsa_dev_pin_failed();

@@ -872,8 +872,9 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         if (p.d[i] == nullptr) continue;
         (void) cudaHostUnregister(p.base + p.off[i]);
         (void) cudaGetLastError();
-        va_log("unpin", p.dev, (uint64_t) (uintptr_t) (p.base + p.off[i]),
-               kv_host_prefix_bytes(old_backed, p.per[i], 4096), "kv host prefix");   // (SAGUARO_DEBUG_VA)
+        va_log_ptr("unpin", p.dev, (uint64_t) (uintptr_t) (p.base + p.off[i]),
+                   kv_host_prefix_bytes(old_backed, p.per[i], 4096), (uint64_t) (uintptr_t) p.d[i],
+                   "kv host prefix");   // (SAGUARO_DEBUG_VA: d= the alias the kernels were reading - P125z)
         p.d[i] = nullptr;
         if (pages < old_backed) {   // P124e review finding 2: unpinning is not releasing - the range is a
                                     // MAP_NORESERVE mapping whose pages STAY populated once touched, so a trim
@@ -906,7 +907,8 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
             nd[i] = (uint8_t*) d;
             got += bytes;
-            va_log("pin", p.dev, (uint64_t) (uintptr_t) at, bytes, "kv host prefix");   // (SAGUARO_DEBUG_VA)
+            va_log_ptr("pin", p.dev, (uint64_t) (uintptr_t) at, bytes, (uint64_t) (uintptr_t) d,
+                       "kv host prefix");   // (SAGUARO_DEBUG_VA: prefix mode's kernels use d, not at - P125z)
         } else {
             whole = false;
             if (err != nullptr && *err == cudaSuccess)
@@ -960,6 +962,9 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                 if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
                     rd[i] = (uint8_t*) d;
                     rb += bytes;
+                    // (P125z: the walk-down's re-registration is a pin too - the log must not lose an alias)
+                    va_log_ptr("pin", p.dev, (uint64_t) (uintptr_t) at, bytes, (uint64_t) (uintptr_t) d,
+                               "kv host prefix (retry)");   // (SAGUARO_DEBUG_VA)
                 } else {
                     // P124e r3 finding 2 (here too): the array whose registration this step brought in but whose
                     // alias was refused must not stay registered - the give-back loop below walks the arrays that
@@ -2788,7 +2793,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         g_kv_host_bytes += bytes;
         g_kv_host_reserved += bytes;
-        va_log("pin", -1, (uint64_t) (uintptr_t) h, bytes, "kv host copy (pinned whole)");   // (SAGUARO_DEBUG_VA)
+        // (P125z: the carve below hands st.host the ALIAS d, not h - the kernels write through d, so a fault
+        //  address maps to this range only if the log line names d as well)
+        va_log_ptr("pin", -1, (uint64_t) (uintptr_t) h, bytes, (uint64_t) (uintptr_t) d,
+                   "kv host copy (pinned whole)");   // (SAGUARO_DEBUG_VA)
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
