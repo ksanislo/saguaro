@@ -51,9 +51,11 @@ git clone https://github.com/ksanislo/saguaro.git && cd saguaro
    `python tools/hy4/pack_gguf.py --model <folder> --files <trunk> <table> --mmproj <mmproj> --mtp none --drafter none`;
 5. writes `saguaro-hy4-flash-maya-s.json` and starts the dashboard on `http://127.0.0.1:8080`.
 
-On four equal 16 GB cards the config is the measured one: `--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K context and
-`HY4_HOT=1`, which places the experts in VRAM by the scores shipped in `data/` for Maya-S, and `HY4_VISION_F16=1` (the
-vision tower's GEMMs on FP16 tensor cores: a T4 has no BF16 ones). Any other set of cards gets
+On four equal 16 GB NVIDIA cards the config is the measured one: `--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K
+context and `HY4_HOT=1`, which places the experts in VRAM by the scores shipped in `data/` for Maya-S, and
+`HY4_VISION_F16=1` (the vision tower's GEMMs on FP16 tensor cores: a T4 has no BF16 ones; `HY4_VISION_FP16` is
+upstream's name for the same switch - `1` or `0` forces it either way on any card, and the AMD build picks FP16 by
+itself on gfx906 and RDNA 1 / 2, where hipBLAS has no BF16 GEMM). Any other set of cards, AMD ones included, gets
 the engine's own choices (`--tp auto`, `--chunk auto`) at a 32K context. The Context menu (and the Models page) offers
 up to the model's own **1M tokens** (the pack's `context_length`): with the elastic K/V below a 1M start asks the
 cards for the same memory as a 32K one and places the same experts - only a conversation that reaches past the step
@@ -157,7 +159,10 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
 - **Hand-offs between GPUs (layer split, #1100):** a peer copy only where it is offered, the IOMMU does not translate
   and a test copy arrives right, else through pinned host memory (`HY4_HOST_STAGE=1` always, `HY4_STAGE_MB` its
   pieces). Tensor parallel turns no peer access on.
-- AMD: compiles for HIP (gfx1201 checked) but has not run on an AMD GPU yet, so the setup does not offer it there ([AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)).
+- AMD: compiles for HIP (gfx1201 checked) and the setup offers it there (`--model hy4-flash-maya-s`, Linux, the engine's
+  own card split at a 32K context), but its engine has not run on an AMD GPU yet - the RX 9070 XT still has to be
+  loaded and asked a prompt ([AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)). The vision tower picks FP16 GEMMs by
+  itself on gfx906 / RDNA 1-2 (no BF16 matrix math); BF16 stays on RDNA 3 / 3.5 / 4 and newer CDNA.
   Windows and Mac: not built.
 
 ## Running it by hand or under a proxy

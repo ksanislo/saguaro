@@ -2008,6 +2008,7 @@ struct LightBuf {
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
+void (*g_give_way)(size_t) = nullptr;   // (set_give_way: the engine's expert cache, load / warm-up only)
 LightBuf* light_buf(cudaStream_t s, int k) {
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
@@ -2018,7 +2019,14 @@ LightBuf* light_buf(cudaStream_t s, int k) {
         if (b.q != nullptr) cudaFree(b.q);
         if (b.d != nullptr) cudaFree(b.d);
         b = LightBuf{};
-        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess) {
+        cudaError_t e = cudaMalloc(&b.q, need);
+        if (e != cudaSuccess && g_give_way != nullptr) {   // (the expert cache gives way: once)
+            (void) cudaGetLastError();
+            g_give_way(need + need / 32 * sizeof(float));
+            e = cudaMalloc(&b.q, need);
+        }
+        if (e == cudaSuccess) e = cudaMalloc(&b.d, need / 32 * sizeof(float));
+        if (e != cudaSuccess) {
             std::fprintf(stderr, "saguaro ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
             return nullptr;
         }
@@ -2309,6 +2317,8 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
 }
 
 }  // namespace
+
+void set_give_way(void (*fn)(size_t)) { g_give_way = fn; }
 
 bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
 bool down_supported(int t) { return expert_supported(t); }

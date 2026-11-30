@@ -603,11 +603,22 @@ struct Gpu {
     // (several tokens: each picked position's row once - kv_pick_union's slot [max_ctx], count, list and keys)
     int *pslot = nullptr, *pcount = nullptr, *plist = nullptr, *pkeys = nullptr;
 
+    // (card batch 13, AMD) the expert cache gives way: the load sets these while its own allocations run
+    // (Impl::load); a cudaMalloc that fails then lets Impl::give_way free one of this GPU's layers' resident experts
+    // and the malloc tries once more, instead of the load ending.  Null everywhere else: every other start,
+    // allocation and answer behaves exactly as before (and the hook is only ever set on the HIP build).
+    bool (*gives_way)(void*, Gpu*, size_t) = nullptr;
+    void* give_ctx = nullptr;
+
     template <typename T>
     bool alloc(T*& p, size_t n, std::string& err) {
         void* v = nullptr;
         const size_t b = std::max<size_t>(n * sizeof(T), 256);
-        const cudaError_t e = cudaMalloc(&v, b);
+        cudaError_t e = cudaMalloc(&v, b);
+        if (e != cudaSuccess && gives_way != nullptr) {   // (the expert cache gives way: once)
+            (void) cudaGetLastError();
+            if (gives_way(give_ctx, this, b)) e = cudaMalloc(&v, b);
+        }
         if (e != cudaSuccess) {
             err = "GPU " + std::to_string(dev) + ": cudaMalloc " + std::to_string(b >> 20) + " MiB: " +
                   cudaGetErrorString(e);
@@ -650,6 +661,7 @@ struct Model::Impl {
     bool mtp_async = false;
     bool mtp_own = false;                // (the plan's: that scratch is counted on the head's GPU - tensor_split)
     std::vector<double> free0;           // each GPU's free VRAM as the plan first read it (a plan run again: the same)
+    std::vector<std::string> budget_lines;   // (HIP: the last plan()'s VRAM budget line a GPU; the load prints it once)
     // (#1026) the reserve held for the whole run: what each GPU's start and requests allocate after the plan, read from
     // the pack's vram-late.txt by the plan and kept free beside the reserve (src/core/vram_late.hpp;
     // SAGUARO_HY4_LATE_FILE / SAGUARO_HY4_LATE_MB, else the shared SAGUARO_VRAM_LATE_*); an integrated GPU (its free
@@ -669,6 +681,72 @@ struct Model::Impl {
         mtp_crew->wait();
         cudaSetDevice(G[(size_t) head_gpu].dev);
         cudaStreamWaitEvent(G[(size_t) head_gpu].s, ev_mtp, 0);
+    }
+    // The expert cache gives way (AMD, card batch 13): the plan keeps what the load and the warm-up still allocate
+    // after placement off the expert residency (plan()'s HIP reserve), and an allocation that fails despite it does
+    // not end the start - as on the other engines, the experts give way.  A card's coldest give-up mid-start is a
+    // layer's resident block: give_way frees whole blocks (cudaFree, the device-side slot map all -1), the layer
+    // holding the most first, and only where the CPU lane can take the layer over (a partial() one), so no expert is
+    // left without a place to run.  HY4_HOT's swaps, HY4_PSTREAM's prompt copies and the GPU fetch's per-step
+    // copies ride those blocks: all three are off once anything has been given back.  Asked from Gpu::alloc while
+    // Impl::load allocates (the gives_way hook) and from the iq light sets' scratch through the warm-up (ds4_iq's
+    // own retry, iq::set_give_way); nowhere else.
+    std::mutex give_mu;
+    size_t gave_mb = 0;   // (MB of resident experts given back this start: the load's NOTE line)
+    static bool give_way_cb(void* ctx, Gpu* gp, size_t bytes) { return ((Impl*) ctx)->give_way(*gp, bytes); }
+    bool give_way(Gpu& gp, size_t bytes) {
+        std::lock_guard<std::mutex> lk(give_mu);
+        if (ps.on) return false;   // (pstream's copies would still copy into a block it gave back)
+        cudaSetDevice(gp.dev);
+        cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        const int gi = (int) (&gp - G.data());
+        size_t freed = 0;
+        while (freed < bytes) {
+            Layer* best = nullptr;
+            for (Layer& l : L)
+                if (l.gpu == gi && !l.ext && l.experts != nullptr && l.n_res > 0 && !l.slot_of.empty() && l.partial() &&
+                    (best == nullptr || (double) l.blob * l.n_res > (double) best->blob * best->n_res))
+                    best = &l;
+            if (best == nullptr) break;
+            const int n0 = best->n_res;
+            const size_t blk = std::max((size_t) 256, best->blob * (size_t) n0);
+            void* old = best->experts;
+            (void) cudaFree(old);
+            auto& av = gp.allocs;
+            av.erase(std::remove(av.begin(), av.end(), old), av.end());   // (~Impl must not free it a second time)
+            gp.used -= blk;
+            if (gp.vbytes[kVWeights] >= blk) gp.vbytes[kVWeights] -= blk;
+            best->experts = nullptr;
+            best->n_res = 0;
+            std::fill(best->slot_of.begin(), best->slot_of.end(), -1);
+            if (best->slot_d != nullptr)
+                (void) cudaMemcpy(best->slot_d, best->slot_of.data(), sizeof(int) * best->slot_of.size(),
+                                  cudaMemcpyHostToDevice);
+            freed += blk;
+            gave_mb += blk >> 20;
+            std::fprintf(stderr, "saguaro hy4: GPU %d: the expert cache gives way: layer %d's %d resident experts "
+                          "(%zu MB) freed for a later allocation - they run on the CPU lane now\n", gp.dev, best->il,
+                          n0, blk >> 20);
+        }
+        (void) std::fflush(stderr);
+        if (freed == 0) return false;
+        hot.on = hot.want = hot.loaded = hot.learn = false;   // (the swaps ride the blocks given back)
+        ps_want = false;   // (and pstream's copies: a prompt reads its experts as without it)
+        fx.want = 0;       // (the GPU fetch's per-step copies ride them too: the lane fetches, as before)
+        fx.mode = 0;
+        return freed >= bytes;
+    }
+    bool give_way_here(size_t bytes) {   // (the light sets' scratch: the current device's GPU gives way)
+        if (G.empty()) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        for (Gpu& g : G)
+            if (g.dev == dev) return give_way(g, bytes);
+        return false;
     }
     // The DFly2 drafter (Options::dfly2; the pack's dfly_* lines and model.dfly_layers.* tensors), on the head's GPU:
     // n dense layers, layer i reading trunk layer tgt[i]'s latent cache and the picks that layer's indexer made for the
@@ -2264,6 +2342,9 @@ struct Model::Impl {
     // counts - with either of them on, or none, the plan is the same
     double draft_plan_bytes() const { return std::max(mtp_plan_bytes(), dfly_plan_bytes()); }
     bool plan(std::string& err) {
+#if defined(MAYA_USE_HIP)
+        budget_lines.clear();   // (a plan that fits above the budget fill - tensor parallel - leaves nothing to print)
+#endif
         int ndev = 0;
         CK(cudaGetDeviceCount(&ndev));
         std::vector<int> devs = o.gpus;
@@ -2284,6 +2365,11 @@ struct Model::Impl {
                 CK(cudaSetDevice(devs[i]));
                 CK(cudaStreamCreateWithFlags(&G[i].s, cudaStreamNonBlocking));
                 CK(cudaEventCreateWithFlags(&G[i].ev, cudaEventDisableTiming | cudaEventBlockingSync));
+                // (AMD: hipBLASLt's handle and workspace are reserved here, before the free VRAM is read and the plan
+                //  is sized on it - the first hipBLASLt call allocates, and a card the plan has since filled cannot
+                //  give it (gfx1201, card batch 8: the load died with a hipBLASLt OOM 9 s in); a device without it
+                //  says so once here and its prompt products run on hipBLAS)
+                if (lt::available()) lt::prepare(devs[i]);
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
 #if !defined(_WIN32)
@@ -2359,6 +2445,28 @@ struct Model::Impl {
                     }
                 }
 #endif
+                // the card the engine opened, printed as the other engines print theirs at the start: which of a PC's
+                // HIP devices a start runs on belongs in the log of a start that fails (card batch 8)
+                {
+                    cudaDeviceProp pr{};
+                    const bool have = cudaGetDeviceProperties(&pr, devs[i]) == cudaSuccess;
+                    if (!have) (void) cudaGetLastError();
+                    char archb[64] = "";
+#ifdef MAYA_USE_HIP
+                    if (have && pr.gcnArchName[0] != '\0')
+                        std::snprintf(archb, sizeof archb, ", %s",
+                                      std::string(pr.gcnArchName).substr(0, std::string(pr.gcnArchName).find(':')).c_str());
+                    std::fprintf(stderr, "saguaro hy4: GPU%zu opened: %s%s, %.1f GB total, %.1f GB free\n", i,
+                                 have && pr.name[0] != '\0' ? pr.name : "GPU", archb, (double) tot / 1e9,
+                                 (double) fr / 1e9);
+#else
+                    if (have) std::snprintf(archb, sizeof archb, ", sm_%d%d", pr.major, pr.minor);
+                    std::fprintf(stderr, "saguaro hy4: GPU%zu opened: %s%s, %.1f GB total, %.1f GB free\n", i,
+                                 have && pr.name[0] != '\0' ? pr.name : "GPU", archb, (double) tot / 1e9,
+                                 (double) fr / 1e9);
+#endif
+                    std::fflush(stderr);
+                }
                 free0[i] = (double) fr;
                 G[i].bw = measure_bw(err);
                 if (G[i].bw <= 0) return false;
@@ -2381,6 +2489,20 @@ struct Model::Impl {
         }
         for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_gb * 1e9 - (double) scratch_bytes() -
                                                        (double) late.gpus[i].g.late;
+#if defined(MAYA_USE_HIP)
+        // (AMD, card batch 13: everything the engine still allocates on a card AFTER the plan placed its parts and
+        //  experts is charged here, before the expert residency is sized - ROCm keeps more of the free figure for
+        //  itself than the open's reading left room for: the 32K start died on a 198 MiB cudaMalloc 8 s into the
+        //  load and the 131K one on the iq light sets' scratch at the warm-up - 64 MB of int8 rows and their 8 MB
+        //  float twin (kLightMaxExp kLightRows rows of 8192: ds4_iq.cu), a set per device and stream, so two are
+        //  counted.  hipBLASLt's 64 MB workspace needs no charging here: prepare() above took it before the free
+        //  VRAM was read (batch 8's fix), and a card it would not sit on never allocates it (init_dev says so
+        //  once).  What is left - the warm-up's first kernels' buffers, the 198 MiB one and the runtime's own
+        //  growth - gets 320 MB on top.  Where an allocation still fails despite the reserve, the expert cache
+        //  gives way (Impl::give_way); the plan's budget prints as its own line below.)
+        const double hip_later = (double) (2u * (512u * 16u * 8192u + 512u * 16u * 1024u) + 320u * 1048576u);
+        for (double& f : free_b) f -= hip_later;
+#endif
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
         if (o.main_gpu >= (int) devs.size()) {
@@ -2870,6 +2992,25 @@ struct Model::Impl {
             rho = lo;
         }
         place(rho, true);
+#if defined(MAYA_USE_HIP)
+        // (card batch 13: the plan's VRAM budget, one line a GPU - what the plan put on the card (layers' parts,
+        //  the experts, the caches, the head, the lane's staging), what it kept back (the reserve, the scratch,
+        //  the vram-late figure, the picture's room and the HIP later allocations above), and what it leaves free
+        //  of the figure read at the open.  The plan is weighed several times a start (the chunk, the spans, the
+        //  drafters' room): the lines are kept here and printed once, by the load, for the plan it starts with.
+        //  Tensor parallel's members say their own figures and return above with the lines left empty.)
+        budget_lines.clear();
+        for (size_t i = 0; i < devs.size(); ++i) {
+            const double res = o.reserve_gb * 1e9 + (double) scratch_bytes() + (double) late.gpus[i].g.late +
+                               hip_later + (i == (size_t) main_gi ? vis_keep : 0.0);
+            const double left = std::max(0.0, free_b[i]);
+            char bb[200];
+            std::snprintf(bb, sizeof bb, "saguaro hy4: GPU%zu VRAM budget: %.2f GB placed, %.2f GB reserved, %.2f GB "
+                          "left of the %.2f GB free at the open", i, std::max(0.0, free0[i] - res - left) / 1e9,
+                          res / 1e9, left / 1e9, free0[i] / 1e9);
+            budget_lines.push_back(bb);
+        }
+#endif
         head_gpu = main_gi;
         return true;
     }
@@ -4814,6 +4955,12 @@ struct Model::Impl {
                 if (!e1.empty()) err = e1;   // (else a CUDA call's, in err already)
                 return false;
             }
+#if defined(MAYA_USE_HIP)
+            // (card batch 13: the VRAM budget of the plan this start actually keeps - one line a GPU, printed once
+            //  here and not for the tries the choosing weighed; the mortar rerun reads its memory against it)
+            for (const std::string& bl : budget_lines) std::fprintf(stderr, "%s\n", bl.c_str());
+            if (!budget_lines.empty()) std::fflush(stderr);
+#endif
             if (!df_why.empty() && o.dfly2) {
                 info.push_back("INFO the DFly2 drafter is not loaded: " + df_why + ", and the answers with its drafts "
                                "would not be the same as without them - decoding without drafts");
@@ -4919,6 +5066,12 @@ struct Model::Impl {
             }
         }
         // every GPU's layers, a thread a GPU (tensor parallel: every member's slices)
+#if defined(MAYA_USE_HIP)
+        // (card batch 13: while the load allocates, a cudaMalloc that fails after the plan takes a layer's resident
+        //  experts' VRAM back (Impl::give_way) instead of ending the start; the hook closes below, before the
+        //  fetch/pstream copies are built - nothing that rides the expert blocks runs while it is open)
+        for (Gpu& gp : G) gp.gives_way = &Impl::give_way_cb, gp.give_ctx = this;
+#endif
         if (tp > 1) {
             if (!load_tp(err)) return false;
         } else {
@@ -5172,6 +5325,18 @@ struct Model::Impl {
                 }
             }
         }
+#if defined(MAYA_USE_HIP)
+        // (the give-way window closes here: what follows - the fetch's copies, pstream's, the route - is built from
+        //  the placement as it now stands, and nothing after it may free a layer's experts block under it)
+        for (Gpu& gp : G) gp.gives_way = nullptr, gp.give_ctx = nullptr;
+        if (gave_mb != 0) {
+            char gb[240];
+            std::snprintf(gb, sizeof gb, "NOTE GPU memory ran short after the plan: %zu MB of resident experts gave "
+                          "way to the load's later allocations and run on the CPU lane; HY4_HOT, HY4_PSTREAM and "
+                          "the GPU fetch are off for this start", gave_mb);
+            info.push_back(gb);
+        }
+#endif
         // the GPU fetch (its copies in RAM first: the 4-bit copies take what RAM is left), then the 4-bit copies -
         // not where every expert runs on the GPU - and the prompt route; neither before auto has measured
         // (Model::load starts them then)
@@ -7180,6 +7345,12 @@ struct Model::Impl {
         if (fx.want < 0) {
             err = "--gpu-fetch / HY4_FETCH " + v + ": not off, auto, gpu, lane or mix:K";
             return false;
+        }
+        if (gave_mb != 0) {   // (batch 13: the expert cache gave way at this start - the fetch's per-step copies ride
+                              //  the VRAM blocks that gave way, so the CPU lane fetches, as without it)
+            info.push_back("INFO GPU fetch off: the expert cache gave way at this load - the CPU lane as before");
+            fx.want = 0;
+            return true;
         }
         if (fx.want == 0 || fx.want == 4 || !lane) return true;
         char buf[400];
@@ -10907,11 +11078,31 @@ Model::~Model() {
 // the first request does not pay the GPUs' first launches of each kernel (CUDA loads a kernel's module at its first
 // launch), cuBLAS's start and the buffers made at their first use; then the state as loaded - position 0, no tokens,
 // the MTP cache empty, the counts as they were
+// (card batch 13, AMD) the iq light sets' scratch is made at the warm-up - after the plan placed everything on the
+// cards.  Across the load and the warm-up only, a set that does not fit takes a layer's resident experts back off
+// the card (Impl::give_way_here) instead of ending the start; Model::load keeps the pointer set from m->load's
+// success to its own end, null while the engine answers (a set that does not fit there says so as before).
+namespace {
+void* g_iq_give = nullptr;   // (Model::Impl*: the file scope cannot name the type; Model::iq_give_way casts it back)
+}  // namespace
+
+void Model::iq_give_way(size_t bytes) {
+    if (g_iq_give != nullptr) static_cast<Impl*>(g_iq_give)->give_way_here(bytes);
+}
+
 bool Model::load(const Options& o, std::string& err) {
     // (HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)
     if (const char* as = std::getenv("HY4_ATTN_SUB"))
         m->attn_sub = !o.mtp && o.gpus.size() <= 1 && o.tp <= 1 ? std::max(0, std::atoi(as)) : 0;
     if (!m->load(o, err)) return false;
+#if defined(MAYA_USE_HIP)
+    // (card batch 13: the light sets' scratch of the warm-up's first sets may give experts way - see above)
+    g_iq_give = m.get();
+    iq::set_give_way(&iq_give_way);
+    struct GiveOff {
+        ~GiveOff() { iq::set_give_way(nullptr); g_iq_give = nullptr; }
+    } give_off;
+#endif
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy

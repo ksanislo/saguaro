@@ -153,8 +153,9 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
     setup's own rules): {(family, key or None): {"needs", "fit", "recommended"}}.  "fit" is "" where no card was read."""
     import hy4_fit as HY4F
     import ik2_fit as IK2F
-    out = {("hy4", None): {"needs": "Made for four 16 GB NVIDIA cards (Linux); Maya-S takes about 68 GB of VRAM and "
-                                    "RAM together. One conversation at a time.", "fit": "", "recommended": False},
+    out = {("hy4", None): {"needs": "Made for four 16 GB NVIDIA cards (Linux), but its engine builds for AMD (HIP) "
+                                    "too; Maya-S takes about 68 GB of VRAM and RAM together. One conversation at a time.",
+                           "fit": "", "recommended": False},
            ("ik2", None): {"needs": "Linux: one or two NVIDIA cards with 8 GB or more (V100 / Tesla T4 / RTX 20 and "
                                     "newer; Pascal - a Tesla P40 - second-class), or one AMD RDNA 3 / 4 GPU with 12 GB or more; the experts a card does not "
                                     "hold stay in RAM (the offload path). Made for one or two 16 GB cards.", "fit": "",
@@ -196,7 +197,9 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
     group = HY4F.equal_group(cards) if len(cards) >= HY4F.T4_GROUP and not amd else []
     hy4 = out[("hy4", None)]
     if amd:
-        hy4["fit"] = "This PC: Hy4-Flash runs on NVIDIA GPUs only for now" + (
+        hy4["fit"] = ("This PC: the engine builds for AMD (HIP) and the setup offers it here - its engine has not run "
+                      "on an AMD GPU yet, so nothing about this PC's speed is measured (the engine's own card split, "
+                      "a 32K context)") + (
             "; Inkling 2 Mini is the model for this PC" if ik2["recommended"] else "")
     elif group and small:
         said = "four equal cards: tensor parallel over them"

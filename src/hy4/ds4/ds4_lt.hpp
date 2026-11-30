@@ -34,4 +34,10 @@ void set_store(const char* path, const char* setting = nullptr);
 /// Whether this build has hipBLASLt (an AMD build with it; DS4_LT=0 counts as without).
 bool available();
 
+/// hipBLASLt's handle and workspace for a device (the current one with -1), made now rather than at its first
+/// product: the reservation must land before a start sizes what it keeps in VRAM, or a card the model has filled
+/// cannot give it (gfx1201, card batch 8: a hipBLASLt OOM killed the load).  false: this device has no hipBLASLt
+/// (its products run on hipBLAS) - the line saying so prints here, once per device.
+bool prepare(int dev = -1);
+
 }  // namespace maya::ds4::lt

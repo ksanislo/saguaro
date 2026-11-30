@@ -189,4 +189,11 @@ bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* 
 bool persist_on();
 void set_persist(int on);
 
+/// (saguaro-hy4 on AMD, card batch 13) the light sets' scratch (light_buf: kLightMaxExp kLightRows rows, 64 MB and
+/// their float twin) is made at the first set - after the engine's plan has placed everything on the cards.  The
+/// engine registers a callback around its load and warm-up: a scratch that does not fit may then take a layer's
+/// resident experts back off the device (the expert cache gives way) and the allocation tries once more.  The
+/// pointer is null at every other allocation and while the engine answers.
+void set_give_way(void (*fn)(size_t));
+
 }  // namespace maya::ds4::gguf::iq

@@ -119,6 +119,28 @@ void load_saved(Dev& d, const std::string& store) {
     }
 }
 
+// The first use of a device (run() and prepare(), its mu held): its handle, its workspace and the tag its picks
+// are kept under.  A hipBLASLt whose handle or workspace will not sit on this card says so once and the device's
+// products run on hipBLAS.
+void init_dev(Dev& d, int dev, const std::string& store) {
+    if (d.tried) return;
+    d.tried = true;
+    d.live = hipblasLtCreate(&d.h) == HIPBLAS_STATUS_SUCCESS && hipMalloc(&d.ws, kWorkspace) == hipSuccess;
+    if (!d.live) std::fprintf(stderr, "saguaro ds4 gemm: hipBLASLt unavailable on device %d - hipBLAS instead\n", dev);
+    hipDeviceProp_t p{};
+    int ver = 0;
+    if (d.live && hipGetDeviceProperties(&p, dev) == hipSuccess &&
+        hipblasLtGetVersion(d.h, &ver) == HIPBLAS_STATUS_SUCCESS) {
+        std::string arch(p.gcnArchName);
+        const size_t colon = arch.find(':');
+        if (colon != std::string::npos) arch.resize(colon);
+        d.tag = arch + " " + std::to_string(ver);
+        d.arch = arch;
+        d.ver = ver;
+        load_saved(d, store);
+    }
+}
+
 }  // namespace
 
 void set_store(const char* path, const char* setting) {
@@ -127,6 +149,20 @@ void set_store(const char* path, const char* setting) {
     g_store_setting = setting != nullptr ? setting : "";
 }
 bool available() { return !off(); }
+bool prepare(int dev) {
+    if (off()) return false;
+    if (dev < 0 && hipGetDevice(&dev) != hipSuccess) return false;
+    if (dev < 0 || dev >= 64) return false;
+    Dev& d = g_dev[dev];
+    std::lock_guard<std::mutex> lk(d.mu);
+    std::string store;
+    {
+        std::lock_guard<std::mutex> store_lk(g_mu);
+        store = g_store;
+    }
+    init_dev(d, dev, store);
+    return d.live;
+}
 
 namespace {
 int pow2_up(int v) {
@@ -149,23 +185,7 @@ bool run(void* stream, bool as_lies, bool loose, const uint16_t* W, int la, int 
         std::lock_guard<std::mutex> store_lk(g_mu);
         store = g_store;
     }
-    if (!d.tried) {
-        d.tried = true;
-        d.live = hipblasLtCreate(&d.h) == HIPBLAS_STATUS_SUCCESS && hipMalloc(&d.ws, kWorkspace) == hipSuccess;
-        if (!d.live) std::fprintf(stderr, "saguaro ds4 gemm: hipBLASLt unavailable on device %d - hipBLAS instead\n", dev);
-        hipDeviceProp_t p{};
-        int ver = 0;
-        if (d.live && hipGetDeviceProperties(&p, dev) == hipSuccess &&
-            hipblasLtGetVersion(d.h, &ver) == HIPBLAS_STATUS_SUCCESS) {
-            std::string arch(p.gcnArchName);
-            const size_t colon = arch.find(':');
-            if (colon != std::string::npos) arch.resize(colon);
-            d.tag = arch + " " + std::to_string(ver);
-            d.arch = arch;
-            d.ver = ver;
-            load_saved(d, store);
-        }
-    }
+    if (!d.tried) init_dev(d, dev, store);
     if (!d.live) return false;
     Desc desc;
     if (!desc.init(n, k, ldx, t, ldy, as_lies, la)) return false;
@@ -310,6 +330,7 @@ bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_
 #else
 void set_store(const char*, const char*) {}
 bool available() { return false; }
+bool prepare(int) { return false; }
 bool gemm(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
 bool gemm_loose(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
 bool gemm_n(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, bool) { return false; }

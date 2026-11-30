@@ -11,7 +11,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
+#include <cuda_fp16.h>   // (CUDA's cuda_bf16.h pulls it in by itself, hip_compat's does not: the F16 helpers)
 #include <cuda_runtime.h>
 
 #include "hy4_kernels.cuh"   // (k::submit: AMD under Windows)
@@ -439,11 +439,14 @@ struct Vision::Impl {
         VK(cudaSetDevice(dev));
 #if !defined(MAYA_USE_HIP)
         if (const char* fv = std::getenv("HY4_VISION_F16"); fv != nullptr && std::atoi(fv) != 0) {
-            f16 = true;
+            f16 = true;   // (the name this tree's T4 layout writes: no BF16 tensor cores before sm_80)
             std::fprintf(stderr, "saguaro hy4: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");
         }
 #endif
         {
+            // #1153's switch on both backends: =1/=0 forces FP16 either way; unset, the HIP build turns it on by
+            // itself on gfx906 / gfx10xx, where hipBLAS has no BF16 GemmEx (gfx1100 / gfx1151 / gfx1201 and
+            // CDNA keep BF16)
             cudaDeviceProp pr{};
             const char* fv = std::getenv("HY4_VISION_FP16");
             bool need_fp16 = false;
@@ -457,6 +460,9 @@ struct Vision::Impl {
 #endif
             fp16 = fv != nullptr ? std::atoi(fv) != 0 : need_fp16;
             if (need_fp16 && std::getenv("HY4_VISION_F32") == nullptr) tf32 = false;
+            // the line REPORT item 3 pins for this switch too, and gfx1030's auto (item 8) must show
+            if (fp16 && !f16)
+                std::fprintf(stderr, "saguaro hy4: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");
         }
         VK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         VK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
