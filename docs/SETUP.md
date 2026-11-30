@@ -4,6 +4,33 @@ The setup in detail: what its first run does, starting again and updating, its o
 fails. Back to the
 [README](../README.md).
 
+## What you need
+
+| | |
+| --- | --- |
+| **GPU - NVIDIA** | compute capability 7.0 or newer, measured from the V100 / RTX 20 on: one card, or up to 16 that share the model; more VRAM is faster. Pascal (Tesla P40 / P100, GTX 10) runs Qwen3.8-Flash-Next, GLM-5.3-Flash and Inkling 2 Mini with its own kernels (Qwen on a P40: 17.8 tok/s, users' 2x Tesla P40 at 28.0 tok/s and 3x Tesla P100 at 17.9 tok/s with GLM, #212/#214 and #479/#504 - [docs/BENCHMARKS.md](BENCHMARKS.md#measured-on-saguaro)). Qwen3.8-Flash-Next takes one card of 16 GB or more, or up to four equal ones |
+| **GPU - AMD** | RDNA 3 (RX 7900 XT / XTX), RDNA 4 (Radeon AI PRO R9700 / RX 9070) and the Strix Halo / Gorgon Halo APUs (Radeon 8060S / 8065S) with ROCm 7: GLM-5.3-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini build and run there (measured on an RX 9070 XT, gfx1201, ROCm 7.1); the DeepSeek and MiniMax engines compile for HIP and have not run on a card yet; Hy4-Flash is not offered on AMD. RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800) builds with the portable kernels - run once on a PRO V620. Which models build today, with pictures: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd) |
+| **Windows** | 10 / 11 native (not WSL2): `START-SAGUARO.bat`, with the GLM-5.3-Flash, DeepSeek and MiniMax engines ([docs/WINDOWS.md](WINDOWS.md)); the other engines are Linux only for now. AMD on Windows incl. Strix Halo / Gorgon Halo: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md) |
+| **Mac** | Apple Silicon: `./saguaro.sh --backend metal`, GLM-5.3-Flash only ([docs/METAL.md](METAL.md)); built and unit-tested on GitHub's Macs, not run with the real model by us (we have no Mac) - if you run it, please tell us how it went in an issue |
+| **RAM** | More RAM keeps more experts close and is faster; Qwen3.8-Flash-Next wants about 96 GB beside its 16 GB card |
+| **Disk** | **a fast NVMe SSD** with room for the model (~100 GB for GLM-5.3 · Maya-S, ~160 GB for GLM-5.3 · Maya-L, ~350 GB for DeepSeek V4.1 · Maya-S, ~470 GB for unsloth's Q8 GGUF of it, ~95 GB for MiniMax M3.1 · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant, 111-177 GB for Qwen3.8-Flash-Next, 44.8-89.5 GB plus a shared 63.4 GB table for Hy4-Flash, 18.3 GB for Inkling 2 Mini) and its picture encoder (1.1 GB). Not a hard disk |
+| **System** | Linux (x86-64; a CPU with AVX2 is best), the NVIDIA driver, CUDA 12.x (CUDA 13 works for RTX 20 and newer, not for the V100 or Pascal), g++, Python 3.10+ |
+
+The setup checks all of this, prints the exact command for anything missing, and installs nothing system-wide.
+
+## Install notes
+
+- **Intel Arc:** not supported by Saguaro's engine; a community report of the Maya-XS DeepSeek GGUFs on llama.cpp's
+  SYCL backend: [docs/INTEL_ARC.md](INTEL_ARC.md).
+- **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache):
+  `./saguaro.sh --import-model FOLDER` finds Saguaro's files in FOLDER by size and checksum, whatever they are
+  called, and moves them into place (`--copy` when FOLDER is on another drive; the originals stay). Files that do
+  not match are left alone.
+- **Every option** (GPUs, context, a model folder you already have, remote access, ...): [Options](#options) below.
+
+> **The start takes a few minutes:** the engine pins most of the free RAM (all but about 6 GB) for its expert
+> tier, so other programs get little RAM while Saguaro runs.
+
 ## What the first run does
 
 It first asks which model to set up:
