@@ -2,7 +2,7 @@
 """Saguaro - set up and start GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.8-Flash-Next
 (CYBER-FROST is a quant of it), Hy4-Flash or Inkling 2 Mini on your own GPU(s).  Qwen3.8-Flash-Next runs on its own
 engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal ones, Linux; pictures too.
-Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA on Linux.  Inkling 2 Mini (--model inkling-2-mini; one or two
+Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux.  Inkling 2 Mini (--model inkling-2-mini; one or two
 16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
@@ -787,8 +787,9 @@ FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": 
 # The models a backend has no engine for in this version (family_unavailable): the model list marks them, the setup
 # stops on them. Take one out when its engine builds and runs there - and update docs/AMD_SAGUARO.md's table with it.
 NO_ENGINE = {
-    # (no model is HIP-less since G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines - it has not
-    #  run on an AMD card yet, which the model list's line says; nothing here stops it)
+    # (no model is HIP-less since G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines, and it has
+    #  run on one since: Maya-S IQ2_S on the RX 9070 XT, 17.3 tok/s writing / 445 reading - the model list's line
+    #  says so; nothing here stops it; the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED)
     # (saguaro-qfn runs on NVIDIA too since T2: one card, or the layers split across up to four - qfn_fit; the
     #  live 4x Tesla T4 server's hand-made configs remain the reference for what the setup writes)
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
@@ -8994,11 +8995,11 @@ def hy4_about(here: str = "") -> str:
     """The setup's model row for Hy4-Flash."""
     return ("Tencent's Hy4-Flash (a 512-expert MoE with an n-gram table, 16 experts a token) on its own engine, in "
             "Project Maya's GGUF quants (Hy4-Flash-Maya-XS to -Maya-L; Maya-S: 117 GB of files, about 68 GB of VRAM "
-            f"and RAM together{here}); NVIDIA, Linux, and its engine builds for AMD (HIP) there too - not run on an "
-            "AMD card yet. Made for four cards: on 4x Tesla T4 Maya-S writes about 32 "
-            "tok/s and reads prompts at about 590 tok/s (GPU clocks locked). Fewer cards run it with most experts on "
-            "the CPU - not measured; tool calls, thinking on or off, one conversation at a time. Tencent Hy License "
-            "(LICENSE.hy4-flash).")
+            f"and RAM together{here}); Linux, on NVIDIA and on AMD (HIP) - on an RX 9070 XT one card runs Maya-S "
+            "with most experts in RAM at 17.3 tok/s writing, 445 reading. Made for four cards: on 4x Tesla T4 Maya-S "
+            "writes about 32 tok/s and reads prompts at about 590 tok/s (GPU clocks locked); fewer NVIDIA cards run "
+            "it with most experts on the CPU, not measured there; tool calls, thinking on or off, one conversation "
+            "at a time. Tencent Hy License (LICENSE.hy4-flash).")
 
 
 def ik2_about() -> str:
@@ -9284,7 +9285,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def set_up_hy4(a, prev: dict) -> Path | None:
-    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA, Linux), the layout for its cards and the context, the engine
+    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA or AMD, Linux), the layout for its cards and the context, the engine
     (build/saguaro-hy4), the files (pinned, resumable, sha256-checked), the pack, the config."""
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []

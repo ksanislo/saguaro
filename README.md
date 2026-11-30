@@ -42,7 +42,8 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓ |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | |
 | GLM-5.3-Flash | ✓ | self-tests | | |
-| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Hy4-Flash | ✓ | | | |
+| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash | ✓ | | | |
+| Hy4-Flash | ✓ | ✓ | | |
 
 <sub>Our test machines, run before every release - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>

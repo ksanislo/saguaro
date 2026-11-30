@@ -398,7 +398,7 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
 8. **On AMD since G11, not on Pascal, and one gap the Monitor shows.** The setup offers saguaro-hy4 for HIP since G11
    and mortar batch 16 ran it on an RX 9070 XT; the four-equal-cards *recommendation* waits on one flag,
    `HY4_AMD_RECOMMENDED` in `saguaro.py` (G12), on that card's memory re-run; the model list's line and
-   docs/AMD_SAGUARO.md's row still say "not yet run on an AMD GPU", which the manager's card result replaces.
+   docs/AMD_SAGUARO.md's row now say it ran (Maya-S IQ2_S on the RX 9070 XT, 17.3 tok/s writing, 445 reading).
    On Pascal it needs a
    `__nanosleep` guard and WMMA guards in `src/hy4/ds4/ds4_iq.cu` before it builds at all, and the model is 117 GB on
    four cards (ref/reports/REPORT-p40.md:76). Hy4 (and Inkling) never report `kv_bytes_token`, so the Monitor's
@@ -663,8 +663,9 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `SAGUARO_MTP_Q8_SM60=1`, and `SAGUARO_DENSE_F32=1` only for GSQ IQ3_S (measured exact there). It refuses only what
    cannot run, says so with numbers, and warns then scales down (drafting off, `--kv-resident`, 32K) behind a confirm
    that `--yes` skips. Gain: the RAM tier is decode +32 % / 8K read +20 % (ref/PERF-LEDGER.md:866-867).
-6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:771`: Hy4 not on AMD, Metal
-   GLM-only, and saguaro-qfn on NVIDIA since T2 - one card, or the layers split across up to four - so the old
+6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:789`: Metal
+   GLM-only - Hy4 joined HIP at G11 so the hip list is empty now, and saguaro-qfn on NVIDIA since T2 - one card, or
+   the layers split across up to four - so the old
    "set up by hand there" note is out of date); `tools/ik2_fit.py:pascal()` (`:364`) with `layout()` (`:373`) leaving
    `--chunk` out on Pascal where one card holds every expert (the engine's `auto` then applies; the Models page reads
    `--chunk` as a number, so a literal `auto` would be dropped at the next save); and `serve/model_pull.py`'s measured
