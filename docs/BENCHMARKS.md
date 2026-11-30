@@ -2,12 +2,43 @@
 
 Back to the [README](../README.md).
 
-Real machines measured by users, most with `./saguaro.sh --bench` (decode: three greedy 256-token answers; prefill: an
-8K-token prompt unless the row says otherwise). Share yours: `--bench`, then `--report`, in a
-[GitHub issue](https://github.com/ksanislo/saguaro/issues).
+[Measured on Saguaro](#measured-on-saguaro) is our own machines; [Reported by users](#reported-by-users) is real
+machines measured by their owners on Project Maya releases, most with `./saguaro.sh --bench` (decode: three greedy
+256-token answers; prefill: an 8K-token prompt unless the row says otherwise; #numbers are Project Maya issues and PRs).
+Share yours: `--bench`, then `--report`, in a [GitHub issue](https://github.com/ksanislo/saguaro/issues).
 
-Every row says the Project Maya release it was measured on (#numbers are Project Maya issues and PRs); Saguaro's own
-measurements are in [Measured on Saguaro](#measured-on-saguaro).
+## Measured on Saguaro
+
+Our own machines on Saguaro 1.2.1 (2026-11-25; the row that says so is a user's), with `./saguaro.sh --bench`: decode = three greedy 256-token answers, the median
+(range); prefill = a 2K / 8K-token prompt.  `--bench` now measures the several-at-once figures too (the
+several-chats table's method): for 1, 2 and 4 answers - as many as the config's places allow (`parallel`,
+the engine's batch slots) - it sends that many different 2K prompts together and prints the total tok/s and
+each answer's own, prompt reading and queueing included; `--bench-parallel off` skips that section of
+saguaro-bench.txt.
+
+| Machine | Model | Decode (writing the answer) | Prefill (2K / 8K prompt) |
+| --- | --- | ---: | ---: |
+| **4x Tesla T4 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2660 v2, 251 GB RAM | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP | **45.4 tokens/s** (44.5-45.7) | 649 / 953 tokens/s |
+| same | Qwen3.8-Flash-Next Q8_0, 1M context, MTP | 26.4 tokens/s (26.4-29.8) | 418 / 632 tokens/s |
+| same | GLM-5.3-Flash Maya-L IQ3_S, 1M context, MTP | 17.3 tokens/s (16.4-17.8) | 145 / 364 tokens/s |
+| **2x Tesla T4 16 GB** (of the same machine) | Inkling 2 Mini UD-Q4_K_XL, tensor parallel 2, 128K context, no drafting | **72.3 tokens/s** (72.1-72.5) | 976 / 1456 tokens/s |
+| **2x Tesla T4 16 GB**, ECC on, Xeon Gold 6152, 252 GB RAM (a Reddit user's report, Saguaro 1.2.0) | Qwen3.8-Flash-Next CYBER-FROST-3.8 Q5_K_M, 256K context, MTP | 32.0 tokens/s (26.1-35.4) | 446 / 633 tokens/s |
+| **RX 9070 XT 16 GB** (gfx1201, PCIe 5.0), Ryzen 7 9800X3D, 96 GB RAM | Qwen3.8-Flash-Next Q8_0, 256K context, MTP | 15.0 tokens/s (12.7-16.5) | 113 / 418 tokens/s |
+| same | Inkling 2 Mini, the one-T4 quant (every expert in VRAM), 32K context | **75.7 tokens/s** (75.3-78.2) | 1181 / 1129 tokens/s |
+| **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
+
+Several chats at once on the 4x Tesla T4 machine: total tokens/s while 1, 2 and 4 chats each write about 400 tokens on a similar
+question (our own measurement, prompt reading and queueing included, so one chat reads lower than `--bench`):
+
+| Model | 1 chat | 2 chats | 4 chats |
+| --- | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next UD-Q4_K_XL | 37.3 | 61.1 | **95.0** |
+| Qwen3.8-Flash-Next Q8_0 | 28.3 | 43.5 | 72.0 |
+| GLM-5.3-Flash Maya-L IQ3_S | 15.4 | 20.6 | 29.9 |
+
+## Reported by users
+
+These rows were measured by their owners on Project Maya releases, not by us.
 
 <details><summary><b>GLM-5.3-Flash speed benchmarks</b></summary>
 
@@ -168,35 +199,6 @@ measurements are in [Measured on Saguaro](#measured-on-saguaro).
 | **RX 7900 XTX 24 GB** (gfx1100), Ryzen 7 7800X3D, 32 GB RAM | unsloth UD-Q4_K_XL, 128K context | 109.1 tokens/s | 2267 tokens/s | v1.1.74 | @lazm0 (#1116) |
 
 </details>
-
-### Measured on Saguaro
-
-Our own machines on Saguaro 1.2.1 (2026-11-25; the row that says so is a user's), with `./saguaro.sh --bench`: decode = three greedy 256-token answers, the median
-(range); prefill = a 2K / 8K-token prompt.  `--bench` now measures the several-at-once figures too (the
-several-chats table's method): for 1, 2 and 4 answers - as many as the config's places allow (`parallel`,
-the engine's batch slots) - it sends that many different 2K prompts together and prints the total tok/s and
-each answer's own, prompt reading and queueing included; `--bench-parallel off` skips that section of
-saguaro-bench.txt.
-
-| Machine | Model | Decode (writing the answer) | Prefill (2K / 8K prompt) |
-| --- | --- | ---: | ---: |
-| **4x Tesla T4 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2660 v2, 251 GB RAM | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP | **45.4 tokens/s** (44.5-45.7) | 649 / 953 tokens/s |
-| same | Qwen3.8-Flash-Next Q8_0, 1M context, MTP | 26.4 tokens/s (26.4-29.8) | 418 / 632 tokens/s |
-| same | GLM-5.3-Flash Maya-L IQ3_S, 1M context, MTP | 17.3 tokens/s (16.4-17.8) | 145 / 364 tokens/s |
-| **2x Tesla T4 16 GB** (of the same machine) | Inkling 2 Mini UD-Q4_K_XL, tensor parallel 2, 128K context, no drafting | **72.3 tokens/s** (72.1-72.5) | 976 / 1456 tokens/s |
-| **2x Tesla T4 16 GB**, ECC on, Xeon Gold 6152, 252 GB RAM (a Reddit user's report, Saguaro 1.2.0) | Qwen3.8-Flash-Next CYBER-FROST-3.8 Q5_K_M, 256K context, MTP | 32.0 tokens/s (26.1-35.4) | 446 / 633 tokens/s |
-| **RX 9070 XT 16 GB** (gfx1201, PCIe 5.0), Ryzen 7 9800X3D, 96 GB RAM | Qwen3.8-Flash-Next Q8_0, 256K context, MTP | 15.0 tokens/s (12.7-16.5) | 113 / 418 tokens/s |
-| same | Inkling 2 Mini, the one-T4 quant (every expert in VRAM), 32K context | **75.7 tokens/s** (75.3-78.2) | 1181 / 1129 tokens/s |
-| **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
-
-Several chats at once on the 4x Tesla T4 machine: total tokens/s while 1, 2 and 4 chats each write about 400 tokens on a similar
-question (our own measurement, prompt reading and queueing included, so one chat reads lower than `--bench`):
-
-| Model | 1 chat | 2 chats | 4 chats |
-| --- | ---: | ---: | ---: |
-| Qwen3.8-Flash-Next UD-Q4_K_XL | 37.3 | 61.1 | **95.0** |
-| Qwen3.8-Flash-Next Q8_0 | 28.3 | 43.5 | 72.0 |
-| GLM-5.3-Flash Maya-L IQ3_S | 15.4 | 20.6 | 29.9 |
 
 A token is about ¾ of a word. The speed holds as a conversation grows, and the first answers after a start are
 the slowest while the caches fill with what you use.
