@@ -203,6 +203,11 @@ the one item marked as such.
   `/health`'s `model_name_pretty`, the quant exactly as the server named it, and the context in the web app's words
   (1048576 is "1M", never "1024K"). The setup's own card keeps its config label ("MiniMax M3.1 · Maya-XS"), which
   already says both parts. *(docs/MONITOR.md)*
+- **The dashboard's Conversations table spells its priority out:** the column showed the web badge's letter
+  ("N", and "–" for an idle row), which is a tooltip on the page and a riddle in a terminal - it now says
+  **High / Normal / Low** in a fixed eight-cell column (the dot for a level set on the conversation stays, and so does
+  the dash for a row that carries none), and the column is headed PRIORITY. NOW and the Recent requests table keep the
+  compact badge the web shows there. *(docs/MONITOR.md)*
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers
