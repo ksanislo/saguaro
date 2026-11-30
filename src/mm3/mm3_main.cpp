@@ -431,8 +431,11 @@ struct SlotStore {
         }
     };
     mm3::ParkPool pool;
-    mm3::ParkQueue queue;
     std::map<long long, std::unique_ptr<Park>> parks;   // (parking and finished-until-reaped, by key)
+    // (declared after pool and parks on purpose: members destruct in reverse, and ~ParkQueue joins its threads,
+    //  whose drained jobs hold a raw Park* and use the pool - both must still be alive when it runs, in case an
+    //  exception or a future early return skips finish() and the drain happens here instead of there)
+    mm3::ParkQueue queue;
     long long park_next = 1;
     bool park_on = false;
     static uint64_t fnv(const std::vector<int>& t) {
