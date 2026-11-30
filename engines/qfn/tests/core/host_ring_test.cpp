@@ -87,6 +87,48 @@ int main() {
               x1.t_ns == x2.t_ns && std::strcmp(x1.what, x2.what) == 0,
           "a quiet slot reads back identically twice");
 
+    // 5. The dump's GAP LINE (review #10 nit 10d: this path was only asserted as "reads as gone", never as
+    //    what dump PRINTS). A slot a writer is mid-publish on (seq == kWriting - exactly what the wrap and a
+    //    concurrent recorder produce, reproduced deterministically here) must print the explicit gap line,
+    //    never a torn event; the dump stays at exactly the requested last N lines; every line is whole (the
+    //    dump ends each with its own write(2), no mid-line truncate). Captured on POSIX by pointing fd 2 at
+    //    a pipe for the duration - dump writes fd 2 directly, which is what the SIGUSR1 handler does.
+#ifndef _WIN32
+    {
+        const uint64_t idx = count() - 1;
+        Event* slot = &slots()[idx % kCapacity];
+        const uint64_t saved_seq = slot->seq.load();
+        slot->seq.store(kWriting);   // quiet test process: only the dump reads this slot now
+        int fds[2];
+        check(pipe(fds) == 0, "pipe created to capture the dump");
+        const int saved2 = dup(2);
+        fflush(nullptr);             // nothing of ours may land in the captured window
+        dup2(fds[1], 2);
+        dump(stderr, 8);
+        dup2(saved2, 2);
+        close(saved2);
+        close(fds[1]);
+        slot->seq.store(saved_seq);  // the event was never disturbed: restore its publish stamp
+        char rbuf[16384];
+        size_t got = 0;
+        ssize_t r;
+        while (got < sizeof rbuf && (r = read(fds[0], rbuf + got, sizeof rbuf - got)) > 0) got += (size_t) r;
+        close(fds[0]);
+        rbuf[got < sizeof rbuf ? got : sizeof rbuf - 1] = '\0';
+        check(strstr(rbuf, "saguaro ring:") != nullptr, "the captured dump prints ring lines");
+        check(strstr(rbuf, "<event overwritten while reading>") != nullptr,
+              "the mid-publish slot prints the gap line, not a torn event");
+        check(strstr(rbuf, "kv host piece") != nullptr, "the stable slots still print normally");
+        int lines = 0;
+        for (size_t i = 0; i < got; ++i) if (rbuf[i] == '\n') ++lines;
+        check(lines == 8, "the dump prints exactly the requested last N lines");
+        check(got > 0 && rbuf[got - 1] == '\n', "every line is whole (no mid-line truncate)");
+        Event back;
+        check(host_ring_event(idx, &back) && back.op == kPin && back.base >= 0x2000,
+              "the restored slot reads back as the original event");
+    }
+#endif
+
     if (g_failures == 0) {
         std::printf("host_ring_test: all checks passed\n");
         return 0;

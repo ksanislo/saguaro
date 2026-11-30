@@ -118,11 +118,39 @@ static void nesting_test() {
     check(strata::core::host_gate_epoch(g) == 0, "no epoch moved in the nesting test");
 }
 
+// 5. More distinct gates than the inline hold list (finding 4): the widest real holds are one gate per
+// elastic state (session.cpp) or per state per slot (verify.cpp) - dozens by construction - and a nested
+// enter on a gate the thread holds but the list FAILED TO TRACK spins on the exclusive bit against the
+// reader count that only this same thread can drop: an unbounded wedge, not "a wait". The list grows
+// past its inline slots now, so this must return, not hang: a broken (capped) build times out (exit 124).
+static void many_gates_test() {
+    constexpr int kGates = 40;   // comfortably past the 8 inline slots
+    HostGate gs[kGates];
+    for (int i = 0; i < kGates; ++i) strata::core::host_gate_enter(gs[i]);   // one wide session-style hold
+    check((gs[kGates - 1].lk.load(std::memory_order_relaxed) & kHostGateReaders) == 1, "gate 39 is held");
+    gs[kGates - 1].lk.fetch_or(kHostGateExclusive, std::memory_order_relaxed);   // a give-back set the bit, draining
+    strata::core::host_gate_enter(gs[kGates - 1]);   // the nested enter must return (the tail tracked it)
+    check((gs[kGates - 1].lk.load(std::memory_order_relaxed) & kHostGateReaders) == 1,
+          "a many-gate nested pair is still ONE reader count");
+    strata::core::host_gate_leave(gs[kGates - 1]);   // inner leave: the outer count stays
+    check((gs[kGates - 1].lk.load(std::memory_order_relaxed) & kHostGateReaders) == 1, "the inner leave kept it");
+    strata::core::host_gate_leave(gs[kGates - 1]);   // outermost leave of this gate
+    check((gs[kGates - 1].lk.load(std::memory_order_relaxed) & kHostGateReaders) == 0, "the outermost leave dropped it");
+    gs[kGates - 1].lk.fetch_and(static_cast<uint64_t>(~kHostGateExclusive), std::memory_order_relaxed);
+    for (int i = 0; i < kGates - 1; ++i) strata::core::host_gate_leave(gs[i]);   // gate 39 is already out; unwind the rest
+    bool zero = true;
+    for (int i = 0; i < kGates; ++i)
+        if ((gs[i].lk.load(std::memory_order_relaxed) & kHostGateReaders) != 0) zero = false;
+    check(zero, "every gate of the wide hold released exactly once (the pop-with-swap keeps slots true)");
+    check(strata::core::host_gate_epoch(gs[0]) == 0, "no epoch moved in the many-gates test");
+}
+
 int main() {
     ordering_test();
     epoch_test();
     bound_test();
     nesting_test();
+    many_gates_test();
     if (g_failures.load() == 0) {
         std::printf("host_gate_test: all checks passed\n");
         return 0;

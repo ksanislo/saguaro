@@ -142,9 +142,16 @@ inline bool host_ring_event(uint64_t idx, Event* out) {
     return false;
 }
 
-/// The last `last_n` events in time order, each line written with a raw write(2) where that is available
-/// (async-signal-safe enough for the SIGUSR1 handler), fputs on Windows. A slot the ring overwrote mid-read,
-/// or that a concurrent writer holds, prints as an explicit gap line rather than being skipped.
+/// The last `last_n` events in time order, each line written with a raw write(2) where that is available,
+/// fputs on Windows. A slot the ring overwrote mid-read, or that a concurrent writer holds, prints as an
+/// explicit gap line rather than being skipped.
+///
+/// What the SIGUSR1 handler is actually safe here (review #10 nit 10 / #11 nit 10c, stated honestly): NO
+/// stdio lock (nothing touches a FILE on POSIX), NO allocation, WHOLE lines - one unbuffered write(2) per
+/// formatted line, nothing flushed and nothing torn. It is not async-signal-safe END TO END: the per-line
+/// snprintf below is not on the POSIX async-signal-safe list, so a signal landing inside another
+/// malloc/snprintf can in principle misbehave the way any libc call in a handler can. write(2) itself is
+/// the only guaranteed-safe step, which is why nothing else (no fileno, no fflush) was added around it.
 ///
 /// `out` is deliberately ignored on POSIX: this runs from the SIGUSR1 handler (generate.cpp), where `fileno(out)`
 /// would NOT be async-signal-safe and no stdio flush belongs, so every line goes straight to fd 2 (stderr's own

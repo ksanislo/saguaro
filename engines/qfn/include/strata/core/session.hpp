@@ -457,7 +457,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // Same kernels, same order per layer as `session_loop`, so the token is bitwise the same.  No VRAM expert tier
 // yet (the hit decision is a host step between ring and post); the caller falls back to `session_loop` then.
 struct TokenGraph {
-    uint64_t host_epoch = 0;   // P125z2: host_epoch_now(s) at capture; replay refuses when it moved
+    uint64_t host_epoch = 0;   // P125z2: session_host_epoch(s) stamped at capture ENTRY under the read gates
+                               // (review #11 F3); replay refuses when it moved
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;

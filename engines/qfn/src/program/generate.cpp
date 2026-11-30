@@ -2834,7 +2834,9 @@ static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 // there is no sigaltstack so a stack-overflow SIGSEGV prints nothing, and a handler that faults on an already
 // corrupted stack dies by the kernel's hand - a missing or 3-frame trace means the stack itself was the damage.
 static void saguaro_ring_trace(int) {
-    strata::core::host_ring::dump(stderr, 128);   // write(2) only; the engine keeps running
+    // One raw write(2) per line: no stdio lock, no allocation, whole lines (the line formatting itself is
+    // a snprintf, which no handler can promise is async-signal-safe - see host_ring.hpp). Engine keeps running.
+    strata::core::host_ring::dump(stderr, 128);
 }
 
 static void saguaro_fatal_trace(int sig) {
