@@ -70,10 +70,11 @@ correctness bug was found; the findings below are claim-accuracy and edge-case n
    pre-pretty server would still report. The REPORT's table (:20) documents the id as intended ("as
    before"), so this is only a parity gap against old servers - worth a line in MONITOR.md if that
    matters.
-5. **(Info) Inaccurate commit message**: f2b537df0 says the report was "Force-added ... REPORT-*.md rides
-   in the ignore list with the sibling reports" - no .gitignore rule matches `REPORT-*.md` (only
-   `scratch/`, .gitignore:21; `git check-ignore` says not ignored) and no sibling `REPORT-*.md` is tracked
-   in the tree. Plain `git add` would have worked; no harm done, just a false trail for archaeology.
+5. **(Info) Checked, not a defect**: f2b537df0's "Force-added: REPORT-*.md rides in the ignore list" was
+   verified true - `git check-ignore --no-index` says `REPORT-*.md` and `REVIEW-RESULT.md` are excluded by
+   lines 28/42 of the **common** repo's `.git/info/exclude` (invisible from the worktree's `.git` file and
+   absent from .gitignore; the sibling reports are untracked by design in the other worktrees, this branch
+   simply chooses to track its own). The same force-add applies to this file.
 6. **(Info) Consistent-but-worth-knowing**: `setup_dash.ctxfmt` still says "1024K" on the Context card,
    the quota lines and the reload banner (setup_dash.py:90-91) while the card above them now says "1M" -
    the report's open question 1 owns this, and the plan's "keep everything else as S10 left it" makes it
