@@ -99,7 +99,7 @@ Biggest first.
 13. **Several conversations at once with elastic contexts, reads beside a decode, and checkpoints across chats.**
     Where: `Glm5Model::seq_alloc_arenas` (`src/core/glm_multi.cu`), the elastic budget in `src/program/generate.cpp`,
     `prefill_begin()` in `src/core/glm_prefill.cu`. Switch and default: `--parallel N` sets
-    `SAGUARO_GLM_SEQS` (+ `SAGUARO_GLM_SEQ_CTX`), `SAGUARO_GLM_ELASTIC=1`,
+    `SAGUARO_GLM_SEQS` (+ `SAGUARO_GLM_SEQ_CTX`), `SAGUARO_GLM_ELASTIC` (Saguaro 1.2.5: on by default, `0` off),
     `SAGUARO_GLM_PREFILL_BESIDE=1024`, `SAGUARO_GLM_MULTI_CKPTS=1`; elastic and beside are off under
     `--kv-streaming` (ref/live-stack-notes.md:73-84). Gain: 8 conversations of up to 262K on four T4s, a prompt read
     beside running chats; the A/B numbers are in the upstream-intake ledgers, not measured as one change here.

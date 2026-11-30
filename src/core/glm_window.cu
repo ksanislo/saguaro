@@ -424,6 +424,11 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
     auto& W = F->win;
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
+    // the static pool cache follows the conversation: the tokens up to p0 + t0 + T - 1 write their completed
+    // pools' rows (kPoolCachePositions at the load, doubling on the way up - glm_memory.hpp)
+    if (pool_x_ != nullptr &&
+        !pool_reserve((p0 + t0 + T - 1 + std::max(1, g.idx_kpool)) / std::max(1, g.idx_kpool), err, s))
+        return false;
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd;
     const float prescale = 1.0f / std::sqrt((float) (g.idx_key * g.idx_heads));
@@ -473,7 +478,7 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         d.ig_raw = W.ig_raw + (size_t) t * g.idx_key;
         d.ig_cache = state_ + dsa_ig_[(size_t) il];
         d.ape = Ly.ape;
-        d.pooled = state_ + dsa_pool_[(size_t) il];
+        d.pooled = pool_base() + dsa_pool_[(size_t) il];
         d.idx_key = g.idx_key;
         d.kpool = g.idx_kpool;
         d.ring = ik_ring_;
@@ -522,7 +527,7 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         if (pool_done > 0 && !all)
             // (token = true: SAGUARO_GLM_DSA_SCORE2's kernel for a window's tokens as for the single-token path - the same
             //  bits; without it the switch did nothing in a DFlash decode, where every token is a window token)
-            gf::dsa_score(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key, g.idx_heads,
+            gf::dsa_score(iq, pool_base() + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key, g.idx_heads,
                           pool_done, F->score, s, true);
         const int top_pools = std::min(g.top_pools_max(), pool_done);
         const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);

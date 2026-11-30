@@ -445,7 +445,8 @@ static uint64_t el_layout_impl(const Glm5Geometry& g, bool lat_q8, int mtp_il, i
     return (uint64_t) floats * sizeof(float);
 }
 
-// SAGUARO_GLM_ELASTIC=1 (the fast path, CUDA): a reservation for ctx tokens with its fixed part backed and zeroed
+// SAGUARO_GLM_ELASTIC (the fast path, CUDA; on by default since 1.2.5, =0 off): a reservation for ctx tokens with its
+// fixed part backed and zeroed
 bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed) {
 #if defined(MAYA_USE_HIP)
     (void) ctx;
@@ -725,6 +726,8 @@ void Glm5Model::seq_bind(int s) {
     std::swap(o.dsa_ik, dsa_ik_);
     std::swap(o.dsa_ig, dsa_ig_);
     std::swap(o.dsa_pool, dsa_pool_);
+    std::swap(o.pool, pool_x_);       // (the pooled indexer keys' side arena: it belongs to the sequence, cap and all;
+    std::swap(o.pool_cap, pool_xcap_);   //  null on the elastic state, whose cache rides in its reservation)
     o.kv = kv_;   // (KV streaming: the bound sequence's stream lives in kv_, its SeqCtx holds none)
     SeqCtx& n = seq_[(size_t) s];
     state_ = n.state;
@@ -747,6 +750,11 @@ void Glm5Model::seq_bind(int s) {
     std::swap(n.dsa_ik, dsa_ik_);
     std::swap(n.dsa_ig, dsa_ig_);
     std::swap(n.dsa_pool, dsa_pool_);
+    std::swap(n.pool, pool_x_);
+    std::swap(n.pool_cap, pool_xcap_);
+    pool_xbytes_ = pool_x_ != nullptr ? (uint64_t) dsa_layers().size() * (uint64_t) pool_xcap_ *
+                                            (uint64_t) g_.idx_key * sizeof(float)
+                                      : 0;
     kv_ = n.kv;
     n.kv = nullptr;
     cur_seq_ = s;
@@ -757,11 +765,12 @@ void Glm5Model::seq_bind_all(int s) {
 }
 
 // load_pack's state layout (fast path) for a context of ctx tokens: the residual pair, then the NextN block's DSA
-// caches, then this part's layers - the offsets into c's vectors, the bytes returned
+// caches, then this part's layers - the offsets into c's vectors, the bytes returned.  The pooled indexer keys are
+// not in the state arena: their offsets count into this sequence's side arena (c.pool, c.pool_cap), which starts
+// at kPoolCachePositions' pools and grows with the conversation (glm_memory.hpp, pool_reserve_seq).
 uint64_t Glm5Model::seq_layout(int64_t ctx, SeqCtx& c) const {
     const Glm5Geometry& g = g_;
     const int64_t hc_dim = (int64_t) g.hc * g.n_embd;
-    const int64_t max_pools = ctx / g.idx_kpool;
     int64_t floats = 2 * hc_dim;
     // (KV streaming: the arena holds the VRAM slots of kv_resident_cells positions, as load_pack lays it out)
     const int64_t kv_cells = kv_resident_cells(g.idx_kpool, ctx);
@@ -771,6 +780,8 @@ uint64_t Glm5Model::seq_layout(int64_t ctx, SeqCtx& c) const {
     for (auto* v : {&c.kda_S, &c.kda_conv, &c.dsa_lat, &c.dsa_ik, &c.dsa_ig, &c.dsa_pool})
         v->assign((size_t) g.n_layers + 1, 0);
     c.ik_ring = (int) std::min<int64_t>(ctx, 8192 + 64);
+    c.pool_cap = glmfast::glm_pool_rows_start(ctx / std::max(1, g.idx_kpool), g.idx_kpool);
+    int pool_slot = 0;
     const auto dsa = [&](int il) {
         c.dsa_lat[(size_t) il] = floats;
         floats += lat_floats;
@@ -778,8 +789,7 @@ uint64_t Glm5Model::seq_layout(int64_t ctx, SeqCtx& c) const {
         floats += (int64_t) g.idx_key * c.ik_ring;
         c.dsa_ig[(size_t) il] = floats;
         floats += (int64_t) g.idx_key * c.ik_ring;
-        c.dsa_pool[(size_t) il] = floats;
-        floats += (int64_t) g.idx_key * max_pools;
+        c.dsa_pool[(size_t) il] = (int64_t) pool_slot++ * c.pool_cap * g.idx_key;
     };
     if (mtp_il_ >= 0) dsa(mtp_il_);
     for (int il = l0_; il < l1_; ++il) {
@@ -842,6 +852,21 @@ bool Glm5Model::seq_alloc_arenas(std::string& err) {
         cudaMemset(a, 0, c.bytes);
         c.state = a;
         more += c.bytes;
+        // its own pooled indexer keys (the same side arena the bound sequence swaps it with; grows on use)
+        const std::vector<int> dls = dsa_layers();
+        if (c.pool_cap > 0 && !dls.empty()) {
+            const uint64_t pb = (uint64_t) dls.size() * (uint64_t) c.pool_cap * (uint64_t) g_.idx_key * sizeof(float);
+            if (cudaMalloc(&c.pool, (size_t) pb) != cudaSuccess) {
+                cudaGetLastError();
+                err = "pack: the pooled indexer keys of sequence " + std::to_string(s) + " (" +
+                      std::to_string(pb >> 20) + " MB) do not fit on CUDA" + std::to_string(dev_);
+                return false;
+            }
+            cudaMemset(c.pool, 0, (size_t) pb);
+            for (size_t i = 0; i < dls.size(); ++i)
+                c.dsa_pool[(size_t) dls[i]] = (int64_t) i * c.pool_cap * g_.idx_key;
+            more += pb;
+        }
         // KV streaming: its own host copy and residency maps (a context of the window or less is not streamed)
         const int64_t kv_cells = kv_resident_cells(g_.idx_kpool, ctx);
         if (kv_cells > 0) {
