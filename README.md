@@ -35,19 +35,6 @@ git clone https://github.com/ksanislo/saguaro.git && cd saguaro
 
 Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [setup guide](docs/SETUP.md).
 
-## Speed, measured by us
-
-| Machine | Model · quant | Context | Writing | Reading |
-| :-- | :-- | --: | --: | --: |
-| 4x Tesla T4, 2x Xeon E5-2660 v2 | Qwen3.8-Flash-Next · UD-Q4_K_XL | 1M | **45.4 tok/s** | 953 tok/s |
-| 4x Tesla T4, 2x Xeon E5-2660 v2 | GLM-5.3-Flash · Maya-L IQ3_S | 1M | **17.3 tok/s** | 364 tok/s |
-| 2x Tesla T4 | Inkling 2 Mini · UD-Q4_K_XL | 128K | **72.3 tok/s** | 1456 tok/s |
-| RX 9070 XT 16 GB, 96 GB RAM | Qwen3.8-Flash-Next · UD-Q4_K_XL | 64K | **27.5-40.9 tok/s** | 524 tok/s |
-| Apple M2 Max, 32 GB unified memory | Qwen3.8-Flash-Next · GSQ-RCO IQ3_S | 256K | **10.5 tok/s** | 169 tok/s |
-
-<sub>`./saguaro.sh --bench` style: greedy 256-token answers, an 8K-token prompt. Four chats at once on the 4x T4 with
-Qwen3.8-Flash-Next: 95 tok/s together. Every figure, ours and users': [BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
-
 ## Runs here on
 
 | | 4x Tesla T4 | RX 9070 XT | Tesla P40 | Apple M2 Max 32 GB |
@@ -57,7 +44,7 @@ Qwen3.8-Flash-Next: 95 tok/s together. Every figure, ours and users': [BENCHMARK
 | GLM-5.3-Flash | ✓ | self-tests | | |
 | DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Hy4-Flash | ✓ | | | |
 
-<sub>Our test machines, run before every release. The engines also build for other NVIDIA and AMD cards and Windows -
+<sub>Our test machines, run before every release - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
 
 ---
@@ -65,6 +52,7 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
 <p align="center">
   <a href="docs/USING.md">Using it</a> ·
   <a href="docs/MODELS.md">Models</a> ·
+  <a href="docs/SPEEDS.md">Speeds</a> ·
   <a href="docs/BENCHMARKS.md">Benchmarks</a> ·
   <a href="docs/SETUP.md">Setup</a> ·
   <a href="docs/SETTINGS.md">Settings</a> ·
