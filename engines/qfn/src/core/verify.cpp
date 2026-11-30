@@ -7,7 +7,7 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/pin_budget.hpp"
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
 #include "strata/core/host_graph_launch.hpp"
 #endif
 #include "strata/core/remote_expert_opt.hpp"
@@ -59,7 +59,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
 
@@ -80,7 +80,7 @@
 #include <exception>
 #include <immintrin.h>
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
 namespace strata::metal_engine {
 void window_destroy(void* w);
@@ -172,7 +172,7 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("SAGUARO_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
 // 143-amdk: SAGUARO_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_QFUSE_HC");
         if (v != nullptr) return std::atoi(v) != 0;
@@ -192,7 +192,7 @@ inline bool g_qfuse_hc() {
 inline int g_side_mixer() {
     static const int env = [] { const char* v = std::getenv("SAGUARO_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
     if (env >= 0) return env;
-#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_GPU_METAL)
     return 0;
 #else
     static int per_dev[64];   // 0 unknown, else mode + 1
@@ -228,7 +228,7 @@ bool env_on(const char* name) {
     const char* e = std::getenv(name);
     return e != nullptr && e[0] != 0 && e[0] != '0';
 }
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
 const bool g_coherent = env_on("SAGUARO_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("SAGUARO_DOORBELL_STORE");
 #endif
@@ -267,7 +267,7 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 bool sh_stream_on() {
     static const bool on = [] {
         if (const char* v = std::getenv("SAGUARO_SH_STREAM")) return v[0] != '0';
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         return false;
 #else
         return true;
@@ -287,7 +287,7 @@ bool sh_stream_on() {
 int early_ple_flag_mode() {
     static const int mode = [] {
         if (const char* v = std::getenv("SAGUARO_VERIFY_EARLY_PLE_FLAG")) return std::atoi(v) < 0 ? 0 : std::min(2, std::atoi(v));
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         return 2;
 #else
         return 0;
@@ -302,7 +302,7 @@ int early_ple_flag_mode() {
 // The head's hyper-connection read for the window's tokens in one launch set (CUDA; HIP keeps gr_read per token;
 // SAGUARO_HEAD_MIX_MULTI=0 does too): bitwise the same sums.
 bool head_mix_multi_enabled() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_HEAD_MIX_MULTI");   // HIP: opt-in (=1)
         return v != nullptr && std::atoi(v) != 0;
@@ -323,7 +323,7 @@ bool head_mix_multi_enabled() {
 // off / on (HIP builds; a CUDA build never fuses).
 // the Turing series (SAGUARO_SM75_PERF=1, sm75_series.hpp) defaults of the CUDA build's switches below, read per device
 bool device_is_sm75() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     return false;
 #else
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
@@ -341,7 +341,7 @@ bool device_is_sm75() {
 }
 
 bool fuse_wait_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const int env = [] {
         const char* v = std::getenv("SAGUARO_FUSE_WAIT");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
@@ -366,7 +366,7 @@ bool fuse_wait_on() {
 }
 // 143-amdk's rows version of the folded wait (copy_rows_from_mapped_after): HIP with fuse_wait_on, CUDA SAGUARO_FUSE_WAIT=1
 bool fuse_rows_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     return fuse_wait_on();
 #else
     static const bool on = [] { const char* v = std::getenv("SAGUARO_FUSE_WAIT"); return v != nullptr && std::atoi(v) == 1; }();
@@ -376,7 +376,7 @@ bool fuse_rows_on() {
 
 // 143-amdk: SAGUARO_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
 bool fuse_convab_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] { const char* v = std::getenv("SAGUARO_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
 #else
@@ -386,7 +386,7 @@ bool fuse_convab_on() {
 
 // 143-amdk: SAGUARO_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
 bool fuse_hits_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const int env = [] { const char* v = std::getenv("SAGUARO_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
@@ -403,7 +403,7 @@ bool fuse_hits_on() {
 }
 
 bool one_token_self_commit() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
         return v != nullptr && std::atoi(v) != 0;
@@ -419,7 +419,7 @@ bool one_token_self_commit() {
 }
 
 bool mapped(size_t bytes, void** h, void** d) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     if (g_coherent) {
         if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
                                         (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
@@ -676,7 +676,7 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
 #endif
@@ -789,7 +789,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     if (metal_ == nullptr) metal_ = strata::metal_engine::window_create();
     return strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
                                              err);
@@ -998,7 +998,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             trace_h_ = trace_m_ = nullptr;
             trace_n_ = 0;
         }
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         std::fprintf(stderr, "saguaro verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
                              "HSA_ENABLE_SDMA=%s GPU_MAX_HW_QUEUES=%s\n", g_coherent ? "explicit" : "default",
                      g_doorbell_store ? "stored" : "incremented", std::getenv("HIP_HOST_COHERENT") ? std::getenv("HIP_HOST_COHERENT") : "-",
@@ -1044,7 +1044,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // SAGUARO_PIPED_CONCURRENT=1 / SAGUARO_SLOT_ADMIT=1 (opt-in): a prompt can run on the same GPU while the batch windows
     // run, so the windows' streams get the device's highest priority (HIP: the default priority, as the drafter's)
     auto make_stream = [](cudaStream_t* s) -> cudaError_t {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
         static const bool hi = [] {   // (SAGUARO_PIPED_CONCURRENT_PRIO=0: the default priority)
             auto on = [](const char* k) { const char* v = std::getenv(k); return v != nullptr && std::atoi(v) != 0; };
             const char* p = std::getenv("SAGUARO_PIPED_CONCURRENT_PRIO");
@@ -1061,7 +1061,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
     };
     bool copy_made = false;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     // engine-latency, SAGUARO_COPY_HIP_PRIO=1 (opt-in): the copy stream at high priority, so it gets a hardware queue of
     // its own (ROCm hands queues out per priority).  Sharing one with the window's stream, --pcie-mode dma's copies and
     // their host function queue behind the window's graph, which spins on the flag they raise (a timeout at layer 1).
@@ -1469,7 +1469,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); SAGUARO_QIL=0 / 1
         // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
-#if !defined(STRATA_USE_HIP)
+#if !defined(SAGUARO_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("SAGUARO_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
             if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
@@ -2051,7 +2051,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
         } else if (dec_batch) {
             // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
             // multi-column BF16 projection and one top-k, bitwise the per-token calls (route_window_parity); ~3 ms
@@ -2101,7 +2101,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               (uint32_t) ((l - lb_) * G + grp + 1), cs);
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                        m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
@@ -2314,7 +2314,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
             strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                         nt * N, n, N, (int) HC, cs);
 #else   // builds without the DFlash2 kernels (Metal, SYCL): the research dump's per-row path
@@ -2594,7 +2594,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); SAGUARO_VERIFY_NODES=2 also lists the first nodes in graph order
+#if defined(SAGUARO_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); SAGUARO_VERIFY_NODES=2 also lists the first nodes in graph order
     if (std::getenv("SAGUARO_VERIFY_NODES") != nullptr) {
         size_t nn = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
@@ -2633,7 +2633,7 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "\n%s\n", seq.c_str());
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
     if (std::getenv("SAGUARO_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
         cudaGraphGetNodes(graph, nullptr, &nn);
@@ -2724,7 +2724,7 @@ bool Verifier::capture_commit(std::string& err) {
         // engine-latency (SAGUARO_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
         // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
         // The commit runs between a window and the draft round, which on HIP waits for it.
-#if defined(STRATA_GPU_METAL)   // no batched commit kernels on Metal: the per-layer loop (the Mac engine's gated path)
+#if defined(SAGUARO_GPU_METAL)   // no batched commit kernels on Metal: the per-layer loop (the Mac engine's gated path)
         static const bool commit_batch = false;
 #else
         static const bool commit_batch = [] { const char* e = std::getenv("SAGUARO_COMMIT_BATCH"); return !e || e[0] != '0'; }();
@@ -2989,7 +2989,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) pool;
     (void) user;
     return strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
@@ -3030,7 +3030,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
@@ -3058,7 +3058,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
             const char* value = std::getenv("SAGUARO_VERIFY_ASYNC_LAUNCH");
@@ -3073,7 +3073,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
         (void) launch_o->query();
 #else
         (void) cudaStreamQuery(cs_);
@@ -3142,7 +3142,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             _mm_pause();
             if ((++spins & 1023u) != 0) continue;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
             const int r = check_external([&] { return launch_o ? launch_o->query() : cudaStreamQuery(cs_); }, err);
 #else
             const int r = check_external([&] { return cudaStreamQuery(cs_); }, err);
@@ -3165,7 +3165,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
                 const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
 #else
                 const cudaError_t q = cudaStreamQuery(cs_);
@@ -3180,7 +3180,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             if (now - a > std::chrono::seconds(20)) {
                 // #267: the caller ends the engine; no spin kernel may outlive it
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
 #else
                 trace_ev("TIMEOUT", k, l, (int64_t) cudaStreamQuery(cs_));
@@ -3282,7 +3282,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
@@ -3464,7 +3464,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                                std::string& err) {
     if (next_ != nullptr) return next_->window_logprobs(targets, T, pos0, extra_id, out, err);
     const OnDevice on_device(device_);
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     // the head logits are the Metal window's (window_copy_logits, row by row)
     if (n_vocab_ <= 0 || T <= 0 || targets == nullptr || out == nullptr) {
         err = "window_logprobs: no head logits for this window";
@@ -3534,7 +3534,7 @@ namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("SAGUARO_COMMIT_SYNC") == nullptr; }
 
 bool Verifier::commit(int n_keep, std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
     const OnDevice on_device(device_);
@@ -3593,7 +3593,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
 }
 
 bool Verifier::wait_commit(std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) err;
     return true;
 #endif
@@ -4739,7 +4739,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     return strata::metal_engine::window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage

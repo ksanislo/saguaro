@@ -2,7 +2,7 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
 #include "strata/prefill/warm_policy.hpp"
@@ -72,7 +72,7 @@
 #include <utility>
 #include <vector>
 
-#ifndef STRATA_PREFILL_MMQ
+#ifndef SAGUARO_PREFILL_MMQ
 // A build without the llama.cpp sources (no SAGUARO_NATIVE_EXPERTS): no MMQ, the FP16 expert path everywhere.
 namespace strata::prefill::mmq {
 bool built() { return false; }
@@ -103,7 +103,7 @@ size_t direct_slot_guard() { return 0; }
 void prep_group(const GuardTab&, size_t, void*, void*, size_t, void*) {}
 }  // namespace strata::prefill::mmq
 #endif
-#ifndef STRATA_PREFILL_FUSED
+#ifndef SAGUARO_PREFILL_FUSED
 // #136: the fused int8 experts are CUDA-only (HIP and builds without MMQ keep the MMQ / FP16 paths)
 namespace strata::prefill::fused {
 bool built() { return false; }
@@ -122,7 +122,7 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
 }  // namespace strata::prefill::fused
 #endif
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 // The Metal backend reads a prompt through its decode window (metal/src/engine/window.cpp): init keeps the chunk, run
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {
@@ -322,7 +322,7 @@ inline int ring_budget_slots() {
 }
 inline int ring_slots(size_t T) {
     const char* v = std::getenv("SAGUARO_PREFILL_RING");
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; SAGUARO_HIP_WMMA=1 or auto elsewhere / forced, on a card that
     // has it) a 96-slot ring: measured with it, 9070 XT 4K prompts 718 -> 1,211 tok/s (16K 1,949 -> 2,032), R9700 4K 2,426 -> 2,483 (16K the same)
     static const bool wmma = strata::kernels::qsa_prompt_attn_matrix_cores_requested();
@@ -1469,7 +1469,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
 void warm_gemm_libraries(int device) {
     static const bool off = [] { const char* e = std::getenv("SAGUARO_PREFILL_WARM"); return e != nullptr && e[0] == '0'; }();
     if (off) return;
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     // #3204: not when the process sees cards of more than one architecture (gfx1151 + gfx1201: prompts -25%); see
     // warm_policy.hpp.  SAGUARO_PREFILL_WARM=1 asks for it anyway.
     static const bool arch_ok = [] {
@@ -1534,7 +1534,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, bool borrow_spill) {
     Impl& m = *impl_;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
     (void) borrow_bytes;
     m.T = chunk > 0 ? chunk : 1;
@@ -2015,7 +2015,7 @@ core::SessionState& Prefill::session() const { return *impl_->ss; }
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) m; (void) mtp; (void) R_rows; (void) next_tokens; (void) n; (void) cell0; (void) err;
     if (why) *why = "the Metal window feeds the draft layer itself";
     return false;
@@ -2775,7 +2775,7 @@ std::string Prefill::enable_peer_handoff() {
 }
 void Prefill::set_share_default_max(int64_t tokens) { g_share_default_max = std::max<int64_t>(kStreamAllMinDefault, tokens); }
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
         g_share_default = true;
         std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks below %lld tokens (the idle CPU "
@@ -3161,7 +3161,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     };
     if (hand_in_ == nullptr) stopped_at_ = -1;
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
     std::vector<int> tap_slot;
     if (!tap_layers_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
         if (tap_dev_ == nullptr &&
@@ -3194,7 +3194,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (std::getenv("SAGUARO_TRACE")) { std::fprintf(stderr, "saguaro trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
         const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
@@ -3940,7 +3940,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // - no kernel writes host memory over PCIe.  The bytes every reader sees are the same (the staged
                         // first block is complete; past the chunk's last cell nothing is read until a later append writes
                         // it).  CUDA: never.
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
                         static const bool kv_host_dma = [] { const char* e = std::getenv("SAGUARO_KV_HOST_DMA"); return e && e[0] == '1'; }();
 #else
                         constexpr bool kv_host_dma = false;
@@ -4147,7 +4147,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // ~100 queries a batch in the same scratch; any refusal or launch failure runs the loop below
                         if (old_attn || !strata::kernels::qsa_prompt_attn_batch(q, pools, sel_ids, steps_dev, m.cap, s,
                                                                                 attn, T, m.cs))
-#if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
+#if !defined(SAGUARO_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                             if (!(strata::kernels::pattn_mode() != 0 &&
                                   strata::kernels::qsa_pattn_batch(q, pools, sel_ids, steps_dev, m.cap, s, m.attn_scratch,
                                                                    (uint64_t) m.attn_batch *
@@ -5538,7 +5538,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_layers_.size() * N, N,
                                                    (int) HC, (int) tap_rows, m.cs);
@@ -5717,7 +5717,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fclose(f);
             }
         }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (tap_rows > 0 && on_taps) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
             if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
@@ -6226,7 +6226,7 @@ void Prefill::drain_jobs() {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
         const bool ok = strata::metal_engine::prompt_run(tokens, n, pos0, embd_rows, on_chunk, err);

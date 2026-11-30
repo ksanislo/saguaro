@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
                     long long nz = 0;
                     const int r = hx.run(cap, n_q, scr_q, widths, rng, on_pascal, nz);
                     if (r < 0) {
-                        std::puts("SKIP: this build has no sm_6x kernels (CUDA with STRATA_EXPERIMENTAL_SM60)");
+                        std::puts("SKIP: this build has no sm_6x kernels (CUDA with SAGUARO_PRE75_BUILD)");
                         return 77;
                     }
                     nonzero_total += nz;

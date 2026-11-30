@@ -56,8 +56,8 @@ Context::Context() : impl_(new Impl) {
     }
     impl_->q = [impl_->dev newCommandQueue];
     // env, then <exe dir>/metal/ (a component package), then the compiled-in source-tree path
-    ggml_common_path = strata_metal::resource("SAGUARO_GGML_COMMON", "ggml-common.h", STRATA_GGML_COMMON_DEFAULT);
-    kernel_dir = strata_metal::resource("SAGUARO_METAL_KERNELS", "kernels", STRATA_METAL_KERNELS_DEFAULT);
+    ggml_common_path = strata_metal::resource("SAGUARO_GGML_COMMON", "ggml-common.h", SAGUARO_GGML_COMMON_DEFAULT);
+    kernel_dir = strata_metal::resource("SAGUARO_METAL_KERNELS", "kernels", SAGUARO_METAL_KERNELS_DEFAULT);
 }
 
 Context::~Context() { delete impl_; }

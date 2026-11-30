@@ -54,7 +54,7 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
     // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
@@ -764,13 +764,13 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+#ifdef SAGUARO_Q6K_EXPERTS   // opt-in build (-DSAGUARO_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
 #else
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
 #endif
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SAGUARO_Q6K_EXPERTS
 #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146)
 #else
 #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146)
@@ -780,7 +780,7 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;    
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     return strata_warp_sum_xor(v);   // RDNA: the same pairs in registers, not ds_bpermute (same bits; lane_xor.hpp)
 #else
 #pragma unroll
@@ -3244,7 +3244,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
-#ifdef STRATA_Q6K_EXPERTS
+#ifdef SAGUARO_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146;
 #else
            t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146;
@@ -4434,9 +4434,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 // 0x7777 masks).  An item's int32 sum is the sum of the same int8 x int8 products, so every output is bit for bit
 // native_down_multi_kernel's (memcmp equal on all 48 layers of the Swift 1.5 IQ3_S pack, all 512 experts, 1-6
 // entries a group and T = 1..4 plans; native_expert_bench checks it against mode 0 and mode 8 by output hash).
-#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
-    !defined(STRATA_GPU_METAL)
-#define STRATA_DOWN_WS_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only
+#if defined(SAGUARO_PRE75_BUILD) && !defined(__HIPCC__) && !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906) && \
+    !defined(SAGUARO_GPU_METAL)
+#define STRATA_DOWN_WS_BUILT 1   // the CUDA build with SAGUARO_PRE75_BUILD only
 #else
 #define STRATA_DOWN_WS_BUILT 0
 #endif
@@ -4928,7 +4928,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 #else
 #define STRATA_EXP_LAYOUTS 0
 #endif
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
 constexpr int kExpModeDefault = 7;
 constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
 constexpr bool kExpLds16 = false; // IQ2_XXS gate/up: R2 as measured on gfx906
@@ -5515,7 +5515,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 // IQ packs' gate/up: native_expert_bench on the IQ3_S pack's real rows, 45 groups of one entry (a 8-token verify window's call),
 // gate/up -25% (IQ2_S), -8% (IQ3_XXS), -6% (IQ3_S), bitwise equal to mode 0.  SAGUARO_GFX1151_EXP8=0 keeps the old layout.
 bool gfx1151_exp8(int dev) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SAGUARO_HIP_GFX906)
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
@@ -5536,7 +5536,7 @@ int exp_mode() {
     static const int m = [] { const char* v = std::getenv("SAGUARO_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
     if (m >= 0) return m;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     return kExpModeDefault;
 #else
     // Volta (sm_70): mode 8, the grid and the group's activations in shared memory with SwiGLU + q8_1 fused
@@ -5708,7 +5708,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     static const bool v2k = [] {
         const char* v = std::getenv("SAGUARO_EXPERT_V2K");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(SAGUARO_HIP_GFX906)
         int dev = 0;
         cudaDeviceProp p;
         const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
@@ -5751,7 +5751,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                          gu_dots(L.gu_type, L.n_embd) == 80) ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     const int em0 = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
@@ -5838,7 +5838,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
     // kernel (bitwise the same) with SAGUARO_HIP_SWIGLU_FUSED=1
     static const bool sw_fused = env_on("SAGUARO_HIP_SWIGLU_FUSED");

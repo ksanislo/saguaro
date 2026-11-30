@@ -20,7 +20,7 @@
 // The launch geometry (J, tiles, the stream-k grid and k split, the fixup) is computed from the same mmq_args as
 // upstream's, so every output tile is summed in the same order: the results are bitwise the same as gathering the
 // experts `stride_channel_x` apart (tests/cuda/prefill_mmq_tab_test.cu checks it per type and J).
-// CMake turns STRATA_MMQ_TAB off unless the SHA-256 of mmq.cuh's mirrored region (mul_mat_q_process_tile through
+// CMake turns SAGUARO_MMQ_TAB off unless the SHA-256 of mmq.cuh's mirrored region (mul_mat_q_process_tile through
 // mul_mat_q_case, which includes struct mmq_args) is one this copy was verified against; when the llama.cpp pin
 // moves, re-sync this file, re-run the test and record the new hash in CMakeLists.txt (_strata_mmq_tab_known).
 //

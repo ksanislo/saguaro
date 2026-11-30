@@ -6,7 +6,7 @@
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
-#if defined(STRATA_MMQ_TAB) && !defined(__HIPCC__)
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
 #include "moe_mmq_tab.hpp"   // declarations only: the tab kernels live in the per-type mmq-tab-*.cu TUs
 #endif
 
@@ -28,17 +28,17 @@ inline const char* type_label(int t) {
     return t == 144 ? "tq2_t" : t == 145 ? "tqk6" : t == 146 ? "tqk7" : ggml_type_name((ggml_type) t);
 }
 }  // namespace
-#if defined(STRATA_KQ_DSO)
+#if defined(SAGUARO_KQ_DSO)
 namespace kq {
 int abi_args_size() { return (int) sizeof(mmq_args); }
 }  // namespace kq
 #endif
 namespace {
-#if defined(STRATA_MMQ_KQUANTS)
+#if defined(SAGUARO_MMQ_KQUANTS)
 // MODEL-UPDATE Phase 1: the K-quant products through MMQ are opt-in at run time (SAGUARO_MMQ_KQ=1); on CUDA their
 // kernels are the strata_kq library (mmq_kq_loader.cpp), opened only then
 bool kq_ok() {
-#if defined(STRATA_KQ_DSO)
+#if defined(SAGUARO_KQ_DSO)
     return kq::available();
 #else
     static const bool on = [] {
@@ -295,10 +295,10 @@ __global__ void set_bounds_kernel(int32_t* d, int32_t rows) {
 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
-#if defined(STRATA_MMQ_TAB) && !defined(__HIPCC__)
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
 // SAGUARO_MMQ_DIRECT: a group's guards (y < g.n, byte stores) and its two zero tails (y == g.n: gate/up, y == g.n + 1:
 // down; uint4 stores when `tail16`, which the host checked: both pointers and the size 16-byte aligned).  Only in a
-// STRATA_MMQ_TAB build: the engine loads every kernel at start (EAGER), so a build without it keeps today's image.
+// SAGUARO_MMQ_TAB build: the engine loads every kernel at start (EAGER), so a build without it keeps today's image.
 __global__ void prep_group_kernel(GuardTab g, int64_t guard, uint8_t* tail_gu, uint8_t* tail_d, int64_t tail, bool tail16) {
     const int y = (int) blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -315,44 +315,44 @@ __global__ void prep_group_kernel(GuardTab g, int64_t guard, uint8_t* tail_gu, u
     }
 }
 
-// the pointer-table MMQ per type: the engine's own instances (CMake's STRATA_MMQ_TAB_TYPES, by default the native
-// packs' nine, all checked bit for bit by prefill_mmq_tab_test), then strata_kq_tab's (STRATA_MMQ_TAB_KQ_TYPES: the
+// the pointer-table MMQ per type: the engine's own instances (CMake's SAGUARO_MMQ_TAB_TYPES, by default the native
+// packs' nine, all checked bit for bit by prefill_mmq_tab_test), then strata_kq_tab's (SAGUARO_MMQ_TAB_KQ_TYPES: the
 // K-quant experts, next to strata_kq's gathered ones).  false: no instance - that type keeps the gather
 bool run_tab(ggml_backend_cuda_context* ctx, const mmq_args* a, const mmq_x_tab* tab, cudaStream_t s) {
     const ggml_type t = a ? a->type_x : GGML_TYPE_COUNT;
 #define STRATA_TAB_CASE(T) case T: return ctx == nullptr || mul_mat_q_tab_case<T>(*ctx, *a, *tab, s)
     switch (t) {
-#if defined(STRATA_MMQ_TAB_HAS_Q2_0)
+#if defined(SAGUARO_MMQ_TAB_HAS_Q2_0)
         STRATA_TAB_CASE(GGML_TYPE_Q2_0);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ2_XXS)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ2_XXS)
         STRATA_TAB_CASE(GGML_TYPE_IQ2_XXS);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ2_XS)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ2_XS)
         STRATA_TAB_CASE(GGML_TYPE_IQ2_XS);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ2_S)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ2_S)
         STRATA_TAB_CASE(GGML_TYPE_IQ2_S);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ3_XXS)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ3_XXS)
         STRATA_TAB_CASE(GGML_TYPE_IQ3_XXS);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ3_S)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ3_S)
         STRATA_TAB_CASE(GGML_TYPE_IQ3_S);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ4_NL)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ4_NL)
         STRATA_TAB_CASE(GGML_TYPE_IQ4_NL);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_IQ4_XS)
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ4_XS)
         STRATA_TAB_CASE(GGML_TYPE_IQ4_XS);
 #endif
-#if defined(STRATA_MMQ_TAB_HAS_Q8_0)
+#if defined(SAGUARO_MMQ_TAB_HAS_Q8_0)
         STRATA_TAB_CASE(GGML_TYPE_Q8_0);
 #endif
         default: break;
     }
 #undef STRATA_TAB_CASE
-#if defined(STRATA_KQ_DSO)
+#if defined(SAGUARO_KQ_DSO)
     if (ctx == nullptr) return kq::tab_has((int) t);
     const int e = kq::tab_run((int) t, a, (const void* const*) tab->p, s);
     if (e > 0) {   // a cudaError_t (ABI 2: not covered is -2, no instance -1)
@@ -372,7 +372,7 @@ bool tab_has_type(int t) {
 }
 #else
 bool run_tab(ggml_backend_cuda_context*, const mmq_args*, const void*, cudaStream_t) {
-    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (STRATA_MMQ_TAB)\n");
+    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (SAGUARO_MMQ_TAB)\n");
     std::exit(1);
 }
 bool tab_has_type(int) { return false; }
@@ -405,17 +405,17 @@ Nvfp4Mode nvfp4_mode() {
 bool supported(int t) {
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
-#ifdef STRATA_ORCA_Q4KS_MMQ
-        case GGML_TYPE_Q5_0:   // #296 (Q4_K and Q5_1: STRATA_MMQ_KQUANTS)
+#ifdef SAGUARO_ORCA_Q4KS_MMQ
+        case GGML_TYPE_Q5_0:   // #296 (Q4_K and Q5_1: SAGUARO_MMQ_KQUANTS)
 #endif
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q8_0:   // the draft layer's dense matrices (E-9)
-#ifdef STRATA_MMQ_TQ
+#ifdef SAGUARO_MMQ_TQ
         case GGML_TYPE_TQ2_T: case GGML_TYPE_TQK6: case GGML_TYPE_TQK7:   // APR experts (agention fork's MMQ)
 #endif
             return true;
-#ifdef STRATA_MMQ_KQUANTS
+#ifdef SAGUARO_MMQ_KQUANTS
         // Unsloth's UD-Q4/Q5/Q6_K_XL experts; on HIP also the dense GGUF projections (SAGUARO_DENSE_MMQ)
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q5_1: case GGML_TYPE_Q6_K:
             return kq_ok();
@@ -568,7 +568,7 @@ void Context::run(const Product& p, void* stream) {
             std::fprintf(stderr, "prefill mmq: a pointer table holds at most %d experts (got %d)\n", kGatherGroupMax, p.n);
             std::exit(1);
         }
-#if defined(STRATA_MMQ_TAB) && !defined(__HIPCC__)
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
         mmq_x_tab tab{};
         for (int z = 0; z < p.n; ++z) tab.p[z] = (const char*) p.tab->p[z];
         if (!run_tab(&ctx, &a, &tab, s)) {
@@ -583,7 +583,7 @@ void Context::run(const Product& p, void* stream) {
         return;
     }
     switch (t) {
-#ifdef STRATA_ORCA_Q4KS_MMQ
+#ifdef SAGUARO_ORCA_Q4KS_MMQ
         case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;
 #endif
         case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, a, s); break;
@@ -595,12 +595,12 @@ void Context::run(const Product& p, void* stream) {
         case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
         case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
         case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
-#ifdef STRATA_MMQ_TQ
+#ifdef SAGUARO_MMQ_TQ
         case GGML_TYPE_TQ2_T: mul_mat_q_case<GGML_TYPE_TQ2_T>(ctx, a, s); break;
         case GGML_TYPE_TQK6: mul_mat_q_case<GGML_TYPE_TQK6>(ctx, a, s); break;
         case GGML_TYPE_TQK7: mul_mat_q_case<GGML_TYPE_TQK7>(ctx, a, s); break;
 #endif
-#if defined(STRATA_MMQ_KQUANTS) && defined(STRATA_KQ_DSO)
+#if defined(SAGUARO_MMQ_KQUANTS) && defined(SAGUARO_KQ_DSO)
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_1: {
             const int e = kq::run((int) t, &a, s);
             if (e != 0) {
@@ -609,7 +609,7 @@ void Context::run(const Product& p, void* stream) {
             }
             break;
         }
-#elif defined(STRATA_MMQ_KQUANTS)
+#elif defined(SAGUARO_MMQ_KQUANTS)
         case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K>(ctx, a, s); break;
         case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
         case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
@@ -630,7 +630,7 @@ void Context::run(const Product& p, void* stream) {
 
 // ---- SAGUARO_MMQ_DIRECT ----
 bool tab_built() {
-#if defined(STRATA_MMQ_TAB) && !defined(__HIPCC__)
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
     return true;
 #else
     return false;
@@ -701,7 +701,7 @@ int direct_mode() {
         if (m != 1 && m != 2) return 0;
         if (!tab_built()) {
             std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "
-                                 "(CUDA with STRATA_MMQ_TAB only)\n", m);
+                                 "(CUDA with SAGUARO_MMQ_TAB only)\n", m);
             return 0;
         }
         return m;
@@ -712,10 +712,10 @@ int direct_mode() {
 size_t direct_slot_guard() { return direct_mode() != 0 ? kSlotGuard : 0; }
 
 void prep_group(const GuardTab& g, size_t guard_bytes, void* tail_gu, void* tail_d, size_t tail_bytes, void* stream) {
-#if !defined(STRATA_MMQ_TAB) || defined(__HIPCC__)
+#if !defined(SAGUARO_MMQ_TAB) || defined(__HIPCC__)
     // never reached: only a direct group calls it, and direct_mode() is 0 without the pointer-table MMQ
     (void) g; (void) guard_bytes; (void) tail_gu; (void) tail_d; (void) tail_bytes; (void) stream;
-    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (STRATA_MMQ_TAB)\n");
+    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (SAGUARO_MMQ_TAB)\n");
     std::exit(1);
 #else
     const int n = g.n > 0 ? std::min(g.n, kGatherGroupMax) : 0;

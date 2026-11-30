@@ -520,7 +520,8 @@ class PascalBuild(unittest.TestCase):
     g++ that toolkit accepts: NVIDIA's supported-matrix stops CUDA 12.0 - 12.3 at gcc 12, so on a PC whose default
     g++ is newer the setup tries g++-12 first (the P40's hand-made build used gcc-12 / g++-12 for C, C++ and CUDA's
     host code alike) and names the package to install when none fits. compile_engine for QFN_TARGET then writes the
-    cmake line; the top CMakeLists turns an all-below-sm_75 arch list into engines/qfn's -DSTRATA_EXPERIMENTAL_SM60=ON."""
+    cmake line; the top CMakeLists names the archs for engines/qfn, which since 1.2.5 builds an all-below-sm_75 arch
+    list with no flag of its own (its STRATA_EXPERIMENTAL_SM60 gate is gone)."""
 
     def test_the_cuda_gcc_matrix(self):
         self.assertEqual(maya.cuda_gcc_max((12, 0)), 12)
@@ -641,11 +642,14 @@ class PascalBuild(unittest.TestCase):
         self.assertNotIn("-DCUDAToolkit_ROOT=/usr", conf)      # (the distribution's nvcc: CMake's own search)
         self.assertEqual(build_cmd[build_cmd.index("--target") + 1], maya.QFN_TARGET)
         self.assertEqual(meta["host_compiler"], "g++-12")
-        # engines/qfn's Pascal switch rides with it: the top CMakeLists gives the external project
-        # STRATA_EXPERIMENTAL_SM60=ON when every arch is below sm_75 (and only then)
+        # 1.2.5: the Pascal / Volta build needs no flag - the top CMakeLists just names the archs (its all-below-
+        # sm_75 branch passes them and this build's compilers), and engines/qfn follows the arch list itself
         top = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("if(_qfn_old AND NOT _qfn_new)", top)
-        self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", top)
+        self.assertNotIn("STRATA_EXPERIMENTAL_SM60", top)
+        qfn = (ROOT / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertNotIn("EXPERIMENTAL_SM60", qfn)
+        self.assertIn("SAGUARO_PRE75_BUILD", qfn)
 
 
 class Offered(unittest.TestCase):

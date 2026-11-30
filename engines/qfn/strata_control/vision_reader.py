@@ -15,7 +15,7 @@ on the GPU), and the CPU reader takes ~50 s for a 260-token picture where the GP
 ARM).  So a Mac reads on the GPU unless the person asks for the CPU.
 
 An Intel Arc engine folder (engine-sycl/) carries the CPU reader; `vision-qfn-sycl` (llama.cpp's SYCL backend, tools/vision with
-STRATA_VISION_SYCL, built by `setup --backend sycl --vision gpu` on a PC that has the oneAPI compiler) is the GPU reader there.
+SAGUARO_VISION_SYCL, built by `setup --backend sycl --vision gpu` on a PC that has the oneAPI compiler) is the GPU reader there.
 
 `choose` is the whole decision; setup.py calls it, and tools/test_vision_reader.py checks every branch.
 """

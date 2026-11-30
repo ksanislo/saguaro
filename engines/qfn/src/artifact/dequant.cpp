@@ -2,7 +2,7 @@
 // The dequantizers themselves are header-only in include/strata/artifact/dequant.hpp.
 #include "strata/artifact/dequant.hpp"
 
-#ifdef STRATA_DEQUANT_SELFTEST
+#ifdef SAGUARO_DEQUANT_SELFTEST
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: dequant <file.gguf>\n");

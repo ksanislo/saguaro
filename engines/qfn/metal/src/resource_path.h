@@ -1,7 +1,7 @@
 // Where the Metal engine finds the files it reads at run time: the .metal kernel sources it compiles when it starts,
 // ggml-common.h, and the default expert-profile / draft-vocabulary tables.
 //
-// A build used from its own source tree finds them through the paths compiled in (STRATA_*_DEFAULT). A component package
+// A build used from its own source tree finds them through the paths compiled in (SAGUARO_*_DEFAULT). A component package
 // (strata_control/engine_component.py) is moved away from the tree that built it, so the engine also looks beside its
 // own executable first:
 //
