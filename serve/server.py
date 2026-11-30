@@ -8755,7 +8755,7 @@ def make_handler(svc: Service):
                         return
                     if out is None:
                         self._json(404, {"error": {"type": "invalid_request_error",
-                                                   "message": f"no conversation {cid} in the cache anymore"}})
+                                                   "message": f"no conversation {cid} in the cache"}})
                         return
                     self._json(200, out)
                     return
