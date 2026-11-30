@@ -7260,9 +7260,10 @@ class Service:
                     if NONFINITE in str(e) and n > 0:
                         # an answer already under way: it ends here (what was sent stands), and the engine has
                         # dropped the conversation's state, so the next turn reads it from token 0
-                        finish = "length"
-                        print(f"[saguaro] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
-                              "there", flush=True)
+                        finish = "error"                  # (#827: not "length" - the raise says an error ended it,
+                        #                                  and the finally's history row and /metrics follow this)
+                        print(f"[saguaro] the engine's numbers went non-finite after {n} tokens ({e}): the answer was "
+                              "cut there (not the token limit)", flush=True)
                         yield from flush()
                         if held:
                             was = parser.state
