@@ -865,8 +865,9 @@ class EngineDied(RuntimeError):
 class EngineFault(EngineDied):
     """The engine ended an answer itself because of an error - a GPU's fault, a failed decode step, numbers gone
     non-finite - with nothing asking it to stop (#827: the server called that "length", as if max_tokens had been
-    reached).  It reports an error, never a finish reason; restarts: the engine ends after it (its END line), so
-    the next request starts a fresh one."""
+    reached).  Nothing catches it by name: it is caught as an EngineDied, so the request ends as an error with no
+    finish reason, and the engine ends after it (its END line) - the next request starts a fresh one.
+    engine_fault and restarts mark the kind for a reader that wants it; nothing here reads them."""
     engine_fault = True                                  # (tells it from other failures)
 
     def __init__(self, message: str, restarts: bool = False):
