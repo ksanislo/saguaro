@@ -327,7 +327,7 @@ class Settings(unittest.TestCase):
         mm = out["models"][1]
         self.assertEqual((mm["running"], mm["quant"], mm["family"], mm["size"]), (True, "Maya-M", "glm", 1000))
         self.assertEqual(out["models"][0]["quant"], "UD-Q8_K_XL")
-        # each model's context choices are its setup's: DeepSeek's reach 1M, GLM's 128K (its own size is offered too)
+        # each model's context choices are its setup's: DeepSeek's and GLM's reach 1M (its own size is offered too)
         self.assertEqual((out["models"][0]["contexts"], mm["contexts"]), (M.DS4_CONTEXTS, M.CONTEXTS))
         self.assertEqual([x["index"] for x in out["gpus"]], [0, 1])               # (GPU 1: named by a config only)
 
