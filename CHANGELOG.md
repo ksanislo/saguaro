@@ -151,6 +151,10 @@ the one item marked as such.
   of the 256K ceiling").
 - An offload-path start preloads its VRAM expert tier at the load, so the first requests no longer fetch every
   cold expert from the host.
+- **"minimal" effort thinks a little (0.1), not not at all:** Inkling 2's own template has a `minimal` level of its
+  own (thinking effort `0.1`); the server read every word without a number as thinking off, so `reasoning_effort:
+  "minimal"` rendered as `none` (0.0) and the model answered without thinking. `minimal` now reaches its template as
+  its own 0.1. *(changes answers: a request set to `minimal` now thinks before it answers.)*
 
 **Server, Monitor and tools**
 - **The server answers only the networks you allow:** the new `"allow"` setting (config key, `--allow`,
