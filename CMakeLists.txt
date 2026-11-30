@@ -971,7 +971,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         add_test(NAME mm3_kv_host_growth_test COMMAND mm3_kv_host_growth_test)
         # a parked conversation's staging RAM and its worker (mm3_park.hpp): the pool is opened once and its blocks
         # reused, nothing is leased past its cap, and a block a copy may still write is never given back while that
-        # copy is pending (the host-memory rule); the worker's waits name one park, not the queue behind it
+        # copy is pending (the host-memory rule); the worker's waits name one park, not the queue behind it.  Plus the
+        # .meta staged behind a park's state image (mm3_meta.hpp): its bytes and the offset its tokens are read from
         add_executable(mm3_park_test tests/mm3_park_test.cpp)
         target_include_directories(mm3_park_test PRIVATE src/mm3)
         target_link_libraries(mm3_park_test PRIVATE Threads::Threads)

@@ -3,12 +3,18 @@
 // the serve loop decodes the others.  The copies are faked here, so the rules the park path leans on are checked
 // without a model: a block is reused rather than reallocated, the cap is the cap, and a block a copy may still
 // write is never freed - so never handed to the next park - until that copy says it landed (P125z's rule).
+// The .meta staged behind a park's state image (src/mm3/mm3_meta.hpp) is pinned here too: its bytes, and where its
+// tokens begin inside them, which is how a still-parking conversation is asked which tokens it holds (mm3_main.cpp's
+// Park::toks) - the review's H1 was that offset 8 bytes too far into the token array.
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "mm3_meta.hpp"
 #include "mm3_park.hpp"
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -202,11 +208,58 @@ int worker_rules() {
     return 0;
 }
 
+/// the .meta staged behind a park's state image (mm3_meta.hpp, the same bytes the inline save writes): the folder's
+/// layout, and the offset a still-parking conversation's tokens are read from - mm3_main.cpp's Park::toks is
+/// `block + img + toks_off`, so an offset 8 bytes too far skips the conversation's first two tokens and reads its
+/// trailing magic as the last two (the review's H1), and every later comparison of that park's tokens is wrong.
+int meta_rules() {
+    const std::string id = "minimax-m3 ident pack=";
+    const mm3::MetaFmt fmt(id);
+    std::vector<int> toks;
+    for (int i = 0; i < 5000; ++i) toks.push_back(1000 + i);
+    const size_t n = toks.size();
+
+    // the size, and the bytes as the folder has always held them: magic, il, ident, nt, the tokens, magic
+    CHECK(fmt.bytes(n) == 32 + id.size() + n * 4);
+    const size_t img = 4096;   // (a park's state image comes first in its pooled block)
+    std::vector<uint8_t> block(img + fmt.bytes(n), 0);
+    fmt.image(block.data() + img, toks);
+    const uint8_t* m = block.data() + img;
+    uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
+    std::memcpy(&m0, m, 8);
+    std::memcpy(&il, m + 8, 8);
+    std::memcpy(&nt, m + 16 + id.size(), 8);
+    std::memcpy(&m1, m + fmt.bytes(n) - 8, 8);
+    CHECK(m0 == mm3::MetaFmt::kMagic && m1 == mm3::MetaFmt::kMagic);
+    CHECK(il == id.size() && nt == n);
+    CHECK(std::memcmp(m + 16, id.data(), id.size()) == 0);
+
+    // the tokens begin after magic + il + ident + nt - 8 + 8 + ident + 8 = 24 bytes in, not 32 - and the whole run of
+    // them is the conversation's, first token to last, with nothing of the trailing magic read as a token
+    CHECK(fmt.toks_off() == 24 + id.size());
+    const int* t = (const int*) (block.data() + img + fmt.toks_off());
+    CHECK(t[0] == toks[0] && t[n - 1] == toks[n - 1]);
+    for (size_t i = 0; i < n; ++i) CHECK(t[i] == toks[i]);
+
+    // the same bytes read back are the same tokens, which is what opening the folder does with every .meta at start
+    std::istringstream in(std::string((const char*) m, fmt.bytes(n)), std::ios::binary);
+    std::vector<int> back;
+    CHECK(fmt.read(in, back));
+    CHECK(back == toks);
+    // another model's identity, or a file cut short: refused, and its tokens are never taken for this model's
+    std::istringstream other(std::string((const char*) m, fmt.bytes(n)), std::ios::binary);
+    CHECK(!mm3::MetaFmt("some other model's identity").read(other, back));
+    std::istringstream cut(std::string((const char*) m, fmt.bytes(n) - 4), std::ios::binary);
+    CHECK(!fmt.read(cut, back));
+    return 0;
+}
+
 }  // namespace
 
 int main() {
     if (pool_rules() != 0) return 1;
     if (worker_rules() != 0) return 1;
+    if (meta_rules() != 0) return 1;
     std::printf("mm3_park_test: ok\n");
     return 0;
 }

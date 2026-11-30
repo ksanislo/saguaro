@@ -56,6 +56,7 @@
 #include "mm3_env.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_lane_plan.hpp"
+#include "mm3_meta.hpp"
 #include "mm3_model.hpp"
 #include "mm3_os.hpp"
 #include "mm3_pack.hpp"
@@ -403,7 +404,7 @@ struct SlotStore {
         uint64_t bytes = 0;
     };
     std::filesystem::path dir;
-    std::string ident;
+    mm3::MetaFmt fmt;   // (the .meta's bytes for this model's identity, and where its tokens are: mm3_meta.hpp)
     std::vector<Slot> slots;
     size_t min_tokens = 1024;
     uint64_t cap = 64ull << 30;
@@ -434,7 +435,6 @@ struct SlotStore {
     std::map<long long, std::unique_ptr<Park>> parks;   // (parking and finished-until-reaped, by key)
     long long park_next = 1;
     bool park_on = false;
-    static constexpr uint64_t kMagic = 0x3154415453334d4dull;   // "MM3STAT1"
     static uint64_t fnv(const std::vector<int>& t) {
         uint64_t h = 1469598103934665603ull;
         for (int x : t) {
@@ -448,22 +448,9 @@ struct SlotStore {
         std::printf("NOTE sessions: %s\n", m.c_str());
         std::fflush(stdout);
     }
-    bool meta_read(const std::string& path, std::vector<int>& toks) const {
-        std::ifstream f(path, std::ios::binary);
-        uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMagic || !f.read((char*) &il, 8) || il != ident.size()) return false;
-        std::string id(il, '\0');
-        if (!f.read(id.data(), (std::streamsize) il) || id != ident || !f.read((char*) &nt, 8) || nt == 0 ||
-            nt > (64ull << 20))
-            return false;
-        toks.resize(nt);
-        if (!f.read((char*) toks.data(), (std::streamsize) (nt * 4)) || !f.read((char*) &m1, 8) || m1 != kMagic)
-            return false;
-        return true;
-    }
     void open(const std::string& d, const std::string& id) {
         namespace fs = std::filesystem;
-        ident = id;
+        fmt = mm3::MetaFmt(id);
         dir = d;
         if (const char* v = ::mm3::env("MM3_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
         if (const char* v = ::mm3::env("MM3_SLOT_GB")) cap = (uint64_t) (std::atof(v) * 1073741824.0);
@@ -487,7 +474,7 @@ struct SlotStore {
             sl.bin = pth;
             const auto age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
                                                            fs::last_write_time(de.path(), ec)).count() / 86400.0;
-            if (!meta_read(meta, sl.toks) || age > days) {
+            if (!fmt.read(meta, sl.toks) || age > days) {
                 fs::remove(de.path(), ec);
                 fs::remove(meta, ec);
                 continue;
@@ -540,22 +527,8 @@ struct SlotStore {
                                        "(SAGUARO_MM3_PARK_MB)", (double) mb / 1024.0);
         note(msg);
     }
-    size_t meta_bytes(size_t n) const { return 32 + ident.size() + n * 4; }
-    /// the .meta's bytes, exactly what the inline path writes, staged with the state's image so the worker needs
-    /// nothing of the serve loop's memory but its own block
-    void meta_image(uint8_t* at, const std::vector<int>& state) const {
-        const uint64_t il = ident.size(), nt = state.size();
-        std::memcpy(at, &kMagic, 8);
-        std::memcpy(at + 8, &il, 8);
-        at += 16;
-        std::memcpy(at, ident.data(), ident.size());
-        at += ident.size();
-        std::memcpy(at, &nt, 8);
-        at += 8;
-        std::memcpy(at, state.data(), state.size() * 4);
-        at += state.size() * 4;
-        std::memcpy(at, &kMagic, 8);
-    }
+    // (the .meta's bytes - the size, the image staged behind a park's state, and the reader that opens the folder -
+    //  are mm3::MetaFmt in mm3_meta.hpp: one definition of the layout, and of where its tokens begin)
     /// the parks that finished: their conversations are saved ones now and their blocks go back to the pool.  The
     /// serve loop prints the NOTE lines, inline saves and background parks alike, so nothing but its own protocol
     /// lines ever lands between two of those.
@@ -636,7 +609,7 @@ struct SlotStore {
             }
             if (ok) {
                 std::ofstream mf(pr->meta + ".tmp", std::ios::binary | std::ios::trunc);
-                mf.write((const char*) (pool.at(pr->lease) + pr->img), (std::streamsize) meta_bytes(pr->n));
+                mf.write((const char*) (pool.at(pr->lease) + pr->img), (std::streamsize) fmt.bytes(pr->n));
                 ok = (bool) mf;
             }
             m.park_end(pr->job);   // (the image is written out: the job and its block are free again)
@@ -678,7 +651,7 @@ struct SlotStore {
         const std::string bin = (dir / (std::string(nm) + ".bin")).string(), meta = (dir / (std::string(nm) + ".meta")).string();
         if (park_on) {
             const size_t img = m.park_bytes((int) state.size());
-            const long lease = img != 0 ? pool.lease(img + meta_bytes(state.size())) : -1;
+            const long lease = img != 0 ? pool.lease(img + fmt.bytes(state.size())) : -1;
             std::string perr;
             int job = -1;
             if (lease >= 0) {
@@ -688,7 +661,7 @@ struct SlotStore {
                 job = m.park_begin((int) state.size(), pool.at(lease), img, perr);
             }
             if (job >= 0) {
-                meta_image(pool.at(lease) + img, state);   // (the .meta's bytes staged with the image)
+                fmt.image(pool.at(lease) + img, state);   // (the .meta's bytes staged with the image)
                 auto p = std::make_unique<Park>();
                 p->key = park_next++;
                 p->cache = cache;
@@ -698,8 +671,8 @@ struct SlotStore {
                 p->meta = meta;
                 p->n = state.size();
                 p->img = img;
-                p->toks_off = img + 24 + ident.size();   // (inside the .meta's bytes staged after the image: magic,
-                                                         //  il, ident and nt come before the tokens - 8 + 8 + ident + 8)
+                p->toks_off = img + fmt.toks_off();   // (inside the .meta's bytes staged after the image: the tokens
+                                                      //  begin after magic, il, ident and nt - mm3_meta.hpp)
                 p->t0 = t0;
                 park_post(m, std::move(p));
                 return;
@@ -722,14 +695,11 @@ struct SlotStore {
             }
         }
         {
+            // (the same bytes the park worker puts in the file: one image, from the one layout in mm3_meta.hpp)
+            std::vector<uint8_t> mimg(fmt.bytes(state.size()));
+            fmt.image(mimg.data(), state);
             std::ofstream f(meta + ".tmp", std::ios::binary | std::ios::trunc);
-            const uint64_t il = ident.size(), nt = state.size();
-            f.write((const char*) &kMagic, 8);
-            f.write((const char*) &il, 8);
-            f.write(ident.data(), (std::streamsize) il);
-            f.write((const char*) &nt, 8);
-            f.write((const char*) state.data(), (std::streamsize) (nt * 4));
-            f.write((const char*) &kMagic, 8);
+            f.write((const char*) mimg.data(), (std::streamsize) mimg.size());
         }
         std::error_code ec;
         std::filesystem::rename(bin + ".tmp", bin, ec);
