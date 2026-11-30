@@ -4413,9 +4413,11 @@ struct Model::Impl {
     // create mapped), the handle released at the map (the mapping holds the memory), one access grant for the freshly
     // mapped span, and the reservation taken at alignment 0: a recommended-aligned reservation on this ROCm lands its
     // offset-0 step and nothing past it (ik2_vmm.hpp's card row says so and its own fallback is alignment 0, which QFN
-    // has always asked).  Nothing documents a fresh page as zero here any more than on CUDA, so a grow zeroes what it
-    // mapped before anything names it: an unwritten row reads zero, as the eager path's whole-context cudaMemset did -
-    // which is exactly the memset the elastic path skips (the pools' `l.poolv == nullptr` test below).
+    // has always asked).  Nothing documents a fresh page as zero, here any more than on CUDA, so a grow zeroes the
+    // span it mapped before anything names it: the pooled keys' whole-context cudaMemset (which `caches()` skips for
+    // exactly the elastic path, `l.poolv == nullptr`) becomes a memset of what a conversation reached, and the rows
+    // - which the eager path left uninitialized and the tags never name unwritten - read zero rather than the
+    // driver's leftovers.
     struct KvVmm {
         void* base = nullptr;
         int dev = 0;
@@ -4452,7 +4454,9 @@ struct Model::Impl {
             return false;
         }
         // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel can read it (the grow
-        // runs ahead of every launch that names these positions, and nothing in flight can reach VA it never had)
+        // runs ahead of every launch that names these positions, and nothing in flight can reach VA it never had).
+        // The memset is a device call: take the reservation's own GPU, whatever the caller had current.
+        if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
         if (cudaMemset((char*) r.base + off, 0, (size_t) bytes) != cudaSuccess) {
             cudaGetLastError();
             if (hipMemUnmap((hipDeviceptr_t) r.base + off, (size_t) bytes) != hipSuccess) hipGetLastError();
@@ -4471,7 +4475,7 @@ struct Model::Impl {
                 const uint64_t rb = kv_rb(), bytes = (uint64_t) rows * rb;
                 const uint64_t va = el::vram_reserve_bytes(bytes, gran);
                 hipDeviceptr_t p = 0;
-                if (hipMemAddressReserve(&p, (size_t) va, 0, 0, 0) == hipSuccess && p != nullptr) {
+                if (hipMemAddressReserve(&p, (size_t) va, 0, 0, 0) == hipSuccess && p != 0) {
                     auto rec = std::make_unique<KvVmm>();
                     rec->base = (void*) p;
                     rec->dev = gp.dev;
@@ -4487,7 +4491,7 @@ struct Model::Impl {
                     gp.vbytes[t_vpart] += charge;
                     return true;
                 }
-                if (p != nullptr && hipMemAddressFree(p, (size_t) va) != hipSuccess) hipGetLastError();
+                if (p != 0 && hipMemAddressFree(p, (size_t) va) != hipSuccess) hipGetLastError();
                 hipGetLastError();
                 kv_vram_off_once("HIP" + std::to_string(gp.dev) + ": the address range of " +
                                  std::to_string(va >> 20) + " MiB was not reserved");
@@ -4506,7 +4510,7 @@ struct Model::Impl {
                 const uint64_t bytes = (uint64_t) rows * rb;
                 const uint64_t va = el::vram_reserve_bytes(bytes, gran);
                 hipDeviceptr_t p = 0;
-                if (hipMemAddressReserve(&p, (size_t) va, 0, 0, 0) == hipSuccess && p != nullptr) {
+                if (hipMemAddressReserve(&p, (size_t) va, 0, 0, 0) == hipSuccess && p != 0) {
                     auto rec = std::make_unique<KvVmm>();
                     rec->base = (void*) p;
                     rec->dev = gp.dev;
@@ -4521,7 +4525,7 @@ struct Model::Impl {
                     gp.vbytes[t_vpart] += charge;
                     return true;
                 }
-                if (p != nullptr && hipMemAddressFree(p, (size_t) va) != hipSuccess) hipGetLastError();
+                if (p != 0 && hipMemAddressFree(p, (size_t) va) != hipSuccess) hipGetLastError();
                 hipGetLastError();
                 kv_vram_off_once("HIP" + std::to_string(gp.dev) + ": the pool range of " +
                                  std::to_string(va >> 20) + " MiB was not reserved");
