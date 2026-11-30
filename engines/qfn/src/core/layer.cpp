@@ -1103,12 +1103,22 @@ void host_make_room(uint64_t bytes) {
 // rows would leave the registration into the still-mmap'd but UNREGISTERED tail - the P125z candidate 2 fault
 // (RW:1 past `backed`).  The caller must then SUPPRESS the host write (launch with no host pools); the event
 // goes to the ring (silent, one compare and a relaxed load when it passes - no logging, no I/O on a pass).
+// Review #11 F5: the failure is LATCHED per pool per epoch.  The check runs once per layer per decode token
+// (and per prompt chunk), so recording every failing check - the mode where a copy genuinely runs short is
+// exactly the `SAGUARO_KV_HOST_MIB` cap or a refused grow - wrote n_layers events per token: the 512-slot ring
+// turned over within a couple of tokens (the reserve/pin/unpin history it exists to keep was gone before
+// anything printed it) and every token paid a clock + a thread-id hash + an atomic RMW.  One entry per pool
+// per epoch keeps the history, and a still-failing check after the latch is one relaxed load and a compare.
 bool qsa_host_write_covers(const QsaState& st, int64_t end_cell) {
     if (st.host_gate == nullptr) return true;
-    if (end_cell <= st.host_gate->backed.load(std::memory_order_relaxed)) return true;
-    strata::core::host_ring::record(strata::core::host_ring::kBoundFail, -1, st.host_elastic,
-                                    strata::core::host_gate_epoch(*st.host_gate), 0, (uint64_t) end_cell, 0,
-                                    end_cell > 0 ? "host write past backed: suppressed" : "host write past backed");
+    strata::core::HostGate& g = *st.host_gate;
+    if (end_cell <= g.backed.load(std::memory_order_relaxed)) return true;
+    const uint64_t ep = strata::core::host_gate_epoch(g);
+    uint64_t prev = g.bound_fail_epoch.load(std::memory_order_relaxed);
+    if (prev != ep && g.bound_fail_epoch.compare_exchange_strong(prev, ep, std::memory_order_relaxed))
+        strata::core::host_ring::record(strata::core::host_ring::kBoundFail, -1, st.host_elastic, ep, 0,
+                                        (uint64_t) end_cell, 0,
+                                        end_cell > 0 ? "host write past backed: suppressed" : "host write past backed");
     return false;
 }
 bool qsa_host_grow(const QsaState& st, int64_t cells) {

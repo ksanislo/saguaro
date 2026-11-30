@@ -31,9 +31,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 namespace strata::core {
+
+inline constexpr uint64_t kNoBoundFail = ~0ull;   // `bound_fail_epoch` before the first bound failure
 
 struct alignas(64) HostGate {
     /// Bumped on every unregister / prefix re-registration while held exclusive: a captured graph's baked host
@@ -47,6 +51,13 @@ struct alignas(64) HostGate {
     std::atomic<uint64_t> lk{0};
     /// Part 2: the cells every array's registration covers (grow/trim maintain it; -1: pinned whole, no bound).
     std::atomic<int64_t> backed{0};
+    /// Part 2 (review #11 F5): the epoch the FIRST row-write past `backed` was recorded into the ring at.
+    /// One `bound-fail` entry per pool per epoch - not per layer per token: in a run where writes genuinely
+    /// run short (a `SAGUARO_KV_HOST_MIB` cap, a refused grow) the per-check version turned over the whole
+    /// 512-slot ring within a couple of tokens, destroying the reserve/pin/unpin history the ring exists to
+    /// keep, and paid a clock + a thread-id hash + an atomic RMW on every token. A suppressed writer after
+    /// the latch costs one relaxed load and one compare, nothing else.
+    std::atomic<uint64_t> bound_fail_epoch{kNoBoundFail};
 };
 
 inline constexpr uint64_t kHostGateExclusive = 1ull << 63;
@@ -73,26 +84,60 @@ namespace detail {
 /// inner spin would wedge the thread there and - since the give sites hold `g_host_mu` across the exclusive
 /// hold (layer.cpp) - wedge every later grow/trim too. The gate is therefore re-entrant PER THREAD on the
 /// reader side: the count the exclusive holder sees is held until the OUTERMOST leave, and every guarded
-/// section is an enqueue that never crosses a synchronize, so the drain always completes. A thread holding
-/// more than this many distinct gates at once falls back to a plain (non-re-entrant) entry - it can only nest
-/// the same gate within the list, and no call site nests more than one, so a missed slot costs a wait, never a
-/// wrong answer.
+/// section is an enqueue that never crosses a synchronize, so the drain always completes.
+///
+/// The list has NO cap. The widest real holds are one gate per elastic state (SessionHostReadGuards,
+/// session.cpp) or per state per slot (Verifier::HostGateSet, verify.cpp) - dozens by construction - and a
+/// gate that entered but was NOT recorded would make a nested enter on it spin against the reader count that
+/// only this same thread can drop: the FIX-FIRST 2 wedge again (a bounded list is not "a missed slot costs a
+/// wait", it is an unbounded one). So the first kInline slots live in the thread-local POD and everything
+/// past them grows into a malloc'd tail - once per thread, geometrically, and LOUDLY fatal if that malloc
+/// fails (a silently dropped slot is the wedge, not a slowdown). The tail is never freed: it is one bounded
+/// per-thread buffer (a few KB at the widest real hold), allocated away from the hot path, not per event.
 struct ReaderHolds {
-    static constexpr int kMax = 8;
     // No default member initializers: the object below is a static-duration POD that the compiler zero-initialises
     // per thread with NO dynamic-initialisation guard, so reading it on the hot path stays a bare TLS load (adding
     // `= {nullptr}`/`= 0` here would force a per-access init check and cost the whole re-entrancy its speed).
-    HostGate* gate[kMax];
-    int32_t depth[kMax];
-    int n;
+    static constexpr int kInline = 8;
+    HostGate* gate[kInline];
+    int32_t depth[kInline];
+    HostGate** ext;      // the tail slots (null while the inline slots suffice)
+    int32_t* ext_depth;
+    int ext_cap;         // slots allocated in the tail
+    int n;               // distinct gates held; the first kInline live in gate[]/depth[], the rest in ext[]
+    HostGate* held(int i) const { return i < kInline ? gate[i] : ext[i - kInline]; }
+    int32_t get_depth(int i) const { return i < kInline ? depth[i] : ext_depth[i - kInline]; }
+    void set_depth(int i, int32_t d) { if (i < kInline) depth[i] = d; else ext_depth[i - kInline] = d; }
+    void put(int i, HostGate* g, int32_t d) {
+        if (i < kInline) { gate[i] = g; depth[i] = d; }
+        else { ext[i - kInline] = g; ext_depth[i - kInline] = d; }
+    }
     int find(HostGate* g) const {
         for (int i = 0; i < n; ++i)
-            if (gate[i] == g) return i;
+            if (held(i) == g) return i;
         return -1;
+    }
+    /// Reserves slot index `n` for a new gate. The record is MANDATORY (see above), so running out of memory
+    /// aborts loudly rather than entering unrecorded.
+    void reserve() {
+        const int need_tail = n + 1 - kInline;   // tail slots needed once the new gate is recorded
+        if (need_tail > ext_cap) {
+            int cap = ext_cap == 0 ? 16 : ext_cap * 2;
+            if (cap < need_tail) cap = need_tail;
+            HostGate** e = (HostGate**) std::realloc(ext, (size_t) cap * sizeof(HostGate*));
+            int32_t* ed = (int32_t*) std::realloc(ext_depth, (size_t) cap * sizeof(int32_t));
+            if (e == nullptr || ed == nullptr) {   // an unrecorded hold is the nested-entry wedge, not a miss
+                std::fprintf(stderr, "host_gate: the reader-hold list cannot grow past %d gates\n",
+                             kInline + ext_cap);
+                std::abort();
+            }
+            ext = e; ext_depth = ed; ext_cap = cap;
+        }
+        ++n;
     }
 };
 inline ReaderHolds& reader_holds() {
-    static thread_local ReaderHolds h;   // zero-initialised (gate[]/depth[] null, n == 0), guard-free
+    static thread_local ReaderHolds h;   // zero-initialised (gate[]/depth[]/ext/ext_depth null, n/cap 0), guard-free
     return h;
 }
 }  // namespace detail
@@ -104,7 +149,7 @@ inline void host_gate_enter(HostGate& g) {
     detail::ReaderHolds& h = detail::reader_holds();
     const int i = h.find(&g);
     if (i >= 0) {   // already a reader on this thread: deepen, do not touch the tag (never spin on exclusive)
-        ++h.depth[i];
+        h.set_depth(i, h.get_depth(i) + 1);
         return;
     }
     uint64_t spins = 0;
@@ -115,11 +160,8 @@ inline void host_gate_enter(HostGate& g) {
             continue;
         }
         if (g.lk.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            if (h.n < detail::ReaderHolds::kMax) {   // remember this gate so a nested entry on it is free
-                h.gate[h.n] = &g;
-                h.depth[h.n] = 1;
-                ++h.n;
-            }
+            h.reserve();                       // the record is mandatory (detail::ReaderHolds), make room first
+            h.put(h.n - 1, &g, 1);             // remember the gate so a nested entry on it is free
             return;
         }
     }
@@ -128,11 +170,12 @@ inline void host_gate_enter(HostGate& g) {
 inline void host_gate_leave(HostGate& g) {
     detail::ReaderHolds& h = detail::reader_holds();
     const int i = h.find(&g);
-    if (i >= 0 && --h.depth[i] > 0) return;   // an inner leave: the outermost leave releases for the thread
-    if (i >= 0) {                              // the outermost leave: pop the slot, then drop the count
-        h.gate[i] = h.gate[h.n - 1];
-        h.depth[i] = h.depth[h.n - 1];
-        --h.n;
+    if (i >= 0) {
+        const int32_t d = h.get_depth(i) - 1;
+        if (d > 0) { h.set_depth(i, d); return; }   // an inner leave: the outermost leave releases for the thread
+        const int last = h.n - 1;                   // the outermost leave: pop the slot, then drop the count
+        if (i != last) h.put(i, h.held(last), h.get_depth(last));
+        h.n = last;
     }
     g.lk.fetch_sub(1, std::memory_order_release);
 }
