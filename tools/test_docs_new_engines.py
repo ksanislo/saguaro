@@ -16,8 +16,8 @@ import hy4_fit as HY4F  # noqa: E402
 import ik2_fit as IK2F  # noqa: E402
 
 PAGES = {n: (ROOT / n).read_text(encoding="utf-8") for n in
-         ("README.md", "CHANGELOG.md", "NOTICE.md", "docs/MODELS.md", "docs/SETUP.md", "docs/HY4-FLASH.md",
-          "docs/INKLING2-MINI.md")}
+         ("README.md", "CHANGELOG.md", "NOTICE.md", "docs/MODELS.md", "docs/SETUP.md", "docs/SPEEDS.md",
+          "docs/HY4-FLASH.md", "docs/INKLING2-MINI.md")}
 
 
 class Docs(unittest.TestCase):
@@ -26,8 +26,9 @@ class Docs(unittest.TestCase):
             for ident in set(re.findall(r"--model ((?:hy4|inkling)[a-z0-9_.-]*)", text)):
                 self.assertIsNotNone(Q.resolve(ident), f"{name}: --model {ident}")
         for ident in ("hy4-flash-maya-s", "hy4-flash-maya-xs", "hy4-flash-maya-m", "hy4-flash-maya-l", "inkling-2-mini"):
-            self.assertIn(ident, PAGES["README.md"])
+            self.assertIn(ident, PAGES["docs/MODELS.md"])       # (the ids are listed on the Models page)
             self.assertIsNotNone(Q.resolve(ident))
+        self.assertIn("](docs/MODELS.md)", PAGES["README.md"])  # (the README's Runs here on sends the reader there)
 
     def test_speeds_are_the_measured_ones(self):
         hy4 = PAGES["docs/HY4-FLASH.md"]
@@ -42,9 +43,15 @@ class Docs(unittest.TestCase):
             self.assertIn(f"about {dec} tok/s", ik2)
             self.assertIn(f"about {read} tok/s", ik2)
             self.assertIn(f"{n}x Tesla T4", ik2)
-        for text in (PAGES["README.md"], PAGES["CHANGELOG.md"], PAGES["docs/MODELS.md"]):
+        # the README quotes no speeds since the redesign: they are on docs/SPEEDS.md, whose ~ cells are the
+        # model pages' figures, and the CHANGELOG and the Models page still quote the same ones
+        speeds = PAGES["docs/SPEEDS.md"]
+        for n in (HY4F.MEASURED["maya-s"][0], IK2F.MEASURED[1][0], IK2F.MEASURED_AMD["offload"][0]):
+            self.assertRegex(speeds, rf"(about |~){n}\b")
+        for text in (PAGES["CHANGELOG.md"], PAGES["docs/MODELS.md"]):
             for n in (HY4F.MEASURED["maya-s"][0], IK2F.MEASURED[1][0], IK2F.MEASURED[2][0]):
                 self.assertRegex(text, rf"(about |~){n}\b")
+        self.assertIn("](docs/SPEEDS.md)", PAGES["README.md"])
 
     def test_layout_flags_are_the_setups(self):
         self.assertIn("`" + " ".join(HY4F.T4_ARGS) + "`", PAGES["docs/HY4-FLASH.md"])
@@ -56,16 +63,21 @@ class Docs(unittest.TestCase):
         self.assertIn("nvidia-smi -lgc 1590,1590", PAGES["docs/HY4-FLASH.md"])
 
     def test_inkling_on_amd_is_said_alike_everywhere(self):
-        """README, SETUP, the setup's --help, the web catalog and AMD_SAGUARO.md say what the setup does (the 9070 XT
+        """SETUP, MODELS, the setup's --help, the web catalog and AMD_SAGUARO.md say what the setup does (the 9070 XT
         box, 2026-11-22): Inkling 2 Mini runs on NVIDIA and on one AMD RDNA 3 / 4 GPU of 12 GB+ (the offload path),
         and is
-        recommended there; the RX 9070 XT speeds quoted are ik2_fit's."""
+        recommended there; the RX 9070 XT speeds quoted are ik2_fit's. The redesigned README states no requirement of
+        its own - it calls NVIDIA and AMD equals and links the two pages - so it is checked that way."""
         flat = lambda t: " ".join(t.split())   # noqa: E731
         readme, setup = flat(PAGES["README.md"]), flat(PAGES["docs/SETUP.md"])
+        models = flat(PAGES["docs/MODELS.md"])
         amd = flat((ROOT / "docs" / "AMD_SAGUARO.md").read_text(encoding="utf-8"))
         self.assertNotIn("Hy4-Flash and Inkling 2 Mini on NVIDIA under Linux", readme)
-        self.assertIn("one AMD RDNA 3 / 4 GPU of 12 GB or more", readme)
-        self.assertIn("16-23 GB AMD RDNA 3 / 4 GPU", readme)
+        self.assertIn("NVIDIA and AMD are equals", readme)
+        self.assertIn("](docs/SETUP.md#what-you-need)", readme)
+        self.assertIn("](docs/MODELS.md)", readme)
+        self.assertIn("one AMD RDNA 3 / 4 GPU of 12 GB or more", models)
+        self.assertIn("16-23 GB AMD RDNA 3 / 4 GPU", models)
         self.assertIn("16-23 GB RDNA 3 / 4", amd)
         self.assertNotIn("NVIDIA Tesla T4 / RTX 20 and newer with 16 GB or more", setup)
         self.assertIn("one AMD RDNA 3 / 4 GPU of 12 GB or more", setup)
