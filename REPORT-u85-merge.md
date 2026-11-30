@@ -1,0 +1,165 @@
+# U85 - upstream Project Maya v1.1.85 + v1.1.86 intake
+
+Coder role, 2026-11-30. Branch saguaro/q1-u85-merge, base dev at fba6d7e02 (u84c), upstream tag v1.1.86
+(100 commits, 68 files since v1.1.84; merge-base de96dcbf6 = v1.1.84). Commits: `8e8a9178d` (the merge),
+`e8e1eb720` (sm_75 build fixes), `21b44c198` (serve fixes + tests green). VERSION stays `1.2.5-dev`: the
+upstream Inkling-2-Small setup entry is 1.2.6 work (below), so the intake did not "land clean" as the whole of it.
+Rename gate `tools/saguaro/rename_upstream.py --check`: OK after the merge (its settings/logprefix/names passes
+ran over the merged files; the bare `IK2_*` engine settings of the new upstream code were swept to
+`SAGUARO_IK2_*` in `src/ik2` first - the gate does not rename those itself).
+
+## What came in (upstream side)
+
+- **Inkling 2 Mini's engine** (the bulk: `src/ik2/ik2_main.cu` +3139 lines against our HEAD):
+  `--gpus N` for three to eight GPUs (`kMaxPeers = 7`: every card takes the next experts of the profile's
+  order, a token's MoE goes to every card at once, `kHeldElsewhere`/`k::HeldBy` marks, one take per peer,
+  `g_hold_d`); the split's misses served over every card's own link (`SAGUARO_IK2_SPLIT_FETCH`, per-peer
+  `ftab`/`fl`); the part mode's window groups (`SAGUARO_IK2_PART_WIN`: `part_win_plan`, `two_send_win_part`,
+  `part_win_gu`, `two_send_win_part2`, `part_win_down`, `k::part_take_win`); the prompt's prefix passes
+  (`SAGUARO_IK2_PFX`, `pfx_reserve`/`pfx_init`, the layer-major reads for the 594B model - Mini's prompts are
+  not layer-major and stay on GPU 0); the drafter borrow (`SAGUARO_IK2_BORROW`); the prompt pass size from
+  GPU 0's measured room (`T_sup` doubling, `SAGUARO_IK2_SUP`); the hot expert cache (`SAGUARO_IK2_HOT*`,
+  `hot_round`/`hot_idle`/`hot_save`); per-card caps `SAGUARO_IK2_VRAM_GB1..8`; the pin cap path
+  (`SAGUARO_IK2_PIN_CAP_GB`, pinned in pieces where the system will not lock everything);
+  `ik2::tier::layer_order` (`ik2_tier.hpp`) in the split's cand-sort; the two-GPU link timed at load stays
+  ours (`SAGUARO_LINK_PICK`, upstream's `MAYA_LINK_PICK` name accepted as an alias - said in docs/SETTINGS.md).
+- **Inkling 2 Small's data layer**: `tools/ik2/download.json`'s `small` block (IQ2_XXS-mix 150 GB, IQ1_S-mix
+  129.7 GB), its names/ids in `tools/maya_quants.py` (`IK2_SMALL*`, `ik2_small_key`, `ik2_fit_size`,
+  `is_ik2_mini` - the last one used by the merged serve code), `data/expert-profile-ik2small.bin`, the
+  IQ2/IQ1_S kernels (`ik2_kernels.cu`, `ik2_iq_tables.h`), `ik2_draft.cu`'s `verbatim` GGUF drafter
+  (`inkling2-mtp` arch), `SAGUARO_GLMD_MLA_DEC`'s `any_device` (the AMD build header fix).
+- **glm-dsa**: `glm_dsa_indexer.cuh`, `glm_prompt_dsa*.cuh` + the `glm_fast.cu`/`glm_prompt_dsa_engine.cuh`
+  wiring, one-pass score+select - gated per device at runtime `major >= 8` and shared-memory size, CUDA-only
+  (`#if !defined(MAYA_USE_HIP)`), compile traps below sm_80: it never runs on sm_75, gfx1201 or sm_61
+  (confirmed by reading `device_ok()` and the gates; the sm_75 build compiles it to traps).
+- **DeepSeek**: `SAGUARO_DS4_LANE_JOBS` (#1336, off by default) and `SAGUARO_DS4_CPU_LANE_CPUS`
+  (`docs/DS4_CPU_LANE_ORDER.md` arrived; both read through the tree's `ds4_env` helper).
+- **Hy4**: `HY4_KV_GROW` (opt-in, opt out by unset); upstream's reverts came in with the merge (attn_combine,
+  HC_SPLIT/RMS_SPLIT, DS4 #1375, GLM spare-wait/prestage/Windows-pin - the base->v1.1.86 diff is net-zero
+  there, so they took themselves).
+- **Server**: the thinking-note rewriter and streaming tool-call fixes (`serve/frontend.py`, `inkling_note`,
+  `IK2_NOTE_MAX`), `IK2_HIDDEN_THINK` + `IK2_TEXT_PREFILL` in the config/prepare path, the #827 answer-cut
+  error semantics (`EngineFault`), the dashboard's Small-aware `ik2Fields`, `serve/test_inkling2_nothink.py`,
+  `tools/test_setup_ik2_small.py`, `tools/test_inkling2v_patch.py`, the inkling2v vision patch.
+
+## Kept ours deliberately
+
+- **The offload lane**: our B4 dynamic-offload fast block (`g_off_dynamic`, `off_cache_plan`, `cls_moe`
+  split/`g_cap_ev` fork, the look-ahead) - the window/part grafts sit inside it, not on upstream's older plan
+  chain. `docs/INKLING2.md` keeps our mode-A/elastic paragraphs.
+- **serve/models.py and serve/model_pull.py: OURS whole** - our one-server catalog; upstream's reads their
+  `maya.py` tables (`maya_names`, the hy4 dfly2 sizes, `hy4_ram_gb`, `machine_gpus`), which we do not have.
+  Consequence: the dashboard row carries no `ik2_size`/`ik2_verdict`/`ik2_max_gpus` fields, so upstream's
+  `ik2Fields` (models.js, theirs' kept) degrades to the mini-style single-size layout - no crash, guarded.
+- **tools/ik2_fit.py: OURS whole** (byte-identical to our HEAD): our experts_gib-parameterized fit for the
+  Strata packs and the T4 quant vs upstream's `model=`/`plan_gpus`/`verdict_gpus` redesign - incompatible
+  APIs; the merged call sites in serve/models.py use ours.
+- **saguaro.py: OURS at all 27 hunks** (+ the `--bench --compare` docstring line and `MB.other_root` call
+  merged: upstream's `round_order` alternation is in the merged `tools/maya_bench.py`); then four
+  upstream-reference helpers restored into the auto-merged Small-aware vision step (`ik2_small` - always
+  False for now, `ik2_cfg_shown`, `ik2_man`, `IK2_SMALL_SHOWN`, `ik2_vision_model(small)`), so the setup
+  compiles and refuses nothing.
+- **Qwen/QFN stays ours**: upstream's qwen family rows (FAMILIES, MODEL_DEFAULTS, README speed pitch)
+  did not come; our qfn entry stayed where upstream replaced it.
+- **README.md, docs/MODELS.md: OURS at every hunk** (upstream's header/language links, the Ling+Small pitch,
+  the maya-l file table, the community speed rows for hardware we did not run - stay out, as planned; the
+  users' rows may land in docs/BENCHMARKS.md later, labelled).
+- The elastic/give-way/PAUSE work (p125u/g9), GLM elastic default, per-request read progress and per-key
+  priority: untouched by the resolutions that kept our regions; the merged engine kept our
+  `draft_snap_on()` clause beside upstream's hot block.
+
+## Upstream changes set aside (for 1.2.6)
+
+- **Peer-direct signal mail ring** (`SAGUARO_IK2_PEER_DIRECT_SIGNAL`): as with U84c - the kernels
+  (`mail_send`/`mail_wait`, `k::MailLayout`) stay in `ik2_kernels.cu/.cuh` as dead code that links, the
+  `TwoGpu` mail fields are declared but `g_peer[p].mail` is never set, and no setup or doc mentions it.
+- **Session cache** (`SAGUARO_IK2_SESSION_CACHE_GB` / `_MIN`, the RTX-3090-measured conversation put-aside):
+  upstream added it inside an `ik2_main.cu` serve region whose resolution kept ours; the env is read
+  nowhere now. An env-name inventory (`getenv` of v1.1.86 vs the merged `src/ik2`) lists exactly these as
+  gone, plus the opt-ins `IK2_ATTN_RDNA`, `IK2_ATTN_S8`, `IK2_BATCH_PREFILL`, `IK2_BLOCK_ROWS`,
+  `IK2_DRAFT_PART`, `IK2_DRAFT_SPLIT`, `IK2_PAR_DECODE_PCT` and `IK2_TIER_ORDER` (the tier-order opt-in
+  goes with the mode-A drafting layout below - kept out with it, our `EC.init` tier order unchanged).
+- **Mode-A offload-path drafting** (`off_layout`/`off_why`/tier order/`off_our_row`/`g_off_measure`): our
+  HEAD removed `plan_context_rows` and the `ik2_draft.hpp` helpers it calls; our B4 `g_off_dynamic` covers
+  offload drafting; `g_off_draft` stays `false`.
+- **Inkling-2-Small's setup entry** (plan step 2): the data (download table, names, profile, kernels,
+  drafter `verbatim`) is in and inert; the entry itself needs upstream's `ik2_fit` model=/`plan_gpus`/
+  `max_gpus` tables and their catalog fields in our one-server `serve/models.py` - 1.2.6, like Ling's wiring.
+  `saguaro.py` offers Mini (UD-Q4_K_XL, our file - not maya-l) and the Strata packs, as before; maya-l as
+  the setup's default file is also not taken.
+- **Upstream's maya_bench "facts"** and their `GLM_LOG`/round fixtures: our bench has no `layout_fits`
+  (dropped at U84a); `tools/test_bench.py` keeps our GLM_LOG, adds upstream's `deepseek_served` and
+  `round_order` tests whose subjects the merged code has.
+- Upstream's `maya.py`/`maya.sh` whole-file renames, multilingual READMEs, `docs/MEMORY.md`,
+  `tools/test_setup_ling.py` (gone by path, as before), glm-dsa's setup/serve wiring (path-stays-off).
+
+## Half-ported upstream files no build names (a trap if 1.2.6 wires them)
+
+- `tools/maya_quants.py` now carries `IK2_SMALL_*` and `ik2_fit_size` while `tools/ik2_fit.py` has no
+  `model=` parameter - any caller of `ik2_fit_size` must pass the result to upstream's numbers, not ours.
+- `serve/web/models.js`: `ik2Fields` (theirs') reads row fields our `serve/models.py` never sets (guarded,
+  degrades); their second `hy4Fields` was removed as a duplicate (ours kept - it matches our row fields).
+- `src/ik2/ik2_kernels.cu`: the mail kernels compile and link on CUDA but nothing calls them; on HIP they
+  are `#ifndef`'d out (the mail blocks are NVIDIA-only upstream too).
+- `data/expert-profile-ik2small.bin` is never read until the Small setup entry lands.
+
+## Changes that can alter answers (KL check on the card - the manager runs it)
+
+- **T_sup prompt pass sizing** (IN, on by default): a layer-major prompt pass is 4096 tokens, doubled to
+  8192/16384 where the scratch fits a ninth of the measured room - prompt chunk boundaries move, so a long
+  prompt's tokens can differ as with any `--prefill`/chunk change. Decodes unchanged. Mini's prompts are
+  not layer-major passes (`PFX` note), so this bites the 594B model and the `--gpus 3+` reads; one-card
+  Mini's `--bench` prompts keep the old order.
+- **`--gpus 3..8`** (new): same greedy tokens as `--gpus 2`/one card where the cards are of one kind
+  (upstream's claim: same kernels, same sums, rows filled by the holds-map); a card of another kind leaves
+  its share to GPU 0. Two-card behavior unchanged.
+- **`SAGUARO_IK2_PART_WIN`** (on with `SAGUARO_IK2_PART`): the verify window's misses split on every card -
+  mode A's answers by construction (same rows, same sums); only runs with the split's part mode on.
+- **Pinned-in-pieces + `PIN_CAP_GB`** (on when the OS refuses the lock): which experts are pinned changes,
+  so a Windows rig under lock pressure can evict/fetch differently - same arithmetic per expert, prompt
+  reads can differ as always when VRAM contents differ.
+- **glm-dsa one-pass indexer** (new, default on sm_80+ where it fits): upstream measured it cell-identical
+  to score+select; on our rigs it must never run (sm_75/sm_61 compile to traps, HIP excludes it) - KL check
+  on sm_80+ hardware belongs to whoever enables the glm-dsa path; until its Saguaro wiring lands the env
+  (`SAGUARO_GLM_PROMPT_DSA=0`) and the gates keep it out.
+- **`q6k_cols` / `mv_blocks_rows_kernel`** (Q6_K fast paths, on where the shape fits): upstream: the row
+  dots' sums to the bit; the kernels came in, their Small inputs (the 8-token window) are Mini-compatible.
+- **Server #827** (`EngineFault`): a non-finite cut mid-answer now ends as an error, not `"length"` - no
+  answer text changes, the client-visible finish semantics do (our test updated to upstream's).
+- Hot cache, borrow, VRAM_GB caps, DS4 lane jobs/CPU order, HY4_KV_GROW: memory/affinity choices, claimed
+  and checked bit-equal per expert; all default-off or off-by-hardware on our rigs except the hot cache
+  (on, changes only which experts sit in VRAM).
+
+## Tests
+
+- CUDA sm_75 build, NEW dir `scratch/u85-sm75-cuda` (`cmake -S . -B ... -DMAYA_ENABLE_CUDA=ON
+  -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_QFN=OFF`, nvcc 13.1): all five engine targets - `saguaro-glm`,
+  `saguaro-ds4`, `saguaro-hy4`, `saguaro-mm3`, `saguaro-ik2` - compiled and linked (rc=0, zero errors; the
+  known warnings: exl3 #177-D, mm3 #128-D/#225-D, glm_fast_path #549-D/#177-D, ik2_kernels #177-D). This
+  build is what found the merge-resolution breakage (fixes in `e8e1eb720`: `ik2_off.cu`'s lost brace and the
+  early namespace close from the deleted `off_fetch_plan_win`, `ik2_kernels.cu`'s missing
+  `mv_blocks_rows_kernel`/q6k forward decls/IQ ids, `ik2_main.cu`'s stray brace in the fast block and the
+  `ik2_tier.hpp`/`kOffWin`/`win_experts`-const/`TwoGpu` mail fields/`OffState` wstage-flw/`hot_idle` brace/
+  stray `g_cpu.reset()`, `ik2_draft.cu`'s `verbatim` field; fixes in `21b44c198`: the `EngineFault` class,
+  the NonFiniteRetry tests, the models.js duplicate).
+- `python -m py_compile` over every changed Python source: clean. JSON: `tools/ik2/download.json` loads.
+- `serve/test_server`: **OK (213)**. `serve/test_priority`: **OK (95)**. `serve/test_dashboard`: **OK (99)**.
+  `tools/run_qfn_serve_tests.py`: **OK (13)**. `serve/test_tools`: 29 ran, **1 error** -
+  `JsonMode.test_schema_reaches_the_model (tools/ds4/chat_template.jinja)`, the pre-existing case the U84a
+  report names: re-verified here by running that single test in a temporary detached worktree of the
+  pre-merge parent `fba6d7e02` under scratch/ (identical failure there; worktree removed). Neither the test
+  file nor that template changed in this merge.
+- `tools/saguaro/rename_upstream.py --check`: OK (exceptions/kept aside).
+- HIP syntax check: **not possible in this sandbox - no ROCm, no hipcc** (same finding as the U84a report;
+  CI gate). The sm_75 CUDA build does exercise the `MAYA_USE_HIP`-guarded `#else` branches' compile-out.
+- The plan's named tests were the five above, run one at a time; no GPU, no servers.
+
+## Open questions
+
+- Small's setup entry + fit port (1.2.6): also decides whether maya-l becomes the mini default file here.
+- Do we want the session cache as its own card (it is self-contained upstream code; it landed in a region
+  kept ours - a clean re-port is one plan-sized card)?
+- The glm-dsa path's Saguaro wiring (path-stays-off since U84a): when it lands, the KL check of the one-pass
+  indexer on sm_80+ hardware should be part of it.
+- Upstream's community speed rows (README H4): may go into docs/BENCHMARKS.md's users' section, labelled,
+  at the manager's word.
