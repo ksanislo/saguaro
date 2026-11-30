@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review below).
+
 # REVIEW-RESULT — G6 GLM elastic-defaults + card batch 8 round (review of a065bb515..HEAD: PLAN/REPORT/FIX-REPORT/CARD-RESULT-g6-glm-elastic-default)
 
 MERGE-WITH-NITS
