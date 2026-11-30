@@ -1,9 +1,10 @@
-"""tools/test_ling_fit.py - Unit tests for the unified Ling-3.2-air planner (tools/ling_fit.py).
-The serve/models.py parity test is set aside to U84b with the Models-page ling entry it tests.
+"""tools/test_ling_fit.py - Unit tests for the unified Ling-3.2-air planner (tools/ling_fit.py) and its parity with
+serve/models.py (U84b step 2c: what the Models page reads and writes for a saguaro-ling config).
 """
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -12,6 +13,53 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 import ling_fit as LINGF  # noqa: E402
+from serve import models  # noqa: E402
+
+GGUF = "Ling-3.2-air-Maya-S-IQ2_XXS-00001-of-00002.gguf"
+MMPROJ = "Ling-3.2-air-mmproj-BF16.gguf"
+
+
+def ling_files(d: Path) -> Path:
+    """A model folder: the first shard of a Maya-S set, written with tools/gguf_writer.py (its header says what the
+    model was trained for), and the vision file beside it."""
+    from gguf_writer import GGUFWriter
+    w = GGUFWriter()
+    w.add("general.architecture", "bailingmoe")
+    w.add("bailingmoe.context_length", 262144)
+    w.write(d / GGUF)
+    (d / MMPROJ).write_bytes(b"mmproj")
+    return d / GGUF
+
+
+def ling_cfg(folder: Path, *extra: str) -> dict:
+    """The config the setup writes (saguaro.py write_config_ling): --serve --gguf <the shard> --max-context, --kv,
+    --gpus where there is more than one, --drafting auto, --mmproj, --cal-file, --profile."""
+    return {"exe": str(ROOT / "build" / "saguaro-ling"), "backend": "cuda", "gpu": [0],
+            "args": ["--serve", "--gguf", str(folder / GGUF), "--max-context", "32768", "--kv", "fp16",
+                     "--drafting", "auto", "--mmproj", str(folder / MMPROJ),
+                     "--cal-file", str(folder / "ling-calibration.txt"), *extra],
+            "installer": {"family": "ling", "quant": "Ling-3.2-air-Maya-S-IQ2_XXS", "ling_quant": "maya-s",
+                          "drafting": "auto"}}
+
+
+class TestServeModelsParity(unittest.TestCase):
+    """serve/models.py's ling entry (U84b step 2c): the page reads the config the setup writes, and writes back only
+    what saguaro-ling parses."""
+
+    def setUp(self):
+        models._trained.clear()        # (the trained-context cache is the module's: no test inherits another's file)
+        self.addCleanup(models._trained.clear)
+
+    def test_the_trained_context_is_read_from_the_shards_folder(self):
+        """The context slider's top comes from the GGUF's header: --gguf names a file or its first shard, and
+        trained_context globs a folder, so the page asks for the shard's parent (the -00001-of-00002 file is where
+        the header is, and the second shard is beside it)."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = ling_cfg(ling_files(Path(d)).parent)
+            self.assertEqual(models.trained_context_of(cfg), 262144)
+            self.assertEqual(models.context_range(models.trained_context_of(cfg), 32768, "ling"),
+                             {"min": models.CONTEXT_MIN, "max": 262144, "trained": 262144,
+                              "tested": models.CONTEXT_TESTED["ling"]})
 
 
 class TestLingFit(unittest.TestCase):

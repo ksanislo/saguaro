@@ -317,10 +317,11 @@ def trained_context_of(cfg: dict) -> int | None:
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
     elif family(cfg) == "ling" and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
-        # (Ling-3.2-air reads its GGUF in place: the trained context is in that file's header, 262,144)
+        # (Ling-3.2-air reads its GGUF in place: the trained context is in that file's header, 262,144 - and
+        #  trained_context globs a FOLDER, so its parent is what is asked for: the config always names a file or a
+        #  shard, and a shard set has its -00001-of-NNNNN beside it there)
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
-        gp = Path(args[args.index(f) + 1]).resolve()
-        key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
+        key, read_it = ("gguf", str(Path(args[args.index(f) + 1]).resolve().parent)), trained_context
     else:
         return None
     if key not in _trained:
