@@ -1,131 +1,129 @@
 **MERGE-WITH-NITS**
 
-# Code review - U84a upstream intake v1.1.79..v1.1.84 (diff 7ff578d52..HEAD, round 5)
+# Code review - U84c upstream v1.1.79-84 Inkling reconcile (diff bccf5698f..91fe06129, round 6)
 
-Round 4 said MERGE for `ab28e4d4a..30fe793b0`; the delta since (`d007047a8`, `6bbb9f7c4`,
-`ab7203c8b`) is the dev reconcile MERGE-RESULT.md ordered: merge `saguaro/qfn-first`
-(7ff578d52) into the intake, three conflicting hunks keeping both sides. Every finding sits
-in the documentation column - the code delta verifies against both parents, and the plan's
-four modules reproduce the reported counts exactly on this HEAD.
+Six first-parent commits (82 in the range): the two branch merges, the two engine changes
+(#1196 graph fallback, the tier helper), the minimal-effort change and the report. No shipped
+change is wrong; every finding sits in the test-coverage / documentation column. All four plan
+modules re-run one at a time on this HEAD reproduce the REPORT's figures exactly.
 
-## Verified - the dev merge (`6bbb9f7c4`)
+## Verifications run here (one at a time, as the plan names)
 
-- **Touched exactly what its FIX-REPORT claims.** Recomputing the auto-merge with
-  `git merge-tree --write-tree` (parents `d007047a8` + `7ff578d52`, base `ab28e4d4a`) and
-  diffing that tree against the merge commit yields exactly five files: `README.md`,
-  `docs/BENCHMARKS.md`, `include/maya/core/glm_model.hpp`, `src/core/glm_fast_path.cu`,
-  `src/core/glm_prefill.cu` - the three conflicts plus the two resolution helpers named.
-  The nine other both-sides-modified files (`CHANGELOG.md`, `CMakeLists.txt`,
-  `docs/SETTINGS.md`, `src/core/glm_model.cu`, `src/ds4/ds4_main.cpp`, `src/ds4/ds4_model.cu`,
-  `src/ds4/ds4_model.hpp`, `src/hy4/hy4_main.cpp`, `src/program/generate.cpp`) are untouched
-  auto-merges.
-- **`src/core/glm_fast_path.cu:1706-1740` (fast_setup's lend).** P125w's keep logic is whole:
-  `k_keep0`/`k_setup_keep`/`k_keep` (1711-1713, lending against `prefill_keep_slots()`),
-  `k_floor`, `prompt_lend_keep` (1727, pure rule at `src/core/glm_memory.hpp:200-203`), and
-  its one-way reprice - the two trims #1254 deleted became the single
-  `prefill_fit_pool(per, k_try)` at 1733 under the old `k_max > 0` shape (`per - k_try > 0`).
-  Case-for-case it equals both parents: borrow fits the keep -> no reprice (same test as
-  HEAD's `k_extra > k_max`, and dev's `lend_of` trimmed nothing there either); does not fit
-  -> one reprice against the deeper keep; give-up only past `k_deep` (1734), the richer
-  cannot-lend line kept, quoting `k_deep`. Dev's second-reprice line
-  (`k_deep != k_try && per - k_extra < k_try`) was unreachable in dev (each branch makes one
-  half false), so collapsing it loses nothing.
-- **`src/core/glm_prefill.cu` (prefill_setup's `choose`).** `S->keep_slots = keep` sits above
-  the lambda (1261) and the lambda reads `S->keep_slots` on both branches - measured
-  (`prefill_pool_loan(..., S->keep_slots, ...)`, 1271) and estimated (1280) - so the
-  starved-chunk deepening (1333-1341: `pick.chunk` where dev read `pick.first`, `auto pick`,
-  `S->keep_slots = keep_floor` + re-pick) takes effect through #1254's fit; `prefill_fit_pool`
-  deepens `S->keep_slots` before re-pricing only when told to (`lend_keep >= 0 &&
-  lend_keep < S->keep_slots`, 1524; declared `include/maya/core/glm_model.hpp:1167`).
-  `prefill_pool_loan`/`prefill_pool_fit` cap the loan at `(per - keep)` rows
-  (`include/maya/core/prefill_chunks.hpp:41-67`), so a repriced lend never eats the keep, and
-  `prefill_destroy` is idempotent for the destroy-then-give-up order (upstream shape).
-- **README/BENCHMARKS hunk.** README vs dev is the Strata credit only (2 added lines, frame
-  intact); the two upstream v1.1.76 rows moved into `docs/BENCHMARKS.md` at their decode-order
-  positions (47.2 #1242, 43.7 #1006), each appearing exactly once.
-- **Auto-merged overlaps spot-checked**: upstream's `struct Held` moved to file scope
-  (`src/hy4/hy4_main.cpp:757`, used at 1004/1059/1065) beside dev's SlotStore block
-  (`:976-979`); upstream's DP line and stderr rewording in `src/ds4/ds4_main.cpp`
-  (`:2144,:2159,:2479`) landed beside dev's elastic-KV `el_room` gates (`:1973-1990`,
-  `:2016-2022`, `:2094-2100`) in the same `serve` function at disjoint lines - both sides'
-  semantics stand.
-- **The gate.** `scratch/u84a-merge-dev-build.log` matches its claims (rc=0 in
-  `scratch/u84a-merge-dev-gate.rc`, the four engines linked at log lines 186/233/310/448,
-  the only touched-file warnings the standing `glm_fast_path.cu` 5431/10339 pair and hy4's
-  upstream `-Wreturn-type` at `src/hy4/hy4_model.cu:7596`), and `make --question` over
-  `maya maya-ds4 maya-hy4 maya-mm3 glm_memory_test granule_arena_test` in
-  `scratch/u84a-merge-dev-sm75` is rc=0 - everything up to date at this HEAD. No conflict
-  markers anywhere; `prefill_trim_prestage`/`prefill_trim_chunk` survive only in FIX-REPORT
-  prose; `glm_memory_test`/`granule_arena_test` binaries built here (their rc=0 runs are the
-  manager's, the same pair P125w pinned; not re-run - not a plan module). HIP still
-  ROCm-less on this box - CI gate, unchanged.
+- `tests/ik2_tier_test.cpp` (g++ -std=c++17 -Wall -Wextra): **ok** - "waiting visits: whole layers 11,
+  picks a byte 48", the REPORT's line. `src/ik2/ik2_tier.hpp` additionally compiles
+  `-std=c++20 -Wall -Wextra -fsyntax-only` clean (the HIP-side claim).
+- `tests/ik2_plan_test.cpp` (same): **ok**. `tests/ik2_cpu_test.cpp + src/ik2/ik2_cpu.cpp`
+  (g++ -pthread): **all passed** (NVFP4 rows avx+scalar, the 7-thread expert pool).
+- `serve.test_server`: **197 tests, OK** (72.0 s - the REPORT said 71 s).
+- `py_compile` clean on `serve/frontend.py`, `serve/server.py`, `serve/test_inkling2_frontend.py`,
+  `serve/test_priority.py`, `serve/test_server.py`.
+- The sm_75 build the REPORT claims (rc=0, two standing warnings) is a build, not one of the plan's
+  test modules - not re-run here; nothing in the range contradicts it (the #1196 edit uses only
+  CUDA calls the file already made).
 
-## The plan's four modules, one at a time on this HEAD
+## Verified - the two merges are exactly what the REPORT says
 
-`serve.test_server` OK 197; `serve.test_priority` OK 85; `serve.test_tools` Ran 29 with the
-single pre-existing `JsonMode.test_schema_reaches_the_model` error on
-`tools/ds4/chat_template.jinja` (template and test both zero-diff vs dev);
-`tools/run_qfn_serve_tests.py` OK 13. All four match FIX-REPORT.md:73-78 - the 183->197 /
-80->85 rises are dev's own additions arriving with the merge.
+- Both merges recomputed with `git merge-tree` and diffed against the recorded trees: the recorded
+  step 1 (`f02617f2d`) and step 2 (`4d7df0e22`) trees differ from a plain re-run ONLY in the files
+  the REPORT declares - `FIX-REPORT.md` / `REVIEW-RESULT.md` (kept at base) and `serve/test_priority.py`
+  (the one behavioural conflict). No silent evil merge anywhere else.
+- `bccf5698f..774a279c2` (base's side since the merge-base) touches `src/ik2/ik2_main.cu` ZERO times -
+  so the auto-merge "to the g9 side" could not have dropped a base change; g9 carries the reconciled
+  P125l stop-keep + G9 PAUSE as one mechanism (`49c26989b`), and both coexist with the round-2/3/4
+  elastic give-way on this HEAD (`PAUSE` 27 sites, `kv_take`/`copy_span` 26 sites, `read_pos` 17 sites).
+- `src/ik2/ik2_vmm.hpp`, `src/ik2/ik2_plan.hpp`, `tests/ik2_plan_test.cpp`, `src/ik2/ik2_kernels.cu/.cuh`
+  at HEAD are byte-identical to elastic-3's tip `c501a1972` - the REPORT's claim, confirmed by empty diff.
+- `serve/test_priority.py` keeps BOTH wires, as claimed: hy4's G5 pins (`serve/test_priority.py:1447-1448`)
+  and ik2's G9 READY pins (`:1450-1451`) + g9's driver test (`:1476`). Every static pin it asserts is
+  satisfied at HEAD (`src/ik2/ik2_main.cu:11046-11048`, `src/hy4/hy4_main.cpp`, `src/mm3/mm3_main.cpp`),
+  and the READY word-parsing it leans on (`serve/server.py:1594-1597`) is token-based, so
+  `stop pause multi=4` yields exactly can_pause + multi=4 + keeps_stopped_read as the test asserts.
+- No lock is touched by either merge: zero lock-related diff lines vs both branch tips; the engine's
+  std::mutexes (`src/ik2/ik2_main.cu:9471,10080,11055`) are exactly the ones the branch reviews covered.
 
-## Standing checks re-run at this HEAD (no action)
+## Verified - the three upstream ports match their originals
 
-- **Generated file**: `serve/qfn_engine.py` and all of `engines/` are zero-diff in the whole
-  scope; `tools/saguaro/extract_qfn_engine.py` reproduces the file byte-identical (tree clean
-  after running it) - the generator rule stays moot.
-- **Kept-ours zero diffs** vs dev AND vs `ab28e4d4a`: `serve/server.py`, `serve/models.py`,
-  `serve/model_pull.py`, `serve/frontend.py`, `serve/telemetry.py`, `saguaro.py`, `setup.py`,
-  `maya.py`, `maya_bench.py`, `tools/test_maya_quants.py`, `tools/test_maya_refresh_targets.py`,
-  `tools/test_bench.py`, `tools/test_setup_vswhere.py`, `serve/test_read_rate_true.py` -
-  dev moved none of the deferred files, rounds 2-3's deferrals unchanged.
-- **No `getenv("MAYA_` anywhere in the built tree** - the only hits are
-  `tools/test_rename_upstream.py:46,236,335` fixtures. `src/core/glm_prefill.cu` and
-  `src/core/glm_fast_path.cu` read only `SAGUARO_*` names (61/142 reads).
-- **Locks/threads/stdout**: the merged GLM hunks touch no locks; hy4's `HY4_PP` worker holds
-  `pp.mu` only in scoped blocks or across `cv.wait` and unlocks around `pp_chunk1`
-  (`src/hy4/hy4_model.cu:9572-9603`), joins outside the lock (`:9442-9450`); ling's stage
-  pipeline (`src/ling/ling_model.cu`, `Link` waits/posts) takes one link mutex at a time with
-  notifies outside the scopes; the `DP` line is a single `printf` on the request thread
-  directly before `DONE` (`src/ds4/ds4_main.cpp:2144,2479`), and `serve/server.py:1781`
-  `_TAGGED` ignores/drops it as reported. No GPU started, nothing run on one.
-- **Secrets/paths**: no credentials in the added lines; the two outside-looking strings are
-  prose (`/opt/rocm/...` in FIX-REPORT.md:80 quoting CI's error, an example `--pack
-  /mnt/data/models/...` in `tools/hy4/slot_keep_test.py:25`) - upstream text, no code path.
-- **Report's KL-list citations re-checked at HEAD**: `SAGUARO_IQ_GU_PAIR` default-on
-  (`src/ds4/ds4_iq.cu:1722-1724`), `SAGUARO_PREFILL_FAST_DEQUANT` opt-in
-  (`src/prefill/moe_mmq.cu:300-303`), `split_gu` swiglu widening (`src/ds4/ds4_iq.cu:1859`),
-  `prefill_pool_fit` (`include/maya/core/prefill_chunks.hpp:52`), `--tp` tolerance
-  (`src/ds4/ds4_tp_kind.hpp:18`, CMakeLists.txt:227), `TOOL_WINDOW = 12`
-  (`serve/loop_guard.py:299`), `HY4_PSTREAM` off-by-default (`src/hy4/hy4_model.cu:1857`)
-  and `HY4_PP` (`:9292`) - all as stated; `mv_heads_rows_kernel` still exists only in
-  `src/hy4/ds4/ds4_iq.cu` (gfx1100-only `SAGUARO_IQ_MV_RW` default, :2238-2246), zero hits in
-  `src/ds4/ds4_iq.cu` - the Volta question unchanged. The kept quant-tool exceptions
-  (`tools/maya_quant/kl_eval.py`, `zs_engine.py`) are present, and the un-adapted deletions
-  (`tools/ds4/requant_gguf.py`, `tools/ds4/recipe_maya_s_test.json`) are the scope's only
-  Python/JSON removals. The earlier FIX-REPORTs exist at `0ee952a73`, `53d5e6dd4`,
-  `30fe793b0` as cited.
+- Step 3 vs upstream `41a7e4212`: the `serve/frontend.py` and `serve/server.py` edits are identical;
+  the upstream `tools/maya_quants.py` comment update is against upstream's own text - our kept-ours
+  comment (`tools/maya_quants.py:50-51`) carries no stale "minimal reads as off" sentence, nothing to carry.
+- Step 4 vs upstream `86bee4be0`: `graph_exec` (`src/ik2/ik2_main.cu:3474`) and all three call sites
+  (`:4715/4726`, `:5316/5323`, `:5717/5723`) are upstream line-for-line, only "maya-ik2:" -> "saguaro-ik2:"
+  on the one stderr line. The tp member graph (`:6567-6574`) is left as upstream left it, as said.
+- Step 5 vs upstream `863e9b567`: `src/ik2/ik2_tier.hpp` and `tests/ik2_tier_test.cpp` differ only by
+  the house renames (maya-ik2->saguaro-ik2, IK2_*->SAGUARO_IK2_*). The helper is referenced NOWHERE in
+  `src/ik2/ik2_main.cu` (0 hits) - the deferral really is default-unchanged; its wiring map in the
+  REPORT checks out against the code (:1389 init, :1494 picks branch, :1529-1532 pool loop with b4's
+  `n_load`, :4207 `two_setup`, :4417 `lend_grow`, :9959 `EC.init`).
 
-## Nit (docs only, no gate on the merge)
+## Verified - OFF paths, house rules
 
-1. **`REPORT-u84a-merge.md`'s file:line anchors drifted across the two merges.** Written at
-   `ab28e4d4a`, they now point elsewhere for the files both sides moved: `_TAGGED` is at
-   `serve/server.py:1781` (report:23 says 1768), `_tls.own_pp` at `:2251` (report:56 says
-   2237), the messages-less POST answer at `serve/server.py:~8060+` (report:62-63 says
-   8042-8054), the `DP` prints at `src/ds4/ds4_main.cpp:2144,2479` (report:20 says
-   2110,2444), `prefill_pool_fit`'s call at `src/core/glm_prefill.cu:1272` (report:154 says
-   1263), `HY4_SLOT_DIR` at `src/hy4/hy4_main.cpp:977` (report:164 says 959), and
-   `HY4_STREAM_PIPE` at `src/hy4/hy4_model.cu:7551` (report:165 says 7558). The names and
-   claims beside them are all correct, so U84b/U84c cards can still find their targets - but
-   a renumber pass (or one sentence "anchors are vs ab28e4d4a, dev merge shifted them") in
-   the next docs commit would spare those cards the hunt.
+- Effort OFF / any word but `minimal`: `effort_kwargs` returns the same dict as before
+  (`serve/frontend.py:263` adds `effort_name` for `minimal` only); `render` pops `effort_name` at its
+  top (`serve/frontend.py:107`) so it never reaches a jinja template or the GEN line; hy4/GLM/MiniMax/
+  DeepSeek read `minimal` as off exactly as before (`serve/test_server.py:366-369` still pins GLM's).
+  The inkling prefill skip (`serve/server.py:5593-5595`) can only fire on `effort_name == "minimal"`.
+- Step 4 is byte-identical until the card is near-full: at >=256 MiB free the code is the old
+  capture+instantiate; the refusal path launches the same kernels one-by-one through the shape the
+  pre-existing `!g_graph` branch already used, clears the OOM error (`cudaGetLastError`), still
+  `CU()`-aborts a non-OOM instantiate failure, and the slot-switch graph destroy (`:4708`) stays
+  `G.exec`-guarded. Single stderr line, once; `g_graph_full` is touched only on the decode thread;
+  no locks, no interleaved prints.
+- CHANGELOG says it changes answers (`CHANGELOG.md:98-101`), as the plan demanded.
+- Generated file: `serve/qfn_engine.py` and `engines/qfn` - ZERO commits in the range. No absolute
+  out-of-repo path in any added line (the only `/opt/rocm` is a report sentence); no secrets;
+  commit range carries no Co-Authored-By / Claude-Session / Assisted-by trailers.
+- "Already in base" claims all hold: `SAGUARO_IK2_FLASH_TURING` at `src/ik2/ik2_kernels.cu:7581` +
+  `src/ik2/ik2_main.cu:8436` (default = our one-tile form); `b7b0675b6` (#1263) an ancestor of base;
+  `_force_tool` at `serve/server.py:5573` + `test_required_call_opens_in_its_own_form`
+  (`serve/test_inkling2_frontend.py:221`); streamed tools live (call site below, nit 2).
 
-## Observations (non-blocking, no action required)
+## Findings (by severity)
 
-- The merged `prefill_fit_pool(per, lend_keep)` path has no host-runnable end-to-end test:
-  `glm_memory_test` pins its pure helpers and the sm_75 gate pins the build; the shape where
-  it picks a deeper lend than either parent is card territory, and FIX-REPORT.md:97-103
-  already says so and puts it on the KL list beside #1254 - consistent.
-- The intake's server-test CI step filters `^\[maya\]` lines (`.github/workflows/tests.yml:60`)
-  - upstream text, a no-op here (`serve/` prints no `[maya]` prefix); harmless.
-- hy4's `-Wreturn-type` at `src/hy4/hy4_model.cu:7596` and `glm_fast_path.cu`'s 5431/10339
-  pair stay the standing upstream/legacy warnings, as rounds 2-4 recorded.
+MEDIUM - 1. The server-side half of #1129 is exercised by no test this round ran, or exists.
+`serve/server.py:5593-5595` (no thinking-off prefill for `minimal`) has no case in `serve.test_server`
+(no inkling effort test at all; its `minimal` pins at `serve/test_server.py:366-369` are GLM's), and
+the file that IS the gate - the edited `serve/test_inkling2_frontend.py:113-120` - covers only the
+template mapping and was not run (the REPORT's open question 3 owns that for the frontend file, but
+is silent on the server.py half, which no test covers anywhere). Traced statically it is correct
+(`effort_kwargs` -> `serve/frontend.py:263` -> render branch `:171-172` -> effort_map 0.1 in
+`tools/ik2/chat_template.jinja:1`; and with `thinking=False` the parser still opens the reasoning
+segment through `InklingRewriter`'s `THINK_AGAIN`, `serve/frontend.py:1271` + `:1615-1621`), the
+change is per-request opt-in and `serve.test_server`'s 197 pass - hence nits, not FIX-FIRST. Before
+merge the next CI pass must run `serve.test_inkling2_frontend` (add it to the named set, or add an
+inkling `minimal` prepare case to `test_server`).
+
+NIT - 2. The new REPORT's file:line anchors drift (names and claims all correct): `graph_exec` is
+`src/ik2/ik2_main.cu:3474` (REPORT :3470, which is the `g_graph_full` line); the ik2 READY strings
+are at `:11046-11047` (REPORT :10601-10602); `OutputParser(..., stream_tools=True)` is
+`serve/server.py:6489`, not `serve/frontend.py:1313` (that is the `__init__` signature). The same
+class the round-5 review flagged; refresh them at merge.
+NIT - 3. `CMakeLists.txt:259-265`: step 5 re-indented the two untouched `hy4_plan_test` lines from
+two to three spaces - inconsistent with the file's two-space style; cosmetic.
+NIT - 4. The plan asks the REPORT for "what a card test must check"; the four deferrals carry full
+card specs, but the shipped #1196 fallback carries none. One line closes it: near-full card,
+`--parallel` with more conversation-shapes than there is room for graphs - the `saguaro-ik2:` line
+prints exactly once, every request answers, and answers are graph-identical (mode A unchanged).
+
+INFO - 5. `g_graph_full` never resets (`src/ik2/ik2_main.cu:3470/3487`): once free VRAM dips below
+256 MiB, no capture is retried even after the elastic tier gives memory back. Upstream's design.
+INFO - 6. Under `--tp` the member graph (`src/ik2/ik2_main.cu:6567-6574`) still instantiates
+unguarded, so the #1196 503 shape survives there - "left as upstream left it", as the REPORT says.
+INFO - 7. inkling + `minimal` + tiny `max_tokens`: prepare still reports `thinking=False`
+(`serve/server.py:5776`), so the Inkling thinking-answer reserve / server-close at
+`serve/server.py:6648` does not arm while the model now genuinely thinks at 0.1 - at
+`max_new <= THINK_TINY_LIMIT` the thinking can eat the answer. Upstream `41a7e4212` has the same gap.
+INFO - 8. `minimal` named through the SHARED/default config still reads as off and prints as "none":
+`serve/server.py:9908-9910` and the startup display at `:10851` pass through `effort_name`, which
+maps `minimal` -> "none" (`serve/frontend.py:241-248`); only a request's own `reasoning_effort`
+reaches the 0.1. Upstream left those paths untouched too.
+INFO - 9. Scope vs plan: five of the nine "take upstream's" items land deferred (whole-layer engine
+wiring, #1219 block types, thinking budget, ablation + Inkling 2 Small), each gated off, byte-identical
+by default, with a written spec and a card/CI requirement - the u84a staging precedent, said openly in
+the REPORT. A manager decision, not a defect.
+
+## Bottom line
+
+MERGE-WITH-NITS: the merges are lossless and exactly as documented, the three upstream ports are
+faithful, every OFF path is unchanged, the plan's four modules reproduce the reported results, and
+the generated QFN file is untouched. Clear nit 1 (run or extend the tests before shipping #1129),
+refresh the REPORT's anchors (nit 2) and its #1196 card line (nit 4), and this range merges.
