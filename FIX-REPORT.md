@@ -765,3 +765,103 @@ header / branch / `copy_span` verifications stand verbatim.
   `experts_demoted > 0`, free VRAM rises with the `pool N gave ... free X -> Y` line, and the conversation
   switch parks with its `set aside` witness; with `SAGUARO_DEBUG_VA=1` the row's log also carries every
   queued copy's spans against the mapped extent.
+
+# FIX-REPORT - P125u round 8 fixes - the card batch-14 "no slot free": a demoted pick reads its RAM copy, and the round-7 INFO 3's one line
+
+The review (REVIEW-RESULT.md, round 7): MERGE holds, but the manager's FIX-FIRST rides on the mortar's card
+batch 14 (`CARD-RESULT-batch14.md`): the give-way works now - 299 experts moved, 1.00 GiB returned, no fault -
+and then 46 s into the 60K growth read the engine prints `saguaro ik2: expert cache: no slot free` and exits 1
+(HTTP 503). The card's asks: find the die; the cache must still evict after the take; check the shrunk pools'
+bookkeeping (free list / owner / used / n_slots / n_active, no double count); and a working set larger than the
+remaining slots must stream over the bus - "as the give-way line says" - instead of needing a VRAM slot.
+
+## FIX-FIRST (card batch 14) -> fixed (`5ef9b1673`): the pick of a demoted expert takes no slot
+
+* **The die**: `alloc_slot` (`ik2_main.cu:1336`) - reached from `get()`'s miss path for an expert with
+  `loc[idx] < 0`. After a give-way that state is exactly a DEMOTED expert: `kv_take` step 2 leaves its `loc`
+  at -1 (by design, batch 12), and the first read token routed to one of the 299 asks the cache for a slot.
+  It cannot get one: step 4 resets the queues - and the compaction leaves the free list holding no more free
+  slots than the pool had before the take (the survivors move into the victims' place; the freed VRAM is the
+  tail ABOVE the keep line, which is unmapped, not a slot) - so `alloc_slot` saw neither a free slot nor an
+  evictable one and died. The read ran 46 s because the demoted experts were the COLDEST of the tier: the
+  growth read's first 37.9 K tokens routed only to residents (pure hits need no slot), and the die came with
+  the first pick of a cold one near the chunk's end.
+* **Why "the cache must still evict" is not the fix, and the check the card asked for**: the card's own last
+  clause names the right behaviour, and the middle checks come back clean: after the rebuild `n_slots ==
+  n_active == n1` with the metadata resized to n1 (`:2287-2288`), `rebuild_free` gives every slot below the
+  line with `owner < 0 && qid == 0` to the free list exactly once (`:1652-1656`), and a demoted expert's old
+  slot counts once as free (its `owner` went -1 in step 2, batch 12's fix) while survivors count zero times
+  there and zero times in the queues. Survivors are deliberately invisible to eviction: their slot addresses
+  stand in every layer's `tab_blob` - the CUDA graphs read those pointers per token and NOTHING after a
+  kv_take rewrites them - so evicting a survivor into a reload would leave its table entry (and every graph
+  using it) on the wrong expert, silently. b4's one-way rule ("on this start nothing refills") was the right
+  invariant; the bug was that the miss path did not honour it. That invariant now says its own witness
+  (step 4's comment, `:2274-2283`).
+* **The fix - the give-way line's own promise**: `host_at[idx]` is the pinned RAM run the demoted bytes rest
+  in, and kv_take step 6 already pointed the device tables at it - the tokens the graph runs stream over the
+  bus already. The eager paths must do the same instead of demanding a slot. `ExpertCache::ram_at(l, e)`
+  (`:1195`) names that copy; `get()` hands it to a demoted miss BEFORE `alloc_slot` (`:1604-1618`, no slot,
+  no copy - the bytes were written once by kv_take before its stream wait, and nothing may queue a write
+  over a bus-read), `last_handle` goes -1 so no caller mistakes the pick for a slot. The three eager callers
+  that batch misses are met where they branch, so no copy_in is ever queued onto these bytes and no lazy
+  bookkeeping sees a slot handle: the prefill `exec` serves the pick straight from RAM (`:3081-3083`),
+  `prefetch_layer` does not prefetch demoted experts back (`:2936`), and the g_mv verify loop classifies the
+  pick as ready-at-once (`late = 0`, `:7240-7243`). `alloc_slot`'s die stays exactly where the review left
+  it - the honest end of a resident-start miss with neither room nor victim.
+* **OFF path**: one already-null array load per miss (`host_at` stands assigned-null for every non-elastic
+  start, so `ram_at` returns null and every path runs byte-identical); kv_grow, kv_take, the queues, the
+  frees and every gate are untouched by this fix.
+* **The row's witness**: the batch's FAIL note in `ik2_kv_start.sh` now names this class beside the memset
+  watch - a `tier gave way` line followed by a last log line of `expert cache: no slot free` says
+  `alloc_slot`'s die, the batch-14 class. `bash -n` clean.
+
+## NIT 1 -> done in the worktree: the brief repointed at the report that exists
+
+`REVIEW-BRIEF.md` (the manager's untracked input file - it is not in git and was never committed, nor is the
+plan it names) now spells the chain out where it said "PLAN-*.md, REPORT-*.md here": the plan is
+`PLAN-p125u-ik2-elastic-3.md`, the coder's report is the committed `FIX-REPORT.md` (this section is the
+round), whose sections chain back through `REPORT-p125e-ik2-elastic-1.md` and
+`REPORT-p125o-ik2-elastic-2.md`, and a fresh reader is told there is no `REPORT-p125u-ik2-elastic-3.md`.
+No code change; nothing committable (the file is deliberately untracked - committing the manager's brief into
+the branch is not the "rename or repoint" the review priced).
+
+## INFO 1 -> not changed, as filed
+
+kv_take demoting before a refusal is known (victims already copied out and freed while `freed == 0` returns
+false) is one-way by design and said twice: the refusal's stderr line (`:2306-2310`) and `err`
+(`:2347-2349`), with the batch-6 progress rule (`:2322-2323`) keeping the walk from demoting further. The
+tables stay consistent either way - step 6 runs on `n_taken`, not on `freed`. No change asked, none made.
+
+## INFO 2 -> not changed, as owned
+
+A CUDA mid-unit `shrink` refusal stranding that unit's granules below `mapped`'s floor is the prescribed
+rollback shape's cost, printed as it happens (`:318-319` of `ik2_vmm.hpp`'s account), always in the safe
+direction (the count never exceeds what is mapped, so no kernel is pointed at an unmapped VA), and its
+disarming was already owned in round 5. The row's witness (units_returned moves while free does not) is the
+review's, unchanged. A repair for an unobserved refusal is the class rounds 4/5 declined.
+
+## INFO 3 -> taken (`9e2c89d53`): the success return clears err
+
+`commit_all` writes the driver's sentence into the caller's `err` on every attempt, so a grow that refused,
+asked the tier and committed true carried the refused attempt's text out beside a `true`. Every caller reads
+`err` only on false, so no behaviour changed; the review's one-line close (`err.clear()` before the success
+return, `ik2_main.cu:691`) is in, with the why.
+
+## Verification (the plan's named module, one at a time; no GPU, no server)
+
+- `tests/ik2_plan_test.cpp` built fresh (`g++ -std=c++17 -Wall`, `scratch/ik2_plan_test_r8`) and run: **ok**,
+  no warnings; run again after both commits. The plan arithmetic and the straddle pin are untouched - the
+  fix is all in `ik2_main.cu`'s eager paths, and the round changes no `ik2_plan.hpp` figure.
+- Fresh build dir `scratch/build-ik2-elastic-3r` (CUDA 13.1, `CMAKE_CUDA_COMPILER` pinned, sm_75, Release):
+  configure exit 0, `--target saguaro-ik2` exit 0 with exactly the three standing warnings (`kFaRawQ4`,
+  `Shards::num`, `g_apu`), none near the change; `scratch/build3r-configure.log`, `scratch/build3r.log`.
+  The INFO 3 line rebuilt incrementally in the same dir: exit 0, same warnings (`scratch/build3r-info3.log`).
+- `bash -n tools/card_tests/ik2_kv_start.sh` clean; its gates unchanged (answer 200 + `alpha`, switch 200,
+  `set aside`), one FAIL-note clause added.
+- `git log --oneline 37c7523ca..HEAD -- engines serve/qfn_engine.py tools/saguaro` is empty - no Python,
+  nothing for extract_qfn_engine.py to regenerate; the round's diff names only `src/ik2/ik2_main.cu`,
+  `tools/card_tests/ik2_kv_start.sh` and `FIX-REPORT.md`. The added lines name no path, key or host string;
+  no new lock, no new stdout (the class watch rides the FAIL note's own stderr).
+- No GPU here: the driver-side proof is the mortar rerun - the same row passes when the 60K growth read
+  answers `alpha` after the give-way (the demoted picks' bus reads are its expected cost until the tier is
+  reloaded); the `no slot free` line must not appear after a `tier gave way` line.
