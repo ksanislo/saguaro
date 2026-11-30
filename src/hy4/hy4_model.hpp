@@ -239,6 +239,12 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> m;
+
+public:
+    /// (AMD, card batch 13) the iq light sets' scratch is made at the warm-up, after the plan placed everything:
+    /// across the load and warm-up only, its failure may take a layer's resident experts back off the card
+    /// (Impl::give_way_here).  ds4_iq's retry hook (iq::set_give_way), set by Model::load and null while answering.
+    static void iq_give_way(size_t bytes);
 };
 
 }  // namespace hy4

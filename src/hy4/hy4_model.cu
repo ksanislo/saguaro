@@ -603,11 +603,22 @@ struct Gpu {
     // (several tokens: each picked position's row once - kv_pick_union's slot [max_ctx], count, list and keys)
     int *pslot = nullptr, *pcount = nullptr, *plist = nullptr, *pkeys = nullptr;
 
+    // (card batch 13, AMD) the expert cache gives way: the load sets these while its own allocations run
+    // (Impl::load); a cudaMalloc that fails then lets Impl::give_way free one of this GPU's layers' resident experts
+    // and the malloc tries once more, instead of the load ending.  Null everywhere else: every other start,
+    // allocation and answer behaves exactly as before (and the hook is only ever set on the HIP build).
+    bool (*gives_way)(void*, Gpu*, size_t) = nullptr;
+    void* give_ctx = nullptr;
+
     template <typename T>
     bool alloc(T*& p, size_t n, std::string& err) {
         void* v = nullptr;
         const size_t b = std::max<size_t>(n * sizeof(T), 256);
-        const cudaError_t e = cudaMalloc(&v, b);
+        cudaError_t e = cudaMalloc(&v, b);
+        if (e != cudaSuccess && gives_way != nullptr) {   // (the expert cache gives way: once)
+            (void) cudaGetLastError();
+            if (gives_way(give_ctx, this, b)) e = cudaMalloc(&v, b);
+        }
         if (e != cudaSuccess) {
             err = "GPU " + std::to_string(dev) + ": cudaMalloc " + std::to_string(b >> 20) + " MiB: " +
                   cudaGetErrorString(e);
@@ -669,6 +680,69 @@ struct Model::Impl {
         mtp_crew->wait();
         cudaSetDevice(G[(size_t) head_gpu].dev);
         cudaStreamWaitEvent(G[(size_t) head_gpu].s, ev_mtp, 0);
+    }
+    // The expert cache gives way (AMD, card batch 13): the plan keeps what the load and the warm-up still allocate
+    // after placement off the expert residency (plan()'s HIP reserve), and an allocation that fails despite it does
+    // not end the start - as on the other engines, the experts give way.  A card's coldest give-up mid-start is a
+    // layer's resident block: give_way frees whole blocks (cudaFree, the device-side slot map all -1), the layer
+    // holding the most first, and only where the CPU lane can take the layer over (a partial() one), so no expert is
+    // left without a place to run.  HY4_HOT's swaps and HY4_PSTREAM's prompt copies ride those blocks: both are off
+    // once anything has been given back.  Asked from Gpu::alloc while Impl::load allocates (the gives_way hook) and
+    // from the iq light sets' scratch through the warm-up (ds4_iq's own retry, iq::set_give_way); nowhere else.
+    std::mutex give_mu;
+    size_t gave_mb = 0;   // (MB of resident experts given back this start: the load's NOTE line)
+    static bool give_way_cb(void* ctx, Gpu* gp, size_t bytes) { return ((Impl*) ctx)->give_way(*gp, bytes); }
+    bool give_way(Gpu& gp, size_t bytes) {
+        std::lock_guard<std::mutex> lk(give_mu);
+        if (ps.on) return false;   // (pstream's copies would still copy into a block it gave back)
+        cudaSetDevice(gp.dev);
+        cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        const int gi = (int) (&gp - G.data());
+        size_t freed = 0;
+        while (freed < bytes) {
+            Layer* best = nullptr;
+            for (Layer& l : L)
+                if (l.gpu == gi && !l.ext && l.experts != nullptr && l.n_res > 0 && !l.slot_of.empty() && l.partial() &&
+                    (best == nullptr || (double) l.blob * l.n_res > (double) best->blob * best->n_res))
+                    best = &l;
+            if (best == nullptr) break;
+            const int n0 = best->n_res;
+            const size_t blk = std::max((size_t) 256, best->blob * (size_t) n0);
+            void* old = best->experts;
+            (void) cudaFree(old);
+            auto& av = gp.allocs;
+            av.erase(std::remove(av.begin(), av.end(), old), av.end());   // (~Impl must not free it a second time)
+            gp.used -= blk;
+            if (gp.vbytes[kVWeights] >= blk) gp.vbytes[kVWeights] -= blk;
+            best->experts = nullptr;
+            best->n_res = 0;
+            std::fill(best->slot_of.begin(), best->slot_of.end(), -1);
+            if (best->slot_d != nullptr)
+                (void) cudaMemcpy(best->slot_d, best->slot_of.data(), sizeof(int) * best->slot_of.size(),
+                                  cudaMemcpyHostToDevice);
+            freed += blk;
+            gave_mb += blk >> 20;
+            std::fprintf(stderr, "saguaro hy4: GPU %d: the expert cache gives way: layer %d's %d resident experts "
+                          "(%zu MB) freed for a later allocation - they run on the CPU lane now\n", gp.dev, best->il,
+                          n0, blk >> 20);
+        }
+        (void) std::fflush(stderr);
+        if (freed == 0) return false;
+        hot.on = hot.want = hot.loaded = hot.learn = false;   // (the swaps ride the blocks given back)
+        ps_want = false;   // (and pstream's copies: a prompt reads its experts as without it)
+        return freed >= bytes;
+    }
+    bool give_way_here(size_t bytes) {   // (the light sets' scratch: the current device's GPU gives way)
+        if (G.empty()) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        for (Gpu& g : G)
+            if (g.dev == dev) return give_way(g, bytes);
+        return false;
     }
     // The DFly2 drafter (Options::dfly2; the pack's dfly_* lines and model.dfly_layers.* tensors), on the head's GPU:
     // n dense layers, layer i reading trunk layer tgt[i]'s latent cache and the picks that layer's indexer made for the
@@ -4949,6 +5023,12 @@ struct Model::Impl {
             }
         }
         // every GPU's layers, a thread a GPU (tensor parallel: every member's slices)
+#if defined(MAYA_USE_HIP)
+        // (card batch 13: while the load allocates, a cudaMalloc that fails after the plan takes a layer's resident
+        //  experts' VRAM back (Impl::give_way) instead of ending the start; the hook closes below, before the
+        //  fetch/pstream copies are built - nothing that rides the expert blocks runs while it is open)
+        for (Gpu& gp : G) gp.gives_way = &Impl::give_way_cb, gp.give_ctx = this;
+#endif
         if (tp > 1) {
             if (!load_tp(err)) return false;
         } else {
@@ -5202,6 +5282,18 @@ struct Model::Impl {
                 }
             }
         }
+#if defined(MAYA_USE_HIP)
+        // (the give-way window closes here: what follows - the fetch's copies, pstream's, the route - is built from
+        //  the placement as it now stands, and nothing after it may free a layer's experts block under it)
+        for (Gpu& gp : G) gp.gives_way = nullptr, gp.give_ctx = nullptr;
+        if (gave_mb != 0) {
+            char gb[240];
+            std::snprintf(gb, sizeof gb, "NOTE GPU memory ran short after the plan: %zu MB of resident experts gave "
+                          "way to the load's later allocations and run on the CPU lane; HY4_HOT and HY4_PSTREAM are "
+                          "off for this start", gave_mb);
+            info.push_back(gb);
+        }
+#endif
         // the GPU fetch (its copies in RAM first: the 4-bit copies take what RAM is left), then the 4-bit copies -
         // not where every expert runs on the GPU - and the prompt route; neither before auto has measured
         // (Model::load starts them then)
@@ -10937,11 +11029,31 @@ Model::~Model() {
 // the first request does not pay the GPUs' first launches of each kernel (CUDA loads a kernel's module at its first
 // launch), cuBLAS's start and the buffers made at their first use; then the state as loaded - position 0, no tokens,
 // the MTP cache empty, the counts as they were
+// (card batch 13, AMD) the iq light sets' scratch is made at the warm-up - after the plan placed everything on the
+// cards.  Across the load and the warm-up only, a set that does not fit takes a layer's resident experts back off
+// the card (Impl::give_way_here) instead of ending the start; Model::load keeps the pointer set from m->load's
+// success to its own end, null while the engine answers (a set that does not fit there says so as before).
+namespace {
+void* g_iq_give = nullptr;   // (Model::Impl*: the file scope cannot name the type; Model::iq_give_way casts it back)
+}  // namespace
+
+void Model::iq_give_way(size_t bytes) {
+    if (g_iq_give != nullptr) static_cast<Impl*>(g_iq_give)->give_way_here(bytes);
+}
+
 bool Model::load(const Options& o, std::string& err) {
     // (HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)
     if (const char* as = std::getenv("HY4_ATTN_SUB"))
         m->attn_sub = !o.mtp && o.gpus.size() <= 1 && o.tp <= 1 ? std::max(0, std::atoi(as)) : 0;
     if (!m->load(o, err)) return false;
+#if defined(MAYA_USE_HIP)
+    // (card batch 13: the light sets' scratch of the warm-up's first sets may give experts way - see above)
+    g_iq_give = m.get();
+    iq::set_give_way(&iq_give_way);
+    struct GiveOff {
+        ~GiveOff() { iq::set_give_way(nullptr); g_iq_give = nullptr; }
+    } give_off;
+#endif
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy
