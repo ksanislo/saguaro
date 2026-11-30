@@ -90,6 +90,11 @@ bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::Se
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
+// MP4 (Metal batch): one ConvState per batch slot (init_slots), and one interleaved T=1 window per slot row
+// (run_slot_rows) - the window's own state sets, its own head pick, committed per row (no drafting beside slots).
+bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
+bool window_run_slot_rows(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+                          std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -3831,6 +3836,13 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
+#if defined(SAGUARO_GPU_METAL)
+    // the Metal window keeps each conversation's running state in its own ConvState: the slots need no staging
+    // buffers here, only the window's own state sets (the session's device buffers are not what it reads).
+    slots_ = slots;
+    slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling (the Mac picks are greedy anyway)
+    return strata::metal_engine::window_init_slots(metal_, slots, err);
+#endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     // the commit record of a slot: kept count, last row, the rows' cells, then (per-slot positions) their blocks' (t, h, w)
     cb_ = 2 + (int64_t) max_t_ * (strata::kernels::slot_rope_enabled() ? 4 : 1);
@@ -4318,6 +4330,21 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    (void) pool;
+    (void) user;
+    // MP4 P2: the window runs one T=1 window per row - that slot's ConvState, its own head pick into out[],
+    // committed there (its row is always kept: --batch-mtp stays off on Metal).  No graph, no staging: the
+    // dispatch lists are the window's own per-conv caches.
+    const bool ok = strata::metal_engine::window_run_slot_rows(metal_, rows, S, tokens, pos, out, err);
+    if (ok) {
+        last_batch_ = true;
+        last_t_ = S;
+        progress_at("decode");
+        progress_beat();
+    }
+    return ok;
+#endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -4442,6 +4469,10 @@ bool Verifier::commit_slots(std::string& err) {
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+#if defined(SAGUARO_GPU_METAL)
+    (void) keep;   // MP4: run_slot_rows committed each slot's kept row per row (one a window, --batch-mtp off)
+    return true;
+#endif
     const int S = last_t_;
     const Clock::time_point t0 = Clock::now();
     const int64_t CB = cb_;

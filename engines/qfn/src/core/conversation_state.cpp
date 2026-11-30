@@ -198,9 +198,15 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
 #if defined(SAGUARO_GPU_METAL)
 }  // namespace strata::core
 namespace strata::metal_engine {
-// the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers
-bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& error);
-bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& error);
+// the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers.
+// The session says WHICH conversation's state set it is (the window runs one per batch slot, MP4 P1).
+bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss,
+                            std::string& error);
+bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss,
+                               std::string& error);
+// a batch slot copy's direct route (SAGUARO_SLOT_COPY_DIRECT): one conversation's running state into another's
+bool window_checkpoint_copy(const strata::core::SessionState* from, const strata::core::SessionState* to,
+                            int64_t tokens, std::string& error);
 }  // namespace strata::metal_engine
 namespace strata::core {
 #endif
@@ -208,8 +214,8 @@ namespace strata::core {
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
                                   const ModelGeometry& g, std::string& error) {
 #if defined(SAGUARO_GPU_METAL)
-    (void) ss; (void) g;
-    return strata::metal_engine::window_checkpoint_save(c, error);
+    (void) g;
+    return strata::metal_engine::window_checkpoint_save(c, &ss, error);
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
@@ -245,7 +251,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                                      const ModelGeometry& g, std::string& error) {
 #if defined(SAGUARO_GPU_METAL)
     (void) g;
-    if (!strata::metal_engine::window_checkpoint_restore(c, error)) return false;
+    if (!strata::metal_engine::window_checkpoint_restore(c, &ss, error)) return false;
     ss.ple_prev[0] = c.ids.size() >= 2 ? c.ids[c.ids.size() - 2] : -1;
     ss.ple_prev[1] = c.ids.size() >= 1 ? c.ids[c.ids.size() - 1] : -1;
     return true;
@@ -279,6 +285,16 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     // sessions carved alike on the same device (a stage's own session and its batch slots): the same bytes into
     // the same places, through copy() like the restore (the private non-blocking stream, complete on return unless
     // `queued`: then the caller synchronizes the device).
+#if defined(SAGUARO_GPU_METAL)
+    (void) g; (void) queued;
+    // the running state is the Metal window's (one set per conversation, MP4 P1): the session's own state buffers
+    // are not what it reads (and the stream path gave them back).  The K/V moves through the snapshot route.
+    if (!strata::metal_engine::window_checkpoint_copy(&from, &to, (int64_t) ids.size(), error)) return false;
+    const size_t tokens = ids.size();
+    to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+    to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    return true;
+#endif
     ConversationStateSizes zf, zt;
     if (!checkpoint_targets(from, g, ids.size(), zf, error) || !checkpoint_targets(to, g, ids.size(), zt, error))
         return false;
