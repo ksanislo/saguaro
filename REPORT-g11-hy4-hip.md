@@ -35,6 +35,12 @@ v1.1.6x-v1.1.7x intake), so of the audit's three sites only two needed changes:
    does not, so the HIP compile of `to16` failed on `__float2half_rn` until the same line #1153 added fixed it.
    `docs/HY4-FLASH.md`: the switch paragraph (both names, the AMD auto) and the AMD bullet (offered now, card
    run pending, per-card FP16 rule).
+   *Re-anchored after the round-3 merge (a4d60e99d, review round-4 nit 1): this item describes the pre-merge
+   shape. At HEAD the merge takes upstream's own #1153 whole - `HY4_VISION_F16` is CUDA-only again
+   (hy4_vision.cu:441-445), the HIP side runs upstream's `fp16` staging, the auto scopes at hy4_vision.cu:454-457,
+   and the pinned "GEMMs on FP16 tensor cores" print covers the fp16 path too (hy4_vision.cu:464-465). The card
+   test pins those strings and the gfx906/gfx10xx scoping, none of which the merge changed; FIX-REPORT.md
+   (round-3 section) carries the resolution site by site.*
 2. Offer on AMD (7aa5cdd77):
    - `saguaro.py`: hy4 out of `NO_ENGINE["hip"]` (:781, now an empty hip list with the reason noted); the check_pc
      hint for hy4 says "or AMD GPUs (--backend hip)"; `family_fit`'s four-equal-16-GB recommendation is NVIDIA-only
@@ -108,11 +114,13 @@ v1.1.6x-v1.1.7x intake), so of the audit's three sites only two needed changes:
    VRAM INFO and `--reserve-gb` behaviour on the 16 GB card (the expert fill must not overcommit).
 8. Before anyone believes Hy4 pictures on an RDNA 2 PC (review finding 4): one vision run on gfx1030 - it is a
    supported HIP arch and the only real card where the FP16 vision auto turns the new path on
-    (`hy4_vision.cu:392` matches gfx906/gfx10xx, the 9070 XT keeps BF16); if hipBLAS `GemmEx` with 16F operands /
-    32F output is not supported there the tower stops at the `VB` check with no third fallback.
+   (`hy4_vision.cu:455-456` matches gfx906/gfx10xx post-merge - was :392 before a4d60e99d - the 9070 XT keeps
+   BF16); if hipBLAS `GemmEx` with 16F operands / 32F output is not supported there the tower stops at the `VB`
+   check with no third fallback.
 9. A gfx908 box (CDNA 1, MI100 - a supported HIP arch in `HIP_ARCHS_WAVE64`, saguaro.py:127, and a measured card row
    of this repo's at README.md:128/:206) is a second gfx1030-style GemmEx question for the vision tower (round-2
-   finding 3): #1153's auto at `hy4_vision.cu:392` is scoped gfx906/gfx10xx, so a gfx908 tower keeps the BF16
+   finding 3): #1153's auto at `hy4_vision.cu:455-456` (post-merge; :392 before a4d60e99d) is scoped
+   gfx906/gfx10xx, so a gfx908 tower keeps the BF16
    `GemmEx` and its support there is open Q1's unproven point - if anyone has one, the same item-8 vision run answers
    it, and the same `VB` stop is the failure mode.
 
