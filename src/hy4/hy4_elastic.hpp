@@ -37,7 +37,8 @@ inline int64_t host_step_cells(int64_t step) {
 // gate beside them): one elastic step of positions, not --max-context (G4).  A large ceiling must not change the
 // expert placement at the load: what a conversation reaches is backed / pinned a step at a time after that
 // (kv_grow_rows, kv_grow_pool, kv_host_grow), and a machine that runs out says so per request, as GLM's elastic
-// contexts do.  `elastic` false (HY4_KV_VRAM_ELASTIC=0, a HIP build) charges the whole context, as the eager
+// contexts do.  `elastic` false (HY4_KV_VRAM_ELASTIC=0, or a HIP build whose ROCm or GPU has no virtual memory API -
+// G12 gives AMD the same reservation where hipMemCreate / hipMemMap are there) charges the whole context, as the eager
 // allocation costs.
 inline int64_t charged_rows(int64_t max_ctx, bool elastic, int64_t step) {
     return elastic ? std::min<int64_t>(max_ctx, host_step_cells(step)) : max_ctx;
