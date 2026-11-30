@@ -73,7 +73,11 @@ not a TP-only path: the CUDA single-card elastic start was simply never card-tes
   the same shape, from the same snippet as saguaro-ik2's own check (:1056-1094), with the alignment-0 reserve and
   the RECOMMENDED granularity this branch asks for. It prints `Saguaro: saguaro-hy4 grows its K / V on HIP virtual
   memory`, or `this ROCm has no hipMemCreate / hipMemMap - saguaro-hy4 keeps its K / V one allocation`.
-* `vmm_granule()` gained a HIP definition (:406): the attribute, then the RECOMMENDED granule; 0 = cannot.
+* `vmm_granule()` gained a HIP definition (:406): the attribute, then ik2's granule guard (its `granule_rounding`,
+  `src/ik2/ik2_vmm.hpp:358-380`): the MINIMUM granule is the support test and the fallback, the RECOMMENDED one is
+  used only when it is a power of two and at least the minimum; 0 = cannot. (The review's nit 5: a recommended
+  under the minimum would answer "can", reserve, and then refuse every grow's `hipMemCreate` per request instead
+  of starting eager.)
 * `vram_lazy()` (:2036) is the env switch and, on HIP, `hip_vmm_here()` (:2049) - the macro present *and* every
   GPU in `G` saying it manages virtual memory, decided once the devices are open. With it the plan charges one
   elastic step at 32768, 131072 and 1048576 alike, which is the promise the window-8 check reads.
