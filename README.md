@@ -49,14 +49,15 @@ Qwen3.8-Flash-Next: 95 tok/s together. Every figure, ours and users': [BENCHMARK
 
 ## Runs here on
 
-| | 4x Tesla T4 | RX 9070 XT | Tesla P40 |
-| :-- | :-: | :-: | :-: |
-| Qwen3.8-Flash-Next · Inkling 2 Mini | ✓ | ✓ | ✓ |
-| GLM-5.3-Flash | ✓ | self-tests | |
-| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Hy4-Flash | ✓ | | |
+| | 4x Tesla T4 | RX 9070 XT | Tesla P40 | Apple M2 Max 32 GB |
+| :-- | :-: | :-: | :-: | :-: |
+| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓ |
+| Inkling 2 Mini | ✓ | ✓ | ✓ | |
+| GLM-5.3-Flash | ✓ | self-tests | | |
+| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Hy4-Flash | ✓ | | | |
 
-<sub>Our test machines, run before every release. The engines also build for other NVIDIA and AMD cards, Windows and
-Apple Silicon - see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
+<sub>Our test machines, run before every release. The engines also build for other NVIDIA and AMD cards and Windows -
+see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
 
 <details>
 <summary><b>See it run</b> - <code>./saguaro.sh top</code> on the 4x T4</summary>
