@@ -40,7 +40,7 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
 - **Server**: the thinking-note rewriter and streaming tool-call fixes (`serve/frontend.py`, `inkling_note`,
   `IK2_NOTE_MAX`), `IK2_HIDDEN_THINK` + `IK2_TEXT_PREFILL` in the config/prepare path, the #827 answer-cut
   error semantics (`EngineFault`), the dashboard's Small-aware `ik2Fields`, `serve/test_inkling2_nothink.py`,
-  `tools/test_setup_ik2_small.py`, `tools/test_inkling2v_patch.py`, the inkling2v vision patch.
+  `tools/test_inkling2v_patch.py`, the inkling2v vision patch.
 
 ## Kept ours deliberately
 
@@ -86,7 +86,11 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   drafter `verbatim`) is in and inert; the entry itself needs upstream's `ik2_fit` model=/`plan_gpus`/
   `max_gpus` tables and their catalog fields in our one-server `serve/models.py` - 1.2.6, like Ling's wiring.
   `saguaro.py` offers Mini (UD-Q4_K_XL, our file - not maya-l) and the Strata packs, as before; maya-l as
-  the setup's default file is also not taken.
+  the setup's default file is also not taken. Its test `tools/test_setup_ik2_small.py` stays out with it
+  (taken at the merge, dropped in the fix round): it does `import maya` - no such module here - and pins the
+  entry's upstream API (`IK2_KV`/`IK2_WARM` env, `ik2_fit` "small"/`model=`), so CI's
+  `unittest discover -s tools` could not even import it; 1.2.6 brings it back with the entry,
+  `import saguaro as maya` like its sibling `tools/test_setup_ik2.py`.
 - **Upstream's maya_bench "facts"** and their `GLM_LOG`/round fixtures: our bench has no `layout_fits`
   (dropped at U84a); `tools/test_bench.py` keeps our GLM_LOG, adds upstream's `deepseek_served` and
   `round_order` tests whose subjects the merged code has.
