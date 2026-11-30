@@ -8766,6 +8766,14 @@ QFN_METAL_OVERHEAD_GB = 12.0 * 1.073741824         # prompt buffers, K/V, the hy
 QFN_METAL_SHARE = 0.75                             # Metal's recommendedMaxWorkingSetSize, conservatively
 QFN_METAL_MTP_FROM_GB = 96
 QFN_METAL_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+# G13 (A1 parity item 7): why this menu stops at the trained 262144 while the CUDA / HIP one reaches 1M. The Metal
+# window rotates with its OWN plain cos/sin table (engines/qfn/metal/src/engine/window.cpp:563-570, bound to every
+# rope kernel at window.cpp:851/1902/2419 and prompt_chain.inc:236) and never reads the resolved rope config
+# (setup_host.cpp:151's rope_table_set is a no-op there), and the elastic SAGUARO_YARN_ELASTIC re-rotation entry
+# points are missing() stubs that stop the engine (stubs_saguaro.cpp:8 and :66-78, missing.cpp). 524288 / 1048576
+# join this list with the Mac writer passing the YaRN triple above 262144 AND the Metal window applying it - the
+# engine work is sized in REPORT-g13-metal-qfn-1m.md; tools/test_setup_qfn.py's MacContextG13 is the gate. (The K/V
+# is already lazily backed - window.cpp:579-588 - so a bigger ceiling will cost no memory at load on a 32 GB Mac.)
 # A streaming Mac's expert arena, set by the setup: the engine's own sizing reads macOS's free memory at the start, which
 # on a 32 GB M2 Max with apps closed gave 3.8 GB (IQ3_S: 7.7 tok/s) where 12 GB ran at 15 and 15 GB at 13-19 tok/s with
 # no swapping while it answered.  Metal's share of the memory, less what the process holds beside the arena (measured
