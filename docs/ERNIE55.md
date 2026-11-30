@@ -2,7 +2,7 @@
 
 **[ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)** (Baidu, Apache 2.0
 ([LICENSE.ernie55](../LICENSE.ernie55)); ~300 B parameters, 512 routed experts a layer, 10 picked a token) runs on
-the DeepSeek engine, `saguaro-ds4` (#1232), from [peasantsmith's Maya GGUF
+the DeepSeek engine, `saguaro-ds4` (upstream PR #1360), from [peasantsmith's Maya GGUF
 quants](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF): `./setup.sh --model
 ERNIE-5.5-Flash` asks which of its three sizes to get (Maya-XS IQ1_S 65 GB, Maya-S IQ2_XXS 81 GB, Maya-M IQ3_S
 127 GB of VRAM + RAM; `--model-dir <folder of the shards>` takes files you already have) and writes the run config
