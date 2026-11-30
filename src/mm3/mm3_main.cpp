@@ -698,7 +698,8 @@ struct SlotStore {
                 p->meta = meta;
                 p->n = state.size();
                 p->img = img;
-                p->toks_off = img + 32 + ident.size();   // (inside the .meta's bytes staged after the image)
+                p->toks_off = img + 24 + ident.size();   // (inside the .meta's bytes staged after the image: magic,
+                                                         //  il, ident and nt come before the tokens - 8 + 8 + ident + 8)
                 p->t0 = t0;
                 park_post(m, std::move(p));
                 return;
