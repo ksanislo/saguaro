@@ -145,12 +145,44 @@ static void many_gates_test() {
     check(strata::core::host_gate_epoch(gs[0]) == 0, "no epoch moved in the many-gates test");
 }
 
+// 6. Review #12 F2: the writer sites read the Part-2 bound INSIDE the gate. A trim shrinks `backed` only under
+// the exclusive hold, so a bound a reader read after entering stays true until it leaves - the enqueue cannot
+// land past a registration that shrank after the check. (Read BEFORE the enter, it could.)
+static void bound_inside_gate_test() {
+    constexpr int kIters = 20000;
+    HostGate g;
+    g.backed.store(1000, std::memory_order_relaxed);
+    strata::core::QsaState st;
+    st.host_elastic = 0;
+    st.host_gate = &g;
+    std::atomic<bool> stop{false};
+    std::atomic<int> moved{0};
+    std::thread trimmer([&] {   // grow/trim flip the extent under the exclusive hold, as layer.cpp does
+        for (int64_t i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+            strata::core::host_gate_lock(g);
+            g.backed.store((i & 1) ? 1000 : 10, std::memory_order_release);
+            strata::core::host_gate_unlock(g, /*bump=*/true);
+            std::this_thread::yield();
+        }
+    });
+    for (int i = 0; i < kIters; ++i) {
+        strata::core::HostGateGuard hg(&g);                          // enter first ...
+        const bool covers = strata::core::qsa_host_write_covers(st, 500);   // ... then the bound
+        for (int k = 0; k < 8; ++k) std::this_thread::yield();      // the "enqueue"
+        if (covers != (g.backed.load(std::memory_order_acquire) >= 500)) ++moved;
+    }
+    stop = true;
+    trimmer.join();
+    check(moved.load() == 0, "a bound checked inside the gate holds until the enqueue leaves");
+}
+
 int main() {
     ordering_test();
     epoch_test();
     bound_test();
     nesting_test();
     many_gates_test();
+    bound_inside_gate_test();
     if (g_failures.load() == 0) {
         std::printf("host_gate_test: all checks passed\n");
         return 0;

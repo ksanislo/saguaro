@@ -2174,8 +2174,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         }
         // P125z2: the drafter's prompt rows [c0, c0+nb) write the elastic host copy too: same gate, same
         // bound - suppressed (with a ring event) when the registration does not cover them.
-        const bool dhost_covers = qsa_host_write_covers(st, c0 + nb + s.page_size);
         strata::core::HostGateGuard dhost_gate(st.host_gate);
+        const bool dhost_covers = qsa_host_write_covers(st, c0 + nb + s.page_size);   // (inside the gate: review #12 F2)
         if (st.kv_q4) {
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs,
                                           dhost_covers ? &st.host : nullptr);
@@ -3971,14 +3971,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool host_by_dma = staged && kv_host_dma;
                         // P125z2 Part 2: the append writes host rows [p0, p0+T): suppressed if the elastic
                         // registration does not cover them (ring event), and enqueued under the pool gate.
-                        const bool host_covers = qsa_host_write_covers(st, p0 + T + s.page_size);
-                        const strata::kernels::KvHostPools* host_w =
-                            (host_by_dma || !host_covers) ? nullptr : &st.host;
                         {   // P125z2 FIX-FIRST 6: the guard spans the host-writing ENQUEUE only (the append, the DMA
                             // and the keep/fingerprint below). It closes before the debug SAGUARO_SEL_OVERLAP /
                             // SAGUARO_IDX_FP16_CHECK / SAGUARO_QSA_DUMP blocks, whose cudaStreamSynchronise, file I/O
                             // and dump mutex would otherwise be held against a give-back waiting to drain this reader.
                         strata::core::HostGateGuard host_gate(st.host_gate);
+                        // review #12 F2: the bound is read INSIDE the gate, so no trim can shrink it before the enqueue
+                        const bool host_covers = qsa_host_write_covers(st, p0 + T + s.page_size);
+                        const strata::kernels::KvHostPools* host_w =
+                            (host_by_dma || !host_covers) ? nullptr : &st.host;
                         if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(Vc, T * 2, m.cs);
@@ -4004,7 +4005,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 kv_append(Kc, Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                           host_w, staged ? stg : nullptr);
-                            if (host_by_dma)
+                            if (host_by_dma && host_covers)   // (review #12: the DMA writes host rows too - same bound)
                                 strata::kernels::kv_unstage_to_host(pools_of(*stg, m.ident_table), st.host,
                                                                     core::qsa_kv_format(st), p0 / s.page_size,
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);

@@ -2598,14 +2598,15 @@ bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaStat
             // host pointers - elastic copies only cover `backed` - so the host half is clamped to the live
             // registration (rows past it hold nothing: their pages were given back) and the enqueue crosses
             // the pool's gate. A pass that reaches past `backed` records one ring event.
-            (void) qsa_host_write_covers(st, p0 + lim);
-            const int64_t hlim = st.host_gate == nullptr
-                                     ? lim
-                                     : std::max<int64_t>(0, std::min<int64_t>(lim, st.host_gate->backed.load(std::memory_order_relaxed) - p0));
             {   // P125z2 FIX-FIRST 6: the guard covers the re-rotation ENQUEUE only. The cudaStreamSynchronize below
                 // is OUTSIDE the hold (the plan rule: never a guard across a synchronize) - a give-back waiting to
                 // drain this thread's reader count would otherwise stall for the whole re-rotation.
                 strata::core::HostGateGuard host_guard(st.host_gate);
+                // review #12 F2: bound and clamp read INSIDE the gate - a trim cannot shrink `backed` before the enqueue
+                (void) qsa_host_write_covers(st, p0 + lim);
+                const int64_t hlim = st.host_gate == nullptr
+                                         ? lim
+                                         : std::max<int64_t>(0, std::min<int64_t>(lim, st.host_gate->backed.load(std::memory_order_relaxed) - p0));
                 if (hlim > 0 && st.host.k_q != nullptr) strata::kernels::kv_q8_rerotate(st.host.k_q, st.host.k_scale, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
                 else if (hlim > 0 && st.host.k_pool != nullptr) strata::kernels::kv_f16_rerotate(st.host.k_pool, nullptr, 0, nb, p0, hlim, tab_dev, s, cs, pthw_dev, pb);
                 if (st.kv_mode != 1) {   // a streamed state's VRAM refills from its host copy (reset below)
