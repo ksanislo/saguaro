@@ -1,4 +1,4 @@
-**FIX-FIRST is resolved** (manager, CARD-RESULT-batch8.md): the code side is in (797b0f838, re-verified in rounds 2 and 3 below); the mortar
+**The manager's card-batch-8 item is resolved** (manager, CARD-RESULT-batch8.md): the code side is in (797b0f838, re-verified in rounds 2 and 3 below); the mortar
 rerun stays the manager's - this box has no AMD card.
 
 # G11 code review, round 3 (local agent) - Hy4-Flash on AMD (HIP)
