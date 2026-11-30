@@ -7369,17 +7369,15 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
     hip = pc.get("backend") == "hip"
     cfg_path = CN.locate(ROOT, "maya-ernie55")
     old = read_json(cfg_path)
-    gpus = len(pc["gpus"])
     args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", "1"]   # (one GPU a layer: what the engine's
-                                                                            #  ERNIE preflight takes; any other
+                                                                            #  ERNIE preflight takes, any other
                                                                             #  --tp it turns down and says so)
-    if gpus <= 1 and "--threads" not in args[:-1]:
-        args += ["--threads", "on"]              # (the chunked prompt path: what makes ERNIE's prompts fast)
     if "--prefill-chunk" not in args[:-1]:
         args += ["--prefill-chunk", "2048"]      # (the chunked path's window, docs/ERNIE55.md's config)
-    same_gpus = tp_keepable(old, pc)
-    kept = keep_args(old.get("args") or [], args, (("--tp",) if same_gpus else ()) +
-                     ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads", "--threads",
+    # (no --threads and no --tp above 1: ernie_supported forces --threads off and one GPU a layer, and the chunked
+    #  prompt path it writes this config for runs without either - docs/ERNIE55.md)
+    kept = keep_args(old.get("args") or [], args,
+                     ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads",
                       "--expert-profile", "--mmap-experts", "--parallel", "--ssd-cache"))
     rmark = None
     if hip and (old.get("env") or {}).get("SAGUARO_DS4_RESERVE_MIB"):

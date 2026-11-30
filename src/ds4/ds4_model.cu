@@ -24113,7 +24113,8 @@ struct Model::Impl {
     // forward (vLLM-ERNIE's and SGLang's models): see Geo's note.
     float *e_hc_head_fn = nullptr, *e_hc_head_scale = nullptr, *e_hc_head_base = nullptr, *e_mm_r = nullptr,
           *e_mm_t = nullptr;
-    // the chunked prompt path for ERNIE-5.5 (layer_chunk_ernie): not in this build yet - a prompt goes in windows
+    // the chunked prompt path for ERNIE-5.5: on unless DS4_ERNIE_CHUNKS=0 asks for windows (upstream's
+    // "not in this build yet" note predates layer_chunk_ernie, which is in and dispatched)
     bool ernie_chunks() const {
         static const bool on = std::getenv("DS4_ERNIE_CHUNKS") == nullptr || std::atoi(std::getenv("DS4_ERNIE_CHUNKS")) != 0;
         return on;   // (DS4_ERNIE_CHUNKS=0: prompts in windows)
