@@ -2397,6 +2397,20 @@ struct Model::Impl {
         }
         for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_gb * 1e9 - (double) scratch_bytes() -
                                                        (double) late.gpus[i].g.late;
+#if defined(MAYA_USE_HIP)
+        // (AMD, card batch 13: everything the engine still allocates on a card AFTER the plan placed its parts and
+        //  experts is charged here, before the expert residency is sized - ROCm keeps more of the free figure for
+        //  itself than the open's reading left room for: the 32K start died on a 198 MiB cudaMalloc 8 s into the
+        //  load and the 131K one on the iq light sets' scratch at the warm-up - 64 MB of int8 rows and their 8 MB
+        //  float twin (kLightMaxExp kLightRows rows of 8192: ds4_iq.cu), a set per device and stream, so two are
+        //  counted.  hipBLASLt's 64 MB workspace needs no charging here: prepare() above took it before the free
+        //  VRAM was read (batch 8's fix), and a card it would not sit on never allocates it (init_dev says so
+        //  once).  What is left - the warm-up's first kernels' buffers, the 198 MiB one and the runtime's own
+        //  growth - gets 320 MB on top.  Where an allocation still fails despite the reserve, the expert cache
+        //  gives way (Impl::give_way); the plan's budget prints as its own line below.)
+        const double hip_later = (double) (2u * (512u * 16u * 8192u + 512u * 16u * 1024u) + 320u * 1048576u);
+        for (double& f : free_b) f -= hip_later;
+#endif
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
         if (o.main_gpu >= (int) devs.size()) {
