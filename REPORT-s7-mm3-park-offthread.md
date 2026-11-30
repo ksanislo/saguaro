@@ -97,26 +97,35 @@ longer allocate per call: the index-key rows and the ring tags live in one grown
 
 ## Step 3 - the pool and the worker (`src/mm3/mm3_park.hpp`, host-only, no CUDA)
 
-**`ParkPool`** (`:37-185`) is the staging RAM: `open(cap)` is ONE allocation (`new uint8_t[]`, never value-filled
-- nobody reads a byte before the park writes it) plus a fixed array of block slots; `lease(bytes)` first-fits a
+**`ParkPool`** (`:42-197`) is the staging RAM: `open(cap)` is ONE allocation (`new uint8_t[]`) plus a fixed array
+of block slots, and - since the card round - it also TOUCHES the arena there: `MADV_HUGEPAGE` (advisory) and a
+memset, so every page is backed and huge-pageable before any park leases one. A lazy 8 GB arena otherwise pays a
+4 KiB page fault per page inside a park's COPY phase, and that phase is the one wait the serve thread still takes
+for a background park (`ParkQueue::wait_cache_copy`): faulting at open moves a whole fault storm off the park's
+clock (a second or two of engine start per pool GB, before the engine prints READY); `lease(bytes)` first-fits a
 hole, aligned to 64, and splits it, `release()` puts the run back and merges with its neighbours, so the arena
 comes back whole. Nothing in `lease` / `release` allocates after `open()`: a park picks a hole and marks it used.
-The cap is the cap - a park bigger than what is free is refused, never grown into.
+The cap is the cap - a park bigger than what is free is refused, never grown into (and the refusal now says so in
+the log - see step 4).
 
 What is gone is the per-park allocation of the conversation's own bytes: the arena, the block slots, the job `plans`
 and the grown-once `ic_scratch` / `tag_scratch` are all opened or reserved once. A park is not *literally*
 zero-allocation, and the review's L1 is right to say so: each one still makes a few small objects of its own - the
-`Park` and its node in `SlotStore::parks` (`mm3_main.cpp:665`, `:632`), one `shared_ptr<Entry>` and two
-`std::function`s in the queue (`mm3_park.hpp:194-195`, `:212`) - bytes of bookkeeping beside the gigabytes of state
+`Park` and its node in `SlotStore::parks` (`mm3_main.cpp:677`, `:644`), one `shared_ptr<Entry>` and two
+`std::function`s in the queue (`mm3_park.hpp:209-210`, `:227`) - bytes of bookkeeping beside the gigabytes of state
 the old path allocated and copied, and nothing on the copy's own path.
 
-Its size (`SlotStore::park_setup`, `src/mm3/mm3_main.cpp:531-546`): `SAGUARO_MM3_PARK_MB` MiB when set (0: the
+Its size (`SlotStore::park_setup`, `src/mm3/mm3_main.cpp:526-545`): `SAGUARO_MM3_PARK_MB` MiB when set (0: the
 background park is off and every save is the inline one above), else **a quarter of the RAM budget the engine
-already publishes for exactly this - the pinned host K/V, `INFO kv_ram_bytes`** - clamped to [512 MiB, 4 GiB].
-The pool is opened once per serve loop (solo or `--parallel`, never both), and `close()` gives the whole arena
-back at the engine's end - and refuses to while any block is leased.
+already publishes for exactly this - the pinned host K/V, `INFO kv_ram_bytes`**, capped at half of what the host
+can still give (`mm3::os::ram_avail()`, unknown skips the cap), clamped to [512 MiB, 32 GiB]. The 4 GiB top of
+the first revision made the feature a no-op for the size class it exists for - a 100K-token park stages 7.88 GB
+(the manager's card) and every such park took the inline fallback - so the clamp sits above whole parks of that
+class now (the card box's quarter of its 31 GiB K/V RAM = 7920 MiB = 8.3 GB, which holds the image and its
+.meta). The pool is opened once per serve loop (solo or `--parallel`, never both), and `close()` gives the whole
+arena back at the engine's end - and refuses to while any block is leased.
 
-**`ParkQueue`** (`:188-351`) is the mover, in two stages of their own so a slow SSD never holds up the next
+**`ParkQueue`** (`:203-366`) is the mover, in two stages of their own so a slow SSD never holds up the next
 park: stage 1 lands the bytes (`Model::park_capture`), stage 2 writes the files. Every job carries its own `key`
 and the `cache` it was copied from (0 solo, the sequence's number under `--parallel`), so the waits name exactly
 what the serve loop needs - `wait_copy(key)`, `wait_cache_copy(cache)`, `wait(key)`, `flush()` - and a wait for
@@ -127,17 +136,17 @@ the serve thread, which frees their blocks; `stop()` joins the threads after the
 or write is never freed or unregistered until that copy completed:
 
 1. **the pool cannot hand out a pending block.** `copy_pending(id)` is set the moment the park takes the block
-    (with its gate already recorded, `mm3_main.cpp:660-664`); `release(id)` returns false and gives nothing back
-   while it is set (`mm3_park.hpp:144-152`), and a block that is not released is by construction never in a hole,
+    (with its gate already recorded, `mm3_main.cpp:672-675`); `release(id)` returns false and gives nothing back
+   while it is set (`mm3_park.hpp:159-166`), and a block that is not released is by construction never in a hole,
    so no other park can be leased those bytes. `tests/mm3_park_test.cpp` pins all of that with a faked copy.
  2. **the pending flag is only cleared after the copies are waited for.** `park_capture` ends with
     `cudaEventSynchronize` on the job's own park-done events (`mm3_model.cu:4958-4966`); only then does the worker
-    clear it (`mm3_main.cpp:595-599`), and `park_end` waits once more on the job's park streams for the paths that fail
+     clear it (`mm3_main.cpp:604-613`), and `park_end` waits once more on the job's park streams for the paths that fail
     before that. `SlotStore` frees the block in `reap()`, which only ever sees jobs that reached a terminal phase.
 3. **the arena itself outlives every copy of every park.** The pool has no path that frees or re-registers a
    block (there is no `cudaHostRegister` on it at all: the arena stays pageable memory, exactly like the
    `std::vector` scratch the old code D2H'd into), `close()` refuses while anything is leased, and
-    `SlotStore::finish()` (`mm3_main.cpp:561-567`) does `flush()` - every park in flight, copies included, landed -
+     `SlotStore::finish()` (`mm3_main.cpp:570-576`) does `flush()` - every park in flight, copies included, landed -
     before `stop()` and `close()`. Both serve loops call it while the `Model` is still alive, so the park slots' streams
     and events are destroyed after (`~Impl`, `mm3_model.cu:1278-1291`). And `SlotStore` declares its `queue` after
     `pool` and `parks` (`mm3_main.cpp:433-438`): members destruct in reverse, so even a `finish()` skipped by an
@@ -151,39 +160,87 @@ or write is never freed or unregistered until that copy completed:
 
 ## Step 4 - the serve loops (`src/mm3/mm3_main.cpp`)
 
-* solo, `serve():884-907`: the cache the request drops is parked (`slots.save(m, state)`), then
+* solo, `serve():886-894`: the cache the request drops is parked (`slots.save(m, state)`), then
   `slots.await_cache(0)` and only then the read-back / the read. The conversation is "parking" between those: its
   copy lands while the serve thread does the restore bookkeeping, and its **file** is written behind, during this
   request's read and decode - which is the multi-second part that used to block.
-* `--parallel`, `admit():1613-1632`: the same for the sequence it picked (`slots.save(m, S.state, best)`,
+* `--parallel`, `admit():1614-1622`: the same for the sequence it picked (`slots.save(m, S.state, best)`,
   `slots.await_cache(best)`). A sequence whose park is still copying that nobody needs stays untouched while its
   file is written; a request that takes a sequence whose park is still copying waits for **that** copy only -
   other conversations' decode steps and every park's file write run beside it. `pick_slot` and its rule (and
   `mm3_slots_test`) are untouched.
 * a conversation **still parking** is not parked twice (`save()` checks the pending parks' tokens as it checks the
-  saved ones, `:670-674`), and a request that continues a parking conversation past the cache waits for that one
-  park by name before its read-back, because its file is exactly the read it wants (`load():745-756`).
-* `QUIT`, the engine's end (`:833`, `:1776-1784`) park what is left, and `SlotStore::finish()`
-  (`:585-592`) waits for every park of the run before the engine exits, then stops the threads and gives the
+  saved ones, `:655-659`), and a request that continues a parking conversation past the cache waits for that one
+  park by name before its read-back, because its file is exactly the read it wants (`load():742-752`).
+* `QUIT`, the engine's end (`:831`, `:1779-1783`) park what is left, and `SlotStore::finish()`
+  (`:570-576`) waits for every park of the run before the engine exits, then stops the threads and gives the
   pool's RAM back.
 * **unchanged, on purpose:** the `.bin` bytes (the image is `state_save`'s byte order, layer by layer), the
   `.meta` bytes (same two magics, identity, token count, tokens), the `conv-<hash>` names, the `.tmp` + rename
-  discipline, the folder trim and the `NOTE sessions:` wording. No protocol line changed and none was added: the
-  worker prints nothing - the serve thread prints the NOTE lines when it reaps (`reap():535-548`), so the
-  protocol stream is still written by one thread only. One thing does move, and the manager's card test should
-  expect it: a background park's `saved a conversation ...` NOTE is printed when the park is reaped, which is the
-  *next* request through `await_cache` (`:552-556`, which calls `reap():535-548`) rather than the one that
-  triggered the save - the wording, the
-  arguments and the single-threaded stream are unchanged, only the request boundary it lands on. The only new line
-  in the log is one start-up NOTE naming
-  the pool ("conversations are set aside off the serve thread, into X GB of pooled RAM"); `READY`, `INFO`, `PP`,
-  `T`, `STAT`, `DONE`, `ERR` are untouched.
+  discipline, the folder trim and the wording of the `NOTE sessions:` lines that already existed. The worker
+  prints nothing - the serve thread prints the NOTE lines when it reaps (`reap():547-560`), so the protocol
+  stream is still written by one thread only. One thing does move, and the manager's card test should expect it:
+  a background park's `saved a conversation ...` NOTE is printed when the park is reaped, which is the *next*
+  request through `await_cache` (`:564-568`, which calls `reap():547-560`) rather than the one that triggered
+  the save - the wording, the arguments and the single-threaded stream are unchanged, only the request boundary
+  it lands on. `READY`, `INFO`, `PP`, `T`, `STAT`, `DONE`, `ERR` are untouched.
+* **added by the card round** (`save()`, `:689-709`): one NOTE per park naming WHICH path it took, printed by the
+  serve thread the moment the fork happens - `parking a conversation of N tokens: background, into the pool of
+  X GB` when the job is queued, `parking a conversation of N tokens: inline, no room in the pool of X GB` (lease
+  refused) or `... inline, <why>` (park_begin refused) when the pool is on but the park falls back. The card run
+  proved the log could not answer that question, and the answer was the finding: the 100K park went inline. With
+  the pool OFF (`SAGUARO_MM3_PARK_MB=0`) neither line prints - the OFF arm's log stays byte-identical.
 * fallbacks: `SAGUARO_MM3_PARK_MB=0`, a park bigger than the pool, all four job slots busy, or a park that would
-  not start all fall back to the inline save quoted in step 1 - byte-identical behaviour to before this change.
+  not start all fall back to the inline save quoted in step 1 - byte-identical behaviour to before this change,
+  and (since the card round) announced as inline in the log whenever the pool was on and it still happened.
+
+## Card round (11-30): the 100K park beside a decoding stream - FIX-FIRST
+
+The manager's card (`ref/card-mm3-100k.out`, `ref/card-mm3-100k-on-engine.log`, dev + this branch on 4x T4,
+`SIZE=100000`): B's longest gap 22.2 s with the feature ON vs 19.4 s OFF - the off-thread park did not keep B
+streaming. Checked in the order the card asked:
+
+* **Did this park take the inline fallback? Yes - that is the whole finding.** The pool came up at 4.0 GB (the
+  default's [512 MiB, 4 GiB] clamp; the box's `kv_ram` is 31 GiB, a quarter of it is 7920 MiB - clamped away), the
+  conversation staged 7.88 GB, `pool.lease()` refused, and `save()` fell through to the inline write on the serve
+  thread, exactly the rule "a conversation bigger than the free pool is written inline as today". B's 22.2 s gap
+  is that write; B's 19.4 s gap on the OFF arm is the same write by the same code. The log could not show which
+  path ran (both end in the same `saved a conversation ...` NOTE) - fixed: `save()` now notes
+  `parking a conversation of N tokens: background ...` or `... inline, no room in the pool of X GB` at the fork
+  (step 4).
+* **Sizing** (`park_setup`): the top clamp is 32 GiB (was 4), still under half of `os::ram_avail()` when known;
+  the card box now defaults to 7920 MiB = 8.3 GB of pool, which holds the 7.88 GB image + .meta, so its 100K
+  parks go background. A park still bigger than the pool (or every job slot busy) writes inline - with a note.
+* **Arena touched at `open()`** (step 3): a fresh 8 GB arena was 2M lazy pages, and the first park through it
+  faulted every page *inside its copy phase* - the one phase the serve thread still waits on
+  (`ParkQueue::wait_cache_copy`). `open()` now memsets it and asks for huge pages; the park's copy is a
+  bandwidth pass again.
+* **Every wait the serve/decode thread can hit while a park job runs** (the card's list, audited item by item):
+  `park_capture`'s `cudaEventSynchronize` on the job's gate (`mm3_model.cu:4910-4918`) runs only on
+  `ParkQueue`'s copy worker - `park_capture` is called from exactly one place, the copy lambda
+  (`mm3_main.cpp:604`), never from the serve thread; the only D2H a park does (the index keys) rides the job's
+  own `cudaStreamCreateWithFlags(..., cudaStreamNonBlocking)` stream (`mm3_model.cu:4882`, `:4948`), so it
+  cannot serialize with the decode stream `d.s` or the legacy default stream - and the K/V bytes never touch
+  PCIe at all, they are read out of the host streaming copy (`l.kvh.kc/vc`), only the index keys (a few percent
+  of the image) cross the bus; the pool and queue mutexes are never held across a CUDA wait or a copy body
+  (`run1` / `run2` unlock around `job.copy` / `job.write`, `mm3_park.hpp:326, :349`), and the model's only mutex
+  (`mm3_model.cu:2584`) is the expert loader's, which no `park_*` call takes; the park path allocates nothing on
+  the device (arena once at open, one stream + two events per job slot, made once). What is left for the serve
+  thread is by design and short: `wait_cache_copy` when a request reads INTO the just-parked cache (that cache's
+  copy phase only - bounded by the staging memcpy, made fast by the sizing and the touched arena), and
+  `load()`'s wait for a park whose FILE the restore is about to read.
+* **Where the 0.4 GB/s save rate goes** (the card asked: pageable D2H? per-layer small copies? file write on the
+  same thread?): the measured run was the INLINE path on both arms, and there the file write IS on the serve
+  thread, after a full `cudaDeviceSynchronize` (`mm3_model.cu:4703-4706`): per layer, four `fwrite`s straight
+  from the host K/V arrays plus one synchronous index-key D2H and its `fwrite`. The 16.5-19.5 s are the 7.88 GB
+  going host RAM -> page cache -> SSD - a disk/page-cache rate (~0.4-0.48 GB/s), not PCIe (the PCIe part is only
+  the index keys); the background path keeps the same bytes and the same disk, but stages them with a memory
+  memcpy (now fault-free) and lets the writer thread pay the SSD while the serve loop decodes.
 
 ## Tests
 
-Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --output-on-failure`:
+Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --output-on-failure` (the card-round
+modules were re-run the same way in `scratch/d-sm75` at the fixed tip - all pass):
 
 | module | result |
 |---|---|
@@ -232,7 +289,13 @@ Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --out
     no warnings) and re-ran the modules above. The second review round (the park jobs' own stream / gate / done
     objects, the atomic job-slot flag, the `SlotStore` member order) rebuilt it in a NEW dir `scratch/c-sm75` with
     the same configure line: 60/60 steps, no errors (`scratch/build-sm75-c.log`), and re-ran the modules above from
-    there - all pass (sampler 40.5 s); `check_hip_compat.py` re-run, still passes.
+    there - all pass (sampler 40.5 s); `check_hip_compat.py` re-run, still passes. The card round (the path notes
+    and the sizing in `mm3_main.cpp`, the arena touch in `mm3_park.hpp`; `mm3_model.cu` untouched again) rebuilt it
+    in a NEW dir `scratch/d-sm75` with the same configure line, cleanly, and re-ran the five modules from there -
+    all pass (park 1.2 s, sampler 41.6 s): `scratch/cfg-d-sm75.log`, `scratch/build-sm75-d.log` (7/7, links
+    `saguaro-mm3`) and `scratch/build-sm75-d-final.log` (every `src/mm3` object recompiled from scratch into the
+    log: clean, only the pre-existing `mm3_os.hpp` / `mm3_kernels.cu` / `mm3_exl3.cu` warnings, none from the
+    touched files); `check_hip_compat.py` re-run at the fixed tip: still passes.
 * **HIP syntax check: NOT run** - `tools/hip_syntax_check.py` needs ROCm's clang and this box has none
   (`/opt/rocm/llvm/bin/clang++ not found`; no `hipcc`, `clang++` or `amdclang++` on PATH). What was checked
   instead: `tools/check_hip_compat.py` passes ("every CUDA name and header the HIP build compiles has a mapping,
@@ -247,11 +310,13 @@ Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --out
 1. **HIP not compiled here** (no ROCm on this box, see Build). `mm3_model.cu` did change this time, so only a
    ROCm box's `tools/hip_syntax_check.py` or a real AMD build closes that - the mapping check and the fact that
    no new CUDA name is used are the evidence in hand.
-2. **The pool's default size.** A quarter of `INFO kv_ram_bytes`, clamped to [512 MiB, 4 GiB], holds a couple of
-   default-format parks of ~16k positions; a conversation bigger than the free pool is written inline as today.
-   The manager's card test can watch both paths by setting `SAGUARO_MM3_PARK_MB` (e.g. `=0` for the old inline
-   behaviour, small to force the fallback on a long chat). Is a quarter the right share, or should it be a share
-   of the *free* RAM (the QFN park pool trims against `park_free_mib` / PSI; MiniMax has no such governor yet)?
+2. **The pool's default size - settled by the card, partly.** The first revision clamped a quarter of
+   `INFO kv_ram_bytes` to [512 MiB, 4 GiB]; the card showed the 4 GiB top turning the feature off for 100K+
+   conversations (7.88 GB > 4.0 GB pool -> inline), so the clamp is [512 MiB, 32 GiB] under half of
+   `os::ram_avail()` now, and every park says in the log which path it took. Unsettled: whether a quarter of the
+   K/V RAM is the right share in general - the QFN park pool trims against `park_free_mib` / PSI and MiniMax
+   still has no such governor, so a box under RAM pressure keeps its parks inline (with a note) rather than
+   squeezing. Worth a follow-up card run on a RAM-tight box if that configuration ever matters.
 3. **The arena is pageable**, so the index keys' D2H is still a synchronous copy (as the old per-call
    `std::vector` scratch was) - correctness unchanged, one DMA not overlapped. Pinning it would be faster but is
    exactly the RAM this engine must not pin twice (the streamed K/V is already pinned), and P125z2's rule is about
