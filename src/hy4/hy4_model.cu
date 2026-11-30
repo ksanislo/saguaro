@@ -619,6 +619,11 @@ struct Gpu {
     // sorted rows
     cublasHandle_t blas = nullptr;
     uint16_t *xh16 = nullptr, *wband = nullptr, *sh16 = nullptr;
+    // (mm_multi's prompt GEMMs over one x: the F16 rows gemm made last in xh16 - kept only within one mm_multi call)
+    bool x16_multi = false;
+    const float* x16_made = nullptr;
+    size_t x16_ld = 0;
+    int x16_T = 0, x16_k = 0;
     // (HY4_LAT16: a prompt chunk's latent rows in F16, made once a layer for the experts' gate / up sets - lat16_cur
     //  this layer's while its sets run, else nullptr)
     uint16_t* lat16 = nullptr;
@@ -1747,6 +1752,7 @@ struct Model::Impl {
     bool kv_vram_said = false;     // (G12: the one line saying the rows stay allocated whole here)
 #endif
     bool kv_said = false;
+    std::mutex kv_load_mu;            // guards kv_host / kv_said / spill setup and info pushes during parallel layer load
     // KV spill: the file; the newest positions' rows in RAM (sp_res a layer, 0: off), each layer copy's slots for a
     // read's rows from the drive (sp_f), the copies a layer (sp_m: its tensor-parallel members), the regions (an
     // indexed layer each: sp_nreg) - a region's first copy (its rows on the file: [0, sp_done)), the copies made so far
@@ -1799,6 +1805,7 @@ struct Model::Impl {
     // HY4_KV_SPILL_RES positions - before the first layer's rows
     bool sp_tried = false;
     bool kv_spill_on_plan(std::string& err) {
+        std::lock_guard<std::mutex> lk(kv_load_mu);
         if (sp_tried || o.kv_spill != 1 || spill()) return true;
         sp_tried = true;
         double left = 0;
@@ -1818,40 +1825,47 @@ struct Model::Impl {
     }
     // a layer copy's spill state (after its host rows): hidx / htag on its GPU, its slots, its lists
     bool spill_layer(Layer& l, Gpu& gp, int hi, std::string& err) {
-        if (sp_reg.empty()) {
-            sp_reg.assign((size_t) g.n_layer + 2, -1);
-            sp_lay.assign((size_t) sp_nreg, nullptr);
-            sp_cnt.assign((size_t) sp_nreg, 0);
-            sp_done.assign((size_t) sp_nreg, 0);
-        }
-        int& r = sp_reg[(size_t) hi];
-        if (r < 0) {
-            int n = 0;
-            for (int x : sp_reg) n += x >= 0;
-            if (n >= sp_nreg) {
-                err = "KV spill: more indexed layers than planned";
+        int r = -1, idx = 0, F = 0;
+        int64_t hres = 0;
+        {
+            std::lock_guard<std::mutex> lk(kv_load_mu);
+            if (sp_reg.empty()) {
+                sp_reg.assign((size_t) g.n_layer + 2, -1);
+                sp_lay.assign((size_t) sp_nreg, nullptr);
+                sp_cnt.assign((size_t) sp_nreg, 0);
+                sp_done.assign((size_t) sp_nreg, 0);
+            }
+            int& reg = sp_reg[(size_t) hi];
+            if (reg < 0) {
+                int n = 0;
+                for (int x : sp_reg) n += x >= 0;
+                if (n >= sp_nreg) {
+                    err = "KV spill: more indexed layers than planned";
+                    return false;
+                }
+                reg = n;
+                sp_lay[(size_t) reg] = &l;
+            }
+            r = reg;
+            idx = sp_cnt[(size_t) r]++;
+            if (idx >= sp_m) {
+                err = "KV spill: more copies of a layer than planned";
                 return false;
             }
-            r = n;
-            sp_lay[(size_t) r] = &l;
+            F = sp_f;
+            hres = sp_res;
         }
-        const int idx = sp_cnt[(size_t) r]++;
-        if (idx >= sp_m) {
-            err = "KV spill: more copies of a layer than planned";
-            return false;
-        }
-        const int F = sp_f;
         l.region = r;
-        l.hres = (int) sp_res;
-        l.fbase = (int) sp_res + idx * F;
+        l.hres = (int) hres;
+        l.fbase = (int) hres + idx * F;
         l.fcur = 0;
         l.gen = 0;
         l.fpos.assign((size_t) F, -1);
-        if (!gp.alloc(l.hidx, (size_t) o.max_ctx, err) || !gp.alloc(l.htag, (size_t) sp_res, err) ||
+        if (!gp.alloc(l.hidx, (size_t) o.max_ctx, err) || !gp.alloc(l.htag, (size_t) hres, err) ||
             !gp.alloc(l.mcount, 1, err))
             return false;
         CK(cudaMemset(l.hidx, 0xff, sizeof(int) * (size_t) o.max_ctx));
-        CK(cudaMemset(l.htag, 0xff, sizeof(int) * (size_t) sp_res));
+        CK(cudaMemset(l.htag, 0xff, sizeof(int) * (size_t) hres));
         int* hb = nullptr;
         const size_t nb = sizeof(int) * ((size_t) F * 6 + 64);
         if (cudaHostAlloc((void**) &hb, nb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -1860,35 +1874,38 @@ struct Model::Impl {
             return false;
         }
         std::memset(hb, 0, nb);
-        sp_host.push_back(hb);
         l.fgen = hb;
         l.miss = hb + F;
         l.hset = hb + 2 * (size_t) F;
         l.hdrop = hb + 4 * (size_t) F;
         l.hcount = hb + 6 * (size_t) F;
-        if (!sp_file.is_open()) {
-            if (!sp_file.open(sp_dir(), err)) {
-                err += " (--kv-spill-dir: a directory on an SSD with room for the rows)";
-                return false;
-            }
-            sp_io = std::make_unique<Crew>(std::max(4, std::min(16, (int) std::thread::hardware_concurrency() / 2)));
-            sp_mbs = sp_file.measure((size_t) 256 << 20, 4096, 2048);
-            double floor_mbs = 10.0;   // (an NVMe reads ~50 MB/s at one 4 KB read at a time, a SATA SSD ~30, a hard disk ~0.5)
-            if (const char* e = std::getenv("HY4_KV_SPILL_MIN_MBS")) floor_mbs = std::max(0.0, std::atof(e));
-            char sb[480];
-            std::snprintf(sb, sizeof sb, "INFO KV spill: the indexed layers' rows of the newest %lld positions in RAM "
-                          "(%.2f GB), the others in %s (up to %.1f GB; the drive reads %.0f MB/s in 4 KB pieces), read "
-                          "for the positions a token picks only", (long long) sp_res,
-                          (double) sp_nreg * ((double) sp_res + (double) sp_m * F) * kv_rb() / 1e9, sp_file.path().c_str(),
-                          (double) sp_nreg * o.max_ctx * kv_rb() / 1e9, sp_mbs);
-            info.push_back(sb);
-            if (o.kv_spill < 0 && sp_mbs > 0 && sp_mbs < floor_mbs) {
-                char eb[400];
-                std::snprintf(eb, sizeof eb, "KV spill: the drive at %s reads %.0f MB/s in 4 KB pieces (below %.0f: a "
-                              "hard disk?) - this context would be very slow; a smaller --max-context, or --kv-spill-dir "
-                              "on an SSD", sp_dir().c_str(), sp_mbs, floor_mbs);
-                err = eb;
-                return false;
+        {
+            std::lock_guard<std::mutex> lk(kv_load_mu);
+            sp_host.push_back(hb);
+            if (!sp_file.is_open()) {
+                if (!sp_file.open(sp_dir(), err)) {
+                    err += " (--kv-spill-dir: a directory on an SSD with room for the rows)";
+                    return false;
+                }
+                sp_io = std::make_unique<Crew>(std::max(4, std::min(16, (int) std::thread::hardware_concurrency() / 2)));
+                sp_mbs = sp_file.measure((size_t) 256 << 20, 4096, 2048);
+                double floor_mbs = 10.0;   // (an NVMe reads ~50 MB/s at one 4 KB read at a time, a SATA SSD ~30, a hard disk ~0.5)
+                if (const char* e = std::getenv("HY4_KV_SPILL_MIN_MBS")) floor_mbs = std::max(0.0, std::atof(e));
+                char sb[480];
+                std::snprintf(sb, sizeof sb, "INFO KV spill: the indexed layers' rows of the newest %lld positions in RAM "
+                              "(%.2f GB), the others in %s (up to %.1f GB; the drive reads %.0f MB/s in 4 KB pieces), read "
+                              "for the positions a token picks only", (long long) hres,
+                              (double) sp_nreg * ((double) hres + (double) sp_m * F) * kv_rb() / 1e9, sp_file.path().c_str(),
+                              (double) sp_nreg * o.max_ctx * kv_rb() / 1e9, sp_mbs);
+                info.push_back(sb);
+                if (o.kv_spill < 0 && sp_mbs > 0 && sp_mbs < floor_mbs) {
+                    char eb[400];
+                    std::snprintf(eb, sizeof eb, "KV spill: the drive at %s reads %.0f MB/s in 4 KB pieces (below %.0f: a "
+                                  "hard disk?) - this context would be very slow; a smaller --max-context, or --kv-spill-dir "
+                                  "on an SSD", sp_dir().c_str(), sp_mbs, floor_mbs);
+                    err = eb;
+                    return false;
+                }
             }
         }
         return true;
@@ -4174,6 +4191,7 @@ struct Model::Impl {
     // P125g arena).  Fallback (the switch off, a device that cannot name registered memory, or a reservation that
     // failed): one cudaHostAlloc of the whole thing, exactly as before.
     bool kv_host_rows(Layer& l, std::string& err) {
+        std::lock_guard<std::mutex> lk(kv_load_mu);
         if (kv_host.empty()) {
             kv_host.assign((size_t) g.n_layer + 2, nullptr);
             kv_arena.resize((size_t) g.n_layer + 2);
@@ -4634,32 +4652,35 @@ struct Model::Impl {
             CK(cudaMemset(l.tag, 0xff, sizeof(int) * (size_t) l.res));
             if (l.poolv == nullptr)   // (an elastic reservation backs whole granules, and those are born zeroed)
                 CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
-            if (!kv_said) {
-                kv_said = true;
-                int nix = 1;   // (the MTP block's rows with the trunk's indexed layers')
-                for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
-                char sb[400];
-                // (G3) the lazy line names what is PINED NOW at the load (the arenas start empty) and what one
-                // conversation at this context can grow it to - tools/mem_vs_ctx.py's declared pin; the eager
-                // fallback's line states the whole cache pinned at the load, as it always did.
-                bool lazy = false;
-                for (const auto& a : kv_arena)
-                    if (a) { lazy = true; break; }
-                if (lazy)
-                    std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=0.00 (the indexed "
-                                  "layers' rows: the newest %d positions in VRAM, every position in pinned memory: "
-                                  "the rows' pin grows with use: 0 MiB of pinned RAM at start, up to %.2f GB)",
-                                  l.res, l.res, (double) nix * o.max_ctx * kv_rb() / 1e9);
-                else
-                    std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=%.2f (the indexed "
-                                  "layers' rows: the newest %d positions in VRAM, every position in pinned memory)",
-                                  l.res, (double) nix * o.max_ctx * kv_rb() / 1e9, l.res);
-                info.push_back(sb);
-                // (G12, P125w's gate - and lazy too: where the probe proved the world but the arena's open failed,
-                //  the eager line above and its own "elastic pinned rows off" are what this start really says)
-                if (kv_host_proved && lazy)
-                    info.push_back("NOTE the host-pointer attribute is refused here, but a registered page answers "
-                                   "with its own address: the rows' pin grows with use");
+            {
+                std::lock_guard<std::mutex> lk(kv_load_mu);
+                if (!kv_said) {
+                    kv_said = true;
+                    int nix = 1;   // (the MTP block's rows with the trunk's indexed layers')
+                    for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
+                    char sb[400];
+                    // (G3) the lazy line names what is PINED NOW at the load (the arenas start empty) and what one
+                    // conversation at this context can grow it to - tools/mem_vs_ctx.py's declared pin; the eager
+                    // fallback's line states the whole cache pinned at the load, as it always did.
+                    bool lazy = false;
+                    for (const auto& a : kv_arena)
+                        if (a) { lazy = true; break; }
+                    if (lazy)
+                        std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=0.00 (the indexed "
+                                      "layers' rows: the newest %d positions in VRAM, every position in pinned memory: "
+                                      "the rows' pin grows with use: 0 MiB of pinned RAM at start, up to %.2f GB)",
+                                      l.res, l.res, (double) nix * o.max_ctx * kv_rb() / 1e9);
+                    else
+                        std::snprintf(sb, sizeof sb, "INFO kv_streaming=on kv_resident=%d kv_host_gb=%.2f (the indexed "
+                                      "layers' rows: the newest %d positions in VRAM, every position in pinned memory)",
+                                      l.res, (double) nix * o.max_ctx * kv_rb() / 1e9, l.res);
+                    info.push_back(sb);
+                    // (G12, P125w's gate - and lazy too: where the probe proved the world but the arena's open failed,
+                    //  the eager line above and its own "elastic pinned rows off" are what this start really says)
+                    if (kv_host_proved && lazy)
+                        info.push_back("NOTE the host-pointer attribute is refused here, but a registered page answers "
+                                       "with its own address: the rows' pin grows with use");
+                }
             }
         } else {
             l.ring = 0;
@@ -5929,14 +5950,14 @@ struct Model::Impl {
         }
         if (!quant || outs.size() > 64) {
             // (a prompt's GEMMs over the same x: its F16 rows made once - gemm's x16_same - for every matrix of its width)
-            x16_multi = T > W;
-            x16_made = nullptr;
+            gp.x16_multi = T > W;
+            gp.x16_made = nullptr;
             for (const Out& o : outs)   // (pre: the int8 rows are the first matrix's width of x)
                 if (!mm(gp, *o.m, x, ldx, T, o.y, o.ldy, 1.0f, pre && o.m->k == k)) {
-                    x16_multi = false;
+                    gp.x16_multi = false;
                     return false;
                 }
-            x16_multi = false;
+            gp.x16_multi = false;
             return true;
         }
         if (!pre) k::q8_rows(x, ldx, T, k, gp.xq, gp.xd, gp.s);
@@ -5957,11 +5978,6 @@ struct Model::Impl {
         }
         return iq::mv(jobs.data(), (int) jobs.size(), gp.s);
     }
-    // (mm_multi's prompt GEMMs over one x: the F16 rows gemm made last - kept only within one mm_multi call)
-    bool x16_multi = false;
-    const float* x16_made = nullptr;
-    size_t x16_ld = 0;
-    int x16_T = 0, x16_k = 0;
     bool gemm(Gpu& gp, const Mat& M, const float* x, size_t ldx, int T, float* y, size_t ldy, float alpha) {
         const float beta = 0.0f;
         if (M.type == kF32) {
@@ -5976,12 +5992,12 @@ struct Model::Impl {
                                (int) ldx, &beta, y, (int) ldy) == CUBLAS_STATUS_SUCCESS;
         }
         if (M.type == kBF16 || M.type == kF16 || !iq::mv_supported(M.type)) return false;
-        if (!(x16_multi && x16_made == x && x16_ld == ldx && x16_T == T && x16_k == M.k)) {
+        if (!(gp.x16_multi && gp.x16_made == x && gp.x16_ld == ldx && gp.x16_T == T && gp.x16_k == M.k)) {
             k::to_f16(x, ldx, T, M.k, gp.xh16, (size_t) M.k, gp.s);
-            x16_made = x16_multi ? x : nullptr;
-            x16_ld = ldx;
-            x16_T = T;
-            x16_k = M.k;
+            gp.x16_made = gp.x16_multi ? x : nullptr;
+            gp.x16_ld = ldx;
+            gp.x16_T = T;
+            gp.x16_k = M.k;
         }
         if (const uint16_t* wc = wc_get(gp, M.type, M.w, M.ld, M.k, M.n))
             return cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, wc, CUDA_R_16F, M.k, gp.xh16,
@@ -8510,12 +8526,16 @@ struct Model::Impl {
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             uint8_t* bounce = S.h_stage + (size_t) b * half * l.blob;
             const double tc = now_s();
-            lane->parallel_for(np * 3, [&](int it) {
-                const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
-                uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
-                const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
-                std::memcpy(dst, src, role == 2 ? db : gb);
-            });
+            {
+                std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
+                if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+                lane->parallel_for(np * 3, [&](int it) {
+                    const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
+                    uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
+                    const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
+                    std::memcpy(dst, src, role == 2 ? db : gb);
+                });
+            }
             sst().stream_ms += (now_s() - tc) * 1e3;
             CK(cudaStreamWaitEvent(gp.cs, gp.ev_used[b], 0));   // (its slots: the sets two passes back done)
             CK(cudaMemcpyAsync(gp.stage + (size_t) b * half * l.blob, bounce, (size_t) np * l.blob,

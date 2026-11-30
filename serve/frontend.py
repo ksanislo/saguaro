@@ -557,8 +557,10 @@ def check_messages(req: dict, key: str = "messages") -> None:
                              f"{_JSON_KINDS.get(type(m), 'that')}")
 
 
-def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, deepseek: bool = False,
+                       inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
+    the tool call ids and a tool message's name do (its template names a tool result by them)."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -621,6 +623,10 @@ def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], l
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        if inkling and role == "tool" and m.get("tool_call_id"):   # (Inkling 2 names a result by it)
+            out["tool_call_id"] = m["tool_call_id"]
+        if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
+            out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -629,6 +635,8 @@ def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], l
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                if inkling and c.get("id"):
+                    calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -656,8 +664,9 @@ def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], l
     return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs)."""
+def anthropic_to_messages(req: dict, deepseek: bool = False,
+                          inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling: as openai_to_messages."""
     check_messages(req)
     messages = []
     system = req.get("system")
@@ -689,9 +698,13 @@ def anthropic_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict]
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
+                elif inkling and block.get("id"):
+                    call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
+                if inkling and block.get("tool_use_id"):
+                    messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
             if reasoning:
