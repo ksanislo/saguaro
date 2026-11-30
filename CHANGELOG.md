@@ -231,6 +231,15 @@ the one item marked as such.
   **High / Normal / Low** in a fixed eight-cell column (the dot for a level set on the conversation stays, and so does
   the dash for a row that carries none), and the column is headed PRIORITY. NOW and the Recent requests table keep the
   compact badge the web shows there. *(docs/MONITOR.md)*
+- **The terminal Monitor's columns never shift:** a state word changing (Thinking, 8 cells, to **Tool call**, 9) or a
+  number growing moved every column after it, because a column took the width of whatever stood in it and the header
+  used other widths still. Every table's column now has one fixed width - the longest value it can ever hold (state
+  words, High/Normal/Low, #ID to five digits, context to "10.0M", cache "999.9 GB", took "99:59:59") - pad, and a
+  value that could still grow takes a k/M suffix rather than widening; the conversation's words are the one column
+  that flexes, and they are filled to their cell, so the header and every row share the same grid at any width and
+  the 80-column fold holds. The same fixed fields hold the Throughput card's numbers (the big digits, its DECODE and
+  PREFILL lines and the four KPIs: 9.9 -> 100 -> 1,234 never changes a line's length) and the GPUs and Recent
+  requests tables' numeric columns. *(docs/MONITOR.md)*
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers

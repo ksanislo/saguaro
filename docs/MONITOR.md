@@ -13,6 +13,9 @@ and draws the web Monitor's sections in the same order and wording:
 - **Conversations** - one row per conversation, parallel contexts and all: live, parked in RAM or on disk, its
   priority spelled out (**High / Normal / Low**, "–" when the row carries none - a terminal has no tooltip for the web
   badge's H / N / L), its context used, cache, output, tok/s and time; the idle rest folds into "N more idle".
+  Every column - and the header - sits in one fixed width, the longest value it can ever hold ("Tool call" keeps
+  nine cells so "Thinking" never moves what follows, the cache keeps eight so 9.9 GB and 100 GB do not either); a
+  count that could still grow takes a k/M suffix instead of widening, and only the conversation's words flex.
 - **Context** and **Experts** - the context in use against the ceiling with the K/V split (VRAM / RAM / parked) and
   where the routed experts live on this engine.
 - **GPUs** and **System** - one row a card (load, VRAM, power, temp, PCIe, and an "All" totals row) over the system
