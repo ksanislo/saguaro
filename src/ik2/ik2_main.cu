@@ -2178,6 +2178,17 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
                                                 //  one - so such a pool simply never gives way; the grow's error
                                                 //  then says the tier has nothing, which is the graceful case)
             const int n0 = P.n_slots, n1 = n0 - (int) plan.slots.size();
+            // (the card batch 12's ask: with SAGUARO_DEBUG_VA set, every copy this pool queues prints its two
+            //  spans and the extent they must sit inside - range base, cap and current mapped figure - so a
+            //  faulting row says WHERE, not only that the GPU faulted)
+            const bool dbg_va = getenv("SAGUARO_DEBUG_VA") != nullptr;
+            auto dbg_op = [&](const char* what, const void* dst, const void* src) {
+                if (!dbg_va) return;
+                std::fprintf(stderr, "saguaro ik2 kv: pool %zu queue %s dst [%p, + %zu) src [%p, + %zu)"
+                                     " (range base %p cap %zu mapped %zu)\n",
+                             pi, what, dst, P.slot_bytes, src, P.slot_bytes,
+                             (void*) P.resv.ptr(), P.resv.cap, P.resv.mapped);
+            };
             // 1. the victims to pinned host RAM first, in the slot layout they hold: the table entry later
             //    points straight at the copy, so the bytes are read as they stand - no reassembly
             uint8_t* hr = nullptr;
@@ -2196,10 +2207,22 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
                 //  device-only VA, signal 11 on the first demotion.  The GPU moves the slot instead: reading a
                 //  range's slots and writing pinned host RAM are what the kernels already do here; g_s is waited
                 //  out below, before this pool's shrink, so the RAM copy exists before the VRAM goes back)
+                dbg_op("host copy", hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
                 k::copy_span(hr + i * P.slot_bytes, P.data + (size_t) s * P.slot_bytes, P.slot_bytes, g_s);
             }
-            // 2. the demoted ones leave the index before the moves overwrite the slot metadata under them
-            for (int s : plan.slots) ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1;
+            // 2. the demoted ones leave the index AND the slot itself goes free (lend()'s shape, :1638) before the
+            //    moves overwrite the slot metadata under them.  The card batch 12's illegal access: unlink() alone
+            //    leaves owner[s] set, so a VICTIM at or above the keep line n1 = n0 - k still read as a survivor
+            //    below - and whenever any victim sat BELOW n1 the survivor list outnumbered the destination list,
+            //    below[i] read past its end, and P.data + (size_t) garbage * slot_bytes walked a queued copy_span
+            //    over a VA past the mapped units (the amdgpu MAPPING_ERROR write, surfacing at this pool's
+            //    pre-shrink wait).  Clearing owner here is what makes step 3's "sources at or above n1" hold on
+            //    true survivors only, below.size() >= above.size() hold (their difference is the pool's free-slot
+            //    count), and the demoted experts' EC.loc stay -1 so the step-6 table can never point one back at
+            //    a slot that shrink is about to unmap.
+            for (int s : plan.slots)
+                ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1, P.owner[s] = -1,
+                P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
             // 3. compact: the survivors above the keep line move down into the freed slots (destinations and
             //    sources are disjoint: destinations are below n1, sources at or above it)
             std::vector<int> below, above;
@@ -2213,6 +2236,7 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
                 const int idx = P.owner[s];
                 // (the batch 8's same rule on this copy: both ends are the range's VA - the device moves the
                 //  slot, never the runtime's host-side copy path)
+                dbg_op("move", P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
                 k::copy_span(P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes,
                              P.slot_bytes, g_s);
                 EC.loc[idx] = d;
