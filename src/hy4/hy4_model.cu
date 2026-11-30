@@ -4637,9 +4637,11 @@ struct Model::Impl {
                                   "layers' rows: the newest %d positions in VRAM, every position in pinned memory)",
                                   l.res, (double) nix * o.max_ctx * kv_rb() / 1e9, l.res);
                 info.push_back(sb);
-                if (kv_host_proved)
+                // (G12, P125w's gate - and lazy too: where the probe proved the world but the arena's open failed,
+                //  the eager line above and its own "elastic pinned rows off" are what this start really says)
+                if (kv_host_proved && lazy)
                     info.push_back("NOTE the host-pointer attribute is refused here, but a registered page answers "
-                                   "with its own address: the rows' pin grows with use");   // (G12, P125w's gate)
+                                   "with its own address: the rows' pin grows with use");
             }
         } else {
             l.ring = 0;
