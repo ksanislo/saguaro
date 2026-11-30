@@ -196,7 +196,9 @@ logs `scratch/r2-ling-target.log` and `scratch/r2-ling-target2.log`, the single-
 
 - **The default build** (the thing U84a's review round said the branch broke): 338 targets, no `saguaro-ling` among
   them - the five ling targets are `EXCLUDE_FROM_ALL` and re-verified here after every CMake edit
-  (`cmake -S . -B scratch/u84b-review-cfg` rc=0, `ninja -n | grep -i ling` shows only `strata_inkling.cpp.o`).
+  (`cmake -S . -B scratch/u84b-review-cfg` over the edited file: rc=0, and `ninja -n | grep -c saguaro-ling` is 0 -
+  the target is there for `--target saguaro-ling` and is in no one's default plan; the only "ling" lines a
+  case-insensitive grep finds are `strata_inkling.cpp.o` and the build_id line of the worktree's own path).
 - **`saguaro-hy4`** (the one hard merge conflict, `~Impl`'s `StageHost` / G3 resolution): compiles and links at
   sm_75 - `hy4_model.cu.o` and `Linking CXX executable saguaro-hy4`, rc=0 (`scratch/u84b-hy4-build.log`,
   `scratch/u84b-all-build.log`). The merge is not owed a build any more.
