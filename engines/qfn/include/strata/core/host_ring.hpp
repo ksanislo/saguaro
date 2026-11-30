@@ -25,6 +25,7 @@
 #include <cstring>
 #include <thread>
 #ifndef _WIN32
+#include <cerrno>
 #include <unistd.h>
 #endif
 
@@ -175,7 +176,15 @@ inline void dump(FILE* out, int last_n) {
         if (len < 0) continue;
         if ((size_t) len >= sizeof buf) len = (int) sizeof buf - 1;
 #ifndef _WIN32
-        (void) ::write(2, buf, (size_t) len);   // unbuffered; no fflush (the handler must not touch the FILE lock)
+        // unbuffered; no fflush (the handler must not touch the FILE lock). Review #12 nit 9: a short write or an
+        // EINTR (a small pipe, another signal) resumes the line rather than dropping its tail; any other error
+        // ends the dump (the fd is gone - nothing more would get out).
+        for (size_t off = 0; off < (size_t) len;) {
+            const ssize_t w = ::write(2, buf + off, (size_t) len - off);
+            if (w > 0) off += (size_t) w;
+            else if (w < 0 && errno == EINTR) continue;
+            else return;
+        }
 #else
         (void) out;
         std::fwrite(buf, 1, (size_t) len, stderr);
