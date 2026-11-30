@@ -1683,10 +1683,58 @@ void MtpDrafter::drop_host_graphs() {
     host_epoch_stamp();
 }
 
+bool MtpDrafter::host_graphs_current(int64_t end_cell, std::string& err) {
+    return strata::core::host_graphs_prepare([&] { return host_backed_grow(end_cell, err); },
+                                             [&] { return host_graphs_stale(); }, [&] { drop_host_graphs(); });
+}
+
+// Review #12 F1: the drafter's gated replay (host_gated_launch): enter the pool gate, check, launch; a give-back
+// that raced the capture re-captures the round + steps outside the gate and tries again.
+template <class Launch>
+strata::core::HostLaunch MtpDrafter::host_launch(int T, bool coupled, int n_steps, Launch&& launch, std::string& err) {
+    const strata::core::HostLaunch r = strata::core::host_gated_launch(
+        kHostRecaptureTries,
+        [&](auto&& f) {
+            strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
+            f();
+        },
+        [&] { return host_graphs_stale(); },
+        [&] {
+            drop_host_graphs();
+            return capture_set(T, coupled, n_steps, err);
+        },
+        launch);
+    if (r == strata::core::HostLaunch::kRefused)
+        err = "mtp: the drafter host copy was re-registered under every recapture";
+    return r;
+}
+
+bool MtpDrafter::capture_set(int T, bool coupled, int n_steps, std::string& err) {
+    if (!capture_round(T, coupled, err)) return false;
+    for (int j = 1; j < n_steps; ++j)
+        if (!capture_step(j, coupled, err)) return false;
+    return true;
+}
+
+bool MtpDrafter::launch_round_steps(int T, bool coupled, int n_steps, std::string& err) {
+    if (cudaGraphLaunch(coupled ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int j = 1; j < n_steps; ++j)
+        if (cudaGraphLaunch(coupled ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+            err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    return true;
+}
+
 bool MtpDrafter::stage_round(int& T, const int32_t* tokens, int64_t p, int a, bool cp, int& max_steps,
                              std::string& err) {
-    if (host_graphs_stale()) drop_host_graphs();   // P125z2: re-capture at the current host bases
-    if (!host_backed_grow(p + a + max_t_ + 2, err)) return false;   // P125z2: rows the round + drafts write
+    // P125z2: rows the round + drafts write are grown under first, and the graphs re-capture at the current host
+    // bases (review #12 F1: the grow before the stale check - it can bump, and a graph it left stale would
+    // otherwise survive to the gated launch and be refused there)
+    if (!host_graphs_current(p + a + max_t_ + 2, err)) return false;
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
@@ -1741,21 +1789,14 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
     int max_steps = 0;
     async_t0_ = Clock::now();
     if (!stage_round(T, tokens, p, a, cp, max_steps, err)) return false;
+    // P125z2 FIX-FIRST 3 + review #12 F1: the epoch is re-read INSIDE the gate (a stale graph is never replayed);
+    // a give-back between stage_round's capture and the gate re-captures outside it and tries again
+    // (refused - every try lost that race: no drafts this round, served as a draftless window; verification is exact)
     if (max_steps > 0) {
-        strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: the host rows enqueue under the pool gate
-        // P125z2 FIX-FIRST 3: re-read the epoch INSIDE the gate - a give-back between stage_round's capture and
-        // this launch would bake the old bases; refuse the round (a failed draft falls back to non-speculative)
-        // rather than replay onto a base that was given back.
-        if (host_graphs_stale()) { err = "mtp draft: the drafter host copy was re-registered since capture"; return false; }
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        for (int j = 1; j < max_steps; ++j)
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
+        const strata::core::HostLaunch hl =
+            host_launch(T, cp, max_steps, [&] { return launch_round_steps(T, cp, max_steps, err); }, err);
+        if (hl == strata::core::HostLaunch::kFailed) return false;
+        if (hl == strata::core::HostLaunch::kRefused) max_steps = 0;
     }
     if (max_steps > 0) (void) cudaStreamQuery(cs_);
     async_steps_ = max_steps;
@@ -1819,19 +1860,20 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
+    // FIX-FIRST 3 + review #12 F1 (host_launch). Refused (every try lost the race): no drafts this round - the
+    // caller verifies a draftless window, exactly as when the drafter has nothing to offer.
+    auto no_drafts = [&] {
+        for (int j = 0; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+        if (n_drafts) *n_drafts = 0;
+        ms_draft += ms_since(t0);
+        ++rounds;
+        return true;
+    };
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
-        strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
-        if (host_graphs_stale()) { err = "mtp draft: the drafter host copy was re-registered since capture"; return false; }   // FIX-FIRST 3
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        for (int j = 1; j < max_steps; ++j) {
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        }
+        const strata::core::HostLaunch hl =
+            host_launch(T, cp, max_steps, [&] { return launch_round_steps(T, cp, max_steps, err); }, err);
+        if (hl == strata::core::HostLaunch::kFailed) return false;
+        if (hl == strata::core::HostLaunch::kRefused) return no_drafts();
     }
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
         (void) cudaStreamQuery(cs_);
@@ -1864,14 +1906,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
-        {
-            strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
-            if (host_graphs_stale()) { err = "mtp draft: the drafter host copy was re-registered since capture"; return false; }   // FIX-FIRST 3
-            if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        }
+        // FIX-FIRST 3 + review #12 F1 (host_launch): the round alone here; the steps follow one by one below
+        const strata::core::HostLaunch hl =
+            host_launch(T, cp, max_steps, [&] { return launch_round_steps(T, cp, 1, err); }, err);
+        if (hl == strata::core::HostLaunch::kFailed) return false;
+        if (hl == strata::core::HostLaunch::kRefused) return no_drafts();
         if (dt) g_dt.launch_ms += hms(tl);
         if (dt) cudaEventRecord(g_dt.ea[0], cs_);
         (void) cudaStreamQuery(cs_);
@@ -1984,6 +2023,7 @@ bool MtpDrafter::prepare_chain(std::string& err) {
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
                               int n_out, int n_early, std::string& err) {
     const OnDevice on_device(device_);
+    chain_refused_ = false;
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
     if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
     if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
@@ -1991,13 +2031,13 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         err = "mtp: chain arguments out of range";
         return false;
     }
-    if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
-    for (int j = 1; j < n_out; ++j)
-        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
-    // P125z2 nit (FIX-FIRST): the chain launches the round and every step without the grow-first the `draft` loop
-    // does - grow so the rows this chain writes are inside the registration (a cheap relaxed load when already
-    // backed), then refuse the chain if the captured graphs went stale since prepare_chain (inside the gate).
-    if (!host_backed_grow(p + a + max_t_ + 2, err)) return false;
+    // P125z2 review #12 F1: stage_round's shape. The chain graphs were captured once (prepare_chain) and an
+    // ordinary bump (an alias-moving grow - this call's own included - or any trim) leaves them stale: grow the
+    // rows this chain writes first, drop what is stale after it, re-capture what is missing (a no-op while
+    // current), and only then enter the gate, check and launch. A copy that cannot be grown is a refusal the
+    // caller serves through (chain_refused), not an engine exit.
+    if (!host_graphs_current(p + a + max_t_ + 2, err)) { chain_refused_ = true; return false; }
+    if (!capture_set(T, false, n_out, err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     const auto rr = rope_slot_ >= 0 && strata::kernels::slot_rope_enabled() ? strata::kernels::slot_rope_get(rope_slot_)
@@ -2023,20 +2063,20 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok;
-    {
-        strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
-        // P125z2 FIX-FIRST 3: the chain replays graphs baked at prepare_chain; check the epoch inside the gate so
-        // a give-back (or the grow above moving an alias) between the check and the launch cannot replay onto a
-        // dead base. Refusing the chain falls back to the non-chained draft; the caller reruns and reprepares.
-        if (host_graphs_stale()) { err = "mtp chain: the drafter host copy was re-registered since prepare"; return false; }
+    // P125z2 FIX-FIRST 3: the epoch is checked INSIDE the gate, so no graph a give-back moved is replayed; review
+    // #12 F1: a give-back that raced the capture re-captures outside the gate and tries again (host_launch)
+    bool ok = false;
+    const strata::core::HostLaunch hl = host_launch(T, false, n_out, [&] {
         ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
         if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
         for (int j = 1; ok && j < n_out; ++j) {
             ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
             if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
         }
-    }
+        return true;   // (a launch error is reported below with the event record's)
+    }, err);
+    if (hl == strata::core::HostLaunch::kRefused) { chain_refused_ = true; return false; }   // nothing launched
+    if (hl == strata::core::HostLaunch::kFailed) return false;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;

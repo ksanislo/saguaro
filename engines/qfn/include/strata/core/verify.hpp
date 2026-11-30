@@ -688,6 +688,9 @@ private:
     // `!=` here, so the mechanism host_gate.hpp described was not the one that ran).
     bool host_epoch_stale() const { return host_epoch_ != 0 && host_graph_stale(host_epoch_, host_epoch_now()); }
     void drop_host_graphs();              ///< sync the stream, free every captured graph, re-stamp
+    /// Review #12 F1: how often a gated launch re-captures (outside the gates) when a give-back lands between
+    /// its capture and its gate entry - a race that needs a fresh give-back per try, never a routine bump.
+    static constexpr int kHostRecaptureTries = 3;
     // P125z2 nit: the set sizes itself from the states the launch actually touches (a fixed array that silently
     // dropped states past its cap left a rows x states window epoch-checked but NOT gated on the dropped states -
     // the very silent mistake host_gate.hpp warns about). The vector never drops; enter()/leave() gate every
@@ -709,6 +712,8 @@ private:
         };
     };
     HostGateSet host_gates_solo() const;
+    template <class Launch>   // (defined in verify.cpp, its only user; a template: no allocation per launch)
+    bool solo_gated_launch(int T, Launch&& launch, const char* what, std::string& err);
     HostGateSet host_gates_rows(const int* rows, int S) const;
 
     /// Part 2: the backed extent of every state one window writes must cover the window's rows; grow first

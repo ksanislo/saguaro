@@ -225,6 +225,39 @@ inline bool host_backed_publish(HostGate& g, int64_t cells) {
            g.bound_fail_epoch.load(std::memory_order_relaxed) == g.epoch.load(std::memory_order_relaxed);
 }
 
+/// Review #12 F1: the order a graph-replaying site prepares in. GROW first - a prefix grow can move an alias and
+/// bump the epoch - THEN drop what is stale, so the capture that follows stamps an epoch no bump of the caller's
+/// own grow can leave behind (dropping first and growing after left exactly that graph to be refused at launch).
+template <class Grow, class Stale, class Drop>
+inline bool host_graphs_prepare(Grow&& grow, Stale&& stale, Drop&& drop) {
+    if (!grow()) return false;
+    if (stale()) drop();
+    return true;
+}
+
+enum class HostLaunch { kLaunched, kRefused, kFailed };
+
+/// Review #12 F1: enter -> check -> launch for a captured graph that bakes host bases. `hold(f)` runs f inside
+/// the pools' reader gates; a graph found stale there is never launched: the gates are left, `recapture()` drops
+/// and captures again OUTSIDE them (both synchronise, which a reader must never span) and the launch is tried
+/// again. A bump per try needs a fresh give-back landing in the gap between a capture and the gate entry, so
+/// `tries` (>= 1) bounds a race, not a routine bump: kRefused only when every try lost it. kFailed: recapture()
+/// or launch() failed (their own error).
+template <class Hold, class Stale, class Recapture, class Launch>
+inline HostLaunch host_gated_launch(int tries, Hold&& hold, Stale&& stale, Recapture&& recapture, Launch&& launch) {
+    for (int attempt = 0;; ++attempt) {
+        if (attempt > 0 && !recapture()) return HostLaunch::kFailed;
+        bool ran = false, ok = false;
+        hold([&] {
+            if (stale()) return;
+            ran = true;
+            ok = launch();
+        });
+        if (ran) return ok ? HostLaunch::kLaunched : HostLaunch::kFailed;
+        if (attempt + 1 >= tries) return HostLaunch::kRefused;
+    }
+}
+
 /// The pure epoch comparison a replay site makes against the epoch its capture recorded.
 inline bool host_graph_stale(uint64_t captured_epoch, uint64_t now_epoch) {
     return captured_epoch != now_epoch;

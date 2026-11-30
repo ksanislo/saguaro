@@ -24128,10 +24128,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                         // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
                         mtp.set_source_R(V1(A).final_R(0));
                         chain_n = std::min(strata::kernels::kVerifyMaxT - 1, B.T + S_mtp - 1);
-                        if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
+                        if (mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err)) {
+                            chain_kind = 1;
+                            tre("CL", A.seq, 1);
+                        } else if (mtp.chain_refused()) {
+                            // P125z2 review #12 F1: the drafter's host copy could not be grown or kept moving under
+                            // every recapture - nothing launched. B (now A) is already on stage 0; no window is made
+                            // behind it, and its verdict starts a fresh chain.
+                            chain_kind = 0;
+                            tre("CR", A.seq, 1);
+                        } else {
                             return die(err);
-                        chain_kind = 1;
-                        tre("CL", A.seq, 1);
+                        }
                         early_used = false;
                         b_done = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
@@ -24157,16 +24165,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             chain_n = strata::kernels::kVerifyMaxT - 1;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 2;
-                            tre("CL", A.seq, 2);
+                            const bool chained = mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err);
+                            if (!chained && !mtp.chain_refused()) return die(err);
+                            chain_kind = chained ? 2 : 0;
+                            tre(chained ? "CL" : "CR", A.seq, 2);
                             early_used = false;
                             b_done = false;
                             PW nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
                             nA.tok[0] = outp[(size_t) a];
+                            // P125z2 review #12 F1: a refused chain (see above) drafts nothing: the next window is
+                            // the bonus token alone, ready at once
+                            if (!chained) { nA.T = 1; nA.ready = true; }
                             A = nA;
                         }
                     }

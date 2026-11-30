@@ -218,6 +218,83 @@ static void latch_rearm_test() {
     check(bound_fails() == f0 + 2, "the bump re-armed the latch: the next failure records again");
 }
 
+// 8. Review #12 F1, the prepare order: a grow that moves an alias bumps the epoch; dropping BEFORE it (the old
+// chain/prelaunch shape) left the graph captured at the pre-grow epoch to be refused at the gated launch, which
+// the callers turned into an engine exit. host_graphs_prepare grows first and drops after, so the capture that
+// follows stamps the post-grow epoch and the gated check passes.
+static void prepare_order_test() {
+    using strata::core::HostLaunch;
+    HostGate g;
+    uint64_t captured = 0;   // 0: never stamped (drop_host_graphs' sentinel)
+    bool have_graph = false;
+    auto capture = [&] { if (!have_graph) { captured = strata::core::host_gate_epoch(g); have_graph = true; } return true; };
+    auto stale = [&] { return captured != 0 && strata::core::host_graph_stale(captured, strata::core::host_gate_epoch(g)); };
+    auto drop = [&] { have_graph = false; captured = 0; };
+    auto grow_moving_alias = [&] {   // qsa_host_grow's prefix path: exclusive, remap, bump
+        strata::core::host_gate_lock(g);
+        strata::core::host_gate_unlock(g, /*bump=*/true);
+        return true;
+    };
+    strata::core::host_gate_lock(g);
+    strata::core::host_gate_unlock(g, true);   // epoch 1: a stamp is non-zero from here
+    capture();                                 // the chain graphs, captured once at prepare_chain
+    check(!stale(), "the prepared graph is current");
+    check(strata::core::host_graphs_prepare(grow_moving_alias, stale, drop), "prepare: the grow succeeded");
+    capture();
+    check(!stale(), "grow -> drop -> capture: the graph is stamped after the grow's own bump");
+    bool launched = false;
+    const HostLaunch r = strata::core::host_gated_launch(
+        3, [&](auto&& f) { strata::core::HostGateGuard hg(&g); f(); }, stale,
+        [&] { drop(); return capture(); }, [&] { launched = true; return true; });
+    check(r == HostLaunch::kLaunched && launched, "the gated launch after a self-inflicted bump goes through");
+    bool grew = false;
+    check(!strata::core::host_graphs_prepare([&] { grew = true; return false; }, stale, drop) && grew,
+          "a refused grow stops the prepare (the caller's refusal, not a drop)");
+}
+
+// 9. Review #12 F1, the gated launch: a graph a give-back moved between the capture and the gate entry is never
+// launched; the gate is left, the set re-captured outside it, and the launch tried again. Every try losing the
+// race is kRefused (the callers' recoverable path), never a launch of a stale graph; a recapture failure is
+// kFailed. The re-capture must run with the gate LEFT (it synchronises): checked through the reader count.
+static void gated_launch_test() {
+    using strata::core::HostLaunch;
+    HostGate g;
+    g.epoch.store(5);
+    uint64_t captured = 5;
+    int recaptures = 0, launches = 0, races = 1;
+    bool recapture_inside_gate = false, launched_stale = false;
+    auto bump = [&] { strata::core::host_gate_lock(g); strata::core::host_gate_unlock(g, true); };
+    auto hold = [&](auto&& f) {
+        if (races-- > 0) bump();   // a give-back lands between the capture and this gate entry
+        strata::core::HostGateGuard hg(&g);
+        f();
+    };
+    auto stale = [&] { return strata::core::host_graph_stale(captured, strata::core::host_gate_epoch(g)); };
+    auto recapture = [&] {
+        if ((g.lk.load() & kHostGateReaders) != 0) recapture_inside_gate = true;
+        captured = strata::core::host_gate_epoch(g);
+        ++recaptures;
+        return true;
+    };
+    auto launch = [&] { if (stale()) launched_stale = true; ++launches; return true; };
+    check(strata::core::host_gated_launch(3, hold, stale, recapture, launch) == HostLaunch::kLaunched,
+          "one race: re-captured and launched");
+    check(recaptures == 1 && launches == 1, "exactly one re-capture, one launch");
+    races = 3;
+    check(strata::core::host_gated_launch(3, hold, stale, recapture, launch) == HostLaunch::kRefused,
+          "a race on every try: refused (the caller serves on), not launched");
+    check(launches == 1, "nothing launched on a refusal");
+    check(!launched_stale, "no stale graph was ever launched");
+    check(!recapture_inside_gate, "the re-capture ran with the gate left");
+    races = 1;
+    check(strata::core::host_gated_launch(3, hold, stale, [] { return false; }, launch) == HostLaunch::kFailed,
+          "a failed re-capture is the caller's error");
+    races = 0;
+    check(strata::core::host_gated_launch(3, hold, stale, recapture, [] { return false; }) == HostLaunch::kFailed,
+          "a failed launch is the caller's error");
+    check((g.lk.load() & (kHostGateReaders | kHostGateExclusive)) == 0, "no reader count or hold left behind");
+}
+
 int main() {
     ordering_test();
     epoch_test();
@@ -226,6 +303,8 @@ int main() {
     many_gates_test();
     bound_inside_gate_test();
     latch_rearm_test();
+    prepare_order_test();
+    gated_launch_test();
     if (g_failures.load() == 0) {
         std::printf("host_gate_test: all checks passed\n");
         return 0;

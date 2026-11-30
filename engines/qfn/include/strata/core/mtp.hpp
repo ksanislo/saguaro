@@ -165,6 +165,10 @@ public:
     /// spec_min_p ends it), so the next launch need not wait for all of them.
     int chain_outputs_ready(std::string& err);
     bool chain_live() const { return chain_live_; }
+    /// Review #12 F1: the last chain_launch returned false WITHOUT an error - the drafter's host copy could not
+    /// be grown under the chain's rows, or kept being re-registered under every recapture. Nothing was launched;
+    /// the caller serves on without this chain (no drafts from it) instead of ending the engine.
+    bool chain_refused() const { return chain_refused_; }
     const int32_t* chain_tok() const { return chain_tok_; }
     const float* chain_prob() const { return chain_prob_; }
 
@@ -205,6 +209,17 @@ private:
     bool host_graphs_stale() const { return host_epoch_ != 0 && host_graph_stale(host_epoch_, qsa_host_gate_epoch(st_)); }
     bool host_backed_grow(int64_t end_cell, std::string& err);
     void drop_host_graphs();
+    /// Review #12 F1: grow FIRST (the grow can move an alias and bump), THEN drop what is stale, so the capture
+    /// that follows stamps an epoch no bump of this call's own can leave behind.
+    bool host_graphs_current(int64_t end_cell, std::string& err);
+    /// The round graph for T and step graphs 1..n_steps-1 (each a no-op when already captured).
+    bool capture_set(int T, bool coupled, int n_steps, std::string& err);
+    /// How often a gated launch re-captures when a give-back lands between its capture and its gate entry.
+    static constexpr int kHostRecaptureTries = 3;
+    template <class Launch>   // (a template, not std::function: no allocation per launch; defined in mtp.cpp)
+    strata::core::HostLaunch host_launch(int T, bool coupled, int n_steps, Launch&& launch, std::string& err);
+    bool launch_round_steps(int T, bool coupled, int n_steps, std::string& err);   ///< the round, then steps 1..n_steps-1
+    bool chain_refused_ = false;
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);

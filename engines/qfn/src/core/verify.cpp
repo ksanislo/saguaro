@@ -3030,6 +3030,29 @@ Verifier::HostGateSet Verifier::host_gates_solo() const {
     return g;
 }
 
+// Review #12 F1: a solo window/commit graph's replay - enter the session's pool gates, check the epoch, launch
+// (host_gated_launch); a give-back that landed between the capture and the gate entry re-captures the window
+// (and the commit, which the drop frees too) outside the gates and tries again.
+template <class Launch>
+bool Verifier::solo_gated_launch(int T, Launch&& launch, const char* what, std::string& err) {
+    const strata::core::HostLaunch r = strata::core::host_gated_launch(
+        kHostRecaptureTries,
+        [&](auto&& f) {
+            const HostGateSet gates = host_gates_solo();
+            HostGateSet::Guard gate_guard(gates);
+            f();
+        },
+        [&] { return host_epoch_stale(); },
+        [&] {
+            drop_host_graphs();
+            return capture(T, err) && capture_commit(err);
+        },
+        launch);
+    if (r == strata::core::HostLaunch::kRefused)
+        err = std::string("verify: ") + what + " found the host copies re-registered under every recapture";
+    return r == strata::core::HostLaunch::kLaunched;
+}
+
 Verifier::HostGateSet Verifier::host_gates_rows(const int* rows, int S) const {
     HostGateSet g;
     for (int t = 0; t < S; ++t) {
@@ -3078,14 +3101,20 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T];   // #871: the variant the previous stage refreshed
-    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    if (T < 1 || T > max_t_ || (ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T]) == nullptr) {   // #871: the variant the previous stage refreshed
+        err = "verify: prelaunch before the window was captured";
+        return false;
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     // P125z2: a graph of this size is only replayable while the pools stand where the capture saw them; the
-    // window's rows must be inside the registration the baked bases name.
-    if (host_epoch_stale()) { err = "verify: prelaunch found the host copies re-registered since capture"; return false; }
-    if (!host_grow_solo(pos0 + T + 1, err)) return false;
+    // window's rows must be inside the registration the baked bases name. Review #12 F1: run()'s shape, not a
+    // refusal - grow first (a no-op normally: run() grew this stage's rows before it captured it), and a set a
+    // bump left stale is dropped and re-captured below, outside the gates, before the gated check and launch.
+    if (!host_graphs_prepare([&] { return host_grow_solo(pos0 + T + 1, err); }, [&] { return host_epoch_stale(); },
+                             [&] { drop_host_graphs(); }) ||
+        !capture(T, err) || !capture_commit(err))   // (no-ops while the set is current; on this helper thread when not)
+        return false;
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
@@ -3097,10 +3126,12 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
-    const HostGateSet gates = host_gates_solo();   // P125z2: the enqueue is inside the pools' gates
-    HostGateSet::Guard gate_guard(gates);          // P125z2 FIX-FIRST 3: check the epoch INSIDE the gate too
-    if (host_epoch_stale()) { err = "verify: prelaunch found the host copies re-registered since capture"; return false; }
-    const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
+    // P125z2: the enqueue is inside the pools' gates, the epoch checked INSIDE them (FIX-FIRST 3); a give-back
+    // between the capture and the gates re-captures outside them and tries again (review #12 F1)
+    cudaError_t le = cudaSuccess;
+    if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_); return true; },
+                           "prelaunch", err))
+        return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -3132,13 +3163,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // P125z2: the window graph bakes the session's host bases: if a give-back re-registered a host copy since
     // this set was captured, drop the graphs (capture() below takes them again at the current bases) and make
     // sure the registration covers the window's rows before anything is launched (Part 2: grow first).
-    if (host_epoch_stale()) drop_host_graphs();
-    if (!host_grow_solo(pos0 + T + 1, err)) return false;
+    // Review #12 F1: grow BEFORE the stale check - the grow can move an alias and bump, and a set it left stale
+    // must be dropped here, not found stale (and refused) at the gated launch.
+    if (!host_graphs_prepare([&] { return host_grow_solo(pos0 + T + 1, err); }, [&] { return host_epoch_stale(); },
+                             [&] { drop_host_graphs(); }))
+        return false;
     if (!capture(T, err) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
+        // review #12 F1: the same grow -> drop -> capture for the next stage (capture() keeps a graph that exists,
+        // so a set a bump left stale would otherwise reach prelaunch's gated check unchanged)
+        if (!host_graphs_prepare([&] { return next_->host_grow_solo(pos0 + T + 1, err); },
+                                 [&] { return next_->host_epoch_stale(); }, [&] { next_->drop_host_graphs(); }))
+            return false;
         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
     }
     VDBG("captured; staging\n");
@@ -3190,12 +3229,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // threaded variant launches on a helper thread, so the gate is held until that launch call has
         // returned - the work is then on the stream, and a later give-back's device sync drains it.
         cudaError_t le = cudaSuccess;
-        {
-            const HostGateSet gates = host_gates_solo();
-            HostGateSet::Guard gate_guard(gates);   // P125z2 FIX-FIRST 3: the epoch check is inside the gate too,
-            // so a give-back that moved a base between the capture above and this launch is refused here (the
-            // caller reruns the window and recaptures) rather than replayed onto the dead base it targeted.
-            if (host_epoch_stale()) { err = "verify: run found the host copies re-registered since capture"; return false; }
+        // P125z2 FIX-FIRST 3: the epoch check is inside the gates too, so a graph a give-back moved between the
+        // capture above and this launch is never replayed: review #12 F1 - it is re-captured outside the gates
+        // and the launch tried again (bounded: the race needs a fresh give-back per try)
+        if (!solo_gated_launch(T, [&] {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
             static const bool threaded_launch = [] {
@@ -3217,7 +3254,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
             le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_);
 #endif
-        }
+            return true;
+        }, "run", err))
+            return false;
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -5063,7 +5102,16 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (exec_[lv()][T] == nullptr || commit_exec_[lv()] == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    if (ev_done_ == nullptr || pl_ple_rows_.empty()) { err = "verify: pipelined window not prepared (capture_all)"; return false; }
+    // P125z2 review #12 F1: the pipelined window replays a graph that bakes the session's host bases: drop a set
+    // a bump left stale and re-capture what is missing (capture_all took every size once; a drop here, or the one
+    // in pl_commit_async, frees them all), then check and launch inside the pools' gates below. No grow here:
+    // a prefix grow syncs the device, and this thread serves the doorbells of the windows still in flight (the
+    // slot's rows are grown with the slot, session.cpp).
+    if (host_epoch_stale()) drop_host_graphs();
+    if ((exec_[lv()][T] == nullptr && !capture(T, err)) || (commit_exec_[lv()] == nullptr && !capture_commit(err)))
+        return false;
+    if (exec_[lv()][T] == nullptr || commit_exec_[lv()] == nullptr) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -5085,7 +5133,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    const cudaError_t le = cudaGraphLaunch(exec_[lv()][T], cs_);
+    cudaError_t le = cudaSuccess;   // P125z2: inside the pools' gates, checked there (review #12 F1: re-captured on a race)
+    if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(exec_[lv()][T], cs_); return true; }, "the pipelined window", err))
+        return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
