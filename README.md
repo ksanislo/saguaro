@@ -15,7 +15,7 @@
 
 <p align="center">
   GLM-5.3-Flash · DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Qwen3.8-Flash-Next · Hy4-Flash · Inkling 2 Mini<br>
-  on a single-GPU desktop or a multi-GPU server, with plenty of RAM or a fast SSD. Your AI stays fully local.
+  One gaming GPU or a multi-card server: what doesn't fit in VRAM runs from RAM and SSD. Keep your AI fully local.
 </p>
 
 <br>
@@ -23,8 +23,8 @@
 | **Fits the machine you have** | **Elastic memory** |
 | :-- | :-- |
 | The setup measures your GPUs, RAM and SSD and picks the model, quant and layout. NVIDIA and AMD are equals, with kernels tuned for each. | Experts live in VRAM, then RAM, then NVMe, and move as you chat. Context you don't use costs nothing - up to 1M tokens. |
-| **Conversations kept** | **One server for everything** |
-| Chats are saved as they go and resume without reading the prompt again; most models answer several at once. | Web chat, a live Monitor, `saguaro top` in the terminal, and OpenAI- and Anthropic-compatible APIs with tool calls. |
+| **Serves many at once** | **One server for everything** |
+| Several conversations decode together, each with its own priority (your chat goes first, background agents yield), and every one is saved and resumed where it left off. | Web chat, a live Monitor, `saguaro top` in the terminal, and OpenAI- and Anthropic-compatible APIs with tool calls. |
 
 ## Quick start
 
