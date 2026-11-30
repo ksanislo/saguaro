@@ -109,6 +109,10 @@ the one item marked as such.
   files - `--resident-budget-gib 11` over an 83.6 GB IQ3_S set says 11 GiB in RAM and the rest on the SSD instead
   of "no SSD tier by design".
 - `"open_browser": false` in a config (or `SAGUARO_NO_BROWSER=1`) keeps the browser from opening on start.
+- **The terminal Monitor is `./saguaro.sh monitor`** (alias `stats`, flags `--monitor` / `--stats`;
+  docs/MONITOR.md): the browser-free live view, reading the engine's own `/health` and `/metrics` so it
+  never wakes an unloaded model. It was developed under the name `top`, which never shipped in a release:
+  `top` goes, no alias - typing it prints a one-line hint pointing at `monitor`.
 
 **Docs**
 - The README is a short front page (448 -> 242 lines): the speed tables, the long usage and troubleshooting walks,
