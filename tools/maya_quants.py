@@ -85,14 +85,18 @@ IK2_MINI = "ik2-mini"
 
 
 def is_ik2_mini(cfg: dict) -> bool:
-    """An Inkling 2 config that runs Inkling-2-Mini (the setup's: its installer record; one written by hand: its
-    model_name or its GGUF's name) rather than Inkling-2-Small."""
+    """An Inkling 2 config that runs Inkling-2-Mini rather than Inkling-2-Small: Mini unless the config says Small -
+    its installer record (the setup's own), or a hand-written one naming a Small file set (its quant, one of its ids,
+    or its GGUF's name).  The fallback is Mini, not Small: the setup offers only Mini here (the Small entry is
+    deferred, REPORT-u85-merge.md), and serve/server.py:11284's hidden thinking and the model's name on screen follow
+    this - a hand-made Mini config that says nothing of its size must not be read as Small."""
     inst = cfg.get("installer") or {}
     if inst.get("ik2_quant"):
         return str(inst["ik2_quant"]).lower() not in IK2_SMALL_QUANTS
     args = [str(a) for a in cfg.get("args") or []]
     gguf = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
-    return "mini" in str(cfg.get("model_name") or "").lower() or "mini" in Path(gguf).name.lower()
+    name, file = str(cfg.get("model_name") or "").lower(), Path(gguf).name.lower()
+    return not any(k in name or k in file for k in (*IK2_SMALL_IDS, *IK2_SMALL_QUANTS))
 
 
 # The thinking budget (the config's "thinking_budget": tokens, 0 = no limit; the reasoning ends there and the answer
