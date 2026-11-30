@@ -1,3 +1,5 @@
+**FIX-FIRST** (manager, card batch 12): see CARD-RESULT-batch12.md - GPU illegal access in kv_take on the grow.
+
 # P125u merge review round 6 (local agent, no GPU) - diff 37c7523ca..HEAD against PLAN-p125u-ik2-elastic-3.md and the coder's report. Verdict: MERGE.
 
 Inputs: the brief's `REPORT-p125u-ik2-elastic-3.md` again does not exist; the report is `FIX-REPORT.md`, whose last
