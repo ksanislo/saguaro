@@ -17,13 +17,22 @@
 # commit answers with (a full answer since a3; a clean "maximum context length" only where the elastic start ran
 # without the growable cache).
 #
+# Where the growth read ran, one more ask follows: a one-line prompt that does NOT continue the conversation - the
+# engine must set the grown one aside in host RAM (the park).  That is the round-5 review's item (a): the park
+# path read the elastic K / V through the runtime's copy and SIGSEGVs on the mortar's ROCm unless fixed, and a
+# row without the switch passes over it (the grow request continues the cache's conversation, so no park fires).
+# On the fix the engine log's "set aside" note completes and the ask answers; unfixed the server dies here.  And
+# the grow itself is the first evidence a runtime MEMSET over a range lands (the freshly committed span's
+# zeroing): a growth read that fails AFTER the log's "pool N gave" line is that memset, not the copy class.
+#
 # PASS: the 262144 start keeps its experts in VRAM - no "offload: 0 of" line, and the count in VRAM is within 2 % of
 # the 32768 row's (the tools/mem_vs_ctx.py rule), with the elastic NOTE or a preloaded "tier:" line as the witness;
 # the K / V the two starts lay out reads the same (the "kv cache:" GiB, within 2 % - the ceiling must cost ~0
 # until used); the 20K reads complete; and the 60K read not just answers but answers right: its first word is the
 # reference's first word, "alpha" (tokens alone are no verdict - a write epilog that lands rows in the wrong place
-# still emits tokens).  Where the start says it grows: a VMM-backed elastic card; elsewhere the growth is only
-# reported.
+# still emits tokens).  Where the growth read ran: the conversation switch answered too (HTTP 200) and the engine
+# log holds its "set aside" line - the park of the grown conversation survived it.  Where the start says it grows:
+# a VMM-backed elastic card; elsewhere the growth is only reported.
 #
 # Everything it writes lands under its --out folder (default scratch/ik2-kv-start-card); the install's own config,
 # log and sessions are never touched (the newest saguaro-ik2 config is only read).  It waits until the port is free
@@ -114,7 +123,7 @@ place() {   # the count of experts the engine said it keeps in VRAM ("3072", "12
     sed -ne 's/.*resident: every expert in VRAM (\([0-9]*\) copied.*/\1/p; s/.*offload: \([0-9]*\) of [0-9]* experts in VRAM.*/\1/p' "$1" | tail -1
 }
 
-declare -A PLACEMENT KVGI GROWRES GROWABLE TIERGAVE
+declare -A PLACEMENT KVGI GROWRES GROWABLE TIERGAVE SWITCHRES PARKED
 for CTX in $CONTEXTS; do
     wait_free_port
     SESS=$OUT/sessions-$CTX; LOG=$OUT/engine-$CTX.log; SRV=$OUT/server-$CTX.log; CFG=$OUT/config-$CTX.json
@@ -174,6 +183,16 @@ PYEOF
         read_prompt "$OUT/grow-$CTX.json" "$GROW" 16
         GROWRES[$CTX]=$(ask "$OUT/grow-$CTX.json")
         echo "${GROWRES[$CTX]}"
+        say "--max-context $CTX: a conversation switch (the grown one must be set aside, not crash the engine)"
+        "$PY" - "$OUT/switch-$CTX.json" <<'PYEOF'   # (the round-5 review's item (a): a prompt sharing no token
+import json, sys                                      #  with the reference conversation - the park fires here,
+json.dump({"model": "m", "temperature": 0, "max_tokens": 4,   #  and its rows leave the elastic ranges on the fix
+           "messages": [{"role": "user", "content": "Reply with the single word: ok"}]},
+          open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False)
+PYEOF
+        SWITCHRES[$CTX]=$(ask "$OUT/switch-$CTX.json")
+        echo "${SWITCHRES[$CTX]}"
+        grep -q "set aside" "$LOG" 2>/dev/null && PARKED[$CTX]=yes || PARKED[$CTX]=no
     fi
     if [ "$CTX" != "$(echo "$CONTEXTS" | cut -d" " -f1)" ]; then
         say "--max-context $CTX: asking past the committed context (what the first stretch beyond the commit answers with)"
@@ -200,20 +219,23 @@ SMALL=$(echo "$CONTEXTS" | cut -d" " -f1); BIG=$(echo "$CONTEXTS" | tr " " "\n" 
 S=${PLACEMENT[$SMALL]:--}; B=${PLACEMENT[$BIG]:--}
 KS=${KVGI[$SMALL]:--}; KB=${KVGI[$BIG]:--}
 GR=${GROWRES[$BIG]:--}; GROWS=${GROWABLE[$BIG]:-no}; TG=${TIERGAVE[$BIG]:-no}
+SW=${SWITCHRES[$BIG]:--}; PK=${PARKED[$BIG]:-no}
 echo "  experts in VRAM: $SMALL -> $S, $BIG -> $B"
 echo "  K / V laid out:  $SMALL -> $KS GiB, $BIG -> $KB GiB (the ceiling must cost ~0 until used)"
 echo "  the $BIG growth read of $GROW tokens: $GR (the $BIG start advertises growth: $GROWS)"
+echo "  the conversation switch after the grow: $SW (park 'set aside' witnessed: $PK)"
 echo "  the expert tier gave way to the grow on $BIG (b4): $TG (the engine log holds the lines either way)"
 if [ "$B" = "0" ]; then
     echo "RESULT: FAIL - the $BIG ceiling starts with no expert in VRAM (the P125b row, unfixed)"
     exit 1
 fi
 if [ "$S" != "-" ] && [ "$B" != "-" ] && [ "$KS" != "-" ] && [ "$KB" != "-" ]; then
-    "$PY" - "$S" "$B" "$KS" "$KB" "$GR" "$GROWS" <<'PYEOF'
+    "$PY" - "$S" "$B" "$KS" "$KB" "$GR" "$GROWS" "$SW" "$PK" <<'PYEOF'
 import sys
 s, b = int(sys.argv[1]), int(sys.argv[2])
 ks, kb = float(sys.argv[3]), float(sys.argv[4])
 grow, grows = sys.argv[5], sys.argv[6] == "yes"
+sw, pk = sys.argv[7], sys.argv[8] == "yes"
 if b < s * 0.98:
     sys.exit(f"RESULT: FAIL - the big ceiling holds {b} of the {s} experts the small one keeps (> 2 % moved)")
 if kb > ks * 1.02:
@@ -229,15 +251,29 @@ if grow != "-":
                 "past the committed start step must answer" if grows else
                 " - this start does not advertise the growable cache, so a refused read is the a1 fallback: check "
                 "the NOTE context: line (no virtual memory API here) and run tools/mem_vs_ctx.py for the rest")
+        note += ("; if the engine log holds a 'pool N gave' line before the death, the suspect is kv_grow's "
+                 "zeroing memset over the freshly committed range (never landed on a card row), not the copy class")
         sys.exit(f"RESULT: FAIL - the growth read past the committed start step answered '{grow}'{note}")
     if word != "alpha":
         sys.exit(f"RESULT: FAIL - the growth read past the committed start step emitted tokens but answered "
                  f"'{word}', not the reference's first word 'alpha': the rows written past the commit are not the "
                  "rows attention reads (a wrapped or unmapped write epilog - tokens alone are no verdict)")
+    sp = sw.split()
+    scode = sp[1] if len(sp) > 1 else "-"
+    if scode != "200":
+        sys.exit(f"RESULT: FAIL - the conversation switch after the growth read answered '{sw}': setting the grown "
+                 "conversation aside did not survive it - unfixed, full_rows' runtime DtoH over the elastic ranges "
+                 "SIGSEGVs the engine right here (the batch-8 copy class, one function later)")
+    if not pk:
+        sys.exit("RESULT: FAIL - the growth read grew the cache but the engine log holds no 'set aside' line: the "
+                 "switch did not park the grown conversation, so the park path was not exercised - check the keep "
+                 "feature (SAGUARO_IK2_KEEP) and the switch answer above")
 w = "and the read past the committed start step grew the cache and answered 'alpha'" if grows else "and both reads ran"
+if grow != "-":
+    w += ", the conversation switch parked the grown one (the 'set aside' line)"
 print(f"RESULT: PASS - the {b} experts in VRAM follow the small context's {s} (the 2 % rule), the global cache "
       f"lays out {kb} GiB at both ceilings, {w}")
 PYEOF
 else
-    echo "RESULT: check by hand - a figure did not parse (experts $S vs $B, cache $KS vs $KB GiB, growth read $GR)"
+    echo "RESULT: check by hand - a figure did not parse (experts $S vs $B, cache $KS vs $KB GiB, growth read $GR, switch $SW)"
 fi
