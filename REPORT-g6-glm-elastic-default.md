@@ -8,11 +8,22 @@ The audit basis is `ref/REPORT-a1-engine-parity.md`, GLM row + its gap 3 (elasti
 
 ### 1.1 Engine: the switch flipped, nothing else moved (`b7c1cd03b`)
 
+> Read this section as `b7c1cd03b`'s scope. Card batch 8's `4862eea97` moved one more thing afterwards: the
+> pooled indexer keys (`dsa_pool_`) left the static state arena for a side arena per part on **every** fast
+> load - elastic, an explicit `SAGUARO_GLM_ELASTIC=0`, HIP and `--kv-streaming` alike - starting at
+> `kPoolCachePositions` (32768 positions') pools and doubling toward the ceiling as a conversation passes
+> them, with one `glm pool: ... start at` line per part at the load. Rows move, answers do not (a row is
+> written before any kernel reads it); the byte-identical path is the reference one (`SAGUARO_GLM_SLOW`).
+> FIX-REPORT.md and REVIEW-RESULT's Low 2 carry that deviation.
+
 - **The load gate** (`src/core/glm_model.cu:3686-3697`): `SAGUARO_GLM_ELASTIC` unset now means ON - the
   fast path's `load_pack` reserves the whole context and backs its context-sized DSA caches as they fill
-  (`el_create`, `src/core/glm_multi.cu:450`); an explicit `0` (or `false`/`off`/`no`/anything atoi reads as
-  0) turns it back off - the same reading `SAGUARO_GLM_ELASTIC_POOL` has always had (`glm_model.cu:3717`),
-  and the house pattern `SAGUARO_KV_VRAM_ELASTIC` uses on QFN (`engines/qfn/.../generate.cpp:221-226`).
+  (`el_create`, `src/core/glm_multi.cu:450`); an explicit off word - `0`, `00`, `0.5`, the empty string,
+  `off`, `no`, `false` (any case) - turns it back off (`glm_env_default_on`, `src/core/glm_memory.hpp:303`,
+  every word checked in `tests/glm_memory_test.cpp:143-164`). The reading is this switch's own, not its
+  neighbours': `SAGUARO_GLM_ELASTIC_POOL` still uses atoi's `!= 0` (`glm_model.cu:1850,3908` - `=on` there means
+  OFF, the review's Low 5), and QFN's house pattern `SAGUARO_KV_VRAM_ELASTIC` only refuses a leading zero
+  (`v[0] != '0'`, `engines/qfn/src/program/generate.cpp:227`), so `=no`/`=false` stay ON on QFN and OFF here.
   CUDA-only as ever: on HIP the unset environment still asks for nothing (the `#if MAYA_USE_HIP` branch is
   the old opt-in condition), so AMD loads stay quiet about a feature it does not have; an explicit `=1`
   there still prints `glm elastic: not on HIP - static state` (`glm_model.cu:3724`).
@@ -60,9 +71,11 @@ conditions said; `docs/DIVERGENCE.md:102` - the elastic entry in the upstream-in
   positions are written), not which kernels run or in what order; the feature's own intake row states
   "Exact per conversation" (`docs/DIVERGENCE.md:100-106`).
 - The shipped default config runs `--kv-streaming on`, where elastic stays inactive (1.1) - those configs
-  load the identical static/streamed layout they did before, plus one stderr line.
-- HIP is untouched: the gate, `el_create` and the static carve behave exactly as with the variable unset
-  before, and the setup's new `=0` agrees with them.
+  run the same kernels and the same streamed staging they did before, plus the stderr lines (and, since
+  batch 8, the pool rows ride the growing side arena instead of the ceiling-sized state carve).
+- HIP's elastic gate is untouched: the gate, `el_create` and the static carve behave exactly as with the
+  variable unset before, and the setup's new `=0` agrees with them. What batch 8 changed on HIP is the
+  pool rows' home (the side arena above) - layout only, no kernel and no answer with it.
 - One honest caveat (the same words SETTINGS.md gives for `--kv-streaming`): the elastic pool lets contexts
   borrow expert slot room, so *which experts sit in VRAM* can move with the new default - a tier-layout
   change, the class of change under which greedy answers are "the same, within what VRAM layout moves"
