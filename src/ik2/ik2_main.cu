@@ -682,7 +682,7 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         mem_info(&fr3, &tot3);
         std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the tier gave %.2f GiB;"
                              " free %.2f GiB\n",
-                     need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
+                      need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
     }
     return true;
 }
@@ -1182,6 +1182,14 @@ struct ExpertCache {
         const Pool& P = pools[pool_of(idx)];
         return P.data + (size_t) s * P.slot_bytes;
     }
+    // (the card row 11-29 batch 14: a DEMOTED expert's pinned RAM - where kv_take's step 6 pointed the layer's
+    //  table; null while the expert is in VRAM or was never demoted. A pick of one reads these bytes through
+    //  the bus from here: no slot is taken, no copy is queued, nothing is evicted - the give-way line's own
+    //  words. host_at stands assigned-but-null for every non-elastic start, so every caller below is one
+    //  already-null load on the OFF path)
+    uint8_t* ram_at(int l, int e) const {
+        return host_at.empty() ? nullptr : host_at[(size_t) l * E + e];
+    }
     std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
     int last_handle = -1;
     bool scan = false;   // a long prefill's pass (evict_scan; SAGUARO_IK2_SCAN=0: off)
@@ -1588,6 +1596,21 @@ struct ExpertCache {
         }
         ++misses;
         if (missed) *missed = true;
+        // (the card row 11-29 batch 14's FIX-FIRST: the 60K growth read died 46 s in at the die below -
+        //  "expert cache: no slot free" - on its first pick of a DEMOTED expert after the give-way. A demoted
+        //  expert's bytes stand in the tier's pinned RAM run and the layer's device table already points at
+        //  them (kv_take step 6), so its pick reads them through the bus and takes NO slot: after a demotion
+        //  the queues stand reset and the free list holds no more than it held before it (the compaction moved
+        //  the survivors into the victims' place), so alloc_slot found neither a free slot nor a victim. And
+        //  pulling the expert back into a slot was never the answer: it would evict a survivor whose address
+        //  stands in every layer's table blob - the CUDA graphs read those per token and nothing after a
+        //  kv_take rewrites them - b4's one-way rule, this time with its WHY. The same rule at the callers
+        //  that batch their misses: prefetch_layer and the prefill's exec skip demoted experts so no copy_in
+        //  is ever queued onto these bytes (they are written exactly once, by kv_take, before its stream wait))
+        if (!host_at.empty() && host_at[idx]) {
+            last_handle = -1;
+            return host_at[idx];
+        }
         const int best = alloc_slot(P, t, scan);
         if (P.owner[best] >= 0) {
             const int old_idx = P.owner[best];
@@ -2245,7 +2268,14 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             }
             // 4. the pool is the kept slots now: the queues were the eviction machinery of a tier that could
             //    refill - on this start nothing refills, so they reset with the free list (b4's demotion is one
-            //    way until the tier is reloaded with the model)
+            //    way until the tier is reloaded with the model).  The card batch 14 read this as "the cache
+            //    aborts instead of evicting" - it is the design that holds, not the reset: a survivor's slot
+            //    address stands in the layer's table blob and the CUDA graphs read it per token, so evicting
+            //    one outside a kv_take would leave a table entry on the wrong expert, and nothing on this
+            //    start needs eviction - get() hands a demoted expert's pick its host RAM copy (step 1's run,
+            //    which step 6 pointed the table at), so after a demotion no caller asks a pool for a slot.
+            //    The die at alloc_slot stayed reachable for the state that always meant a bug: a miss on a
+            //    resident-start expert with neither a free slot nor an evictable one.
             for (int s = 0; s < n0; ++s) P.prev[s] = P.next[s] = -1, P.qid[s] = 0;
             P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
             P.prob_sz = P.main_sz = 0;
@@ -2896,7 +2926,9 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     const double picks = (double) T * M.c.K;
     int n = 0;
     for (int e = 0; e < E; ++e) {
-        if (EC.has(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
+        // (batch 14: a demoted expert is not prefetched back either - the layer's reads find its RAM copy
+        //  through EC.ram_at/get, and a prefetch here would want a slot no pick needs)
+        if (EC.has(l, e) || EC.ram_at(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
         if (known) {
             const double pe = (U.use[(size_t) l * E + e] + 0.5) / (U.use_tot[l] + 0.5 * E);
             if (1.0 - std::pow(1.0 - pe, picks) < thr) continue;
@@ -3041,7 +3073,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (XC.has(l, e)) {
                     X.slot_ptrs[e] = XC.get(Ly, l, e, tick, cst, nullptr, false, true);
                     X.hit_exps.push_back(e);
-                } else {
+                } else if (uint8_t* ram = XC.ram_at(l, e)) {   // (batch 14: a demoted expert's pick runs on its
+                    X.slot_ptrs[e] = ram;                      //  RAM copy through the bus - no slot, and no
+                } else {                                       //  miss batch copying over it below)
                     X.slot_ptrs[e] = nullptr;
                     X.miss_exps.push_back(e);
                 }
@@ -7198,6 +7232,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             int n_urgent = 0, n_lazy = 0;
             for (int i = 0; i < S; ++i) {
                 const int e = top[i];
+                if (const uint8_t* ram = EC.ram_at(l, e)) {   // (batch 14: a demoted pick reads the tier's RAM
+                    where[i] = ram, slot_of[i] = -1, late[i] = 0;   //  copy on the bus: ready at once - no
+                    continue;                                    //  slot, no upload, no lazy batch below)
+                }
                 if (W.seen_stamp[e] == stp) {   // a second token of this call on an expert missing in it
                     late[i] = W.seen_late[e];
                     where[i] = EC.has(l, e) ? EC.get(Ly, l, e, tick, cst, nullptr, false, false) : nullptr;

@@ -253,6 +253,9 @@ if grow != "-":
                 "the NOTE context: line (no virtual memory API here) and run tools/mem_vs_ctx.py for the rest")
         note += ("; if the engine log holds a 'pool N gave' line before the death, the suspect is kv_grow's "
                  "zeroing memset over the freshly committed range (never landed on a card row), not the copy class")
+        note += ("; and where the log's last line is 'expert cache: no slot free' after a 'tier gave way' line, "
+                 "it is alloc_slot's die (the batch 14 class): a pick of a demoted expert asked the cache for "
+                 "a VRAM slot instead of streaming its pinned RAM copy over the bus")
         sys.exit(f"RESULT: FAIL - the growth read past the committed start step answered '{grow}'{note}")
     if word != "alpha":
         sys.exit(f"RESULT: FAIL - the growth read past the committed start step emitted tokens but answered "
