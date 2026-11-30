@@ -532,15 +532,16 @@ console.log(JSON.stringify({{
   facts: mon.contextFacts(
     {{context_ram: {{pinned: 3221225472, whole: 6442450944, slots: [1073741824, 2147483648]}},
      slot_memory: [{{device: 0, total: 4294967296, free: 1073741824, givable: 536870912}}]}},
-    {{turn_saves: {{main: {{tokens: 12345, bytes: 35651584, ms: 8.2, at: Date.now() / 1000 - 42}}}}}}),
+    {{turn_saves: {{main: {{tokens: 12345, bytes: 35651584, ms: 8.2, at: 1700000000}}}}}}, 1700000042),
   none: mon.contextFacts({{}}, {{}})}}));""")
         self.assertEqual(got["set"], [["promo", 0.031], ["ram_fetch", 0.487], ["disk", 0.0]])
         self.assertEqual((got["shares"]["vu"], got["shares"]["ru"], got["shares"]["total"]), (4096, 9728, 13824))
         self.assertEqual((got["spec"]["state"], got["spec"]["name"], got["spec"]["short"]), ("kept", "MTP", "64%"))
-        self.assertEqual(got["none"], [])
-        self.assertEqual(got["facts"][0], "3.0 GB of RAM pinned for the context's K/V (6.0 GB if every slot were full)")
-        self.assertEqual(got["facts"][1], "context memory: 3.0 of 4.5 GB budgeted on its cards")
-        self.assertEqual(got["facts"][2], "last turn save on disk: main 12k tokens, 34 MB 42 s ago")
+        self.assertEqual(got["none"], {"pinned": None, "budget": None, "saves": []})
+        self.assertEqual(got["facts"]["pinned"], {"pinned": 3221225472, "whole": 6442450944})
+        self.assertEqual(got["facts"]["budget"], {"used": 3221225472, "lim": 4831838208})
+        self.assertEqual(got["facts"]["saves"],
+                         [{"place": "main", "tokens": 12345, "bytes": 35651584, "ms": 8.2, "at": 1700000000, "age": 42}])
 
     def test_monitor_ik2_says_where_its_experts_are(self):
         one = info_of("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=f16 ctx=32768 gpus=1 experts=12288 path=offload")

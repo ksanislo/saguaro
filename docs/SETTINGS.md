@@ -286,6 +286,21 @@ trigger is the waiting itself: a request that never queued and never paused is f
 before this feature, however long its answer or its prompt read takes, and an error of such a request keeps its
 real status.
 
+**A conversation's own priority** (the Monitor's control). `POST /api/conversations/<id>/priority` with
+`{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names them;
+an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
+everything that conversation does. It beats what the conversation's requests ask for (the body field, the header,
+the config default), and it sticks while the conversation is in a slot or parked - gone when its row leaves the
+cache, after which the requests' own levels apply again as usual. An answer running now takes it at its next
+pause point: from the next tick its step-aside decisions run at the conversation's level - an agent's long answer
+can be pushed to `low` while it is being written and give its place up from there, or brought back to `high` and
+stop giving it up - and its claim in the queue moves to the new level when it does. `/metrics` conversations rows
+carry `"priority"` (the level the row runs at: the conversation's own when one is set, its running turn's
+otherwise, `null` for a parked row with neither) and `"priority_set"` (an override is set - the Monitor's
+"set here" dot). In the Monitor's Conversations card the `P` badge is the control: hover or tap it for the
+`H` / `N` / `L` choices; the level shows in the badge the moment the server has it.
+
+
 **An agent's alias at low** (the example below was validated with `llama-swap -validate` on llama-swap v260):
 ONE entry for the model with the agent's alias on it, and the field set by `filters: setParamsByID:` keyed to that
 alias ON THE SAME ENTRY - an alias is another name this model configuration answers for, and `setParamsByID`
