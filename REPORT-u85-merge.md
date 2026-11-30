@@ -129,6 +129,12 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
 - **`--gpus 3..8`** (new): same greedy tokens as `--gpus 2`/one card where the cards are of one kind
   (upstream's claim: same kernels, same sums, rows filled by the holds-map); a card of another kind leaves
   its share to GPU 0. Two-card behavior unchanged.
+- **`SAGUARO_IK2_SPLIT_FETCH`** (default ON where the split leaves experts in RAM and the cards are of one
+  kind - `ik2_main.cu:5346, 5827-5833`; missing from this list until the fix round): each such miss is
+  fetched by one card over its own PCIe link and run there, so which card's staging and CPU lane hold an
+  expert changes between starts. Copies only - the same bytes through the same kernels as GPU 0 fetching
+  them all (`=0`), bits equal per expert as with the hot-cache entry - but it is on by default on a two-card
+  Mini rig with experts in RAM, so the KL card checks it there rather than assuming `=0`.
 - **`SAGUARO_IK2_PART_WIN`** (on with `SAGUARO_IK2_PART`): the verify window's misses split on every card -
   mode A's answers by construction (same rows, same sums); only runs with the split's part mode on.
 - **Pinned-in-pieces + `PIN_CAP_GB`** (on when the OS refuses the lock): which experts are pinned changes,
