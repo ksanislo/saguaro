@@ -671,3 +671,97 @@ untouched this round, so the round-4 verification of that file stands untouched 
 - No GPU here: the driver-side proof is the next mortar row - the 60K read answers `alpha`, the switched
   conversation parks with its `set aside` line and answers, and the grow's zeroing is seen to land (or its line
   prints its refusal).
+
+
+# FIX-REPORT - P125u 11-29 round 6 fixes - the card batch-12 illegal access, and the round-6 review's two INFOs
+
+Reviewed: `REVIEW-RESULT.md` line 1 (the manager's card batch 12: GPU illegal access in kv_take on the grow,
+`CARD-RESULT-batch12.md`) and the two INFOs under the review's MERGE verdict. Three commits: `483e59c63`
+(the card's FIX-FIRST, the only code defect, plus the manager's asked-for `SAGUARO_DEBUG_VA` witness),
+`1d6d522ec` (a plan-test pin for the input class that faulted) and `f6659932e` (INFO 1, report wording).
+INFO 2 not changed - reason below.
+
+## Card batch 12's FIX-FIRST -> fixed (`483e59c63`): the demotion frees the victim slot before the compaction
+
+The card: batch 8's host-side SIGSEGV is gone, and the 60K grow read now dies as a DEVICE fault -
+`cudaStreamSynchronize(g_s)` (the pre-shrink wait) reports an illegal access, kernel log an amdgpu page fault
+WRITE (`RW: 0x1`) with `MAPPING_ERROR` at an address outside any mapped unit, `experts_demoted` still 0. The
+ops kv_take queues before that wait are only the two copy_span classes, and their slot arithmetic was checked
+against the pool's extent (a pool's cap is committed whole at the open, `pool_vmm_open`, so every slot below
+`n0` sits inside `mapped`): the only way to name an address past the mapped units was a GARBAGE destination
+index. It came from step 2: `ExpertCache::unlink()` touches only the LRU queues, and the old line cleared
+`EC.loc` but not `P.owner[s]` - only step 3's source line cleared owner, and only for slots it moved. A victim
+AT or ABOVE the keep line `n1 = n0 - k` therefore still read as a survivor in `above`; `take_plan` picks the
+COLDEST slots, not the topmost, and the pool was fully occupied at the load, so every slot at or above `n1`
+landed in `above` while `below` held only the victims below the line plus empties - with ANY victim below `n1`,
+`above.size() > below.size()`, `below[i]` read past its end, `d` was heap garbage, and
+`P.data + (size_t) d * P.slot_bytes` walked a queued copy_span out past the reservation - the faulting write,
+surfacing exactly at the first wait after the queue. The same root carried a second fault class that would
+have followed the unmap: step 3 set `EC.loc` back for a victim idx, and step 6 would point a demoted expert at
+a device slot the shrink had just taken.
+
+The fix is lend()'s free-out (`:1638`) applied at step 2: unlink, drop the index, `owner = -1`, zero
+`used / sseq / freq`. After it: only true survivors move, `below.size() - above.size()` is the pool's free-slot
+count (so `below[i]` can no longer run over), a demoted `loc` stays -1 so the step-6 table falls to
+`host_at[idx]`, and freed victim slots below the line rejoin `rebuild_free` - they used to orphan (loc -1,
+owner stale), silently shrinking the tier's usable slots even where no fault happened. Ordering is untouched:
+the same pre-shrink `cudaStreamSynchronize(g_s)` and the manager's rule as verified in round 6; the faulting
+op class simply cannot name an out-of-range address any more.
+
+The manager's ask, same commit: under `SAGUARO_DEBUG_VA` (stderr, one line per queued copy, env-gated so the
+normal paths print nothing new) kv_take prints each op's dst / src spans and the pool range's base / cap /
+mapped - a faulting row reads WHERE next time, not only that the GPU faulted.
+
+## The plan-test pin (`1d6d522ec`): the victim set can straddle the keep line
+
+`tests/ik2_plan_test.cpp` gains one case in the existing take_plan block: coldest expert in the TOP slot, next
+coldest in slot 0 -> the victim set straddles `n0 - k`, which is exactly the state that made the old step 2
+count a top victim as a survivor. The plan's arithmetic is unchanged (the freed figure stays the tail
+unmap's); the test pins the INPUT the driver fix must handle. The fault itself needs a driver and lives in
+kv_take, so the driver-side proof is the mortar rerun (same class as batch 8 and the park fix).
+
+## Round-6 INFO 1 -> changed (`f6659932e`): the die-rationale sentence, in place as prescribed
+
+The round-5 section's staging-allocation `die` sentence claimed the park "has already committed 2*b*nlayers of
+pageable RAM by then (the resizes)" - the die site (ik2_main.cu:10673-10677) runs BEFORE the loop and its
+resizes (:10684), so at the die the vectors hold nothing. Rewritten to the conclusion's real ground (the
+fallback re-arms the exact fault on the exact stack that faults; the die prints its remedy,
+`SAGUARO_IK2_KEEP=0`), with a parenthetical that the wording was fixed per this INFO. Documentation only,
+exactly as the review priced it ("Fix it whenever the report is next touched; no code change" - this is that
+touch).
+
+## Round-6 INFO 2 -> not changed: recorded as owned, per its own filing
+
+On CUDA a pinned-allocation refusal now ends the server where the old runtime copy worked; on the shipping
+ROCm the die is the only safe answer. `MAYA_USE_HIP` splitting the park into two paths buys CUDA's old
+behaviour against a refusal nobody has ever observed - the same not-observed-refusal reasoning round 4 INFO 1
+and round 5 INFO 2 declined repairs on - and the review filed it owned, printed, remedy named, "the named
+repair belongs to a row that prints the line". Nothing in this round changes that: if a row ever prints the
+pinned-RAM die line, INFO 2 arrives with its repair in hand. The passing note that kv_take clears the sticky
+error at its host-alloc bail because it continues, while the park dies, needs nothing: the die ends the
+process.
+
+## Verified-and-not-reopened
+
+The MERGE verdict and its point-by-point verification of the park fix (`213888146`), the card row
+(`af5829e6a`), the four round-4 fixes and the round-4/5 INFOs: untouched, nothing here re-raises them.
+`ik2_vmm.hpp` untouched since `700f9c053` and `ik2_kernels.cu/.cuh` untouched this round: the standing
+header / branch / `copy_span` verifications stand verbatim.
+
+## Verification (this round's changes, one module at a time; no GPU, no server)
+
+- `tests/ik2_plan_test.cpp` alone (`g++ -std=c++17 -Wall -Wextra -O1`) -> `ik2_plan_test: ok`, exit 0; run
+  before the code commit (`scratch/ik2_plan_test_r7`) and after the test pin (`scratch/ik2_plan_test_r7b`).
+- FRESH `scratch/build-ik2-elastic-3p` (CUDA 13.1, sm_75, Release, `-DMAYA_ENABLE_CUDA=ON`,
+  `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`), `cmake --build ... --target saguaro-ik2 -j 8` ->
+  exit 0, only the three standing warnings (`Shards::num`, `g_apu`, `kFaRawQ4`), none near kv_take.
+  `scratch/build3p-configure.log`, `scratch/build3p.log`.
+- `git log --oneline 94fe359b6..HEAD -- engines serve/qfn_engine.py tools/saguaro` is empty - no Python,
+  nothing for extract_qfn_engine.py to regenerate; the round's diff names only `src/ik2/ik2_main.cu`,
+  `tests/ik2_plan_test.cpp` and `FIX-REPORT.md`.
+- The added lines name no path, key or host string; no new lock; no new stdout (the debug witness is
+  `fprintf(stderr,:) like its neighbours, env-gated).
+- No GPU here: the driver-side proof is the next mortar row - the 60K read answers `alpha`,
+  `experts_demoted > 0`, free VRAM rises with the `pool N gave ... free X -> Y` line, and the conversation
+  switch parks with its `set aside` witness; with `SAGUARO_DEBUG_VA=1` the row's log also carries every
+  queued copy's spans against the mapped extent.
