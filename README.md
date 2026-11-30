@@ -101,10 +101,10 @@ measurements and the several-chats figures - are in
 45.4 for Qwen3.8-Flash-Next on four Tesla T4s, and ~72 for Inkling 2 Mini on two T4s with `--tp 2`. A token is
 about ¾ of a word, and the speed holds as a conversation grows.
 
-## <a name="saguaro-top"></a>In the terminal: `./saguaro.sh top`
+## <a name="saguaro-monitor"></a>In the terminal: `./saguaro.sh monitor`
 
-The same Monitor figures without a browser: `./saguaro.sh top` (`saguaro.py --top`,
-`START-SAGUARO.bat top`) is a btop-style terminal view of the running model - and since it reads
+The same Monitor figures without a browser: `./saguaro.sh monitor` (alias `stats`;
+`saguaro.py --monitor`, `START-SAGUARO.bat monitor`) is a btop-style terminal view of the running model - and since it reads
 the server's own `/metrics` and `/health` (its port and key from the run config, or `--url` /
 `--key`), it never wakes an unloaded model. It fits itself to your terminal: truecolor where
 `COLORTERM` says so, else 256 colours, else 16, else none; braille graphs, else blocks, else
@@ -114,7 +114,7 @@ writes one plain frame per interval; on a llama-swap host point it at the engine
 not the swap's. Every option: [docs/MONITOR.md](docs/MONITOR.md).
 
 ```text
-saguaro-top Saguaro 1.2.4-pre                                                                          [ Writing · 2   ]
+saguaro-monitor Saguaro 1.2.4-pre                                                                      [ Writing · 2   ]
 Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16
 
 DECODE · TOK/S                                              PREFILL · TOK/S

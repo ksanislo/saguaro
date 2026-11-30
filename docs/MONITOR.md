@@ -1,6 +1,6 @@
-# The terminal Monitor: `saguaro top`
+# The terminal Monitor: `saguaro monitor`
 
-`./saguaro.sh top` - `saguaro.py --top`, `START-SAGUARO.bat top` - shows the dashboard's
+`./saguaro.sh monitor` - alias `stats`; `saguaro.py --monitor`, `START-SAGUARO.bat monitor` - shows the dashboard's
 Monitor figures in a terminal, refreshing once a second: the decode and prefill speeds with
 their history graphs and peaks, what is running right now, the conversations, the GPUs with
 each card's memory split by what fills it, the experts tiers and the context, the system
@@ -11,22 +11,22 @@ slot, "-" where a figure does not apply, nothing jumps. The terminal core is
 It reads the engine server's own `GET /health` and `GET /metrics` - both answer from the
 server's bookkeeping - so it **never wakes an unloaded model**: the GPU stays parked while you
 watch. Saguaro itself has to be running (the usual `./saguaro.sh` starts the model and its
-server); `top` is only a viewer, it starts nothing.
+server); `monitor` is only a viewer, it starts nothing.
 
 ```
-    ./saguaro.sh top                        the usual case: the run config gives the port and the key
-    ./saguaro.sh top --config saguaro-qwen3.8-flash-next.json
-    ./saguaro.sh top --url http://127.0.0.1:8080
-    ./saguaro.sh top --host 192.168.1.20 --port 8080 --key SECRET
-    SAGUARO_API_KEY=... ./saguaro.sh top    the key from the environment instead
-    ./saguaro.sh top --interval 2           refresh every 2 s
-    ./saguaro.sh top --once --plain >> saguaro-monitor.log    one plain frame, for logs
-    ./saguaro.sh top --vt100                a vintage terminal: no colour, ASCII graphs, VT100 codes only
+    ./saguaro.sh monitor                    the usual case: the run config gives the port and the key
+    ./saguaro.sh monitor --config saguaro-qwen3.8-flash-next.json
+    ./saguaro.sh monitor --url http://127.0.0.1:8080
+    ./saguaro.sh monitor --host 192.168.1.20 --port 8080 --key SECRET
+    SAGUARO_API_KEY=... ./saguaro.sh monitor    the key from the environment instead
+    ./saguaro.sh monitor --interval 2           refresh every 2 s
+    ./saguaro.sh monitor --once --plain >> saguaro-monitor.log    one plain frame, for logs
+    ./saguaro.sh monitor --vt100                a vintage terminal: no colour, ASCII graphs, VT100 codes only
 ```
 
 On a **llama-swap** host, point it at the engine's own port - `--url http://127.0.0.1:<the
 engine's port>`. The swap's port answers for every model and does not have `/metrics`; the
-engine's does. `--help` (`top --help`) says this too.
+engine's does. `--help` (`monitor --help`) says this too.
 
 ## Keys
 
