@@ -285,6 +285,13 @@ if(MAYA_BUILD_TESTS)
   # every row it reads right (src/hy4/hy4_snap.hpp; no GPU)
   add_executable(hy4_snap_test tests/hy4_snap_test.cpp)
   add_test(NAME hy4_snap_test COMMAND hy4_snap_test)
+  # maya-hy4's tensor-parallel Summer: immediate first dispatch after construction must not miss gen=1 (src/hy4/hy4_tp.cpp;
+  # no GPU)
+  add_executable(hy4_tp_summer_test tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp)
+  target_compile_definitions(hy4_tp_summer_test PRIVATE HY4_TP_HOST_ONLY)
+  find_package(Threads REQUIRED)
+  target_link_libraries(hy4_tp_summer_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_tp_summer_test COMMAND hy4_tp_summer_test)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
