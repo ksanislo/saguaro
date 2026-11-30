@@ -36,6 +36,13 @@ SIG_KEYS = ("clocks.sm", "clocks.mem", "clocks.max.sm", "clocks.max.mem", "perfo
 # state); the "before" sample is the card at rest, whose idle clocks never match a hot one
 HOT_SAMPLES = ("during", "after")
 BLANKS = ("", "n/a", "n.a.", "not supported", "not available", "unsupported", "null", "none")
+SHORT = {"clocks.sm": "sm", "clocks.mem": "mem", "clocks.max.sm": "maxsm", "clocks.max.mem": "maxmem",
+         "power.draw": "draw", "power.limit": "limit", "temperature.gpu": "temp", "performance_state": "pstate"}
+
+
+def short(key):
+    """a field name as it is printed and compared (the last word alone would read 'gpu=44' for a temperature)."""
+    return SHORT.get(key, key.split(".")[-1])
 
 
 def query(field, gpu, runner=subprocess.run):
@@ -70,16 +77,18 @@ def sample(gpu, runner=subprocess.run):
 
 
 def norm(v):
-    """one nvidia-smi value as it can be compared: a throttle mask as its hex value, a boolean-ish reason as on/off."""
-    s = str(v).strip().lower()
-    if s.startswith("0x"):
+    """one nvidia-smi value as it can be compared: a throttle mask as its hex value, a boolean-ish reason as on/off.
+    Anything else keeps the spelling the tool used (P0 stays P0) - two samples from one tool spell it alike."""
+    s = str(v).strip()
+    low = s.lower()
+    if low.startswith("0x"):
         try:
-            return hex(int(s, 16))
+            return hex(int(low, 16))
         except ValueError:
-            return s
-    if s in ("active", "yes", "true", "1", "0x1"):
+            return low
+    if low in ("active", "yes", "true", "1", "0x1"):
         return "on"
-    if s in BLANKS + ("not active", "inactive", "off"):
+    if low in BLANKS + ("not active", "inactive", "off"):
         return "off"
     return s
 
@@ -90,6 +99,8 @@ def val(st, key):
     v = st.get(key)
     if v is None or str(v).strip().lower() in BLANKS:
         return "?"
+    if key == "performance_state":          # P0 / P0. Full Power: the state itself is what identifies the state
+        return str(v).strip().split(".")[0].strip().upper() or "?"
     return norm(v)
 
 
@@ -108,7 +119,7 @@ def state_sig(st):
     """the clock state a sample describes, as the string two runs are compared by, or None for nothing usable."""
     if not isinstance(st, dict) or not st or st.get("error"):
         return None
-    body = " ".join("%s=%s" % (k.split(".")[-1], val(st, k)) for k in SIG_KEYS)
+    body = " ".join("%s=%s" % (short(k), val(st, k)) for k in SIG_KEYS)
     thr = throttle_state(st)
     if all(val(st, k) == "?" for k in SIG_KEYS) and thr is None:
         return None
@@ -142,7 +153,7 @@ def fmt_state(st):
         return "-"
     if st.get("error"):
         return "nvidia-smi: " + str(st["error"])
-    line = " ".join("%s=%s" % (k.split(".")[-1], val(st, k))
+    line = " ".join("%s=%s" % (short(k), val(st, k))
                     for k in ("clocks.sm", "clocks.mem", "performance_state",
                               "power.limit", "power.draw", "temperature.gpu"))
     thr = throttle_state(st)

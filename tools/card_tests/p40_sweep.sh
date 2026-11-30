@@ -163,16 +163,22 @@ report() {   # the table out of runs.jsonl (also what a FAIL leaves behind)
 import json, sys
 runs_path, contexts, read_ctx = sys.argv[1], sys.argv[2].split(), sys.argv[3]
 runs = [json.loads(l) for l in open(runs_path, encoding="utf-8") if l.strip()]
-sws = sorted({r["switch"] for r in runs})
+sys.path.insert(0, "tools/card_tests")
+try:                                    # the same helper the runs are recorded with: one place reads a card state
+    import p40_gpu_state as gs
+except Exception:
+    gs = None
+sws = sorted({r.get("switch", "?") for r in runs})
 cols = [c for c in ["dec_" + c for c in contexts] + ["read_" + read_ctx]
-        if any(r["fig"].get(c) is not None for r in runs)]
+        if any(r.get("fig", {}).get(c) is not None for r in runs)]
 
 def mean(sw, arm, col):
-    v = [r["fig"][col] for r in runs if r["switch"] == sw and r["arm"] == arm and r.get("fig", {}).get(col) is not None]
+    v = [r["fig"][col] for r in runs
+         if r.get("switch") == sw and r.get("arm") == arm and r.get("fig", {}).get(col) is not None]
     return sum(v) / len(v) if v else None
 
 def n_runs(sw, arm):
-    return len({r["pair"] for r in runs if r["switch"] == sw and r["arm"] == arm})
+    return len({r.get("pair") for r in runs if r.get("switch") == sw and r.get("arm") == arm})
 
 def pct(x, w=11):
     return (("%+.1f%%" % x).rjust(w)) if x is not None else "-".rjust(w)
@@ -198,22 +204,102 @@ def ident_cell(both, same, n_on, n_off):
         return "yes %d/%d" % (len(same), len(both))
     return "DIFFERS %d/%d" % (len(both) - len(same), len(both))
 
-noise = {c: (lambda a, b: abs(a / b - 1.0) * 100.0 if a and b else None)(mean("NOISE", "on", c),
-                                                                         mean("NOISE", "off", c)) for c in cols}
-nz = [x for x in noise.values() if x is not None]
+def run_sig(r):
+    return gs.run_sig(r) if gs else None
+
+def pair_rows(sw):
+    """one switch's pairs as (pair, its off run, its on run) - an arm that never finished is a half pair."""
+    per = {}
+    for r in runs:
+        if r.get("switch") == sw:
+            per.setdefault(r.get("pair"), {})[r.get("arm")] = r
+    return [(p, per[p].get("off"), per[p].get("on")) for p in sorted(per, key=str)]
+
+def pair_state(off, on):
+    """(usable, off signature, on signature, kind).  A pair counts for the delta only when both arms measured in the
+    SAME clock state: night 1's OFF arm ran the sweep in two states (16.40 / 21.40 / 16.35 / 21.25 tok/s), so with
+    PAIRS=2 every delta was that swing - FUSE_DECODE -47%, FUSE_WAIT +27% - and not the switch.  unrec = both arms are
+    pre-fix lines with no card state: comparable, but the table says the delta cannot be vouched for."""
+    so, sn = run_sig(off), run_sig(on)
+    if off is None or on is None:
+        return False, so, sn, "half"
+    if so is None and sn is None:
+        return True, so, sn, "unrec"
+    if so is None or sn is None:
+        return False, so, sn, "unrec"
+    if so != sn:
+        return False, so, sn, "drift" if so.startswith("DRIFT") or sn.startswith("DRIFT") else "diff"
+    return True, so, sn, "same"
+
+def clock_cell(stats):
+    full = stats["same"] + stats["unrec"] + stats["diff"] + stats["drift"]
+    if not full:
+        return "no pairs"
+    if not stats["same"] and stats["unrec"] == full:
+        return "no card state"
+    cell = "%d/%d same" % (stats["same"], full) + ("" if stats["same"] else "!")
+    for k in ("diff", "drift", "unrec"):
+        if stats[k]:
+            cell += " %d %s" % (stats[k], k)
+    return cell
+
+# every switch, pair by pair: the delta is the mean of the PAIR deltas over same-clock-state pairs only, so one
+# bimodal card cannot leak into it, and the pairs that had to be dropped are printed instead of hidden
+info = {}
+for sw in sws:
+    rows = pair_rows(sw)
+    stats = {"same": 0, "unrec": 0, "diff": 0, "drift": 0, "half": 0}
+    drops, deltas, letters, pdelta = [], {c: [] for c in cols}, {}, {}
+    for p, off, on in rows:
+        for r in (off, on):
+            s = run_sig(r)
+            if s and not s.startswith("DRIFT") and s not in letters:
+                letters[s] = chr(ord("A") + len(letters))
+        ok, so, sn, kind = pair_state(off, on)
+        stats[kind] += 1
+        if kind in ("diff", "drift"):
+            drops.append((p, so, sn, kind))
+        d = {}
+        if ok:
+            for c in cols:
+                a, b = (off or {}).get("fig", {}).get(c), (on or {}).get("fig", {}).get(c)
+                if a and b:
+                    d[c] = (b / a - 1.0) * 100.0
+                    deltas[c].append(d[c])
+        pdelta[p] = (d, kind, so, sn)
+    info[sw] = {"rows": rows, "stats": stats, "drops": drops, "letters": letters, "deltas": deltas, "pdelta": pdelta}
+
+def noise_floor(c):
+    """the sweep's own noise floor for one column: the largest |delta| the NOISE arm (unset against unset) measured
+    INSIDE one same-clock-state pair.  Night 1 printed +-4% taken across the arm means while the card itself swung
+    from 16 to 21 tok/s - a figure measured across two clock states is not a noise floor."""
+    v = info.get("NOISE", {}).get("deltas", {}).get(c) or []
+    return max(abs(x) for x in v) if v else None
+
+def mean_swing(c):
+    a, b = mean("NOISE", "on", c), mean("NOISE", "off", c)
+    return abs(a / b - 1.0) * 100.0 if a and b else None
+
+floors = {c: noise_floor(c) for c in cols}
+nz = [x for x in floors.values() if x is not None]
 noise_max = max(nz) if nz else None
 head = "switch".ljust(26) + "".join(label(c).ljust(11) for c in cols) \
-    + "noise%".rjust(9) + "  " + "identical".ljust(20) + "pairs"
+    + "noise%".rjust(9) + "  " + "identical".ljust(20) + "clock (same-state pairs)".ljust(27) + "pairs"
 print(head)
 print("-" * len(head))
-id_diff, id_nopair = [], []
+id_diff, id_nopair, splits = [], [], []
 for sw in sws:
+    d = info[sw]
     line = sw.ljust(26)
+    split = []
     for c in cols:
-        off, on = mean(sw, "off", c), mean(sw, "on", c)
-        line += pct((on / off - 1.0) * 100.0 if off and on else None)
+        v = d["deltas"][c]
+        line += pct(sum(v) / len(v) if v else None)
+        floor = max(1.0, floors.get(c) or 2.0)          # past the sweep's own noise, that is what a sign means
+        if v and any(x > floor for x in v) and any(x < -floor for x in v):
+            split.append(label(c))
     line += pct(noise_max, 9)
-    gate = next((r.get("gate", "bitwise") for r in runs if r["switch"] == sw), "bitwise")
+    gate = next((r.get("gate", "bitwise") for r in runs if r.get("switch") == sw), "bitwise")
     on_id, off_id = idents(sw, "on"), idents(sw, "off")
     both = [p for p in on_id if p in off_id]
     same = [p for p in both if on_id[p] == off_id[p]]
@@ -228,9 +314,15 @@ for sw in sws:
         line += "  " + "parity: qsa_pattn_parity".ljust(20)
     else:
         line += "  " + "KL: tools/qfn/kl.py".ljust(20)
-    line += "  off %d + on %d" % (n_runs(sw, "off"), n_runs(sw, "on"))
+    line += "  " + clock_cell(d["stats"]).ljust(27)
+    line += "off %d + on %d" % (n_runs(sw, "off"), n_runs(sw, "on"))
+    if split:
+        line += "   <== SIGN-SPLIT " + " ".join(split)
+        splits.append(sw)
+        d["split"] = split
     print(line)
-print("\nabsolute means (tok/s), off | on:")
+print("\nabsolute means (tok/s), off | on - EVERY run whatever clock state it ran in, so a card that changed state")
+print("across the sweep moves these numbers without any switch being responsible:")
 for sw in sws:
     for c in cols:
         o, n = mean(sw, "off", c), mean(sw, "on", c)
@@ -245,6 +337,76 @@ if id_nopair:
     for sw in id_nopair:
         print("  %-26s on pairs %s / off pairs %s"
               % (sw, sorted(idents(sw, "on"), key=str), sorted(idents(sw, "off"), key=str)))
+
+# ---- the card itself, run by run: the states are printed because a delta that was dropped for a state is only ----
+# ---- half the story - the other half is seeing which state the pair actually ran in -----------------------------
+print("\nper-run card state (the letter is the clock state the run measured in; a pair counts when its two runs "
+      "carry the same one):")
+if gs is None:
+    print("  (tools/card_tests/p40_gpu_state.py is not importable: the recorded states cannot be read)")
+else:
+    seen = any((r.get("gpu_state") or {}) for r in runs)
+    for sw in sws:
+        for p, off, on in info[sw]["rows"]:
+            for r in (off, on):
+                if r is None:
+                    continue
+                st = r.get("gpu_state") or {}
+                s, letter = run_sig(r), "?"
+                if s:
+                    letter = "drift" if s.startswith("DRIFT") else info[sw]["letters"].get(s, "?")
+                print("  %-26s pair %-10s %-3s state %s  %s"
+                      % (sw, str(p), str(r.get("arm")), letter,
+                         " | ".join("%s: %s" % (k, gs.fmt_state(st.get(k))) for k in ("before", "during", "after"))))
+    if not seen:
+        print("  (no card state in these lines: they were written before the sweep recorded one. Every delta above is "
+              "then whatever state the two runs happened to be in - re-run the sweep to get a vouchable table.)")
+
+dropped = [(sw,) + t for sw in sws for t in info[sw]["drops"]]
+if dropped:
+    print("\ndropped pairs (their two arms did not measure in one clock state, so their delta measures the card, not "
+          "the switch):")
+    for sw, p, so, sn, kind in dropped:
+        print("  %-26s pair %-10s %-5s off [%s] / on [%s]"
+              % (sw, str(p), kind, so or "no state", sn or "no state"))
+if splits:
+    print("\nSIGN-SPLIT: this switch was faster on some same-state pairs and slower on others, past the sweep's own")
+    print("noise floor, so its row is not a verdict. Two pairs are all it takes - that is what a card sitting in two")
+    print("clock states looks like when one pair's arms landed in different states:")
+    for sw in splits:
+        print("  %s (%s)" % (sw, " ".join(info[sw]["split"])))
+        for p, off, on in info[sw]["rows"]:
+            d, kind, so, sn = info[sw]["pdelta"][p]
+            print("     pair %-10s %-5s %s" % (str(p), kind,
+                  "  ".join(label(c) + " " + (("%+.1f%%" % d[c]) if c in d else "-") for c in cols)))
+if noise_max is not None:
+    wide = [c for c in cols
+            if mean_swing(c) is not None and mean_swing(c) > 2.0 * (floors.get(c) or 0.0) + 1.0]
+    if wide:
+        print("\nthe NOISE arm's own arm-means disagree far more than its same-state pairs do (%s): the card moved"
+              " state during the sweep, which is why those deltas are not trusted."
+              % ", ".join(label(c) for c in wide))
+gpu_ids = sorted({str(r.get("gpu", "?")).split(":")[0] for r in runs})
+idx = gpu_ids[0] if len(gpu_ids) == 1 else "<n>"
+msm = mmem = "?"
+for r in runs:
+    st = r.get("gpu_state") or {}
+    for k in ("during", "after", "before"):
+        msm, mmem = gs.max_clocks(st.get(k)) if gs else ("?", "?")
+        if msm not in ("?", None):
+            break
+    if msm not in ("?", None):
+        break
+if dropped or splits or not any((r.get("gpu_state") or {}) for r in runs):
+    print("\nthe card was not in one clock state for the whole sweep. Two ways to get one state:")
+    print("  --warm  one throwaway load+decode before the sweep and before every pair, so the cold page cache and the")
+    print("          card's first launches land outside the measured runs")
+    print("  lock the clocks for the run, opt-in (--lock-clocks) and never by default, because it changes the card for")
+    print("  every process on the box and needs root:")
+    print("     sudo nvidia-smi -lgc %s,%s -i %s%s"
+          % (msm, msm, idx, "" if mmem in ("?", None) else "   and where the driver allows memory clocks: sudo nvidia-smi -lmc %s,%s -i %s" % (mmem, mmem, idx)))
+    print("     sudo nvidia-smi -rgc -i %s   and -rmc when it is done (the sweep resets them itself if it locked them)"
+          % idx)
 PY
 }
 
