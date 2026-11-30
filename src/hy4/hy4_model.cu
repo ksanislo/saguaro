@@ -2361,7 +2361,7 @@ struct Model::Impl {
                     if (!have) (void) cudaGetLastError();
                     char archb[64] = "";
 #ifdef MAYA_USE_HIP
-                    if (have && pr.gcnArchName != nullptr)
+                    if (have && pr.gcnArchName[0] != '\0')
                         std::snprintf(archb, sizeof archb, ", %s",
                                       std::string(pr.gcnArchName).substr(0, std::string(pr.gcnArchName).find(':')).c_str());
                     std::fprintf(stderr, "saguaro hy4: GPU%zu opened: %s%s, %.1f GB total, %.1f GB free\n", i,
