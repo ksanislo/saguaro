@@ -157,11 +157,9 @@ struct Dev {
     // the promotions (Options::promote): a slot being filled on the copy stream (pending: its key, its event) is no
     // one's until the copy is done
     cudaStream_t cs = nullptr;
-    // S7 (a conversation parked off the serve thread): the park's own stream and its two events - `park_gate` is
-    // recorded on d.s when a park is queued (everything the parked cache could still be written by is queued
-    // before it; the park waits for that alone, never for a whole device), `park_done` ends the park's own copies
-    cudaStream_t park_s = nullptr;
-    cudaEvent_t park_gate = nullptr, park_done = nullptr;
+    // S7 (a conversation parked off the serve thread): the park's stream and its two events live on the PARK JOB, not
+    // here - park_begin (serve thread) records a job's gate on d.s and park_capture / park_end (a worker) wait and
+    // copy on the job's own stream and events, so no CUDA object is ever used from two threads at once (review M1).
     std::vector<cudaEvent_t> slot_ev;
     std::vector<long long> slot_pend;    // the key a pending slot will hold (-1: none)
     std::vector<long long> slot_iss;     // the forward at whose end its copy began
@@ -506,12 +504,18 @@ struct Model::Impl {
         uint8_t* dst = nullptr;
         size_t bytes = 0;
         std::vector<ParkPlan> plans;   // (the layers' plans, capacity L.size() from the first park: reused every one)
+        // one entry per GPU (the D order): this slot's own copy stream and its two events, made at its first park
+        // and kept for the next - `gate` is recorded on d.s by park_begin, `done` ends the job's own copies.  A job's
+        // CUDA objects are touched by the serve thread only through d.s (its own queue) and by one worker otherwise,
+        // so two parks in flight never share an event handle or fill a stream another thread is synchronizing
+        std::vector<cudaStream_t> park_s;
+        std::vector<cudaEvent_t> gate, done;
         ParkJob() = default;
         ParkJob(const ParkJob&) = delete;
         ParkJob& operator=(const ParkJob&) = delete;
         ParkJob(ParkJob&& o) noexcept   // (only the vector's first sizing needs it; the slots never move after)
             : live(o.live.load(std::memory_order_relaxed)), n(o.n), dst(o.dst), bytes(o.bytes),
-              plans(std::move(o.plans)) {}
+              plans(std::move(o.plans)), park_s(std::move(o.park_s)), gate(std::move(o.gate)), done(std::move(o.done)) {}
     };
     std::vector<ParkJob> park_jobs;   // (sized at the first park, then never reallocated: no allocation per park)
     std::vector<uint16_t> ic_scratch;   // (state_save / state_load's index-key rows: grown, not allocated per call)
@@ -1271,13 +1275,21 @@ struct Model::Impl {
 #endif
         } else if (kv_host) cudaFreeHost(kv_host);
         if (ic_host) cudaFreeHost(ic_host);
-        for (auto& d : D) {
+        for (size_t di = 0; di < D.size(); ++di) {
+            Dev& d = D[di];
             cudaSetDevice(d.id);
             if (d.cs) cudaStreamSynchronize(d.cs);
-            if (d.park_s) cudaStreamSynchronize(d.park_s);   // (S7: a park's copies are waited for before its
-            if (d.park_gate) cudaEventDestroy(d.park_gate);  //     host buffer goes, so nothing is freed under one)
-            if (d.park_done) cudaEventDestroy(d.park_done);
-            if (d.park_s) cudaStreamDestroy(d.park_s);
+            // (S7: every park slot's own stream and events - a park's copies are waited for before its host
+            //  buffer goes, so nothing is freed under one, and SlotStore::finish() drained every park first)
+            for (ParkJob& pj : park_jobs) {
+                if (di < pj.park_s.size() && pj.park_s[di] != nullptr) {
+                    cudaStreamSynchronize(pj.park_s[di]);
+                    cudaStreamDestroy(pj.park_s[di]);
+                    pj.park_s[di] = nullptr;
+                }
+                if (di < pj.gate.size() && pj.gate[di] != nullptr) { cudaEventDestroy(pj.gate[di]); pj.gate[di] = nullptr; }
+                if (di < pj.done.size() && pj.done[di] != nullptr) { cudaEventDestroy(pj.done[di]); pj.done[di] = nullptr; }
+            }
             for (cudaEvent_t e : d.slot_ev) cudaEventDestroy(e);
             if (d.cs) cudaStreamDestroy(d.cs);
             if (d.plan_h) cudaFreeHost(d.plan_h);
@@ -4859,15 +4871,21 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
         err = why;
         return -1;
     };
-    for (Dev& d : I.D) {
+    if (j.park_s.empty()) {   // (the slot's CUDA objects, once: no stream or event is made per park)
+        j.park_s.assign(I.D.size(), nullptr);
+        j.gate.assign(I.D.size(), nullptr);
+        j.done.assign(I.D.size(), nullptr);
+    }
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        Dev& d = I.D[di];
         if (cudaSetDevice(d.id) != cudaSuccess) return bail("park: CUDA" + std::to_string(d.id) + ": no device");
-        if (d.park_s == nullptr && cudaStreamCreateWithFlags(&d.park_s, cudaStreamNonBlocking) != cudaSuccess)
+        if (j.park_s[di] == nullptr && cudaStreamCreateWithFlags(&j.park_s[di], cudaStreamNonBlocking) != cudaSuccess)
             return bail("park: a copy stream did not start");
-        if (d.park_gate == nullptr && cudaEventCreateWithFlags(&d.park_gate, cudaEventDisableTiming) != cudaSuccess)
+        if (j.gate[di] == nullptr && cudaEventCreateWithFlags(&j.gate[di], cudaEventDisableTiming) != cudaSuccess)
             return bail("park: a gate event did not start");
-        if (d.park_done == nullptr && cudaEventCreateWithFlags(&d.park_done, cudaEventDisableTiming) != cudaSuccess)
+        if (j.done[di] == nullptr && cudaEventCreateWithFlags(&j.done[di], cudaEventDisableTiming) != cudaSuccess)
             return bail("park: a copy event did not start");
-        if (cudaEventRecord(d.park_gate, d.s) != cudaSuccess) return bail("park: the gate did not record");
+        if (cudaEventRecord(j.gate[di], d.s) != cudaSuccess) return bail("park: the gate did not record");
     }
     cudaSetDevice(prev);
     j.live.store(true, std::memory_order_release);   // (claimed last: a worker that gets this id sees a whole job)
@@ -4889,9 +4907,9 @@ bool Model::park_capture(int id, std::string& err) {
     bool ok = true;
     // (1) the one wait: the parked conversation's own last forwards are done before a row is read - and nothing
     // the other conversations queue meanwhile, so their decode does not stop for this
-    for (Dev& d : I.D) {
-        cudaSetDevice(d.id);
-        if (d.park_gate == nullptr || cudaEventSynchronize(d.park_gate) != cudaSuccess) {
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        cudaSetDevice(I.D[di].id);
+        if (di >= j.gate.size() || j.gate[di] == nullptr || cudaEventSynchronize(j.gate[di]) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "park: waiting for the parked conversation's forwards failed";
             ok = false;
@@ -4924,9 +4942,11 @@ bool Model::park_capture(int id, std::string& err) {
         uint16_t* ic = (uint16_t*) at;
         const size_t ixn = (size_t) I.g.ix_dim, nv = (size_t) pl.rv * ixn, all = pl.rows * ixn;
         if (nv < all && pl.ic_host != nullptr) std::memcpy(ic + nv, pl.ic_host + nv, (all - nv) * 2);
-        if (cudaStreamWaitEvent(d.park_s, d.park_gate, 0) != cudaSuccess ||
-            cudaMemcpyAsync(ic, pl.ic_dev, nv * 2, cudaMemcpyDeviceToHost, d.park_s) != cudaSuccess ||
-            cudaEventRecord(d.park_done, d.park_s) != cudaSuccess) {
+        const size_t di = (size_t) pl.dev;
+        if (di >= j.park_s.size() || j.park_s[di] == nullptr ||
+            cudaStreamWaitEvent(j.park_s[di], j.gate[di], 0) != cudaSuccess ||
+            cudaMemcpyAsync(ic, pl.ic_dev, nv * 2, cudaMemcpyDeviceToHost, j.park_s[di]) != cudaSuccess ||
+            cudaEventRecord(j.done[di], j.park_s[di]) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "park: the index keys did not copy";
             ok = false;
@@ -4935,10 +4955,10 @@ bool Model::park_capture(int id, std::string& err) {
     }
     // (3) the copies are waited for here: when this returns, no queued copy reads the rows it copied (the serve loop
     // may write over that conversation again) and none writes the buffer (so it can be written out, freed, reused)
-    for (Dev& d : I.D) {
-        cudaSetDevice(d.id);
-        if (d.park_s == nullptr) continue;
-        if (cudaEventSynchronize(d.park_done) != cudaSuccess) {
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        cudaSetDevice(I.D[di].id);
+        if (di >= j.done.size() || j.done[di] == nullptr) continue;
+        if (cudaEventSynchronize(j.done[di]) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "park: a copy did not land";
             ok = false;
@@ -4970,18 +4990,19 @@ void Model::park_end(int id) {
         (void) cudaGetLastError();
         prev = I.D.front().id;
     }
-    for (Dev& d : I.D) {
-        cudaSetDevice(d.id);
-        if (d.park_s != nullptr) cudaStreamSynchronize(d.park_s);
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        cudaSetDevice(I.D[di].id);
+        if (di < j.park_s.size() && j.park_s[di] != nullptr) cudaStreamSynchronize(j.park_s[di]);
     }
     cudaSetDevice(prev);
-    Impl::ParkJob& j = I.park_jobs[(size_t) id];
     j.n = 0;
     j.dst = nullptr;
     j.bytes = 0;
     j.plans.clear();
     j.live.store(false, std::memory_order_release);   // (last: the slot reads free only once it is wholly empty, so
-    }                                                 //  a park_begin beside this worker cannot take a half-torn job)
+                                                      //  a park_begin beside this worker cannot take a half-torn job)
+}
 
 int Model::chunk() const { return tpe ? 0 : p->run_chunk(); }
 int Model::chunk_max() const { return tpe ? 0 : p->o.chunk; }
