@@ -687,9 +687,10 @@ struct Model::Impl {
     // not end the start - as on the other engines, the experts give way.  A card's coldest give-up mid-start is a
     // layer's resident block: give_way frees whole blocks (cudaFree, the device-side slot map all -1), the layer
     // holding the most first, and only where the CPU lane can take the layer over (a partial() one), so no expert is
-    // left without a place to run.  HY4_HOT's swaps and HY4_PSTREAM's prompt copies ride those blocks: both are off
-    // once anything has been given back.  Asked from Gpu::alloc while Impl::load allocates (the gives_way hook) and
-    // from the iq light sets' scratch through the warm-up (ds4_iq's own retry, iq::set_give_way); nowhere else.
+    // left without a place to run.  HY4_HOT's swaps, HY4_PSTREAM's prompt copies and the GPU fetch's per-step
+    // copies ride those blocks: all three are off once anything has been given back.  Asked from Gpu::alloc while
+    // Impl::load allocates (the gives_way hook) and from the iq light sets' scratch through the warm-up (ds4_iq's
+    // own retry, iq::set_give_way); nowhere else.
     std::mutex give_mu;
     size_t gave_mb = 0;   // (MB of resident experts given back this start: the load's NOTE line)
     static bool give_way_cb(void* ctx, Gpu* gp, size_t bytes) { return ((Impl*) ctx)->give_way(*gp, bytes); }
@@ -732,6 +733,8 @@ struct Model::Impl {
         if (freed == 0) return false;
         hot.on = hot.want = hot.loaded = hot.learn = false;   // (the swaps ride the blocks given back)
         ps_want = false;   // (and pstream's copies: a prompt reads its experts as without it)
+        fx.want = 0;       // (the GPU fetch's per-step copies ride them too: the lane fetches, as before)
+        fx.mode = 0;
         return freed >= bytes;
     }
     bool give_way_here(size_t bytes) {   // (the light sets' scratch: the current device's GPU gives way)
@@ -5318,8 +5321,8 @@ struct Model::Impl {
         if (gave_mb != 0) {
             char gb[240];
             std::snprintf(gb, sizeof gb, "NOTE GPU memory ran short after the plan: %zu MB of resident experts gave "
-                          "way to the load's later allocations and run on the CPU lane; HY4_HOT and HY4_PSTREAM are "
-                          "off for this start", gave_mb);
+                          "way to the load's later allocations and run on the CPU lane; HY4_HOT, HY4_PSTREAM and "
+                          "the GPU fetch are off for this start", gave_mb);
             info.push_back(gb);
         }
 #endif
@@ -7331,6 +7334,12 @@ struct Model::Impl {
         if (fx.want < 0) {
             err = "--gpu-fetch / HY4_FETCH " + v + ": not off, auto, gpu, lane or mix:K";
             return false;
+        }
+        if (gave_mb != 0) {   // (batch 13: the expert cache gave way at this start - the fetch's per-step copies ride
+                              //  the VRAM blocks that gave way, so the CPU lane fetches, as without it)
+            info.push_back("INFO GPU fetch off: the expert cache gave way at this load - the CPU lane as before");
+            fx.want = 0;
+            return true;
         }
         if (fx.want == 0 || fx.want == 4 || !lane) return true;
         char buf[400];
