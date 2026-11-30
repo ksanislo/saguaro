@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -28,6 +29,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace mm3 {
 
@@ -45,11 +50,21 @@ public:
 
     /// the arena (ONE allocation, never grown) and `blocks` block slots (a park in flight at most).  0 cap, an out
     /// of memory, or a pool already open: false - and with a 0 cap the parks stay inline, as before this existed.
+    /// The arena's pages are touched here, once: pages a park would otherwise fault in one by one across the 8 GB+
+    /// it stages land inside its COPY phase, and that phase is the one wait a request coming back to the parked
+    /// cache still pays on the serve thread (ParkQueue::wait_cache_copy) - faulting the GB here, at open, turns a
+    /// park's copy into a memory-bandwidth pass instead (huge pages where the kernel hands them: the arena is
+    /// GB-scale and a 4 KiB-page TLB walks it needlessly).  A multi-GB memset costs ~a second of engine start.
     bool open(size_t cap, size_t blocks = 8) {
         std::lock_guard<std::mutex> lk(mu);
         if (cap == 0 || arena != nullptr) return false;
         arena.reset(new (std::nothrow) uint8_t[cap]);   // (not value-initialized: nobody reads it before writing)
         if (arena == nullptr) return false;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void) ::madvise(arena.get(), cap, MADV_HUGEPAGE);   // (advisory: refused (small or unaligned run, THP off)
+                                                             //  changes nothing but the page size a fault brings in)
+#endif
+        std::memset(arena.get(), 0, cap);   // (touch: every page backed before any park can lease it)
         cap_ = cap;
         holes.assign(1, {0, cap});
         used.assign(blocks, Block{});
