@@ -1,6 +1,7 @@
-"""tools/saguaro_top - Saguaro top: a btop-style terminal view of the engine's Monitor figures (CLI1).
+"""tools/saguaro_top - Saguaro monitor: a btop-style terminal view of the engine's Monitor figures (CLI1).
+(The package folder keeps its internal name; the command is `monitor`, alias `stats`.)
 
-Started by `./saguaro.sh top`, `saguaro.py --top`, `START-SAGUARO.bat top` or
+Started by `./saguaro.sh monitor`, `saguaro.py --monitor`, `START-SAGUARO.bat monitor` or
 `python3 -m tools.saguaro_top` (CLI3).  It reads the engine server's own port (GET /metrics,
 GET /health; the API key from --key, a --config file's "api_key", or SAGUARO_API_KEY - the
 installed run config gives the port and the key), so it never wakes an unloaded model: those
