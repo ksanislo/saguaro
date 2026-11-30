@@ -697,6 +697,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
     set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
+    # P125z: which device error codes poison the context (the sticky family the serve loop exits on) and which
+    # are ordinary refusals it serves through - pure value checks: no GPU, no device call.
+    add_executable(device_error_test tests/core/device_error_test.cpp)
+    target_link_libraries(device_error_test PRIVATE strata_engine)
+    add_test(NAME device_error_test COMMAND device_error_test)
+    set_tests_properties(device_error_test PROPERTIES TIMEOUT 30)
     # The resident RAM mode with a layer split: the copy keeps each stage's lend region, and the experts the
     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
