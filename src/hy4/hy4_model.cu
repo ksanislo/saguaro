@@ -2049,16 +2049,18 @@ struct Model::Impl {
     bool hip_vmm_here() const {
         if (hip_vmm >= 0) return hip_vmm == 1;
         if (G.empty()) return false;   // (no devices open yet: the answer is asked again once they are)
-        hip_vmm = 0;
 #if defined(SAGUARO_HY4_HIP_VMM)
         bool ok = true;
         for (const Gpu& gp : G)
             if (vmm_granule(gp.dev) == 0) { ok = false; break; }
-        hip_vmm = ok ? 1 : 0;
+        hip_vmm = ok ? 1 : 0;   // (published whole: the answer is computed into a local first, so no reader can
+                                //  catch an in-between 0 and keep it; the member is atomic for the read/write pair)
+#else
+        hip_vmm = 0;
 #endif
         return hip_vmm == 1;
     }
-    mutable int hip_vmm = -1;
+    mutable std::atomic<int> hip_vmm = -1;
 #endif
     // (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the
     // host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows
