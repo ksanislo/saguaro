@@ -1,6 +1,7 @@
 // saguaro-hy4's elastic K/V arithmetic (src/hy4/hy4_elastic.hpp; no GPU): the pin step the streamed host rows grow
-// in, the byte spans a forward's rows and a spill read's slots name in the arena, and the backing regions the
-// whole-context VRAM rows take as a conversation writes.  Checked against hand-computed spans over small numbers of
+// in, the byte spans a forward's rows and a spill read's slots name in the arena, the backing regions the
+// whole-context VRAM rows take as a conversation writes, and the latent cache's bytes of one position the INFO
+// line reports (kv_bytes_token, S4).  Checked against hand-computed spans over small numbers of
 // positions and rows, and against the rules the header states (a step at a time on the host, doubling on the VRAM,
 // nothing past the reservation, nothing to do when what is backed already covers the ask).
 #include "../src/hy4/hy4_elastic.hpp"
@@ -132,6 +133,21 @@ int run() {
           pool_charge_rows(charged_rows(1048576, true, 0), 4));    // (131K and 1M charge the same pools)
     // the pools a 200K-token conversation writes, on the pack's 672-byte-row shape of a group of 4
     CHECK(pool_grown_rows(200000, 4) * (128ull * 2) == (200000 / 4 + 1) * 256);
+
+    // (S4) the latent cache's bytes of ONE position, the whole model's (the INFO line's kv_bytes_token, what serve
+    // sizes a conversation's cache with): the layout's own row a growing layer, every tensor-parallel member's
+    // copy, the drafter's block once.  Maya-S's rows (512 + 64 values): 672 bytes 8-bit, 1152 F16 (the granule
+    // checks above); its 42-layer trunk taken all indexed here - the engine passes its own count, a sliding
+    // ring's rows not among the growing ones.
+    CHECK(kv_bytes_token(672, 42, 1, false) == 42ull * 672);              // (28224: one copy, no drafter)
+    CHECK(kv_bytes_token(1152, 42, 1, false) == 42ull * 1152);            // (48384: the F16 rows)
+    CHECK(kv_bytes_token(672, 42, 4, true) == (42ull * 4 + 1) * 672);     // (--tp 4 beside the MTP block: 113568)
+    CHECK(kv_bytes_token(1152, 42, 4, true) == (42ull * 4 + 1) * 1152);   // (194688)
+    CHECK(kv_bytes_token(672, 42, 0, false) == 42ull * 672);              // (no --tp: one copy, the layer split)
+    CHECK(kv_bytes_token(672, 0, 4, false) == 0);                         // (nothing growing: nothing to size)
+    CHECK(kv_bytes_token(672, 42, 4, false) == 4 * kv_bytes_token(672, 42, 1, false));   // (every member's copy)
+    CHECK(kv_bytes_token(672, 42, 4, true) == kv_bytes_token(672, 42, 4, false) + 672);  // (the drafter: one row,
+                                                                                        //  whatever --tp does)
     return 0;
 }
 

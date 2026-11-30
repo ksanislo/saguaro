@@ -1583,6 +1583,17 @@ struct Model::Impl {
                      : (size_t) std::min<int64_t>(o.max_ctx, kv_charge_cells()) * rb;
     }
     size_t ix_rows_bytes() const { return ix_rows_bytes(kv_rb()); }
+    // the latent cache's bytes of one position over the whole model (S4: the serve header's INFO kv_bytes_token,
+    // the parity audit a1's Hy4 gap): the layout's own row (kv_rb, --kv q8 vs F16 honoured), the trunk's indexed
+    // layers - a sliding ring holds a window, not a row a position - times every tensor-parallel member's copy
+    // (hy4_tp.hpp: each member keeps a copy of the caches), plus the MTP block's rows once when the drafter is
+    // loaded (it stands on the head's GPU alone).  The same rows the streaming pin ceiling and the spill regions
+    // count (the nix of the kv_streaming line), serve multiplying them by a conversation's positions.
+    size_t kv_bytes_token() const {
+        size_t nix = 0;
+        for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
+        return el::kv_bytes_token(kv_rb(), nix, (size_t) (tp > 1 ? tp : 1), M.mtp);
+    }
     // ... and the picked rows' buffer of a sub-batch (scratch)
     size_t pick_bytes() const {
         return kv_res() > 0 ? (size_t) kSub * (g.ix_top_k + g.ix_kpool) * (kv_rb() + 8) + (size_t) o.max_ctx * 4 + 1024 : 0;
@@ -11979,6 +11990,7 @@ int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
 bool Model::pipelines(int n) const { return m->pp_would(n); }
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
+size_t Model::kv_bytes_token() const { return m->kv_bytes_token(); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {
     return m->df.on ? m->dfly_draft(tok, pos, n, floor, d, c, err) : m->draft(tok, pos, n, floor, d, c, err, base, sure);
