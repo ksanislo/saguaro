@@ -1,136 +1,146 @@
-**FIX-FIRST** (manager) - merge conflicts with today's dev, see MERGE-RESULT.md; otherwise MERGE (review below).
-
-# REVIEW-RESULT — G6 GLM elastic-defaults + card batch 8 round (review of a065bb515..HEAD: PLAN/REPORT/FIX-REPORT/CARD-RESULT-g6-glm-elastic-default)
-
 MERGE-WITH-NITS
 
-Reviewed `git diff a065bb515ecb74d5805c83ba7de04fb69644c18e..HEAD` (flip `b7c1cd03b`, setup/dashboard `62a8b862b`,
-docs `eccd10de6`, report `aa6e0b76e`, prior reviews `0447c530b`/`a710b74ae`, prefill fix `7106bd8cc`, card batch 8
-`4862eea97`, comment `bca7c296c`). No code edited. All seven plan-named test modules run one at a time and pass, and
-the plan's HIP syntax gate re-runs 8 of 8 clean at HEAD (below). No server, no GPU.
+# REVIEW-RESULT — G6 GLM elastic-defaults, the dev-merge round (review of `git diff 74e9466f17e54ecd38c89ccfd010ec13aae41a05..HEAD`: PLAN/REPORT/FIX-REPORT/MERGE-RESULT/CARD-RESULT-batch8, g6-glm-elastic-default)
 
-## What the diff does, and why the risky parts check out
+Reviewed the range at HEAD `4b84af6c3`: the merge `901bf9529`, Nit 6 `75792f677`, the report's stale
+sentences `1c87bb109`, `4b84af6c3`, and everything they carry in the range (the flip `b7c1cd03b`, the
+setup/dashboard `62a8b862b`, docs, card batch 8's side arena and the read pricing). No code edited; only
+this file written. Worktree stayed clean (the extractor re-run reproduced its file byte for byte).
 
-- **The flip** (`src/core/glm_model.cu:3771-3778` load gate, `:1749-1756` split estimate): CUDA unset now means ON,
-  the house off-words off (`glmfast::glm_env_default_on` / `glm_env_explicit_on`, `src/core/glm_memory.hpp:266-272`);
-  both gates call the same helpers, so the search prices what the load lays out. Both `#if defined(MAYA_USE_HIP)`
-  branches keep HIP at explicit-request-only, and the HIP `el_create` stub still says
-  `glm elastic: not on HIP - static state` (`src/core/glm_multi.cu:454`) only when named. `elastic()` derives from
-  `el_` (`include/maya/core/glm_model.hpp:954`), so every consumer follows the first `el_create`; no third read of
-  the variable exists. `--kv-streaming` still wins (`glm_model.cu:3779-3780`), and an explicit `0` on CUDA turns the
-  flip itself off exactly as before (`el_want` false: no elastic line, static carve).
-- **The batch-8 fix** (`4862eea97`): the pooled indexer keys left the state arena for a per-sequence side arena that
-  starts at `kPoolCachePositions`' pools and doubles toward the ceiling (helpers `glm_memory.hpp:253-261`, load
-  `glm_model.cu:3705-3706,3739-3743,3758-3762,3809-3833`, per-sequence arenas `glm_multi.cu:855-869`, the arena
-  swaps on bind `glm_multi.cu:729-730,753-757` incl. the `pool_xbytes_` recompute at `:755-757`). Every path that
-  can name a pool row reserves first and reads its base after the growth - `fast_layers` / `fast_mtp`
-  (`glm_fast_path.cu:7569-7572,7935-7938`), `fast_dsa_window` (`glm_window.cu:427-431`), the MTP cache/draft rows
-  (`glm_mtp.cu:369`, `glm_mtp_rows.cu:851,1023`), the batched rows (`glm_rows.cu:263-266` + `pool_rows_base` at
-  `:278-282`), the prompt read (`glm_prefill.cu:4489-4495`), and both slot loads (`glm_fast_path.cu:10167,10373`).
-  All former `state_ + dsa_pool_` consumers take `pool_base()` / `rw[i].pool` / `V.pool` instead - a grep for
-  `dsa_pool` finds only the reference path (`glm_model.cu:2609,2623`, pool rows still inline there since
-  `pool_side = fast_mode_` is false, `glm_model.cu:3705`) plus offset dumps; the reference-path layout
-  (`glm_model.cu:758-786`) is untouched. `dsa_layers()` includes the NextN layer first
-  (`glm_fast_path.cu:9125-9131`), so its rows ride the arena too.
-- **Growth cannot move the ground under a kernel**: callers reserve at a step's start between launches; the copy
-  queues on the caller's stream behind the writes in flight and `cudaFree` device-syncs before freeing, the same
-  contract `score_rows` lives under (`glm_model.cu:2425-2440` vs `pool_grow_arena:2452-2477`), and captured graphs
-  are cleared on a re-stride (`:2472-2475`). Kernels read only rows `< pool_done` and write the completing row
-  before it is read, so the growth's un-zeroed tail is never consumed; slots save `ceil(n/kpool)` rows exactly as
-  before (`glm_fast_path.cu:9413`), and `reset()` now zeroes the side arena with the state (`:855`). Capacity
-  never runs short: every reserve computes pools ≥ what the same step can name, the ceiling bound is the part's
-  `max_ctx_`, which no sequence exceeds (it changes only at load `glm_model.cu:724` and in `seq_bind`), and the
-  `seq_alloc_arenas` layout check (`glm_multi.cu:821-826`) now also proves seq 0's side-arena offsets match
-  `seq_layout` before any extra sequence is built. Multi-sequence rows touch only their sequence's arena
-  (`pool_reserve_seq:2492-2503`), and a failed prefill reserve clears every part's View before returning
-  (`glm_prefill.cu:4489-4493`).
-- **Read pricing** (`kPrefillPricePositions`, `glm_memory.hpp:230-242`): the chunk's stage and score grid price at
-  32768 positions (`glm_prefill.cu:1168-1169,1622-1649`), a read grows the layout to its own end
-  (`prefill_carve:1667-1699`), and a read the pool cannot stage takes the token path with the named line instead of
-  failing the conversation (`:4529-4552,4571-4575`, false-with-empty-err per the callers' convention as the prior
-  review verified). `missed` now names the part that ran out (last round's Nit 6), and the lend cap uses the
-  stream's real row bytes incl. the INT8 record (`:1645-1649`, Nit 7).
-- **OFF/unchanged**: HIP loads and explicit-`0` CUDA loads take the old elastic path (finding Low 2 covers the one
-  place batch 8 deliberately moved the static layout). All new logging is single `fprintf(stderr)` calls; no new
-  stdout writes, no new locks or threads; `pinned_now()` is bookkeeping the stat lines already call.
-- **Setup/configs**: `CONTEXTS` to 1M with `GLM_METAL_CONTEXTS` kept and picked at the single GLM call site
-  (`saguaro.py:135-136,6051-6053`, `metal` defined `:6039`; DeepSeek/MiniMax/QFN/Inkling call sites pass their own
-  lists); `recommended_context`'s 128K still lands in the grown list (`saguaro.py:2040`); the HIP writer's
-  `SAGUARO_GLM_ELASTIC=0` sits inside the `backend == "hip"` block and a user `--env` still wins
-  (`saguaro.py:4159-4162,4194`); no other `CONTEXTS` reader changed meaning. The dashboard mirror follows
-  (`serve/models.py:48-49`); `serve/test_models.py:330-331` compares against the constant by name.
-- **Generated file**: `serve/qfn_engine.py` and `engines/qfn/` untouched - no extractor run needed or faked. No
-  absolute paths, no secrets in the diff; logs/tests written under `scratch/review/` only.
-- **Previous round's findings**: Low 2 genuinely fixed - the word reading moved to `glm_memory.hpp:266-272` and
-  `tests/glm_memory_test.cpp:143-163` checks every word (`=on/Yes/true` ON, `0/""/off/no` OFF, unset ON for CUDA,
-  quiet for HIP); the pool-cache arithmetic is checked at `:114-137`; Low 5's stale comment fixed (`bca7c296c`);
-  Nits 6/7 fixed as above; Low 3/Low 4 left with stated reasons - both re-confirmed below.
+## The flip itself checks out
 
-## Tests run (plan-named, one at a time)
+- **One reading, two gates, no third read.** `SAGUARO_GLM_ELASTIC` is read at exactly two places, both
+  through the tested helpers: the load gate (`src/core/glm_model.cu:3881-3888`: CUDA
+  `glmfast::glm_env_default_on`, HIP `glm_env_explicit_on`) and the split estimate
+  (`src/core/glm_model.cu:1840-1845`, the same words, HIP `false`), and every other consumer derives from
+  `elastic()` = `!el_.empty()` (`include/maya/core/glm_model.hpp:956`, `src/program/generate.cpp:3649,3672`).
+  The words (`src/core/glm_memory.hpp:300-304` over `env_switch_value`,
+  `include/maya/platform/env_switch.hpp:11-23`) mean: unset ON (CUDA), `0…`/`""`/`off`/`no`/`false` (any
+  case) OFF, everything else - `on`/`yes`/`true` included - ON; every word is asserted at
+  `tests/glm_memory_test.cpp:143-163`. HIP stays explicit-request-only (`el_create` says `not on HIP`
+  only when named, `src/core/glm_multi.cu:451-455`), `--kv-streaming` still wins
+  (`src/core/glm_model.cu:3889-3890`), and an explicit `0` on CUDA reproduces the old opt-in-off load.
+- **The 1M menu** (`saguaro.py:137-138`): the grown `CONTEXTS` with `GLM_METAL_CONTEXTS` kept and picked at
+  the one GLM call site (`saguaro.py:6054`, `metal` in scope `:6042`); `recommended_context`'s 128K is in
+  both lists (`saguaro.py:2042`); every other engine passes its own list (`saguaro.py:7087,7708,8651,8803,9278,9827`).
+  The HIP writer's `SAGUARO_GLM_ELASTIC=0` sits inside the `backend == "hip"` block and a user `--env`
+  still wins (`saguaro.py:4158-4165,4194` `env = {**hip_env, **env}`). Dashboard mirror follows
+  (`serve/models.py:48`); `serve/test_models.py:331` compares the constant by name.
+- **The side arena (batch 8, in range).** The load carves `kPoolCachePositions` pools per part and never the
+  ceiling (`src/core/glm_model.cu:3812-3815,3918-3941`); every path that can name a pool row reserves
+  first and reads its base after any growth - `fast_layers`/`fast_mtp`
+  (`src/core/glm_fast_path.cu:7617-7622,7984-7989`), `fast_dsa_window` (`src/core/glm_window.cu:427-431`),
+  the MTP cache and draft rows (`src/core/glm_mtp.cu:369`, `src/core/glm_mtp_rows.cu:851,917,1023` - the
+  draft queue reserves for cache + chain together, so the `mtpw_bind` base cannot go stale), the batched
+  rows (`src/core/glm_rows.cu:260-266` + `pool_rows_base` `:278-283`), the prompt read
+  (`src/core/glm_prefill.cu:4491-4502`, failure clears every part's View exactly like the elastic
+  `seq_grow`/`kv_pin` refusals beside it), and both slot loads (`src/core/glm_fast_path.cu:10219,10425`).
+  I checked the rows *pipeline* too: `rows_dsa` reads `rw[i].pool` and the offsets host-side within the
+  step, and the next step's prefetching `rows_bind` (`src/core/glm_rows.cu:1011`) is what grows - so a
+  step's launches bake pointers that stay valid (the growth's copy queues on the same stream; `cudaFree`
+  device-syncs like `score_rows`, `src/core/glm_model.cu:2541-2566`). Captured DSA graphs are cleared on
+  any re-stride (`src/core/glm_model.cu:2561-2564`); no other graph caches pool pointers. `reset()` zeroes
+  the bound side arena with the state (`src/core/glm_model.cu:853-855`), the destructor frees per-sequence
+  arenas and the member's (`src/core/glm_model.cu:634-636,709`), `seq_bind` swaps arena + cap and
+  recomputes the report bytes (`src/core/glm_multi.cu:729-730,753-757`), and the multi-seq layout proof
+  compares the side-arena offsets before building extras (`src/core/glm_multi.cu:823`).
+- **The read pricing** (`kPrefillPricePositions`, `src/core/glm_memory.hpp:275`): the chunk, the lend
+  (`src/core/glm_prefill.cu:1186,1627-1655`) and the split search all price 32768 positions, a read grows
+  the layout to its own end (`:1685-1691`), and a read the pool cannot stage becomes "no prompt path for
+  this read" - false with no error, the token path takes it (`:4543-4562,4579-4581`), the line naming the
+  bytes and the part that ran out. The setup line and the per-chunk stat line say the price out loud
+  (`:1519-1530,4346`).
+- **The merge seams.** `glm_prefill.cu:1364-1365` keeps both sides (dev's `arena_bytes` local under this
+  branch's priced line), dev's P125w deepening now reads the price-sized chunk
+  (`src/core/glm_fast_path.cu:1714,1727`), and `tests/glm_memory_test.cpp:206-211` calls all four check
+  groups. No conflict markers anywhere in tracked files.
+- **House checks.** No new locks, threads or stdout writes anywhere in the diff; every new line is a
+  single `fprintf(stderr)`; `pinned_now()` is the reader the stat lines already used
+  (`src/core/glm_fast_state.hpp:1060`). No secrets; no new absolute paths in code (the reports mention the
+  card's log dir and `../toolchains` as prose only).
 
-Incremental build in `scratch/build-g6-glm2` (sm_75, the only stale object `src/core/glm_multi.cu` rebuilt, zero
-warnings, `saguaro-glm` links). `glm_memory_test` (policy + `check_pool_rows` + `check_elastic_words`, binary
-postdates every source edit), `granule_arena_test` (46), `env_switch_test`, `glm_split_devices_test`,
-`split_groups_test`: all pass. `python -m unittest serve.test_server`: 186 OK. `serve.test_priority`: 80 OK.
-`tools/hip_syntax_check.py --rocm ../toolchains/rocm-7.1-syntax --ggml ../toolchains/llama.cpp-3cf03257` over the
-eight touched translation units: **8 of 8 HIP compiles clean for gfx1201** (`scratch/review/hip.log`). Not run, per
-the plan's gates: GPU tests, no server; `serve.test_models` (not named) - its GLM asserts read `M.CONTEXTS` by name
-and `context_range` is untouched, so the `serve/models.py:48` extension is value-only for them.
+## Gates run (plan-named, one at a time, all at HEAD)
+
+- Incremental `ninja -C scratch/build-g6-glm3`: **exit 0** (the build-id stamp; every test binary and
+  `saguaro-glm` postdates every source at HEAD; the round's full build was 140/140).
+- `glm_memory_test` - GLM memory policy checks passed; `granule_arena_test` - 50 checks;
+  `env_switch_test` - all cases; `glm_split_devices_test` - OK; `split_groups_test` - ok;
+  `python -m unittest serve.test_server` - **Ran 197, OK**; `serve.test_priority` - **Ran 86, OK**.
+  No server, no GPU. (`serve.test_models` not named; its GLM asserts read the constants by name.)
+- **Generated file**: `serve/qfn_engine.py` and `engines/qfn/` show no diff across the range, and
+  re-running `tools/saguaro/extract_qfn_engine.py` at HEAD reproduces the committed file byte for byte
+  (153 definitions; `git status` clean after). (FIX-REPORT's "came in through the merge" overstates -
+  neither side moved - the pair is consistent at HEAD either way.)
+- **HIP**: `tools/check_hip_compat.py` passes at HEAD (`scratch/review/hip-compat-review.log`). The
+  gfx1201 syntax pass cannot re-run inside this worktree (its ROCm lives outside it, off-limits), so it
+  stays an open gate exactly as FIX-REPORT records; the HIP `#if` branches read correct
+  (`src/core/glm_model.cu:1840-1841,3884-3885`, side arena on HIP loads `:3920`, `src/core/glm_multi.cu:451-455`).
 
 ## Findings
 
-**Medium 1 (carried, narrowed) - the read-pricing math still has no host test.** The flip's words and the pool
-growth arithmetic are now really exercised (`tests/glm_memory_test.cpp:114-163`, run above), but the batch-5/8
-pricing itself - `price_pools`/stage cap (`glm_prefill.cu:1168-1169,1622-1649`), `prefill_carve`'s read-end sizing
-(`:1667-1699`), and the `glm_search_bounds` estimate (`glm_model.cu:1732-1766`) - remains untested on a CPU: the
-pool helpers moved to `glm_memory.hpp` precisely so a test could reach them, the same was not done for these
-formulas, and the FIX-REPORT only claims the split-search part ("needs a packed tree") while the caps are plain
-arithmetic. The card gates cover the behaviour; a regression here re-shows first as a 1.46x card, not a test.
+**Medium 1 (new) - the elastic base budget without the elastic pool no longer counts the pool rows it
+still backs.** `whole` (`src/core/glm_model.cu:3907`) is the static layout minus the elastic fixed part -
+and the static layout now holds **no pool rows at all** (`src/core/glm_model.cu:3868-3871`), while the
+elastic reservation still lays the pool rows out and backs them as written
+(`src/core/glm_multi.cu:439-441`, `seq_grow` `:573-594`). With `--kv-streaming off` and
+`SAGUARO_GLM_ELASTIC_POOL=0` the budget is exactly this `whole` (`src/core/glm_model.cu:3909`), the
+lending that would cover the gap is by design refused (`pool_give`: "no elastic expert pool",
+`src/core/glm_multi.cu:236-238`), and the split search still prices the pool rows for this case
+(`src/core/glm_model.cu:1847,1853`) - so pricing and runtime disagree and a conversation past
+~`ctx × lat/(lat+pool)` positions (about 90% of a 1M context on a Maya-L: ~1.4 GB of pool rows against
+~12 GB of latents) now dies at `glm elastic: ... context budget ... is used up` where the pre-1.2.5
+budget covered both. The default is safe (pool on: `min(whole, 250 MB)` plus `pool_give`,
+`src/core/glm_multi.cu:278`) and no config the setup writes reaches it (the shipped configs stream, where
+elastic is off), so nothing in the diff or REPORT §5 exercises it - the nightly on a
+streaming-off/POOL=0 hand config is the first thing that would. One-line fix: price `idx_key × max_pools ×
+4 × dsa_layers` back into `whole`, or drop it from the search's `grow`. SETTINGS.md's "without `_POOL` ...
+one whole context's" row has aged with it.
 
-**Low 2 - the static path (elastic OFF) is no longer the pre-1.2.5 load, by card instruction.** Batch 8 moved the
-pool rows out of the state arena for *every* fast load - explicit `SAGUARO_GLM_ELASTIC=0`, HIP, and `--kv-streaming`
-CUDA: the carve changes (`glm_model.cu:3739-3743,3758-3762`), a new stderr line appears at each part's load
-(`:3824-3829`), and at ctx > 32768 the load now holds `kPoolCachePositions` pools and grows on use. That satisfies
-CARD-RESULT-batch8 ("size it from what the conversation USES" - the mortar card is a HIP run) and cannot change
-answers (rows are written before any kernel reads them), but the PLAN's "the same server features ... unchanged
-when the feature is OFF (byte-identical paths)" no longer reads literally true at HEAD, and REPORT-g6 §1.1
-("nothing else moved") / §2 ("HIP is untouched") predate the fix - only FIX-REPORT documents the deviation. The
-reference path (`SAGUARO_GLM_SLOW`) is the byte-identical one.
+**Medium 2 (carried) - the read-pricing math still has no host test.** The helpers and words are really
+tested (`tests/glm_memory_test.cpp:114-163`, run above), but the caps themselves - `price_pools`/stage
+(`src/core/glm_prefill.cu:1186,1634-1637`), `prefill_carve`'s read-end sizing (`:1685-1694`), the split
+estimate (`src/core/glm_model.cu:1817-1822`) - read loaded state and stay card-gate territory. FIX-REPORT's
+reasoning (a pricing refactor inside the fix's blast radius, on a merge round) still stands; a regression
+here first shows as a slow card, not a red test.
 
-**Low 3 (carried) - split search prices elastic where a no-VMM CUDA load falls back to static.**
-`glm_model.cu:1754` decides from the environment alone; `el_create` fails without VMM (`glm_multi.cu:456-461`) and
-the load builds the static state, so a placement can start with less expert room than priced. Theoretical on
-sm_75-and-newer drivers (they have VMM), as FIX-REPORT says; the gap is smaller this round (the static fallback
-starts at the price grid's pool rows, `:3809-3813`).
+**Low 1 (carried, documented) - with the feature OFF the load is no longer the pre-1.2.5 load.** The side
+arena moved the pool rows on every fast load - explicit `SAGUARO_GLM_ELASTIC=0`, HIP and `--kv-streaming`
+alike: the state carve changes, each part adds the `glm pool: ... start at` line, and past 32768 positions
+rows grow on use (`src/core/glm_model.cu:3918-3941,2541-2566`). The PLAN's "byte-identical when OFF" no
+longer reads literally at HEAD; answers do not move (a row is written before any kernel reads it; the
+byte-identical path is the reference one, `SAGUARO_GLM_SLOW`), the deviation is card-instructed
+(CARD-RESULT-batch8) and REPORT §1.1/§2 now say so. Accepted as the documented exception.
 
-**Low 4 (carried) - the dashboard mirror gives Maya-Metal GLM configs the 1M chips.** `serve/models.py:967-968`
-hands every `glm` config the grown `CONTEXTS` regardless of `backend: "metal"`, and apply accepts up to 1048576
-(`serve/models.py:543`), while the setup deliberately caps the Mac menu at 131072 (`saguaro.py:136,6051-6053`) and
-the GLM slider's tested mark stays 262144 (`serve/models.py:63-64`). Deliberately deferred on REPORT open question
-2's measurement; the honest story meanwhile is that a Mac config's Models page offers chips its engine has never
-run at.
+**Low 2 (carried) - the split search prices elastic on the environment alone**
+(`src/core/glm_model.cu:1843`); a CUDA load without VMM falls back to the static state
+(`src/core/glm_multi.cu:458-461` → `src/core/glm_model.cu:3914-3917`), so that placement starts with less
+expert room than priced. Theoretical on sm_75-and-newer drivers, as all rounds have said; the fallback
+gap is the narrow one (it starts at the price grid's pool rows).
 
-**Low 5 - one env family, two word readings.** `SAGUARO_GLM_ELASTIC` now takes the house words
-(`glm_memory.hpp:266-272`), but its siblings keep atoi: `SAGUARO_GLM_ELASTIC_POOL=on` turns the pool **off**
-(`glm_model.cu:3796-3797`, the search `:1759-1761`, `glm_fast_path.cu:1859-1860`) while
-`SAGUARO_GLM_ELASTIC=on` turns elastic **on** - and `docs/SETTINGS.md:136` documents both on the same row.
+**Low 3 (carried) - the dashboard gives Maya-Metal GLM configs the 1M chips.** The mirror hands every
+`glm` config the grown list regardless of `backend: "metal"` (`serve/models.py:970-971`, and the listing's
+global `"contexts"` at `:1009`), apply accepts 1048576 (`serve/models.py:546`), while the setup caps the
+Mac menu at 131072 (`saguaro.py:138,6054`) and the slider's tested mark stays 262144
+(`serve/models.py:68`). Deferred on REPORT open question 2's measurement - deliberate, not missed.
 
-**Nit 6 - a guard that stands below what it guards.** `glm_fast_path.cu:10159-10167`: `m->lat_q8_` and
-`m->dsa_lat_` are dereferenced two statements before the added `if (m == nullptr) return differs();`, so a
-version-2 slot naming a layer no part owns (the kda/snap loops above do check) still crashes where it crashed
-before the diff; move the check above the first deref.
+**Low 4 (carried, on purpose) - one env family, three word readings.** `SAGUARO_GLM_ELASTIC` takes the
+house words (`src/core/glm_memory.hpp:300-304`), its sibling `SAGUARO_GLM_ELASTIC_POOL` stays atoi
+(`=on` there means OFF, `src/core/glm_model.cu:3908,1850`), QFN's `SAGUARO_KV_VRAM_ELASTIC` only refuses
+a leading zero - and `docs/SETTINGS.md:136` documents the family on one row. FIX-REPORT defers the sweep
+to the house-wide env cleanup; Nit 7's report sentence now names all three readings.
 
-**Nit 7 - the report's QFN/house comparison is still stale.** REPORT §1.1 calls the reading "the same ... as
-`SAGUARO_GLM_ELASTIC_POOL` has always had, and the house pattern `SAGUARO_KV_VRAM_ELASTIC` uses on QFN
-(`engines/qfn/src/program/generate.cpp:221-226`)"; at HEAD neither is the same reading - ELASTIC_POOL is atoi
-(`=on` off), QFN is `v[0] != '0'` (`=no`/`=false` stay ON, `:225-227`) - while GLM says no to both. Code is right,
-the sentence should be.
+**Nit 1 (new) - a guard inconsistency inside the batch-8 reserve.** The file-based `slot_load` reserves
+with a bare `(n + g.idx_kpool - 1) / g.idx_kpool` (`src/core/glm_fast_path.cu:10219`, matching the
+pre-existing `pool_n` line above it) where the vector path guards with `std::max(1, ...)`
+(`src/core/glm_fast_path.cu:10425`, as every other call site does). `idx_kpool` is never 0 in practice;
+make the two alike whenever the file is next touched.
 
-## Card-gate note
+## Previous round's findings
 
-FIX-REPORT's rerun gate is the right one (ratio ≤ 1.30 **and** the same `chunks of N tokens` at both ceilings, plus
-the long-read growth lines at 1M), and the diff's new lines feed it (`read cache:` per chunk
-`glm_prefill.cu:4335-4354`, `glm pool: ... grow ...` `glm_model.cu:2486,2500`, the priced-caches setup line
-`glm_prefill.cu:1503-1512`). One addition for the rerun: on a HIP card expect the `glm pool: ... start at` line now
-too (batch 8 moved the static load finding Low 2 covers) - its absence at the load, or one growth line per token,
-would show the fix regressed.
+Nit 6 fixed and verified (the null-owner check now sits above the first deref,
+`src/core/glm_fast_path.cu:10208-10211`); Nit 7 fixed in the report's words (the three readings, REPORT
+§1.1); FIX-FIRST (the dev merge) resolved with both sides kept where predicted; Medium 1/Low 2-5 of the
+last round re-confirmed above as Medium 2 and Low 1-4. The card rerun gate stands (ratio ≤ 1.30 **and**
+the same `chunks of N tokens` at 32768 and 1048576, one `glm pool: ... start at` line per part at every
+fast load including HIP, growth lines only at the doublings) - and after this review, a POOL=0 streaming-off
+conversation all the way to the context belongs in that card list.
