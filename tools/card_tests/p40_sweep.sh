@@ -416,6 +416,19 @@ elif [ -n "$QFN_BUILD" ]; then
 fi
 
 # ---- one arm of one pair: write its config, start, measure, stop, append one runs.jsonl line -----------------------
+GPU_STATE_PY=tools/card_tests/p40_gpu_state.py
+
+gpu_state_json() {   # one sample of the card the sweep measures, as one compact JSON line (--gpu N).  The OFF arm of
+                     # night 1 (an unchanged engine) measured 16.40 / 21.40 / 16.35 / 21.25 tok/s across switches:
+                     # the card ran the sweep in two clock states, and a run that does not say which one it ran in
+                     # cannot be compared with anything, so every run keeps a sample before, during and after itself
+    "$PYTHON" "$GPU_STATE_PY" --gpu "$GPU_INDEX" 2>/dev/null \
+        || printf '{"error": "the state sampler did not run: %s"}' "$GPU_STATE_PY"
+}
+gpu_state_show() {   # one already-taken sample, as one readable line
+    "$PYTHON" "$GPU_STATE_PY" --show "$1" 2>/dev/null || printf '(no sample)'
+}
+
 write_cfg() {   # write_cfg <file> <on|off> <NAME> <value> <session-dir>
     "$PYTHON" - "$CFG_SRC" "$1" "$2" "$3" "$4" "$5" "$ELOG" \
               "$PORT" "$TABLE" <<'PY' || fail "could not write the test config"
@@ -452,13 +465,28 @@ json.dump(cfg, open(dst, "w", encoding="utf-8"), indent=1)
 PY
 }
 
-measure() {   # measure <switch> <pair> <arm>: warm-up, the measured requests, the identity probes; one jsonl line
+measure() {   # measure <switch> <pair> <arm> <card-state-before>: warm-up, the measured requests, the identity
+              # probes; the card's own state before / during / after; one jsonl line
     "$PYTHON" - "$PORT" "$ELOG" "$DIR/probes" "$CONTEXTS" "$READ_CTX" "$DECODE" "$ID_TOKENS" "$1" "$2" "$3" \
-              "$RUNS" "$GPU_INDEX" "$GPU_NAME" <<'PY' || return 1
+              "$RUNS" "$GPU_INDEX" "$GPU_NAME" "$4" <<'PY' || return 1
 import hashlib, json, os, re, sys, time, urllib.request
-port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname = sys.argv[1:14]
+port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname, state0 = sys.argv[1:15]
 contexts = contexts.split()
 decode, id_tok = int(decode), int(id_tok)
+sys.path.insert(0, "tools/card_tests")          # the sampler/signature helper the report uses too
+try:
+    import p40_gpu_state as gs
+except Exception as e:                          # a missing helper costs the bookkeeping, never the measurement
+    gs = None
+    CARD_ERR = "the state sampler is unusable: %s" % e
+else:
+    CARD_ERR = None
+
+
+def card_sample():
+    if gs is None:
+        return {"error": CARD_ERR}
+    return gs.sample(gpu)
 
 
 def size(path):
@@ -524,6 +552,8 @@ for c in contexts:
     if int(c) == int(read_ctx):                  # tok/s generated ms tok/s - the last is the decode one
         fig["read_" + read_ctx] = float(g[4])    # its prompt-read tok/s (new tokens only)
     fig["ttft_" + c] = round(wall, 2)
+card_during = card_sample()      # the card as it was for the measured figures: taken while the engine still runs,
+                                 # so the clocks are the state those tok/s belong to, not the idle ones of a rest
 ids = []
 for i in range(3):
     text = open(os.path.join(probes, f"id{i}.txt"), encoding="utf-8").read()
@@ -531,14 +561,25 @@ for i in range(3):
     got, _ = ask(text, id_tok)
     wait_summary(off, f"identity probe {i}")
     ids.append(got)
+card_after = card_sample()       # the end of the run, server still up: the run's second hot sample (a pair of hot
+                                 # samples that disagree is a run that drifted mid-run - see p40_gpu_state.run_sig)
 gate = "parity" if sw.startswith("SAGUARO_PATTN_SM60") else (
        "KL" if sw.startswith("SAGUARO_GDN_CHUNK") else "bitwise")
+try:
+    state_before = json.loads(state0) if state0.strip() else {}
+except Exception:
+    state_before = {"error": "unreadable before-state sample: %r" % (state0[:120],)}
 rec = {"switch": sw, "pair": int(pair), "arm": arm, "fig": fig, "gate": gate,
        "ident": hashlib.sha256("\n".join(ids).encode()).hexdigest()[:16],
-       "gpu": f"{gpu}:{gname}", "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+       "gpu": f"{gpu}:{gname}",
+       "gpu_state": {"before": state_before, "during": card_during, "after": card_after},
+       "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 with open(runs_path, "a", encoding="utf-8") as f:
     f.write(json.dumps(rec) + "\n")
 print("   " + "  ".join(f"{k}={v}" for k, v in sorted(fig.items())) + "  ident=" + rec["ident"])
+if gs is not None:
+    print("   card during: " + gs.fmt_state(card_during))
+    print("   card after:  " + gs.fmt_state(card_after))
 PY
 }
 
@@ -553,6 +594,8 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     fi
     busy_check                                   # production may have woken up between two runs
     local cf="$DIR/cfg/run$idx-$pair-$arm.json" slog="$DIR/serve-$idx-$pair-$arm.log"
+    local before_state                           # the card at rest, before this run's server starts
+    before_state=$(gpu_state_json)
     # every run gets its OWN engine log: the request figures are read by byte offset, and an offset only means
     # "this run's first request" in a file that starts empty
     ELOG="$DIR/engine-$idx-$pair-$arm.log"
@@ -565,6 +608,7 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     done
     [ -z "$(port_pids)" ] || fail "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"
     echo "-- $sw pair $pair arm=$arm on :$PORT (card $GPU_INDEX $GPU_NAME), log $slog"
+    echo "   card before: $(gpu_state_show "$before_state")"
     nohup "$PYTHON" -m serve.server --config "$cf" --port "$PORT" >"$slog" 2>&1 &
     echo $! > "$DIR/serve.pid"
     for _ in $(seq 1 $(( READY_S / 5 ))); do
@@ -576,7 +620,7 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
         sleep 5
     done
     [ "$(health_status "$PORT")" = ready ] || fail "$sw pair $pair $arm: no /health after $READY_S s; see $slog"
-    measure "$sw" "$pair" "$arm" || fail "$sw pair $pair $arm: the measurement failed (a line goes to runs.jsonl only on success, so a finished run is kept and this one is simply redone on the next start)"
+    measure "$sw" "$pair" "$arm" "$before_state" || fail "$sw pair $pair $arm: the measurement failed (a line goes to runs.jsonl only on success, so a finished run is kept and this one is simply redone on the next start)"
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
