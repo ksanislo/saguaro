@@ -450,20 +450,10 @@ float qsa_rope_yarn_spare_scale();
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells);
 uint64_t qsa_host_backed_bytes(const QsaState& st);
 // ---- P125z2: the elastic host copies' enqueue gate, epoch and backed bound (host_gate.hpp) ----
-/// Enter the state's pool gate for an ENQUEUE that may queue work reading or writing its elastic host copy
-/// (a K/V append, a streaming resolve read, a graph replay whose nodes baked the host bases).  Uncontended:
-/// one load and one CAS; a pinned-whole copy (no gate) is one null test.  Returns the pool's epoch as of the
-/// entry (0: no elastic pool) for a replay's stale-graph check.  HOLD IT FOR THE LAUNCHES ONLY - never across
-/// a synchronize or a blocking call: qsa_host_grow/qsa_host_trim wait on this gate while they hold the device
-/// quiet.
-inline uint64_t qsa_host_gate_enter(const QsaState& st) {
-    if (st.host_gate == nullptr) return 0;
-    strata::core::host_gate_enter(*st.host_gate);
-    return strata::core::host_gate_epoch(*st.host_gate);
-}
-inline void qsa_host_gate_leave(const QsaState& st) {
-    if (st.host_gate != nullptr) strata::core::host_gate_leave(*st.host_gate);
-}
+// (Review #11 nit 8: the qsa_host_gate_enter/qsa_host_gate_leave pair was dead - the manual pairs became RAII
+// HostGateGuard / HostGateSet::Guard / SessionHostReadGuards holds in FIX-FIRST 3, and the enter-time-epoch
+// the pair returned had no caller left. Same for qsa_host_backed_now_cells below.)
+/// The state's pool epoch (0: no elastic pool) - what a capture stamps and a replay compares (host_graph_stale).
 inline uint64_t qsa_host_gate_epoch(const QsaState& st) {
     return st.host_gate == nullptr ? 0 : strata::core::host_gate_epoch(*st.host_gate);
 }
@@ -471,12 +461,6 @@ inline uint64_t qsa_host_gate_epoch(const QsaState& st) {
 /// array's registration covers now?  FALSE: the write must be SUPPRESSED (launch with no host pools) - the
 /// event is recorded in the ring (host_ring.hpp) instead of faulting the context past the registration's end.
 bool qsa_host_write_covers(const QsaState& st, int64_t end_cell);
-/// The cells covered now (a relaxed load; INT64_MAX: no elastic pool - the copy is pinned whole).
-inline int64_t qsa_host_backed_now_cells(const QsaState& st) {
-    return st.host_gate == nullptr
-               ? INT64_MAX
-               : st.host_gate->backed.load(std::memory_order_relaxed);
-}
 /// One state's step of the epoch fold (its contribution, or `f` unchanged when the state has no elastic
 /// pool). Exposed so a fold can STREAM its states in ordinal order with no array and no cap - review #11
 /// nit 7: session.cpp's fixed 256-entry arrays silently dropped every state past 256 from the fold AND

@@ -201,7 +201,8 @@ private:
     // (host_backed_grow). Launches cross the pool's reader gate for the enqueue (host_gate.hpp).
     uint64_t host_epoch_ = 0;
     void host_epoch_stamp() { host_epoch_ = qsa_host_gate_epoch(st_); }
-    bool host_graphs_stale() const { return host_epoch_ != 0 && qsa_host_gate_epoch(st_) != host_epoch_; }
+    // The comparison IS the header's host_graph_stale (review #11 nit 8: the `!=` used to be hand-rolled here).
+    bool host_graphs_stale() const { return host_epoch_ != 0 && host_graph_stale(host_epoch_, qsa_host_gate_epoch(st_)); }
     bool host_backed_grow(int64_t end_cell, std::string& err);
     void drop_host_graphs();
     bool capture_prefill(int T, std::string& err);

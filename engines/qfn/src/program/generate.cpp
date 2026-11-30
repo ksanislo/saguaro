@@ -8656,7 +8656,7 @@ int main(int argc, char** argv) {
         // (or freed by a staleness fallback), or captured but the pools' epoch moved since. Re-capturing keeps
         // serve on the token graph across grow/trim rounds instead of restarting the engine or losing it.
         const bool stale = tgraph.captured && tgraph.host_epoch != 0 &&
-                           strata::core::session_host_epoch(ss) != tgraph.host_epoch;
+                           strata::core::host_graph_stale(tgraph.host_epoch, strata::core::session_host_epoch(ss));
         if (tgraph.captured && !stale) return;
         if (tgraph.captured) strata::core::token_graph_free(tgraph);
         std::string e2;

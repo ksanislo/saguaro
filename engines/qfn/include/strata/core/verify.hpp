@@ -681,7 +681,9 @@ private:
     uint64_t host_epoch_ = 0;
     uint64_t host_epoch_now() const;      ///< the fold over this Verifier's solo and slot states' pool epochs
     void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
-    bool host_epoch_stale() const { return host_epoch_ != 0 && host_epoch_ != host_epoch_now(); }
+    // The comparison IS the header's host_graph_stale (review #11 nit 8: production used to hand-roll the
+    // `!=` here, so the mechanism host_gate.hpp described was not the one that ran).
+    bool host_epoch_stale() const { return host_epoch_ != 0 && host_graph_stale(host_epoch_, host_epoch_now()); }
     void drop_host_graphs();              ///< sync the stream, free every captured graph, re-stamp
     // P125z2 nit: the set sizes itself from the states the launch actually touches (a fixed array that silently
     // dropped states past its cap left a rows x states window epoch-checked but NOT gated on the dropped states -
