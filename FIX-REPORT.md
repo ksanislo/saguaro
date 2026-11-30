@@ -11,7 +11,7 @@ CMake; nothing outside this worktree was touched (scratch logs: `scratch/r2-objc
 `scratch/r2-ling-target.log`, `scratch/r2-ling-target2.log`, `scratch/r2-recfg.log`, `scratch/r2-catalog.py`,
 `scratch/r2-gguf-probe.py`).
 
-## 1. "The gate record and the port tracker are outside the repo" - fixed (`b433bd0e6`, `95732e893`)
+## 1. "The gate record and the port tracker are outside the repo" - fixed (`b433bd0e6`, `95732e893`, `11952d0c8`)
 
 - `REPORT-u84b-ling.md` step 3 is written instead of "(see below)": the default build (338 targets, no ling among
   them), `saguaro-hy4` compiling and linking at sm_75, `saguaro-ling` not building with its two real port items, the
