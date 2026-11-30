@@ -13047,6 +13047,8 @@ int main(int argc, char** argv) {
                 g_pfetch_def = false;
                 pfetch_setup(M, g_pfetch_tier, off_value);
                 g_pfetch_tier.clear();
+                g_offs.tick = ~0ull;   // (what two_setup does after its pfetch_setup: the tables of the early split
+                off_tables(M);         //  predate this fetch - the token path's tab_tok wants the fetched marks)
             }
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
             for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
