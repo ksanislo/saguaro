@@ -661,6 +661,7 @@ struct Model::Impl {
     bool mtp_async = false;
     bool mtp_own = false;                // (the plan's: that scratch is counted on the head's GPU - tensor_split)
     std::vector<double> free0;           // each GPU's free VRAM as the plan first read it (a plan run again: the same)
+    std::vector<std::string> budget_lines;   // (HIP: the last plan()'s VRAM budget line a GPU; the load prints it once)
     // (#1026) the reserve held for the whole run: what each GPU's start and requests allocate after the plan, read from
     // the pack's vram-late.txt by the plan and kept free beside the reserve (src/core/vram_late.hpp;
     // SAGUARO_HY4_LATE_FILE / SAGUARO_HY4_LATE_MB, else the shared SAGUARO_VRAM_LATE_*); an integrated GPU (its free
@@ -2327,6 +2328,9 @@ struct Model::Impl {
     // counts - with either of them on, or none, the plan is the same
     double draft_plan_bytes() const { return std::max(mtp_plan_bytes(), dfly_plan_bytes()); }
     bool plan(std::string& err) {
+#if defined(MAYA_USE_HIP)
+        budget_lines.clear();   // (a plan that fits above the budget fill - tensor parallel - leaves nothing to print)
+#endif
         int ndev = 0;
         CK(cudaGetDeviceCount(&ndev));
         std::vector<int> devs = o.gpus;
@@ -2974,6 +2978,25 @@ struct Model::Impl {
             rho = lo;
         }
         place(rho, true);
+#if defined(MAYA_USE_HIP)
+        // (card batch 13: the plan's VRAM budget, one line a GPU - what the plan put on the card (layers' parts,
+        //  the experts, the caches, the head, the lane's staging), what it kept back (the reserve, the scratch,
+        //  the vram-late figure, the picture's room and the HIP later allocations above), and what it leaves free
+        //  of the figure read at the open.  The plan is weighed several times a start (the chunk, the spans, the
+        //  drafters' room): the lines are kept here and printed once, by the load, for the plan it starts with.
+        //  Tensor parallel's members say their own figures and return above with the lines left empty.)
+        budget_lines.clear();
+        for (size_t i = 0; i < devs.size(); ++i) {
+            const double res = o.reserve_gb * 1e9 + (double) scratch_bytes() + (double) late.gpus[i].g.late +
+                               hip_later + (i == (size_t) main_gi ? vis_keep : 0.0);
+            const double left = std::max(0.0, free_b[i]);
+            char bb[200];
+            std::snprintf(bb, sizeof bb, "saguaro hy4: GPU%zu VRAM budget: %.2f GB placed, %.2f GB reserved, %.2f GB "
+                          "left of the %.2f GB free at the open", i, std::max(0.0, free0[i] - res - left) / 1e9,
+                          res / 1e9, left / 1e9, free0[i] / 1e9);
+            budget_lines.push_back(bb);
+        }
+#endif
         head_gpu = main_gi;
         return true;
     }
@@ -4918,6 +4941,12 @@ struct Model::Impl {
                 if (!e1.empty()) err = e1;   // (else a CUDA call's, in err already)
                 return false;
             }
+#if defined(MAYA_USE_HIP)
+            // (card batch 13: the VRAM budget of the plan this start actually keeps - one line a GPU, printed once
+            //  here and not for the tries the choosing weighed; the mortar rerun reads its memory against it)
+            for (const std::string& bl : budget_lines) std::fprintf(stderr, "%s\n", bl.c_str());
+            if (!budget_lines.empty()) std::fflush(stderr);
+#endif
             if (!df_why.empty() && o.dfly2) {
                 info.push_back("INFO the DFly2 drafter is not loaded: " + df_why + ", and the answers with its drafts "
                                "would not be the same as without them - decoding without drafts");
