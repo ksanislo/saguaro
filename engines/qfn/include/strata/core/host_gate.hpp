@@ -12,7 +12,12 @@
 // The gate: an enqueue that may queue work reading or writing an elastic host range enters the pool's gate for
 // the ENQUEUE only (a kernel launch is a few microseconds; it never spans a synchronize). The give-backs
 // (qsa_host_grow / qsa_host_trim / host_prefix_reregister_locked) take it EXCLUSIVE first: no new enqueue can
-// start, the queued ones drain, and only then does the device sync / unregister / re-register run. Uncontended
+// start, the queued ones drain, and only then does the device sync / unregister / re-register run. The reader
+// side has a rule of its own (review #12 nit 4): while a thread holds ANY reader gate it must not call into
+// g_host_mu (qsa_host_grow / qsa_host_trim / qsa_host_backed_bytes / qsa_host_backed_cells, session_slot_fit):
+// a give site holds g_host_mu while it drains the readers, so that call would deadlock, not stall. No such
+// call sits inside a guard today; session_loop's hold spans the token's host work (doorbells, the pool step,
+// the hit callbacks), so a callback there must keep to it. Uncontended
 // the enter is one load and one CAS (measured, ns - see the card report), so the decode token and the prompt
 // chunk pay nothing measurable; a production run prints nothing (the recording side is the ring, Part 3).
 //

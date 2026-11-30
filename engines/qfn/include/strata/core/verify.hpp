@@ -681,6 +681,9 @@ private:
     uint64_t host_epoch_ = 0;
     /// Review #11 nit 9: host_epoch_now's fold target - a reused buffer (clear per call, capacity survives),
     /// so the stale checks repeated across a window cost no malloc; OFF (no elastic state) it never grows.
+    /// Review #12 nit 5: ONE thread at a time per Verifier. The chained helper (run() -> next_->prelaunch) uses
+    /// next_'s buffer while the owner thread uses its own and touches next_'s epoch path only before the spawn
+    /// and after the join; a new caller of next_ between those two points needs its own buffer.
     mutable std::vector<const QsaState*> host_sts_;
     uint64_t host_epoch_now() const;      ///< the fold over this Verifier's solo and slot states' pool epochs
     void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
