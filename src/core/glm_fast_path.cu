@@ -10207,6 +10207,8 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         for (size_t i = 0; i < dls.size(); ++i) {
             const int il = dls[i];
             Glm5Model* m = owner(il);
+            if (m == nullptr) return differs();   // (before the first deref: a version-2 slot can name a layer no
+                                                  //  part owns, as the kda/snap loops above already allow)
             const int64_t lat_pp = m->lat_q8_ ? (int64_t) gf::lat8_rec_bytes(g.kv_lora) / 4
                                    : m->fast_mode_ ? g.kv_lora / 2 : g.kv_lora;
             const int64_t lat_n = n * lat_pp, pool_n = (n + g.idx_kpool - 1) / g.idx_kpool * g.idx_key;
@@ -10214,7 +10216,6 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
                                                                                    : m->state_ + m->dsa_lat_[(size_t) il];
             // the slot's pool rows need room in this part's side arena before they are written (kPoolCachePositions
             // is the load's start, not the ceiling: a slot deeper than that grows it, pool_reserve)
-            if (m == nullptr) return differs();
             if (!m->pool_reserve((n + g.idx_kpool - 1) / g.idx_kpool, err)) return false;
             if (lens[2 * i] != lat_n || lens[2 * i + 1] != pool_n || !copy_in(m, lat, lat_n) ||
                 !copy_in(m, m->pool_base() + m->dsa_pool_[(size_t) il], pool_n))
