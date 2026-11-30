@@ -684,6 +684,11 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
                              " free %.2f GiB\n",
                       need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
     }
+    // (the merge review round 7's INFO 3: commit_all wrote the refused attempt's driver sentence into err on
+    //  the way to this success (kv_grow's retry path); every caller reads err only on the false return, so no
+    //  behaviour changes today - clear it so a future caller that logs err unconditionally cannot print a
+    //  stale refusal beside a grown cache)
+    err.clear();
     return true;
 }
 uint8_t *g_kv_stage_k = nullptr, *g_kv_stage_v = nullptr;   // a host visit's rows for a prompt chunk (VRAM)
