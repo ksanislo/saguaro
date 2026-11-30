@@ -2163,6 +2163,21 @@ change says so; the others give bitwise the same tokens.
 | `SAGUARO_MMQ_SWIGLU_Q8` | off | the prompt MMQ fuses SwiGLU into the down product's q8_1 quantize - the intermediate H is rounded per 32 values on its way into the down GEMM: faster, and it changes the answers |
 | `SAGUARO_SELECT_SM75` | off | `1`: compute the sparse-attention block scores with the tiled kernel on compute capability 7.5 and newer - not the warp kernel's bits: the blocks it keeps can differ, so it changes the answers; `SAGUARO_SELECT_SM75_TPC=n` fixes the key tiles per CTA (default: enough CTAs for eight tiles an SM, kept in 1..16; an `n` set by hand runs to 2^20) |
 
+**Pascal (Tesla P40 / P100, GTX 10; compute capability 6.0 and 6.1) tuning switches.** These are the exact
+(SIMT/`__dp4a`, no tensor cores) paths that exist for a Turing or newer card and got an sm_61 twin, so they are
+opt-in on Pascal until a P40 measures them - `tools/card_tests/p40_sweep.sh` is that measurement (5 interleaved
+on/off pairs per switch, a noise arm, and a greedy-token identity gate); the rest of the Pascal family
+(`SAGUARO_Q8_SM60`, `SAGUARO_MTP_Q8_SM60`, `SAGUARO_DENSE_F32`, `SAGUARO_PATTN_SM60`, `SAGUARO_GDN_CHUNK`,
+`SAGUARO_SM61_TABLE`) is the experimental pre-Turing build (`-DSTRATA_EXPERIMENTAL_SM60=ON`, CUDA 12.x) and is
+described in `docs/DIVERGENCE.md` items 14 and 4.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_SM61_DEFAULTS` | on (its table is empty) | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `STRATA_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. Nothing is measured on a P40 yet, so the table is empty and this changes nothing either way; `tools/card_tests/p40_sweep.sh` fills it and the start-up line names what was set |
+| `SAGUARO_ATTN_V3` | Turing with `SAGUARO_SM75_PERF=1` | `1`: the INT8 decode attention on the reduced-shuffle kernel (`attn_chunk_q8_v3_kernel`), on any CUDA card including the pre-sm_75 ones, where it replaces PR #540's `attn_chunk_kernel_pre75`; `0` keeps the default kernel. The kernel is pure SIMT FP32 with the same operands in the same order, so the tokens are the same and the engine says `saguaro attn-v3:` when it took effect |
+| `SAGUARO_ARGMAX_ROWS_SM61` | off | a sm_6x card takes sm_8x's greedy row argmax in `sample_tokens` too (the pick over several blocks of one row, bitwise the one-block kernel's; the twin of `SAGUARO_ARGMAX_ROWS_SM70`, which does this for `major == 7`, and honoured for `major == 6` as that one is for `major == 7`). The token picked is the same, and the engine says `saguaro argmax-rows-sm61:` when it took effect |
+| `SAGUARO_SM61_Q8ROWS1` | off | sm_6x takes sm_86's dense Q8_0 GEMV rule of one row per block at `n_out >= 2048` (the twin of `SAGUARO_SM75_Q8ROWS1`; each row keeps its own partials and reduction, so every output is the same bits). It overlaps `SAGUARO_Q8_SM60=1`, which the setup writes for all-sm_6x PCs and which runs the packed Pascal kernel instead of these kernels: with the packed kernel on, this switch only covers the shapes it declines, so bench the two together. The engine says `saguaro q8rows1 sm61:` when it took effect |
+
 **Engine arguments.** in the config's `"args"`; the setup writes what fits this PC and a setup again keeps what the
 config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch` from `"parallel"`, `--layer-split` from
 `"layer_split"`) is named here too, since the config can carry it by hand.
