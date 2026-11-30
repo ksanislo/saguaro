@@ -62,8 +62,12 @@ HY4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # ... Hy4
                                                                   #  at the load, G4 - untested past 131K so far)
 IK2_CONTEXTS = [32768, 65536, 131072, 262144]                     # ... and Inkling 2 Mini (tools/ik2_fit.py's)
 # (hy4, ik2: the largest context their measured Tesla T4 layouts ran at)
+LING_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]        # ... and Ling-3.2-air (tools/ling_fit.py's CONTEXTS,
+                                                                   #  the model's own trained reach: 262,144)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 131072, "ik2": 131072,
-                  "qfn": 1048576}      # (QFN's 1M runs live on a 4 x T4 box: plain RoPE to 256K, YaRN past it)
+                  "qfn": 1048576,
+                  "ling": 262144}      # (QFN's 1M runs live on a 4 x T4 box: plain RoPE to 256K, YaRN past it;
+                                       #  Ling-3.2-air: run to its full 262,144 upstream)
 CONTEXT_TESTED_DEFAULT = 262144
 QFN_YARN_ORIG = 262144        # QFN's trained reach: plain RoPE up to here ...
 QFN_YARN_MAX = 1048576        # ... and the elastic YaRN's top: past QFN_YARN_ORIG the slider says "YaRN, extended"
@@ -90,12 +94,16 @@ QFN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
             "kv", "kv_resident", "ram_gib")
 IK2_KEYS = ("context", "images", "gpus", "env", "prefill_chunk", "cpu_threads", "kv", "draft", "parallel")
 HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads")   # saguaro-ling's own
 HY4_KV = ("auto", "q8", "f16")                                    # saguaro-hy4 --kv (the latent cache's rows)
-# what the other engines have and Hy4's does not, said in plain words when a client asks for it
-ONE_AT_A_TIME = {"hy4": "Answers at once: Hy4-Flash answers one request at a time for now"}
+LING_KV = ("f16", "q8")                                           # saguaro-ling --kv (fp16 / q8, its own two)
+# what the other engines have and these do not, said in plain words when a client asks for it
+ONE_AT_A_TIME = {"hy4": "Answers at once: Hy4-Flash answers one request at a time for now",
+                 "ling": "Answers at once: Ling-3.2-air answers one request at a time for now"}
 IK2_KV = ("f16", "fp8")                                           # saguaro-ik2's SAGUARO_IK2_KV (f16: its own)
 IK2_OTHER_ENV = re.compile(r"^SAGUARO_(?:GLM|MM3|DS4)_")         # another engine's settings: not added to its configs
 import ik2_fit as IK2F  # noqa: E402  (tools/) where drafting runs: the setup's own rules
+import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air: the cache's rows, where they are read from
 
 
 def ik2_draft_of(args: list) -> str:
@@ -200,16 +208,19 @@ def pack_of(cfg: dict) -> Path | None:
 
 
 def model_file_of(cfg: dict) -> Path | None:
-    """Inkling 2's GGUF (saguaro-ik2 reads it in place: --model, no pack)."""
-    p = flag(cfg.get("args") or [], "--model") if family(cfg) == "ik2" else None
+    """Inkling 2's GGUF (saguaro-ik2 reads it in place: --model, no pack) or Ling-3.2-air's (--gguf, the file or the
+    first shard of its set; -m is the engine's own short form of --model)."""
+    args = cfg.get("args") or []
+    p = flag(args, "--model") if family(cfg) == "ik2" else \
+        (flag(args, "--gguf") or flag(args, "-m")) if family(cfg) == "ling" else None
     return Path(p) if p else None
 
 
 def home_of(cfg: dict) -> Path | None:
-    """The folder Saguaro built beside a config's model files: its pack - or, for Inkling 2, the setup's saguaro-ik2
-    folder (its tokenizer and the record of the GGUF it was made from)."""
+    """The folder Saguaro built beside a config's model files: its pack - or, for Inkling 2 and Ling-3.2-air, the
+    setup's saguaro-ik2 / saguaro-ling folder (its tokenizer and the record of the GGUF it was made from)."""
     pack = pack_of(cfg)
-    if pack is not None or family(cfg) != "ik2" or not cfg.get("tokenizer"):
+    if pack is not None or family(cfg) not in ("ik2", "ling") or not cfg.get("tokenizer"):
         return pack
     tok = Path(str(cfg["tokenizer"]))
     return tok.parent if tok.name == "tokenizer" and (tok.parent / "sources.json").is_file() else None
@@ -243,6 +254,21 @@ def hy4_draft_of(args: list) -> str:
     if "--mtp" in args or how == "mtp":
         return "mtp"
     return "dfly2" if "--dfly2" in args or how == "dfly2" else "none"
+
+
+def ling_draft_of(args: list) -> str:
+    """A Ling-3.2-air config's drafting as the Models page shows it: "on" (--drafting on; also the setup's --drafting
+    auto - saguaro-ling measures once on this PC and keeps the faster - and the older --mtp / --spec-k forms) or "none"
+    (--drafting off / none, or no drafting flag: saguaro-ling's own default is off)."""
+    args = [str(a) for a in args]
+    how = flag(args, "--drafting")
+    if how is None:
+        k = flag(args, "--spec-k")
+        on = "--mtp" in args or k == "auto" or (_int(k) or 0) > 0
+        return "on" if on else "none"
+    if how in ("auto", "on", "mtp"):
+        return "on"
+    return "none"
 
 
 # ------------------------------------------------------------------ the context a model was trained for
@@ -290,6 +316,11 @@ def trained_context_of(cfg: dict) -> int | None:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
+    elif family(cfg) == "ling" and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+        # (Ling-3.2-air reads its GGUF in place: the trained context is in that file's header, 262,144)
+        f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
+        gp = Path(args[args.index(f) + 1]).resolve()
+        key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
     else:
         return None
     if key not in _trained:
@@ -388,6 +419,12 @@ def choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (the drafters its pack has; images: the pack's mmproj file)
         drafters = (["mtp"] if hy4_has(cfg, "mtp") else []) + (["dfly2"] if hy4_has(cfg, "dfly2") else [])
         return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has(cfg, "vision")}
+    if family(cfg) == "ling":                          # (drafting: the model's draft block on or off - auto is what
+                                                       #  the setup writes, the engine measures it once; images: the
+                                                       #  mmproj the setup downloaded beside the model; the cache's
+                                                       #  two rows)
+        args = cfg.get("args") or []
+        return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": list(LING_KV)}
     if family(cfg) == "minimax":
         return {"draft": ["dspark", "none"] if mm3_pack_has(cfg, "dspark.num_hidden_layers") else ["none"],
                 "images": mm3_pack_has(cfg, "vision.hidden_size")}
@@ -414,6 +451,14 @@ def settings_of(cfg: dict) -> dict:
                    cpu_threads=_int(flag(args, "--threads")), draft=ik2_draft_of(args),
                    parallel=_int(flag(args, "--parallel"), 1),
                    kv="fp8" if env.get("SAGUARO_IK2_KV") in ("fp8", "e4m3") else "f16")
+        return out
+    if family(cfg) == "ling":                          # (saguaro-ling's own defaults where the config names none;
+                                                       #  like saguaro-ik2, it takes --ctx for --max-context)
+        out.update(context=_int(flag(args, "--max-context") or flag(args, "--ctx"), 32768),
+                   images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
+                   kv=LINGF.normalize_kv(flag(args, "--kv", LINGF.DEFAULT_KV)), draft=ling_draft_of(args),
+                   parallel=1, prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "hy4":                           # (saguaro-hy4's own defaults where the config names none)
         tp = flag(args, "--tp", "auto")
@@ -528,7 +573,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qfn": QFN_KEYS, "ik2": IK2_KEYS,
-             "hy4": HY4_KEYS}.get(fam, GLM_KEYS)   # (QFN has its own field set: QFN_KEYS)
+             "hy4": HY4_KEYS, "ling": LING_KEYS}.get(fam, GLM_KEYS)   # (QFN has its own field set: QFN_KEYS)
     if fam in ONE_AT_A_TIME and settings.get("parallel") not in (None, "", 1):
         raise ValueError(ONE_AT_A_TIME[fam])
     if fam in ONE_AT_A_TIME:
@@ -540,8 +585,9 @@ def apply(cfg: dict, settings: dict) -> dict:
     can = choices(cfg)
     out = copy.deepcopy(cfg)
     args = [str(a) for a in out.get("args") or []]
-    # (saguaro-ik2's --ctx: a config that names its context so keeps the one flag)
-    ctx_flag = "--ctx" if fam == "ik2" and "--ctx" in args[:-1] and "--max-context" not in args[:-1] else "--max-context"
+    # (saguaro-ik2's and saguaro-ling's --ctx: a config that names its context so keeps the one flag)
+    ctx_flag = "--ctx" if fam in ("ik2", "ling") and "--ctx" in args[:-1] and "--max-context" not in args[:-1] \
+        else "--max-context"
     args = set_flag(args, ctx_flag, _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
 
     gpus = s.get("gpus")
@@ -615,6 +661,33 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = drop_flag(args, "--vision")
         elif can["images"] or "--vision" in args:
             args = set_flag(args, "--vision", "off")
+    elif fam == "ling":
+        # (saguaro-ling stops at a flag it does not know: --gpus, --kv, --drafting, --vision, --prefill-chunk and
+        #  --cpu-threads are all it gets - and it answers one request at a time: ONE_AT_A_TIME above took "parallel")
+        n = len(set(gpus))
+        if gpus != gpus_of(cfg) and ("--gpus" in args[:-1] or n > 1):
+            args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+        kv = str(s.get("kv") or LINGF.DEFAULT_KV).lower()
+        if kv not in ("q8", "fp16", "f16", "int8"):
+            raise ValueError("KV cache: " + ", ".join(f.upper() for f in LING_KV))
+        args = set_flag(args, "--kv", "fp16" if kv in ("fp16", "f16") else "q8")
+        # (drafting On or Off, written only where it changes: a setup's --drafting auto - measured once on this PC, the
+        #  faster kept - shows as On and stays auto until Off or On is picked)
+        if s.get("draft") not in can["draft"]:
+            raise ValueError("Drafting: on or off")
+        if "draft" in settings and settings["draft"] != ling_draft_of(args):
+            args = set_flag(args, "--drafting", "on" if settings["draft"] == "on" else "off")
+        # (written where it changes: the page sends every setting back, and a config without its vision file keeps a
+        #  command without --vision)
+        if "images" in settings and bool(settings["images"]) != bool(settings_of(cfg).get("images")):
+            if settings["images"] and not can["images"]:
+                raise ValueError("Images: this model was set up without its vision file (the setup downloads the "
+                                 "model's mmproj next to the GGUF)")
+            args = set_flag(args, "--vision", "on" if s.get("images") else "off")
+        for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 64, 8192, "Prompt chunk"),
+                                        ("cpu_threads", "--cpu-threads", 1, 256, "CPU threads")):
+            v = _num(s, key, lo, hi, what)
+            args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
     elif fam == "ik2":
         # (saguaro-ik2 stops at a flag it does not know: --gpus, --chunk, --threads and SAGUARO_IK2_KV are all it gets)
         n = len(set(gpus))
@@ -903,7 +976,7 @@ def quant_label(cfg: dict, path: Path) -> str:
 def missing(cfg: dict) -> str | None:
     """What keeps a config from starting (saguaro.py stops at it - a switch to it would leave no model running): None when
     its engine and pack are named and the pack is on this PC."""
-    if family(cfg) == "ik2":                           # (its GGUF and the tokenizer folder beside it)
+    if family(cfg) in ("ik2", "ling"):                 # (its GGUF and the tokenizer folder beside it)
         gguf, tok = model_file_of(cfg), cfg.get("tokenizer")
         if not cfg.get("exe") or gguf is None:
             return "its engine or model file is not set"
@@ -967,11 +1040,12 @@ def describe(path: Path, running: str | None) -> dict:
             **({"needs": needs(cfg)} if needs(cfg) else {}),
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS,
-                         "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS}.get(family(cfg), CONTEXTS),
+                         "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS,
+                         "ling": LING_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": context_range(trained_context_of(cfg), cur.get("context"),
                                            {"deepseek": "ds4", "minimax": "mm3", "hy4": "hy4",
-                                            "ik2": "ik2", "qfn": "qfn"}.get(family(cfg), ""))}
+                                            "ik2": "ik2", "qfn": "qfn", "ling": "ling"}.get(family(cfg), ""))}
 
 
 _gpu_cache: dict = {}

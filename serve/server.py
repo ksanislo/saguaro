@@ -27,8 +27,10 @@ from __future__ import annotations
 def engine_kind(cfg: dict) -> str | None:
     """The driver a config needs: "batch" for a Qwen3.8-Flash-Next config - its engine is the QFN batch binary
     (engines/qfn: saguaro-qfn, driven by serve/qfn_engine.py's batch protocol) - and "line" for every
-    other engine config (today's maya engine, the one-token-at-a-time line protocol); None with no config.  The
-    signal is the engine binary: only the batch driver's name ends in qfn; the configs' exe is what runs the model."""
+    other engine config (today's maya engine, the one-token-at-a-time line protocol - saguaro-hy4, saguaro-ik2
+    and saguaro-ling among them: Ling-3.2-air's engine speaks the same GEN/DONE line protocol and answers one
+    request at a time); None with no config.  The signal is the engine binary: only the batch driver's name ends
+    in qfn; the configs' exe is what runs the model."""
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     if exe.endswith(".exe"):
         exe = exe[:-4]
@@ -80,8 +82,9 @@ from serve import ds4_vision, gpu_map, hy4_vision, logctx, loop_guard, mm3_visio
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
-# the engines without the live per-request Turbo (saguaro-ik2 stops at its keys, saguaro-hy4 ignores them): exact
-NO_LIVE_TURBO = {"ik2": "Inkling 2", "hy4": "Hy4-Flash"}
+# the engines without the live per-request Turbo (saguaro-ik2 stops at its keys, saguaro-hy4 ignores them, and
+# saguaro-ling reads the plain sampling keys but has no cvec= projection: its requests run exact either way): exact
+NO_LIVE_TURBO = {"ik2": "Inkling 2", "hy4": "Hy4-Flash", "ling": "Ling-3.2-air"}
 # saguaro-hy4's per-PC files where the config's env names none (child_env): the CPU lane's 4-bit copies' verdict,
 # the prompt route's rates, --drafting auto's choice
 HY4_LANE_FILE = ROOT / "data" / "hy4-cpu-lane.txt"
@@ -273,7 +276,9 @@ def nvml_pids(pid: int | None, listed: set) -> set:
 CONTEXT_MIN, CONTEXT_FALLBACK_MAX = models.CONTEXT_MIN, models.CONTEXT_FALLBACK_MAX
 CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_TESTED_DEFAULT
 # the engine log's lines a report carries (saguaro.py's --report reads the same ones)
-REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm stat|glm slots|glm vram|ds4 serve: prompt read|glm prefill: \d|ERR|error|"
+REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm stat|glm slots|glm vram|ds4 serve: prompt read|glm prefill: \d|"
+                          r"^saguaro ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|"
+                          r"ERR|error|"
                           r"failed|out of memory|WARNING", re.I)
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -1715,6 +1720,8 @@ class StrataEngine:
         args = list(args)
         if "--max-context" in args[:-1]:
             args[args.index("--max-context") + 1] = str(int(n))
+        elif "--ctx" in args[:-1] and Path(str(exe)).name.startswith("saguaro-ling"):   # (saguaro-ling's own name
+            args[args.index("--ctx") + 1] = str(int(n))                                 #  for it: a hand-made config)
         else:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
@@ -3052,8 +3059,8 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
-    # (saguaro-ik2 deals its layers itself, --gpus: it stops at a flag it does not know)
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and maya_quants.family_of(cfg) != "ik2":
+    # (saguaro-ik2 deals its layers itself, --gpus, and so does saguaro-ling: both stop at a flag they do not know)
+    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and maya_quants.family_of(cfg) not in ("ik2", "ling"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     return args
 
@@ -3218,6 +3225,10 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
+    if info.get("engine_kind") == "ling" and "spec" in info:
+        # (saguaro-ling's INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off; its mtp= says only that
+        #  the draft block is loaded, also where the measurement then kept drafting off)
+        return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
     ds = dspark if dspark is not None else info.get("dspark")
     if on(ds):
@@ -4035,6 +4046,8 @@ class Service:
             args = list(cfg.get("args") or [])
             if "--max-context" in args[:-1]:
                 args[args.index("--max-context") + 1] = str(int(n))
+            elif "--ctx" in args[:-1] and models.family(cfg) == "ling":   # (saguaro-ling's own name for it)
+                args[args.index("--ctx") + 1] = str(int(n))
             else:
                 args += ["--max-context", str(int(n))]
             args = models.qfn_yarn_follow(args)          # (a 1M slider move saves --rope-scale 4 with it: saved
@@ -10752,7 +10765,7 @@ def main() -> int:
                 print("loading the vision encoder ...", flush=True)
                 vision = Vision(vcfg, log=vlog, env=venv)
             print("loading the model (the first start takes a minute or two) ...", flush=True)
-            if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":
+            if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "ling"):
                 print(f"[saguaro] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
             t0 = time.time()
             engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)

@@ -40,8 +40,15 @@ def catalog(root: Path, glm_sizes: dict | None = None, cards: list | None = None
     for fam, key, _tier, ident in Q.QUANTS:
         if fam == "hy4" and new and (fam, key) not in new:   # (a size the table does not publish: not offered)
             continue
+        if fam == "ling":   # (Ling-3.2-air: a size is offered once its files are listed and pinned by
+            import saguaro as maya                        #  tools/ling/download.json's commit - as new_engine_sizes
+            if not maya.ling_published(key):              #  below and the fit notes import the setup only when they
+                continue                                  #  read it, and the size is the table's own)
+            size = round(maya.ling_entry(key)["download_gb"], 1)
+        else:
+            size = new.get((fam, key)) if fam == "hy4" else sizes.get(key)
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "installed": (fam, key) in have,
-                    "size_gb": new.get((fam, key)) if fam == "hy4" else sizes.get(key),
+                    "size_gb": size,
                     **(notes.get((fam, key)) or notes.get((fam, None)) or {})})
     pc_cards, pc_ram = (cards, ram_gb or 0.0) if cards is not None else this_pc() if glm_sizes is None else ([], 0.0)
     cf = qfn_quants().get(Q.CYBER_FROST_QUANT) or {}     # (CYBER-FROST on saguaro-qfn, under the id it always had)
