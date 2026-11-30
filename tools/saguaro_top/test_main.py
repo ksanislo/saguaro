@@ -2,7 +2,9 @@
 
 No server is started and no port is opened: the fetch is stubbed to the real payload
 (ref/metrics-mangonel.json + ref/health-mangonel.json), and the live checks run
-`saguaro.py top` / `saguaro.py --top` against a closed port (127.0.0.1:1 - refused, exit 1).
+`saguaro.py monitor` / `saguaro.py stats` / `saguaro.py --monitor` / `saguaro.py --stats` against a
+closed port (127.0.0.1:1 - refused, exit 1), plus `saguaro.py top`, which is refused with a
+one-line hint.
 
     python -m unittest tools.saguaro_top.test_main
 """
@@ -171,7 +173,7 @@ class Plain(unittest.TestCase):
         self.assertNotIn("\x1b", text)                        # no escape codes at all
         self.assertEqual(text, ("\n".join(view.build(m, h, Renderer("none"), "ascii", 80, 24))
                                 + "\n") * 2)                  # two full frames, back to back
-        self.assertEqual(text.count("saguaro-top Saguaro"), 2)
+        self.assertEqual(text.count("saguaro-monitor Saguaro"), 2)
 
 
 class Keys(unittest.TestCase):
@@ -215,29 +217,51 @@ class EntryPoints(unittest.TestCase):
         return subprocess.run([sys.executable, "saguaro.py", *args], cwd=ROOT,
                               capture_output=True, text=True, timeout=60)
 
-    def test_saguaro_py_top_positional(self):
-        p = self.run_saguaro("top", "--once", "--url", "http://127.0.0.1:1",
+    def test_saguaro_py_monitor_positional(self):
+        p = self.run_saguaro("monitor", "--once", "--url", "http://127.0.0.1:1",
                              "--colors", "none", "--graph", "ascii")
         self.assertEqual(p.returncode, 1)                     # --once: 1 when the fetch failed
         self.assertIn("down", p.stdout)
         self.assertNotIn("\x1b", p.stdout)
 
-    def test_saguaro_py_double_dash_top_anywhere(self):
-        p = self.run_saguaro("--once", "--top", "--plain", "--url", "http://127.0.0.1:1")
+    def test_saguaro_py_stats_alias_positional(self):
+        p = self.run_saguaro("stats", "--once", "--url", "http://127.0.0.1:1",
+                             "--colors", "none", "--graph", "ascii")
         self.assertEqual(p.returncode, 1)
         self.assertIn("down", p.stdout)
         self.assertNotIn("\x1b", p.stdout)
 
-    def test_top_help_lists_its_options(self):
-        p = self.run_saguaro("top", "--help")
+    def test_saguaro_py_double_dash_monitor_anywhere(self):
+        p = self.run_saguaro("--once", "--monitor", "--plain", "--url", "http://127.0.0.1:1")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("down", p.stdout)
+        self.assertNotIn("\x1b", p.stdout)
+
+    def test_saguaro_py_double_dash_stats_anywhere(self):
+        p = self.run_saguaro("--once", "--stats", "--plain", "--url", "http://127.0.0.1:1")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("down", p.stdout)
+
+    def test_top_is_refused_with_a_one_line_hint(self):
+        for words in (["top"], ["top", "--once"], ["--top", "--once"]):
+            p = self.run_saguaro(*words, "--url", "http://127.0.0.1:1")
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(p.stdout, "")                    # nothing runs: not even one frame
+            lines = p.stderr.strip().splitlines()
+            self.assertEqual(len(lines), 1)                   # the hint is one line
+            self.assertIn("top", lines[0])
+            self.assertIn("monitor", lines[0])
+
+    def test_monitor_help_lists_its_options(self):
+        p = self.run_saguaro("monitor", "--help")
         self.assertEqual(p.returncode, 0)
         for want in ("--once", "--plain", "--config", "--key", "--vt100", "llama-swap"):
             self.assertIn(want, p.stdout)
 
-    def test_the_main_help_mentions_top(self):
+    def test_the_main_help_mentions_monitor(self):
         p = self.run_saguaro("--help")
         self.assertEqual(p.returncode, 0)
-        self.assertIn("./saguaro.sh top", p.stdout)
+        self.assertIn("./saguaro.sh monitor", p.stdout)
 
 
 if __name__ == "__main__":

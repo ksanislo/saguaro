@@ -1,4 +1,4 @@
-saguaro-top Saguaro 1.2.4-pre                                                                                                                                                          [ Writing · 2   ]
+saguaro-monitor Saguaro 1.2.4-pre                                                                                                                                                      [ Writing · 2   ]
 Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16
 
 DECODE · TOK/S                                                                                      PREFILL · TOK/S

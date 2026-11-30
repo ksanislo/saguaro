@@ -1,4 +1,4 @@
-[92;1msaguaro-top[0m[90m Saguaro 1.2.4-pre[0m                                  [92;1m[ Writing · 2   ][0m
+[92;1msaguaro-monitor[0m[90m Saguaro 1.2.4-pre[0m                              [92;1m[ Writing · 2   ][0m
 [90mQwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16[0m
 
 [90mDECODE · TOK/S                          PREFILL · TOK/S[0m
