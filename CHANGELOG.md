@@ -119,6 +119,13 @@ the one item marked as such.
   `-DSTRATA_EXPERIMENTAL_SM60` gate is gone, the pre-Turing paths follow the arch list. Target and output names
   (`saguaro-qfn`, the `libstrata_kq*` ABI) and the engine version string are unchanged.
 
+**GLM-5.3-Flash**
+- **The 1M context costs nothing until it is used:** the elastic state is on by default now (`SAGUARO_GLM_ELASTIC`
+  unset means on) - the pinned latent cache starts empty and grows a granule at a time as a conversation reaches
+  past it, and the prompt chunk no longer shrinks with the ceiling, so a 20K read at 1M ran 0.99x the 32K time with
+  0 MiB pinned at the load; the setup's context menu reaches 1048576. `SAGUARO_GLM_ELASTIC=0` (what the AMD configs
+  write - the elastic path is CUDA-only) is the old whole-context carve.
+
 **Hy4-Flash**
 - **The K/V grows with what a conversation writes** (CUDA): the streamed host rows pin in 32K-position steps (the
   whole context is address space only, GLM's granule arena) and the VRAM rows live in a reservation that doubles as
@@ -132,6 +139,14 @@ the one item marked as such.
   ceiling and the spill regions count, every tensor-parallel copy and the drafter's block included), so serve's
   Right-now rows, the conversation table and the Context panel size a Hy4 conversation's cache instead of showing
   nothing.
+- **Offered on AMD now:** the setup offers Hy4-Flash for HIP like DeepSeek's and MiniMax's engines, the engine opens
+  the GPU you picked (the RX 9070 XT, not the boot card), and its VRAM plan reserves what HIP actually allocates
+  after the experts are placed - a card run loaded the model and answered a 20K and a 78K-token read at 445 tok/s
+  reading and 17.3 writing.
+- **The elastic K/V works on AMD and on a single GPU too:** the context ceiling no longer takes VRAM or pins host
+  RAM at the load - where the driver refuses the host-pointer attribute the rows' pin opens on a registration proof
+  instead, the rows and the pooled keys reserve through ROCm's own virtual memory, and a 1M start that used to pin
+  8 GB of host RAM now differs from a 131K one by 73 MiB.
 
 **DeepSeek-V4.1-Flash**
 - **The caches grow with the conversation, by default** (where a card can lend them: CUDA virtual memory, one-GPU
@@ -156,6 +171,10 @@ the one item marked as such.
   `SAGUARO_IK2_KV_START`) and the experts keep the freed VRAM; the conversation ceiling announced and enforced is
   that start step until the cache can grow into the ceiling, and the setup says so ("the cache is laid out for 32K
   of the 256K ceiling").
+- **The cache grows past that start step:** as a conversation reaches past the 32K step the K/V pools grow toward the
+  ceiling in whole VMM units, and where the card is short of room the expert tier gives way first - coldest experts
+  demoted to host RAM, their VRAM handed back to the cache - and a trim returns whole chunks (a card run: a 60K
+  growth read answered, 299 experts demoted, 1 GiB returned).
 - An offload-path start preloads its VRAM expert tier at the load, so the first requests no longer fetch every
   cold expert from the host.
 - **"minimal" effort thinks a little (0.1), not not at all:** Inkling 2's own template has a `minimal` level of its
@@ -182,6 +201,10 @@ the one item marked as such.
   files - `--resident-budget-gib 11` over an 83.6 GB IQ3_S set says 11 GiB in RAM and the rest on the SSD instead
   of "no SSD tier by design".
 - `"open_browser": false` in a config (or `SAGUARO_NO_BROWSER=1`) keeps the browser from opening on start.
+- **The web Monitor is rebuilt:** a Throughput card whose numbers hold their width, a Now card that keeps one layout
+  whether one or many chats run, the Conversations and Requests tables fixed with priority and flags columns, the
+  GPUs as one table over a six-tile System strip, Context and Experts cards with legends and the explanations folded
+  away, and a per-conversation priority you set from the page (the H/N/L badge is now a three-way control).
 - **`./saguaro.sh monitor` (alias `stats`) - the Monitor in your terminal:** the dashboard's Monitor figures - the speeds with their
   history graphs, what is running right now, the conversations, the GPUs, the experts tiers, the context - refreshed
   once a second from the server's own `/health` and `/metrics`, so it never wakes an unloaded model; truecolor / 256 /
