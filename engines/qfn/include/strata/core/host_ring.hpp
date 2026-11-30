@@ -145,13 +145,18 @@ inline bool host_ring_event(uint64_t idx, Event* out) {
 /// The last `last_n` events in time order, each line written with a raw write(2) where that is available
 /// (async-signal-safe enough for the SIGUSR1 handler), fputs on Windows. A slot the ring overwrote mid-read,
 /// or that a concurrent writer holds, prints as an explicit gap line rather than being skipped.
+///
+/// `out` is deliberately ignored on POSIX: this runs from the SIGUSR1 handler (generate.cpp), where `fileno(out)`
+/// would NOT be async-signal-safe and no stdio flush belongs, so every line goes straight to fd 2 (stderr's own
+/// descriptor) with a single write(2) - unbuffered, so nothing is left in a FILE to flush and nothing tears a
+/// line. The FATAL call site (device_error.hpp) runs in normal context and flushes its own header around this.
 inline void dump(FILE* out, int last_n) {
-    (void) out;   // the lines go to stderr with raw write(2)s (signal-safe); `out` keeps the call sites honest
+    (void) out;   // fd 2 on POSIX (signal-safe); `out` keeps the call sites honest (Windows uses it via stderr)
     if (last_n < 1) last_n = 1;
     if (last_n > (int) kCapacity) last_n = (int) kCapacity;
     const uint64_t h = head().load(std::memory_order_relaxed);
     const uint64_t first = h > (uint64_t) last_n ? h - (uint64_t) last_n : 0;
-    char buf[320];
+    char buf[512];   // P125z2 nit: room for a full formatted line + a long `what` without a mid-line truncate
     for (uint64_t i = first; i < h; ++i) {
         int len = -1;
         Event e;
@@ -161,13 +166,12 @@ inline void dump(FILE* out, int last_n) {
         if (len < 0) continue;
         if ((size_t) len >= sizeof buf) len = (int) sizeof buf - 1;
 #ifndef _WIN32
-        (void) ::write(2, buf, (size_t) len);
+        (void) ::write(2, buf, (size_t) len);   // unbuffered; no fflush (the handler must not touch the FILE lock)
 #else
         (void) out;
         std::fwrite(buf, 1, (size_t) len, stderr);
 #endif
     }
-    std::fflush(stderr);
 }
 
 }  // namespace strata::core::host_ring

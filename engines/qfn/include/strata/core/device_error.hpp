@@ -66,6 +66,9 @@ inline bool device_fatal_if_sticky(const char* call) {
     // and bound failures, so dmesg's fault address can be matched to the range whose unpin sat between a pin
     // and this line. Serving with no fault never reaches this and prints nothing new.
     std::fprintf(stderr, "saguaro serve: the last %d host-range events (ring):\n", 64);
+    std::fflush(stderr);   // P125z2 FIX-FIRST 7: the ring writes its lines with raw write(2)s (no flush, so the
+    // SIGUSR1 handler can call dump too), so the buffered header above is flushed HERE (normal context) before it
+    // - otherwise _Exit below would drop it and the header could trail the unbuffered lines.
     strata::core::host_ring::dump(stderr, 64);
     std::_Exit(1);   // never unwind onto a dead context (P124s' rule for a stuck GPU): the process ends now
 }
