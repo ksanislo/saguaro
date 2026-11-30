@@ -3395,6 +3395,8 @@ class RequestStat:
         # R122: its queue priority's name (the Monitor's small tag: high / low, normal shows nothing) and
         # whether it gave its place up for a request of a higher priority and waits for the engine again
         self.priority, self.paused_for_priority = None, False
+        self.key_name = None       # (1.2.5: the name of the API key that authenticated this request - what the
+        #  Monitor shows beside its priority instead of the key; None: the server has no key, or it has no name)
         self.prio, self.fifo_prio = PRIORITY_NORMAL, PRIORITY_NORMAL    # (task f1: the level its step-aside
         #  decisions run at NOW, and the level its current FIFO grant / place-in-line was taken at.  A
         #  conversation's own priority moves the first from its next tick on (set_conv_priority updates it);
@@ -3452,6 +3454,7 @@ class RequestStat:
                 "phase": self.phase, "prompt_tokens": self.prompt_tokens, "generated": self.generated,
                 "priority": self.priority, "paused_for_priority": self.paused_for_priority,   # (R122: the tag, and
                 #  its words while it waits: "paused for a higher-priority request")
+                "key": self.key_name,                 # (1.2.5: the key that asked, by its name - never the key)
                 "max_tokens": self.max_tokens, "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prefill_tok_s": self.prefill_tok_s if not self.first_token else None,
                 "prefill_shared": self.read_shared,     # (it read beside another chat: that rate is a shared clock's)
@@ -3495,6 +3498,8 @@ class Service:
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.priority_default = None                  # the run config's `priority` (R122): None = normal
+        self._cap_said = set()                        # (1.2.5: the keys already logged for capping a request's
+        #  priority - one line per key, not one per request)
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.turbo_default = None                     # the model's live Turbo (PLAN-turbo-live): {"drop","skip"} or None
@@ -3649,16 +3654,25 @@ class Service:
         older one would answer as if it had none."""
         check_request_sampling(req)
         # R122: the queue priority.  The body's "priority" ("high" | "normal" | "low", anything else a 400),
-        # else the X-Saguaro-Priority header the handler passed in (the body wins), else the run config's
-        # "priority", else normal.  OpenAI's "service_tier" is NOT this: it names a billing tier and is refused
-        # where the dialect checks it (/v1/responses), it never steps another client's request aside.
+        # else the X-Saguaro-Priority header the handler passed in (the body wins), else the key that authenticated
+        # the request and its own "priority" (1.2.5), else the run config's "priority", else normal.  Last the key's
+        # "max_priority" caps whatever that came to (a capped request logs one line per key).  OpenAI's
+        # "service_tier" is NOT this: it names a billing tier and is refused where the dialect checks it
+        # (/v1/responses), it never steps another client's request aside.
         want, where = req.get("priority"), "priority"
         if want is None and req.get("_priority_header") is not None:
             want, where = req.get("_priority_header"), "X-Saguaro-Priority header"
         if want is not None:
-            req["_priority"] = priority_level(want, where)
+            level = priority_level(want, where)
+        elif req.get("_key_priority") is not None:
+            level = req["_key_priority"]        # (the key's own default, a level the handler stamped in)
         else:
-            req["_priority"] = self.priority_default if self.priority_default is not None else PRIORITY_NORMAL
+            level = self.priority_default if self.priority_default is not None else PRIORITY_NORMAL
+        cap = req.get("_key_max_priority")      # (the key's ceiling: the highest level it may run at)
+        if cap is not None and level > cap:
+            self._note_priority_cap(req.get("_key_label"), level, cap)
+            level = cap
+        req["_priority"] = level
         # PLAN-p124s: the model's live Turbo (control panel, sidecar) is the web app's own chats' setting only - an
         # API request (_api is the handler's own marker, never the client's word) runs exact unless its OWN `turbo`
         # field asks; one of the app's chats that says off keeps off - it overrides the panel's setting for itself
@@ -3701,6 +3715,15 @@ class Service:
             if not getattr(self, "_lp_said", False):
                 self._lp_said = True
                 print("[saguaro] logprobs asked, but this engine does not report them: answered without", flush=True)
+
+    def _note_priority_cap(self, label, asked, cap):
+        """A request held to its key's ceiling (1.2.5): one line per key for the whole run, naming the key and the
+        level it was kept to - never the key itself (`label` is the key's name, or a short hash when it has none)."""
+        if label is None or label in self._cap_said:
+            return
+        self._cap_said.add(label)
+        print(f"[saguaro] key '{label}': priority {PRIORITY_NAMES[asked]} asked, {PRIORITY_NAMES[cap]} allowed",
+              flush=True)
 
     def capabilities(self) -> dict:
         """What this engine does, for the web app and clients (the same keys for every engine): logprobs (how many
@@ -5200,7 +5223,8 @@ class Service:
         for st in sorted(self.waiting, key=lambda r: r.queued_at or 0.0):
             rows.append({"id": st.id, "cid": getattr(st, "cid", None), "label": st.api, "conv": st.conv.id if st.conv else None,
                          "state": "queued", "phase": None,
-                         "priority": st.priority, "paused_for_priority": st.paused_for_priority,   # (R122)
+                          "priority": st.priority, "paused_for_priority": st.paused_for_priority,   # (R122)
+                          "key": st.key_name,           # (1.2.5: the key's name beside its priority)
                          "prompt_tokens": st.prompt_tokens or None, "prompt_read": None, "prompt_total": None,
                          "generated": 0, "max_tokens": st.max_tokens, "tok_s": None, "prefill_tok_s": None,
                          "turbo": dict(st.turbo) if st.turbo else None,
@@ -6732,6 +6756,7 @@ class Service:
         stat.spec_off = request_spec_off(sampling)
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
         stat.id, stat.api = next(self._req_ids), (sampling or {}).get("_api")
+        stat.key_name = (sampling or {}).get("_key_name")   # (1.2.5: the key's name beside its priority in the Monitor)
         prio = request_priority(sampling)               # (R122: its place in the FIFO and the preemption rule)
         stat.cid = (sampling or {}).get("_cid")
         stat.prompt_tokens, stat.max_tokens, stat.queued_at = len(ids), max_new, my_started
@@ -7245,6 +7270,7 @@ class Service:
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
                         "spec_off": stat.spec_off,
                         "priority": stat.priority,      # (R122: the level it queued and answered at)
+                        "key": stat.key_name,           # (1.2.5: the key that asked, by name - never the key)
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
@@ -7854,14 +7880,48 @@ class BadBody(Exception):
         self.status = status
 
 
-def key_list(value) -> list[str]:
-    """The API keys the server accepts (Strata #1344): llama.cpp's form, several separated by commas ("k1,k2"), or a
-    list in the config ("api_key": ["k1", "k2"], for a key that contains a comma)."""
+def key_entries(value) -> list[dict]:
+    """The API keys the server accepts (Strata #1344), as their entries.  llama.cpp's form, several separated by
+    commas ("k1,k2"), or a list in the config ("api_key": ["k1", "k2"], for a key that contains a comma); since
+    1.2.5 a list's entries may also be objects that give a key its own queue priority:
+    {"key": "...", "priority": "low", "max_priority": "low", "name": "agents"} - `priority` the level its
+    requests run at when it names none, `max_priority` a ceiling it cannot be asked past, `name` what the logs
+    and the Monitor call it (never the key).  Every entry comes back as {"key", "priority", "max_priority",
+    "name"}: the two priorities are queue LEVELS (priority_level) or None, the name a label or None.  A plain
+    key (a string, or one half of a "k1,k2") carries none of the three - it behaves exactly as it always did.
+    A bad "priority" / "max_priority" is a ValueError naming the key (the caller makes it a startup error)."""
     if not value:
         return []
-    if isinstance(value, (list, tuple)):
-        return [str(k) for k in value if str(k)]
-    return [k.strip() for k in str(value).split(",") if k.strip()]
+    items = [value] if isinstance(value, dict) else (value if isinstance(value, (list, tuple))
+                                                     else str(value).split(","))
+    entries = []
+    for item in items:
+        if isinstance(item, dict):
+            k = str(item.get("key", "")).strip()
+            if not k:
+                continue
+            ent = {"key": k, "priority": None, "max_priority": None, "name": None}
+            for field in ("priority", "max_priority"):
+                v = item.get(field)
+                if v is not None:
+                    try:
+                        ent[field] = priority_level(v)
+                    except ValueError as e:
+                        raise ValueError(f"api_key {k!r}: {e}") from None
+            nm = item.get("name")
+            if isinstance(nm, str) and nm.strip():
+                ent["name"] = nm.strip()
+            entries.append(ent)
+        elif str(item).strip():
+            entries.append({"key": str(item).strip(), "priority": None, "max_priority": None, "name": None})
+    return entries
+
+
+def key_list(value) -> list[str]:
+    """The API keys the server accepts (Strata #1344): llama.cpp's form, several separated by commas ("k1,k2"), or a
+    list in the config ("api_key": ["k1", "k2"], for a key that contains a comma); an object entry (see key_entries)
+    contributes just its "key"."""
+    return [e["key"] for e in key_entries(value)]
 
 
 def parse_allow(value) -> list:
@@ -8481,12 +8541,16 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _authorized(self) -> bool:
+            self._auth_key = None                       # (1.2.5: the entry that let this request in, for check_request)
             if not svc.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(svc.api_key)):
-                return True
+            if given:
+                for e in key_entries(svc.api_key):      # (constant-time compare, as ever; the entry may carry a
+                    if hmac.compare_digest(given.encode(), e["key"].encode()):
+                        self._auth_key = e              #  priority and a name: _priority_header stamps them in)
+                        return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -9066,10 +9130,20 @@ def make_handler(svc: Service):
 
         def _priority_header(self, req: dict):
             """The X-Saguaro-Priority header onto the request (R122): Service.check_request reads it together with
-            the body's own "priority" - the body wins - and a bad value of either is the 400."""
+            the body's own "priority" - the body wins - and a bad value of either is the 400.  And the key that
+            authenticated this request (1.2.5): its default priority, its ceiling and its name, which check_request
+            applies under the body and the header - `_api`, `_priority_header` and these are the server's own fields."""
             h = self.headers.get("X-Saguaro-Priority")
             if h is not None:
                 req["_priority_header"] = h
+            e = getattr(self, "_auth_key", None)
+            if e:
+                for src, dst in (("priority", "_key_priority"), ("max_priority", "_key_max_priority"),
+                                 ("name", "_key_name")):
+                    if e.get(src) is not None:
+                        req[dst] = e[src]
+                # what the cap log calls the key: its name, or a short hash of it when it has none - never the key
+                req["_key_label"] = e.get("name") or logctx.key_print(e["key"])
 
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
@@ -9944,7 +10018,8 @@ def make_loading_handler(state: LoadState):
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(state.api_key)):
+            if given and any(hmac.compare_digest(given.encode(), e["key"].encode())
+                             for e in key_entries(state.api_key)):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
@@ -11090,6 +11165,10 @@ def main() -> int:
         print(f"[saguaro] request priority when a request names none: {PRIORITY_NAMES[svc.priority_default]}",
               flush=True)
     svc.api_key = api_key
+    try:
+        key_entries(api_key)          # (1.2.5: validate the key objects now - a bad priority is a clear startup error)
+    except ValueError as e:
+        raise SystemExit(f"[saguaro] config: {e}")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
