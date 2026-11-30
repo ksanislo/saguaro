@@ -302,6 +302,11 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584` (`Model::state_ok` in `mm3_model.hpp`).
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
    `_MIN` / `_DAYS`; off when unset, and ignored without KV streaming or with several conversations.
+   Since S7 the set-aside runs off the serve thread (parity item 11): the state is copied into a block of a pool
+   sized once and its `.bin` / `.meta` written behind, while the loop keeps decoding - `SAGUARO_MM3_PARK_MB` sizes
+   that pool (a quarter of the pinned host K/V by default, clamped to [512 MiB, 4 GiB]; `0`: the inline write, and
+   a conversation bigger than the free pool is written inline too). The same files, the same bytes, the same
+   answers after a restore.
    Gain: 9.8K tokens saved 0.5 s, read back 0.3 s (vs ~60 s of reading); 25.7K saved 1.2 s / 2.0 GB
    (ref/PERF-LEDGER.md:123-128). Greedy answer after a restore identical to the cold read.
 7. **The learned expert profile (this box's routing).** Where: `--expert-profile <file>`, written after each request,

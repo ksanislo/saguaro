@@ -1,15 +1,24 @@
 # REPORT - S7: MiniMax parks and restores conversations off the serve thread, into preallocated buffers
 
-ref/AUDIT-engine-parity.md item 11 (MiniMax "no"). Branch: this worktree, on top of `998bbb4d5`.
+ref/AUDIT-engine-parity.md item 11 (MiniMax was the only "no"). Branch `s7-mm3-park-offthread`, on top of `998bbb4d5`.
+Everything is in `src/mm3/` and its tests; nothing else was touched, `serve/qfn_engine.py` and the QFN source included.
 
 | commit | what |
 |---|---|
-| (this) | step 1: today's park / restore path, file:line, what it copies, where it allocates |
-| step 2 | `Model::park_*`: the park's copy split from its file write, so both can run off the serve thread |
-| step 3 | `src/mm3/mm3_park.hpp`: the preallocated park pool + the park worker, and their test |
-| step 4 | `SlotStore`: the park queued on the worker, the waits, the flush - protocol and file format unchanged |
+| 246c7f81d | step 1: today's park / restore path, file:line, what it copies, where it allocates |
+| 6cd775682 | step 2: `Model::park_bytes/begin/capture/write/end` - the copy split from the file write |
+| de65fc09e | step 3: `src/mm3/mm3_park.hpp` (ParkPool, ParkQueue) + `tests/mm3_park_test.cpp` + its CMake rule |
+| 02a9bf7d3 | step 4: `SlotStore` queues the park off the serve thread, with the one wait and the end-of-run flush |
+| (this) | the report, and the new `SAGUARO_MM3_PARK_MB` line in `docs/DIVERGENCE.md` |
+
+**Files:** `src/mm3/mm3_model.hpp` (the `park_*` API), `src/mm3/mm3_model.cu` (the same, the gate / park streams on
+`Dev`, the grown-once scratch), `src/mm3/mm3_park.hpp` (new), `src/mm3/mm3_main.cpp` (`SlotStore`, both serve
+loops), `tests/mm3_park_test.cpp` (new), `CMakeLists.txt` (its test rule), `docs/DIVERGENCE.md` (the switch),
+this report. `serve/` was not touched, so `serve/qfn_engine.py` needed no re-extract.
 
 ## Step 1 - today's park / restore path (before this change)
+
+*(the file:line below are of the base `998bbb4d5`; steps 2-4 shifted `mm3_main.cpp` and `mm3_model.cu`)*
 
 **Where it runs.** A conversation's state is "parked" (saved) and "restored" (read back) by `SlotStore`,
 `src/mm3/mm3_main.cpp:398-579`, and every call sits on the serve thread, inside the request:
@@ -68,4 +77,158 @@ A restore under memory pressure can therefore fail part-way - `state_load` has a
 rows into the live caches when a later `fread` fails; the caller only gets `-1` and clears the cache
 (`mm3_main.cpp:686-690`, `:1404-1408`).
 
-*(Steps 2-4 below describe the change; written as they land.)*
+## Step 2 - the copy split from the write (`src/mm3/mm3_model.cu:4786-4974`)
+
+The state image is the file's bytes in one block, so the copy can run somewhere else and the file later:
+
+| call | thread | what it does |
+|---|---|---|
+| `park_bytes(n)` (`:4786`) | either | what `state_save` would write: `n * layers * (K codes + K scales + V codes + V scales + 128 BF16 index keys)` |
+| `park_begin(n, dst, bytes, err)` (`:4790`) | **serve** | takes one of four pre-made job slots (their `plans` vectors reserved at the first park - a later park allocates nothing), records per layer the source pointers of the **bound** conversation (`kvh.kc / q.kc / q.ks / q.vc / q.vs`, `l.ic`, `icr.h`, `min(n, icr.rv)`) and where each array's rows go in `dst`, and records a **gate** event on every GPU's stream. No device wait, no allocation. |
+| `park_capture(id, err)` (`:4867`) | **worker** | the one wait: `cudaEventSynchronize` on each `park_gate` - everything the parked caches could still be written by, and NOTHING the conversations beside queued after it (the old `cudaDeviceSynchronize` waited for those too). Then every row: the K / V arrays memcpy'd out of the host streaming copy, the index keys' VRAM rows `cudaMemcpyAsync`'d on the park's own stream (`Dev::park_s`, `mm3_model.cu:163-164`) after `cudaStreamWaitEvent(park_s, park_gate)`, and finally the copy events waited for. |
+| `park_write(id, f, err)` (`:4941`) | **worker** | one `fwrite` of the image: the same bytes, in the same layer order, as `state_save` writes. |
+| `park_end(id)` (`:4955`) | **worker** | waits for the job's park-stream work on every GPU, frees the job slot. |
+
+`state_save` / `state_load` keep their old shape (the inline fallback and every restore still use them) but no
+longer allocate per call: the index-key rows and the ring tags live in one grown-once scratch each
+(`Impl::ic_scratch`, `Impl::tag_scratch`, `mm3_model.cu:507-508`).
+
+## Step 3 - the pool and the worker (`src/mm3/mm3_park.hpp`, host-only, no CUDA)
+
+**`ParkPool`** (`:37-185`) is the staging RAM: `open(cap)` is ONE allocation (`new uint8_t[]`, never value-filled
+- nobody reads a byte before the park writes it) plus a fixed array of block slots; `lease(bytes)` first-fits a
+hole, aligned to 64, and splits it, `release()` puts the run back and merges with its neighbours, so the arena
+comes back whole. Nothing in `lease` / `release` allocates after `open()`: a park picks a hole and marks it used.
+The cap is the cap - a park bigger than what is free is refused, never grown into.
+
+Its size (`SlotStore::park_setup`, `src/mm3/mm3_main.cpp:531-546`): `SAGUARO_MM3_PARK_MB` MiB when set (0: the
+background park is off and every save is the inline one above), else **a quarter of the RAM budget the engine
+already publishes for exactly this - the pinned host K/V, `INFO kv_ram_bytes`** - clamped to [512 MiB, 4 GiB].
+The pool is opened once per serve loop (solo or `--parallel`, never both), and `close()` gives the whole arena
+back at the engine's end - and refuses to while any block is leased.
+
+**`ParkQueue`** (`:188-351`) is the mover, in two stages of their own so a slow SSD never holds up the next
+park: stage 1 lands the bytes (`Model::park_capture`), stage 2 writes the files. Every job carries its own `key`
+and the `cache` it was copied from (0 solo, the sequence's number under `--parallel`), so the waits name exactly
+what the serve loop needs - `wait_copy(key)`, `wait_cache_copy(cache)`, `wait(key)`, `flush()` - and a wait for
+one conversation's park never waits for another's. `reap()` hands the finished jobs (ok / err / key / lease) to
+the serve thread, which frees their blocks; `stop()` joins the threads after their queues drained.
+
+**The host-memory rule (P125z2's lesson), and how it is guaranteed.** A buffer a queued GPU copy may still read
+or write is never freed or unregistered until that copy completed:
+
+1. **the pool cannot hand out a pending block.** `copy_pending(id)` is set the moment the park takes the block
+   (with its gate already recorded, `mm3_main.cpp:685-688`); `release(id)` returns false and gives nothing back
+   while it is set (`mm3_park.hpp:144-152`), and a block that is not released is by construction never in a hole,
+   so no other park can be leased those bytes. `tests/mm3_park_test.cpp` pins all of that with a faked copy.
+2. **the pending flag is only cleared after the copies are waited for.** `park_capture` ends with
+   `cudaEventSynchronize` on each GPU's park-done event (`mm3_model.cu:4927-4940`); only then does the worker
+   clear it (`mm3_main.cpp:620-624`), and `park_end` waits once more on the park streams for the paths that fail
+   before that. `SlotStore` frees the block in `reap()`, which only ever sees jobs that reached a terminal phase.
+3. **the arena itself outlives every copy of every park.** The pool has no path that frees or re-registers a
+   block (there is no `cudaHostRegister` on it at all: the arena stays pageable memory, exactly like the
+   `std::vector` scratch the old code D2H'd into), `close()` refuses while anything is leased, and
+   `SlotStore::finish()` (`mm3_main.cpp:585-592`) does `flush()` - every park in flight, copies included, landed -
+   before `stop()` and `close()`. Both serve loops call it while the `Model` is still alive, so its park streams
+   and events are destroyed after (`~Impl`, `mm3_model.cu:1265-1270`).
+4. **the same rule for the source side, which is memory that CAN go away:** the parked cache's rows are the live
+   streaming copy, and its index keys are elastic (`SAGUARO_MM3_ELASTIC` unmaps them, `kvh_trim` /
+   `cudaHostUnregister` + `MADV_DONTNEED` gives host runs back). Those only shrink for a sequence through
+   `ctx_fit` / `ctx_ensure` of *that* sequence - and the serve loop always waits for that cache's copy
+   (`await_cache`) before it binds, restores into, or reads a new conversation over it. No copy is ever left
+   pointing at rows that were given back under it.
+
+## Step 4 - the serve loops (`src/mm3/mm3_main.cpp`)
+
+* solo, `serve():884-907`: the cache the request drops is parked (`slots.save(m, state)`), then
+  `slots.await_cache(0)` and only then the read-back / the read. The conversation is "parking" between those: its
+  copy lands while the serve thread does the restore bookkeeping, and its **file** is written behind, during this
+  request's read and decode - which is the multi-second part that used to block.
+* `--parallel`, `admit():1613-1632`: the same for the sequence it picked (`slots.save(m, S.state, best)`,
+  `slots.await_cache(best)`). A sequence whose park is still copying that nobody needs stays untouched while its
+  file is written; a request that takes a sequence whose park is still copying waits for **that** copy only -
+  other conversations' decode steps and every park's file write run beside it. `pick_slot` and its rule (and
+  `mm3_slots_test`) are untouched.
+* a conversation **still parking** is not parked twice (`save()` checks the pending parks' tokens as it checks the
+  saved ones, `:670-674`), and a request that continues a parking conversation past the cache waits for that one
+  park by name before its read-back, because its file is exactly the read it wants (`load():745-756`).
+* `QUIT`, the engine's end (`:833`, `:1776-1784`) park what is left, and `SlotStore::finish()`
+  (`:585-592`) waits for every park of the run before the engine exits, then stops the threads and gives the
+  pool's RAM back.
+* **unchanged, on purpose:** the `.bin` bytes (the image is `state_save`'s byte order, layer by layer), the
+  `.meta` bytes (same two magics, identity, token count, tokens), the `conv-<hash>` names, the `.tmp` + rename
+  discipline, the folder trim and the `NOTE sessions:` wording. No protocol line changed and none was added: the
+  worker prints nothing - the serve thread prints the NOTE lines when it reaps (`reap():562-578`), so the
+  protocol stream is still written by one thread only. The only new line in the log is one start-up NOTE naming
+  the pool ("conversations are set aside off the serve thread, into X GB of pooled RAM"); `READY`, `INFO`, `PP`,
+  `T`, `STAT`, `DONE`, `ERR` are untouched.
+* fallbacks: `SAGUARO_MM3_PARK_MB=0`, a park bigger than the pool, all four job slots busy, or a park that would
+  not start all fall back to the inline save quoted in step 1 - byte-identical behaviour to before this change.
+
+## Tests
+
+Each module run on its own, `ctest --test-dir scratch/b-sm75 -R '^<name>$' --output-on-failure`:
+
+| module | result |
+|---|---|
+| `mm3_park_test` (new) | **Passed** (0.01 s) |
+| `mm3_slots_test` | **Passed** |
+| `mm3_lane_plan_test` | **Passed** |
+| `mm3_kv_host_growth_test` | **Passed** |
+| `mm3_sampler_test` | **Passed** (45.7 s) |
+| `mm3_lane_test` | **not runnable here**: `ILLEGAL` (SIGILL) - it is built `-mavx2 -mfma -mf16c` and this box's CPU is a Xeon E5-2660 v2 with no AVX2; none of the files it links (`mm3_cpu.cpp`, `src/kernels/cpu/exl3_cpu.cpp`) were touched |
+| `mm3_exl3_test`, `mm3_gguf_test`, `mm3_kv_test`, `mm3_kernels_test`, `mm3_link_test` | not run - GPU tests, and this box has no GPU (the plan: no GPU, no servers) |
+
+`tests/mm3_park_test.cpp` (212 lines, host-only, the copies faked) pins:
+
+* **reuse**: a block, a second after it, both released, the next park gets the *same address* - and `base()` never
+  moved, so the arena was never reallocated;
+* **cap**: a lease bigger than the arena refused, a lease bigger than what the parks in flight left refused,
+  exactly the rest accepted, then nothing more;
+* **alignment**: every block starts on a cache line (a 63-byte lease still pushes the next to +64);
+* **free runs merge**: three neighbours given back hand the whole arena to the next park;
+* **no free while a copy is pending**: `copy_pending` → `release` says no, the bytes stay held, the next park gets
+  *the other half and never the pending one*, and only after `copy_done` does the block go back;
+* **the worker**: two parks with their copies held on separate gates - `wait_copy` for the one returns while the
+  other is still held, each park's own copy happens before its own write, the files land in the order queued, a
+  job whose write fails is reported `ok=false` with its message, `reap()` is empty afterwards, waiting for an
+  already-finished park does not wait, and their blocks are releasable afterwards (pool empty again).
+
+## Build
+
+* **CUDA sm_75**, CUDA 13.1 (`/usr/local/cuda`), NEW dir `scratch/b-sm75`:
+  `cmake -S . -B scratch/b-sm75 -G Ninja -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DMAYA_BUILD_TESTS=ON` (the test default is OFF in the published
+  tree, which has no `tests/CMakeLists.txt`; it was turned on to build the tests above), then
+  `ninja maya-mm3` → `saguaro-mm3` linked, from a cleaned target: 62/62 steps, no errors -
+  `scratch/build-sm75-final.log`. `build.ninja` passes `--generate-code ...compute_75,code=sm_75` to every CUDA
+  compile (the configure says "Saguaro: maya-mm3 for 75"). The warnings in the log are the pre-existing EXL3 /
+  sparse-attention ones; `-Wall`-level output names nothing in `mm3_main.cpp`, `mm3_model.cu` or `mm3_park.hpp`.
+* **HIP syntax check: NOT run** - `tools/hip_syntax_check.py` needs ROCm's clang and this box has none
+  (`/opt/rocm/llvm/bin/clang++ not found`; no `hipcc`, `clang++` or `amdclang++` on PATH). What was checked
+  instead: `tools/check_hip_compat.py` passes ("every CUDA name and header the HIP build compiles has a mapping,
+  and no inline PTX"); the CUDA calls the change adds (`cudaStreamCreateWithFlags`,
+  `cudaEventCreateWithFlags`, `cudaEventRecord`, `cudaEventSynchronize`, `cudaStreamWaitEvent`, `cudaMemcpyAsync`,
+  `cudaStreamSynchronize`, `cudaGetDevice` / `cudaSetDevice`) are all already used in these same files, and
+  `mm3_park.hpp` is plain C++ / std with no CUDA name at all (which is why its test builds and runs without a GPU).
+
+## Open questions
+
+1. **HIP not compiled here** (no ROCm on this box, see Build). `mm3_model.cu` did change this time, so only a
+   ROCm box's `tools/hip_syntax_check.py` or a real AMD build closes that - the mapping check and the fact that
+   no new CUDA name is used are the evidence in hand.
+2. **The pool's default size.** A quarter of `INFO kv_ram_bytes`, clamped to [512 MiB, 4 GiB], holds a couple of
+   default-format parks of ~16k positions; a conversation bigger than the free pool is written inline as today.
+   The manager's card test can watch both paths by setting `SAGUARO_MM3_PARK_MB` (e.g. `=0` for the old inline
+   behaviour, small to force the fallback on a long chat). Is a quarter the right share, or should it be a share
+   of the *free* RAM (the QFN park pool trims against `park_free_mib` / PSI; MiniMax has no such governor yet)?
+3. **The arena is pageable**, so the index keys' D2H is still a synchronous copy (as the old per-call
+   `std::vector` scratch was) - correctness unchanged, one DMA not overlapped. Pinning it would be faster but is
+   exactly the RAM this engine must not pin twice (the streamed K/V is already pinned), and P125z2's rule is about
+   not pulling registration out from under a queued copy; if it is done later, it must be one
+   `cudaHostRegister` at `open()` and one unregister after `finish()`'s flush.
+4. **`--parallel`'s pick still counts a parking sequence as free.** The plan's "waits for that copy only" is what
+   is implemented (and it keeps `pick_slot`'s tested rule); the alternative - prefer an idle-and-not-parking
+   sequence, which avoids the wait but can hand a request a worse cache - is a tuning call worth a card test.
+5. **`parked=` on the VRAM lines is still the constant 0** (`mm3_model.cu`, parity item 9): the pool's held bytes
+   would be the natural thing to publish there now, but item 9 is a different audit line and was left alone.
