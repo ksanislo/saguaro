@@ -8,7 +8,7 @@ The state of this version (keep this table, the setup's `NO_ENGINE` list in `sag
 | --- | --- | --- |
 | GLM-5.3-Flash | `saguaro-glm` (`maya`) | builds and runs; its GPU self-tests pass on an RX 9070 XT (gfx1201, ROCm 7.1). The quant that fits a 16 GB card + 96 GB of RAM is Maya-XS (73 GB); the setup recommends the largest one that fits VRAM + RAM |
 | Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL / Q8_0; Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own) | `saguaro-qfn` (`engines/qfn`) | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1) with 96 GB of RAM (27-41 tok/s answers, 520-1,080 tok/s 8K-16K prompt reads); the setup offers it (`--model qwen3.8-flash-next`, `--model cyber-frost` for the fine-tune) for one RDNA GPU (the layout it was measured on: 16 GB or more with ~96 GB of RAM; smaller cards and less RAM run it too, slowly - only a PC that cannot hold the model at all is refused): the experts the card does not hold in a pinned RAM tier and the rest read from the SSD - [below](#qwen38-flash-next-on-the-saguaro-qfn-engine) |
-| DeepSeek-V4.1-Flash-1017 | `saguaro-ds4` (`maya-ds4`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with GGUF quants: ISTA-DASLab's GSQ-RCO IQ2_XS (252 GB of files) on 16 GB + 91 GB of RAM writes ~13 tok/s and reads prompts at 120-210 tok/s, pictures too ([below](#deepseek-v41-flash-on-amd)); the EXL3 quants have not run on AMD |
+| DeepSeek-V4.1-Flash-1017 | `saguaro-ds4` (`maya-ds4`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with GGUF quants: ISTA-DASLab's GSQ-RCO IQ2_XS (252 GB of files) on 16 GB + 91 GB of RAM writes ~13 tok/s and reads prompts at 118-210 tok/s, pictures too ([below](#deepseek-v41-flash-on-amd)); the EXL3 quants have not run on AMD |
 | MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with Saguaro's GGUF quants: Maya-S on 16 GB + 91 GB of RAM reads prompts at ~45 tok/s and writes ~4 tok/s, a third of its experts read from the SSD ([below](#minimax-m31-flash-on-amd)); the EXL3 quant has not run on AMD |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | compiles for HIP (gfx1201 checked); not yet run on an AMD GPU: the setup offers it (`--model hy4-flash-maya-s`), the engine's own card split at a 32K context, the vision tower's FP16 fallback picked per card (BF16 GEMMs need matrix BF16: gfx906 and RDNA 1 / 2 run them in FP16) |
 | Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card |
@@ -311,7 +311,7 @@ older AMD GPUs and AMD under Windows are refused by the setup in one line. docs/
 ## DeepSeek-V4.1-Flash on AMD
 
 `./saguaro.sh --setup --backend hip --model DeepSeek-V4.1-Flash-1017` with a GGUF quant (Linux). Its engine
-(`saguaro-ds4`) runs on one RDNA 3 / 4 GPU with the model far bigger than VRAM + RAM: the dense part and the
+(`saguaro-ds4`) runs on one RDNA 4 GPU (measured on the RX 9070 XT; gfx1100 has the compiler check only) with the model far bigger than VRAM + RAM: the dense part and the
 most-routed experts in VRAM, the next ones in the RAM store (`--ssd-cache auto`, which the setup writes on AMD: read
 past the page cache, least recently used giving way), the rest read from the SSD; the CPU lane computes the experts
 not in VRAM. Checked on an RX 9070 XT (16 GB, gfx1201, ROCm 7.1, PCIe 5) with a Ryzen 7 9800X3D, 91 GB of RAM and a
@@ -332,7 +332,7 @@ of 0.009-0.020), and the top-1 accuracy and log-likelihood on the prompts' own n
 ## MiniMax-M3.1-Flash on AMD
 
 `./saguaro.sh --setup --backend hip --model minimax-maya-s` (or `minimax-maya-xs`; Linux). Its engine (`saguaro-mm3`)
-runs Saguaro's GGUF quants on one RDNA 3 / 4 GPU: the dense part in VRAM, the most-routed experts in a pinned RAM pool,
+runs Saguaro's GGUF quants on one RDNA 4 GPU (measured on the RX 9070 XT; gfx1100 has the compiler check only): the dense part in VRAM, the most-routed experts in a pinned RAM pool,
 the rest read from the model's files on the SSD (unbuffered, `SAGUARO_MM3_DIRECT`), the CPU lane computing the experts
 that are not copied to the GPU. Checked on an RX 9070 XT (16 GB, gfx1201, ROCm 7.1, PCIe 5) with a Ryzen 7 9800X3D,
 91 GB of RAM and a PCIe 5 SSD, Maya-S (118 GB of files):
