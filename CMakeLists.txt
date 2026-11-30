@@ -1097,12 +1097,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # kernel is CUDA's only) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
   option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
-  # EXCLUDE_FROM_ALL on all five saguaro-ling targets (U84b step 3, review fix 4): src/ling as
-  # integrated does not compile against this tree's src/ds4 - it wants ds4_iq::mma_run (the
-  # gated ds4_iq.cuh's dsmm_run era), the iq_cpu_q4x_* lane (declared only in this tree's
-  # src/hy4/ds4 copy of ds4_gguf_cpu.hpp, which collides with the flat src/ds4 one via
-  # hy4_lane.hpp), and ds4_iq.cuh is missing from this target's include path. The setup,
-  # the Models page and the server wiring land either way; the engine port is tracked in
+  # EXCLUDE_FROM_ALL on all five saguaro-ling targets (U84b step 3, review fix 4): two of its thirteen
+  # objects still fail against this tree's src/ds4 (the other eleven, glmd_dec.cu and glmd_batch.cu among
+  # them, compile): ling_model.cu wants maya::ds4::gguf::iq::mv_heads (:2127, 2142, 4108, 4130), which this
+  # tree carries only in its nested src/hy4/ds4 copy of ds4_iq.cuh (:168) while the flat src/ds4 one this
+  # target's -I order picks has mv alone; and ling_parity.cpp pulls in both copies of ds4_gguf_cpu.hpp
+  # (its own include the flat one, src/hy4/hy4_lane.hpp:15 the nested one), which define the same
+  # maya::ds4::gguf entities twice. The setup, the Models page and the server wiring land either way, and
+  # the setup refuses the model until the port lands (saguaro.py LING_PORT_PENDING); the port is tracked in
   # FIX-REPORT-u84b.md. Build them by name with cmake --build . --target saguaro-ling.
   set(_ling_os OFF)
   if(NOT WIN32 OR SAGUARO_LING_WINDOWS)
