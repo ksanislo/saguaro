@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/host_gate.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -187,8 +188,15 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 /// cannot execute for 28 us.  That is what a null-stream launch costs on this driver, and `gdn_layer` makes ~19
 /// of them while a block makes ~45.  Replaying the 43-node block graph measured **1.585 ms against 2.393 ms**
 /// for the same work as direct launches - a 1.51x that is pure launch overhead.
+// P125z2 (the host K/V race): the fold of the streamed states' elastic-pool epochs. A graph captured after
+// a give-back must not be replayed once another give-back moved a host base again: the replay entries check
+// session_host_epoch() against the stamp they took at capture and answer false with a "capture again" err.
+uint64_t session_host_epoch(const SessionState& s);
+
 struct SessionGraphs {
+    uint64_t host_epoch = 0;   // P125z2: host_epoch_now(s) at capture; replay refuses when it moved
     cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
+    uint64_t host_epoch = 0;            ///< P125z2: session_host_epoch() at capture time
     int64_t n = 0;
     /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
     ///
@@ -450,6 +458,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // Same kernels, same order per layer as `session_loop`, so the token is bitwise the same.  No VRAM expert tier
 // yet (the hit decision is a host step between ring and post); the caller falls back to `session_loop` then.
 struct TokenGraph {
+    uint64_t host_epoch = 0;   // P125z2: host_epoch_now(s) at capture; replay refuses when it moved
+    uint64_t host_epoch = 0;            ///< P125z2: session_host_epoch() at capture time
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;

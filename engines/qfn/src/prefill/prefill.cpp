@@ -2172,11 +2172,17 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
+        // P125z2: the drafter's prompt rows [c0, c0+nb) write the elastic host copy too: same gate, same
+        // bound - suppressed (with a ring event) when the registration does not cover them.
+        const bool dhost_covers = qsa_host_write_covers(st, c0 + nb + s.page_size);
+        strata::core::HostGateGuard dhost_gate(st.host_gate);
         if (st.kv_q4) {
-            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
+            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs,
+                                          dhost_covers ? &st.host : nullptr);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                      dhost_covers ? &st.host : nullptr);
         }
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -3946,7 +3952,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         constexpr bool kv_host_dma = false;
 #endif
                         const bool host_by_dma = staged && kv_host_dma;
-                        const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                        // P125z2 Part 2: the append writes host rows [p0, p0+T): suppressed if the elastic
+                        // registration does not cover them (ring event), and enqueued under the pool gate.
+                        const bool host_covers = qsa_host_write_covers(st, p0 + T + s.page_size);
+                        const strata::kernels::KvHostPools* host_w =
+                            (host_by_dma || !host_covers) ? nullptr : &st.host;
+                        strata::core::HostGateGuard host_gate(st.host_gate);
                         if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(Vc, T * 2, m.cs);
@@ -3954,7 +3965,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                hv = strata::kernels::kv_hybrid_v_half(st.host),
                                                                sk = strata::kernels::kv_hybrid_k_half(*stg),
                                                                sv = strata::kernels::kv_hybrid_v_half(*stg);
-                            const bool mirror = st.host.present();
+                            const bool mirror = st.host.present() && host_covers;   // P125z2: covered only
                             kv_append(Kc, Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                                       st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, mirror ? &hk : nullptr,
                                       staged ? &sk : nullptr);

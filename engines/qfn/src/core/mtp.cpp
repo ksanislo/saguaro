@@ -1330,6 +1330,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
+    host_epoch_stamp();   // P125z2: the body below bakes st_.host as it records
     using namespace strata::kernels;
     if (strata::core::begin_capture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
@@ -1341,6 +1342,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
+    host_epoch_stamp();   // P125z2: the body below bakes st_.host as it records
     if (strata::core::begin_capture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
@@ -1349,6 +1351,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
+    host_epoch_stamp();   // P125z2: the body below bakes st_.host as it records
     std::optional<strata::kernels::MropeScope> no_table;   // a slot's rounds: positions staged resolved
     if (rope_slot_ >= 0 && strata::kernels::slot_rope_enabled()) no_table.emplace(nullptr);
     using namespace strata::kernels;
@@ -1401,6 +1404,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
+    host_epoch_stamp();   // P125z2: the body below bakes st_.host as it records
     std::optional<strata::kernels::MropeScope> no_table;   // a slot's rounds: positions staged resolved
     if (rope_slot_ >= 0 && strata::kernels::slot_rope_enabled()) no_table.emplace(nullptr);
     using namespace strata::kernels;
@@ -1644,8 +1648,42 @@ struct DraftTiming {
 DraftTiming g_dt;
 }  // namespace
 
+// P125z2 Part 2: the round writes host rows up to `end_cell`; grow the registration under them first (the
+// shared give takes the pool gate exclusive) and refuse the round if the copy still cannot cover them.
+bool MtpDrafter::host_backed_grow(int64_t end_cell, std::string& err) {
+    if (st_.host_gate == nullptr) return true;   // pinned whole: always covered
+    if (st_.host_gate->backed.load(std::memory_order_relaxed) >= end_cell) return true;
+    qsa_host_grow(st_, end_cell);
+    if (st_.host_gate->backed.load(std::memory_order_relaxed) < end_cell) {
+        err = "mtp: the drafter host copy cannot cover the round's cells";
+        return false;
+    }
+    return true;
+}
+
+// P125z2: a pool bump invalidated the captured graphs' host bases: free them; the next capture (and the
+// stamp it takes) rebuilds them at the current bases.
+void MtpDrafter::drop_host_graphs() {
+    const OnDevice on_device(device_);
+    (void) cudaStreamSynchronize(cs_);
+    (void) cudaGetLastError();
+    for (int t = 0; t < 9; ++t) {
+        if (prefill_exec_[t] != nullptr) cudaGraphExecDestroy(prefill_exec_[t]);
+        if (prefill_dev_exec_[t] != nullptr) cudaGraphExecDestroy(prefill_dev_exec_[t]);
+        if (round_exec_[t] != nullptr) cudaGraphExecDestroy(round_exec_[t]);
+        if (round_exec_c_[t] != nullptr) cudaGraphExecDestroy(round_exec_c_[t]);
+        if (step_exec_[t] != nullptr) cudaGraphExecDestroy(step_exec_[t]);
+        if (step_exec_c_[t] != nullptr) cudaGraphExecDestroy(step_exec_c_[t]);
+        prefill_exec_[t] = prefill_dev_exec_[t] = round_exec_[t] = nullptr;
+        round_exec_c_[t] = step_exec_[t] = step_exec_c_[t] = nullptr;
+    }
+    host_epoch_stamp();
+}
+
 bool MtpDrafter::stage_round(int& T, const int32_t* tokens, int64_t p, int a, bool cp, int& max_steps,
                              std::string& err) {
+    if (host_graphs_stale()) drop_host_graphs();   // P125z2: re-capture at the current host bases
+    if (!host_backed_grow(p + a + max_t_ + 2, err)) return false;   // P125z2: rows the round + drafts write
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
@@ -1701,6 +1739,7 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
     async_t0_ = Clock::now();
     if (!stage_round(T, tokens, p, a, cp, max_steps, err)) return false;
     if (max_steps > 0) {
+        strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: the host rows enqueue under the pool gate
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -1710,8 +1749,8 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-        (void) cudaStreamQuery(cs_);
     }
+    if (max_steps > 0) (void) cudaStreamQuery(cs_);
     async_steps_ = max_steps;
     async_live_ = true;
     return true;
@@ -1774,6 +1813,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     int n = 0;
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
+        strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -1784,6 +1824,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 return false;
             }
         }
+    }
+    if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
@@ -1814,9 +1856,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        {
+            strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
+            if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
         }
         if (dt) g_dt.launch_ms += hms(tl);
         if (dt) cudaEventRecord(g_dt.ea[0], cs_);
@@ -1842,9 +1887,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            if (host_graphs_stale()) break;   // P125z2: the host copies moved mid-round: stop with what we have
+            {
+                strata::core::HostGateGuard hg(st_.host_gate);
+                if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+                    err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
             if (dt) g_dt.launch_ms += hms(tl);
             if (dt) cudaEventRecord(g_dt.ea[j], cs_);
@@ -1960,11 +2009,15 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
-    if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
-    for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
-        if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+    bool ok;
+    {
+        strata::core::HostGateGuard hg(st_.host_gate);   // P125z2: host rows enqueue under the pool gate
+        ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
+        if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
+        for (int j = 1; ok && j < n_out; ++j) {
+            ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
+            if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        }
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());

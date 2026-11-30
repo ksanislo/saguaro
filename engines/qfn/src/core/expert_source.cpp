@@ -2,6 +2,14 @@
 #include "strata/platform/mac_memory.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/host_gate.hpp"
+#include "strata/core/host_ring.hpp"
+
+namespace {   // P125z2: the complement registered prefix as gate + ring event (host_gate.hpp)
+void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const char* what) {
+    strata::core::host_ring::record(op, dev, -1, 0, base, size, 0, what);
+}
+}  // namespace
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -3631,7 +3639,15 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
             complement_registered_ = false;
             complement_partial_ = false;
             complement_pin_limit_ = 0;
-            if (cudaHostUnregister(complement_arena_) == cudaSuccess) {
+            // P125z2: the arena is a GPU-mapped host range like the elastic copies: take the gate exclusive
+            // before cudaHostUnregister (kernels launch under the reader gate) and ring the event.
+            strata::core::host_gate_lock(complement_gate_);
+            const uint64_t unreg_bytes = complement_bytes_;
+            const cudaError_t ureg = cudaHostUnregister(complement_arena_);
+            strata::core::host_gate_unlock(complement_gate_, /*bump=*/true);
+            if (ureg == cudaSuccess) {
+                host_ring_record_arena(strata::core::host_ring::kUnpin, -1,
+                                       (uint64_t) (uintptr_t) complement_arena_, unreg_bytes, "kv expert arena");
                 unpinned = true;
                 give(0);
             } else {
@@ -3698,11 +3714,17 @@ bool FileExpertSource::re_register_prefix(uint64_t want) {
         if (complement_offsets_[i] < w && complement_offsets_[i] + b > w) { w = complement_offsets_[i]; break; }
     }
     if (w == 0) return false;
-    if (cudaHostRegister(complement_arena_, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) !=
-        cudaSuccess) {
+    // P125z2: the registration crosses the gate exclusive (Part 1) and rings the range (Part 3).
+    strata::core::host_gate_lock(complement_gate_);
+    const cudaError_t hreg =
+        cudaHostRegister(complement_arena_, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    strata::core::host_gate_unlock(complement_gate_, /*bump=*/true);
+    if (hreg != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
+    host_ring_record_arena(strata::core::host_ring::kPin, -1,
+                           (uint64_t) (uintptr_t) complement_arena_, w, "kv expert arena");
     void* alias = nullptr;
     if (cudaHostGetDevicePointer(&alias, complement_arena_, 0) != cudaSuccess || alias == nullptr) {
         (void) cudaGetLastError();

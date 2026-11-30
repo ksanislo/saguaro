@@ -33,6 +33,8 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/device_error.hpp"
+#include "strata/core/host_ring.hpp"
+#include "strata/core/session.hpp"
 #include "strata/core/devnotes.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -2831,6 +2833,10 @@ static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 // not a guarantee: backtrace() and snprintf are not formally async-signal-safe (only backtrace_symbols_fd is),
 // there is no sigaltstack so a stack-overflow SIGSEGV prints nothing, and a handler that faults on an already
 // corrupted stack dies by the kernel's hand - a missing or 3-frame trace means the stack itself was the damage.
+static void saguaro_ring_trace(int) {
+    strata::core::host_ring::dump(stderr, 128);   // write(2) only; the engine keeps running
+}
+
 static void saguaro_fatal_trace(int sig) {
     void* f[64];
     const int n = backtrace(f, 64);
@@ -2850,6 +2856,10 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(__linux__)
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
+    // P125z2: SIGUSR1 dumps the host-range ring (last 128 events: reserves, pins, unpins, bound failures) to
+    // stderr. Serving with no fault never prints it; this is the on-the-spot match of a dmesg fault address
+    // to the elastic range whose unpin sits between a pin and the fault.
+    std::signal(SIGUSR1, saguaro_ring_trace);
 #endif
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
@@ -8085,6 +8095,16 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // P125z2: re-capture if the elastic host copies moved while the graphs were not running (the captured
+    // graphs bake the host bases; a give-back's epoch bump says they are stale - refuse to replay them).
+    auto graphs_stale = [&ss, &gr, &wt, &g, &d_parts, &o, multi_gpu, &split_at]() {
+        if (!gr.captured || gr.host_epoch == 0) return false;
+        if (strata::core::session_host_epoch(ss) == gr.host_epoch) return false;
+        strata::core::session_graphs_free(gr);
+        std::string e2;
+        return !strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                              multi_gpu ? split_at[0] : -1);
+    };
 
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
     //
@@ -25530,6 +25550,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return 1;
             }
         } else {
+            if (graphs_stale()) return 1;   // P125z2
             strata::core::doorbell_reset(db);
             if (tgraph.captured) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,

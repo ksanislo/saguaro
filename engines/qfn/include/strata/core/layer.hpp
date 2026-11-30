@@ -34,7 +34,7 @@
 
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
-
+#include "strata/core/host_gate.hpp"   // P125z2: the elastic host copies' enqueue gate, epoch and backed bound
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -252,6 +252,10 @@ struct QsaState {
     /// SAGUARO_KV_HOST_ELASTIC: an elastic slot state's KV-streaming host copy has addresses for the whole context and
     /// RAM pinned only as far as qsa_host_grow has reached - its index in layer.cpp's registry; -1: pinned whole.
     int32_t host_elastic = -1;
+    /// P125z2 (the host K/V race): the pool's gate - the enqueue gate the writers cross, the epoch a captured graph
+    /// compares before replay, and the backed bound a row-writing launch checks (host_gate.hpp). Set with
+    /// `host_elastic`; null when there is no elastic pool (the copy is pinned whole): every gate op is a no-op.
+    strata::core::HostGate* host_gate = nullptr;
     /// P124e (round 4, manager card test): this streamed state's context-scaled device arrays (page table, pooled
     /// indexer keys) live in a FOLLOW pool (qsa_set_vram_elastic): addresses for the whole context, VRAM for the
     /// start step, grown with the conversation by qsa_follow_grow - its index in layer.cpp's pool registry; -1: carved.
@@ -445,6 +449,45 @@ float qsa_rope_yarn_spare_scale();
 /// device is synchronized first.  Returns the bytes given back.
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells);
 uint64_t qsa_host_backed_bytes(const QsaState& st);
+// ---- P125z2: the elastic host copies' enqueue gate, epoch and backed bound (host_gate.hpp) ----
+/// Enter the state's pool gate for an ENQUEUE that may queue work reading or writing its elastic host copy
+/// (a K/V append, a streaming resolve read, a graph replay whose nodes baked the host bases).  Uncontended:
+/// one load and one CAS; a pinned-whole copy (no gate) is one null test.  Returns the pool's epoch as of the
+/// entry (0: no elastic pool) for a replay's stale-graph check.  HOLD IT FOR THE LAUNCHES ONLY - never across
+/// a synchronize or a blocking call: qsa_host_grow/qsa_host_trim wait on this gate while they hold the device
+/// quiet.
+inline uint64_t qsa_host_gate_enter(const QsaState& st) {
+    if (st.host_gate == nullptr) return 0;
+    strata::core::host_gate_enter(*st.host_gate);
+    return strata::core::host_gate_epoch(*st.host_gate);
+}
+inline void qsa_host_gate_leave(const QsaState& st) {
+    if (st.host_gate != nullptr) strata::core::host_gate_leave(*st.host_gate);
+}
+inline uint64_t qsa_host_gate_epoch(const QsaState& st) {
+    return st.host_gate == nullptr ? 0 : strata::core::host_gate_epoch(*st.host_gate);
+}
+/// Part 2's bound, one relaxed load: would a host write up to (exclusive) `end_cell` land inside what every
+/// array's registration covers now?  FALSE: the write must be SUPPRESSED (launch with no host pools) - the
+/// event is recorded in the ring (host_ring.hpp) instead of faulting the context past the registration's end.
+bool qsa_host_write_covers(const QsaState& st, int64_t end_cell);
+/// The cells covered now (a relaxed load; INT64_MAX: no elastic pool - the copy is pinned whole).
+inline int64_t qsa_host_backed_now_cells(const QsaState& st) {
+    return st.host_gate == nullptr
+               ? INT64_MAX
+               : st.host_gate->backed.load(std::memory_order_relaxed);
+}
+/// A fold of these states' pool epochs: a site that captures graphs bakes the states' host bases in records it,
+/// and compares before a replay - a bump means a base was unregistered or moved, and the graphs are captured
+/// again rather than replayed onto a dead mapping (host_graph_stale / host_epoch_ensure).
+inline uint64_t qsa_host_epoch_fold(const QsaState* const* states, int n) {
+    uint64_t f = 1;
+    for (int i = 0; i < n; ++i)
+        if (states[i] != nullptr && states[i]->host_gate != nullptr)
+            f = f * 1099511628211ull ^
+                (states[i]->host_gate->epoch.load(std::memory_order_acquire) + 0x9e3779b97f4a7c15ull);
+    return f;
+}
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

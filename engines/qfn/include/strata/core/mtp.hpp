@@ -195,6 +195,15 @@ private:
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
+    // ---- P125z2 (the host K/V race): the drafter graphs bake the elastic host-copy bases of st_ ----
+    // qsa_host_trim moves one and bumps its epoch: the graphs then re-capture (drop_host_graphs) rather
+    // than replay onto a dead mapping, and a round grows the registration under its window first
+    // (host_backed_grow). Launches cross the pool's reader gate for the enqueue (host_gate.hpp).
+    uint64_t host_epoch_ = 0;
+    void host_epoch_stamp() { host_epoch_ = qsa_host_gate_epoch(st_); }
+    bool host_graphs_stale() const { return host_epoch_ != 0 && qsa_host_gate_epoch(st_) != host_epoch_; }
+    bool host_backed_grow(int64_t end_cell, std::string& err);
+    void drop_host_graphs();
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);

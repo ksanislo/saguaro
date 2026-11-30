@@ -437,6 +437,15 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     }
 }
 
+// P125z2: the fold over the session's streamed states' elastic-pool epochs (0: no elastic copy).
+uint64_t session_host_epoch(const SessionState& s) {
+    const QsaState* sts[256];
+    int n = 0;
+    if (s.qsa_states != nullptr)
+        for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.qsa_alloc && n < 256; ++i) sts[n++] = &s.qsa_states[i];
+    return qsa_host_epoch_fold(sts, n);
+}
+
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
     if (gr.captured) return true;
@@ -520,12 +529,17 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         if (qsa) ++qsa_index;
     }
     gr.captured = true;
+    gr.host_epoch = session_host_epoch(s);   // P125z2: stamp the bases the graphs just baked
     gr.parts_dev = const_cast<float*>(parts);   // the address the graphs baked in; the loop copies here
     return true;
 }
 
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
+    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+        err = "session_replay: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
@@ -541,6 +555,10 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
 
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
+    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+        err = "session_replay_full: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
         err = "session_replay_full: not captured with post graphs";
         return false;
@@ -614,6 +632,10 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
 bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                            SessionGraphs& gr, void* stream, double& ms_mixer, double& ms_ffn, double& ms_post,
                            std::string& err) {
+    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+        err = "session_replay_stages: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     std::vector<double> per;
     if (!session_replay_stages_per_layer(g, pos, pos_base, s, gr, stream, per, ms_ffn, ms_post, err)) return false;
     ms_mixer = 0;
@@ -623,6 +645,10 @@ bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base
 
 bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                 SessionGraphs& gr, void* stream, int k, double& ms, std::string& err) {
+    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+        err = "session_replay_stage_sweep: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_sweep: not captured with the split";
         return false;
@@ -664,6 +690,10 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
 bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                    SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
                                    std::vector<double>& mixer_per_layer, std::string& err) {
+    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+        err = "session_replay_stage_prefixes: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
         return false;
@@ -731,6 +761,10 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
     t[4] = t5 - t4;
     stage_ms.assign(t, t + 5);
     return true;
+}
+
+bool graphs_stale(const SessionState& s, const SessionGraphs& gr) {   // P125z2: the captured graphs' host bases are gone
+    return gr.host_epoch != 0 && host_epoch_now(s) != gr.host_epoch;
 }
 
 void session_graphs_free(SessionGraphs& gr) {
@@ -827,6 +861,10 @@ void SessionLoopScratch::free() {
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
+    if (gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch) {
+        err = "session_loop: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
@@ -1153,6 +1191,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     tg.captured = true;
+    tg.host_epoch = session_host_epoch(s);   // P125z2
     tg.n_layers = g.n_layers;
     tg.y_src = y_miss_host;
     tg.parts_bytes = parts_bytes;
@@ -1161,6 +1200,10 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
+    if (tg.host_epoch != 0 && session_host_epoch(s) != tg.host_epoch) {
+        err = "session_run_token: the host copies were re-registered since capture";   // P125z2
+        return false;
+    }
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;

@@ -673,6 +673,32 @@ private:
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
     cudaGraphExec_t commit_exec_[2] = {};   // [level]
 
+    // ---- P125z2 (the host K/V race): the elastic pools' epoch the captured graphs are stamped at ----
+    // Every window/commit/batch graph bakes the streamed states' host-copy bases; when qsa_host_grow /
+    // qsa_host_trim moves one, the pool bumps its epoch and these entries fail host_epoch_stale(): the
+    // graphs are freed and captured again at the current bases rather than replayed onto a dead mapping
+    // (host_gate.hpp). Launches that can write host rows cross the pools' reader gates for the enqueue.
+    uint64_t host_epoch_ = 0;
+    uint64_t host_epoch_now() const;      ///< the fold over this Verifier's solo and slot states' pool epochs
+    void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
+    bool host_epoch_stale() const { return host_epoch_ != 0 && host_epoch_ != host_epoch_now(); }
+    void drop_host_graphs();              ///< sync the stream, free every captured graph, re-stamp
+    struct HostGateSet {
+        const QsaState* sts[256];
+        int n = 0;
+        void add(const QsaState* st) { if (st != nullptr && st->host_gate != nullptr && n < 256) sts[n++] = st; }
+        void enter() const { for (int i = 0; i < n; ++i) strata::core::host_gate_enter(*sts[i]->host_gate); }
+        void leave() const { for (int i = 0; i < n; ++i) strata::core::host_gate_leave(*sts[i]->host_gate); }
+    };
+    HostGateSet host_gates_solo() const;
+    HostGateSet host_gates_rows(const int* rows, int S) const;
+
+    /// Part 2: the backed extent of every state one window writes must cover the window's rows; grow first
+    /// (qsa_host_grow re-checks its own target cheaply), and false means a copy still is not covered - the
+    /// event is in the ring and the window is refused rather than faulting the context past the registration.
+    bool host_grow_solo(int64_t end_cell, std::string& err);
+    bool host_grow_rows(const int* rows, int S, const int64_t* pos, std::string& err);
+
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount

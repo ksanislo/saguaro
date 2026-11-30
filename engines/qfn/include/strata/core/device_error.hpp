@@ -16,6 +16,8 @@
 
 #include <cuda_runtime.h>
 
+#include <strata/core/host_ring.hpp>
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -60,6 +62,11 @@ inline bool device_fatal_if_sticky(const char* call) {
     std::fprintf(stderr, "saguaro serve: FATAL sticky device error at %s: %s (%s, code %d)\n", what,
                  cudaGetErrorString(e), cudaGetErrorName(e), (int) e);
     std::fflush(stderr);
+    // P125z2: the host-range ring, printed ONLY here (and on SIGUSR1). The last 64 pins/unpins/re-registrations
+    // and bound failures, so dmesg's fault address can be matched to the range whose unpin sat between a pin
+    // and this line. Serving with no fault never reaches this and prints nothing new.
+    std::fprintf(stderr, "saguaro serve: the last %d host-range events (ring):\n", 64);
+    strata::core::host_ring::dump(stderr, 64);
     std::_Exit(1);   // never unwind onto a dead context (P124s' rule for a stuck GPU): the process ends now
 }
 
