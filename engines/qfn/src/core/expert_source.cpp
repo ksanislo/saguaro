@@ -3639,8 +3639,16 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
             complement_registered_ = false;
             complement_partial_ = false;
             complement_pin_limit_ = 0;
-            // P125z2: the arena is a GPU-mapped host range like the elastic copies: take the gate exclusive
-            // before cudaHostUnregister (kernels launch under the reader gate) and ring the event.
+            // P125z2: the arena is a GPU-mapped host range like the elastic copies, so the give-way rings the
+            // event and takes complement_gate_ exclusive here and at re_register_prefix().  Read this honestly
+            // (P125z2 review #5): NO launch site enters complement_gate_ as a reader, so the exclusive hold does
+            // NOT fence expert kernels against this unregister the way the K/V gate fences the elastic copies -
+            // and no device sync is taken under the hold either. What actually protects the alias is the comment
+            // above: the caller synced the cards, nulls complement_device_/pinned_ BEFORE the unregister, and
+            // nothing new launches while the serve thread is parked (park_tick's idle gate). complement_gate_
+            // here is (redundant-but-cheap) mutual exclusion of the two give-back writers, which complement_mu_
+            // already serialises; wiring the expert-complement launches under a reader gate + a sync stays OPEN
+            // (report writer table). Do not read "(kernels launch under the reader gate)" as an invariant.
             strata::core::host_gate_lock(complement_gate_);
             const uint64_t unreg_bytes = complement_bytes_;
             const cudaError_t ureg = cudaHostUnregister(complement_arena_);
@@ -3714,7 +3722,10 @@ bool FileExpertSource::re_register_prefix(uint64_t want) {
         if (complement_offsets_[i] < w && complement_offsets_[i] + b > w) { w = complement_offsets_[i]; break; }
     }
     if (w == 0) return false;
-    // P125z2: the registration crosses the gate exclusive (Part 1) and rings the range (Part 3).
+    // P125z2: the registration rings the range (Part 3) and takes complement_gate_ exclusive to sit against the
+    // give-way's unregister above.  As noted there: no launch enters complement_gate_ as a reader, so this is the
+    // two writers' mutual exclusion (complement_mu_ already holds both), NOT a fence on the expert kernels - the
+    // idle-gate invariant covers those.  The launch-side gating of the complement (report candidate #5) stays open.
     strata::core::host_gate_lock(complement_gate_);
     const cudaError_t hreg =
         cudaHostRegister(complement_arena_, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable);
