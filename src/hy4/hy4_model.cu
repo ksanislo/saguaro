@@ -4438,7 +4438,7 @@ struct Model::Impl {
             hipGetLastError();
             return false;
         }
-        if (hipMemMap((hipDeviceptr_t) r.base + off, (size_t) bytes, 0, h, 0) != hipSuccess) {
+        if (hipMemMap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, 0, h, 0) != hipSuccess) {
             hipGetLastError();
             if (hipMemRelease(h) != hipSuccess) hipGetLastError();
             return false;
@@ -4448,9 +4448,9 @@ struct Model::Impl {
         a.location.type = hipMemLocationTypeDevice;
         a.location.id = r.dev;
         a.flags = hipMemAccessFlagsProtReadWrite;
-        if (hipMemSetAccess((hipDeviceptr_t) r.base + off, (size_t) bytes, &a, 1) != hipSuccess) {
+        if (hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1) != hipSuccess) {
             hipGetLastError();
-            if (hipMemUnmap((hipDeviceptr_t) r.base + off, (size_t) bytes) != hipSuccess) hipGetLastError();
+            if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
             return false;
         }
         // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel can read it (the grow
@@ -4459,7 +4459,7 @@ struct Model::Impl {
         if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
         if (cudaMemset((char*) r.base + off, 0, (size_t) bytes) != cudaSuccess) {
             cudaGetLastError();
-            if (hipMemUnmap((hipDeviceptr_t) r.base + off, (size_t) bytes) != hipSuccess) hipGetLastError();
+            if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
             return false;
         }
         r.spans.push_back({off, bytes});
@@ -4575,7 +4575,7 @@ struct Model::Impl {
             if (!rec || rec->base == nullptr) continue;
             cudaSetDevice(rec->dev);
             for (const auto& s : rec->spans)
-                if (hipMemUnmap((hipDeviceptr_t) rec->base + s.first, (size_t) s.second) != hipSuccess) {
+                if (hipMemUnmap((hipDeviceptr_t) ((char*) rec->base + s.first), (size_t) s.second) != hipSuccess) {
                     std::fprintf(stderr, "saguaro hy4: HIP%d unmap refused at %llu MiB of a cache (the VRAM of that "
                                  "span stays with the driver)\n", rec->dev, (unsigned long long) (s.first >> 20));
                     hipGetLastError();
