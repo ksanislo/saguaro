@@ -168,8 +168,13 @@ def main(argv):
         except Exception as e:
             print("unreadable state: %s" % e)
         return 0
+    if "--max-clocks" in args:
+        st = sample(args[args.index("--max-clocks") + 1] if args.index("--max-clocks") + 1 < len(args) else "0")
+        msm, mmem = max_clocks(st)
+        print("%s %s" % (msm or "?", mmem or "?"))
+        return 0
     if "--gpu" not in args or args.index("--gpu") + 1 >= len(args):
-        print("usage: p40_gpu_state.py --gpu <n>  |  --show '<json>'", file=sys.stderr)
+        print("usage: p40_gpu_state.py --gpu <n>  |  --show '<json>'  |  --max-clocks <n>", file=sys.stderr)
         return 2
     print(json.dumps(sample(args[args.index("--gpu") + 1]), sort_keys=True))
     return 0

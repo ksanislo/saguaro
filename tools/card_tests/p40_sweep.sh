@@ -72,6 +72,9 @@ IDLE_OK=${IDLE_OK:-0}
 ALLOW_OTHER_GPU=${ALLOW_OTHER_GPU:-0}
 FRESH=${FRESH:-0}
 TABLE=${TABLE:-0}                     # 1: leave SAGUARO_SM61_DEFAULTS alone (drop-one against a filled sm_61 table)
+WARM=${WARM:-0}                       # 1 / --warm: a throwaway load+decode before the sweep and before every pair
+LOCK_CLOCKS=${LOCK_CLOCKS:-0}         # 1 / --lock-clocks: hold the card's clocks for the run (needs root; opt-in,
+                                      # it changes the card for every process on the box, so never the default)
 CONTEXTS=${CONTEXTS:-"0 8192 30720"}  # the 0 entry is a short prompt: its decode is the cold-cache figure
 READ_CTX=${READ_CTX:-8192}            # the context whose read tok/s goes into the table
 DECODE=${DECODE:-128}                 # tokens answered per measured request
@@ -88,6 +91,8 @@ while [ $# -gt 0 ]; do
         --only) ONLY=${2:?--only wants NAME[=value](,NAME[=value]...)}; shift 2 ;;
         --pairs) PAIRS=${2:?--pairs wants a number}; shift 2 ;;
         --dry-run) DRY=1; shift ;;
+        --warm) WARM=1; shift ;;
+        --lock-clocks) LOCK_CLOCKS=1; shift ;;
         --report-only) REPORT_ONLY=1; shift ;;
         --check-only) CHECK_ONLY=1; shift ;;
         *) echo "unknown argument: $1 (see the header)"; exit 1 ;;
@@ -403,10 +408,12 @@ if dropped or splits or not any((r.get("gpu_state") or {}) for r in runs):
     print("          card's first launches land outside the measured runs")
     print("  lock the clocks for the run, opt-in (--lock-clocks) and never by default, because it changes the card for")
     print("  every process on the box and needs root:")
-    print("     sudo nvidia-smi -lgc %s,%s -i %s%s"
-          % (msm, msm, idx, "" if mmem in ("?", None) else "   and where the driver allows memory clocks: sudo nvidia-smi -lmc %s,%s -i %s" % (mmem, mmem, idx)))
-    print("     sudo nvidia-smi -rgc -i %s   and -rmc when it is done (the sweep resets them itself if it locked them)"
-          % idx)
+    print("     sudo nvidia-smi -lgc %s,%s -i %s   (the SM clock, the card's own maximum)" % (msm, msm, idx))
+    if mmem not in ("?", None):
+        print("     sudo nvidia-smi -lmc %s,%s -i %s   (the memory clock, where this driver allows it)"
+              % (mmem, mmem, idx))
+    print("     sudo nvidia-smi -rgc -i %s   and -rmc when it is over - the sweep gives them back itself if it locked"
+          " them" % idx)
 PY
 }
 
@@ -481,12 +488,22 @@ fi
 
 MAXCTX=$(printf '%s\n' $CONTEXTS | sort -n | tail -1)   # the biggest read dominates the estimate (CONTEXTS= changes it)
 RUN_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 3 * DECODE / 15 + 3 * ID_TOKENS / 15 + 30 ))   # the load, the reads at ~200 tok/s, the answers at ~15 tok/s
+WARM_SECONDS=$(( 300 + DECODE / 15 + 20 ))    # a throwaway run is the load and one short answer: nothing measured
 TOTAL=$(( ( ${#SW[@]} + 1 ) * 2 * PAIRS ))
+WARMS=$(( 1 + ( ${#SW[@]} + 1 ) * PAIRS ))    # --warm: one before the sweep and one before every pair
+EXTRA=0
+[ "$WARM" = 1 ] && EXTRA=$WARMS
 say "the plan"
 printf 'switches: %d + NOISE   pairs: %s   runs: %s   contexts: %s   decode: %s tok   port: %s   out: %s\n' \
     "${#SW[@]}" "$PAIRS" "$TOTAL" "$CONTEXTS" "$DECODE" "$PORT" "$OUT"
+printf 'card state: each run records the card (sm/mem clocks, max clocks, pstate, power draw and limit, temperature,\n'
+printf '  throttle reasons) before, during and after itself, and a delta is taken only over pairs whose two runs share\n'
+printf '  a clock state.  Nothing about the card is touched unless --lock-clocks is given.\n'
+printf 'warm-ups: %s throwaway load+decode runs (--warm: %s)   clock lock: %s\n' \
+    "$([ "$WARM" = 1 ] && printf '%d' "$WARMS" || printf 'none')" "$([ "$WARM" = 1 ] && echo on || echo off)" \
+    "$([ "$LOCK_CLOCKS" = 1 ] && echo "sudo nvidia-smi -lgc for the run (opt-in)" || echo off)"
 printf 'rough wall time: %.1f h (a run is the model load plus its reads; --only / PAIRS= / CONTEXTS= scope it)\n' \
-    "$(awk -v n="$TOTAL" -v s="$RUN_SECONDS" 'BEGIN { printf "%.1f", n * s / 3600 }')"
+    "$(awk -v n="$TOTAL" -v s="$RUN_SECONDS" -v w="$EXTRA" -v ws="$WARM_SECONDS" 'BEGIN { printf "%.1f", (n*s + w*ws) / 3600 }')"
 for s in "${SW[@]}"; do printf '  %s\n' "$s"; done
 [ "$DRY" = 1 ] && exit 0          # the plan alone: no card, no llama-swap, nothing started
 
@@ -537,7 +554,66 @@ cleanup() {   # the port is ours again: this run's server and whatever still hol
     for p in $(port_pids); do kill "$p" 2>/dev/null; done
     true
 }
-trap cleanup EXIT
+
+# ---- the clock lock: opt-in (--lock-clocks), never the default, because this card runs production ------------------
+LOCK_DONE=""      # what was taken on the card: "lgc", "rmc", both - empty means there is nothing to give back
+
+max_clock_line() {   # the card's own maximum clocks as "sm mem" ("?" when nvidia-smi will not say), so the lock
+                     # command and the printed hint use this card's numbers and never an invented one
+    "$PYTHON" "$GPU_STATE_PY" --max-clocks "$GPU_INDEX" 2>/dev/null || printf '? ?'
+}
+
+lock_clocks() {   # hold the card at its maximum clocks for the sweep, so every run measures one clock state - the
+                  # only way to be SURE the card does not move under the measurement (the table can otherwise only
+                  # drop the pairs that visibly changed state).  Needs root, changes the card for every process on
+                  # the box, so it is opt-in; the driver refusing it is printed and the sweep carries on, with its
+                  # pairs judged on the state each run actually recorded
+    local maxs msm mmem out rc
+    maxs=$(max_clock_line); msm=${maxs%% *} ; mmem=${maxs##* }
+    if [ "$msm" = "?" ]; then
+        echo "NOTE: --lock-clocks was asked for but this nvidia-smi gave no maximum clocks; by hand:"
+        echo "  sudo nvidia-smi -lgc <max>,<max> -i $GPU_INDEX      sudo nvidia-smi -rgc -i $GPU_INDEX (afterwards)"
+        return 0
+    fi
+    echo "-- --lock-clocks: holding card $GPU_INDEX ($GPU_NAME) at $msm MHz for the sweep (root, and it affects every"
+    echo "   process on this box - production was already checked; the clocks are given back when the sweep ends)"
+    out=$(sudo nvidia-smi -lgc "$msm,$msm" -i "$GPU_INDEX" 2>&1); rc=$?
+    [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
+    if [ "$rc" = 0 ]; then
+        LOCK_DONE="lgc"
+    else
+        echo "   the driver refused the SM clock lock (rc=$rc): the sweep runs unlocked and its table marks the pairs"
+        echo "   it cannot vouch for.  By hand: sudo nvidia-smi -lgc $msm,$msm -i $GPU_INDEX"
+    fi
+    if [ "$mmem" != "?" ]; then
+        out=$(sudo nvidia-smi -lmc "$mmem,$mmem" -i "$GPU_INDEX" 2>&1); rc=$?
+        [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
+        if [ "$rc" = 0 ]; then
+            LOCK_DONE="$LOCK_DONE rmc"
+        else
+            echo "   the memory clock was not locked (rc=$rc - many Tesla boards refuse -lmc); the recorded clocks say"
+            echo "   which state each run really measured"
+        fi
+    fi
+}
+
+unlock_clocks() {   # give back whatever --lock-clocks took: this box serves production, the sweep does not keep the card
+    [ -n "$LOCK_DONE" ] || return 0
+    echo "-- giving card $GPU_INDEX back its default clocks (--lock-clocks took: $LOCK_DONE)"
+    case " $LOCK_DONE " in
+        *" lgc "*) sudo nvidia-smi -rgc -i "$GPU_INDEX" 2>&1 | sed 's/^/   /' ;;
+    esac
+    case " $LOCK_DONE " in
+        *" rmc "*) sudo nvidia-smi -rmc -i "$GPU_INDEX" 2>&1 | sed 's/^/   /' ;;
+    esac
+    LOCK_DONE=""
+}
+
+finish() {   # the EXIT path: the clocks this run took on, then the port
+    [ -n "$LOCK_DONE" ] && unlock_clocks
+    cleanup
+}
+trap finish EXIT
 
 # ---- the fixed prompts: the same text in every run, so each run reads fresh but stays comparable ------------------
 "$PYTHON" - "$DIR/probes" "$CONTEXTS" <<'PY' || fail "could not write the probe prompts"
@@ -745,6 +821,27 @@ if gs is not None:
 PY
 }
 
+serve_start() {   # serve_start <config> <serve-log> <label>: a free port, the server, the readiness wait - the same
+                  # start every run does, so a warm-up run really is a run (its label names it in the failure text)
+    local cf=$1 slog=$2 label=$3 _
+    for _ in $(seq 1 60); do                     # start only on a free port: a held one means the old engine is in there
+        [ -z "$(port_pids)" ] && break
+        sleep 1
+    done
+    [ -z "$(port_pids)" ] || fail "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"
+    nohup "$PYTHON" -m serve.server --config "$cf" --port "$PORT" >"$slog" 2>&1 &
+    echo $! > "$DIR/serve.pid"
+    for _ in $(seq 1 $(( READY_S / 5 ))); do
+        case "$(health_status "$PORT")" in
+            ready) break ;;
+            failed) fail "$label: the model failed to load (its error is at the end of $slog)" ;;
+        esac
+        kill -0 "$(cat "$DIR/serve.pid")" 2>/dev/null || fail "$label: the server died while loading; see $slog"
+        sleep 5
+    done
+    [ "$(health_status "$PORT")" = ready ] || fail "$label: no /health after $READY_S s; see $slog"
+}
+
 run_one() {   # run_one <spec> <index> <pair> <arm>
     local spec=$1 idx=$2 pair=$3 arm=$4
     local name=${spec%%=*} val=${spec#*=} sw=$spec
@@ -764,24 +861,9 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     : > "$ELOG"
     local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
     write_cfg "$cf" "$arm" "$name" "$val" "$sess"
-    for _ in $(seq 1 60); do                     # start only on a free port: a held one means the old engine is in there
-        [ -z "$(port_pids)" ] && break
-        sleep 1
-    done
-    [ -z "$(port_pids)" ] || fail "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"
     echo "-- $sw pair $pair arm=$arm on :$PORT (card $GPU_INDEX $GPU_NAME), log $slog"
     echo "   card before: $(gpu_state_show "$before_state")"
-    nohup "$PYTHON" -m serve.server --config "$cf" --port "$PORT" >"$slog" 2>&1 &
-    echo $! > "$DIR/serve.pid"
-    for _ in $(seq 1 $(( READY_S / 5 ))); do
-        case "$(health_status "$PORT")" in
-            ready) break ;;
-            failed) fail "$sw pair $pair $arm: the model failed to load (its error is at the end of $slog)" ;;
-        esac
-        kill -0 "$(cat "$DIR/serve.pid")" 2>/dev/null || fail "$sw pair $pair $arm: the server died while loading; see $slog"
-        sleep 5
-    done
-    [ "$(health_status "$PORT")" = ready ] || fail "$sw pair $pair $arm: no /health after $READY_S s; see $slog"
+    serve_start "$cf" "$slog" "$sw pair $pair $arm"
     measure "$sw" "$pair" "$arm" "$before_state" || fail "$sw pair $pair $arm: the measurement failed (a line goes to runs.jsonl only on success, so a finished run is kept and this one is simply redone on the next start)"
     cleanup
     rm -f "$DIR/serve.pid"
@@ -791,11 +873,62 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     find "$DIR" -maxdepth 1 -name 'sessions.*' ! -name "${sess##*/}" -mmin +10 -exec rm -rf {} + 2>/dev/null
 }
 
+warm_decode() {   # one short answer through the warm-up server: the load is the cost, this is the decode that follows
+    "$PYTHON" - "$PORT" <<'PY'
+import json, sys, urllib.request
+port = sys.argv[1]
+MODEL = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=60))["data"][0]["id"]
+body = json.dumps({"model": MODEL, "temperature": 0, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "P40 sweep warm-up."}]}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
+                             headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=7200) as r:
+    json.loads(r.read())
+print("   warm-up answered")
+PY
+}
+
+warm_run() {   # warm_run <spec> <index> <pair>: --warm - one throwaway load+decode, nothing recorded: the cold page
+               # cache, the first kernel launches and the card's ramp land OUTSIDE the measured pair.  It never sets
+               # the switch it warms for (a throwaway that warmed the switched kernels would itself decide which arm
+               # starts hot), and its figures are dropped, so it cannot tilt a delta either way.  Skipped when both
+               # arms of the pair are already in runs.jsonl, so resuming never pays for a useless load
+    local spec=$1 idx=$2 pair=$3
+    if already_ran "$spec" "$pair" off && already_ran "$spec" "$pair" on; then
+        return 0
+    fi
+    local cf="$DIR/cfg/warm-$idx-$pair.json" slog="$DIR/serve-warm-$idx-$pair.log"
+    ELOG="$DIR/engine-warm-$idx-$pair.log"       # its own log: the offsets measure() uses start at 0
+    : > "$ELOG"
+    local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM-w"
+    write_cfg "$cf" off "-" "-" "$sess"          # the untouched environment: neither arm of the A/B
+    echo "-- warm-up for $spec pair $pair (throwaway: its load and its answer are not recorded), log $slog"
+    echo "   card before: $(gpu_state_show "$(gpu_state_json)")"
+    busy_check
+    serve_start "$cf" "$slog" "warm-up for $spec pair $pair"
+    warm_decode || echo "NOTE: the warm-up request failed; the pair runs anyway (--warm warms the card, it is not a gate)"
+    echo "   card after:  $(gpu_state_show "$(gpu_state_json)")"
+    cleanup
+    rm -f "$DIR/serve.pid"
+    sleep 5
+}
+
+if [ "$LOCK_CLOCKS" = 1 ]; then                  # opt-in only: the card is shared with production
+    lock_clocks
+    echo "   card now: $(gpu_state_show "$(gpu_state_json)")"
+fi
+[ "$WARM" = 1 ] && echo "NOTE: --warm adds one throwaway load+decode before the sweep and one before every pair - the"
+[ "$WARM" = 1 ] && echo "sweep takes roughly one load more per pair; the warm-up's own numbers are never recorded."
+
 say "the sweep: ${#SW[@]} switches + NOISE, $PAIRS pairs, rotated order"
+if [ "$WARM" = 1 ]; then
+    warm_run NOISE 0 0                           # the sweep's own cold start, paid once up front
+fi
 i=0
 for spec in "${SW[@]}"; do
     i=$((i + 1))
     for p in $(seq 1 "$PAIRS"); do
+        [ "$WARM" = 1 ] && warm_run "$spec" "$i" "$p"
         # the order rotates with the pair AND the switch index: half the pairs start off-then-on, half on-then-off, and
         # which half moves on every switch, so no arm always eats the card's warm-up or a neighbour's job
         if [ $(( (p + i) % 2 )) -eq 0 ]; then order="off on"; else order="on off"; fi
@@ -805,6 +938,7 @@ for spec in "${SW[@]}"; do
     done
 done
 for p in $(seq 1 "$PAIRS"); do                   # the noise arm: the baseline against itself
+    [ "$WARM" = 1 ] && warm_run NOISE 0 "$p"
     if [ $(( (p + 1) % 2 )) -eq 0 ]; then order="off on"; else order="on off"; fi
     for arm in $order; do
         run_one "NOISE" 0 "$p" "$arm"
@@ -814,7 +948,13 @@ done
 say "the table"
 report
 echo
-echo "delta % is the on arm over the off arm (positive: the switch is faster); noise % is the NOISE arm (unset against"
-echo "unset), its worst column; identical is the greedy tokens against the baseline's, over every pair measured."
+echo "delta % is the on arm over the off arm, over the pairs whose two runs recorded the SAME card clock state"
+echo "(positive: the switch is faster); a pair whose two arms ran in different states is dropped and listed below the"
+echo "table.  noise % is the NOISE arm (unset against unset): the largest delta its own same-state pairs gave, so a"
+echo "card that moves cannot hide behind it.  identical is the greedy tokens against the baseline's, over every pair"
+echo "measured; DIFFERS names the pair whose hashes disagree, NO PAIR MATCH that the two arms never shared a pair"
+echo "number.  SIGN-SPLIT means the switch won on some same-state pairs and lost on others, past that noise floor:"
+echo "its row is not a verdict, and --warm / --lock-clocks are the way to make the next one readable."
 echo "A switch joins nv_default_env()'s mj == 6 && mn == 1 entry only when it is faster AND identical on every pair"
 echo "(SAGUARO_PATTN_SM60 by qsa_pattn_parity, SAGUARO_GDN_CHUNK never: it changes bits and needs tools/qfn/kl.py)."
+
