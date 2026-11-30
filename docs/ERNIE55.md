@@ -1,14 +1,19 @@
-# ERNIE-5.5-Flash on maya-ds4 (by hand, for now)
+# ERNIE-5.5-Flash on saguaro-ds4
 
-**[ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)** (Baidu, Apache 2.0; ~300 B
-parameters, 512 routed experts a layer, 10 picked a token) runs on the DeepSeek engine, `maya-ds4` (#1232), from
-[peasantsmith's Maya-S GGUF](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) as it is. It is
-not offered by the setup yet: a pack and a run config by hand, then `serve/server.py`.
+**[ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)** (Baidu, Apache 2.0
+([LICENSE.ernie55](../LICENSE.ernie55)); ~300 B parameters, 512 routed experts a layer, 10 picked a token) runs on
+the DeepSeek engine, `saguaro-ds4` (#1232), from [peasantsmith's Maya GGUF
+quants](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF): `./setup.sh --model
+ERNIE-5.5-Flash` asks which of its three sizes to get (Maya-XS IQ1_S 65 GB, Maya-S IQ2_XXS 81 GB, Maya-M IQ3_S
+127 GB of VRAM + RAM; `--model-dir <folder of the shards>` takes files you already have) and writes the run config
+`saguaro-ernie55.json`.  Sections 1 and 2 are what that does, which you can also do by hand.
 
 ## 1. The pack
 
+The setup runs this itself; by hand:
+
 ```
-python tools/ds4/pack_ernie55.py --model <folder of the two GGUF shards>
+python tools/ds4/pack_ernie55.py --model <folder of the GGUF shards>
 ```
 
 writes `<model>/maya-ds4/`: `ds4.txt` (`arch ernie55` and the model's dimensions), `tensors.txt` (where each tensor is
@@ -18,14 +23,16 @@ in the shards, read in place - nothing is converted), `ernie55.bin` (the mHC mix
 
 ## 2. Running it
 
+What the setup writes as `saguaro-ernie55.json` (and `run-saguaro-ernie55.sh`), in short:
+
 ```json
-{"exe": "<repo>/build/maya-ds4",
+{"exe": "<repo>/build/saguaro-ds4",
  "args": ["--pack", "<model>/maya-ds4", "--gpus", "0", "--max-context", "131072", "--prefill-chunk", "2048"],
  "tokenizer": "<model>/maya-ds4/tokenizer", "model_name": "ernie-5.5-flash-preview",
  "sampling": {"temperature": 1.0, "top_p": 0.95}}
 ```
 
-`python -m serve.server --engine maya --config ernie.json`. The sampling is the model card's (Baidu's
+`python -m serve.server --config saguaro-ernie55.json`. The sampling is the model card's (Baidu's
 `generation_config.json`): without it the server samples with top_p 1.0, and the long tail sends answers off course.
 The OpenAI and Anthropic endpoints, thinking on and off (`reasoning_effort` low / medium / high, or none; rendered by
 Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the other models. An answer ends at
@@ -42,7 +49,7 @@ DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are o
 - **Short prompts**: `DS4_CHUNK_MIN=128` takes prompts from 128 tokens through the chunked path (below 512 they run in
   windows of 16 by default, ~33 tok/s here).
 
-### An AMD card beside the NVIDIA one (Linux, experimental)
+### An AMD card beside the NVIDIA one (Linux, opt-in)
 
 `DS4_ERNIE_RX` loads an expert executor built for the AMD GPU's own runtime (`libmaya_ds4_ernie_rx.so`, from
 `src/ds4/ds4_ernie_rx.cu` with the engine's own expert kernels; `HIP_ARCH=gfx1031 tools/ds4/build_ernie_rx.sh <dir>`
