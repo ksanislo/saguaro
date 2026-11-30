@@ -1,4 +1,92 @@
-# G11 fix reports (local agent) - round 1 (review round 1 + the manager's FIX-FIRST), round 2 (review round 2) and round 3 (review round 3 + the manager's merge FIX-FIRST)
+# G11 fix reports (local agent) - round 1 (review round 1 + the manager's FIX-FIRST), round 2 (review round 2), round 3 (review round 3 + the manager's merge FIX-FIRST) and round 4 (the manager's card-13 FIX-FIRST + review round 4's nit)
+
+## Round 4 (REVIEW-RESULT.md:1 FIX-FIRST = CARD-RESULT-batch13.md - the VRAM plan overcommits one 16 GB AMD card; + review nit 1) - finding -> fix
+
+### FIX-FIRST (manager, CARD-RESULT-batch13.md) - "on HIP the VRAM plan must reserve every allocation it makes after placement ... and a later allocation that still fails must give back experts ... Print the plan's VRAM budget line (placed / reserved / free)" - FIXED (3d896c529, cbfe8f8cb + e63d469d1, ea6921dea)
+
+The card's three failures, all on one 16 GB gfx1201 (free 16.8 GB at the open): the 32K start died on a 198 MiB
+`cudaMalloc` 8 s into the load - one of the per-layer allocations during the load (rows, pool, or the layer's
+expert set: which one is immaterial - the plan had filled the card to the last counted byte and ROCm keeps more
+for itself than the open's free figure said), the
+131K start and the plain server start completed the load and died at the warm-up on `the light sets' scratch
+(64 MB) failed` (ds4_iq.cu's `light_buf`: `kLightMaxExp kLightRows` rows of >= 8192 - 64 MB of int8 rows and an
+8 MB float twin - allocated at the first set, after the plan). Three changes, all inside MAYA_USE_HIP guards:
+
+1. **The reserve, before the expert residency is sized** (3d896c529, `plan()` where `free_b` is built): on HIP
+   every GPU's `free_b` loses a further `hip_later` = **two light sets** (2 x 72 MB: the scratch is per device AND
+   stream, and the token pass and the prompt path each take one) **+ 320 MB** for the warm-up's first kernels'
+   buffers, the 198 MiB one and the runtime's own growth. The card's fourth listed item, hipBLASLt's 64 MB
+   workspace, needs **no** charge here and the comment says why: `lt::prepare()` took it before the free VRAM was
+   read (batch 8's fix, `hy4_model.cu:2280`), so the free figure already excludes it - and a card it would not sit
+   on never allocates it (`init_dev` says so once and its products run on hipBLAS). The reserve flows into every
+   consumer of `free_b` (the rho bisection, the kv_pick ladder, tensor_split's `fb`, the `--room-report` room
+   figures): the plan simply places about 0.49 GB less and the load keeps its allocations. CUDA: block compiled
+   out, byte-identical.
+2. **The expert cache gives way** (cbfe8f8cb + e63d469d1): a later allocation that fails despite the reserve does
+   not end the load. `Gpu::alloc` retries once through a hook that `Impl::load` opens from the layer-load loop to
+   the staging-slot allocations and closes **before** `fetch_setup`/`ps_init` (the hook is set only on the HIP
+   build; `serve`/answer-time allocators never see it, and the CUDA build never sets it - every CUDA start
+   behaves byte-identically). `Impl::give_way` syncs the device, then frees whole `l.experts` blocks - the layer
+   holding the most first, and only `partial()` ones, so the CPU lane always has a place to run them: their device
+   slot map goes all -1 (the picks of that layer read the model's file on the lane), the `allocs` book is kept so
+   `~Impl` cannot double-free, `gp.used`/`vbytes` follow, and one stderr line names layer, count and MB. The
+   features that ride the VRAM expert blocks go with them: HY4_HOT's swaps and HY4_PSTREAM's copies are off for
+   the start (`ps.on` also makes give_way refuse once the copies exist), and the GPU fetch's per-step copies too -
+   `fetch_setup` stays on the CPU lane whenever `gave_mb != 0`, said in an INFO line. Across the warm-up the same
+   give-way answers the light sets' scratch itself: ds4_iq (the hy4 copy only) retries `light_buf` once through a
+   `set_give_way` hook that `Model::load` registers from `m->load`'s success to its own end (RAII: cleared on
+   every return path, null while the engine answers - a set that does not fit at the run says so as before),
+   routed to the current device's GPU. A load that gave way ends with a NOTE line naming the MB and the three
+   features that stand down.
+3. **The VRAM budget line** (ea6921dea): on HIP, one stderr line a GPU as the T4 build's load prints its figures -
+   `saguaro hy4: GPU<n> VRAM budget: <x> GB placed, <y> GB reserved, <z> GB left of the <f> GB free at the open`.
+   placed: what the plan put on the card (layers' parts, experts, caches, the head, the lane's staging);
+   reserved: `--reserve-gb`, the scratch, the vram-late figure, the picture's room and the new HIP reserve;
+   left: what remains of the open's free figure - the three sum to the open's figure, so the mortar rerun's
+   "memory figures within the bars" reads straight off it. `plan()` is weighed several times a start (the chunk
+   ladder, the spans, the drafter's room, the `--room-report` tries), so the lines go to `Impl::budget_lines`
+   (cleared on entry, filled only where the layer split completes - tensor parallel returns with its members'
+   own figures and prints nothing) and the load prints them once, after the final `decide`, for the plan it
+   starts with. No new stdout: all of this is `fprintf(stderr)` / INFO lines, never READY/GEN.
+
+Why these numbers: the card asks for the *categories* it lists, charged before the residency is sized, plus a
+give-back net and a printed budget; the iq set (64+8 MB, computed from ds4_iq's own constants, doubled for the
+second stream) and the flat 320 MB are the honest figures for the two observed deaths plus the class the 198 MiB
+one belongs to. 0.49 GB of a 16.8 GB card is ~3% of the expert fill - the reliability the card demanded, and the
+give-way exists precisely for the case where even that is not enough (it ends nothing: the layer runs on the lane).
+
+For the mortar rerun (the card's same three): every start now prints `GPU<n> opened: ...` (batch 8's line), then
+the `GPU<n> VRAM budget: ... placed / ... reserved / ... left` line before the load, and `the expert cache gives
+way` appears only if a post-placement allocation still failed (with the NOTE naming the MB and the features that
+stood down) - a clean run shows the budget line with `left` >= 0 and no give-way at 32768, 131072 and 1048576.
+
+### NIT 1 (docs currency) - REPORT-g11-hy4-hip.md's pre-merge vision wording and its hy4_vision.cu:392 cites - FIXED (c72d2f827)
+
+Item 8/9's cites re-anchored to the merged file (`hy4_vision.cu:455-456`, "was :392 before a4d60e99d") and the
+What-changed item 1 tagged as the pre-merge shape, pointing at the post-merge truth (`HY4_VISION_F16` CUDA-only
+at :441-445, upstream's `fp16` staging on HIP, the auto scoping at :454-457, the pinned print covering the fp16
+path at :464-465). Docs only, as the review says: the card test pins the strings and the gfx906/gfx10xx scoping,
+which the merge left as they ran.
+
+### INFO 2 / INFO 3 (the review's own, unchanged this round) - no ask taken
+
+The gfx1201 syntax check stays un-runnable inside this run too: the ROCm clang copy lives outside the worktree
+(`../toolchains/rocm-7.1-syntax`) and this worktree holds no copy - reading it is fenced out here exactly as the
+round-4 review noted; the coder's recorded runs stand. INFO 3 (a)-(e) carried no ask; (c) keeps its safe
+direction (with `HY4_LT=0`/`DS4_LT=0` the workspace is never reserved and the plan charges nothing for it).
+
+### Runs (one at a time; no servers, no GPUs)
+
+- Build: `ninja -C scratch/build-g11-hy4-merge saguaro-hy4` and the eight test targets - clean after each of the
+  four code commits (CUDA sm_75 tree; the HIP-only blocks do not compile here, per INFO 2).
+- The plan's five unit tests, one at a time: `hy4_plan_test: ok`; `hy4_populate_test: ok`; `hy4_ring_test: ok`;
+  `hy4_kernels_test` and `hy4_experts_test` under `CUDA_VISIBLE_DEVICES=` - "no GPU, skipped", rc 0.
+  MERGE-RESULT.md's three as well, one at a time: `hy4_elastic_test: ok`; `hy4_pstream_test: ok`; `hy4_snap_test: ok`.
+- `serve.test_server` (`-m unittest serve.test_server`, the module loader's count) - **Ran 197 tests, OK** (no
+  Python changed since; the commits after the run touched only src/hy4 C++).
+- Extractor: re-run from a scratch/ copy (scratch/r5: engines/, serve/, tools/saguaro/extract_qfn_engine.py) -
+  reproduced `serve/qfn_engine.py` byte for byte (153 definitions); `git status` clean; the tracked file untouched
+  (nothing under engines/ changed at all this round).
 
 ## Round 3 (REVIEW-RESULT.md's round-3 list + its line-1 FIX-FIRST, MERGE-RESULT.md) - finding -> fix
 
