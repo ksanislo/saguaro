@@ -50,9 +50,11 @@ LONG = "".join(random.Random(600).choices(string.ascii_letters, k=400))     # (n
 SHORT = "s" * 20
 
 
-def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None):
-    """Run one request (at `prio`, normal when None) and collect its text; stop_after: the client going away."""
-    ids, thinking, max_new = svc.prepare([{"role": "user", "content": user}], None,
+def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None,
+        msgs=None):
+    """Run one request (at `prio`, normal when None) and collect its text; stop_after: the client going away;
+    msgs: the whole turn's message list (a conversation's next turn), the user alone being its first."""
+    ids, thinking, max_new = svc.prepare(msgs or [{"role": "user", "content": user}], None,
                                          {"enable_thinking": False}, max_new)
     sampling = {} if prio is None else {"_priority": prio}
     text, n = "", 0
@@ -1897,8 +1899,10 @@ class ConversationPriority(Env):
         time.sleep(0.05)                                # the answer is past its first tokens
         self.svc.set_conv_priority(cid, "low")          # the control, mid-answer
         b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_NORMAL))
-        b.start()
         with contextlib.redirect_stdout(log):
+            # (started inside the capture: the answer's step-aside line is this request's doing, and on a
+            #  loaded machine its tick can beat a redirect opened AFTER b.start() - the line was lost there)
+            b.start()
             a.join(30)
             b.join(30)
         self.assertEqual(out["long one"][0], LONG)      # nothing lost or repeated at the seam
@@ -1938,6 +1942,62 @@ class ConversationPriority(Env):
         self.assertFalse(self.svc.fifo.locked())
         self.assertEqual(self.svc.fifo._held, [])       # (released at the moved level, found and popped)
         self.assertEqual(self.svc.fifo._yields, 0)
+
+    def test_every_turn_of_the_row_takes_the_level_not_just_its_newest(self):
+        # (round-1 finding 3) a row can carry two turns at once: the newer request moved c.stat to itself
+        # (_conv_open) while the older one is still queued, and every turn decides at its OWN stat.prio.
+        # The set moves them all: the older queued turn's decisions run at the conversation's level from
+        # its first tick - only its FIFO claim waits for its own pause point (fifo_prio untouched here).
+        self.svc.engine = MockEngine(self.tok, [SHORT])
+        ask(self.svc, "one row", 64, {})                  # turn 1 ends: the row parks holding its prompt
+        cid = self.svc.latest_request.conv.id
+        blk = "".join(random.Random(77).choices(string.ascii_lowercase, k=80))     # (no loop)
+        self.svc.engine = MockEngine(self.tok, [blk, LONG], tok_s=60)   # slow: the two turns stay queued
+        out, log = {}, io.StringIO()
+        blocker = threading.Thread(target=ask, args=(self.svc, "other chat", 4096, out, PRIORITY_NORMAL))
+        blocker.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)                             # the engine is taken: the row's turns will queue
+        msgs = [{"role": "user", "content": "one row"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "and on"}]
+        a = threading.Thread(target=ask, args=(self.svc, "and on", 4096, out, PRIORITY_NORMAL),
+                             kwargs={"msgs": msgs})
+        a.start()
+        while not self._row_turns(cid):                   # the older turn waits ...
+            time.sleep(0.001)
+        b = threading.Thread(target=ask,
+                             args=(self.svc, "then more", 4096, out, PRIORITY_NORMAL),
+                             kwargs={"msgs": msgs + [{"role": "assistant", "content": "ok"},
+                                                     {"role": "user", "content": "then more"}]})
+        b.start()
+        queued, deadline = [], time.monotonic() + 10
+        while len(queued) < 2 and time.monotonic() < deadline:      # ... and so waits the newer one
+            queued = self._row_turns(cid)
+            time.sleep(0.001)
+        self.assertEqual(len(queued), 2)
+        _older, newer = sorted(queued, key=lambda s: s.prompt_tokens)     # (turns join one row by prefix)
+        with self.svc.status_lock:
+            self.assertIs(self.svc.convs[str(cid)].stat, newer)     # the shape of the finding: the older
+        #  queued turn is no one's c.stat - and only c.stat used to be told about the set
+        self.assertEqual({s.prio for s in queued}, {PRIORITY_NORMAL})
+        self.svc.set_conv_priority(cid, "high")           # the control, with both turns still queued
+        self.assertEqual([(s.prio, s.priority) for s in queued],
+                         [(PRIORITY_HIGH, "high")] * 2)   # every turn of the row takes it now
+        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_NORMAL})   # its claim's level: not from here
+        with contextlib.redirect_stdout(log):
+            blocker.join(30)
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["and on"][0], LONG)          # (the mock answers each turn with LONG)
+        self.assertEqual(out["then more"][0], LONG)
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])         # (the pairs balanced through the tick-top move)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def _row_turns(self, cid):
+        """The row's turns that are in the FIFO for their first turn, right now."""
+        with self.svc.status_lock:
+            return [s for s in self.svc.waiting if s.conv is not None and s.conv.id == cid]
 
     def test_the_level_lives_on_the_row_and_expires_with_the_cache(self):
         self.svc.engine = MockEngine(self.tok, [SHORT])         # the turn runs and ends: the row parks idle

@@ -5253,9 +5253,18 @@ class Service:
             if c is None:
                 return None
             c.priority = p
-            if c.stat is not None:                      # (an answer queued or running now: its decisions and
-                c.stat.prio = p                         #  the Monitor's tag move now - its FIFO grant follows
-                c.stat.priority = PRIORITY_NAMES[p]     #  at the next pause point, where the pair is kept true)
+            # (round-1 finding 3) EVERY turn the row carries takes the level, not just its newest: _conv_open
+            #  hands c.stat to the latest request while an older one still queues or runs, and a turn decides
+            #  at its OWN stat.prio - skip it and that turn runs its whole turn at its request's own level,
+            #  its ticks and pause points never seeing the set. A stat is in `waiting` until its turn starts
+            #  and in `running` from there on, both moved under this lock, so the two sets are every live
+            #  turn. Only the decision level moves here: stat.fifo_prio keeps naming the level the grant was
+            #  taken at until the runner's own thread regrades its held entry at the next pause point
+            #  (regrade_held) - no queue entry of another thread is touched
+            for st in list(self.waiting) + list(self.running):
+                if st.conv is c:
+                    st.prio = p
+                    st.priority = PRIORITY_NAMES[p]
         return {"id": c.id, "priority": PRIORITY_NAMES[p], "priority_set": True}
 
     def _engine_context(self, convs: list) -> dict | None:

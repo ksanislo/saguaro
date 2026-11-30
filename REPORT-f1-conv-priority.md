@@ -36,10 +36,13 @@ that outranks them for a conversation.
   gives the place back at `stat.fifo_prio`. The (level, thread) pairs - the idle rule's "nothing normal or
   high runs", `_last_normal`'s victim choice, `_unhold` finding the giver's own entry - therefore keep
   finding the entry, and a release never looks for a level the grant no longer wears. The regrade happens
-  at the tick top, before any step-aside decision: the pause line's `highest_active()` then names the level
-  the answer really stepped aside for, not its own stale one. A level set while a request is QUEUED is
-  never written into another thread's queue entry from the API thread: the entry keeps the claim it was made
-  with and moves at its own first pause point, like a running one.
+   at the tick top, before any step-aside decision: the pause line's `highest_active()` then names the level
+   the answer really stepped aside for, not its own stale one. A level set moves EVERY turn the row
+   carries - a set updates the `stat.prio` of each turn queued or running on that row, its newest or an
+   older one still in line (round-1 finding 3: only `c.stat` was told, and `_conv_open` hands that to the
+   latest request, so an older queued turn ran its whole turn at its request's own level). A request's
+   queue ENTRY is never written from the API thread: it keeps the claim it was made with, and the turn
+   moves there at its own first pause point, on its own thread, like a running one.
 - The tick-top regrade rides in the tests commit (a0802c6a5) - it came out of writing the forward race.
 
 ### The API and the /metrics fields (same commit)
@@ -48,9 +51,10 @@ that outranks them for a conversation.
 
 - **`Service.set_conv_priority(cid, value)`**: `priority_level(value)` first (the three names, anything else
   the same `ValueError` a request's field gets - checked before the id, so nothing half-happens), then under
-  `status_lock`: unknown id → `None` (404); else the row records the level and, with a turn queued or
-  running, `stat.prio` / `stat.priority` move now (`_sliced` re-reads them; the FIFO claim follows at the
-  pause point). Returns the row's new state, which is the POST's body.
+  `status_lock`: unknown id → `None` (404); else the row records the level and every turn it carries -
+  queued or running, its newest or an older one still in line - has `stat.prio` / `stat.priority` moved
+  now (`_sliced` re-reads them; the FIFO claim follows at the pause point). Returns the row's new state,
+  which is the POST's body.
 - **`POST /api/conversations/<id>/priority`** with `{"priority": "high"|"normal"|"low"}`: behind
   `_authorized` like every POST in this handler (401 before the route when the server has a key and none
   came; no gate when none is configured - the same reading of "API key required" every other endpoint
@@ -63,14 +67,18 @@ that outranks them for a conversation.
 
 ### Tests (commit a0802c6a5)
 
-`serve/test_priority.py` - two new classes, 6 tests (80 → 86 in the module).
+`serve/test_priority.py` - two new classes, 6 tests (80 → 86 in the module; the round-1 fix round adds the
+older-queued-turn race below, 87).
 
 - `ConversationPriority` (races through the service, the ResumingEngine pattern): precedence forward - an
   answer whose request says HIGH is cut for a running normal once its CONVERSATION is set low mid-answer
   (the seam stays intact, the pause line says `a low answer paused` / `for a normal-priority request`, the
   FIFO ends balanced); precedence reverse - a LOW answer that would step aside for the waiting normal
   (capacity 1) is set HIGH and never cut, completes in one engine call, and gives its place back at the
-  moved level (`_held` empty, nothing leaked); expiry - the row carries the level and `priority_set`,
+  moved level (`_held` empty, nothing leaked); every turn of the row (round-1 finding 3) - with two turns
+  of one conversation queued behind a blocker the set moves BOTH stats' decision level (the older one is
+  not `c.stat`) while their claims' levels stay, and the FIFO ends balanced; expiry - the row carries the
+  level and `priority_set`,
   `_convs_list` says so, a bad level raises, and when the row leaves the cache the level is gone and
   setting it returns `None`.
 - `ConversationPriorityApi` (in-process `serve(port=0)`, real HTTP): the running row's `priority`/
@@ -119,7 +127,8 @@ row), a running answer taking it at its next pause point with its queue claim mo
 
 ## Tests
 
-One module at a time, as the plan names them: `serve.test_priority` 86 OK, `serve.test_server` 188 OK,
+One module at a time, as the plan names them: `serve.test_priority` 87 OK (86 plus the round-1 finding-3
+race), `serve.test_server` 188 OK,
 `serve.test_dashboard` 98 OK (97 + the new control test), and `node tools/test_helper_dashboard.mjs .` PASS.
 `serve.test_conversations` (14, not named by the plan but the module whose `/metrics` conversation-row
 contract this change extends) was run as a precaution and passes without edits. No pinned string outside
@@ -144,8 +153,11 @@ the two dashboard tests changed. `serve/qfn_engine.py` untouched.
 - **Queue entries are never re-graded from the API thread.** A request that was already waiting when the
   level was set keeps its claim's level until its own first pause point; only the running grant moves,
   on its own thread, under the FIFO's lock (`regrade_held`). This keeps the (level, thread) pairing and
-  the `_yields` claim counting intact; the visible effect (one waiting turn starting at the old level)
-  is one turn at worst, and its step-aside decisions after the grant are already at the new level.
+  the `_yields` claim counting intact. What the set *does* write, for every turn the row carries and not
+  just its `c.stat` (round-1 finding 3's fix - the older queued turn used to be left out, running its
+  whole turn at its request's own level), is the turn's decision level `stat.prio`: a waiting turn's
+  step-aside decisions after the grant are already at the new level from its very first tick, and its
+  claim moves there with the first `regrade_held` that follows.
 - **The idle rule keeps counting honestly**: a LOW answer brought to HIGH starts the idle grace when it
   finishes (it ends as the level it ran at); a HIGH answer pushed to LOW does not step aside until its
   next tick - the plan's "next pause point" is exactly that tick, and the tests pin both halves.
