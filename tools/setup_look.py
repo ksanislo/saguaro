@@ -1,6 +1,7 @@
 """How the setup's screen (setup_tui.py) looks: binsider's layout (github.com/orhun/binsider) in the dashboard's
-colours (serve/web/tokens.css, dark) - the palette, the logo, the pieces of text the screen draws, its layout, the
-Ctrl+C question and the output box.  Nothing here runs a command or waits for the setup.
+desert colours (serve/web/tokens.css, its dark :root tokens) - the palette, the logo, the pieces of text the screen
+draws, its layout, the Ctrl+C question and the output box.  One palette module: no screen keeps colours of its own.
+Nothing here runs a command or waits for the setup.
 """
 from __future__ import annotations
 
@@ -17,13 +18,19 @@ from textual.theme import Theme
 from textual.widgets import OptionList, RichLog, Static
 
 STEP_LINE = re.compile(r"=== Step (\d+): (.*) ===$")   # (Bridge.step's line)
-# the dashboard's dark theme (serve/web/tokens.css); EDGE: the outer boxes, a step brighter than its card lines
-BG, SURFACE3, LINE, EDGE = "#090a14", "#1e2240", "#252a4a", "#3d4373"
-INK, INK_SOFT, MUTED, FAINT = "#eceefe", "#c3c7e6", "#8a8fb4", "#555b88"
-ACCENT, ACCENT2, ACCENT_TEXT, INFO_TEXT = "#8b7cff", "#38bdf8", "#b4aaff", "#7dd3fc"
-OK, OK_TEXT, WARN, DANGER, TINT = "#34d399", "#6ee7b7", "#fbbf24", "#fb7185", "#1d1b37"   # TINT: --st-accent-tint
-THEME = Theme(name="maya", primary=ACCENT, secondary=ACCENT2, accent=ACCENT, foreground=INK, background=BG,
-              surface="#11132a", panel="#171a34", success=OK, warning=WARN, error=DANGER, dark=True)
+# the dashboard's desert dark theme (serve/web/tokens.css :33-60); EDGE: the outer boxes, a step brighter than its
+# card lines.  The Maya roles map one to one: BG = --st-bg, SURFACE3 = --st-surface-3, LINE = --st-line,
+# EDGE = --st-line-strong, INK / INK_SOFT / MUTED = --st-ink / --st-ink-soft / --st-ink-muted,
+# ACCENT = --st-accent (the saguaro green), ACCENT2 = --st-accent-2 (the logo's sunset), ACCENT_TEXT =
+# --st-accent-text, INFO_TEXT = --st-info-text, OK / OK_TEXT / WARN / DANGER = --st-ok / --st-ok-text /
+# --st-warn / --st-danger.  FAINT (a hint's faintest ink) and TINT (--st-accent-tint) are the desert mixes
+# their Maya kinds were.
+BG, SURFACE3, LINE, EDGE = "#1c1714", "#3b322b", "#372e27", "#4a3f36"
+INK, INK_SOFT, MUTED, FAINT = "#f3ece4", "#d8ccbf", "#ab9b8b", "#5c524a"
+ACCENT, ACCENT2, ACCENT_TEXT, INFO_TEXT = "#62bd7c", "#f2643c", "#93d8a7", "#7dd3fc"
+OK, OK_TEXT, WARN, DANGER, TINT = "#34d399", "#6ee7b7", "#fbbf24", "#fb7185", "#263024"
+THEME = Theme(name="desert", primary=ACCENT, secondary=ACCENT2, accent=ACCENT, foreground=INK, background=BG,
+              surface="#26201b", panel="#2f2822", success=OK, warning=WARN, error=DANGER, dark=True)
 # "maya." in font8x8 (public domain: the IBM PC BIOS font), 2 x 2 of its pixels to a character cell, as binsider's
 FONT = {"m": (0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00), "a": (0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00),
         "y": (0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F), ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00),
@@ -48,14 +55,26 @@ def mix(a: str, b: str, t: float) -> str:
     return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(pa, pb))
 
 
+# the logo's sunset, the three stops the web page paints its gradient with (#f59e0b -> #f2643c -> #e8508a);
+# the middle one is the tokens' own second stop (--st-accent-2)
+GRADIENT = ("#f59e0b", ACCENT2, "#e8508a")
+
+
+def grad_col(t: float) -> str:
+    """The gradient's colour `t` of the way along its three stops."""
+    a, b, u = ((GRADIENT[0], GRADIENT[1], 2 * t) if t < 0.5 else (GRADIENT[1], GRADIENT[2], 2 * t - 1))
+    return mix(a, b, u)
+
+
 def gradient(s: str, style: str = "") -> Text:
-    """`s` in the dashboard's brand gradient (violet to sky, as its VRAM tier bar), column by column."""
-    return Text.assemble(*((ch, f"{style} {mix(ACCENT, ACCENT2, i / max(1, len(s) - 1))}") for i, ch in enumerate(s)))
+    """`s` in the logo's sunset gradient (amber to sunset to rose), column by column."""
+    return Text.assemble(*((ch, f"{style} {grad_col(i / max(1, len(s) - 1))}") for i, ch in enumerate(s)))
 
 
 def bar(frac: float, width: int = 24) -> Text:
     done = round(min(max(frac, 0.0), 1.0) * width)
-    return Text.assemble(gradient("━" * width)[:done], ("━" * (width - done), SURFACE3))
+    return Text.assemble(("━" * done, ACCENT), ("━" * (width - done), SURFACE3))   # the web meters: accent on the
+                                                                                   # surface-3 track
 
 
 def title(text: str, style: str = f"bold {INK}") -> Text:

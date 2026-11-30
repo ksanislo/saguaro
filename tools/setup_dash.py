@@ -18,8 +18,8 @@ from textual.containers import Center, Horizontal, VerticalScroll
 from textual.widgets import Static
 
 from setup_bridge import LoadWatch
-from setup_look import (ACCENT, ACCENT2, ACCENT_TEXT, DANGER, FAINT, INFO_TEXT, INK, INK_SOFT, MUTED, OK, QUADRANTS,
-                        WARN, Card, bar, clock, gradient, mix, title)
+from setup_look import (ACCENT, ACCENT_TEXT, DANGER, FAINT, INFO_TEXT, INK, INK_SOFT, MUTED, OK, QUADRANTS,
+                        WARN, Card, bar, clock, gradient, title)
 
 # font8x8's digits (public domain, as the logo's letters), for the throughput in big
 DIGITS = {"0": (0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00), "1": (0x0C, 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x00),
@@ -106,7 +106,7 @@ def spark(values, width: int, top=None, color: str | None = None) -> Text:
     t = Text(" " * (width - len(v)))
     for i, x in enumerate(v):
         level = min(len(BLOCKS) - 1, int(x / hi * (len(BLOCKS) - 1) + 0.5)) if x > 0 else -1
-        t.append(BLOCKS[max(level, 0)], FAINT if level < 0 else color or mix(ACCENT, ACCENT2, i / max(1, len(v) - 1)))
+        t.append(BLOCKS[max(level, 0)], FAINT if level < 0 else color or ACCENT)   # (the web sparkline: accent)
     return t
 
 
@@ -214,7 +214,8 @@ def tiers(m: dict, width: int):
     whole = max(total, vu + ru)                         # (the RAM tier can hold experts VRAM has too: never wider)
     cols = [round(width * vu / whole)]
     cols.append(min(width - cols[0], round(width * ru / whole)))
-    line = Text.assemble(gradient("█" * cols[0]), ("█" * cols[1], INFO_TEXT), ("█" * max(0, width - sum(cols)), WARN))
+    line = Text.assemble(("█" * cols[0], ACCENT), ("█" * cols[1], INFO_TEXT),
+                         ("█" * max(0, width - sum(cols)), WARN))
     legend = Table.grid(padding=(0, 1))
     parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM (run on the CPU)", ru, "")) if hy4 else \
         (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else

@@ -119,7 +119,7 @@ class SetupApp(App):
 
     def on_mount(self) -> None:
         self.register_theme(THEME)
-        self.theme = "maya"
+        self.theme = "desert"
         self.query_one("#dash").display = False
         self.query_one("#top").border_title = Text.assemble(("│", EDGE), ("Saguaro", f"bold {INK}"),
                                                             (f" v{self.version}", MUTED), ("│", EDGE))

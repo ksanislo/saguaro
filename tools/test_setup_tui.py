@@ -404,6 +404,13 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(set("".join(rows)) <= set(L.QUADRANTS))
         self.assertEqual(L.mix("#000000", "#ffffff", 0.5), "#808080")
 
+    def test_the_palette_has_no_maya_hex_left(self):    # (S10: the screens took the dashboard's desert tokens)
+        src = Path(L.__file__).read_text(encoding="utf-8")
+        for maya_hex in ("#8b7cff", "#090a14", "#1e2240"):
+            self.assertNotIn(maya_hex, src)
+        for desert in ("#1c1714", "#62bd7c", "#f2643c", "#93d8a7"):   # tokens.css's own dark values
+            self.assertIn(desert, src)
+
 
 if __name__ == "__main__":
     unittest.main()
