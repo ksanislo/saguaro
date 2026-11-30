@@ -8916,17 +8916,24 @@ def platform_mac_major() -> int | None:
 
 
 # ------------------------------------------------------------------------------------------------ Hy4-Flash, Inkling 2 Mini
+# G12's one flag: whether four equal small AMD cards get the Hy4-Flash recommendation the measured four-T4 layout
+# gets. The engine has run there (mortar batch 16: a 9070 XT loads Maya-S and answers a 20K and a 78K-token read),
+# and its K/V is elastic on HIP since G12 - flip this to True when the manager's card result says the start's memory
+# no longer moves with --max-context on that card. Until then four equal AMD cards keep the GLM line below.
+HY4_AMD_RECOMMENDED = False
+
+
 def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     """The model the setup recommends for a PC's cards when no model was set up before: P124o - on lower-end
     hardware (all cards 24 GB or less: the line GLM's own Maya-S24 note uses) Qwen3.8-Flash-Next first, its largest
     quant that runs (qfn_recommended_quant, the setup's own fit check; the Strata ladder UD-Q4_K_XL > IQ3_S > Coder
     IQ1_M) - on NVIDIA one or two cards, on AMD its one GPU, and only where the QFN engine exists for the backend;
     Inkling 2 Mini (still offered) only where no QFN quant runs, on one or two small cards (under 24 GB each) - each
-    only where the backend has its engine (family_unavailable). Hy4-Flash where four equal 16 GB NVIDIA cards and the
-    memory for its Maya-S are there (the layout measured; on AMD it is offered but never recommended until it has run
-    on a card); on AMD otherwise GLM-5.3-Flash where its smallest quant fits in
-    VRAM + RAM; None elsewhere - the model question keeps its usual default (GLM, DS4 and MM3 for the bigger PCs as
-    before)."""
+    only where the backend has its engine (family_unavailable). Hy4-Flash where four equal 16 GB cards and the memory
+    for its Maya-S are there (the layout measured on four Tesla T4s; AMD has run the engine since mortar batch 16 and
+    waits on one flag - HY4_AMD_RECOMMENDED - for the same recommendation); on AMD otherwise GLM-5.3-Flash where its
+    smallest quant fits in VRAM + RAM; None elsewhere - the model question keeps its usual default (GLM, DS4 and MM3
+    for the bigger PCs as before)."""
     if not cards:
         return None
     small = all(float(g.get("vram_gb") or 0) < 24 for g in cards)
@@ -8940,10 +8947,12 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
             IK2F.amd_unsupported(cards[:1]) is None and len(cards) == 1 if backend == "hip"
             else len(cards) <= 2 and IK2F.usable(cards)):
         return "ik2"
-    if (not family_unavailable("hy4", backend) and backend != "hip" and small and len(cards) >= 4
-            and HY4F.equal_group(cards) and vram + ram_gb >= 68):
-        # (the recommendation is the measured T4 layout: NVIDIA only - on AMD four equal cards keep the GLM line below
-        #  until Hy4-Flash has run on a card)
+    if (not family_unavailable("hy4", backend) and (backend != "hip" or HY4_AMD_RECOMMENDED) and small
+            and len(cards) >= 4 and HY4F.equal_group(cards) and vram + ram_gb >= 68):
+        # (the recommendation is the measured T4 layout. On AMD the engine has run - mortar batch 16 loaded Maya-S on
+        #  a 9070 XT and answered - so this is no longer a "has it ever run there" question; four equal AMD cards get
+        #  it with one flip of HY4_AMD_RECOMMENDED, on the manager's card result for G12's elastic memory. Until the
+        #  flip they keep the GLM line below.)
         return "hy4"
     if backend == "hip" and vram + ram_gb >= min(m["download_gb"] for m in MODELS.values()):
         return "glm"
