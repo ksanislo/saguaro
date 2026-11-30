@@ -3099,9 +3099,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool fp_ok = false;
         if (ident && rec.staged_blocks > 0 && rec.fp_valid && m.keep_hash != nullptr && m.kv_copy != nullptr) {
             const uint64_t stored = m.keep_hash[(size_t) li];
-            strata::kernels::kv_host_block_match(pools_of(m.keep_reg[(size_t) li], m.ident_table), st.host, fmt,
-                                                 rec.staged_blocks - 1, stored, s, &m.keep_ok[(size_t) li],
-                                                 m.kv_copy);
+            {   // P125z2 review #11 F1: this fingerprint kernel READS the elastic host copy (on the side
+                // stream) - the same hazard the gate was built for, since a give-back's device sync drains
+                // only what it queued BEFORE it, so the enqueue crosses the pool's gate for the ENQUEUE and
+                // the guard closes before the sync below (a guard never spans a synchronize, FIX-FIRST 6).
+                strata::core::HostGateGuard host_gate(st.host_gate);
+                strata::kernels::kv_host_block_match(pools_of(m.keep_reg[(size_t) li], m.ident_table), st.host, fmt,
+                                                     rec.staged_blocks - 1, stored, s, &m.keep_ok[(size_t) li],
+                                                     m.kv_copy);
+            }
             fp_ok = cudaStreamSynchronize(m.kv_copy) == cudaSuccess && m.keep_ok[(size_t) li] != 0;
         }
         return strata::prefill::kv_keep_view(ident, fp_ok, rec.staged_blocks, m.keep_pages, p0, chunk,
@@ -3435,12 +3441,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     stg = &m.keep_reg[(size_t) li];
                     from_block = kv_keep_decide(state, &ss, li, p0, T).from_block;
                 }
-                strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), state.host,
-                    core::qsa_kv_format(state), from_block, (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
-                if (cudaPeekAtLastError() != cudaSuccess ||
-                    cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
-                    err = "prefill: enqueueing KV prefetch";
-                    return false;
+                {   // P125z2 review #11 F1: the prefetch stages the [0, p0) prefix FROM the elastic host copy
+                    // on the side stream - a host-range READ like the append it feeds, so the enqueue crosses
+                    // the state's pool gate (the event record is stream-ordered, not a synchronize).
+                    strata::core::HostGateGuard host_gate(state.host_gate);
+                    strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), state.host,
+                        core::qsa_kv_format(state), from_block, (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                    if (cudaPeekAtLastError() != cudaSuccess ||
+                        cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
+                        err = "prefill: enqueueing KV prefetch";
+                        return false;
+                    }
                 }
                 kv_pending = ordinal;
                 kv_pending_from = from_block;
@@ -3924,9 +3935,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     from_block = kv_view.from_block;
                                     kv_pass_keep = true;
                                 }
-                                strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), st.host,
-                                                                    core::qsa_kv_format(st), from_block, p_blocks,
-                                                                    s, m.cs);
+                                {   // P125z2 review #11 F1: the per-chunk prefix stage - the largest host
+                                    // READ in the engine (a split memcpy over every array's [from_block,
+                                    // p_blocks)) - enqueues against the elastic host copy, so it crosses the
+                                    // pool's gate for the enqueue; the append below takes its own guard.
+                                    strata::core::HostGateGuard host_gate(st.host_gate);
+                                    strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), st.host,
+                                                                        core::qsa_kv_format(st), from_block, p_blocks,
+                                                                        s, m.cs);
+                                }
                             }
                             if (kv_ev >= 0) cudaEventRecord(m.kv_ev1[kv_ev], cs);
                             if (kv_ev >= 0) ++m.kv_pairs_run;
