@@ -1,7 +1,7 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
 import {html, useState} from "./preact.js";
-import {GIB, agoShort, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, mbps, modelLabel, store} from "./lib.js";
+import {GIB, agoShort, api, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, mbps, modelLabel, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {turboBadge} from "./turbo-core.js";
 import {fetchReport, loadNow, reqAll, speculationView, tierShares, waking} from "./server.js";
@@ -30,14 +30,54 @@ const StateBadge = ({tone, text, title}) => html`<span class=${`badge badge--${t
 const PAUSED_TIP = "paused for a normal request · resumes after the model goes idle";
 const pausedBadge = (c) => (c.paused_for_priority ? ["warn", "Paused", PAUSED_TIP] : null);
 // the priority badge (ADDENDUM 1): H / N / L in one narrow fixed slot - the letter never moves the column.
-// Data: requests[].priority and live.priority; the conversation rows show "–" until the server carries a
-// per-conversation priority (task f1), so the slot is there and empty rather than the column coming and going.
+// Requests carry the level they answered at; a Conversations row carries the conversation's OWN level when one
+// is set here, its running turn's otherwise (task f1) - and the badge there is a 3-way control (PrioCell below).
 const PRIO = {high: ["high", "H", "high priority: it steps longer answers aside and runs first"],
               normal: ["normal", "N", "normal priority"],
               low: ["low", "L", "low priority: it waits its turn behind the others"]};
 export const priorityTag = (p) => PRIO[p] || null;
 const PrioBadge = ({p}) => { const x = priorityTag(p);
   return x ? html`<span class=${`prio prio--${x[0]}`} title=${x[2]}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
+// the Conversations row's control (task f1, ADDENDUM 4): the badge, and on hover/focus/tap the H / N / L
+// choices beside it - setting one POSTs the conversation's own priority, which beats what the conversation's
+// requests ask for, sticks while it is in a slot or parked (the dot says "set here"), and an answer running
+// now takes it at its next pause point. The server's answer is the truth: the row shows it at once and the
+// next /metrics tick confirms it; a failed set says so in a toast and the row keeps what the server says.
+// Pure model of a row's cell, for the page-logic test.
+export function convPrio(c) {
+  return {p: c && c.priority != null ? c.priority : null, set: !!(c && c.priority_set)};
+}
+let prioOpen = null;                  // (one control open at a time, like a menu: the id of its row)
+export function PrioCell({c}) {       // (exported: a page-logic test can render the control itself)
+  const open = prioOpen === c.id;
+  const {p, set} = convPrio(c);
+  const x = priorityTag(p);
+  const toggle = () => { prioOpen = open ? null : c.id; emit(); };
+  const pick = (lvl) => {
+    prioOpen = null;
+    if (lvl !== p) api(`api/conversations/${c.id}/priority`, {method: "POST", body: {priority: lvl}})
+      .then((j) => {                          // the row shows the new level now (the next tick confirms it:
+        const rows = ((S.metrics || {}).live || {}).conversations || [];   //  same answer, nothing to move)
+        const me = rows.find((y) => y.id === c.id);
+        if (me) { me.priority = j.priority; me.priority_set = j.priority_set; }
+        emit();
+      })
+      .catch((e) => toast("error", "The priority did not change", e.message, 4000));
+    emit();
+  };
+  return html`<span class=${`pctl${open ? " is-open" : ""}`}>
+    <button type="button" class="pctl__b" aria-haspopup="true" aria-expanded=${String(open)}
+      aria-label=${`Conversation #${c.id}: priority`}
+      title=${`${x ? x[2] : "no priority of its own yet"}${set ? " - set here: the conversation's own level"
+        : " - hover or tap to set the conversation's own"} · click to set`}
+      onClick=${toggle}>${x ? html`<span class=${`prio prio--${x[0]}`}>${x[1]}</span>`
+        : html`<span class="muted">–</span>`}${set ? html`<i class="prio__set"
+        title="set here: the conversation's own priority, kept while it is in the cache"></i>` : null}</button>
+    <span class="pctl__opts" role="group" aria-label="set the priority of this conversation">
+      ${["high", "normal", "low"].map((lvl) => html`<button type="button" aria-pressed=${String(lvl === p)}
+        class=${`prio prio--${lvl}${lvl === p ? " is-on" : ""}`} title=${PRIO[lvl][2]}
+        onClick=${() => pick(lvl)}>${PRIO[lvl][1]}</button>`)}</span></span>`;
+}
 // the flags column (ADDENDUM 3): up to three small icons with tooltips - Turbo, images, tool calls (with their
 // count), a loop guard that tripped, drafting off, a thinking level - from whatever of those fields the row
 // carries; the column keeps its width whatever is set.  Pure: a page-logic test can run it.
@@ -1005,7 +1045,7 @@ function Conversations({m}) {
       : t.state === "reading" ? (t.prefill_tok_s != null ? fmt(t.prefill_tok_s) : null)
       : t.paused_for_priority ? null : t.tok_s != null ? fmt(t.tok_s, 1) : null;
     return html`<tr class=${t ? "" : "is-idle"} key=${c.id}>
-      <td><${PrioBadge} p=${c.priority}/></td>
+      <td><${PrioCell} c=${c}/></td>
       <td class="l"><${StateBadge} tone=${tone} text=${text} title=${btitle}/></td>
       <td class="l"><span class="ell"><b class="cid">#${c.id}</b>${c.words ? c.words.replace(/^"/, "")
         : API_NAMES[c.api] || c.api || ""}</span></td>
@@ -1027,7 +1067,7 @@ function Conversations({m}) {
     <div class="twrap"><table class="t t-conv num">
       <colgroup><col style="width:28px"/><col style="width:100px"/><col/><col style="width:64px"/><col style="width:84px"/>
         <col style="width:76px"/><col style="width:120px"/><col style="width:76px"/><col style="width:76px"/><col style="width:56px"/></colgroup>
-      <thead><tr><th title="Queue priority: H high, N normal, L low; – until the server reports one for the conversation itself">P</th>
+      <thead><tr><th title="The conversation's queue level: H high, N normal, L low; the dot means it was set here. Hover or tap the badge for the control: the conversation's own level beats what its requests ask, sticks while it is in a slot or parked, and an answer running now takes it at its next pause point">P</th>
         <th class="l">State</th><th class="l">Conversation</th><th title="Turns this conversation has had">Turns</th>
         <th title="Positions its context holds now">Context</th>
         <th title="What its K/V cache costs: in VRAM and streamed in RAM">Cache</th><th>Output</th>

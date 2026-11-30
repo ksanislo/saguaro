@@ -1843,14 +1843,15 @@ const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
   const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
     .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
   return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
-// synthetic: two running turns (one Turbo, one stepped aside), an On disk row, three idle rows to fold,
-// a Done request with flags and priority, an Error without - and totals whose loop guard did things
+        // synthetic: two running turns (one Turbo, one stepped aside; one at its conversation's set-here
+        // level), an On disk row with a level set here, three idle rows to fold,
+        // a Done request with flags and priority, an Error without - and totals whose loop guard did things
 const sm = {live: {conversations: [
-  {id: 3, api: "web", words: "run the tests", turns: 2, context_used: 5000,
+  {id: 3, api: "web", words: "run the tests", turns: 2, context_used: 5000, priority: "normal",
    turn: {state: "writing", tok_s: 30.0, generated: 10, max_tokens: 200, elapsed_s: 4, turbo: {drop: 1}}},
   {id: 4, api: "openai", words: "paused chat", turns: 1, context_used: 3000,
    turn: {state: "writing", paused_for_priority: true, generated: 5, elapsed_s: 9}},
-  {id: 5, api: "web", turns: 3, state: "on_disk", context_used: 2200},
+  {id: 5, api: "web", turns: 3, state: "on_disk", context_used: 2200, priority: "high", priority_set: true},
   {id: 6, api: "web", turns: 1, state: "idle", idle_s: 125, out_last: 40, context_used: 900},
   {id: 7, api: "web", turns: 1, state: "idle", idle_s: 7000, out_last: 20, context_used: 800},
   {id: 8, api: "web", turns: 1, state: "idle", idle_s: 30, out_last: 5, context_used: 100}], chats: []},
@@ -1882,10 +1883,11 @@ console.log(JSON.stringify({
   stripOff: mo.totalsStrip({since: 1, requests: 1, prompt_tokens: 10, reused: 5, output_tokens: 1,
                             prompt_ms: 10, decode_ms: 10}, {on: false}).map((i) => i.parts.map((p) => p[0]).join("")),
   stripNone: mo.totalsStrip(null, {}),
-  synth: has(page, 'aria-label="Conversations"', 'class="t t-conv num"', ">On disk<", ">Paused<", "Show 1 more idle",
-             'class="t t-req num"', 'class="dot d-ok"></span>Done', 'class="badge badge--danger">Error', ">95.0<",
-             ">0:12<", ">6:15<", 'class="prio prio--high"', 'class="prio prio--low"', ">Loop guard <",
-             "Read <b>950</b> at <b>238</b> tok/s", "Written <b>42</b>", ">Writing<", "i-layers", "i-bolt", "i-warning"),
+   synth: has(page, 'aria-label="Conversations"', 'class="t t-conv num"', ">On disk<", ">Paused<", "Show 1 more idle",
+              'class="t t-req num"', 'class="dot d-ok"></span>Done', 'class="badge badge--danger">Error', ">95.0<",
+              ">0:12<", ">6:15<", 'class="prio prio--high"', 'class="prio prio--low"', ">Loop guard <",
+              "Read <b>950</b> at <b>238</b> tok/s", "Written <b>42</b>", ">Writing<", "i-layers", "i-bolt", "i-warning",
+              'class="pctl"', 'class="prio prio--normal"', 'class="prio__set"', 'class="prio prio--high is-on"'),
   mg: has(mg, "Show 5 more idle", ">334k<", ">0:11<", ">Thinking<", ">2m<", 'class="dot d-ok"></span>Done',
           ">99.2<", ">0:57<", 'class="prio prio--normal"', "Read <b>798k</b> at <b>241</b> tok/s",
           "Reused <b>115M</b>", "Written <b>441k</b> at <b>51.0</b> tok/s", "Loop guard <b>1</b> repeated tool call")}));""")
@@ -1909,6 +1911,52 @@ console.log(JSON.stringify({
         self.assertEqual(got["stripNone"], [])                             # (a server with no history: no strip)
         self.assertEqual(got["synth"], [True] * len(got["synth"]), [x for x in got["synth"] if not x])
         self.assertEqual(got["mg"], [True] * len(got["mg"]), [x for x in got["mg"] if not x])
+
+    def test_the_conversation_priority_control_is_three_way_and_set_here(self):
+        # task f1 (ADDENDUM 4): the Conversations P column is a control - the fixed badge, and beside it the
+        # H / N / L choices (in the DOM whatever their CSS state: hover/focus/tap shows them), the row's level
+        # aria-pressed, a "set here" dot only on an override, "–" where the row carries no level at all.  The
+        # POST itself is the server's endpoint (serve.test_priority drives it over real HTTP); this pins the
+        # page half: the control's shape, its pure model, and one control open at a time.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const cell = (c) => renderAll(mo.PrioCell({c}));
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const setRow = {id: 12, api: "web", turns: 3, priority: "low", priority_set: true,
+                turn: {state: "writing", tok_s: 21.0, generated: 40, elapsed_s: 12}};
+const liveRow = {id: 13, api: "web", turns: 1, priority: "normal", turn: {state: "writing", generated: 2}};
+const idleRow = {id: 14, api: "web", turns: 1, state: "idle", idle_s: 300};
+console.log(JSON.stringify({
+  set: has(cell(setRow), 'class="pctl"', 'class="pctl__b"', 'aria-haspopup="true"', 'aria-expanded="false"',
+             'class="prio prio--low"', 'class="prio__set"', 'aria-label="set the priority of this conversation"',
+             ">H</button>", ">N</button>", ">L</button>", 'class="prio prio--low is-on"', 'aria-pressed="true"',
+             "high priority: it steps longer answers aside and runs first"),
+  noDot: has(cell(liveRow), 'class="prio prio--normal"', '>N</button>', 'class="prio prio--normal is-on"'),
+  bare: has(cell(idleRow), 'class="muted">–</span>', 'aria-pressed="false"'),
+  bareNoDot: !cell(idleRow).includes("prio__set"),
+  liveNoDot: !cell(liveRow).includes("prio__set"),
+  pure: [mo.convPrio(setRow), mo.convPrio(liveRow), mo.convPrio(idleRow), mo.convPrio(null)],
+  one: (() => { const a = cell(setRow), b = cell(liveRow);   // (click-free render: nothing is "is-open" -
+    return !a.includes("is-open") && !b.includes("is-open"); })()}));""")
+        self.assertEqual(got["set"], [True] * len(got["set"]), [x for x in got["set"] if not x])
+        self.assertEqual(got["noDot"], [True] * len(got["noDot"]), [x for x in got["noDot"] if not x])
+        self.assertEqual(got["bare"], [True] * len(got["bare"]), [x for x in got["bare"] if not x])
+        self.assertTrue(got["bareNoDot"])               # (no override: no dot, whatever the row's state)
+        self.assertTrue(got["liveNoDot"])               #  (a live turn's own level is not "set here")
+        self.assertEqual(got["pure"], [{"p": "low", "set": True}, {"p": "normal", "set": False},
+                                       {"p": None, "set": False}, {"p": None, "set": False}])
+        self.assertTrue(got["one"])
 
     def test_the_gpu_table_and_the_system_strip_are_fixed(self):
         # PLAN-m4-monitor-gpus (PROPOSAL changes 5 and 8, ADDENDUM 8): the GPU table over the real mangonel
