@@ -10,6 +10,11 @@
 # After each size it prints every park/restore time from the engine log and whether anything was released for
 # pressure.  PASS: parks keep their RAM (no "the host is short of RAM") and restores come from RAM.
 #
+# Each conversation is built by tools/card_tests/park_build.py, which measures the size with the server's own
+# /tokenize (within ~5% of the asked N, never over the server's context) - the old guess of five characters a
+# token made a 150000-token conversation bigger than the whole context and the server answered 400 before the
+# engine read anything.  A 400's body (the reason) is printed by api(), not just the traceback.
+#
 # Everything it writes lands under its --out folder (default scratch/park-card); the install's own config, log
 # and sessions are never touched (the newest saguaro-<model>.json is only read).  It waits until the port is
 # free before starting, and on exit kills whatever still holds it (the server's child engine can outlive the
@@ -90,13 +95,17 @@ PYEOF
 
 say() { printf '\n== %s\n' "$*"; }
 api() { "$PY" - "$1" <<'PYEOF'
-import json, sys, urllib.request
+import json, sys, urllib.error, urllib.request
 port = int(__import__("os").environ.get("PORT", "8092"))
 body = json.dumps(json.load(open(sys.argv[1], encoding="utf-8")), ensure_ascii=False).encode()
 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
                              headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(req, timeout=1800) as r:
-    out = json.loads(r.read())
+try:
+    with urllib.request.urlopen(req, timeout=1800) as r:
+        out = json.loads(r.read())
+except urllib.error.HTTPError as e:
+    print(f"HTTP {e.code} {e.reason}: {e.read().decode('utf-8', 'replace')}", file=sys.stderr)
+    sys.exit(1)          # the server's body carries the reason (e.g. "maximum context length is ... tokens")
 print(out["choices"][0]["message"]["content"])
 PYEOF
 }
@@ -116,17 +125,12 @@ done
 [ "$(health_status "$PORT")" = ready ] || { echo "the API did not come up in 20 min; see $SRV"; exit 1; }
 disown $SRV_PID 2>/dev/null || true
 
+# The builder is tools/card_tests/park_build.py (T1, the 150000 case): it sizes the conversation by measuring it
+# with the server's POST /tokenize - the same template and tokenizer the request will meet - to within 5% of the
+# asked N and under max_model_len - max_tokens - margin, instead of cutting the filler at N*5 characters, a five
+# -characters-a-token guess that at 150000 came to more tokens than the 262144-token context and was answered 400.
 gen_body() {                                 # $1 file, $2 filler tokens, $3 seed word, $4 user text, $5 reply|none
-    "$PY" - "$1" "$2" "$3" "$4" "${5:-}" <<'PYEOF'
-import json, sys
-f, n, seed, text, reply = sys.argv[1:6]
-filler = (" " .join(["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"] * (int(n) // 10 + 1)))[:int(n) * 5]
-msgs = [{"role": "system", "content": f"Reference {seed}: {filler}"}, {"role": "user", "content": text}]
-if reply:
-    msgs = msgs[:-1] + [{"role": "assistant", "content": reply}, {"role": "user", "content": text}]
-json.dump({"model": "m", "messages": msgs, "max_tokens": 16, "temperature": 0},
-          open(f, "w", encoding="utf-8"), ensure_ascii=False)
-PYEOF
+    PORT=$PORT "$PY" "$(dirname "$0")/park_build.py" "$1" "$2" "$3" "$4" "${5:-}"
 }
 
 for N in $SIZES; do
