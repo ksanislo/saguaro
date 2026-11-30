@@ -9,10 +9,10 @@
 # that runs and is wrong about its own performance, which is the worst of both outcomes.  sm_60/61/70 (Pascal, Volta)
 # are a supported Saguaro tier: asking for them in CMAKE_CUDA_ARCHITECTURES builds them, flag-free.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.49.2 LANGUAGES CXX)
 # the build options are SAGUARO_* since 1.2.5, with no aliases: a -DSTRATA_X (or an old build folder's cache that
 # still holds one) is refused here, one line per name naming its SAGUARO_* replacement
 include(cmake/saguaro_old_names.cmake)
+project(strata VERSION 0.1.49.2 LANGUAGES CXX)
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)

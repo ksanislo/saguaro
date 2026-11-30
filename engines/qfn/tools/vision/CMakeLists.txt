@@ -12,9 +12,9 @@
 # (#411 #412 #419).  setup.py, which builds for the PC it runs on, passes -DSAGUARO_PORTABLE=OFF.  The option is
 # kept in CMakeCache.txt, so a build folder configured before this default still needs the flag (or a fresh folder).
 cmake_minimum_required(VERSION 3.21)
-project(strata_vision C CXX)
 # the options of 1.2.5 lost their old STRATA_ names with no aliases: one clear refusal, naming the SAGUARO_* one
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/saguaro_old_names.cmake)
+project(strata_vision C CXX)
 
 set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/llama.cpp" CACHE PATH "llama.cpp checkout")
 option(SAGUARO_VISION_CUDA "run the vision encoder on the GPU (builds ggml-cuda)" OFF)

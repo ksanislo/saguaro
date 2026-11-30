@@ -11,9 +11,9 @@
 #   cmake -S metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR=... [-DSAGUARO_GGML_DIR=...]
 #   ninja -C build-metal
 cmake_minimum_required(VERSION 3.24)
-project(strata_metal LANGUAGES C CXX OBJCXX)
 # the options of 1.2.5 lost their old STRATA_ names with no aliases: one clear refusal, naming the SAGUARO_* one
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/saguaro_old_names.cmake)
+project(strata_metal LANGUAGES C CXX OBJCXX)
 
 if(NOT APPLE)
   message(FATAL_ERROR "metal/ builds on macOS only")
