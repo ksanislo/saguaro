@@ -1887,8 +1887,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "P40: Inkling 2 Mini reads 8K prompts at about 384-458 tok/s and saguaro-qfn answers at ~4-20 tok/s "
              "by quant (the GSQ IQ3_S at ~15-16 tok/s with drafting); the engines not named here are not measured "
              "on a Pascal card yet - tell us how it goes in an issue")
-    # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule (1787-1808) takes engines/qfn's experimental
-    #  pre-Turing path only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
+    # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
+    #  arch list only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
     #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
     #  is off-limits to this branch, so check_pc says it plainly; a refusal would strand a PC that runs fine on
     #  either class alone, so this is a warning with the way out)
@@ -2379,6 +2379,19 @@ def cached_generator():
     return m.group(1).strip() if m else None
 
 
+QFN_OLD_CACHE = re.compile(r"^STRATA_[A-Z0-9_]+:", re.M)   # (engines/qfn's option names of before 1.2.5)
+
+
+def fresh_qfn_build(bdir: Path) -> None:
+    """engines/qfn's build options were renamed STRATA_* -> SAGUARO_* in 1.2.5, with no aliases: its CMake now
+    refuses a configure that is passed an old name or whose build folder's cache still holds one.  A build folder
+    with such a cache cannot re-configure: drop it, so the next start configures it fresh with the new names."""
+    cache = bdir / "CMakeCache.txt"
+    if cache.exists() and QFN_OLD_CACHE.search(cache.read_text(errors="replace")):
+        say(f"  {bdir.name}: engines/qfn's build options were renamed SAGUARO_*, re-configuring it from scratch ...")
+        shutil.rmtree(bdir, ignore_errors=True)
+
+
 def arch_setting(archs) -> str:
     """CMAKE_CUDA_ARCHITECTURES for these GPUs: the compute capabilities of the cards choose_gpus() took, by name -
     never "native", which also builds for every other card in the PC (a Quadro P400 display card beside V100s: sm_61,
@@ -2458,6 +2471,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+    fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
     build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
     stopped = cmake_steps(conf, build, env, "build-saguaro.bat", nvcc=nvcc)
@@ -2739,6 +2753,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
+    fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
     say("  Compiling Saguaro for AMD " + ", ".join(pc["archs"]) + " ...")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)], env,
@@ -2803,7 +2818,8 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     out = BUILD / "qfn"
     conf = [cmake] + (["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else [])
     conf += ["-S", str(ROOT / "engines" / "qfn" / "metal"), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release",
-             f"-DMETAL_CPP_DIR={mcpp}", f"-DSTRATA_GGML_DIR={llama}"]
+             f"-DMETAL_CPP_DIR={mcpp}", f"-DSAGUARO_GGML_DIR={llama}"]
+    fresh_qfn_build(out)                  # (a cache of before the SAGUARO_* rename cannot re-configure)
     say(f"  Compiling {QFN_SHOWN}'s engine for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps(conf, [cmake, "--build", str(out), "--target", "strata", "-j", str(os.cpu_count() or 4)],
                    dict(os.environ), ""):
@@ -8090,6 +8106,7 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
     cmake = pick_cmake()
     if cmake is None:
         return False
+    fresh_qfn_build(QFN_VBUILD)           # (a cache of before the SAGUARO_* rename cannot re-configure)
     hip = pc.get("backend") == "hip"
     gen = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$",
                     (QFN_VBUILD / "CMakeCache.txt").read_text(errors="replace"), re.M) \
@@ -8100,10 +8117,10 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
     archs = meta.get("archs") or pc.get("archs") or []
     conf += ["-S", str(ROOT / "engines" / "qfn" / "tools" / "vision"), "-B", str(QFN_VBUILD),
-             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSTRATA_PORTABLE=OFF"]
+             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
     env = vcvars = bindir = None
     if hip:
-        conf += ["-DSTRATA_VISION_HIP=ON", "-DSTRATA_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+        conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
         if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
                                                        #  as the engine and vision-glm)
             root, clang, bindir, env = hip_toolchain(pc)
@@ -8115,7 +8132,7 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     else:
-        conf += ["-DSTRATA_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+        conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
                  f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
                  *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
                  *host_compiler_defs(meta.get("host_compiler"))]   # (the engine's host g++ too: CUDA 12.0 on a P40

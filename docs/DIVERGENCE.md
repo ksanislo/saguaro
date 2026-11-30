@@ -639,9 +639,10 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `saguaro/amd-ds4mm3` lineage, together with the CONTRIBUTING change that makes AMD a supported platform. Reverting
    the 11-22 fixes, the syntax check reported exactly those 12 errors plus MiniMax's `'+f'` asm constraint, which the
    name scan missed (ref/reports/REPORT-amd-ds4-mm3.md:30).
-4. **QFN built inside the top project.** Where: `CMakeLists.txt:1787-1808` - `-DSAGUARO_QFN=ON` builds `engines/qfn`
-   with this configure's generator, compilers and CPU ISA floor (`-DSTRATA_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
-   and takes the pre-Turing path (`STRATA_EXPERIMENTAL_SM60`) only when every arch is < 75 - so a mixed `--gpus` list
+4. **QFN built inside the top project.** Where: the `qfn_engine` section of `CMakeLists.txt` (the `SAGUARO_QFN`
+   block) - `-DSAGUARO_QFN=ON` builds `engines/qfn`
+   with this configure's generator, compilers and CPU ISA floor (`-DSAGUARO_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
+   and names the pre-Turing archs (their sub-list) only when every arch is < 75 - so a mixed `--gpus` list
    warns instead of building a binary with no kernel image for the old card, and the sub-build inherits the setup's
    ninja (`CMAKE_MAKE_PROGRAM`), which a PC without ninja on PATH needs. Helpers: `tools/qfn/build.sh`,
    `tools/qfn/build_hip.sh`, the `qfn-hip-compile` CI job (`.github/workflows/tests.yml:53`), `tools/qfn/kl.py` (the
@@ -729,8 +730,20 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   `maya_llamacpp` everywhere, and our copies of a92df34f6 / 7f8804760 test `MAYA_USE_HIP` (upstream's own test still
   tests `STRATA_USE_HIP` after its rename, which turns GLM decode graphs on by default in its HIP builds).
   ref/reports/REPORT-upstream-v1.1.75.md:34-68.
+- **engines/qfn's CMake options (1.2.5)**: every `STRATA_X` build option, cache variable and the compile-time
+  defines derived from them in Strata's own project became `SAGUARO_X` (`-DSAGUARO_ENABLE_CUDA`, `-DSAGUARO_GGML_DIR`,
+  ...), and - unlike the top project's v1.1.75 step - with no alias: a configure passed an old `-DSTRATA_X`, or an
+  old build folder whose cache still holds one, fails with one line per name naming its `SAGUARO_X` replacement
+  (`engines/qfn/cmake/saguaro_old_names.cmake`). Target and output names (`strata` -> `saguaro-qfn`, the
+  `libstrata_kq*` ABI), the `strata_*` target names, the engine's version string and its `STRATA_VERSION` define,
+  and the C++'s internal macros are unchanged. The same release dropped upstream's
+  `-DSTRATA_EXPERIMENTAL_SM60` opt-in gate for GPUs below compute capability 7.5: for Saguaro the P40 (sm_61) is a
+  supported, tested tier and the V100 (sm_70) is kept, so naming sm_60/61/70 in `CMAKE_CUDA_ARCHITECTURES` builds
+  them with no flag and what the gate switched on (the pre-Turing code paths, the MSVC shared-CUDA-runtime line)
+  follows the arch list instead (`SAGUARO_PRE75_BUILD`, from `_strata_pre75`).
 - **Left with the old names on purpose**: `engines/qfn`, `tools/qfn` and the generated `serve/qfn_engine.py` (QFN is
-  Strata's own CMake project, so its `SAGUARO_QFN` sub-build keeps its `-DSTRATA_*` arguments); the Strata pack format
+  Strata's own CMake project: its targets keep upstream's names; its build options moved to `SAGUARO_*` with 1.2.5,
+  see the item above); the Strata pack format
   (`src/strata_fmt`), `tools/strata/` and the Python module names; the quant names; the browser's `maya.*` keys; and
   `tools/maya_bench.py`, whose filename is kept to ease merges. ref/reports/REPORT-upstream-v1.1.75.md:50-57, 86.
 - **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5),

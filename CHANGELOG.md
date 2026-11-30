@@ -111,6 +111,13 @@ the one item marked as such.
   with the same tokens either way, and sm_61 gets its own defaults table - empty until a P40 sweep measures it
   (`SAGUARO_SM61_DEFAULTS=0` turns it off). A Pascal card runs exactly the code it ran before until a measurement
   says otherwise.
+- **engines/qfn's build options are `SAGUARO_*` now, and its Pascal / Volta build needs no flag:** every
+  `STRATA_*` option, cache variable and derived define of Strata's own project is renamed (`-DSAGUARO_ENABLE_CUDA`,
+  `-DSAGUARO_GGML_DIR`, ... - no aliases: an old `-DSTRATA_X` fails the configure naming its `SAGUARO_X`
+  replacement, and a build folder whose cache still holds the old names re-configures from scratch on the next
+  start), and naming sm_60/61/70 in `CMAKE_CUDA_ARCHITECTURES` builds them outright: upstream's
+  `-DSTRATA_EXPERIMENTAL_SM60` gate is gone, the pre-Turing paths follow the arch list. Target and output names
+  (`saguaro-qfn`, the `libstrata_kq*` ABI) and the engine version string are unchanged.
 
 **Hy4-Flash**
 - **The K/V grows with what a conversation writes** (CUDA): the streamed host rows pin in 32K-position steps (the
