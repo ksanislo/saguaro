@@ -497,11 +497,21 @@ struct Model::Impl {
         int dev = 0;
     };
     struct ParkJob {
-        bool live = false;
+        // the slot's in-use flag, and the only word two threads touch about a job: park_begin (the serve thread)
+        // claims it LAST, once the job is planned, and park_end (a park worker) clears it LAST, once every field
+        // is torn down - so park_begin's scan never takes a slot whose last job is still being emptied beside it
+        // (the write lambda's park_end runs while the serve loop keeps decoding, request N+1's park_begin beside it)
+        std::atomic<bool> live{false};
         int n = 0;
         uint8_t* dst = nullptr;
         size_t bytes = 0;
         std::vector<ParkPlan> plans;   // (the layers' plans, capacity L.size() from the first park: reused every one)
+        ParkJob() = default;
+        ParkJob(const ParkJob&) = delete;
+        ParkJob& operator=(const ParkJob&) = delete;
+        ParkJob(ParkJob&& o) noexcept   // (only the vector's first sizing needs it; the slots never move after)
+            : live(o.live.load(std::memory_order_relaxed)), n(o.n), dst(o.dst), bytes(o.bytes),
+              plans(std::move(o.plans)) {}
     };
     std::vector<ParkJob> park_jobs;   // (sized at the first park, then never reallocated: no allocation per park)
     std::vector<uint16_t> ic_scratch;   // (state_save / state_load's index-key rows: grown, not allocated per call)
@@ -4804,13 +4814,12 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
     }
     int id = -1;
     for (size_t i = 0; i < I.park_jobs.size(); ++i)
-        if (!I.park_jobs[i].live) { id = (int) i; break; }
+        if (!I.park_jobs[i].live.load(std::memory_order_acquire)) { id = (int) i; break; }
     if (id < 0) {
         err = "saved conversations: no park buffer free";
         return -1;
     }
     Impl::ParkJob& j = I.park_jobs[(size_t) id];
-    j.live = true;
     j.n = n;
     j.dst = dst;
     j.bytes = want;
@@ -4846,8 +4855,7 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
     }
     const auto bail = [&](const std::string& why) {
         cudaSetDevice(prev);
-        j.live = false;
-        j.plans.clear();
+        j.plans.clear();   // (live was never set: the slot is still nobody's)
         err = why;
         return -1;
     };
@@ -4862,12 +4870,13 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
         if (cudaEventRecord(d.park_gate, d.s) != cudaSuccess) return bail("park: the gate did not record");
     }
     cudaSetDevice(prev);
+    j.live.store(true, std::memory_order_release);   // (claimed last: a worker that gets this id sees a whole job)
     return id;
 }
 bool Model::park_capture(int id, std::string& err) {
     if (tpe) return false;
     auto& I = *p;
-    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live) {
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
         err = "park: no such job";
         return false;
     }
@@ -4941,7 +4950,7 @@ bool Model::park_capture(int id, std::string& err) {
 bool Model::park_write(int id, std::FILE* f, std::string& err) {
     if (tpe) return false;
     auto& I = *p;
-    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live) {
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
         err = "park: no such job";
         return false;
     }
@@ -4955,7 +4964,7 @@ bool Model::park_write(int id, std::FILE* f, std::string& err) {
 void Model::park_end(int id) {
     if (tpe || p->D.empty()) return;
     auto& I = *p;
-    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live) return;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) return;
     int prev = 0;
     if (cudaGetDevice(&prev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -4967,12 +4976,12 @@ void Model::park_end(int id) {
     }
     cudaSetDevice(prev);
     Impl::ParkJob& j = I.park_jobs[(size_t) id];
-    j.live = false;
     j.n = 0;
     j.dst = nullptr;
     j.bytes = 0;
     j.plans.clear();
-}
+    j.live.store(false, std::memory_order_release);   // (last: the slot reads free only once it is wholly empty, so
+    }                                                 //  a park_begin beside this worker cannot take a half-torn job)
 
 int Model::chunk() const { return tpe ? 0 : p->run_chunk(); }
 int Model::chunk_max() const { return tpe ? 0 : p->o.chunk; }
