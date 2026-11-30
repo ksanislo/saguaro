@@ -4,7 +4,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/program/tier_stats.hpp"
 
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(SAGUARO_NATIVE_EXPERTS)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "ggml.h"
 #endif
@@ -189,7 +189,7 @@ void test_canonical_layout() {
     require(source.release(0, 0) == 0, "a closed file source released pages");
 }
 
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(SAGUARO_NATIVE_EXPERTS)
 void test_native_variable_layout() {
     using namespace strata::core;
     using namespace strata::kernels::cpu;
@@ -1098,7 +1098,7 @@ int main(int argc, char** argv) {
         test_canonical_layout();
         test_unbuffered_reads();
         test_io_prefetch();
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(SAGUARO_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif
         if (argc == 2 && std::string(argv[1]) == "--rotation-gpu") {

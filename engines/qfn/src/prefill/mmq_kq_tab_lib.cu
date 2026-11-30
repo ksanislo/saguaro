@@ -1,5 +1,5 @@
 // src/prefill/mmq_kq_tab_lib.cu - strata_kq_tab: the pointer-table MMQ (moe_mmq_tab.cuh) for the K-quant experts
-// (and any type CMake's STRATA_MMQ_TAB_KQ_TYPES adds), so SAGUARO_MMQ_DIRECT=1 reads resident UD-Q4/Q5/Q6_K_XL experts
+// (and any type CMake's SAGUARO_MMQ_TAB_KQ_TYPES adds), so SAGUARO_MMQ_DIRECT=1 reads resident UD-Q4/Q5/Q6_K_XL experts
 // in their cache slots.  A library of its own, like strata_kq: the engine loads every kernel of a module at start
 // (CUDA_MODULE_LOADING=EAGER), and these load only when the switch is on.  Built from the same mmq.cuh, flags and
 // architectures as strata_kq, whose mul_mat_q_case runs the gathered products: same tiles, same launch, same bits.
@@ -30,19 +30,19 @@ ggml_backend_cuda_context* ctx_for(int dev) {
 int dispatch(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args* a, const sm::mmq_x_tab* tab, cudaStream_t s) {
 #define STRATA_KQ_TAB_CASE(T) case T: return ctx == nullptr ? 1 : (int) sm::mul_mat_q_tab_case<T>(*ctx, *a, *tab, s)
     switch (t) {
-#if defined(STRATA_KQ_TAB_HAS_Q4_K)
+#if defined(SAGUARO_KQ_TAB_HAS_Q4_K)
         STRATA_KQ_TAB_CASE(GGML_TYPE_Q4_K);
 #endif
-#if defined(STRATA_KQ_TAB_HAS_Q5_K)
+#if defined(SAGUARO_KQ_TAB_HAS_Q5_K)
         STRATA_KQ_TAB_CASE(GGML_TYPE_Q5_K);
 #endif
-#if defined(STRATA_KQ_TAB_HAS_Q5_1)
+#if defined(SAGUARO_KQ_TAB_HAS_Q5_1)
         STRATA_KQ_TAB_CASE(GGML_TYPE_Q5_1);
 #endif
-#if defined(STRATA_KQ_TAB_HAS_Q6_K)
+#if defined(SAGUARO_KQ_TAB_HAS_Q6_K)
         STRATA_KQ_TAB_CASE(GGML_TYPE_Q6_K);
 #endif
-#if defined(STRATA_KQ_TAB_HAS_Q8_0)
+#if defined(SAGUARO_KQ_TAB_HAS_Q8_0)
         STRATA_KQ_TAB_CASE(GGML_TYPE_Q8_0);
 #endif
         default: return -1;

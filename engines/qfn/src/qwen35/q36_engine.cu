@@ -28,7 +28,7 @@
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "q36_kernels.cuh"
-#if defined(STRATA_Q36_CPU_POOL)
+#if defined(SAGUARO_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #endif
@@ -1074,7 +1074,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         }
         if (!K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff)) {
             err = L(l, "experts are ") + tg->type_name() + "/" + td->type_name() + ", which the native expert kernels " +
-                  "do not take (build with -DSTRATA_Q6K_EXPERTS=ON for Q6_K)";
+                  "do not take (build with -DSAGUARO_Q6K_EXPERTS=ON for Q6_K)";
             return false;
         }
         y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
@@ -1238,7 +1238,7 @@ struct Engine {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
         int32_t* slot_of_d = nullptr;
-#if defined(STRATA_Q36_CPU_POOL)
+#if defined(SAGUARO_Q36_CPU_POOL)
         strata::kernels::cpu::NativeFmt fmt;
 #endif
     };
@@ -1252,7 +1252,7 @@ struct Engine {
         const Layer& L = li < m->layers.size() ? m->layers[li] : m->mtp;
         return L.n_slots < (int) m->g.n_expert;
     }
-#if defined(STRATA_Q36_CPU_POOL)
+#if defined(SAGUARO_Q36_CPU_POOL)
     std::unique_ptr<strata::kernels::cpu::ExpertPool> pool;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
 #endif
@@ -2237,7 +2237,7 @@ struct Engine {
     /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats), their
     /// rows uploaded and merged into the entries' rows.
     void moe_hybrid_cpu(size_t li, int T) {
-#if defined(STRATA_Q36_CPU_POOL)
+#if defined(SAGUARO_Q36_CPU_POOL)
         namespace C = strata::kernels::cpu;
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
@@ -2879,7 +2879,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      ms_since(t0) / 1000.0);
         return true;
     }
-#if !defined(STRATA_Q36_CPU_POOL)
+#if !defined(SAGUARO_Q36_CPU_POOL)
     (void) threads;
     (void) hybrid_t;
     err = "the routed experts (" + std::to_string(total >> 20) + " MiB) do not fit in VRAM, and this build has no CPU "

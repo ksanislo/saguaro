@@ -22,7 +22,7 @@
 // group too (SAGUARO_MMQ_RESIDENT_SORT_NE) is reported, not required.
 // The K-quant experts' types (Q4_K / Q5_K / Q6_K gate/up, Q5_1 down, and the Q4_K + Q5_1 / Q4_K + Q8_0 / Q5_K + Q8_0
 // pairs of UD-Q4_K_XL) get the same parts when the build has their pointer table (strata_kq_tab, run with
-// SAGUARO_MMQ_KQ=1 SAGUARO_MMQ_DIRECT=1); every type is checked only if CMake's STRATA_TAB_TEST_TYPES lists it, and a
+// SAGUARO_MMQ_KQ=1 SAGUARO_MMQ_DIRECT=1); every type is checked only if CMake's SAGUARO_TAB_TEST_TYPES lists it, and a
 // listed type without a table, or an unlisted one with a table, fails.
 // Exit 77 without a CUDA device of sm_75 or newer or without the pointer-table build.
 #include "strata/prefill/moe_mmq.hpp"
@@ -87,10 +87,10 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
     }
 }
 
-// CMake's STRATA_TAB_TEST_TYPES: the types this build must have a pointer table for (ggml names, any case)
+// CMake's SAGUARO_TAB_TEST_TYPES: the types this build must have a pointer table for (ggml names, any case)
 bool tab_expected(ggml_type t) {
-#if defined(STRATA_TAB_TEST_TYPES)
-    std::string list = STRATA_TAB_TEST_TYPES, name = ggml_type_name(t);
+#if defined(SAGUARO_TAB_TEST_TYPES)
+    std::string list = SAGUARO_TAB_TEST_TYPES, name = ggml_type_name(t);
     for (auto& c : list) c = (char) std::tolower((unsigned char) c);
     for (auto& c : name) c = (char) std::tolower((unsigned char) c);
     size_t i = 0;
@@ -586,7 +586,7 @@ int main() {
                                   GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q6_K}) {
             const bool has = mmq::tab_fits((int) t, 1280) || mmq::tab_fits((int) t, 2560);
             if (has != tab_expected(t)) {
-                std::printf("FAIL: %s %s a pointer table (STRATA_TAB_TEST_TYPES %s it)\n", ggml_type_name(t),
+                std::printf("FAIL: %s %s a pointer table (SAGUARO_TAB_TEST_TYPES %s it)\n", ggml_type_name(t),
                             has ? "reports" : "has no", tab_expected(t) ? "lists" : "does not list");
                 return 1;
             }

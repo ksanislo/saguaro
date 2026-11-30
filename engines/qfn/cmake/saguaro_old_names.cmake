@@ -1,0 +1,27 @@
+# cmake/saguaro_old_names.cmake - engines/qfn's build options are SAGUARO_* since 1.2.5, with no aliases (Ken: no
+# legacy names).  A configure that is still passed one -DSTRATA_X - or a build folder whose cache still holds one -
+# fails here with one line per name saying what replaced it, so old scripts and old caches never silently build the
+# wrong thing.  Include it first thing, before any option().  (STRATA_VERSION is a version string the engine prints
+# and saved conversations are keyed on, not a build option: it stays.)
+get_cmake_property(_saguaro_cache CACHE_VARIABLES)
+set(_saguaro_old "")
+foreach(_v IN LISTS _saguaro_cache)
+  if(_v MATCHES "^STRATA_(.+)$" AND NOT _v STREQUAL "STRATA_VERSION")
+    list(APPEND _saguaro_old "${_v}")
+  endif()
+endforeach()
+if(_saguaro_old)
+  list(SORT _saguaro_old)
+  set(_saguaro_msg "engines/qfn's build options are named SAGUARO_* since 1.2.5; the old STRATA_ names are gone (no aliases):")
+  foreach(_v IN LISTS _saguaro_old)
+    if(_v STREQUAL "STRATA_EXPERIMENTAL_SM60")
+      string(APPEND _saguaro_msg "\n  ${_v}: the opt-in gate is gone - name the sm_60/61/70 archs in CMAKE_CUDA_ARCHITECTURES and they build; nothing replaces it")
+    else()
+      string(REGEX REPLACE "^STRATA_" "SAGUARO_" _n "${_v}")
+      string(APPEND _saguaro_msg "\n  ${_v}: use ${_n} instead (delete the old entry from this cache and pass -D${_n}=...)")
+    endif()
+  endforeach()
+  message(FATAL_ERROR "${_saguaro_msg}")
+endif()
+unset(_saguaro_old)
+unset(_saguaro_cache)

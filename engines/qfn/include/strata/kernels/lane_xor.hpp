@@ -11,7 +11,7 @@
 
 template <int M>
 __device__ __forceinline__ float strata_lane_xor(float v) {
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_WAVE64) && !defined(STRATA_XOR_BPERMUTE) && \
+#if defined(SAGUARO_USE_HIP) && !defined(STRATA_HIP_WAVE64) && !defined(STRATA_XOR_BPERMUTE) && \
     (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
     const int x = __builtin_bit_cast(int, v);
     int r;
