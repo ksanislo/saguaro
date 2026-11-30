@@ -719,6 +719,8 @@ struct SlotStore {
         for (const auto& kv : parks) {
             const Park& pr = *kv.second;
             const int* t = pr.toks(pool);
+            if (t == nullptr) continue;   // (the same guard save()'s duplicate-park check makes: a park's tokens are
+                                          //  read out of its pool block, and a block that is not there is no match)
             size_t n = 0;
             while (n < pr.n && n + 1 < ids.size() && t[n] == ids[n]) ++n;
             if (n > from + 256 && n >= min_tokens / 2) {
