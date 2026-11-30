@@ -90,9 +90,12 @@ that outranks them for a conversation.
   row shows the new level and the dot at once, and the next `/metrics` tick confirms the same values - the
   server stays the truth.
 - **The fixed-table rules (PROPOSAL change 4, ADDENDUM 1) hold**: the column stays the fixed 28px and the
-  row its 40px - the choices are absolute and open RIGHT, inside the row's own box, so a cell's
-  `overflow:hidden` never clips them (the popover is a descendant, so the hover survives the badge→choices
-  move), nothing else on the page moves, and it works inside `.twrap`'s sideways scroll at the phone width.
+  row its 40px - the choices are absolute and open RIGHT, inside the row's own box. An absolute box is
+  clipped by every `overflow:hidden` cell between it and its containing block, so the P cell - whose only
+  content is the control, nothing to ellipsize - is the one td set to `overflow:visible`
+  (`.t-conv td:first-child`); every other cell keeps the ellipsis rule, nothing else on the page moves, and
+  inside `.twrap`'s sideways scroll at the phone width the choices open into the table's 820px, never out of
+  the scroll box.
   Only existing `--st-*` tokens (surface, line-strong, shadow-soft, accent, r-pill), light + dark from the
   pair; `tokens.css`/`components.css` needed no change, and no formatter from `lib.js` was new.
 - **The "set here" dot**: a 5px accent dot on the badge's corner (`prio__set`, ringed in the surface so it
