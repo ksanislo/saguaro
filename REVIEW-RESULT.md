@@ -1,129 +1,119 @@
-**FIX-FIRST** (manager, card batch 18): the HIP build fails - see CARD-RESULT-batch18.md.
-
-# REVIEW-RESULT - G12 (hy4 elastic K/V on HIP + mem_vs_ctx double count), diff fba6d7e02..79970cd38
-
 **MERGE-WITH-NITS**
 
-Reviewed `git diff fba6d7e028debffcd2ca6526b7bd35bf6b7e43fb..HEAD` (9 files: `src/hy4/hy4_model.cu`,
-`src/hy4/hy4_elastic.hpp`, `CMakeLists.txt`, `tools/mem_vs_ctx.py`, `tools/test_mem_vs_ctx.py`, `saguaro.py`,
-`docs/HY4-FLASH.md`, `docs/DIVERGENCE.md`, the report) against `PLAN-g12-hy4-hip-elastic.md` and
-`REPORT-g12-hy4-hip-elastic.md`. No correctness bug found; the findings below are log-accuracy and latent-race
-nits, none blocking. No code was edited.
+# REVIEW-RESULT - G12 (hy4 elastic K/V on HIP + mem_vs_ctx double count), diff fba6d7e02..591856c11
+
+Re-review of `git diff fba6d7e028debffcd2ca6526b7bd35bf6b7e43fb..HEAD` (HEAD `591856c11`) against
+`PLAN-g12-hy4-hip-elastic.md` and `REPORT-g12-hy4-hip-elastic.md`, this round carrying the previous review
+(`b79b29dde`, MERGE-WITH-NITS), the card's batch-18 FIX-FIRST (`60e24b571`) and the fix round (`FIX-REPORT.md`)
+into the diff. All five old nits are fixed in code and re-verified here (NOTE gated on `lazy` `src/hy4/hy4_model.cu:4660`;
+`hip_vmm` whole-published `std::atomic<int>` `:2057-2071`; the give-back restores the caller's device `:4241-4248`; the
+`_WIN32` probe guard `:324`, GLM's spelling at `src/core/glm_model.cu:924`; the ik2 minimum guard at `:409-430`, checked
+against `src/ik2/ik2_vmm.hpp:358-380`); the card's build failure is fixed at its five sites and the card rerun PASSes
+(`CARD-RESULT-batch18b.md`). No correctness bug found this round; the findings are a code comment that overclaims and
+drifted report line numbers. No code was edited.
 
 ## Findings by severity
 
-1. **LOW - the probe NOTE can print on the eager fallback it contradicts.** `src/hy4/hy4_model.cu:4640-4642` prints
-   `NOTE the host-pointer attribute is refused here, but a registered page answers with its own address: the rows'
-   pin grows with use` whenever `kv_host_proved` is set - even if `GranuleArena::open` then fails and
-   `kv_host_rows` falls back to the whole-context `cudaHostAlloc` (`:4180-4194`), in which case the same log shows
-   the EAGER INFO line (`kv_host_gb=9.16 ... every position in pinned memory`, `:4636-4638`) plus its own
-   `NOTE elastic pinned rows off` (`:4183-4184`). The report's open question 2 reads "no NOTE line at all = the
-   eager path by refusal"; this edge prints the NOTE *with* an eager start, and would mis-read card-test item 3
-   ("appears exactly once ... where the arena opened by the probe"). One-word fix: gate on `lazy` (arena present,
-   `:4627-4629`) as well as `kv_host_proved`.
+1. **NIT - `kv_vram_off_once`'s comment claims a charge that one call path did not make.**
+   `src/hy4/hy4_model.cu:4253-4255`: "The plan already charged the context (`vram_lazy` false), so the start is the
+   pre-G3 start." True for three of the five call sites - `:4517`, `:4551` (granule 0 ⇒ `hip_vmm_here` false ⇒
+   `charged_rows` charges `max_ctx`) and the stubs `:4609`/`:4613` (macro off ⇒ `vram_lazy` false, and `:4490` charges
+   `min(rows, kv_charge_cells())` = the whole rows anyway). False for the two "... range of N MiB was not reserved"
+   sites (`:4514`, `:4548`): reaching `hipMemAddressReserve` means `vmm_granule != 0`, so `hip_vmm_here` was true, the
+   plan charged one elastic step, and `gp.alloc` then takes the whole context - the start spends more than the plan
+   charged, exactly CUDA's pre-existing reserve-failure fallback (`:4329`, `:4365`), which disagrees the same way
+   without saying anything. The NOTE's own text stays true, and the failure needs a driver whose granule probe passes
+   yet refuses an allocation-granularity-rounded VA - rare, and mixed-rig open question 3 already frames the family.
+   Worth a sentence in the comment ("except where the reserve itself failed - then the plan under-charged, as CUDA's
+   fallback at `:4329` does").
 
-2. **LOW - `hip_vmm_here()` caches through a transient `0`.** `src/hy4/hy4_model.cu:2049-2061`: the writer stores
-   `hip_vmm = 0` before the probe loop and the final value after, over a plain `mutable int`. A second concurrent
-   reader could observe the intermediate `0` and return false for the load forever (plan charges the whole context
-   while `kv_reserve_rows` still reserves elastically - under-safe direction, a moved placement, not corruption),
-   and the unsynchronized read/write is a formal data race. Today every caller is the load thread (planning through
-   `kv_charge_cells` `:2066-2068`, `caches()` `:4602+`; the `placer` thread at `:5599` touches neither), so this is
-   latent, and it matches the existing `kv_host_lazy` style (`:4126-4145`) - but a `std::atomic<int>` or compute-
-   into-a-local-then-publish would cost nothing.
+2. **NIT - the report's engine line numbers drifted when the nit fixes added lines.**
+   `REPORT-g12-hy4-hip-elastic.md` cites `host_elastic` `:4126` (now `:4136`), `every_device_registers_at_own_address`
+   `:4149` (`:4159`), `kv_host_give_back` `:4226` (`:4236`), the probe NOTE `:4641` (`:4658-4662`), `kv_vram_off_once`
+   `:4242` (`:4256`), the HIP VMM branch `:4408-4585` (`:4419-4604`), `vmm_granule` `:406` (`:409`), `vram_lazy` `:2036`
+   (`:2044`), `hip_vmm_here` `:2049` (`:2057`); `saguaro.py:8923`/`:8950` and `serve/server.py:10466-10486` are exact.
+   `02d26d66f` moved only section 2b's `vmm_granule` line; section 8's commit table likewise stops at the first six
+   commits (the fix round lives in `FIX-REPORT.md`). Prose-only, but the report is what the next card reader follows.
 
-3. **NIT - `kv_host_give_back()` leaves the last GPU of `G` current.** `src/hy4/hy4_model.cu:4231-4234` sets each
-   device to drain it and never restores the previous current device - new on CUDA-with-arena (base touched no
-   device here; on the eager/`arena==null` path the `any` check at `:4227-4230` returns early, so the OFF paths
-   stay untouched, as claimed). Benign in this engine: every call site is followed by work that sets the device per
-   operation (the `restart()` closures `:11444`, `:11684`, the warm-up `:11831` all lead into `forward`, and the
-   pre-existing `state_load` at `:12319-12324` already leaves a device set and continues), but a caller that ever
-   assumed the inherited current device would now be wrong. Worth a restoring `cudaGetDevice`/`cudaSetDevice` pair
-   like `every_device_registers_at_own_address` already does at `:4150-4157`.
+3. **INFO - the flag's ON side has no test-module pin.** `HY4_AMD_RECOMMENDED = True` (four equal AMD cards → `hy4`)
+   is verified only by the report's inline re-call (section 5); `tools/test_setup_amd.py:94` pins the OFF reading
+   (`glm`) - correctly, since the flag is `False` at `saguaro.py:8923` and the clause at `:8950` reduces to the base
+   reading - and that module is outside this plan's run-set anyway. When the manager flips the flag on this card
+   result, a pin should ride with it.
 
-4. **NIT - probe guard differs from GLM's.** `src/hy4/hy4_model.cu:326` uses `#if !defined(__linux__)`;
-   GLM's identical probe (`src/core/glm_model.cu:924-926`) uses `#if defined(_WIN32)`. Hy4 builds for neither
-   macOS nor BSD ("Windows and Mac: not built", `docs/HY4-FLASH.md`), so the two agree in practice; it only means
-   a hypothetical non-Linux, non-Windows port answers false without the round trip GLM would still attempt.
+4. **INFO - "equal" in report section 6 item 1 is the tool's 2% rule in practice.**
+   `CARD-RESULT-batch18b.md:2` reads 2501 vs 2460 experts between 32K and 131K: `tools/mem_vs_ctx.py:27-28`,
+   `:609-610` pass placement figures that differ by at most 2%, and 41/2501 = 1.6% - so the PASS is the tool's verdict,
+   not bit-equality; a residual 1.6% of placement still weighs the ceiling somewhere the charge does not flatten.
+   Know it before reading the next card row as "the two starts differ".
 
-5. **NIT - HIP `vmm_granule` trusts RECOMMENDED without ik2's guard.** `src/hy4/hy4_model.cu:406-420` uses the
-   RECOMMENDED granule as both the support test and the rounding; ik2 first checks the MINIMUM and accepts
-   RECOMMENDED only when `rec >= min && pow2` (`src/ik2/ik2_vmm.hpp:358-380`). A driver reporting a recommended
-   smaller than the minimum would pass `hip_vmm_here`, reserve successfully, then fail every grow's
-   `hipMemCreate`/`hipMemMap` - per-request `elastic KV rows ... cannot back` errors (`:4547-4554`) instead of the
-   honest eager start. Same shape as the CUDA branch (which also asks RECOMMENDED), so consistency argues it can
-   stand; the card rerun will show it if gfx1201 ever disagrees.
-
-6. **INFO - the alignment-0 reservation is the proven half of ik2's two-step.** hy4 reserves at alignment 0 always
-   (`src/hy4/hy4_model.cu:4479`, `:4516`); ik2 tries the recommended alignment first and drops to 0 only after a
-   first-commit `hipMemSetAccess` refusal on a fresh range (`src/ik2/ik2_vmm.hpp:434-448`). The deviation is the
-   documented card row (recommended-aligned reservations land only their offset-0 step), and QFN's always-0 shape -
-   report section 2b says so; the fallbacks (whole allocation + once-line) are complete either way.
-
-7. **INFO - the grow's plain `cudaMemset` is the safe, not the fast, choice.** `src/hy4/hy4_model.cu:4457-4463`:
-   on HIP a plain memset is a device-wide wait (`src/ik2/ik2_main.cu:10833`), and ik2 uses a stream memset on the
-   engine stream. hy4 cannot copy that choice cheaply: all its engine streams are `cudaStreamNonBlocking`
-   (`src/hy4/hy4_model.cu:2440`, `:3490-3492`), so a NULL-stream async memset would not be ordered before them -
-   the blocking memset is what actually guarantees the span is zero before any kernel names it, and it costs one
-   wait per grow (O(log) per conversation). Correct as written; the comment could say why not `MemsetAsync`.
-   The zeroing itself is real value: `caches()` skips the pooled `cudaMemset` exactly for the elastic path
-   (`:4617-4618`, `:4650-4651`, "born zeroed" was an undocumented driver courtesy the eager rows never had).
-
-8. **INFO - one intentional CUDA-visible change.** `host_elastic()` `src/hy4/hy4_model.cu:4126-4145` now probes on
-   any backend where the driver *refuses* `CanUseHostPointerForRegisteredMem`, where G3 pinned the whole context
-   there. That is P125w's gate (`include/maya/core/granule_arena.hpp:56`), exactly what GLM/QFN do; where the
-   promise is given the answers are identical, and `HY4_KV_HOST_ELASTIC=0` skips both attribute and probe
-   (`:4130-4138`). The report states this precisely ("unchanged where the driver gives it").
-
-9. **INFO - mixed-rig charge/allocation disagreement** (`hip_vmm_here()` all-or-nothing over `G` while
-   `kv_reserve_rows` falls back per GPU) is correctly recorded as the report's open question 3 and predates this
-   branch on CUDA.
+5. **INFOs that stand from the last round (each recorded, no action owed):** alignment-0 reservation is ik2's/QFN's
+   proven shape (`:4496`, `:4531` vs `src/ik2/ik2_vmm.hpp:488`, `engines/qfn/src/core/vmm.cpp:358`); the grow's
+   blocking `cudaMemset` is the deliberate ordering - the comment the review asked for is in at `:4471-4476`;
+   the probe gate is intentionally CUDA-visible where the driver refuses the promise (`:4151`, P125w's, as
+   `src/core/glm_model.cu:1001-1003`); the mixed-rig all-or-nothing charge vs per-GPU fallback is open question 3 and
+   predates the branch on CUDA. One addition: `-Wpointer-arith -Werror=pointer-arith` ride after `-w`
+   (`tools/hip_syntax_check.py:67`) and the fence showed a plain gcc swallows them there - so off the card the
+   `void_arith` scan (`tools/check_hip_compat.py:125`, `:236-246`, `:266`) is the check that carries the promise, as
+   `FIX-REPORT.md` states; on the card clang makes the arithmetic a hard error anyway (batch 18's log).
 
 ## The brief's checklist, verified
 
-- **OFF paths byte-identical where claimed.** `git diff` removes 11 lines in `hy4_model.cu`, all inside
-  `vram_lazy()` / `host_elastic()` / one stub comment - the CUDA `#if !defined(MAYA_USE_HIP)` VMM members
-  (`:4249-4407`) are untouched, and the base's `#ifdef MAYA_USE_HIP return false` only moved into
-  `hip_vmm_here()`'s macro-off path (`:2049-2061`, `:4590-4600`). `HY4_KV_VRAM_ELASTIC=0` short-circuits before
-  `hip_vmm_here` (`:2038-2039`, `:4472`, `:4506`); `HY4_KV_HOST_ELASTIC=0` never probes; eager give-back returns
-  before the drain. CUDA `vram_lazy`/`host_elastic` answers for ON and OFF match the base line for line.
-- **P125z2 (never unregister a range a queued access may name).** `kv_host_give_back` now drains every GPU
-  (`:4231-4234`) before `release`, only when a granule exists; teardown order holds (streams synced `:1389-1393` ->
-  `kv_vmm_free` `:1394` -> arena `release`/`close` `:1445-1449`); registration stays ahead of use (grow first in
-  `attn_core` `:6293-6294`; `state_load` syncs `:12319-12324` then backs `:12328-12332` before any copy `:12344`).
-- **Locks / threads / stdout.** No nested acquire: `KvVmm::mu` (`:4543`) guards `kv_vmm_back` alone - no other lock
-  inside it; rows and pools grow sequentially (`:6293-6294`); arena/pinner locks are taken on disjoint paths; no new
-  thread. The two new engine lines ride `info.push_back` (load-time, same as the existing `kv_said`/`kv_host_lazy`
-  style); the only new direct writer is `fprintf(stderr, ... unmap refused ...)` at teardown refusal
-  (`:4579-4584`), matching ik2's proven line.
-- **HIP branch is the sibling shape, call for call.** `hipMemCreate`-per-grow mapped whole at its own offset,
-  handle released at the map (`:4431-4467` vs `src/ik2/ik2_vmm.hpp:509-517`), one access grant per fresh span,
-  unmap exactly one allocation per `hipMemUnmap` at teardown (`:4573-4586` vs `ik2_vmm.hpp:455-474`), spans recorded
-  only on success (`:4465`), memset takes the reservation's own GPU (the `5f8751ee4` fix - and `state_load` calls
-  the grow while the last loop's device is current, `:12319-12331`, so it is load-bearing there). DFly2 shares the
-  trunk's `kvv` only when that layer is on the head's GPU (`:9393-9401`, `:9416-9418`), so a grow's device is the
-  caller's device everywhere else. `hipDeviceptr_t` used as the integer type throughout.
-- **Generated file rule.** `serve/qfn_engine.py` is not in the diff - nothing bypassed `tools/saguaro/extract_qfn_engine.py`.
-- **Tests exercise the change.** `tools/test_mem_vs_ctx.py:337-363` pins all three counting claims (batch-16
-  double copy reads 2501, DS4's two card lines with echoes still sum 6144, echo-only counts once); the echo regex
-  matches the real format (`serve/logctx.py:5`, `serve/server.py:10466-10486`, `logctx.stamp(ms=True)`). The HIP
-  branch itself is untestable in this fence (no ROCm) - mitigated as the report says (configure-gated snippet
-  `CMakeLists.txt:849-889` in ik2's exact shape `:1096-1133`, the call-for-call read, `check_hip_compat`).
-  `hy4_elastic_test` pins the arithmetic the HIP branch reuses unchanged; `saguaro.py`'s flag-off behavior is the
-  reading `tools/test_setup_amd.py:93-95` pins (that module is outside the plan's set - read, not run).
-- **No secrets, no paths outside the repo** in any changed line (the only `/opt/rocm` mention is the report's prose).
+- **Correctness.** Every HIP driver-failure path cleans up its own step: `hipMemMap` refusal releases the handle
+  (`:4455-4460`), the access refusal unmaps the fresh span (`:4465-4468`), the memset refusal unmaps (`:4478-4481`),
+  `spans` records only successes (`:4484`), and teardown unmaps exactly one create per `hipMemUnmap` span-by-span
+  (`:4595-4601`) - ik2's shape, where a multi-allocation unmap is refused whole. Grow ordering holds: the grow is the
+  first thing `attn_core` does (`:6313-6314`), `state_load` syncs every GPU (`:12339-12344`) and backs rows and pools
+  (`:12348-12353`) before any copy (`:12355+`), and the span is zeroed by a blocking memset taken on the
+  reservation's own device (`:4477-4478`) before anything names it. The five addresses walk as `(char*) base + off`
+  cast to `hipDeviceptr_t` after the sum (`:4455`, `:4465`, `:4467`, `:4480`, `:4596`) - no void* arithmetic remains
+  on a HIP-compiled line (re-verified below). The probe (`:323-342`) registers one backed page with the pinner's own
+  flags and demands `dp == host`, restoring the error state and unmapping on every path.
+- **OFF paths unchanged where promised.** CUDA `vram_lazy` is the base's predicate in two statements
+  (`:2044-2051`); `HY4_KV_VRAM_ELASTIC=0` returns before `hip_vmm_here` (`:2045-2046`) and before the granule/reserve
+  paths (`:4490-4491`, `:4525-4526`); `HY4_KV_HOST_ELASTIC=0` never probes (`:4139-4140`, probe only on
+  `want && !promised` `:4151`); the give-back's `any` check returns before any device call (`:4237-4240`), so the
+  eager/arena-less start is byte-for-byte the old one. The CUDA `#if !defined(MAYA_USE_HIP)` VMM members are untouched
+  - the diff's only mark there is the `#elif` at `:4419`. `hy4_elastic.hpp` is one comment. The one intended
+  OFF-adjacent change is the plan's ask: the once-said refusal NOTEs (`:4256-4261`, stub `:4609`/`:4613`) - an
+  explicit `=0` still short-circuits, and on a macro-off build it also says the true "no hipMemCreate / hipMemMap".
+- **P125z2.** `kv_host_give_back` drains every GPU (`cudaSetDevice` + `cudaDeviceSynchronize`, `:4244-4247`) only
+  when a granule exists, before `release` (`:4249-4250`), and restores the caller's device (`:4248`); registration
+  and mapping stay strictly ahead of the launches that name the bytes.
+- **Locks / threads / stdout.** `KvVmm::mu` is taken only at `:4562`; `kv_vmm_back` takes no lock, so no nesting;
+  rows, pools and host arena grow sequentially; `hip_vmm` is read and written only through `hip_vmm_here` on the
+  atomic, published whole from a local (`:2060-2069`). New lines ride `info.push_back` (`:4259`, `:4661`) - the
+  engine's batched style, no new interleaver; the only direct writer is the one-line teardown `fprintf(stderr, ...)`
+  (`:4597-4598`), matching ik2's. No new thread.
+- **Generated file rule.** `git diff fba6d7e02..HEAD -- serve/qfn_engine.py engines/` is empty; nothing bypassed
+  `tools/saguaro/extract_qfn_engine.py`.
+- **Tests exercise the change.** `tools/test_mem_vs_ctx.py:340-363` pins all three counting claims (the batch-16
+  double copy reads 2501, DS4's two card lines with their echoes still sum 6144, an echo-only log counts once), and
+  `SERVER_ECHO` (`tools/mem_vs_ctx.py:338`) matches the real stamped format produced by `StampedStdout`
+  (`serve/server.py:10466-10486`) through `tee_server_log` (`:10489`); `parse_placement` reads over the dedup
+  (`tools/mem_vs_ctx.py:371`) while untouched parsers keep the raw text. `hy4_elastic_test` guards the shared header
+  the HIP branch reuses unchanged. The HIP branch's fence-side coverage is the configure-gated snippet
+  (`CMakeLists.txt:849-887`, ik2's shape at `:1105-1131`) plus the scan; its real compile and run is the card - which
+  now PASSes both memory pairs.
+- **No paths outside the repo, no secrets.** The new code opens no files (the probe is an anonymous `mmap`; the VMM
+  calls are driver-only); the only absolute paths in the diff are the quoted compiler log inside
+  `CARD-RESULT-batch18.md`. `VERSION` stays `1.2.5-dev` with 1.2.5 unreleased, as open question 7 records.
 
-## Re-ran in this review (one at a time)
+## Re-ran in this review (one module at a time)
 
-Working tree clean at `79970cd38`; `ninja -C scratch/build-g12-hy4 maya-hy4 hy4_elastic_test` -> "no work to do"
+Working tree clean at `591856c11`; `ninja -C scratch/build-g12-hy4 maya-hy4 hy4_elastic_test -n` -> "no work to do"
 (the committed HEAD is what was built). `./scratch/build-g12-hy4/hy4_elastic_test` -> **ok**.
 `python -m unittest tools.test_mem_vs_ctx` -> **Ran 44, OK**. `python -m unittest tools.test_setup_hy4` ->
-**Ran 35, OK**. `tools/check_hip_compat.py` -> **clean**. `tools/hip_syntax_check.py` -> not runnable here
-(no `/opt/rocm`, same state the G11 review recorded) - the HIP branch's first real compile remains the card build,
-as the report states.
+**Ran 35, OK**. Beyond the plan's set, read-only: the `void_arith` function of `tools/check_hip_compat.py` run
+in-process says **clean at HEAD**, and against `60e24b571`'s `hy4_model.cu` it names **exactly** the card's five
+lines (4441, 4451, 4453, 4462, 4578) - both FIX-REPORT claims independently reproduced. `tools/hip_syntax_check.py`
+remains un-runnable in this fence (no ROCm clang, the state both prior rounds recorded); clang on the mortar card is
+its real execution, and batch 18b passed it.
 
 ## Bottom line
 
-The two #ifdefs the plan blamed are really fixed the way the plan asked (proof-gated host arena, ROCm's own VMM in
-the sibling engines' card-proven shape, the refusal named once in the log and the docs, the double count deduped
-with the two-card sum preserved, the recommendation down to one flag). The card rerun's checklist (report section 6)
-is the right next evidence; findings 1 and 3 are worth a touch in a follow-up before that rerun reads the logs.
+The plan's two #ifdefs are fixed in the sibling engines' card-proven shape, the double count is deduped with the
+two-card sum preserved, the AMD recommendation is one honest flag, the refusal paths say what they are once, and the
+mortar rerun that the last round called for the next evidence has arrived PASS - 2501 vs 2460 experts and a 75.9 MiB
+GPU diff between 32K and 131K, and the 1M start's 9.16 GB host pin gone. Nothing blocks: finding 1 is a two-line
+comment and finding 2 a line-number refresh in the report, each a follow-up touch.
