@@ -2,8 +2,8 @@
 template detected and rendered at every level a client names (its effort_map's names, thinking off as "none"), the
 messages it refuses as clients send them (a tool call's arguments as a JSON string, None content) taken, its answers
 - typed segments, not tags - read into reasoning, answer and tool calls however the stream is cut, its end of turn
-a stop, a required tool call opened in its own form, thinking off answered at once, and pictures read through the
-image encoder (refused in plain words without one).
+a stop, a required tool call opened in its own form, thinking off answered at once, "minimal" thinking at its own
+0.1 with no answer prefill, and pictures read through the image encoder (refused in plain words without one).
 
     python -m unittest serve.test_inkling2_frontend
 
@@ -245,6 +245,18 @@ class Serving(unittest.TestCase):
         got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": "none"})
         self.assertTrue(tok.decode(eng.prompts[-1]).endswith(USER + TEXT + "Weather in Paris?" + END))
         self.assertEqual((got["reasoning"], got["content"]), ("", "Hello."))
+
+    def test_minimal_effort_thinks_and_gets_no_answer_prefill(self):
+        # #1129's server half (the round-6 review's MEDIUM: nothing ran this): "minimal" is the template's own 0.1,
+        # not thinking off, so prepare() neither forces enable_thinking False nor opens the answer's text segment
+        # for it (server.py's prefill skip reads effort_name) - the model thinks first, and the parser opens the
+        # reasoning segment on the template's own mark even though prepare reports thinking off
+        svc, eng, tok = service(MODEL + THINK + "Thinking." + END + MODEL + TEXT + "Hello." + END)
+        got = answer(svc, {"messages": ASK, "reasoning_effort": "minimal"})
+        prompt = tok.decode(eng.prompts[0])
+        self.assertIn(EFFORT + "0.1" + END, prompt)                                # (0.1, not "none"'s 0)
+        self.assertTrue(prompt.endswith(USER + TEXT + "Weather in Paris?" + END))   # (no answer prefill)
+        self.assertEqual((got["reasoning"], got["content"]), ("Thinking.", "Hello."))
 
     def test_pictures_through_the_image_encoder(self):
         # the template's one placeholder becomes one image token a row of the encoder; the rows go with the request
