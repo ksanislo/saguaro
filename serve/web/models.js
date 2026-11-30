@@ -4,11 +4,11 @@
 // and deleting one (POST /api/models/delete: off the list, and with its downloaded files if asked; the running one after a
 // switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {api, ctxfmt, esc, fmt, headers, isPhone, modelLabel, relTime} from "./lib.js";
+import {api, ctxfmt, esc, fmt, isPhone, modelLabel, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {ctxHint, ctxStopsIn, ctxYarn, kvBytesToken, loadCtxInfo, unloaded} from "./server.js";
+import {ctxHint, ctxStopsIn, ctxYarn, kvBytesToken, loadCtxInfo, loadSwapModels, unloaded} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count)
@@ -946,25 +946,35 @@ function Card({m}) {
 }
 
 // ------------------------------------------------------------------ the page
-// under a supervisor (llama-swap): its model list - each model's own page loads it (llama-swap swaps it in)
+// under a supervisor (llama-swap): its model list, read from llama-swap's own GET <root>running (it loads nothing).
+// Opening another model's page loads it there - the click, not this page, is what starts the model; listing never wakes
+// one.  (W1: this used to fetch <root>v1/models, a /v1/* path a proxy routes to a model - which woke an unloaded model
+// when the page opened or reloaded on this view, and showed an error when the supervisor refused it.)
 function SupervisedModels() {
-  const [list, setList] = useState(null), [err, setErr] = useState(null);
-  const sup = S.health.supervisor, here = S.health.model;
-  // (this page is llama-swap's /upstream/<model>/: its own /v1/models two levels up)
-  const root = location.pathname.replace(/\/upstream\/[^/]+\/.*$/, "/");
+  const [box, setBox] = useState(undefined);            // (undefined: not asked yet; null: no gate or a blip; else a list)
+  const [err, setErr] = useState(null);
+  const sup = S.health.supervisor;
   useEffect(() => {
-    fetch(`${root}v1/models`, {headers: headers()}).then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
-      .then((j) => setList((j.data || []).map((m) => m.id).sort())).catch((e) => setErr(e.message));
+    loadSwapModels().then((r) => {
+      if (r && r.error) { setErr(r.error); setBox(null); return; }
+      setBox(r || null);
+    });
   }, []);
+  const models = box && box.models, root = (box && box.root) || location.pathname.replace(/\/upstream\/[^/]+\/.*$/, "/");
+  const here = box && box.id;
+  const run = (m) => m.state === "ready" ? "running" : m.state === "off" ? "not running" : "loading";
   return html`<section class="card" aria-label="Models">
     <div class="card__head"><span class="card__title">Models (${sup})</span>
       <span class="card__sub">${sup} starts, stops and switches the models; one runs at a time on the GPUs</span></div>
     <p class="set-note">Opening another model's page loads it there (${sup} unloads this one first, a minute or two). Apps
       pick a model by its id - nothing to switch here.</p>
-    ${err ? html`<p class="set-note">The model list did not load (${err}).</p>` : !list ? html`<p class="set-note">Loading…</p>`
-      : html`<div class="table-wrap"><table class="table"><tbody>${list.map((id) => html`<tr>
-          <td class="l"><${ModelLogo} model=${id} size=${24}/> <b>${id}</b>${id === here ? html` <span class="pill pill--ok">this page</span>` : null}</td>
-          <td>${id === here ? "running" : html`<a href=${`${root}upstream/${encodeURIComponent(id)}/`}>open</a>`}</td></tr>`)}</tbody></table></div>`}
+    ${err ? html`<p class="set-note">The model list did not load (${err}).</p>`
+      : box === undefined ? html`<p class="set-note">Loading…</p>`
+      : !models ? html`<p class="set-note">Model not loaded - it starts when you send a message. ${sup} lists its models
+          once one is on the card; open a model's page or send a message to start one.</p>`
+      : html`<div class="table-wrap"><table class="table"><tbody>${models.map((m) => html`<tr>
+          <td class="l"><${ModelLogo} model=${m.model} size=${24}/> <b>${m.model}</b>${m.model === here ? html` <span class="pill pill--ok">this page</span>` : null}</td>
+          <td>${m.model === here ? run(m) : html`<a href=${`${root}upstream/${encodeURIComponent(m.model)}/`}>open</a>`}</td></tr>`)}</tbody></table></div>`}
   </section>`;
 }
 
