@@ -1097,8 +1097,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # kernel is CUDA's only) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
   option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
-  # EXCLUDE_FROM_ALL on all five saguaro-ling targets (U84b step 3, review fix 4): two of its thirteen
-  # objects still fail against this tree's src/ds4 (the other eleven, glmd_dec.cu and glmd_batch.cu among
+  # EXCLUDE_FROM_ALL on all five saguaro-ling targets (U84b step 3, review fix 4): two of its fourteen
+  # objects still fail against this tree's src/ds4 (the other twelve, glmd_dec.cu and glmd_batch.cu among
   # them, compile): ling_model.cu wants maya::ds4::gguf::iq::mv_heads (:2127, 2142, 4108, 4130), which this
   # tree carries only in its nested src/hy4/ds4 copy of ds4_iq.cuh (:168) while the flat src/ds4 one this
   # target's -I order picks has mv alone; and ling_parity.cpp pulls in both copies of ds4_gguf_cpu.hpp

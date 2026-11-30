@@ -188,4 +188,49 @@ decisions with these adaptations to this tree (each said where it differs from v
 
 ## Step 3 - the gate
 
-(see below; runs on the HEAD above)
+The record of what the build gate says, and of the engine port it waits on. Round 1 ran it in a fresh
+`scratch/u84b-sm75b` (Release, `CMAKE_CUDA_ARCHITECTURES=75`, CUDA on, HIP off, nvcc 13.1); round 2 re-ran the
+object build in a fresh sm_75 configure, `scratch/u84b-review-cfg` (`ninja -k 0 saguaro-ling`,
+logs `scratch/r2-ling-target.log` and `scratch/r2-ling-target2.log`, the single-TU checks with CMake's own flags in
+`scratch/r2-objcheck.log`).
+
+- **The default build** (the thing U84a's review round said the branch broke): 338 targets, no `saguaro-ling` among
+  them - the five ling targets are `EXCLUDE_FROM_ALL` and re-verified here after every CMake edit
+  (`cmake -S . -B scratch/u84b-review-cfg` rc=0, `ninja -n | grep -i ling` shows only `strata_inkling.cpp.o`).
+- **`saguaro-hy4`** (the one hard merge conflict, `~Impl`'s `StageHost` / G3 resolution): compiles and links at
+  sm_75 - `hy4_model.cu.o` and `Linking CXX executable saguaro-hy4`, rc=0 (`scratch/u84b-hy4-build.log`,
+  `scratch/u84b-all-build.log`). The merge is not owed a build any more.
+- **`saguaro-ling`: does not build in this tree, so its five targets stay `EXCLUDE_FROM_ALL` and its model is not
+  offered** (`LING_PORT_PENDING`, round 2's fix 3 - README, docs/MODELS.md, docs/AMD_SAGUARO.md, the picker, the
+  Models-page catalog and `--model`'s help all say so, and the setup stops in step 1 before it builds or downloads).
+  Round 1's own "final" attempt never finished a pass: `scratch/ling-final.rc` is `RC=124` (a timeout), and the three
+  gaps its note named were two wrong claims and a real one. What the build actually says, at
+  this HEAD with the seventh header in (12 of the 14 objects, `glmd_dec.cu` and `glmd_batch.cu` among them, compile):
+  1. `src/ling/ling_model.cu` wants `maya::ds4::gguf::iq::mv_heads` at :2127, :2142, :4108 and :4130. Its
+     `#include "ds4_iq.cuh"` resolves to the flat `src/ds4/ds4_iq.cuh`, which declares `mv` (:165) and no
+     `mv_heads`; this tree carries `mv_heads` only in its nested `src/hy4/ds4/ds4_iq.cuh:168` (and `ds4_iq.cu`
+     there), where `hy4_model.cu:5543` uses it, while upstream's `v1.1.84:src/ds4/ds4_iq.cuh:168` has it in the flat
+     header the engine expects. Port item: bring the heads GEMV into the flat `src/ds4` lane.
+  2. `src/ling/ling_parity.cpp` reads both copies of `ds4_gguf_cpu.hpp` in one TU - its own
+     `#include "ds4_gguf_cpu.hpp"` the flat `src/ds4` one, and `ling_parity.hpp:5` → `src/hy4/hy4_lane.hpp:15` the
+     nested `src/hy4/ds4` one - and they define the same `maya::ds4::gguf` entities twice: `kMxCpuMaxN`, `IqCpu`,
+     `MxTier`, `mx_act_bytes`, `mx_quant`, and `mx_rows_tier`'s default argument (`-fpermissive`). Port item: one
+     header for both engines (the nested copy's `iq_cpu_q4x_*` lane, `src/hy4/ds4/ds4_gguf_cpu.hpp:86`, is the
+     part the flat one does not have).
+  Not port gaps, and round 1 said them wrongly: `ds4_iq::mma_run` appears nowhere in `src/ling` (so the
+  `dsmm_run`-era story is moot), and `ds4_iq.cuh` is *not* missing from this target's include path (`src/ds4` is in
+  `target_include_directories`, `CMakeLists.txt:1155`, the same list as `v1.1.84:CMakeLists.txt:1248`). The one real
+  thing round 1's first item named - `glm_env.hpp:16` including the intake's seventh header,
+  `maya/platform/env_alias.hpp` - landed in `9254cdda0`, which is what moved `glmd_dec.cu.o` and `glmd_batch.cu.o`
+  from "fatal error" to compiled. `FIX-REPORT-u84b.md` carries the same list as the port tracker `CMakeLists.txt`
+  points at.
+- **HIP syntax check**: owed, as in every U84a round - this box has no ROCm, so `gfx1100` / `gfx1201` were not
+  checked here. It is doubly owed now that the CUDA side does not compile either: whoever lands the port runs both.
+- **The setup's dry run**: `--setup --dry-run` does not exist in `saguaro.py` (the plan's "if it exists"), so the
+  steps are exercised by `tools/test_setup_ling.py` instead; and since round 2 the setup refuses a Ling setup in
+  step 1, so the "dry run" every user gets is `LING_PORT_PENDING`'s one line with nothing built or downloaded.
+- **Tests**, one module at a time at this HEAD: `serve.test_server` 197 OK (the `-m` path, round 1's nit 6 holds),
+  `tools.test_maya_quants` 26 OK (1 env skip - round 1's record said 32, which is wrong: the module has 26 tests and
+  skips one here), `tools.test_setup_ling` 33 OK (1 Windows-only skip; its two new picker cases are round 2's fix 3),
+  `tools.test_maya_refresh_targets` 3 OK, `tools.test_docs_new_engines` 7 OK, `tools.test_ling_fit` 12 OK (planner +
+  the serve/models.py parity class round 2 restored).
