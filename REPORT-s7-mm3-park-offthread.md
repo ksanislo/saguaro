@@ -165,8 +165,13 @@ or write is never freed or unregistered until that copy completed:
 * **unchanged, on purpose:** the `.bin` bytes (the image is `state_save`'s byte order, layer by layer), the
   `.meta` bytes (same two magics, identity, token count, tokens), the `conv-<hash>` names, the `.tmp` + rename
   discipline, the folder trim and the `NOTE sessions:` wording. No protocol line changed and none was added: the
-  worker prints nothing - the serve thread prints the NOTE lines when it reaps (`reap():562-578`), so the
-  protocol stream is still written by one thread only. The only new line in the log is one start-up NOTE naming
+  worker prints nothing - the serve thread prints the NOTE lines when it reaps (`reap():535-548`), so the
+  protocol stream is still written by one thread only. One thing does move, and the manager's card test should
+  expect it: a background park's `saved a conversation ...` NOTE is printed when the park is reaped, which is the
+  *next* request through `await_cache` (`:552-556`, which calls `reap():535-548`) rather than the one that
+  triggered the save - the wording, the
+  arguments and the single-threaded stream are unchanged, only the request boundary it lands on. The only new line
+  in the log is one start-up NOTE naming
   the pool ("conversations are set aside off the serve thread, into X GB of pooled RAM"); `READY`, `INFO`, `PP`,
   `T`, `STAT`, `DONE`, `ERR` are untouched.
 * fallbacks: `SAGUARO_MM3_PARK_MB=0`, a park bigger than the pool, all four job slots busy, or a park that would
