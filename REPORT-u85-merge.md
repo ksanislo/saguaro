@@ -175,6 +175,15 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
 - HIP syntax check: **not possible in this sandbox - no ROCm, no hipcc** (same finding as the U84a report;
   CI gate). The sm_75 CUDA build does exercise the `MAYA_USE_HIP`-guarded `#else` branches' compile-out.
 - The plan's named tests were the five above, run one at a time; no GPU, no servers.
+- **Fix round (the review's findings, FIX-REPORT.md): the same five, one at a time, on the fixed
+  branch** - `serve/test_server` **OK (213)**, `serve/test_priority` **OK (95)**, `serve/test_dashboard`
+  **OK (99)** (it renders models.js through node, so the restored `ik2Fields` is exercised), `tools/run_qfn_serve_tests.py`
+  **OK (13)**, `serve/test_tools` 29 ran, the same **1 error** (the pre-existing ds4-template case).
+  `rename_upstream.py --check` OK again after the doc renames; `serve/qfn_engine.py` still byte-unchanged
+  (nothing touched `engines/qfn/serve/server.py`); `serve/web/models.js` parses (`node --check`).
+  `serve/test_inkling2_nothink.py` / `serve/test_inkling2_frontend.py` were NOT run here (the run names only
+  the plan's five modules; CI's serve discovery runs both) - they compile, every `server.`/`frontend.` name
+  they touch exists, and the two assertions that could not pass on our tree are fixed (finding 6).
 
 ## Open questions
 
