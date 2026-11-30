@@ -194,9 +194,8 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 uint64_t session_host_epoch(const SessionState& s);
 
 struct SessionGraphs {
-    uint64_t host_epoch = 0;   // P125z2: host_epoch_now(s) at capture; replay refuses when it moved
+    uint64_t host_epoch = 0;   // P125z2: session_host_epoch() at capture; replay refuses when it moved
     cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
-    uint64_t host_epoch = 0;            ///< P125z2: session_host_epoch() at capture time
     int64_t n = 0;
     /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
     ///
@@ -459,7 +458,6 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // yet (the hit decision is a host step between ring and post); the caller falls back to `session_loop` then.
 struct TokenGraph {
     uint64_t host_epoch = 0;   // P125z2: host_epoch_now(s) at capture; replay refuses when it moved
-    uint64_t host_epoch = 0;            ///< P125z2: session_host_epoch() at capture time
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;

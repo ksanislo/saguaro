@@ -700,6 +700,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # P125z: which device error codes poison the context (the sticky family the serve loop exits on) and which
     # are ordinary refusals it serves through - pure value checks: no GPU, no device call.
     # P125z2: the elastic host-copy gate, its ring, and the bound the writers check (no GPU, no device call)
+    add_executable(host_ring_test tests/core/host_ring_test.cpp)
+    target_include_directories(host_ring_test PRIVATE include)
+    add_test(NAME host_ring_test COMMAND host_ring_test)
+    set_tests_properties(host_ring_test PROPERTIES TIMEOUT 30)
     add_executable(host_gate_test tests/core/host_gate_test.cpp)
     target_include_directories(host_gate_test PRIVATE include)
     target_link_libraries(host_gate_test PRIVATE strata_engine strata_kernels strata_core Threads::Threads)

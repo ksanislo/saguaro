@@ -764,7 +764,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 }
 
 bool graphs_stale(const SessionState& s, const SessionGraphs& gr) {   // P125z2: the captured graphs' host bases are gone
-    return gr.host_epoch != 0 && host_epoch_now(s) != gr.host_epoch;
+    return gr.host_epoch != 0 && session_host_epoch(s) != gr.host_epoch;
 }
 
 void session_graphs_free(SessionGraphs& gr) {

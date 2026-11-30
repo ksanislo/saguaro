@@ -1,0 +1,153 @@
+// include/strata/core/host_gate.hpp - P125z2 Part 1: the per-pool gate around the enqueues that touch an
+// elastic host K/V copy, and the epoch that catches a graph's baked host base.
+//
+// The race (ref/REPORT-p125z-qfn-hip-fault.md candidate 1): a kernel or copy queued on ANOTHER thread (the
+// prefill job thread's appends, the verifier's async commit, a replayed graph with the host bases baked in,
+// the drafter's rows) can still be QUEUED - or get queued - while the give-back thread runs
+// cudaDeviceSynchronize + cudaHostUnregister on the give-back thread alone. The sync drains what the card has
+// already been given; it does nothing about an enqueue that starts after it. And `host_prefix_reregister_locked`
+// (layer.cpp) rewrites the live owner's `host` pointers behind their back ("nothing here enforces the rule,
+// and the mistake is silent").
+//
+// The gate: an enqueue that may queue work reading or writing an elastic host range enters the pool's gate for
+// the ENQUEUE only (a kernel launch is a few microseconds; it never spans a synchronize). The give-backs
+// (qsa_host_grow / qsa_host_trim / host_prefix_reregister_locked) take it EXCLUSIVE first: no new enqueue can
+// start, the queued ones drain, and only then does the device sync / unregister / re-register run. Uncontended
+// the enter is one load and one CAS (measured, ns - see the card report), so the decode token and the prompt
+// chunk pay nothing measurable; a production run prints nothing (the recording side is the ring, Part 3).
+//
+// The epoch: every unregister or prefix re-registration bumps it under the exclusive hold. A graph that baked
+// a host base records the epoch at capture and compares it before a replay (host_graph_stale); when it moved,
+// the graphs are destroyed and captured again, so a replayed kernel can never reach an unregistered range.
+//
+// The check (Part 2): `backed` is the cells every array's registration covers, maintained by grow/trim under
+// the exclusive hold; a launch site whose rows can run past it (verify windows incl. rejected drafts, MTP
+// rows at step + t*4, run-ahead, held-read resume) compares against it with one relaxed load and suppresses
+// the host write (recording a ring event) instead of faulting.
+//
+// No CUDA here: pure atomics, so tests/core/host_gate_test.cpp runs it with threads and no device.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+namespace strata::core {
+
+struct alignas(64) HostGate {
+    /// Bumped on every unregister / prefix re-registration while held exclusive: a captured graph's baked host
+    /// base is only as good as the epoch it was captured at.
+    std::atomic<uint64_t> epoch{0};
+    /// bit 63: the exclusive hold (grow/trim/reregister); bits 0..62: the enqueues in flight. A reader enters
+    /// only through a CAS against a freshly-observed no-exclusive value, so a hold set after its load makes the
+    /// CAS fail and the reader wait: no enqueue overlaps an exclusive section, in either direction.
+    std::atomic<uint64_t> lk{0};
+    /// Part 2: the cells every array's registration covers (grow/trim maintain it; -1: pinned whole, no bound).
+    std::atomic<int64_t> backed{0};
+};
+
+inline constexpr uint64_t kHostGateExclusive = 1ull << 63;
+inline constexpr uint64_t kHostGateReaders = ~kHostGateExclusive;
+
+/// The spin: short pauses (the exclusive hold spans a device sync and the registrations - microseconds matter
+/// to the waiting thread too), then yields, so a waiting enqueue never burns a serving core.
+inline void host_gate_spin(uint64_t& spins) {
+    if (++spins < 128) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield");
+#endif
+    } else {
+        std::this_thread::yield();
+    }
+}
+
+/// The enqueue side: ONE increment, uncontended one load + one CAS. Held for the enqueue only - the caller
+/// must never cross a synchronize (or block) inside it.
+inline void host_gate_enter(HostGate& g) {
+    uint64_t spins = 0;
+    for (;;) {
+        uint64_t v = g.lk.load(std::memory_order_acquire);
+        if ((v & kHostGateExclusive) != 0) {
+            host_gate_spin(spins);
+            continue;
+        }
+        if (g.lk.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) return;
+    }
+}
+
+inline void host_gate_leave(HostGate& g) { g.lk.fetch_sub(1, std::memory_order_release); }
+
+inline uint64_t host_gate_epoch(const HostGate& g) { return g.epoch.load(std::memory_order_acquire); }
+
+/// The exclusive side: after it returns, no new enqueue can have started and every queued one has left the
+/// gate (it does not by itself wait for the DEVICE - the holder's cudaDeviceSynchronize does that, now with
+/// the enqueues fenced off).
+inline void host_gate_lock(HostGate& g) {
+    uint64_t spins = 0;
+    for (;;) {   // acquire the bit through a CAS: a holder waits for the PREVIOUS holder's release
+        uint64_t v = g.lk.load(std::memory_order_acquire);
+        if ((v & kHostGateExclusive) != 0) {
+            host_gate_spin(spins);
+            continue;
+        }
+        if (g.lk.compare_exchange_weak(v, v | kHostGateExclusive, std::memory_order_acq_rel,
+                                       std::memory_order_relaxed))
+            break;
+    }
+    while ((g.lk.load(std::memory_order_acquire) & kHostGateReaders) != 0) host_gate_spin(spins);
+}
+
+/// Releases; `bump` first moves the epoch (under the hold, where no reader is in the gate), so an epoch read
+/// by a reader is stable and a graph's captured epoch cannot miss a remap that happened after its launch.
+inline void host_gate_unlock(HostGate& g, bool bump) {
+    if (bump) g.epoch.fetch_add(1, std::memory_order_release);
+    g.lk.fetch_and(static_cast<uint64_t>(~kHostGateExclusive), std::memory_order_release);
+}
+
+/// Part 2's bound: does the registration cover writing cells up to (exclusive) `end_cell`? A null gate means
+/// no elastic pool (the copy is pinned whole for the whole context): always covered.
+inline bool host_backed_covers(const HostGate* g, int64_t end_cell) {
+    return g == nullptr || end_cell <= g->backed.load(std::memory_order_relaxed);
+}
+
+/// The pure epoch comparison a replay site makes against the epoch its capture recorded.
+inline bool host_graph_stale(uint64_t captured_epoch, uint64_t now_epoch) {
+    return captured_epoch != now_epoch;
+}
+
+/// The pure "re-capture or keep" decision (the test's "a graph re-captures after a bump): updates `captured`
+/// to `now` and reports true when the graphs must be captured again.
+inline bool host_epoch_ensure(uint64_t& captured, uint64_t now) {
+    if (captured == now) return false;
+    captured = now;
+    return true;
+}
+
+/// A fold of several pools' epochs, for a graph that baked bases from more than one state. Pure: the fold of
+/// an empty list is 0 and any pool's bump moves it.
+inline uint64_t host_epoch_fold(const uint64_t* epochs, int n) {
+    uint64_t f = 1;
+    for (int i = 0; i < n; ++i) f = f * 1099511628211ull ^ (epochs[i] + 0x9e3779b97f4a7c15ull);
+    return f;
+}
+
+/// Steady-clock nanoseconds for the ring timestamps (not on the hot path: events are pins, unpins and the
+/// Part-2 failures, never tokens).
+inline uint64_t host_clock_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/// RAII for the enqueue window of one (possibly absent) elastic pool.
+struct HostGateGuard {
+    HostGate* g;
+    explicit HostGateGuard(HostGate* gg) : g(gg) { if (g != nullptr) host_gate_enter(*g); }
+    ~HostGateGuard() { if (g != nullptr) host_gate_leave(*g); }
+    HostGateGuard(const HostGateGuard&) = delete;
+    HostGateGuard& operator=(const HostGateGuard&) = delete;
+};
+
+}  // namespace strata::core
