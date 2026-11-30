@@ -1,0 +1,79 @@
+
+== arm on: A of 100000 tokens, B streamed, C1..Ck at token 50, A again
+test config /data/llm/stage-park-run/mm3-r2/on/config.json: port 8093, sessions /data/llm/stage-park-run/mm3-r2/on/sessions, log /data/llm/stage-park-run/mm3-r2/on/engine.log, park the config value
+
+== arm on: starting the test copy on port 8093 (the model loads - watch /data/llm/stage-park-run/mm3-r2/on/server.log)
+  the engine runs 2 conversation(s) at once: firing 1 short C's to overflow its slots
+park_build: /data/llm/stage-park-run/mm3-r2/on/a.json: asked 100000, built 100033 tokens (2 messages)
+park_build: /data/llm/stage-park-run/mm3-r2/on/b.json: asked 200, built 213 tokens (2 messages)
+park_build: /data/llm/stage-park-run/mm3-r2/on/c1.json: asked 200, built 208 tokens (2 messages)
+park_beside: B streamed 286 tokens over 94.5 s, 1 C sent=True ok=True -> /data/llm/stage-park-run/mm3-r2/on/timings.json
+  C: sent=True of 1 answered=True 
+a2: 2 messages of a.json kept exactly + the answer (5 chars) + one short question
+
+== arm on: stopping the test copy
+
+== arm on: B's inter-token gaps (the park window opens when C's request was sent)
+  0 prompt-read window(s) marked from /data/llm/stage-park-run/mm3-r2/on/engine.log
+B streamed 286 tokens in 83.7 s
+  before the park window: 49 gaps, max 0.273 s, p99 0.273 s
+  during the park window: 236 gaps, max 22.218 s, p99 0.426 s
+  outside a prompt read : 236 gaps, max 22.218 s, p99 0.426 s
+  whole stream        : 285 gaps, max 22.218 s, p99 0.426 s
+  park NOTE(s) at 09:55:00.006 landed inside B's stream window
+
+== arm on: the log lines that prove which path ran
+  offthread: found (2 line(s))
+    | mm3 sessions: conversations are set aside off the serve thread, into 4.0 GB of pooled RAM (SAGUARO_MM3_PARK_MB)
+    | 2026-11-30 09:42:48.797 [saguaro] sessions: conversations are set aside off the serve thread, into 4.0 GB of pooled RAM (SAGUARO_MM3_PARK_MB)
+  park_note: found (4 line(s))
+    | mm3 sessions: saved a conversation of 100043 tokens (7.88 GB) in 19.5 s
+    | 2026-11-30 09:55:00.006 [saguaro] sessions: saved a conversation of 100043 tokens (7.88 GB) in 19.5 s
+    | mm3 sessions: saved a conversation of 100063 tokens (7.88 GB) in 23.4 s
+    | 2026-11-30 09:56:32.104 [saguaro] sessions: saved a conversation of 100063 tokens (7.88 GB) in 23.4 s
+  restore: found (2 line(s))
+    | mm3 sessions: read back a saved conversation of 100033 tokens in 6.9 s
+    | 2026-11-30 09:56:00.636 [saguaro] sessions: read back a saved conversation of 100033 tokens in 6.9 s
+  restore reused at most 100033 tokens (the last request line reused 100033)
+
+== arm off: A of 100000 tokens, B streamed, C1..Ck at token 50, A again
+test config /data/llm/stage-park-run/mm3-r2/off/config.json: port 8093, sessions /data/llm/stage-park-run/mm3-r2/off/sessions, log /data/llm/stage-park-run/mm3-r2/off/engine.log, park SAGUARO_MM3_PARK_MB=0
+
+== arm off: starting the test copy on port 8093 (the model loads - watch /data/llm/stage-park-run/mm3-r2/off/server.log)
+  the engine runs 2 conversation(s) at once: firing 1 short C's to overflow its slots
+park_build: /data/llm/stage-park-run/mm3-r2/off/a.json: asked 100000, built 100033 tokens (2 messages)
+park_build: /data/llm/stage-park-run/mm3-r2/off/b.json: asked 200, built 213 tokens (2 messages)
+park_build: /data/llm/stage-park-run/mm3-r2/off/c1.json: asked 200, built 208 tokens (2 messages)
+park_beside: B streamed 286 tokens over 90.4 s, 1 C sent=True ok=True -> /data/llm/stage-park-run/mm3-r2/off/timings.json
+  C: sent=True of 1 answered=True 
+a2: 2 messages of a.json kept exactly + the answer (4 chars) + one short question
+
+== arm off: stopping the test copy
+
+== arm off: B's inter-token gaps (the park window opens when C's request was sent)
+  0 prompt-read window(s) marked from /data/llm/stage-park-run/mm3-r2/off/engine.log
+B streamed 286 tokens in 79.9 s
+  before the park window: 49 gaps, max 0.260 s, p99 0.260 s
+  during the park window: 236 gaps, max 19.438 s, p99 0.402 s
+  outside a prompt read : 236 gaps, max 19.438 s, p99 0.402 s
+  whole stream        : 285 gaps, max 19.438 s, p99 0.402 s
+  park NOTE(s) at 10:10:51.628 landed inside B's stream window
+
+== arm off: the log lines that prove which path ran
+  offthread: NOT found (0 line(s))
+  park_note: found (4 line(s))
+    | mm3 sessions: saved a conversation of 100042 tokens (7.88 GB) in 16.5 s
+    | 2026-11-30 10:10:51.628 [saguaro] sessions: saved a conversation of 100042 tokens (7.88 GB) in 16.5 s
+    | mm3 sessions: saved a conversation of 100062 tokens (7.88 GB) in 27.1 s
+    | 2026-11-30 10:12:25.062 [saguaro] sessions: saved a conversation of 100062 tokens (7.88 GB) in 27.1 s
+  restore: found (2 line(s))
+    | mm3 sessions: read back a saved conversation of 100033 tokens in 5.9 s
+    | 2026-11-30 10:11:50.459 [saguaro] sessions: read back a saved conversation of 100033 tokens in 5.9 s
+  restore reused at most 100033 tokens (the last request line reused 100033)
+
+== the verdict (mm3, SIZE=100000, TRIGGER=50, B_MAX_TOKENS=600)
+  on   arm: max gap 22.218 s, p99 0.426 s, during-window max 22.218 s (236 gaps), outside the prompt reads 22.218 s (236 gaps)
+  off  arm: max gap 19.438 s, p99 0.402 s, during-window max 19.438 s (236 gaps), outside the prompt reads 19.438 s (236 gaps)
+  on max gap 22.218 s vs off max gap 19.438 s (PASS wants on below 0.60 x off, A restored: yes, park beside the stream: yes)
+VERDICT CHECK - the on arm's max gap (outside C's prompt reads) is not well below the off arm's: the off-thread park is not what moved the number, or C's reads crowded B differently in the two arms
+everything is under /data/llm/stage-park-run/mm3-r2 (timings.json, .stats, .evid per arm); the test copy is stopped.

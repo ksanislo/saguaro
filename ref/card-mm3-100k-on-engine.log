@@ -1,0 +1,876 @@
+2026-11-30 09:41:03.383 [saguaro] sampling defaults from the config: temperature=1.0, top_p=0.95
+loading the model (the first start takes a minute or two) ...
+2026-11-30 09:41:03.383 [saguaro] layer split across GPUs [0, 1, 2, 3] (auto)
+2026-11-30 09:41:03.385 [saguaro] starting the engine: reading the model's weights ...
+saguaro mm3: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)
+2026-11-30 09:41:23.397 [saguaro] still starting (20 s) - please wait ...
+2026-11-30 09:41:43.408 [saguaro] still starting (40 s) - please wait ...
+2026-11-30 09:42:03.419 [saguaro] still starting (60 s) - please wait ...
+2026-11-30 09:42:23.429 [saguaro] still starting (80 s) - please wait ...
+2026-11-30 09:42:43.440 [saguaro] still starting (100 s) - please wait ...
+INFO copies between GPUs, timed: an event for the timing: invalid resource handle; keeping the driver's copy
+saguaro ds4: CPU lane iq2_xxs rows: AVX1 (bit-identical to ggml-cpu's dot)
+saguaro mm3: loaded in 105.3 s, 1943 of 7296 experts in VRAM, 75.1 GB pinned pool
+saguaro mm3: --parallel 2 with KV streaming: each conversation's ring of the last positions in VRAM, all of them in host memory
+saguaro mm3: weights: GGUF MiniMax-M3.1-Flash-Maya-S (dense BF16,F8_E4M3,Q6_K,Q8_0,U8, experts IQ2_Sx4,IQ2_XSx10,IQ2_XXSx150,IQ3_XXSx7)
+saguaro mm3: elastic context: index keys for 32768 positions a conversation at the load, more taken from the coldest resident experts as one grows
+saguaro mm3: KV streaming elastic: the host cache pins as a conversation grows (32768-position steps, 31 GB at the full 262144); SAGUARO_MM3_KV_HOST_ELASTIC=0 pins it whole at the load
+saguaro mm3: vision tower: on demand - its 1654 MB in host memory (the pack's mapping), a picture at a time on CUDA0 (up to 355 MB, given back after it), up to 451584 pixels a picture
+saguaro mm3: NOTE: pictures: the vision tower is not kept in VRAM - each picture copies it in, the first one slower (its weights read from the SSD)
+saguaro mm3: expert profile /opt/llm/var/MiniMax-M3.1-Flash-Maya-S/expert-profile.bin
+saguaro mm3: hand-offs between GPUs: GPU 0 -> GPU 1 peer copy (tested), GPU 0 -> GPU 2 driver copy (tested), GPU 0 -> GPU 3 driver copy (tested), GPU 1 -> GPU 0 peer copy (tested), GPU 1 -> GPU 2 driver copy (tested), GPU 1 -> GPU 3 driver copy (tested), GPU 2 -> GPU 0 driver copy (tested), GPU 2 -> GPU 1 driver copy (tested), GPU 2 -> GPU 3 peer copy (tested), GPU 3 -> GPU 0 driver copy (tested), GPU 3 -> GPU 1 driver copy (tested), GPU 3 -> GPU 2 peer copy (tested)
+saguaro mm3: CUDA0: layers 0-16, 481 experts resident, 96 staging slots, 873 MB free
+saguaro mm3: CUDA1: layers 17-30, 486 experts resident, 96 staging slots, 883 MB free
+saguaro mm3: CUDA2: layers 31-45, 547 experts resident, 96 staging slots, 875 MB free
+saguaro mm3: CUDA3: layers 46-59, 429 experts resident, 96 staging slots, 885 MB free
+saguaro mm3: CPU lane: 20 threads
+saguaro mm3: CPU lane vs staging (measured): an expert 0.99 ms on the CPU lane (+0.79 ms each more), 1.33 ms to copy - 4 such experts: 1 staged
+saguaro mm3: KV cache: K int8, V int8 (rows rotated), 61 KB a position, 2 conversations at once (--parallel): a cache of 262144 positions each, streamed: 32768 positions a layer in VRAM, all 262144 in host memory (32768-position steps up to 31 GB, pinned with use), with the elastic keys the prompt's host blocks past the ring gather into VRAM (SAGUARO_MM3_KV_GATHER=1 by default, =0 reads the host rows)
+saguaro mm3: prefill: this PC's calibration (/opt/llm/models/MiniMax-M3.1-Flash-Maya-S/pack/prefill-tune.txt): chunk 4096, BLAS GEMMs
+saguaro mm3: VRAM dev=0 pci=0000:03:00.0 total=16718757888 free=915800064 weights=3255477248 kv=1466171392 kv_ram=9412018176 act=2149781876 drafter=0 window=0 pool=1401421824 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=577 ctx=262144 layers=0-16 kv_room=2867593216 kv_ram_room=33218887680 parked=0
+saguaro mm3: VRAM dev=1 pci=0000:04:00.0 total=16718757888 free=926285824 weights=2344487936 kv=1207435264 kv_ram=7751073792 act=2149781876 drafter=0 window=0 pool=1854406656 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=582 ctx=262144 layers=17-30 kv_room=3061841920 kv_ram_room=33218887680 parked=0
+saguaro mm3: VRAM dev=2 pci=0000:84:00.0 total=16718757888 free=917897216 weights=2511951360 kv=1293680640 kv_ram=8304721920 act=2149781876 drafter=0 window=0 pool=1401421824 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=643 ctx=262144 layers=31-45 kv_room=2695102464 kv_ram_room=33218887680 parked=0
+saguaro mm3: VRAM dev=3 pci=0000:85:00.0 total=16718757888 free=928382976 weights=3352835072 kv=1207435264 kv_ram=7751073792 act=2175390068 drafter=0 window=0 pool=2080899072 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=525 ctx=262144 layers=46-59 kv_room=3288334336 kv_ram_room=33218887680 parked=0
+mm3: CUDA0: 873 MiB of VRAM free with everything loaded (the reserve 1024 MiB)
+mm3: CUDA1: 883 MiB of VRAM free with everything loaded (the reserve 1024 MiB)
+mm3: CUDA2: 875 MiB of VRAM free with everything loaded (the reserve 1024 MiB)
+mm3: CUDA3: 885 MiB of VRAM free with everything loaded (the reserve 1024 MiB)
+mm3 sessions: folder /data/llm/stage-park-run/mm3-r2/on/sessions: 0 saved conversation(s)
+mm3 sessions: conversations are set aside off the serve thread, into 4.0 GB of pooled RAM (SAGUARO_MM3_PARK_MB)
+saguaro mm3 serve: 2 conversations at once (--parallel); GEN <max_new> [keys] rid=<id> <ids>; STOP <rid>, STOP, QUIT
+2026-11-30 09:42:48.796 [saguaro] --parallel 2 with KV streaming: each conversation's ring of the last positions in VRAM, all of them in host memory
+2026-11-30 09:42:48.796 [saguaro] weights: GGUF MiniMax-M3.1-Flash-Maya-S (dense BF16,F8_E4M3,Q6_K,Q8_0,U8, experts IQ2_Sx4,IQ2_XSx10,IQ2_XXSx150,IQ3_XXSx7)
+2026-11-30 09:42:48.796 [saguaro] elastic context: index keys for 32768 positions a conversation at the load, more taken from the coldest resident experts as one grows
+2026-11-30 09:42:48.796 [saguaro] KV streaming elastic: the host cache pins as a conversation grows (32768-position steps, 31 GB at the full 262144); SAGUARO_MM3_KV_HOST_ELASTIC=0 pins it whole at the load
+2026-11-30 09:42:48.796 [saguaro] vision tower: on demand - its 1654 MB in host memory (the pack's mapping), a picture at a time on CUDA0 (up to 355 MB, given back after it), up to 451584 pixels a picture
+2026-11-30 09:42:48.796 [saguaro] NOTE: pictures: the vision tower is not kept in VRAM - each picture copies it in, the first one slower (its weights read from the SSD)
+2026-11-30 09:42:48.796 [saguaro] expert profile /opt/llm/var/MiniMax-M3.1-Flash-Maya-S/expert-profile.bin
+2026-11-30 09:42:48.796 [saguaro] hand-offs between GPUs: GPU 0 -> GPU 1 peer copy (tested), GPU 0 -> GPU 2 driver copy (tested), GPU 0 -> GPU 3 driver copy (tested), GPU 1 -> GPU 0 peer copy (tested), GPU 1 -> GPU 2 driver copy (tested), GPU 1 -> GPU 3 driver copy (tested), GPU 2 -> GPU 0 driver copy (tested), GPU 2 -> GPU 1 driver copy (tested), GPU 2 -> GPU 3 peer copy (tested), GPU 3 -> GPU 0 driver copy (tested), GPU 3 -> GPU 1 driver copy (tested), GPU 3 -> GPU 2 peer copy (tested)
+2026-11-30 09:42:48.796 [saguaro] CUDA0: layers 0-16, 481 experts resident, 96 staging slots, 873 MB free
+2026-11-30 09:42:48.796 [saguaro] CUDA1: layers 17-30, 486 experts resident, 96 staging slots, 883 MB free
+2026-11-30 09:42:48.796 [saguaro] CUDA2: layers 31-45, 547 experts resident, 96 staging slots, 875 MB free
+2026-11-30 09:42:48.796 [saguaro] CUDA3: layers 46-59, 429 experts resident, 96 staging slots, 885 MB free
+2026-11-30 09:42:48.797 [saguaro] CPU lane: 20 threads
+2026-11-30 09:42:48.797 [saguaro] CPU lane vs staging (measured): an expert 0.99 ms on the CPU lane (+0.79 ms each more), 1.33 ms to copy - 4 such experts: 1 staged
+2026-11-30 09:42:48.797 [saguaro] KV cache: K int8, V int8 (rows rotated), 61 KB a position, 2 conversations at once (--parallel): a cache of 262144 positions each, streamed: 32768 positions a layer in VRAM, all 262144 in host memory (32768-position steps up to 31 GB, pinned with use), with the elastic keys the prompt's host blocks past the ring gather into VRAM (SAGUARO_MM3_KV_GATHER=1 by default, =0 reads the host rows)
+2026-11-30 09:42:48.797 [saguaro] prefill: this PC's calibration (/opt/llm/models/MiniMax-M3.1-Flash-Maya-S/pack/prefill-tune.txt): chunk 4096, BLAS GEMMs
+2026-11-30 09:42:48.797 [saguaro] sessions: folder /data/llm/stage-park-run/mm3-r2/on/sessions: 0 saved conversation(s)
+2026-11-30 09:42:48.797 [saguaro] sessions: conversations are set aside off the serve thread, into 4.0 GB of pooled RAM (SAGUARO_MM3_PARK_MB)
+2026-11-30 09:42:48.799 [saguaro] images: the model's vision tower runs in the engine, up to 451584 pixels (578 tokens) a picture
+2026-11-30 09:42:48.880 [saguaro] the engine's places: 1 -> 2 (0 in use)
+2026-11-30 09:42:48.880 [saguaro] 2 conversations at once (--parallel)
+2026-11-30 09:42:48.880 [saguaro] thinking level when a request names none: auto
+2026-11-30 09:42:48.880 [saguaro] thinking budget: 32768 tokens (then the answer)
+2026-11-30 09:42:48.880 [saguaro] model management: on (/models/load, /models/unload, /models/sse)
+ready: http://127.0.0.1:8093/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, context 262144 tokens, images on)
+       open http://127.0.0.1:8093/ in a browser to chat; close this window to stop the model
+saguaro mm3: KV streaming: conversation 0 pinned 7920 MB more host K / V (131072 positions of 262144)
+saguaro mm3: elastic context: CUDA0 gave 14 experts' VRAM (196 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 10 experts' VRAM (150 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 12 experts' VRAM (168 MB) to the index keys
+saguaro mm3: elastic context: CUDA3 gave 9 experts' VRAM (146 MB) to the index keys
+2026-11-30 09:43:03.032 [saguaro] reading the prompt: 100,033 tokens, 10 s so far
+2026-11-30 09:43:13.032 [saguaro] reading the prompt: 100,033 tokens, 20 s so far
+2026-11-30 09:43:21.008 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 28 s so far
+2026-11-30 09:43:22.010 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 29 s so far
+2026-11-30 09:43:23.011 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 30 s so far
+2026-11-30 09:43:24.012 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 31 s so far
+2026-11-30 09:43:25.013 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 32 s so far
+2026-11-30 09:43:26.014 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 33 s so far
+2026-11-30 09:43:27.015 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 34 s so far
+2026-11-30 09:43:28.016 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 35 s so far
+2026-11-30 09:43:29.018 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 36 s so far
+2026-11-30 09:43:30.019 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 37 s so far
+2026-11-30 09:43:31.020 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 38 s so far
+2026-11-30 09:43:32.021 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 39 s so far
+2026-11-30 09:43:33.022 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 40 s so far
+2026-11-30 09:43:34.024 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 41 s so far
+2026-11-30 09:43:35.025 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 42 s so far
+2026-11-30 09:43:36.026 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 43 s so far
+2026-11-30 09:43:37.027 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 44 s so far
+2026-11-30 09:43:38.028 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 45 s so far
+2026-11-30 09:43:39.029 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 46 s so far
+2026-11-30 09:43:40.031 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 47 s so far
+2026-11-30 09:43:41.032 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 48 s so far
+2026-11-30 09:43:42.033 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 49 s so far
+2026-11-30 09:43:43.034 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 50 s so far
+2026-11-30 09:43:44.035 [saguaro] reading the prompt: 4,096 of 100,033 tokens, 51 s so far
+2026-11-30 09:43:45.165 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 52 s so far
+2026-11-30 09:43:46.166 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 53 s so far
+2026-11-30 09:43:47.167 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 54 s so far
+2026-11-30 09:43:48.168 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 55 s so far
+2026-11-30 09:43:49.169 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 56 s so far
+2026-11-30 09:43:50.170 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 57 s so far
+2026-11-30 09:43:51.172 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 58 s so far
+2026-11-30 09:43:52.173 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 59 s so far
+2026-11-30 09:43:53.174 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 60 s so far
+2026-11-30 09:43:54.175 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 61 s so far
+2026-11-30 09:43:55.176 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 62 s so far
+2026-11-30 09:43:56.177 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 63 s so far
+2026-11-30 09:43:57.179 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 64 s so far
+2026-11-30 09:43:58.180 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 65 s so far
+2026-11-30 09:43:59.181 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 66 s so far
+2026-11-30 09:44:00.182 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 67 s so far
+2026-11-30 09:44:01.183 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 68 s so far
+2026-11-30 09:44:02.184 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 69 s so far
+2026-11-30 09:44:03.186 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 70 s so far
+2026-11-30 09:44:04.187 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 71 s so far
+2026-11-30 09:44:05.188 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 72 s so far
+2026-11-30 09:44:06.189 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 73 s so far
+2026-11-30 09:44:07.190 [saguaro] reading the prompt: 8,192 of 100,033 tokens, 74 s so far
+2026-11-30 09:44:08.325 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 75 s so far
+2026-11-30 09:44:09.326 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 76 s so far
+2026-11-30 09:44:10.328 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 77 s so far
+2026-11-30 09:44:11.329 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 78 s so far
+2026-11-30 09:44:12.330 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 79 s so far
+2026-11-30 09:44:13.331 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 80 s so far
+2026-11-30 09:44:14.332 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 81 s so far
+2026-11-30 09:44:15.333 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 82 s so far
+2026-11-30 09:44:16.335 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 83 s so far
+2026-11-30 09:44:17.336 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 84 s so far
+2026-11-30 09:44:18.337 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 85 s so far
+2026-11-30 09:44:19.338 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 86 s so far
+2026-11-30 09:44:20.339 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 87 s so far
+2026-11-30 09:44:21.340 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 88 s so far
+2026-11-30 09:44:22.342 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 89 s so far
+2026-11-30 09:44:23.343 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 90 s so far
+2026-11-30 09:44:24.344 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 91 s so far
+2026-11-30 09:44:25.345 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 92 s so far
+2026-11-30 09:44:26.346 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 93 s so far
+2026-11-30 09:44:27.348 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 94 s so far
+2026-11-30 09:44:28.349 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 95 s so far
+2026-11-30 09:44:29.350 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 96 s so far
+2026-11-30 09:44:30.351 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 97 s so far
+2026-11-30 09:44:31.352 [saguaro] reading the prompt: 12,288 of 100,033 tokens, 98 s so far
+2026-11-30 09:44:32.561 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 100 s so far
+2026-11-30 09:44:33.562 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 101 s so far
+2026-11-30 09:44:34.563 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 102 s so far
+2026-11-30 09:44:35.564 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 103 s so far
+2026-11-30 09:44:36.565 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 104 s so far
+2026-11-30 09:44:37.566 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 105 s so far
+2026-11-30 09:44:38.567 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 106 s so far
+2026-11-30 09:44:39.569 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 107 s so far
+2026-11-30 09:44:40.570 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 108 s so far
+2026-11-30 09:44:41.571 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 109 s so far
+2026-11-30 09:44:42.572 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 110 s so far
+2026-11-30 09:44:43.573 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 111 s so far
+2026-11-30 09:44:44.574 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 112 s so far
+2026-11-30 09:44:45.575 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 113 s so far
+2026-11-30 09:44:46.576 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 114 s so far
+2026-11-30 09:44:47.577 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 115 s so far
+2026-11-30 09:44:48.579 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 116 s so far
+2026-11-30 09:44:49.580 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 117 s so far
+2026-11-30 09:44:50.581 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 118 s so far
+2026-11-30 09:44:51.582 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 119 s so far
+2026-11-30 09:44:52.583 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 120 s so far
+2026-11-30 09:44:53.584 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 121 s so far
+2026-11-30 09:44:54.585 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 122 s so far
+2026-11-30 09:44:55.586 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 123 s so far
+2026-11-30 09:44:56.587 [saguaro] reading the prompt: 16,384 of 100,033 tokens, 124 s so far
+2026-11-30 09:44:57.605 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 125 s so far
+2026-11-30 09:44:58.606 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 126 s so far
+2026-11-30 09:44:59.607 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 127 s so far
+2026-11-30 09:45:00.608 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 128 s so far
+2026-11-30 09:45:01.609 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 129 s so far
+2026-11-30 09:45:02.610 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 130 s so far
+2026-11-30 09:45:03.612 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 131 s so far
+2026-11-30 09:45:04.613 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 132 s so far
+2026-11-30 09:45:05.614 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 133 s so far
+2026-11-30 09:45:06.615 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 134 s so far
+2026-11-30 09:45:07.616 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 135 s so far
+2026-11-30 09:45:08.617 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 136 s so far
+2026-11-30 09:45:09.618 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 137 s so far
+2026-11-30 09:45:10.619 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 138 s so far
+2026-11-30 09:45:11.620 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 139 s so far
+2026-11-30 09:45:12.621 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 140 s so far
+2026-11-30 09:45:13.622 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 141 s so far
+2026-11-30 09:45:14.623 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 142 s so far
+2026-11-30 09:45:15.624 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 143 s so far
+2026-11-30 09:45:16.626 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 144 s so far
+2026-11-30 09:45:17.627 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 145 s so far
+2026-11-30 09:45:18.628 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 146 s so far
+2026-11-30 09:45:19.629 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 147 s so far
+2026-11-30 09:45:20.630 [saguaro] reading the prompt: 20,480 of 100,033 tokens, 148 s so far
+2026-11-30 09:45:21.862 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 149 s so far
+2026-11-30 09:45:22.863 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 150 s so far
+2026-11-30 09:45:23.865 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 151 s so far
+2026-11-30 09:45:24.866 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 152 s so far
+2026-11-30 09:45:25.867 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 153 s so far
+2026-11-30 09:45:26.868 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 154 s so far
+2026-11-30 09:45:27.869 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 155 s so far
+2026-11-30 09:45:28.870 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 156 s so far
+2026-11-30 09:45:29.871 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 157 s so far
+2026-11-30 09:45:30.872 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 158 s so far
+2026-11-30 09:45:31.873 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 159 s so far
+2026-11-30 09:45:32.874 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 160 s so far
+2026-11-30 09:45:33.875 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 161 s so far
+2026-11-30 09:45:34.876 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 162 s so far
+2026-11-30 09:45:35.877 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 163 s so far
+2026-11-30 09:45:36.879 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 164 s so far
+2026-11-30 09:45:37.880 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 165 s so far
+2026-11-30 09:45:38.881 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 166 s so far
+2026-11-30 09:45:39.882 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 167 s so far
+2026-11-30 09:45:40.883 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 168 s so far
+2026-11-30 09:45:41.884 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 169 s so far
+2026-11-30 09:45:42.885 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 170 s so far
+2026-11-30 09:45:43.887 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 171 s so far
+2026-11-30 09:45:44.888 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 172 s so far
+2026-11-30 09:45:45.889 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 173 s so far
+2026-11-30 09:45:46.890 [saguaro] reading the prompt: 24,576 of 100,033 tokens, 174 s so far
+2026-11-30 09:45:47.939 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 175 s so far
+2026-11-30 09:45:48.940 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 176 s so far
+2026-11-30 09:45:49.942 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 177 s so far
+2026-11-30 09:45:50.943 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 178 s so far
+2026-11-30 09:45:51.944 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 179 s so far
+2026-11-30 09:45:52.945 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 180 s so far
+2026-11-30 09:45:53.946 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 181 s so far
+2026-11-30 09:45:54.947 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 182 s so far
+2026-11-30 09:45:55.948 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 183 s so far
+2026-11-30 09:45:56.950 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 184 s so far
+2026-11-30 09:45:57.951 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 185 s so far
+2026-11-30 09:45:58.952 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 186 s so far
+2026-11-30 09:45:59.953 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 187 s so far
+2026-11-30 09:46:00.954 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 188 s so far
+2026-11-30 09:46:01.955 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 189 s so far
+2026-11-30 09:46:02.956 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 190 s so far
+2026-11-30 09:46:03.957 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 191 s so far
+2026-11-30 09:46:04.959 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 192 s so far
+2026-11-30 09:46:05.960 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 193 s so far
+2026-11-30 09:46:06.961 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 194 s so far
+2026-11-30 09:46:07.963 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 195 s so far
+2026-11-30 09:46:08.964 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 196 s so far
+2026-11-30 09:46:09.965 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 197 s so far
+2026-11-30 09:46:10.966 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 198 s so far
+2026-11-30 09:46:11.968 [saguaro] reading the prompt: 28,672 of 100,033 tokens, 199 s so far
+saguaro mm3: elastic context: CUDA0 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA3 gave 1 experts' VRAM (14 MB) to the index keys
+2026-11-30 09:46:13.147 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 200 s so far
+2026-11-30 09:46:14.148 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 201 s so far
+2026-11-30 09:46:15.149 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 202 s so far
+2026-11-30 09:46:16.150 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 203 s so far
+2026-11-30 09:46:17.151 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 204 s so far
+2026-11-30 09:46:18.153 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 205 s so far
+2026-11-30 09:46:19.154 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 206 s so far
+2026-11-30 09:46:20.155 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 207 s so far
+2026-11-30 09:46:21.156 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 208 s so far
+2026-11-30 09:46:22.157 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 209 s so far
+2026-11-30 09:46:23.159 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 210 s so far
+2026-11-30 09:46:24.160 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 211 s so far
+2026-11-30 09:46:25.161 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 212 s so far
+2026-11-30 09:46:26.162 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 213 s so far
+2026-11-30 09:46:27.164 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 214 s so far
+2026-11-30 09:46:28.165 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 215 s so far
+2026-11-30 09:46:29.166 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 216 s so far
+2026-11-30 09:46:30.167 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 217 s so far
+2026-11-30 09:46:31.168 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 218 s so far
+2026-11-30 09:46:32.170 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 219 s so far
+2026-11-30 09:46:33.171 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 220 s so far
+2026-11-30 09:46:34.172 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 221 s so far
+2026-11-30 09:46:35.173 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 222 s so far
+2026-11-30 09:46:36.174 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 223 s so far
+2026-11-30 09:46:37.176 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 224 s so far
+2026-11-30 09:46:38.177 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 225 s so far
+2026-11-30 09:46:39.178 [saguaro] reading the prompt: 32,768 of 100,033 tokens, 226 s so far
+saguaro mm3: elastic context: CUDA0 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA3 gave 1 experts' VRAM (14 MB) to the index keys
+2026-11-30 09:46:40.380 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 227 s so far
+2026-11-30 09:46:41.381 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 228 s so far
+2026-11-30 09:46:42.383 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 229 s so far
+2026-11-30 09:46:43.384 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 230 s so far
+2026-11-30 09:46:44.385 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 231 s so far
+2026-11-30 09:46:45.386 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 232 s so far
+2026-11-30 09:46:46.388 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 233 s so far
+2026-11-30 09:46:47.389 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 234 s so far
+2026-11-30 09:46:48.390 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 235 s so far
+2026-11-30 09:46:49.392 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 236 s so far
+2026-11-30 09:46:50.393 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 237 s so far
+2026-11-30 09:46:51.394 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 238 s so far
+2026-11-30 09:46:52.395 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 239 s so far
+2026-11-30 09:46:53.396 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 240 s so far
+2026-11-30 09:46:54.398 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 241 s so far
+2026-11-30 09:46:55.399 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 242 s so far
+2026-11-30 09:46:56.400 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 243 s so far
+2026-11-30 09:46:57.401 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 244 s so far
+2026-11-30 09:46:58.402 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 245 s so far
+2026-11-30 09:46:59.404 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 246 s so far
+2026-11-30 09:47:00.405 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 247 s so far
+2026-11-30 09:47:01.406 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 248 s so far
+2026-11-30 09:47:02.407 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 249 s so far
+2026-11-30 09:47:03.408 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 250 s so far
+2026-11-30 09:47:04.410 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 251 s so far
+2026-11-30 09:47:05.411 [saguaro] reading the prompt: 36,864 of 100,033 tokens, 252 s so far
+2026-11-30 09:47:06.471 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 254 s so far
+2026-11-30 09:47:07.472 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 254 s so far
+2026-11-30 09:47:08.473 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 256 s so far
+2026-11-30 09:47:09.474 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 256 s so far
+2026-11-30 09:47:10.475 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 258 s so far
+2026-11-30 09:47:11.477 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 258 s so far
+2026-11-30 09:47:12.478 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 260 s so far
+2026-11-30 09:47:13.479 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 260 s so far
+2026-11-30 09:47:14.480 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 262 s so far
+2026-11-30 09:47:15.481 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 262 s so far
+2026-11-30 09:47:16.482 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 264 s so far
+2026-11-30 09:47:17.483 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 264 s so far
+2026-11-30 09:47:18.484 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 266 s so far
+2026-11-30 09:47:19.485 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 266 s so far
+2026-11-30 09:47:20.486 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 268 s so far
+2026-11-30 09:47:21.487 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 268 s so far
+2026-11-30 09:47:22.488 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 270 s so far
+2026-11-30 09:47:23.489 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 270 s so far
+2026-11-30 09:47:24.491 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 272 s so far
+2026-11-30 09:47:25.492 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 272 s so far
+2026-11-30 09:47:26.493 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 274 s so far
+2026-11-30 09:47:27.494 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 274 s so far
+2026-11-30 09:47:28.495 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 276 s so far
+2026-11-30 09:47:29.496 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 276 s so far
+2026-11-30 09:47:30.497 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 278 s so far
+2026-11-30 09:47:31.498 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 278 s so far
+2026-11-30 09:47:32.499 [saguaro] reading the prompt: 40,960 of 100,033 tokens, 280 s so far
+2026-11-30 09:47:33.657 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 281 s so far
+2026-11-30 09:47:34.658 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 282 s so far
+2026-11-30 09:47:35.659 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 283 s so far
+2026-11-30 09:47:36.660 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 284 s so far
+2026-11-30 09:47:37.661 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 285 s so far
+2026-11-30 09:47:38.662 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 286 s so far
+2026-11-30 09:47:39.663 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 287 s so far
+2026-11-30 09:47:40.664 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 288 s so far
+2026-11-30 09:47:41.665 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 289 s so far
+2026-11-30 09:47:42.667 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 290 s so far
+2026-11-30 09:47:43.668 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 291 s so far
+2026-11-30 09:47:44.669 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 292 s so far
+2026-11-30 09:47:45.670 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 293 s so far
+2026-11-30 09:47:46.671 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 294 s so far
+2026-11-30 09:47:47.672 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 295 s so far
+2026-11-30 09:47:48.673 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 296 s so far
+2026-11-30 09:47:49.674 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 297 s so far
+2026-11-30 09:47:50.675 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 298 s so far
+2026-11-30 09:47:51.677 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 299 s so far
+2026-11-30 09:47:52.678 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 300 s so far
+2026-11-30 09:47:53.679 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 301 s so far
+2026-11-30 09:47:54.680 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 302 s so far
+2026-11-30 09:47:55.681 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 303 s so far
+2026-11-30 09:47:56.682 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 304 s so far
+2026-11-30 09:47:57.683 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 305 s so far
+2026-11-30 09:47:58.684 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 306 s so far
+2026-11-30 09:47:59.685 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 307 s so far
+2026-11-30 09:48:00.687 [saguaro] reading the prompt: 45,056 of 100,033 tokens, 308 s so far
+2026-11-30 09:48:01.795 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 309 s so far
+2026-11-30 09:48:02.796 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 310 s so far
+2026-11-30 09:48:03.797 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 311 s so far
+2026-11-30 09:48:04.798 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 312 s so far
+2026-11-30 09:48:05.799 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 313 s so far
+2026-11-30 09:48:06.800 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 314 s so far
+2026-11-30 09:48:07.801 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 315 s so far
+2026-11-30 09:48:08.802 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 316 s so far
+2026-11-30 09:48:09.803 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 317 s so far
+2026-11-30 09:48:10.804 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 318 s so far
+2026-11-30 09:48:11.805 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 319 s so far
+2026-11-30 09:48:12.807 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 320 s so far
+2026-11-30 09:48:13.808 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 321 s so far
+2026-11-30 09:48:14.809 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 322 s so far
+2026-11-30 09:48:15.810 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 323 s so far
+2026-11-30 09:48:16.811 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 324 s so far
+2026-11-30 09:48:17.813 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 325 s so far
+2026-11-30 09:48:18.814 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 326 s so far
+2026-11-30 09:48:19.815 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 327 s so far
+2026-11-30 09:48:20.816 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 328 s so far
+2026-11-30 09:48:21.817 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 329 s so far
+2026-11-30 09:48:22.818 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 330 s so far
+2026-11-30 09:48:23.820 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 331 s so far
+2026-11-30 09:48:24.821 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 332 s so far
+2026-11-30 09:48:25.822 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 333 s so far
+2026-11-30 09:48:26.823 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 334 s so far
+2026-11-30 09:48:27.824 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 335 s so far
+2026-11-30 09:48:28.825 [saguaro] reading the prompt: 49,152 of 100,033 tokens, 336 s so far
+saguaro mm3: elastic context: CUDA0 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA3 gave 1 experts' VRAM (20 MB) to the index keys
+2026-11-30 09:48:30.018 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 337 s so far
+2026-11-30 09:48:31.018 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 338 s so far
+2026-11-30 09:48:32.020 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 339 s so far
+2026-11-30 09:48:33.020 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 340 s so far
+2026-11-30 09:48:34.021 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 341 s so far
+2026-11-30 09:48:35.023 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 342 s so far
+2026-11-30 09:48:36.024 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 343 s so far
+2026-11-30 09:48:37.025 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 344 s so far
+2026-11-30 09:48:38.026 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 345 s so far
+2026-11-30 09:48:39.027 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 346 s so far
+2026-11-30 09:48:40.028 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 347 s so far
+2026-11-30 09:48:41.029 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 348 s so far
+2026-11-30 09:48:42.030 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 349 s so far
+2026-11-30 09:48:43.031 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 350 s so far
+2026-11-30 09:48:44.032 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 351 s so far
+2026-11-30 09:48:45.033 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 352 s so far
+2026-11-30 09:48:46.035 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 353 s so far
+2026-11-30 09:48:47.036 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 354 s so far
+2026-11-30 09:48:48.037 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 355 s so far
+2026-11-30 09:48:49.038 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 356 s so far
+2026-11-30 09:48:50.039 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 357 s so far
+2026-11-30 09:48:51.040 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 358 s so far
+2026-11-30 09:48:52.041 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 359 s so far
+2026-11-30 09:48:53.043 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 360 s so far
+2026-11-30 09:48:54.044 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 361 s so far
+2026-11-30 09:48:55.045 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 362 s so far
+2026-11-30 09:48:56.046 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 363 s so far
+2026-11-30 09:48:57.047 [saguaro] reading the prompt: 53,248 of 100,033 tokens, 364 s so far
+2026-11-30 09:48:58.135 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 365 s so far
+2026-11-30 09:48:59.136 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 366 s so far
+2026-11-30 09:49:00.138 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 367 s so far
+2026-11-30 09:49:01.139 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 368 s so far
+2026-11-30 09:49:02.140 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 369 s so far
+2026-11-30 09:49:03.141 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 370 s so far
+2026-11-30 09:49:04.142 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 371 s so far
+2026-11-30 09:49:05.143 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 372 s so far
+2026-11-30 09:49:06.144 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 373 s so far
+2026-11-30 09:49:07.145 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 374 s so far
+2026-11-30 09:49:08.146 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 375 s so far
+2026-11-30 09:49:09.148 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 376 s so far
+2026-11-30 09:49:10.149 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 377 s so far
+2026-11-30 09:49:11.150 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 378 s so far
+2026-11-30 09:49:12.151 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 379 s so far
+2026-11-30 09:49:13.152 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 380 s so far
+2026-11-30 09:49:14.153 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 381 s so far
+2026-11-30 09:49:15.154 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 382 s so far
+2026-11-30 09:49:16.155 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 383 s so far
+2026-11-30 09:49:17.156 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 384 s so far
+2026-11-30 09:49:18.158 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 385 s so far
+2026-11-30 09:49:19.159 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 386 s so far
+2026-11-30 09:49:20.160 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 387 s so far
+2026-11-30 09:49:21.161 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 388 s so far
+2026-11-30 09:49:22.162 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 389 s so far
+2026-11-30 09:49:23.163 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 390 s so far
+2026-11-30 09:49:24.164 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 391 s so far
+2026-11-30 09:49:25.166 [saguaro] reading the prompt: 57,344 of 100,033 tokens, 392 s so far
+2026-11-30 09:49:26.306 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 393 s so far
+2026-11-30 09:49:27.307 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 394 s so far
+2026-11-30 09:49:28.309 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 395 s so far
+2026-11-30 09:49:29.310 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 396 s so far
+2026-11-30 09:49:30.311 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 397 s so far
+2026-11-30 09:49:31.312 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 398 s so far
+2026-11-30 09:49:32.313 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 399 s so far
+2026-11-30 09:49:33.315 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 400 s so far
+2026-11-30 09:49:34.316 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 401 s so far
+2026-11-30 09:49:35.317 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 402 s so far
+2026-11-30 09:49:36.318 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 403 s so far
+2026-11-30 09:49:37.319 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 404 s so far
+2026-11-30 09:49:38.321 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 405 s so far
+2026-11-30 09:49:39.322 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 406 s so far
+2026-11-30 09:49:40.323 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 407 s so far
+2026-11-30 09:49:41.324 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 408 s so far
+2026-11-30 09:49:42.325 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 409 s so far
+2026-11-30 09:49:43.327 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 410 s so far
+2026-11-30 09:49:44.328 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 411 s so far
+2026-11-30 09:49:45.329 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 412 s so far
+2026-11-30 09:49:46.330 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 413 s so far
+2026-11-30 09:49:47.332 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 414 s so far
+2026-11-30 09:49:48.333 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 415 s so far
+2026-11-30 09:49:49.334 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 416 s so far
+2026-11-30 09:49:50.335 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 417 s so far
+2026-11-30 09:49:51.336 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 418 s so far
+2026-11-30 09:49:52.337 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 419 s so far
+2026-11-30 09:49:53.338 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 420 s so far
+2026-11-30 09:49:54.340 [saguaro] reading the prompt: 61,440 of 100,033 tokens, 421 s so far
+saguaro mm3: elastic context: CUDA0 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 1 experts' VRAM (14 MB) to the index keys
+2026-11-30 09:49:55.515 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 422 s so far
+2026-11-30 09:49:56.516 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 424 s so far
+2026-11-30 09:49:57.517 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 424 s so far
+2026-11-30 09:49:58.518 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 426 s so far
+2026-11-30 09:49:59.519 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 426 s so far
+2026-11-30 09:50:00.521 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 428 s so far
+2026-11-30 09:50:01.522 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 428 s so far
+2026-11-30 09:50:02.523 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 430 s so far
+2026-11-30 09:50:03.524 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 430 s so far
+2026-11-30 09:50:04.525 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 432 s so far
+2026-11-30 09:50:05.526 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 432 s so far
+2026-11-30 09:50:06.527 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 434 s so far
+2026-11-30 09:50:07.529 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 434 s so far
+2026-11-30 09:50:08.530 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 436 s so far
+2026-11-30 09:50:09.531 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 436 s so far
+2026-11-30 09:50:10.532 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 438 s so far
+2026-11-30 09:50:11.534 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 438 s so far
+2026-11-30 09:50:12.535 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 440 s so far
+2026-11-30 09:50:13.536 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 440 s so far
+2026-11-30 09:50:14.538 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 442 s so far
+2026-11-30 09:50:15.539 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 442 s so far
+2026-11-30 09:50:16.540 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 444 s so far
+2026-11-30 09:50:17.541 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 444 s so far
+2026-11-30 09:50:18.542 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 446 s so far
+2026-11-30 09:50:19.543 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 446 s so far
+2026-11-30 09:50:20.544 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 448 s so far
+2026-11-30 09:50:21.545 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 448 s so far
+2026-11-30 09:50:22.547 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 450 s so far
+2026-11-30 09:50:23.548 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 450 s so far
+2026-11-30 09:50:24.549 [saguaro] reading the prompt: 65,536 of 100,033 tokens, 452 s so far
+2026-11-30 09:50:25.555 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 452 s so far
+2026-11-30 09:50:26.556 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 454 s so far
+2026-11-30 09:50:27.557 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 454 s so far
+2026-11-30 09:50:28.558 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 456 s so far
+2026-11-30 09:50:29.559 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 456 s so far
+2026-11-30 09:50:30.560 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 458 s so far
+2026-11-30 09:50:31.562 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 459 s so far
+2026-11-30 09:50:32.563 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 460 s so far
+2026-11-30 09:50:33.564 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 461 s so far
+2026-11-30 09:50:34.565 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 462 s so far
+2026-11-30 09:50:35.566 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 463 s so far
+2026-11-30 09:50:36.567 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 464 s so far
+2026-11-30 09:50:37.568 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 465 s so far
+2026-11-30 09:50:38.569 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 466 s so far
+2026-11-30 09:50:39.571 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 467 s so far
+2026-11-30 09:50:40.572 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 468 s so far
+2026-11-30 09:50:41.573 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 469 s so far
+2026-11-30 09:50:42.574 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 470 s so far
+2026-11-30 09:50:43.575 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 471 s so far
+2026-11-30 09:50:44.576 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 472 s so far
+2026-11-30 09:50:45.578 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 473 s so far
+2026-11-30 09:50:46.579 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 474 s so far
+2026-11-30 09:50:47.580 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 475 s so far
+2026-11-30 09:50:48.581 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 476 s so far
+2026-11-30 09:50:49.582 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 477 s so far
+2026-11-30 09:50:50.583 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 478 s so far
+2026-11-30 09:50:51.585 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 479 s so far
+2026-11-30 09:50:52.586 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 480 s so far
+2026-11-30 09:50:53.587 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 481 s so far
+2026-11-30 09:50:54.588 [saguaro] reading the prompt: 69,632 of 100,033 tokens, 482 s so far
+saguaro mm3: elastic context: CUDA3 gave 1 experts' VRAM (14 MB) to the index keys
+2026-11-30 09:50:55.790 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 483 s so far
+2026-11-30 09:50:56.791 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 484 s so far
+2026-11-30 09:50:57.793 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 485 s so far
+2026-11-30 09:50:58.794 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 486 s so far
+2026-11-30 09:50:59.795 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 487 s so far
+2026-11-30 09:51:00.796 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 488 s so far
+2026-11-30 09:51:01.797 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 489 s so far
+2026-11-30 09:51:02.798 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 490 s so far
+2026-11-30 09:51:03.799 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 491 s so far
+2026-11-30 09:51:04.800 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 492 s so far
+2026-11-30 09:51:05.801 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 493 s so far
+2026-11-30 09:51:06.803 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 494 s so far
+2026-11-30 09:51:07.804 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 495 s so far
+2026-11-30 09:51:08.805 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 496 s so far
+2026-11-30 09:51:09.806 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 497 s so far
+2026-11-30 09:51:10.807 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 498 s so far
+2026-11-30 09:51:11.808 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 499 s so far
+2026-11-30 09:51:12.809 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 500 s so far
+2026-11-30 09:51:13.811 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 501 s so far
+2026-11-30 09:51:14.812 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 502 s so far
+2026-11-30 09:51:15.813 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 503 s so far
+2026-11-30 09:51:16.814 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 504 s so far
+2026-11-30 09:51:17.815 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 505 s so far
+2026-11-30 09:51:18.816 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 506 s so far
+2026-11-30 09:51:19.817 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 507 s so far
+2026-11-30 09:51:20.818 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 508 s so far
+2026-11-30 09:51:21.819 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 509 s so far
+2026-11-30 09:51:22.820 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 510 s so far
+2026-11-30 09:51:23.821 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 511 s so far
+2026-11-30 09:51:24.822 [saguaro] reading the prompt: 73,728 of 100,033 tokens, 512 s so far
+2026-11-30 09:51:26.016 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 513 s so far
+2026-11-30 09:51:27.017 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 514 s so far
+2026-11-30 09:51:28.018 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 515 s so far
+2026-11-30 09:51:29.019 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 516 s so far
+2026-11-30 09:51:30.020 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 517 s so far
+2026-11-30 09:51:31.021 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 518 s so far
+2026-11-30 09:51:32.022 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 519 s so far
+2026-11-30 09:51:33.023 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 520 s so far
+2026-11-30 09:51:34.025 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 521 s so far
+2026-11-30 09:51:35.026 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 522 s so far
+2026-11-30 09:51:36.027 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 523 s so far
+2026-11-30 09:51:37.028 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 524 s so far
+2026-11-30 09:51:38.029 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 525 s so far
+2026-11-30 09:51:39.030 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 526 s so far
+2026-11-30 09:51:40.031 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 527 s so far
+2026-11-30 09:51:41.032 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 528 s so far
+2026-11-30 09:51:42.033 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 529 s so far
+2026-11-30 09:51:43.035 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 530 s so far
+2026-11-30 09:51:44.036 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 531 s so far
+2026-11-30 09:51:45.037 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 532 s so far
+2026-11-30 09:51:46.038 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 533 s so far
+2026-11-30 09:51:47.039 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 534 s so far
+2026-11-30 09:51:48.040 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 535 s so far
+2026-11-30 09:51:49.041 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 536 s so far
+2026-11-30 09:51:50.042 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 537 s so far
+2026-11-30 09:51:51.043 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 538 s so far
+2026-11-30 09:51:52.044 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 539 s so far
+2026-11-30 09:51:53.045 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 540 s so far
+2026-11-30 09:51:54.046 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 541 s so far
+2026-11-30 09:51:55.047 [saguaro] reading the prompt: 77,824 of 100,033 tokens, 542 s so far
+saguaro mm3: elastic context: CUDA0 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 1 experts' VRAM (14 MB) to the index keys
+2026-11-30 09:51:56.219 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 543 s so far
+2026-11-30 09:51:57.220 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 544 s so far
+2026-11-30 09:51:58.222 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 545 s so far
+2026-11-30 09:51:59.223 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 546 s so far
+2026-11-30 09:52:00.224 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 547 s so far
+2026-11-30 09:52:01.225 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 548 s so far
+2026-11-30 09:52:02.226 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 549 s so far
+2026-11-30 09:52:03.227 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 550 s so far
+2026-11-30 09:52:04.229 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 551 s so far
+2026-11-30 09:52:05.230 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 552 s so far
+2026-11-30 09:52:06.231 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 553 s so far
+2026-11-30 09:52:07.232 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 554 s so far
+2026-11-30 09:52:08.233 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 555 s so far
+2026-11-30 09:52:09.234 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 556 s so far
+2026-11-30 09:52:10.236 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 557 s so far
+2026-11-30 09:52:11.237 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 558 s so far
+2026-11-30 09:52:12.238 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 559 s so far
+2026-11-30 09:52:13.239 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 560 s so far
+2026-11-30 09:52:14.241 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 561 s so far
+2026-11-30 09:52:15.242 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 562 s so far
+2026-11-30 09:52:16.243 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 563 s so far
+2026-11-30 09:52:17.244 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 564 s so far
+2026-11-30 09:52:18.246 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 565 s so far
+2026-11-30 09:52:19.247 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 566 s so far
+2026-11-30 09:52:20.248 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 567 s so far
+2026-11-30 09:52:21.249 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 568 s so far
+2026-11-30 09:52:22.250 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 569 s so far
+2026-11-30 09:52:23.252 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 570 s so far
+2026-11-30 09:52:24.253 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 571 s so far
+2026-11-30 09:52:25.254 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 572 s so far
+2026-11-30 09:52:26.255 [saguaro] reading the prompt: 81,920 of 100,033 tokens, 573 s so far
+saguaro mm3: elastic context: CUDA3 gave 1 experts' VRAM (20 MB) to the index keys
+2026-11-30 09:52:27.423 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 574 s so far
+2026-11-30 09:52:28.424 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 575 s so far
+2026-11-30 09:52:29.425 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 576 s so far
+2026-11-30 09:52:30.426 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 577 s so far
+2026-11-30 09:52:31.427 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 578 s so far
+2026-11-30 09:52:32.429 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 579 s so far
+2026-11-30 09:52:33.430 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 580 s so far
+2026-11-30 09:52:34.431 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 581 s so far
+2026-11-30 09:52:35.432 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 582 s so far
+2026-11-30 09:52:36.433 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 583 s so far
+2026-11-30 09:52:37.434 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 584 s so far
+2026-11-30 09:52:38.436 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 585 s so far
+2026-11-30 09:52:39.437 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 586 s so far
+2026-11-30 09:52:40.438 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 587 s so far
+2026-11-30 09:52:41.440 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 588 s so far
+2026-11-30 09:52:42.441 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 589 s so far
+2026-11-30 09:52:43.442 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 590 s so far
+2026-11-30 09:52:44.443 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 591 s so far
+2026-11-30 09:52:45.444 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 592 s so far
+2026-11-30 09:52:46.445 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 593 s so far
+2026-11-30 09:52:47.447 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 594 s so far
+2026-11-30 09:52:48.448 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 595 s so far
+2026-11-30 09:52:49.449 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 596 s so far
+2026-11-30 09:52:50.450 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 597 s so far
+2026-11-30 09:52:51.452 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 598 s so far
+2026-11-30 09:52:52.453 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 599 s so far
+2026-11-30 09:52:53.454 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 600 s so far
+2026-11-30 09:52:54.455 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 601 s so far
+2026-11-30 09:52:55.456 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 602 s so far
+2026-11-30 09:52:56.457 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 603 s so far
+2026-11-30 09:52:57.459 [saguaro] reading the prompt: 86,016 of 100,033 tokens, 604 s so far
+2026-11-30 09:52:58.650 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 606 s so far
+2026-11-30 09:52:59.651 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 607 s so far
+2026-11-30 09:53:00.652 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 608 s so far
+2026-11-30 09:53:01.654 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 609 s so far
+2026-11-30 09:53:02.655 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 610 s so far
+2026-11-30 09:53:03.656 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 611 s so far
+2026-11-30 09:53:04.657 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 612 s so far
+2026-11-30 09:53:05.659 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 613 s so far
+2026-11-30 09:53:06.660 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 614 s so far
+2026-11-30 09:53:07.661 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 615 s so far
+2026-11-30 09:53:08.663 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 616 s so far
+2026-11-30 09:53:09.664 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 617 s so far
+2026-11-30 09:53:10.665 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 618 s so far
+2026-11-30 09:53:11.666 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 619 s so far
+2026-11-30 09:53:12.668 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 620 s so far
+2026-11-30 09:53:13.669 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 621 s so far
+2026-11-30 09:53:14.670 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 622 s so far
+2026-11-30 09:53:15.671 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 623 s so far
+2026-11-30 09:53:16.672 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 624 s so far
+2026-11-30 09:53:17.673 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 625 s so far
+2026-11-30 09:53:18.675 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 626 s so far
+2026-11-30 09:53:19.676 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 627 s so far
+2026-11-30 09:53:20.677 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 628 s so far
+2026-11-30 09:53:21.678 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 629 s so far
+2026-11-30 09:53:22.679 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 630 s so far
+2026-11-30 09:53:23.681 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 631 s so far
+2026-11-30 09:53:24.682 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 632 s so far
+2026-11-30 09:53:25.683 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 633 s so far
+2026-11-30 09:53:26.684 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 634 s so far
+2026-11-30 09:53:27.685 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 635 s so far
+2026-11-30 09:53:28.686 [saguaro] reading the prompt: 90,112 of 100,033 tokens, 636 s so far
+saguaro mm3: elastic context: CUDA0 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 1 experts' VRAM (14 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 1 experts' VRAM (14 MB) to the index keys
+2026-11-30 09:53:29.815 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 637 s so far
+2026-11-30 09:53:30.816 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 638 s so far
+2026-11-30 09:53:31.817 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 639 s so far
+2026-11-30 09:53:32.818 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 640 s so far
+2026-11-30 09:53:33.820 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 641 s so far
+2026-11-30 09:53:34.821 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 642 s so far
+2026-11-30 09:53:35.822 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 643 s so far
+2026-11-30 09:53:36.823 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 644 s so far
+2026-11-30 09:53:37.824 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 645 s so far
+2026-11-30 09:53:38.825 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 646 s so far
+2026-11-30 09:53:39.826 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 647 s so far
+2026-11-30 09:53:40.827 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 648 s so far
+2026-11-30 09:53:41.829 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 649 s so far
+2026-11-30 09:53:42.830 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 650 s so far
+2026-11-30 09:53:43.831 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 651 s so far
+2026-11-30 09:53:44.832 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 652 s so far
+2026-11-30 09:53:45.833 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 653 s so far
+2026-11-30 09:53:46.835 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 654 s so far
+2026-11-30 09:53:47.836 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 655 s so far
+2026-11-30 09:53:48.837 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 656 s so far
+2026-11-30 09:53:49.838 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 657 s so far
+2026-11-30 09:53:50.839 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 658 s so far
+2026-11-30 09:53:51.841 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 659 s so far
+2026-11-30 09:53:52.842 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 660 s so far
+2026-11-30 09:53:53.843 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 661 s so far
+2026-11-30 09:53:54.844 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 662 s so far
+2026-11-30 09:53:55.845 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 663 s so far
+2026-11-30 09:53:56.847 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 664 s so far
+2026-11-30 09:53:57.848 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 665 s so far
+2026-11-30 09:53:58.849 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 666 s so far
+2026-11-30 09:53:59.850 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 667 s so far
+2026-11-30 09:54:00.851 [saguaro] reading the prompt: 94,208 of 100,033 tokens, 668 s so far
+2026-11-30 09:54:01.874 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 669 s so far
+2026-11-30 09:54:02.875 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 670 s so far
+2026-11-30 09:54:03.877 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 671 s so far
+2026-11-30 09:54:04.878 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 672 s so far
+2026-11-30 09:54:05.879 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 673 s so far
+2026-11-30 09:54:06.881 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 674 s so far
+2026-11-30 09:54:07.882 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 675 s so far
+2026-11-30 09:54:08.883 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 676 s so far
+2026-11-30 09:54:09.884 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 677 s so far
+2026-11-30 09:54:10.885 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 678 s so far
+2026-11-30 09:54:11.886 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 679 s so far
+2026-11-30 09:54:12.888 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 680 s so far
+2026-11-30 09:54:13.889 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 681 s so far
+2026-11-30 09:54:14.890 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 682 s so far
+2026-11-30 09:54:15.891 [saguaro] reading the prompt: 98,304 of 100,033 tokens, 683 s so far
+saguaro mm3: elastic context: CUDA0 took 4 experts back into VRAM
+saguaro mm3: elastic context: CUDA1 took 4 experts back into VRAM
+saguaro mm3: elastic context: CUDA2 took 4 experts back into VRAM
+saguaro mm3: elastic context: CUDA3 took 4 experts back into VRAM
+saguaro ds4: CPU lane iq2_s rows: AVX1 (bit-identical to ggml-cpu's dot)
+saguaro ds4: CPU lane iq3_xxs rows: AVX1 (bit-identical to ggml-cpu's dot)
+saguaro ds4: CPU lane iq2_xs rows: AVX1 (bit-identical to ggml-cpu's dot)
+2026-11-30 09:54:16.920 [saguaro] thinking: 3 of max 16 tokens, 6.8 tok/s, 684 s
+2026-11-30 09:54:17.903 [saguaro] thinking reached its budget (7 tokens): closed, answering
+2026-11-30 09:54:18.104 [saguaro] answering: 9 of max 16 tokens, 5.5 tok/s, 685 s
+saguaro mm3 serve: request 1 (sequence 0): prompt 100033 tokens = 0 reused + 100033 read in 683434 ms, 11 generated in 1999 ms (5.50 tok/s, 1 running) - stop
+2026-11-30 09:54:18.480 [saguaro] done: 11 tokens in 685 s (5.5 tok/s) (stop, cancel=False), expert cache 60.7% hit
+saguaro mm3: KV streaming: conversation 1 pinned 1980 MB more host K / V (32768 positions of 262144)
+2026-11-30 09:54:24.754 [saguaro] reading the prompt: 213 of 213 tokens, 6 s so far
+2026-11-30 09:54:25.763 [saguaro] thinking: 7 of max 600 tokens, 7.0 tok/s, 7 s
+2026-11-30 09:54:26.856 [saguaro] thinking: 14 of max 600 tokens, 6.7 tok/s, 8 s
+2026-11-30 09:54:27.948 [saguaro] thinking: 20 of max 600 tokens, 6.3 tok/s, 9 s
+2026-11-30 09:54:29.028 [saguaro] thinking: 28 of max 600 tokens, 6.6 tok/s, 10 s
+2026-11-30 09:54:30.112 [saguaro] answering: 35 of max 600 tokens, 6.5 tok/s, 11 s
+2026-11-30 09:54:31.335 [saguaro] answering: 44 of max 600 tokens, 6.7 tok/s, 12 s
+2026-11-30 09:54:32.430 [saguaro] answering: 54 of max 600 tokens, 7.0 tok/s, 14 s
+2026-11-30 09:54:33.535 [saguaro] answering: 64 of max 600 tokens, 7.3 tok/s, 15 s
+2026-11-30 09:54:34.608 [saguaro] answering: 74 of max 600 tokens, 7.5 tok/s, 16 s
+saguaro mm3: the CPU lane timed again in decode: an expert 0.83 ms (+0.71 ms each more), planned with 0.99 (+0.79); 1.33 ms to copy - 4 such experts: 1 staged
+2026-11-30 09:54:35.665 [saguaro] answering: 84 of max 600 tokens, 7.7 tok/s, 17 s
+2026-11-30 09:54:36.713 [saguaro] answering: 94 of max 600 tokens, 7.9 tok/s, 18 s
+2026-11-30 09:54:37.754 [saguaro] answering: 104 of max 600 tokens, 8.0 tok/s, 19 s
+2026-11-30 09:54:38.869 [saguaro] answering: 114 of max 600 tokens, 8.1 tok/s, 20 s
+2026-11-30 09:54:39.935 [saguaro] answering: 124 of max 600 tokens, 8.2 tok/s, 21 s
+2026-11-30 09:54:50.361 [saguaro] answering: 129 of max 600 tokens, 5.0 tok/s, 31 s
+2026-11-30 09:54:50.366 [saguaro] reading the prompt: 208 tokens, 10 s so far
+mm3 sessions: saved a conversation of 100043 tokens (7.88 GB) in 19.5 s
+2026-11-30 09:55:00.006 [saguaro] sessions: saved a conversation of 100043 tokens (7.88 GB) in 19.5 s
+2026-11-30 09:55:02.369 [saguaro] reading the prompt: 208 of 208 tokens, 22 s so far
+2026-11-30 09:55:02.577 [saguaro] answering: 130 of max 600 tokens, 3.4 tok/s, 44 s
+2026-11-30 09:55:03.522 [saguaro] thinking: 6 of max 16 tokens, 5.2 tok/s, 23 s
+2026-11-30 09:55:03.896 [saguaro] answering: 136 of max 600 tokens, 3.5 tok/s, 45 s
+2026-11-30 09:55:03.953 [saguaro] thinking reached its budget (7 tokens): closed, answering
+saguaro mm3 serve: request 3 (sequence 0): prompt 208 tokens = 177 reused + 31 read in 2363 ms, 10 generated in 1995 ms (5.01 tok/s, 2 running) - stop
+2026-11-30 09:55:04.365 [saguaro] done: 10 tokens in 24 s (5.0 tok/s) (stop, cancel=False), expert cache 71.0% hit
+saguaro mm3: the CPU lane timed again in decode: an expert 1.12 ms (+0.79 ms each more), planned with 0.83 (+0.71); 1.33 ms to copy - 4 such experts: 1 staged
+2026-11-30 09:55:05.046 [saguaro] answering: 144 of max 600 tokens, 3.6 tok/s, 46 s
+2026-11-30 09:55:06.157 [saguaro] answering: 154 of max 600 tokens, 3.7 tok/s, 47 s
+2026-11-30 09:55:07.244 [saguaro] answering: 164 of max 600 tokens, 3.9 tok/s, 48 s
+2026-11-30 09:55:08.271 [saguaro] answering: 174 of max 600 tokens, 4.0 tok/s, 49 s
+2026-11-30 09:55:09.344 [saguaro] answering: 184 of max 600 tokens, 4.1 tok/s, 50 s
+saguaro mm3: the CPU lane timed again in decode: an expert 0.93 ms (+0.74 ms each more), planned with 1.12 (+0.79); 1.33 ms to copy - 4 such experts: 1 staged
+2026-11-30 09:55:10.391 [saguaro] answering: 194 of max 600 tokens, 4.3 tok/s, 52 s
+2026-11-30 09:55:11.464 [saguaro] answering: 204 of max 600 tokens, 4.4 tok/s, 53 s
+2026-11-30 09:55:12.523 [saguaro] answering: 214 of max 600 tokens, 4.5 tok/s, 54 s
+2026-11-30 09:55:13.607 [saguaro] answering: 224 of max 600 tokens, 4.6 tok/s, 55 s
+2026-11-30 09:55:14.693 [saguaro] answering: 234 of max 600 tokens, 4.7 tok/s, 56 s
+2026-11-30 09:55:15.787 [saguaro] answering: 244 of max 600 tokens, 4.8 tok/s, 57 s
+2026-11-30 09:55:16.862 [saguaro] answering: 254 of max 600 tokens, 4.9 tok/s, 58 s
+2026-11-30 09:55:17.919 [saguaro] answering: 264 of max 600 tokens, 5.0 tok/s, 59 s
+saguaro mm3: the CPU lane timed again in decode: an expert 0.84 ms (+1.72 ms each more), planned with 0.93 (+0.74); 1.33 ms to copy - 4 such experts: 2 staged
+2026-11-30 09:55:19.060 [saguaro] answering: 274 of max 600 tokens, 5.0 tok/s, 60 s
+2026-11-30 09:55:20.124 [saguaro] answering: 284 of max 600 tokens, 5.1 tok/s, 61 s
+2026-11-30 09:55:21.190 [saguaro] answering: 294 of max 600 tokens, 5.2 tok/s, 62 s
+2026-11-30 09:55:22.270 [saguaro] answering: 304 of max 600 tokens, 5.3 tok/s, 63 s
+2026-11-30 09:55:23.387 [saguaro] answering: 314 of max 600 tokens, 5.4 tok/s, 64 s
+2026-11-30 09:55:24.442 [saguaro] answering: 324 of max 600 tokens, 5.4 tok/s, 66 s
+2026-11-30 09:55:25.521 [saguaro] answering: 334 of max 600 tokens, 5.5 tok/s, 67 s
+2026-11-30 09:55:26.567 [saguaro] answering: 344 of max 600 tokens, 5.6 tok/s, 68 s
+2026-11-30 09:55:27.664 [saguaro] answering: 354 of max 600 tokens, 5.6 tok/s, 69 s
+2026-11-30 09:55:28.721 [saguaro] answering: 364 of max 600 tokens, 5.7 tok/s, 70 s
+2026-11-30 09:55:29.768 [saguaro] answering: 374 of max 600 tokens, 5.8 tok/s, 71 s
+2026-11-30 09:55:30.804 [saguaro] answering: 384 of max 600 tokens, 5.8 tok/s, 72 s
+2026-11-30 09:55:31.855 [saguaro] answering: 394 of max 600 tokens, 5.9 tok/s, 73 s
+2026-11-30 09:55:32.950 [saguaro] answering: 404 of max 600 tokens, 5.9 tok/s, 74 s
+2026-11-30 09:55:33.984 [saguaro] answering: 414 of max 600 tokens, 6.0 tok/s, 75 s
+2026-11-30 09:55:35.003 [saguaro] answering: 424 of max 600 tokens, 6.0 tok/s, 76 s
+2026-11-30 09:55:36.031 [saguaro] answering: 434 of max 600 tokens, 6.1 tok/s, 77 s
+2026-11-30 09:55:37.120 [saguaro] answering: 444 of max 600 tokens, 6.1 tok/s, 78 s
+2026-11-30 09:55:38.189 [saguaro] answering: 454 of max 600 tokens, 6.2 tok/s, 79 s
+2026-11-30 09:55:39.221 [saguaro] answering: 464 of max 600 tokens, 6.2 tok/s, 80 s
+2026-11-30 09:55:40.295 [saguaro] answering: 474 of max 600 tokens, 6.3 tok/s, 81 s
+2026-11-30 09:55:41.347 [saguaro] answering: 484 of max 600 tokens, 6.3 tok/s, 82 s
+2026-11-30 09:55:42.407 [saguaro] answering: 494 of max 600 tokens, 6.4 tok/s, 84 s
+2026-11-30 09:55:43.459 [saguaro] answering: 504 of max 600 tokens, 6.4 tok/s, 84 s
+2026-11-30 09:55:44.497 [saguaro] answering: 514 of max 600 tokens, 6.4 tok/s, 86 s
+2026-11-30 09:55:45.576 [saguaro] answering: 524 of max 600 tokens, 6.5 tok/s, 87 s
+2026-11-30 09:55:46.623 [saguaro] answering: 534 of max 600 tokens, 6.5 tok/s, 88 s
+2026-11-30 09:55:47.679 [saguaro] answering: 544 of max 600 tokens, 6.6 tok/s, 89 s
+2026-11-30 09:55:48.776 [saguaro] answering: 554 of max 600 tokens, 6.6 tok/s, 90 s
+2026-11-30 09:55:49.822 [saguaro] answering: 564 of max 600 tokens, 6.6 tok/s, 91 s
+2026-11-30 09:55:50.834 [saguaro] answering: 574 of max 600 tokens, 6.7 tok/s, 92 s
+2026-11-30 09:55:51.884 [saguaro] answering: 584 of max 600 tokens, 6.7 tok/s, 93 s
+2026-11-30 09:55:52.915 [saguaro] answering: 594 of max 600 tokens, 6.7 tok/s, 94 s
+saguaro mm3 serve: request 2 (sequence 1): prompt 213 tokens = 0 reused + 213 read in 5840 ms, 600 generated in 88645 ms (6.77 tok/s, 1 running) - length
+2026-11-30 09:55:53.400 [saguaro] done: 600 tokens in 94 s (6.8 tok/s) (length, cancel=False), expert cache 83.5% hit
+saguaro mm3: elastic context: CUDA0 took 16 experts back into VRAM
+saguaro mm3: elastic context: CUDA1 took 12 experts back into VRAM
+saguaro mm3: elastic context: CUDA2 took 14 experts back into VRAM
+saguaro mm3: elastic context: CUDA3 took 10 experts back into VRAM
+saguaro mm3: elastic context: CUDA0 gave 15 experts' VRAM (210 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 11 experts' VRAM (166 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 13 experts' VRAM (182 MB) to the index keys
+saguaro mm3: elastic context: CUDA3 gave 11 experts' VRAM (158 MB) to the index keys
+mm3 sessions: read back a saved conversation of 100033 tokens in 6.9 s
+2026-11-30 09:56:00.636 [saguaro] sessions: read back a saved conversation of 100033 tokens in 6.9 s
+saguaro mm3: elastic context: CUDA0 gave 5 experts' VRAM (70 MB) to the index keys
+saguaro mm3: elastic context: CUDA1 gave 5 experts' VRAM (74 MB) to the index keys
+saguaro mm3: elastic context: CUDA2 gave 5 experts' VRAM (70 MB) to the index keys
+saguaro mm3: elastic context: CUDA3 gave 5 experts' VRAM (68 MB) to the index keys
+2026-11-30 09:56:03.562 [saguaro] reading the prompt: 100,054 of 100,054 tokens, 10 s so far
+saguaro mm3: elastic context: CUDA0 took 4 experts back into VRAM
+saguaro mm3: elastic context: CUDA1 took 4 experts back into VRAM
+saguaro mm3: elastic context: CUDA2 took 4 experts back into VRAM
+saguaro mm3: elastic context: CUDA3 took 4 experts back into VRAM
+2026-11-30 09:56:04.630 [saguaro] thinking: 6 of max 16 tokens, 6.1 tok/s, 11 s
+2026-11-30 09:56:05.001 [saguaro] thinking reached its budget (7 tokens): closed, answering
+saguaro mm3 serve: request 4 (sequence 0): prompt 100054 tokens = 100033 reused + 21 read in 3005 ms, 10 generated in 1776 ms (5.63 tok/s, 1 running) - stop
+2026-11-30 09:56:05.418 [saguaro] done: 10 tokens in 12 s (5.6 tok/s) (stop, cancel=False), expert cache 63.9% hit
+2026-11-30 09:56:08.561 [saguaro] stopping (the program that started it ended): the engine ends
+mm3 sessions: saved a conversation of 100063 tokens (7.88 GB) in 23.4 s
+2026-11-30 09:56:32.104 [saguaro] sessions: saved a conversation of 100063 tokens (7.88 GB) in 23.4 s
+saguaro: FATAL signal 11 - stack (10 frames), saguaro_fatal_trace at 0x55912f80b6d0:
+/data/llm/build-stage-park/saguaro-mm3(+0x586f4) [0x55912f80b6f4]
+/lib/x86_64-linux-gnu/libc.so.6(+0x3fd70) [0x7fb01c84bd70]
+/lib/x86_64-linux-gnu/libc.so.6(+0x9ee35) [0x7fb01c8aae35]
+/lib/x86_64-linux-gnu/libc.so.6(+0xa0238) [0x7fb01c8ac238]
+/lib/x86_64-linux-gnu/libc.so.6(+0xa03d0) [0x7fb01c8ac3d0]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_free+0x180) [0x7fb01c8af140]
+/lib/x86_64-linux-gnu/libcuda.so.1(+0x3a055d) [0x7faff2fa055d]
+/lib/x86_64-linux-gnu/libcuda.so.1(+0x1d7325) [0x7faff2dd7325]
+/lib/x86_64-linux-gnu/libcuda.so.1(+0x1d73e8) [0x7faff2dd73e8]
+/lib/x86_64-linux-gnu/libcuda.so.1(+0x1d7a5f) [0x7faff2dd7a5f]
