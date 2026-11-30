@@ -478,7 +478,10 @@ public:
                 if (q->host_gate == st->host_gate) { dup = true; break; }
             if (!dup) { strata::core::host_gate_enter(*st->host_gate); entered_.push_back(st); }
         }
-        // the fold as of entry, under the read hold (the same steps as session_host_epoch, from the same list)
+        // the fold as of entry, under the read hold: session_host_epoch's exact steps (accumulator starts at
+        // 1, the fold's empty-list constant - NOT the 0 the member initialises to, or the two folds would
+        // disagree and every graph would read as permanently stale) from the same list.
+        epoch = 1;
         for (const QsaState* st : fold_) epoch = strata::core::qsa_host_epoch_fold_step(st, epoch);
     }
     ~SessionHostReadGuards() { release(); }
