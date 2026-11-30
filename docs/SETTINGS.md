@@ -286,6 +286,25 @@ trigger is the waiting itself: a request that never queued and never paused is f
 before this feature, however long its answer or its prompt read takes, and an error of such a request keeps its
 real status.
 
+**A key's own priority** (1.2.5). An `"api_key"` entry may be an object as well as a plain key, and then it gives
+that key's requests a level of their own: `{"key": "...", "priority": "low", "max_priority": "low", "name":
+"agents"}` - `priority` the level its requests run at when they name none, `max_priority` a ceiling they cannot be
+asked past, and `name` the label the logs and the Monitor call it (never the key). The level a request runs at is
+then the body's `"priority"`, else the `X-Saguaro-Priority` header, else the key's `priority`, else the run config's
+`"priority"`, else `normal` - and last the key's `max_priority` caps whatever that came to. So an agent handed a low,
+capped key cannot step your own work aside even when it asks to: one that asks for `high` on that key runs `low`,
+and the log says so once per key (`[saguaro] key 'agents': priority high asked, low allowed`). A request's level and
+the key's `name` show in the Monitor's request lines (the priority badge's tooltip: `via key "agents"`) and in
+`/metrics` - the name, never the key. A plain string key (or `"k1,k2"`, or a list) carries none of the three and
+behaves exactly as before; the web app's own chats are unaffected unless the browser sends a key that has a priority.
+A bad `"priority"` / `"max_priority"` in the config is a clear error at startup that names the key. A normal key for
+you and a low, capped key for agents:
+
+```json
+["k-for-me",
+ {"key": "k-for-agents", "priority": "low", "max_priority": "low", "name": "agents"}]
+```
+
 **A conversation's own priority** (the Monitor's control). `POST /api/conversations/<id>/priority` with
 `{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names them;
 an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
@@ -2118,7 +2137,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_TURN_SAVE` | on | with a `--session-dir`: a conversation's finished turn is appended to its session file in the background without parking it; `0`: only parked conversations are written |
 | `SAGUARO_PARK_FAST` | on | parking a conversation: the K/V buffer grows without the zero fill (the copy is the pages' first touch), the threaded host copies start at 4 MiB instead of 64 and wake on completion, and the prompt checkpoints copy on several threads; `0`: the pre-2026-11-19 path. The same bytes |
 | `SAGUARO_YARN_ELASTIC` | off | with `--rope-scaling yarn`, the native rope and indexer kernels and INT8/K8V4/FP16 K without a rotation: a conversation runs plain RoPE until a request of it passes `--yarn-orig-ctx` tokens (`SAGUARO_YARN_ELASTIC_THR` overrides), then reads the YaRN table - short chats never feel the extension, so their tokens differ from the always-YaRN run's by design |
-| `SAGUARO_API_KEY` | unset (no key; a warning on a network-reachable server) | the keys the server accepts, several comma-separated; the config's `"api_key"` is the same |
+| `SAGUARO_API_KEY` | unset (no key; a warning on a network-reachable server) | the keys the server accepts, several comma-separated; the config's `"api_key"` is the same (only the config can give a key a priority - see *A key's own priority* above) |
 | `SAGUARO_ALLOW` | unset (every client `--host` reaches) | the client networks the server answers (CIDR or addresses, comma-separated); the config's `"allow"` and `--allow` say the same. Loopback is always let in |
 | `SAGUARO_ALLOWED_HOSTS` | unset | extra `Host` names this server answers (the DNS-rebinding check); `"*"` answers any; the config's `"allowed_hosts"` is the same |
 | `SAGUARO_ENGINE_READY_S` | 900 | how long an engine start may take before the server ends it (the next request tries again); 0 waits for ever, as before. The config's `"engine_ready_s"` sets the same |
@@ -2262,7 +2281,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"aliases"` | unset | other names this model answers to |
 | `"tokenizer"` | the pack's tokenizer | the folder with the `tokenizer.json` the server encodes prompts with |
 | `"host"` | 127.0.0.1 | the address to listen on (the port comes only from `--port`) |
-| `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns |
+| `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns. A list entry may also be an object `{"key": "...", "priority": "low", "max_priority": "low", "name": "agents"}` giving that key's requests a default level, a ceiling and a label - see *A key's own priority* above |
 | `"allowed_hosts"` | unset | extra `Host` names answered beside the listening address; `"*"`: any (the Host check off) |
 | `"trusted_proxies"` | unset | the proxy networks whose `X-Forwarded-For` may name the client in the logs |
 | `"cors_origins"` | unset | origins allowed CORS on `/v1/*` (a wildcard is said as a warning without an API key) |

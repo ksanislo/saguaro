@@ -159,6 +159,12 @@ the one item marked as such.
 - **Settings > Network** edits that list live - validated exactly as at start-up, applied to new connections at
   once, saved into the run config, and it cannot lock the page out - together with the low-priority idle grace
   (0-3600 s, default 5; the new config key `priority_idle_s`).
+- **A key can give its requests a priority:** an `"api_key"` entry may now be an object `{"key": "...",
+  "priority": "low", "max_priority": "low", "name": "agents"}` - the level its requests run at when they name none, a
+  ceiling they cannot be asked past, and a name the logs and the Monitor call it (never the key). The level a request
+  runs at now comes from the body, then the header, then the key, then the run config, then normal, with the key's
+  `max_priority` capping the result - hand an agent a low, capped key and it cannot step your own work aside. A plain
+  string key is unchanged; the web app's own chats are unaffected unless the browser sends a key that has a priority.
 - **The "where the experts live" card fills on every path and tells the true tiers:** the expert stats line now
   prints in the pipelined solo decode loop too (the card stayed empty), RAM is what the resident tier holds *now*
   (its trims and the adaptive tier's exchanges follow), and the SSD figure counts the experts that live in the
