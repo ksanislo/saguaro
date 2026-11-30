@@ -2858,7 +2858,11 @@ int main(int argc, char** argv) {
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
     // P125z2: SIGUSR1 dumps the host-range ring (last 128 events: reserves, pins, unpins, bound failures) to
     // stderr. Serving with no fault never prints it; this is the on-the-spot match of a dmesg fault address
-    // to the elastic range whose unpin sits between a pin and the fault.
+    // to the elastic range whose unpin sits between a pin and the fault. NOTE (review #16): installing a
+    // handler replaces the process-terminating SIGUSR1 default, so an external supervisor that pings the engine
+    // with SIGUSR1 as a liveness/death probe no longer sees it die from the signal - it now just prints the
+    // ring and keeps running (intended: the ring dump is the point, and the engine's liveness is not SIGUSR1's
+    // job). Send SIGTERM/SIGKILL to a supervisor that needs to stop it.
     std::signal(SIGUSR1, saguaro_ring_trace);
 #endif
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
