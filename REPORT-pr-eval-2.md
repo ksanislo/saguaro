@@ -1,8 +1,11 @@
-# PR-eval-2: the other 66 open upstream Project Maya PRs against Saguaro (read-only pass, 2026-11-30)
+# PR-eval-2: the other 67 open upstream Project Maya PRs against Saguaro (read-only pass, 2026-11-30)
 
-`ref/open-prs.txt` lists 80 open PRs (fetched 11-29). `ref/previous-eval.md` decided 14 of them on 11-29 morning:
+`ref/open-prs.txt` lists 80 open PRs (fetched 11-29). `ref/previous-eval.md` decided 14 PRs on 11-29 morning:
 #1335 #1243 #1256 #1337 #1345 #1347 #1316 #1312 #1310 #1334 #1371 #1355 #1369 #1370 - re-checked only for
-"changed since", section "Carried decisions" below. This pass covers the other 66 - the plan's Ling/1.2.6 set
+"changed since", section "Carried decisions" below. Only 13 of those 14 are still in the open list (#1256 has since
+closed upstream), so this pass covers the other **67**, not 66 - the count in the title and here was off by one, and
+that is how **#1307** fell through: it is now evaluated (fetched as `pr-1307`, diff/body/apply-check in
+`scratch/prs/`, row and verdict in the table after #1309). The 67 include the plan's Ling/1.2.6 set
 (#1346 #1343 #1342 #1326 #1247 checked against **`saguaro/q1-u84b-ling`**, not dev) among them - and ERNIE #1360
 (a note for Ken).
 
@@ -92,6 +95,7 @@ carry; **1.2.6** = Ling, applies to u84b as noted; **1360** = note for Ken.
 | 1317 | hy4 | claims answers unchanged | opt-in `HY4_ARENA_LEND` | idle prompt arena lent to experts during answers (+5% long answers) | LATER | our G3 elastic arena does a neighboring job - reconcile before both run; then A/B |
 | 1311 | hy4 | - | `--lend` flag | arena buffers lent as expert slots - same idea as #1317, older | SKIP | if either, take #1317; our G3 already ships a form of this |
 | 1309 | hy4 | - | `--prefill-pipe` flag | replaces the micro-chunk staging our G5/G3 work builds on | LATER | large rework (391 lines into hy4_model.cu); A/B with the hy4 cluster after U85 |
+| 1307 | hy4 | exact (page residency only - no arithmetic touched; a pin replaces the `HY4_EG_POPULATE` background populate) | opt-in `--pin-experts` / `--pin-engram` (`HY4_PIN_EXPERTS` / `HY4_PIN_ENGRAM`), off by default; `HY4_PIN_REQUIRE=1` fails the start on a range that stays pageable | the routed-expert pages our CPU lane reads when the plan keeps experts out of VRAM, plus the Engram table - the pages the `--tp 4` + AVX1-lane profile lives on (rows #1372/#1350); the author held 145 GB of pins on a 247 GB host, and ours is the RAM/memlock-tight two-socket box (open question 6, our own `RLIMIT_MEMLOCK` and locked-mapping NUMA notes at `docs/SETTINGS.md:1140`/`:1145`) | LATER | dev carries the mechanism (`maya::platform::lock_resident`, `include/maya/platform/memory.hpp`, `src/platform/memory.cpp`) but `git apply` FAILs on 2 of 8 hunks: the CMake source line (our `maya-hy4` target is restructured at `CMakeLists.txt:832` and does not link `src/platform/memory.cpp` - only `maya_core` at :378 does) and the include block at `hy4_model.cu:24` (our G3 includes); `patch -p1` lands the other 6 (hy4_main.cpp:1970, hy4_model.hpp:29, the pin pass at `hy4_model.cu:~4901`) - and it lands **inside `if (pk.eg.modules > 0)`** (:4861), so `--pin-experts` does nothing on a pack with no Engram table (same placement upstream); the author's own body doubts it works and no test ships - hand port with the hy4 cluster, then a host A/B: `RLIMIT_MEMLOCK` raised, the G3 arena's headroom kept, `numastat -p` per node, answers identical |
 | 1299 | hy4 | **answers can change** | opt-in `HY4_KV_GROW` | latent-cache room lent to experts (adjacent to our G3) | U85 | merged into v1.1.86 (`87407334a`) - arrives with the intake; keep off in our config, our own elastic is the tuned path |
 | 1290 | serve | API conformance | no | POST with no `messages` answers 400 (m3code compat) | LATER | our server diverged; hand port must keep a message-less POST = preload/unload on our Ollama API (the PR itself wrestles with this) |
 | 1284 | glm | new feature | `--control-vector`/`--ablate` | projective steering - dev carries no ablation/cvec path at all | SKIP | design we do not have (same finding as the last pass' ablation notes) |
@@ -154,8 +158,8 @@ carry; **1.2.6** = Ling, applies to u84b as noted; **1360** = note for Ken.
    math). Card test: `--gpus 2` load on two T4s - the pin pass shrinks, pinned MiB line down, answers identical.
 6. **#1395** - serve: keep tool-call ids/names for the Inkling template. Port to our `serve/frontend.py`
    (`openai_to_messages`/`anthropic_to_messages` pass `id`/`tool_call_id`/`name` when the template is inkling;
-   `inkling_messages` keeps them) + our `test_inkling2_frontend.py`. Verify against the shipped GGUF's own chat
-   template that it consumes them before claiming the fix (our repo copy of a jinja is a different template).
+    `inkling_messages` keeps them) + our `test_inkling2_frontend.py`. Verify against the shipped GGUF's own chat
+    template that it consumes them before claiming the fix (our repo copy of a jinja is a different template).
 7. **#1386** - tools/ds4/pack_gguf single-file `--engram` + Engram table replacement. `git apply` clean
    (tool + test only). Run `python -m unittest tools.test_ds4_pack_gguf` on the box.
 
