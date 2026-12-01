@@ -184,6 +184,12 @@ end-to-end:
 - `scratch/l0-cfg/ling_kernels_test` - `ALL ling_kernels_test PASSED`, rc=0.
 - `scratch/l0-cfg/ling_mixed_gu_test` - `PASS (0 failures)`, rc=0 (45 failures before step 1b).
 
+**Two of the DS4 host tests beside them** (the CPU lanes the two ds4 copies are made of; both build
+against `src/ds4` itself, which this branch does not touch, so they are the "nothing else broke"
+half): `scratch/l0-cfg/ds4_iq1_rows_test` - `36 cases, 0 results differ from ggml-cpu's dot - OK`
+under both settings the CMake entry runs it with (`DS4_IQ1_PDEP=0` and `=1`), and
+`scratch/l0-cfg/ds4_mx_rows_test` - `74392 values compared, 0 differ (18117 NaN = NaN)`. rc=0 each.
+
 **The Python modules the wiring belongs to**: `tools.test_setup_ling` 33 OK (1 Windows-only skip),
 `tools.test_docs_new_engines` 7 OK, `tools.test_maya_quants` 26 OK (1 env skip),
 `tools.test_ling_fit` 12 OK, `tools.test_maya_refresh_targets` 3 OK, `serve.test_server` 197 OK.
