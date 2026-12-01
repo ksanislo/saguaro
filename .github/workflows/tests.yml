@@ -42,6 +42,9 @@ jobs:
       # (the tools discover below picks this up too; the own step so a models-doc gap names itself in the run log)
       - name: Every model and quant the setup offers is on docs/MODELS.md, with its context menu (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/test_models_doc.py'
+      # (same idea one level up: docs/USING.md's API list vs the routes serve/server.py really registers)
+      - name: Every route serve/server.py answers is on docs/USING.md (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_api_doc.py'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"

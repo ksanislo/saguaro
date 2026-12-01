@@ -17,7 +17,8 @@ Back to the [README](../README.md).
   `http://127.0.0.1:8080/v1/messages` (Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`). Tool calls are
   streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
   (`"return_progress": true`). A web page served from another address can call it too once you allow its address
-  (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)).
+  (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). Every route, field and answer code:
+  below, and the Ollama-shaped model API in the same list.
 - **Priority:** an API request can ask to run ahead of, or behind, the others - `"priority": "high" | "normal" |
   "low"` or the `X-Saguaro-Priority` header - so a person's question steps an agent's long answer aside at its next
   token and continues from exactly where it stopped. An `api_key` entry can also be an object that gives a key its
@@ -37,3 +38,192 @@ Back to the [README](../README.md).
 - <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>**Each model's own options** - GLM-5.3-Flash's several requests at once (`--parallel`), long contexts and DFlash2
   drafter; DeepSeek's kept conversations, expert loading and Engram read-ahead; MiniMax's thinking levels:
   [MODELS.md](MODELS.md).
+
+## The HTTP API: every route
+
+One server (serve/server.py) answers on one port - 8080 by default, `--port` for another. With an `api_key`
+configured it asks for it on every route below except the page and its files (`/`, `/web/…`, `/fonts/…`) and
+`GET /health`: send `Authorization: Bearer <key>` or `x-api-key: <key>`, and a request without a good one gets
+401 `authentication_error`. An `OPTIONS` preflight is answered for `/v1/*` paths only, and only for an origin the
+config's `cors_origins` lists ([SETUP.md](SETUP.md#web-pages-on-another-address)); any other web page's requests
+are refused with 403, and the rows marked **own page** - the ones that change what every client gets - are
+answered only for Saguaro's own page and only with an `application/json` body (else 415). Answers: 400
+`invalid_request_error` naming what in the body could not be read, 404, 409 (busy, or refused while a supervisor
+owns the models), 413 (a body over `SAGUARO_MAX_BODY_MIB`), 500 (a non-stream response whose run failed - GETting
+a stored one that failed is a 200 of the stored body), and 503 with a `Retry-After` while the model loads,
+switches models or updates. While a **loading** page's engine is still
+starting, every route but the page's files and `/health` answers 503 `the model is loading`.
+
+### The chat APIs
+
+| Method | Path | What it is |
+|---|---|---|
+| POST | `/v1/chat/completions` | OpenAI Chat Completions; `stream: true` answers SSE chunks ended by `[DONE]` |
+| POST | `/v1/responses` | OpenAI Responses (below; options and events: [RESPONSES.md](RESPONSES.md)) |
+| GET | `/v1/responses/{id}` | a stored response, and its `/input_items` page (`after`, `limit` 1-100 default 20, `order` asc or desc default desc); `?stream=true` (+`starting_after`) replays a background run's events |
+| DELETE | `/v1/responses/{id}` | forgets it: `{"id", "object": "response.deleted", "deleted": true}` |
+| POST | `/v1/responses/{id}/cancel` | cancels a background response (400 for one that is not background) |
+| POST | `/v1/messages` | Anthropic Messages (Claude Code); a `?beta=true` suffix is ignored; `stream: true` answers SSE events |
+
+A stored response belongs to the key that created it (without a key: one shared `public` owner), and responses
+are stored only when the request says `"store": true`.
+
+**`/v1/chat/completions` reads:** `model` (only to name the model - the loaded one answers; with `load_by_name`
+it can switch to another installed model, and the request then gets a 503 + `Retry-After` to retry), `messages`
+(`system` / `developer` / `user` / `assistant` / `tool`; content a string or parts - text plus `image_url`,
+`input_image` or `video_url` ones; past `tool_calls`; a past `reasoning_content`), `tools` and `tool_choice`
+(`"none"`, `"required"`, or a named function - the answer then starts with the call), `response_format`
+(`json_object`, or `json_schema` with its schema - the answer is held and sent as its JSON alone),
+`max_tokens` or `max_completion_tokens` (0 / -1: the rest of the context), `stream`, `return_progress` (with
+`stream`: the chunks carry `"prompt_progress"` while the engine reads a long prompt), `stop` (one string or a
+list), the thinking level as `reasoning_effort` or `reasoning: {"effort": ...}` or the vLLM form
+`chat_template_kwargs: {"enable_thinking": false, "reasoning_effort": "low"}` - words `none, auto, low, medium,
+high, xhigh or max`, DeepSeek also takes its 1-100 budget as a number -, the sampling fields `temperature`,
+`top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` (llama.cpp's
+`repeat_penalty`), `penalty_last_n` (`repeat_last_n`), `logit_bias` (an engine that applies biases), `logprobs`
+with `top_logprobs` 0-20 (an engine that reports them: the ones `/health`'s capabilities count), `ignore_eos`
+(runs to `max_tokens`, [SETTINGS.md](SETTINGS.md#writing-to-max_tokens-ignore_eos)), `priority` (and the
+`X-Saguaro-Priority` header, which a body field beats), `loop_guard` and the lossy `turbo` extra-body field
+([SETTINGS.md](SETTINGS.md)). A non-streaming answer that has to wait for the model is padded with spaces
+before its JSON, so patient clients keep the connection.
+
+```bash
+curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -d '{"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "Hi"}],
+       "max_tokens": 200, "reasoning_effort": "high", "stream": true}'
+```
+
+**`/v1/messages` reads:** `model`, `system` (a string or text blocks), `messages` (text, `thinking`,
+`tool_use` and `tool_result` blocks, images and videos as `source` blocks), `max_tokens` (0 / -1: the rest),
+`stream`, `stop_sequences`, `temperature`, `top_p`, `top_k`, `seed`, `tools` (`name`, `description`,
+`input_schema`) and `tool_choice` (`{"type": "none" | "any"}`, or `{"type": "tool", "name": ...}`), the thinking
+as `thinking: {"type": "disabled"}` or `{"type": "enabled", "budget_tokens": N}` (under 2K of budget asks Low,
+under 8K High, else Max) or `output_config: {"effort": "low" | "medium" | "high"}`, and `priority` /
+`X-Saguaro-Priority` like the OpenAI route.
+
+```bash
+curl -s localhost:8080/v1/messages -H "x-api-key: $KEY" \
+  -d '{"model": "glm-5.3-flash", "max_tokens": 200, "stream": false,
+       "messages": [{"role": "user", "content": "Hi"}],
+       "thinking": {"type": "enabled", "budget_tokens": 4096}}'
+```
+
+**`/v1/responses` reads:** `input` (a string, or items - `message` with text/image parts, `reasoning`,
+`function_call`, `function_call_output`), `instructions`, `tools` (function tools, `strict` accepted) with
+`tool_choice` (`auto`, `none`, `required`, or naming a function) and `parallel_tool_calls`, `reasoning.effort`
+(no `summary`: reasoning comes back as `reasoning_text`), `max_output_tokens`, `temperature`, `top_p`,
+`top_logprobs` 0-20 (`include` is the other way to ask for those: `["message.output_text.logprobs"]`;
+`["reasoning.encrypted_content"]` is accepted only with `reasoning.effort` `"none"`), `stream`, `store`,
+`previous_response_id`, `background` (with `store: true`; then cancel and replay are above), `metadata` (16
+string pairs), `prompt_cache_key`, `client_metadata`, `text` (JSON-schema-validated output), `truncation` (only
+`disabled`), `service_tier` (only `auto` - OpenAI's billing tier, nothing like `priority`), `priority` and
+`turbo`. Any other field is a 400 that names it - the [RESPONSES.md](RESPONSES.md) list is what it takes.
+
+```bash
+curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
+  -d '{"model": "glm-5.3-flash", "input": "Hi", "max_output_tokens": 200,
+       "reasoning": {"effort": "high"}}'
+```
+
+### The page, status and model listing
+
+| Method | Path | What it is |
+|---|---|---|
+| GET | `/` | the web app (open, no key) |
+| GET | `/web/{name}` | the app's own files: styles, script, icons, manifest (open) |
+| GET | `/web` | the manifest's old start URL: a 302 up to the page (open) |
+| GET | `/fonts/{name}` | the app's Outfit fonts (open) |
+| GET | `/health` | open: the model, its window, the chat defaults, capabilities - `updating` / `reloading` / `ok`; while the engine loads it answers 503 with the load's progress |
+| GET | `/status` | the live request state and the log's tail |
+| GET | `/metrics` | the last 12 requests (`?requests=all`: every kept one) |
+| GET | `/metrics/prometheus` | the same in Prometheus text |
+| GET | `/v1/status` | what this server is and does, in llama.cpp's names (model, window, dialects, activity, the last request's timings) |
+| GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities |
+| GET | `/v1/models` | the same listing under its `/v1` name |
+| GET | `/props` | llama.cpp's props: default generation params, slots, the chat template |
+| GET | `/slots` | llama.cpp's slots: one row per parallel conversation |
+| GET | `/mcp` | the MCP servers, their state and tool count |
+| GET | `/settings` | the shared defaults every client gets for what it leaves out |
+| POST | `/settings` | **own page** sets them: `{"defaults": {...}}`, `{}` to clear |
+| POST | `/tokenize` | llama.cpp's and vLLM's: ids of `content`/`prompt`, or of a `messages` prompt |
+| POST | `/detokenize` | the text of `tokens` |
+| POST | `/api/tokens` | the context meter: a chat request's prompt size, nothing run |
+| GET | `/v1/strata/stream` | the web app's answer it reconnects to: `?id=`, `?from=` (chunk index) |
+| POST | `/v1/strata/cancel` | **own page** stops such a running answer: `{"id": ...}` |
+
+### Ollama-shaped model API (on while `model_management` is on; 404 off, except `POST /api/show`, which answers either way)
+
+Pulling, deleting and switching answer without a key only from this PC (403 to anyone else on the network);
+the rest take the key like every other route.
+
+| Method | Path | What it is |
+|---|---|---|
+| GET | `/api/version` | Ollama's version line (`0.0.0-maya`) |
+| GET | `/api/tags` | every installed model, the running one marked |
+| GET | `/api/ps` | the loaded model and when it unloads (`expires_at`), or `loading` / `unloaded` |
+| GET | `/api/catalog` | what can be pulled, the pull's state, restart-on-update |
+| GET | `/api/pull/status` | a running pull's progress (the Models page polls it) |
+| POST | `/api/pull` | pulls `{"model": ...}`: NDJSON progress, `"detach": true` answers 202, `"stream": false` waits |
+| POST | `/api/pull/cancel` | cancels the running pull |
+| POST | `/api/show` | one model's settings and command (`"verbose": true` adds a delete's plan) |
+| POST | `/api/delete` | deletes an installed model: `{"model": ...}` (409 while it is in use) |
+| DELETE | `/api/delete` | the same delete (Ollama sends DELETE) |
+| POST | `/api/chat` | Ollama's chat through the same pipeline: `messages` (content, base64 `images`, `tool_calls`), `options` (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `num_predict`, `stop`), `stream` (NDJSON default), `think: false`, `format: "json"` or a schema, `keep_alive` (0 unloads after) |
+| POST | `/api/generate` | the same with `prompt` / `system` / `images` instead of `messages` |
+| POST | `/models/load` | llama.cpp's load: starts the running model, or switches to another installed one (Saguaro starts again with it) |
+| POST | `/models/unload` | llama.cpp's unload: 409 while a request runs or waits, 400 on an engine that cannot |
+| GET | `/models/sse` | llama.cpp's live state, SSE, every few seconds: `loaded` / `loading` / `unloaded` |
+
+```bash
+curl -s localhost:8080/api/pull -d '{"model": "qwen3.8-flash-next:latest", "stream": false}'
+```
+
+### The dashboard's own controls (**own page**)
+
+These change what every client gets - the web app drives them; a foreign page gets 403 and any content type but
+JSON a 415. A GET reads the current state, a POST changes it; the settings ones answer 202 when a reload or
+restart starts (`POST /api/port` answers 202 whenever it takes a valid port, whether or not the move restarts
+anything). Under a supervisor (llama-swap) the POSTs that would restart, move or rewrite - `/api/context`,
+`/api/port`, `/api/network`, `/api/turbo`, `/api/update`, `/api/models/settings|switch|delete|leftovers`,
+`/api/savings/live` (and the model API's `/api/pull` and `/api/delete` above) - answer 409 and say to change
+models there; every other row answers normally.
+
+| Method | Path | What it is |
+|---|---|---|
+| GET | `/api/context` | the context size's range, cost and reload state |
+| POST | `/api/context` | `{"max_context": N}` - 202, the model reloads |
+| GET | `/api/port` | where the server listens, and whether a new port applies at once |
+| POST | `/api/port` | `{"port": N}` - moves the server |
+| GET | `/api/network` | the client networks answered (`allow`) and the low-priority idle grace |
+| POST | `/api/network` | sets `allow` and/or `priority_idle_s` |
+| GET | `/api/thinking-budget` | the engine's thinking-token reserve |
+| POST | `/api/thinking-budget` | `{"budget": N}` changes it |
+| GET | `/api/turbo` | the Turbo button: on/off and what it would change |
+| POST | `/api/turbo` | `{"on": true|false}` |
+| GET | `/api/turbo/options` | the live per-request Turbo: the model's `drop`/`skip`, whether Skip is supported |
+| POST | `/api/turbo/options` | `{"turbo": {"drop": N, "skip": "off"|"ssd"|"ram"}}` or `{"turbo": null}` |
+| GET | `/api/models` | the Models page: every config, the running one, each one's engine settings |
+| POST | `/api/models/settings` | edits a model's settings (`"dry_run": true` previews) |
+| POST | `/api/models/switch` | `{"file": ...}` - switches; Saguaro starts again with it |
+| POST | `/api/models/delete` | deletes a config and its files (`dry_run`, `files`, `then`) |
+| POST | `/api/models/leftovers` | removes an orphaned model's files (`{"path": ...}`) |
+| GET | `/api/savings` | the sidebar's Saved, per model |
+| POST | `/api/savings/reset` | clears every model's count |
+| POST | `/api/savings/prices` | `{"model": ..., "price": {"input", "cached", "output"} or null}` - `null` is the built-in price |
+| POST | `/api/savings/live` | `{"live": true|false}`: OpenRouter's prices, or the shipped table |
+| GET | `/api/update` | the latest release (6 h cache, `?force=1` asks now) and whether this folder can update |
+| POST | `/api/update` | starts the update - 202 |
+| GET | `/api/report` | the Copy report: everything an issue needs, secrets left out (text) |
+| POST | `/api/conversations/{id}/priority` | the Monitor's H/N/L for one conversation: `{"priority": "high"|"normal"|"low"}` (404 for an id not in the cache) |
+
+### While the model loads or a start failed
+
+The same port answers from the first second, before the engine is up: the page and its files, `GET /health`
+(503 with the load's progress, `failed` when the start failed), and during a model switch `/models`,
+`/v1/models` (the model being loaded, status `loading`) and the three chat routes (503 naming the model and
+`Retry-After: 5`). Everything else answers 503 `the model is loading`.
+
+| Method | Path | What it is |
+|---|---|---|
+| POST | `/api/last-good/start` | the failed page's button: start again with the last good config |
+| POST | `/api/load-again` | the crash page's button: start this config over |
