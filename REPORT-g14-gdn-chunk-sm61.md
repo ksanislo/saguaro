@@ -36,6 +36,13 @@ the switch went straight to the impossible launch.
 
 ## 2. The fix (both branches the plan offered, applied)
 
+> **SUPERSEDED for sm_6x (round 2, 12-01)**: the manager re-ran the P40 on this branch and the kkt launch was
+> refused again - compute capability 6.x has NO dynamic-shared-memory opt-in above the 48 KB per-block limit
+> (it arrived with Volta), so the "Pascal opt-in ceiling" of 64 KB cited below was a guide-table belief and
+> the 65536 B pack cannot launch on a P40/P100 either.  The round-2 fix REFUSES the switch on cc < 7.0 by
+> reading the device's own cudaDevAttrMaxSharedMemoryPerBlockOptin; the Pascal parts of §2 and §4 below are
+> dead, the cc-70 parts stand untouched.  See FIX-REPORT.md; the text below is the round-1 report as reviewed.
+
 **Made the FMA path launchable on sm_60/61/62** - small and exact: `gdn_chunk_kkt_kernel` is now
 templated on the row stride SP (engines/qfn/src/prefill/gdn_chunk.cu:80). SP = S + 1 (66048 B, the
 bank pad) on cc 70, where Volta's 96 KB opt-in affords it; SP = S (exactly 65536 B) on sm_6x.
@@ -79,9 +86,9 @@ tensor cores, so wmma stays cc-70-only). On cc 70 nothing changed: =1 wmma, =2 F
   and without the define at sm_75 - rc 0.
 - **sm_61 compile: not possible on this box.** CUDA 13.1 is the only toolkit here
   (/usr/local/cuda-13.1, `nvcc --list-gpu-arch` starts at compute_75) and `nvcc -arch=sm_61` says
-  "Unsupported gpu architecture 'sm_61'" (scratch/sm61-nvcc-attempt.log) - CUDA 13 dropped
-  Pascal/Volta, which engines/qfn/CMakeLists.txt:246-247 already documents ("Those cards need a
-  CUDA 12.x toolkit"). The sm_61 build of the kernels goes to the manager.
+"Unsupported gpu architecture 'sm_61'" (scratch/sm61-nvcc-attempt.log) - CUDA 13 dropped
+Pascal/Volta, which engines/qfn/CMakeLists.txt:244-245 already documents ("Those cards need a
+CUDA 12.x toolkit"). The sm_61 build of the kernels goes to the manager.
 
 ## 4. Left for the manager (GPU)
 
