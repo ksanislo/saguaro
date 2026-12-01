@@ -1,4 +1,4 @@
-Based on Project Maya v1.1.87, with upstream v1.1.85 - v1.1.88 taken in. Update recommended: it closes the host-K/V
+Based on Project Maya v1.1.88, with upstream v1.1.85 - v1.1.88 taken in. Update recommended: it closes the host-K/V
 race that ended a 181K-token conversation, brings DeepSeek and MiniMax to AMD and offers Hy4-Flash there, parks
 MiniMax conversations in the background, and adds a terminal Monitor and per-key request priority.
 
