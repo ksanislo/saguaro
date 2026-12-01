@@ -108,26 +108,22 @@ __device__ __forceinline__ float q4_call(const uint8_t* blk, uint32_t sw, uint32
     return dm.x * sumf_d - dm.y * sumf_m;
 }
 
-// warp_sum's butterfly for N rows spread over lanes; lane (lane & (32/N - 1)) == 0 holds row lane / (32/N)
+// warp_sum's butterfly per row (o = 16, 8, 4, 2, 1, each step v[i] += v[i] at lane ^ o - mv's order, bit-exact);
+// after it every lane holds every row's sum, so lane (lane & (32/N - 1)) == 0 returns row lane / (32/N).
+// (One shared butterfly for all N rows folded DIFFERENT rows' partials together at every step where n > 1.)
 template<int N>
 __device__ __forceinline__ float reduce_rows(float* v, int lane) {
-    int n = N;
+    static_assert(N == 1 || N == 2 || N == 4, "rows a unit");
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        if (n > 1) {
-            const bool up = lane & o;
+    for (int i = 0; i < N; ++i)
 #pragma unroll
-            for (int i = 0; i < N / 2; ++i)
-                if (i < n / 2) {
-                    const float keep = up ? v[i + n / 2] : v[i], send = up ? v[i] : v[i + n / 2];
-                    v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-                }
-            n >>= 1;
-        } else {
-            v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
-        }
-    }
-    return v[0];
+        for (int o = 16; o > 0; o >>= 1)
+            v[i] += __shfl_xor_sync(0xffffffffu, v[i], o);
+    const int rr = lane / (32 / N);
+    float tot = v[0];
+#pragma unroll
+    for (int i = 1; i < N; ++i) tot = rr == i ? v[i] : tot;
+    return tot;
 }
 
 template<int NIN> struct Cfg;   // warps a CTA, rows a unit, units in flight (measured, README)
