@@ -6,13 +6,13 @@
 #            [--timeout SECONDS] [--keep-learned]
 #
 # 1. builds the config's engine in DIR/build with ninja (only what changed; one build a tree at a time),
-# 2. takes each GPU's lane: flock on $MAYA_CI/locks/gpuN (waits its turn; the kernel frees it when this script ends,
+# 2. takes each GPU's lane: flock on $SAGUARO_CI/locks/gpuN (waits its turn; the kernel frees it when this script ends,
 #    however it ends) - and any --lock NAME the same way (e.g. --lock ram for a model that fills the RAM),
 # 3. runs tools/ci/t1.py: the model loaded once at a small context, 3 fixed greedy requests, the token ids' hash and
-#    the engine's own speed figures, one line appended to $MAYA_CI/results.tsv.
-# Never a publishable speed: that is ./maya.sh --bench.
+#    the engine's own speed figures, one line appended to $SAGUARO_CI/results.tsv.
+# Never a publishable speed: that is ./saguaro.sh --bench.
 set -u
-CI=${MAYA_CI:-$HOME/maya-ci}
+CI=${SAGUARO_CI:-$HOME/saguaro-ci}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TREE="" CFG="" GPUS="" CTX=16384 LABEL="" BUILD=1 RUN=1 TMO=2400
 T1ARGS=() LOCKS=() TARGETS=()
@@ -40,8 +40,8 @@ if [ $RUN = 1 ]; then
   [ -f "$CFG" ] && [ -n "$GPUS" ] || { echo "check.sh: --config FILE and --gpus LIST are needed" >&2; exit 64; }
 fi
 mkdir -p "$CI/locks" "$CI/logs"
-PY=${MAYA_CI_PYTHON:-python3}
-[ -z "${MAYA_CI_PYTHON:-}" ] && [ -x "$CI/python" ] && PY=$CI/python   # (a venv with the server's packages)
+PY=${SAGUARO_CI_PYTHON:-python3}
+[ -z "${SAGUARO_CI_PYTHON:-}" ] && [ -x "$CI/python" ] && PY=$CI/python   # (a venv with the server's packages)
 say() { echo "[check $(date +%H:%M:%S)] $*"; }
 
 # ---- 1. the build (incremental; a lock a tree, so two lanes of one tree never compile at once)
@@ -52,7 +52,7 @@ if [ $BUILD = 1 ]; then
   exec {BFD}>>"$CI/locks/build-$(echo "$TREE" | md5sum | cut -c1-10)"
   flock "$BFD"
   if [ ! -f "$TREE/build/build.ninja" ]; then
-    # (the box's own cmake options, a line: $MAYA_CI/cmake.args - the CUDA architecture, llama.cpp's source ...)
+    # (the box's own cmake options, a line: $SAGUARO_CI/cmake.args - the CUDA architecture, llama.cpp's source ...)
     say "configuring $TREE/build"
     # shellcheck disable=SC2046
     cmake -S "$TREE" -B "$TREE/build" -G Ninja -DCMAKE_BUILD_TYPE=Release $(cat "$CI/cmake.args" 2>/dev/null) \

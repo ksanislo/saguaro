@@ -2797,7 +2797,7 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
     if (T <= 4) return f(std::integral_constant<int, 4>{});
 #else
     static const bool wt = [] {
-        const char* v = std::getenv("MAYA_EXL3_WIN_TOK");
+        const char* v = std::getenv("SAGUARO_EXL3_WIN_TOK");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (wt) {

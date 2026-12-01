@@ -661,7 +661,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         return v == nullptr || std::atoi(v) != 0;
     }();
     static const int win_allcpu_max_t = [] {
-        const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+        const char* v = getenv("SAGUARO_GLM_WIN_ALLCPU_MAX_T");
         return v != nullptr ? std::atoi(v) : 0;
     }();
     unsigned long long win_plan = F->cpu_plan;
@@ -719,10 +719,10 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           scr, t0 + T, 8, wdisk, wmiss, 0, true, 0, wres);
             ++F->expected;
             // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
-            // (only after the start's warm check: MAYA_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
+            // (only after the start's warm check: SAGUARO_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
             // disk needs the wait's answer)
             static const bool warm_checked = [] {
-                const char* v = getenv("MAYA_GLM_WARM");
+                const char* v = getenv("SAGUARO_GLM_WARM");
                 return v == nullptr || std::atoi(v) != 0;
             }();
             const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);

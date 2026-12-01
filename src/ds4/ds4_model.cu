@@ -26,7 +26,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
-#include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
+#include "ds4_peer_vmm.hpp"          // (SAGUARO_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
@@ -3079,12 +3079,12 @@ struct Model::Impl {
     };
     std::vector<P2pBuf> p2p_todo;
 #if !defined(MAYA_USE_HIP)
-    // (MAYA_DS4_PEER_VMM) the buffers granted to peers per allocation: never in Dev::allocs (cudaFree does not take
+    // (SAGUARO_DS4_PEER_VMM) the buffers granted to peers per allocation: never in Dev::allocs (cudaFree does not take
     // them), released with the process
     std::vector<vmm::Buf> vmm_bufs;
 #endif
     // DS4_AR_P2P: the buffers gmap noted moved into their home GPU's memory, the members given peer access to it;
-    // where the room is short a buffer stays host-mapped (the kernels take either).  MAYA_DS4_PEER_VMM=1 (CUDA): each
+    // where the room is short a buffer stays host-mapped (the kernels take either).  SAGUARO_DS4_PEER_VMM=1 (CUDA): each
     // buffer granted to the members alone (cuMemSetAccess), no cudaDeviceEnablePeerAccess - which maps the home GPU's
     // whole context for its peers and fails where that is more than their BAR1 (RTX 4090 D: 32 GiB)
     void p2p_place() {
@@ -19437,7 +19437,7 @@ struct Model::Impl {
             return v > 0 ? v : 3000.0;
         }();
 
-        // MAYA_DS4_PEER_VMM=1 (CUDA): each rank's receive rows and flags granted to its partner per allocation
+        // SAGUARO_DS4_PEER_VMM=1 (CUDA): each rank's receive rows and flags granted to its partner per allocation
         // (cuMemSetAccess) - cudaDeviceEnablePeerAccess maps the partner's whole context, which fails where that is more
         // than the BAR1 aperture (RTX 4090 D: 32 GiB against 45-48 GB a GPU); the transport and its sums are the same
 #if !defined(MAYA_USE_HIP)
@@ -19520,7 +19520,7 @@ struct Model::Impl {
                     ok = vmm::alloc(d.id, {peer}, 2 * a[m].stride * sizeof(float), vrecv[(size_t) m], vw) &&
                          vmm::alloc(d.id, {peer}, 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
                                     vflags[(size_t) m], vw);
-                    if (!ok) { why = "MAYA_DS4_PEER_VMM: " + vw; break; }
+                    if (!ok) { why = "SAGUARO_DS4_PEER_VMM: " + vw; break; }
                     a[m].recv = (float*) vrecv[(size_t) m].ptr;
                     a[m].flags = (unsigned*) vflags[(size_t) m].ptr;
                     cudaSetDevice(d.id);

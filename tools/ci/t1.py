@@ -2,12 +2,12 @@
 """tools/ci/t1.py - the T1 quick check of one build: the model loaded once at a small context, three fixed greedy
 requests (a short question, a ~2K-token text to summarise, a code request), the hash of the answers' token ids and the
 engine's own speed figures; one line appended to a results table.  tools/ci/check.sh calls it (the build and the GPU
-lanes are its part); nothing here measures a publishable speed - that is ./maya.sh --bench.
+lanes are its part); nothing here measures a publishable speed - that is ./saguaro.sh --bench.
 
-    python tools/ci/t1.py --tree <build folder> --config <maya-*.json> --gpus 0 [--ctx 16384] [--env K=V ...]
+    python tools/ci/t1.py --tree <build folder> --config <saguaro-*.json> --gpus 0 [--ctx 16384] [--env K=V ...]
                           [--arg "--tp 2" ...] [--drop --draft ...] [--label text] [--results file] [--logs folder]
 
-The config is any maya-<model>.json a setup wrote; it is read for the other build too: its own folder (its "cwd") is
+The config is any saguaro-<model>.json a setup wrote; it is read for the other build too: its own folder (its "cwd") is
 replaced by --tree in the engine binary, the arguments and the environment.  --gpus, --ctx, --env, --arg and --drop
 change this run only.  The expert profile a start reads and rewrites (GLM, DeepSeek) is this run's own copy of the
 build's shipped one, so every run starts from the same state and lanes never share it (--keep-learned: the config's
@@ -40,12 +40,13 @@ SPEED_LINE = re.compile(r"tok/s|tokens/s|VRAM before the expert pool|KDA graphs|
 def family_of(cfg: dict) -> str:
     fam = (cfg.get("installer") or {}).get("family") or ""
     exe = Path(cfg.get("exe", "")).name
-    return fam or {"maya-ds4": "deepseek", "maya-ik2": "ik2", "maya-mm3": "minimax", "maya-hy4": "hy4",
-                   "maya-ling": "ling"}.get(exe, "glm")
+    return fam or {"saguaro-ds4": "deepseek", "saguaro-ik2": "ik2", "saguaro-mm3": "minimax", "saguaro-hy4": "hy4",
+                   "saguaro-ling": "ling",
+                   "maya-ds4": "deepseek", "maya-ik2": "ik2", "maya-mm3": "minimax", "maya-hy4": "hy4"}.get(exe, "glm")
 
 
 def chat_format(family: str, tree: Path, tokenizer_dir: Path):
-    """The question in the model family's own chat format, thinking off (as ./maya.sh --bench asks)."""
+    """The question in the model family's own chat format, thinking off (as ./saguaro.sh --bench asks)."""
     if family == "deepseek":
         return "<｜begin▁of▁sentence｜><｜User｜>{}<｜Assistant｜></think>".format
     if family == "glm":
@@ -120,8 +121,8 @@ def main() -> int:
     ap.add_argument("--arg", action="append", default=[], metavar="'--name value'")
     ap.add_argument("--drop", action="append", default=[], metavar="--name")
     ap.add_argument("--label", default="")
-    ap.add_argument("--results", default=str(Path.home() / "maya-ci" / "results.tsv"))
-    ap.add_argument("--logs", default=str(Path.home() / "maya-ci" / "logs"))
+    ap.add_argument("--results", default=str(Path.home() / "saguaro-ci" / "results.tsv"))
+    ap.add_argument("--logs", default=str(Path.home() / "saguaro-ci" / "logs"))
     ap.add_argument("--keep-learned", action="store_true")
     a = ap.parse_args()
 

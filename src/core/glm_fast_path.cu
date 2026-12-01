@@ -1561,9 +1561,9 @@ bool Glm5Model::fast_setup(std::string& err) {
             int integrated = 0;
             if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev_) != cudaSuccess) cudaGetLastError();
             if (glmfast::pin_cap_before_pool(win_hip, integrated != 0 || F->unified_memory, n_parts_,
-                                             getenv("MAYA_GLM_PIN_MEASURE_FIRST"))) {
-                const char* rg = getenv("MAYA_GLM_RAM_GB");
-                const char* rm = getenv("MAYA_GLM_PIN_ROOM_MB");
+                                             getenv("SAGUARO_GLM_PIN_MEASURE_FIRST"))) {
+                const char* rg = getenv("SAGUARO_GLM_RAM_GB");
+                const char* rm = getenv("SAGUARO_GLM_PIN_ROOM_MB");
                 int64_t want = ram_budget_ >= 0 ? ram_budget_
                              : rg != nullptr  ? (int64_t) (std::atof(rg) * 1073741824.0)
                                               : std::max<int64_t>(0, avail_ram_now() - ram_headroom_b(F->unified_memory));
@@ -3384,7 +3384,7 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         const char* v = getenv("SAGUARO_GLM_WIN_X3_POOLS");
         return v != nullptr && std::atoi(v) == 1 ? 1 : 2;
     }();
-    // a batched rows group (win_rows) or 1-socket merged window (MAYA_GLM_WIN_CPU_MERGE): every expert on F->cpu_pool
+    // a batched rows group (win_rows) or 1-socket merged window (SAGUARO_GLM_WIN_CPU_MERGE): every expert on F->cpu_pool
     const bool own = rq[0]->win_rows != 0 || F->win_lane[0] == nullptr || F->win_lane[1] == nullptr;
     for (int k = 0; k < nu; ++k) {
         const int h = own || (Ly.exl3 && x3_pools == 1) || load[0] <= load[1] ? 0 : 1;
@@ -7084,7 +7084,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
             return v == nullptr || std::atoi(v) != 0;
         }();
         static const int win_allcpu_max_t_bg = [] {
-            const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+            const char* v = getenv("SAGUARO_GLM_WIN_ALLCPU_MAX_T");
             return v != nullptr ? std::atoi(v) : 0;
         }();
         if (!lane_all && dflash_on_ && F->cpu_plan != 0ull &&

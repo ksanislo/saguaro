@@ -724,7 +724,7 @@ GlmDflash::GlmDflash() : d_(new Impl) {}
 
 static bool dflash_gpu_stage() {
     static const bool on = [] {
-        const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
+        const char* v = getenv("SAGUARO_GLM_DFLASH_GPU_STAGE");
         return v != nullptr && std::atoi(v) != 0;
     }();
     return on;

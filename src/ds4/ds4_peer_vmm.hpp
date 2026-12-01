@@ -7,8 +7,8 @@
 // load ("out of memory"), and once enabled no more than BAR1 can be allocated at all.  Granted per allocation, only these
 // buffers are mapped for the peer - a few hundred MiB - and every other allocation stays the GPU's own.
 //
-// MAYA_DS4_PEER_VMM=1 (CUDA builds; HIP keeps its own path): the tensor-parallel pair's peer prompt all-reduce
-// (MAYA_DS4_HIP_PEER_AR) and DS4_AR_P2P's buffers take this memory and never call cudaDeviceEnablePeerAccess.  The
+// SAGUARO_DS4_PEER_VMM=1 (CUDA builds; HIP keeps its own path): the tensor-parallel pair's peer prompt all-reduce
+// (SAGUARO_DS4_HIP_PEER_AR) and DS4_AR_P2P's buffers take this memory and never call cudaDeviceEnablePeerAccess.  The
 // driver entry points are looked up at run time (the engine does not link libcuda).
 #pragma once
 #if !defined(MAYA_USE_HIP)
@@ -139,7 +139,7 @@ inline bool alloc(int dev, const std::vector<int>& peers, size_t bytes, Buf& b, 
 }
 
 inline bool wanted() {
-    const char* e = std::getenv("MAYA_DS4_PEER_VMM");
+    const char* e = std::getenv("SAGUARO_DS4_PEER_VMM");
     if (e == nullptr) e = std::getenv("DS4_PEER_VMM");
     return e != nullptr && std::atoi(e) != 0;
 }

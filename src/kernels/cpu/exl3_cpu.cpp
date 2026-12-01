@@ -1122,7 +1122,7 @@ bool cpu_avx512_vbmi2() {
 }
 bool use_vbmi2_k8() {
     static const bool on = [] {
-        const char* v = std::getenv("MAYA_EXL3_NO_VBMI2");
+        const char* v = std::getenv("SAGUARO_EXL3_NO_VBMI2");
         if (v != nullptr && v[0] == '1') return false;
         return cpu_avx512_vbmi2();
     }();
