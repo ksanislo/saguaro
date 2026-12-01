@@ -1,101 +1,108 @@
-# REVIEW-RESULT - L0 (Ling-3.2-air's engine builds in this tree), round 1
+# REVIEW-RESULT - L0 (Ling-3.2-air's engine builds in this tree), round 2
 
-FIX-FIRST
+MERGE
 
-The port's two recorded compile breaks are genuinely fixed and the branch is clean on every standing
-check I could re-run here, but the one new symbol the engine needs - `iq::mv_heads` - is adapted with
-the wrong stride units, and every head after the first writes its output into the previous heads'
-memory. The engine would serve silently wrong answers, which is exactly what this branch exists to
-enable, and nothing in the tree tests that symbol. Verdict: FIX-FIRST, on one finding.
+The round-1 blocker is fixed and the fix is exactly what the kernel and every caller define: the head offsets now
+live in `src/ling/ling_mv_heads.hpp`, where `w`/`xq` advance in bytes and `xd`/`y` in float elements - the units
+`mv_heads_kernel`'s own typed-pointer arithmetic gives them - and the two tests round 1 asked for landed with it.
+All four fixable nits landed; the fifth (Models page on AMD) stands as the manager's open question, unchanged and
+documented. Nothing blocks the merge; what is still owed is card time, not code. My runs are in `scratch/r6-*`
+(logs, `blockcheck.txt`, `badhdr/` + `badtest` for the tautology check).
 
-Reviewed: `git diff 8ef6252c1c080a37963c6f09287c69c39261c5cd..HEAD` (6 commits, 13 files, +441/-65;
-the code is 4 commits, 12 files, +203/-65 as REPORT-l0-ling-build.md says) against
-PLAN-l0-ling-build.md and REPORT-l0-ling-build.md. My runs are in `scratch/r4-*` (logs, `r4_bytecheck.py`).
+Reviewed: `git diff 8ef6252c1c080a37963c6f09287c69c39261c5cd..HEAD` (16 commits, 19 files, +1211/-327; the code is
+`59e31f6b3..beb83cd09` plus the two new test files, the rest being the round's records) against
+`PLAN-l0-ling-build.md` and `REPORT-l0-ling-build.md` (whose "Review round 1" section is this round's subject).
 
-## Blocker - the mv_heads adapter's `y` heads advance in bytes; the stride is float elements
+## The blocker is fixed, and fixed with the test it should have landed with
 
-`src/ling/ling_ds4_compat.cu:29-30` offsets each head's output with byte arithmetic on `b.y`
-(`(float*)(const uint8_t*)b.y + h * y_stride`), but `y_stride` is in **float elements**, not bytes:
+- `src/ling/ling_mv_heads.hpp:32-33` advances each head with typed pointer arithmetic - `w + h*w_stride`
+  (`const uint8_t*`), `xq + h*xq_stride` (`int8_t*`), `xd + h*xd_stride` and `y + h*y_stride` (both `float*`) - which
+  is byte-for-byte the contract of the kernel it replaces: `b.w/xq += blockIdx.y * *_st` moves bytes,
+  `b.xd/y += blockIdx.y * *_st` moves float elements
+  (`v1.1.84:src/ds4/ds4_iq.cu:1551-1554`, same lines of this tree's `src/hy4/ds4/ds4_iq.cu:1357-1360`). It also
+  matches the tree's hand-built reference, `src/hy4/hy4_model.cu:5545-5556` (`j.y = y + (size_t) h * ldyh` on a
+  `float*`, kept bit-equal to the `mv_heads` call at `:5543`), and all four Ling call sites, which pass `y_stride`
+  as the head's own output in elements: `src/ling/ling_model.cu:2127` (`KL`), `:2142` (`v_head`), `:4108`, `:4130`
+  (window forms, with `ycs = H * KL` / `H * v_head` so the activations stride all heads - mirrored exactly by the
+  test's `k_b window` / `v_b window` shapes).
+- `src/ling/ling_ds4_compat.cu:29-39` chunks only at what `mv()` takes a call (64: `src/ds4/ds4_iq.cu:2572`
+  `if (n > 64) return false`), the way the hand-built form does (`src/hy4/hy4_model.cu:5560`); round 1's
+  `kHeadBatch = 8` duplicate of `kMaxJobs` is gone (nit 3 done), and a whole `MvJob` copy keeps `ld`/`ycs`/`bias`/
+  `alpha` shared exactly as the reference jobs do.
+- The tests are real, not tautologies. `tests/ling_mv_heads_test.cpp` (CPU, new target at `CMakeLists.txt:1226-1228`)
+  holds the offsets to the engine's four call shapes plus two padded ones and to the buffer a call sizes; I re-ran
+  it - `ALL ling_mv_heads_test PASSED`, rc=0 - and independently poisoned the header the sanctioned way (a
+  scratch copy with round 1's byte-form `y` re-inserted, tree untouched): **30,193 failures**, rc=1, matching the
+  report's number exactly (`scratch/r6-mv-heads.log`, `scratch/r6-badtest.log`).
+  `tests/ling_mv_heads_parity_test.cu` (36 cases, poison buffer `0x7fc00001`, bit-compares `mv_heads` against the
+  hand-built jobs, H across `mv()`'s 8-jobs-a-launch and 64-jobs-a-call boundaries) **builds** rc=0 at this HEAD
+  and was **not run** - it needs a card.
 
-- the kernel the engine's callers were written against adds it to a `float*`:
-  `b.y += (size_t) blockIdx.y * y_st` (`v1.1.84:src/ds4/ds4_iq.cu:1553-1554`, same in this tree's
-  `src/hy4/ds4/ds4_iq.cu:1360`);
-- the tree's own equivalent jobs form does the same: `j.y = y + (size_t) h * ldyh` where the very
-  same `ldyh` value is passed to `mv_heads` as `y_stride` two lines above
-  (`src/hy4/hy4_model.cu:5543` vs `:5556`) - the two forms are kept bit-equal by `hy4_experts_test`;
-- Ling's own jobs: `kb.y = gp.q_abs` with `ycs = KL` and `y_stride = KL` (`src/ling/ling_model.cu:2126-2127`),
-  `vb` likewise (`:2140-2142`), and the W-token pair (`:4107-4108`, `:4129-4130`) - element counts throughout.
+## Behaviour with the feature OFF is unchanged - checked, not trusted
 
-So head h lands at `b.y + h*y_stride/4` floats instead of `b.y + h*y_stride` floats: the write stays
-inside the buffer (no crash) and each head's KL floats overlap the previous heads', so the MLA k_b /
-v_b outputs - the attention KV every decode token reads (`gp.q_abs` into `mla_dec_wmma`,
-`ling_model.cu:2132`) - are garbage from head 1 on. The adapter gets `xd` right (:28, float* +
-element stride) while converting `y` to bytes (:29-30) - internally inconsistent. The claims that
-hide it are wrong too: "the strides in bytes" (`ling_ds4_compat.cu:24`), the doc copied into
-`src/ling/ds4_iq.cuh:12-15`, and the report's "the same kernels, the same bits"
-(`REPORT-l0-ling-build.md:54-55`, `:214`); `v1.1.84:src/ds4/ds4_iq.cuh:166-167` qualifies only
-`w_stride` with "(bytes)" - the kernel's per-member pointer arithmetic is the contract. Nothing catches
-this: no test in `tests/` references `mv_heads` (grep clean over the four ling tests;
-`hy4_experts_test` exercises the *nested* kernel, which `saguaro-ling` does not compile), and no
-end-to-end Ling run was done (REPORT open question 5). One-token fix: `j.y = b.y + (size_t) (h0 + i) * y_stride;`
-plus the comment correction (w/xq bytes, xd/y float elements). It cannot be proven by a build alone -
-it needs the first real call compared against a reference (a host-side unit test of the adapter, or a
-seam-parity run), which is the test this change should have landed with ("tests that really exercise
-the change").
+- `git diff 8ef6252c1..HEAD -- src/ds4 engines` is empty; the only shared source that changed is
+  `src/hy4/ds4/ds4_iq_cpu.cpp` (+53, nothing removed), and its four added blocks are **contiguous, byte-equal
+  slices of `v1.1.84:src/ds4/ds4_iq_cpu.cpp`** at its lines 1828, 1879, 1894 and 1980 - the exact positions the
+  report names (`scratch/r6/blockcheck.txt`; all 53 lines also byte-equal line-for-line, `scratch/r6/added_lines.txt`).
+- `MAYA_LING_SWIGLU` is defined for the four Ling-feature targets only (`CMakeLists.txt:1174` saguaro-ling,
+  `:1196` ling_mixed_gu_test, `:1210` ling_mv_heads_parity_test, `:1745` ling_gu_clamp_test); a scan of
+  `scratch/l0-cfg/build.ninja` finds it in no other target's DEFINES.
+- I ran the report's preprocess check rather than verify it structurally: with each engine's **recorded** command
+  (`ninja -t commands`) over the current file and the base blob, `maya-hy4` and `saguaro-ik2` both preprocess to
+  the **same 136,807 non-blank lines, identical sha256** at base and HEAD; with saguaro-ling's flags the file
+  becomes 136,847 lines, so the define demonstrably adds only the hooks. Those two engines' objects are the same
+  code with the feature off.
+- `ling_gu_clamp_test` compiles the very CPU lane the engine links: the two defines the engine passes besides
+  `MAYA_LING_SWIGLU` (`MAYA_DS4_IQ_ONLY`, `DS4_IQ_MIN_FORMS`) appear nowhere in `src/hy4/ds4/ds4_iq_cpu.cpp` or
+  any header it reaches (only in `src/hy4/ds4/ds4_iq.cu`, the GPU file), so the test's flag set compiles exactly
+  the engine's CPU-lane code. It is green at this HEAD.
 
-## Verified here - the rest of the port holds up
+## Routing, gate, generator, hygiene
 
-- **src/ds4 is byte-for-byte DeepSeek's**: `git diff 8ef6252c1..HEAD -- src/ds4` is empty; the only
-  other source change is `src/hy4/ds4/ds4_iq_cpu.cpp`, and I re-checked the report's central claim
-  independently: all 53 added lines are byte-equal to lines of `v1.1.84:src/ds4/ds4_iq_cpu.cpp`
-  (0 misses, `scratch/r4_bytecheck.py`), all inside the four `#ifdef MAYA_LING_SWIGLU` regions
-  (`src/hy4/ds4/ds4_iq_cpu.cpp:1600-1631`, `:1651-1657`, `:1666-1671`, `:1752-1758`), none removed,
-  and `MAYA_LING_SWIGLU` is defined nowhere but `saguaro-ling`, `ling_mixed_gu_test` and
-  `ling_gu_clamp_test` (`CMakeLists.txt:1172`, `:1194`, `:1722`) - so the ds4/hy4/mm3/ik2 objects are
-  the same code with the feature off. (The report's 136,807-line preprocess check I verified
-  structurally, not by rerunning -E.)
-- **Header routing**: `src/hy4/hy4_lane.hpp:15` reads the nested copy through its own folder; the
-  engine's files find `src/ling/ds4_gguf_cpu.hpp` / `src/ling/ds4_iq.cuh` in their own folder first;
-  `src/ds4/ds4_iq.cu:3` keeps its own header; no TU of the ling target reaches both copies of the
-  gguf header (grep of every `ds4_gguf_cpu`/`ds4_iq.cuh` include in the tree), so the base's
-  redefinition break is genuinely gone, not papered. The two `ds4_par_exp.h` copies are identical
-  (diff at base and HEAD: empty).
-- **Tests, run one at a time at this HEAD** (binaries in `scratch/l0-cfg`, timestamps checked against
-  each target's TU - no ling/DS4 target's compiled content changed after its build):
-  `ling_unit_test` ALL PASSED; `ling_gu_clamp_test` 480 cases 0 differ (this test compiles the very
-  file+define the engine links - the two extra defines the engine passes touch no line of that file,
-  grep clean - so the CPU hooks really are exercised); `ling_kernels_test` ALL PASSED;
-  `ling_mixed_gu_test` PASS (0 failures); `ds4_iq1_rows_test` 36/0 under both `DS4_IQ1_PDEP=0/1`;
-  `ds4_mx_rows_test` 74,392 values 0 differ; `tools.test_setup_ling` 33 OK (1 skip);
-  `tools.test_docs_new_engines` 7 OK. `saguaro-ling` prints its usage line. Every number matches the
-  report.
-- **The gate**: all five ling targets are in the CUDA config's `all` (`ninja -t query all`);
-  the offer verified live - `family_unavailable("ling", …)` = None / None / `LING_HIP_PENDING` /
-  NO_ENGINE-Metal for None/cuda/hip/metal (`saguaro.py:8989-8996`), `check_pc`'s arm kept
-  (`saguaro.py:1834-1839`), docs consistent (docs test green).
-- **Standing checks**: `serve/qfn_engine.py` and `engines/` absent from the diff, and
-  `tools/saguaro/extract_qfn_engine.py` regenerates it byte-identical (153 definitions; the tree stays
-  clean after my run). No new locks, threads or stdio in the diff (added state is `thread_local`
-  buffers only); no path outside the repo and no secret in any added line (grep clean); no stale
-  `LING_PORT_PENDING` reference in live code (records only); `saguaro.py:814`-area and
-  `FIX-REPORT*.md`/`REVIEW-RESULT.md` round-3 records left as-is, as the report says.
-- The HIP syntax check the plan names could not be run in this worktree (needs ROCm's clang outside
-  it; `third_party/llama.cpp` absent), and the branch says so plainly and keeps AMD refused
-  (`saguaro.py:812-820`) - honest, per the report's owed-run recipe.
+- Header routing holds: `src/ling/ling_parity.cpp:4`'s quoted include lands on `src/ling/ds4_gguf_cpu.hpp` (the
+  file's own folder), which is one `#include "../hy4/ds4/ds4_gguf_cpu.hpp"` - the same file
+  `src/hy4/hy4_lane.hpp:15` reaches through its folder - so one TU reads the entities once; `src/hy4/ds4/
+  ds4_gguf_cpu.cpp:2` takes its own. The engine's `-I` puts `src/ling` first (`CMakeLists.txt:1167`) and
+  `src/ds4/ds4_iq.cu` keeps finding its own header by the same rule.
+- The gate: `family_unavailable("ling", …)` verified live at this HEAD - `None`/`None` for None/cuda,
+  `LING_HIP_PENDING` for hip, the NO_ENGINE Metal line for metal (`saguaro.py:8995-8996`); `check_pc`'s arm kept
+  (`saguaro.py:1834-1839`); no stale `LING_PORT_PENDING` in live code (the only hit is the comment recording its
+  removal, `serve/model_pull.py:49`). All five old targets plus the two new tests are in the CUDA `all` - the one
+  remaining `EXCLUDE_FROM_ALL` in the ling block is the comment saying none is excluded (`CMakeLists.txt:1111`).
+  A plain CPU-only configure's `all` holds no ling target because tests are off there; with tests on it holds
+  exactly `ling_gu_clamp_test`, CPU-only and green - the report's step-2 paragraph now says this correctly (nit 1's
+  wrong reason fixed).
+- Generated file: `serve/qfn_engine.py` is absent from the branch diff, and `tools/saguaro/extract_qfn_engine.py`
+  regenerates it byte-identical (153 definitions) with the tree clean afterwards - no hand edit.
+- No new locks, threads or stdout in any added line (scan clean; the only `thread_local` is inside the byte-equal
+  upstream hook copy); no path outside the repo and no secret in the added lines; `FIX-REPORT.md`/`REVIEW-RESULT.md`
+  replacement follows the tree's convention and cites the superseded record by hash.
 
-## Nits
+## Rebuilt and re-run here, one module at a time, nothing on a card (scratch/r6-*)
 
-1. `REPORT-l0-ling-build.md:105-109`: "a plain configure's all holds no ling target … the whole block
-   sits behind the GPU condition" - true of the five, but `ling_gu_clamp_test`
-   (`CMakeLists.txt:1720-1724`) sits behind `MAYA_NATIVE_EXPERTS` (`:1592`) + `MAYA_CPU_X86`, not a
-   GPU condition: a CPU-only x86 configure *with* `MAYA_BUILD_TESTS=ON` now builds and ctests a
-   ling-named test (the reconfigure I checked only lacked it because tests are OFF by default). The
-   test is CPU-only and green, so no harm - but the stated reason is wrong.
-2. No test exercises `mv_heads` at all - see the blocker; the fix should land with one.
-3. `src/ling/ling_ds4_compat.cu:15` hardcodes `kHeadBatch = 8` duplicating `kMaxJobs`
-   (`src/ds4/ds4_iq.cu:1352`), which can drift silently; `mv()` batches internally anyway
-   (`src/ds4/ds4_iq.cu:2579`), so the outer loop could go.
-4. `tools/ling_fit.py:298/310/313/315/326/333` still say `maya-ling` in refusals that the lifted gate
-   makes reachable on NVIDIA (report OQ4) - naming.
-5. The Models page lists the three Ling sizes on AMD PCs (`serve/model_pull.py:44-53` reads no
-   backend; report OQ2) - the setup still refuses before any download.
+`ninja` rebuilt `maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `saguaro-ik2`, `saguaro-ling`,
+`ling_mv_heads{,_parity}_test`, `ling_unit_test`, `ling_gu_clamp_test`, `ds4_iq1_rows_test`,
+`ds4_mx_rows_test` rc=0, no `error:` (`scratch/r6-build.log`); `ling_kernels_test` / `ling_mixed_gu_test`
+up to date. CPU tests: `ling_mv_heads_test` ALL PASSED; `ling_unit_test` ALL PASSED; `ling_gu_clamp_test`
+480 cases, 0 differ; `ds4_iq1_rows_test` 36 cases, 0 differ under `DS4_IQ1_PDEP=0` **and** `=1`;
+`ds4_mx_rows_test` 74,392 values, 0 differ. Python: `tools.test_setup_ling` 33 OK (1 skip),
+`tools.test_ling_fit` 12 OK, `tools.test_docs_new_engines` 7 OK. Every number matches the report.
+
+## Owed to a card (built here, not run - the cards serve other work)
+
+`ling_mv_heads_parity_test` (the small run, minutes, no GGUF - it decides the "same bits" question open question 1
+kept asserting), then `ling_kernels_test`, `ling_mixed_gu_test`, and the first end-to-end `saguaro-ling` run
+(open question 5). Note for the manager's ctest picks: like the tree's existing GPU tests
+(`tests/ling_kernels_test.cu`'s `CHECK_CUDA`), the new parity test fails loudly rather than skipping when no device
+exists. The HIP syntax check of `src/ling` is owed exactly as the report's section says; `LING_HIP_PENDING` holds
+the AMD offer until it lands.
+
+## Notes (no action required)
+
+1. OQ2 unchanged by design: the Models page still lists the three Ling sizes on an AMD PC (`serve/model_pull.py`'s
+   `catalog()` has no backend notion); the setup still refuses in step 1 before anything downloads, and the report
+   says plainly why silencing it is a decision rather than a nit-sized edit. The manager's call.
+2. `CMakeLists.txt:1106` says the build "gets through 14 of 15 objects" - the target has 15 sources and the link
+   proves all 15 compile; one word off in a comment.
+3. OQ1 (the adapter's one-launch-per-8-heads vs upstream's heads-kernel family) and OQ3 (HIP path never compiled)
+   stay open as the report records them - both now have a concrete, testable next step rather than an assertion.
