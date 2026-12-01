@@ -391,9 +391,11 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
         if (made == need.size()) {
             for (size_t i = 0; i < need.size(); ++i) {
                 Gpu::ElasticRegion& rg = gp.kv_reg[need[i].reg];
-                if (!vmm::back(gp.dev, gp.kv_base, need[i].off, gran, got[i])) {
+                // (need[i].off counts from 0 inside the region: it maps at rg.off + off, as the layer pointers
+                //  (kv_base + rg.off), the pool path and the destructor's unback do; rg.h stays region-indexed)
+                if (!vmm::back(gp.dev, gp.kv_base, rg.off + need[i].off, gran, got[i])) {
                     std::fprintf(stderr, "ling elastic: CUDA%d could not map a context-cache granule at +%llu\n",
-                                 gp.dev, (unsigned long long) need[i].off);
+                                 gp.dev, (unsigned long long) (rg.off + need[i].off));
                     for (size_t j = 0; j <= i; ++j) vmm::release(got[j]);
                     for (size_t j = i + 1; j < need.size(); ++j) vmm::release(got[j]);
                     return false;
