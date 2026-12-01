@@ -145,7 +145,7 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | POST | `/settings` | **own page** sets them: `{"defaults": {...}}`, `{}` to clear |
 | POST | `/tokenize` | llama.cpp's and vLLM's: ids of `content`/`prompt`, or of a `messages` prompt |
 | POST | `/detokenize` | the text of `tokens` |
-| POST | `/api/tokens` | **own page** the context meter: a chat request's prompt size, nothing run |
+| POST | `/api/tokens` | the context meter: a chat request's prompt size, nothing run |
 | GET | `/v1/strata/stream` | the web app's answer it reconnects to: `?id=`, `?from=` (chunk index) |
 | POST | `/v1/strata/cancel` | **own page** stops such a running answer: `{"id": ...}` |
 

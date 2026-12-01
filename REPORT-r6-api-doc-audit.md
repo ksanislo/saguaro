@@ -129,7 +129,9 @@ row, not a table row.)
 ## Things the audit noticed in the code (said, not changed - the code is the truth for the docs)
 
 1. `POST /v1/messages/count_tokens` (Anthropic's token count) is not answered - a Claude Code-style context meter
-   calling it gets 404. The prompt counter exists only as `/api/tokens`, which is own-page. Candidate follow-up.
+   calling it gets 404. The prompt counter exists only as `/api/tokens`, which takes the API key like every other
+   POST but has no own-page gate (serve/server.py:9130). Candidate follow-up: answer it, and consider gating
+   `/api/tokens` with the others.
 2. `GET /metrics` (`requests=all`) and `GET /api/update` (`force=1`) test the raw path for the marker rather than
    parsing the query - any path containing the word matches (serve/server.py:8816, 8915). Harmless today.
 3. `cors_origins` and the OPTIONS preflight cover `/v1/*` only, so a page on another address cannot call
