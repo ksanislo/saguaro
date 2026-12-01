@@ -3293,6 +3293,9 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
+_BYTE_TOKENIZER_RX: dict = {}           # encode()'s special scan, compiled once per SPECIALS list
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -3302,16 +3305,30 @@ class ByteTokenizer:
     def encode(self, text, parse_special=False, plain=()):
         if not parse_special:                     # (no specials to look for: the bytes, one id each - the
             return list(text.encode("utf-8"))     #  per-char special scan was the test runs' hot spot)
+        rx = _BYTE_TOKENIZER_RX.get(tuple(self.SPECIALS))
+        if rx is None:                            # (one alternation per tokenizer's SPECIALS list)
+            rx = _BYTE_TOKENIZER_RX[tuple(self.SPECIALS)] = re.compile(
+                "|".join(re.escape(s) for s in self.SPECIALS))
         out, i = [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if text.startswith(s, i) and not any(a <= i < b for a, b in plain):
-                    out.append(256 + k)
-                    i += len(s)
-                    break
-            else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
+        for m in rx.finditer(text):
+            if plain and any(a <= m.start() < b for a, b in plain):
+                # (a special spelled out inside protected text is bytes, and its tail goes back to walking
+                #  one character at a time - the rare path, plain (carried image pads) is)
+                j = i
+                while j < len(text):
+                    for k, s in enumerate(self.SPECIALS):
+                        if text.startswith(s, j) and not any(a <= j < b for a, b in plain):
+                            out.append(256 + k)
+                            j += len(s)
+                            break
+                    else:
+                        out.extend(text[j].encode("utf-8"))
+                        j += 1
+                return out
+            out.extend(text[i:m.start()].encode("utf-8"))
+            out.append(256 + self.SPECIALS.index(m.group()))
+            i = m.end()
+        out.extend(text[i:].encode("utf-8"))
         return out
 
     def decode(self, ids, errors="replace"):
