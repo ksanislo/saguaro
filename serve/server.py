@@ -10161,9 +10161,14 @@ def make_loading_handler(state: LoadState):
             if self._static(path):
                 return
             if path == "/health":
-                if state.status == "failed":
-                    state.failed_seen.set()      # (the supervisor has now heard it from us: main() may end)
-                self._json(503, state.health())
+                body = state.health()
+                self._json(503, body)
+                if body.get("status") == "failed":
+                    # (the supervisor has now heard it from us: main() may end) - after the answer left, never
+                    # before: this Event wakes the wait that ends the process under a supervisor, and the ending
+                    # tore the very answer that had just told the supervisor (a poll cut mid-write saw nothing and
+                    # every one after it a closed port).  The failed page answers until it ends.
+                    state.failed_seen.set()
                 return
             if state.switching and path in ("/v1/models", "/models"):
                 # (P125m: a switch keeps the model listing answering: the model asked for, status "loading")

@@ -68,6 +68,11 @@ class Loading(unittest.TestCase):
         self.httpd = serve_loading(self.state, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.state.port = self.httpd.server_address[1]
+        # (the failed health reads the last-good note: this is the repo's own path unless it is moved here - a note
+        #  a real start or an earlier RealStart child left at ROOT would otherwise answer as "another config worked")
+        patch = mock.patch.object(SV, "last_good_note_path", lambda: self.tmpd / models_mod.LAST_GOOD)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -130,6 +135,10 @@ class Loading(unittest.TestCase):
         h = json.loads(b)
         self.assertEqual((s, h["status"], h["error"]), (503, "failed", "the engine exited before it was ready"))
         self.assertNotIn("last_good", h)                       # (nothing known to have worked before)
+        for _ in range(100):                                   # (the Event is set after the answer left the
+            if self.state.failed_seen.is_set():                #  handler, so the one telling may not be torn -
+                break                                          #   give that write a moment on its own thread)
+            time.sleep(0.02)
         self.assertTrue(self.state.failed_seen.is_set())       # (the supervisor has now heard it: main() may end)
 
 
@@ -391,7 +400,10 @@ class RealStart(unittest.TestCase):
             except (urllib.error.URLError, ConnectionError, ValueError, TimeoutError):
                 pass
             time.sleep(0.15)
-        self.fail(f"/health never said what we waited for (port {port}): {last}")
+        # (a child that ended before its port answered shows its exit here: rc 2 = argparse, e.g. the port an
+        #  earlier free_port() found free was taken while the child started)
+        died = ", ".join(f"rc={p.poll()}" for p in self.procs)
+        self.fail(f"/health never said what we waited for (port {port}, children: {died}): {last}")
 
     def test_the_page_answers_while_the_slow_engine_loads(self):
         p, port, _ = self.start("slow", {"W20_SLOW": "10"})
