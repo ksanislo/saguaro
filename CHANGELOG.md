@@ -22,7 +22,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 ### Saguaro 1.2.5 (unreleased - draft)
 
 Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
-the one item marked as such.
+the items marked as such.
 
 **Reliability (Qwen3.8-Flash-Next)**
 - **A prompt read that pauses a second time keeps what it read since the first pause.** Under RAM pressure a paused
@@ -286,7 +286,7 @@ the one item marked as such.
   GPU): when an expert's move to RAM has not landed yet, a missing spare now waits for that demotion instead of
   demoting another resident at every boundary - the VRAM tier no longer churns a slot a refill at a time. On such a
   layout the answers can differ from before (more experts stay in VRAM), and they are the same from run to run;
-  where every expert is in VRAM nothing changes.
+  where every expert is in VRAM nothing changes. *(Answers change with part of GLM in RAM.)*
 - **GLM-5.3-Flash with the DFlash2 drafter (NVIDIA): the other layers keep their CUDA graphs** (#1403). Loading the
   drafter used to switch the graphs off for every layer; now only the layers the drafter captures launch directly.
   The answers are the same with the graphs on or off; `SAGUARO_GLM_KDA_GRAPH=0` switches them off.
