@@ -489,7 +489,7 @@ class Page(unittest.TestCase):
         self.assertIn('" engram_ms=%.3f\\n"', HY4_SRC)
         ik2 = (ROOT / "src" / "ik2" / "ik2_main.cu").read_text(encoding="utf-8")
         self.assertIn('"INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "', ik2)
-        self.assertIn('"drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s\\n"', ik2)
+        self.assertIn('"drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s lane=%d\\n"', ik2)
         self.assertIn('"STAT tok_s=%.1f ms_tok=%.2f active=1 %s%s\\n"', ik2)
         self.assertIn('"vram_used=%d ram_used=%d vram_gb=%.2f ram_gb=%.2f vram_hit=%.4f ram_fetch=%.2f "', ik2)
 
