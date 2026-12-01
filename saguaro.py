@@ -1432,7 +1432,8 @@ def vs_2026(vcvars) -> bool:
 
 def cpu_avx1_rows(family: str, gguf: bool = False) -> bool:
     """Whether the family's CPU expert lane has AVX1 rows (plain AVX: no AVX2 / FMA).  GLM's native rows,
-    Strata's (qfn), Inkling's and the maya-ds4 GGUF rows (deepseek / minimax from a GGUF quant) all do.  Only
+    Strata's (qfn), Inkling's, Ling's and the maya-ds4 GGUF rows (deepseek / minimax from a GGUF quant) all do -
+    Ling's lane is that maya-ds4 GGUF lane (src/hy4/ds4's ds4_iq_cpu.cpp, which includes iq_avx1_kern.inc).  Only
     the EXL3 quant's lane does not: its rows come from
     src/kernels/cpu/exl3_cpu.cpp, whose tiers start at scalar, so such a CPU runs it slower."""
     return not (family in ("deepseek", "minimax") and not gguf)
@@ -10018,21 +10019,6 @@ def ling_model_step(a, d: Path, key: str | None) -> Path | None:
     return gguf
 
 
-def ling_avx2_available() -> bool:
-    """Check whether the host CPU supports AVX2 (required for saguaro-ling's CPU expert lane)."""
-    if WIN:   # (Windows' feature bit, else the CPU itself - setup.py's cpu_info test, without its PowerShell call)
-        try:
-            import ctypes
-            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40)) or S._cpuid_avx2()
-        except Exception:  # noqa: BLE001 - it cannot be asked: as before (the engine says so itself)
-            return True
-    try:
-        txt = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
-        return " avx2" in txt or "	avx2" in txt
-    except OSError:
-        return True
-
-
 def ling_find_gguf_and_mmproj(folder: Path) -> tuple[Path | None, Path | None]:
     """Locate Ling-3.2-air model GGUF (excluding mmproj) and optional mmproj GGUF in `folder`."""
     if folder.is_file() and folder.suffix == ".gguf":
@@ -10201,7 +10187,8 @@ def reset_ling_calibration(cfg: dict) -> bool:
 
 def set_up_ling(a, prev: dict) -> Path | None:
     """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
-    or an AMD GPU it has no kernels for, a card older than V100 / RTX 20 or under 8 GB, no AVX2), the size
+    or an AMD GPU it has no kernels for, a card older than V100 / RTX 20 or under 8 GB; a CPU without AVX2 takes the
+    lane's AVX1 rows, the check line says so), the size
     (--model's, the one before, else the largest that fits this PC), the context and the fit (tools/ling_fit.py, the
     planner the Models page reads too), the engine (build/saguaro-ling), the file (pinned and sha256-checked for a
     Maya size, or a GGUF of your own in --model-dir), the tokenizer with the model's own chat template, the pictures
@@ -10221,7 +10208,7 @@ def set_up_ling(a, prev: dict) -> Path | None:
     amd = pc.get("backend") == "hip"
     cards = [dict(g, unified_memory=hip_unified_memory(g)) for g in pc.get("gpus") or []] if amd else \
         pc.get("gpus") or []
-    why = LINGF.unsupported(pc.get("backend", "cuda"), WIN, cards, ram_gb, ling_avx2_available())
+    why = LINGF.unsupported(pc.get("backend", "cuda"), WIN, cards, ram_gb)
     if why:
         fail(why)
     vrams, fit_ram = ling_memory(pc, ram_gb)

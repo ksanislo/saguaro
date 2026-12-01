@@ -289,10 +289,12 @@ def recommended_context(vram_gbs: list[float] | float, kv: str = DEFAULT_KV, qua
     return 32768  # 1x 24 GB card: 32K FP16 KV = 0.25 GiB, leaving ~17+ GiB for experts
 
 
-def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, avx2: bool = True) -> str | None:
+def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) -> str | None:
     """Clear refusal message for unsupported machines (None = supported).  AMD (backend "hip"): the setup's amd_gpus
     entries ({"arch": "gfx1151", "vram_gb", "unified_memory": an APU whose memory is the RAM - no VRAM minimum}).
-    Windows: NVIDIA only (saguaro-ling is not built for AMD there)."""
+    Windows: NVIDIA only (saguaro-ling is not built for AMD there).  The CPU is never a refusal: without AVX2 the
+    CPU lane runs its AVX1 rows (iq_avx1_kern.inc, bit-identical to ggml-cpu's dot) for the Maya quants' types
+    (IQ2_XXS / IQ2_S / IQ3_S among them), exactly as saguaro-hy4's lane does - check_pc says which lane a CPU gets."""
     if backend == "hip":
         if win:
             return ("Ling-3.2-air on AMD runs on Linux only for now; on Windows saguaro-ling runs on NVIDIA GPUs only")
@@ -306,8 +308,6 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
         if gpus and not gpus[0].get("unified_memory") and 0 < v < MIN_VRAM_GIB:
             return (f"GPU {gpus[0].get('name', '?')} has {v:.1f} GB VRAM (minimum {MIN_VRAM_GIB:.1f} GB for "
                     "Ling-3.2-air trunk + KV)")
-        if not avx2:
-            return "This CPU lacks AVX2; saguaro-ling's CPU expert lane requires AVX2"
         return None
     if win and backend != "cuda":
         return "Ling-3.2-air (saguaro-ling) on Windows runs on NVIDIA GPUs only; on an AMD GPU it needs Linux for now"
@@ -329,8 +329,6 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
         v = float(g.get("vram_gb") or 0)
         if v > 0 and v < MIN_VRAM_GIB:
             return f"GPU {g.get('name', '?')} has {v:.1f} GB VRAM (minimum {MIN_VRAM_GIB:.1f} GB for Ling-3.2-air trunk + KV)"
-    if not avx2:
-        return "This CPU lacks AVX2; saguaro-ling's CPU expert lane requires AVX2"
     return None
 
 

@@ -293,7 +293,6 @@ class Steps(unittest.TestCase):
             with mock.patch.object(maya, "WIN", True), \
                     mock.patch.object(maya, "check_pc", lambda a, *x, **k: {"backend": backend, "gpus": gpus}), \
                     mock.patch.object(maya, "mem_gb", lambda: (64.0, 60.0)), \
-                    mock.patch.object(maya, "ling_avx2_available", lambda: True), \
                     mock.patch.object(maya, "ling_choose_quant", choose), \
                     mock.patch.object(maya, "fail", lambda *m: (_ for _ in ()).throw(SystemExit(" ".join(m)))):
                 if backend == "cuda":
@@ -303,10 +302,6 @@ class Steps(unittest.TestCase):
                     with self.assertRaises(SystemExit) as cm:
                         maya.set_up_ling(args(), {})
                     self.assertIn("AMD", str(cm.exception.code))
-
-    @unittest.skipUnless(sys.platform == "win32", "Windows' CPU feature bit")
-    def test_avx2_check_asks_windows(self):
-        self.assertEqual(maya.ling_avx2_available(), maya.S.cpu_info()[1])
 
     def small_table(self, revision=""):
         """The table with a small file in the size's place: its real size and sha256."""
@@ -568,7 +563,6 @@ class Steps(unittest.TestCase):
         with p1, p2, mock.patch.object(maya, "check_pc", check), mock.patch.object(maya, "WIN", False), \
                 mock.patch.object(maya, "mem_gb", lambda: (187.0, 170.0)), \
                 mock.patch.object(maya, "ik2_amd_room", return_value=168.0), \
-                mock.patch.object(maya, "ling_avx2_available", return_value=True), \
                 mock.patch.object(maya, "tools_step", return_value=Path("/llama")), \
                 mock.patch.object(maya, "build_step", build), self.assertRaises(Built):
             maya.set_up_ling(args(backend="hip", ling_quant="maya-s", models_dir=str(self.root)), {})

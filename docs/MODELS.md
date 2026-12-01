@@ -222,8 +222,9 @@ file has the model's draft block, measured once on this PC (`--drafting auto`); 
 at a time. Its own sampling: temperature 1.0, top-p 0.95, top-k 20 (inclusionAI's `generation_config.json`).
 A GGUF of your own: `./setup.sh --model ling-3.2-air --model-dir <the folder with the .gguf>`; the config it writes
 is `saguaro-ling-3.2-air-<size>.json` (one `saguaro-ling-3.2-air.json` for your own file). On AMD it is Linux only
-(the setup refuses an AMD GPU on Windows in one line); on NVIDIA it needs compute capability 7.0 or newer and a CPU
-with AVX2 for its CPU expert lane.
+(the setup refuses an AMD GPU on Windows in one line); on NVIDIA it needs compute capability 7.0 or newer; its CPU
+expert lane runs AVX1 rows where the CPU has no AVX2 (a Xeon E5 v2 runs the Maya quants' IQ rows on them, the same
+bits as ggml-cpu's dot).
 
 ## Inkling 2 Mini
 
