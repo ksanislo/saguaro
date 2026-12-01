@@ -962,19 +962,25 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // Restore points: in-memory rolling cache + disk persistence across restarts, in the default folder beside the
     // model unless --restore-dir named another (empty = memory only; see main).
     // Measured before READY: the READY line's words name what the cut lines below really keep.
+    // The slot count budgets the KDA-only snapshot; the byte budget below budgets what a snapshot really holds,
+    // MLA rows included (every push carries them once a restore folder exists, the default), so long prompts
+    // cannot run the rolling cache past the headroom measured here - context not in use costs nothing.
     const size_t snap_bytes = model.kda_snapshot_bytes();
     const uint64_t avail_after = hy4::ram_available();
     const uint64_t total_ram = hy4::ram_total();
     const uint64_t snap_headroom = std::max<uint64_t>(4ULL << 30, total_ram / 10);
+    uint64_t snap_budget = 0;   // bytes the whole cache may hold (0 = not measured: count cap only, the old way)
     size_t max_snaps = 0;
     if (snap_bytes > 0) {
         if (avail_after == 0) max_snaps = 2;
         else if (avail_after > snap_headroom) {
-            const uint64_t budget = std::min<uint64_t>((avail_after - snap_headroom) / 20, 2ULL << 30);
-            max_snaps = std::min<size_t>((size_t) (budget / snap_bytes), 24);
+            snap_budget = std::min<uint64_t>((avail_after - snap_headroom) / 20, 2ULL << 30);
+            max_snaps = std::min<size_t>((size_t) (snap_budget / snap_bytes), 24);
         }
     }
     std::deque<ling::Model::KdaSnapshot> snaps;
+    uint64_t snap_ram = 0;   // bytes of host RAM `snaps` pins (ling::sys::restore_snapshot_ram_bytes)
+    bool snap_budget_said = false;
     const std::string& rdir = model.opts().restore_dir;
 
     // READY: the words serve/server.py reads, and this engine keeps each one. `stop` ends the request at its next
@@ -994,6 +1000,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::vector<std::string> skipped;
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
+        for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
         for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
         std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
                      rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
@@ -1028,7 +1035,27 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
             }
         }
-        if (snaps.size() >= max_snaps) snaps.pop_front();
+        // The byte budget over the count: hold the cache within the measured headroom however deep its snapshots
+        // go (the oldest give way first; a snapshot bigger than the whole budget is not held in memory at all -
+        // it stays on disk where it was just written, and shallower points keep working).
+        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(sp);
+        if (snap_budget > 0 && nb > snap_budget) {
+            if (!snap_budget_said) {
+                snap_budget_said = true;
+                std::fprintf(stderr, "ling restore: a %zu MiB snapshot exceeds the %zu MiB RAM budget; the cache keeps its shallower points\n",
+                             (size_t) (nb >> 20), (size_t) (snap_budget >> 20));
+            }
+            return;
+        }
+        while (snaps.size() >= max_snaps) {
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snaps.pop_front();
+        }
+        while (snap_budget > 0 && !snaps.empty() && snap_ram + nb > snap_budget) {
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snaps.pop_front();
+        }
+        snap_ram += nb;
         snaps.push_back(std::move(sp));
     };
 
