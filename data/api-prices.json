@@ -1,22 +1,22 @@
 {
- "as_of": "2026-11",
+ "as_of": "2026-12",
  "prices": {
   "deepseek-v4.1-flash": {
    "api": "DeepSeek",
    "openrouter": "deepseek/deepseek-v4.1-flash-1017",
    "match": "deepseek[-_.]?v?4\\.1[-_.]?flash|deepseek[-_.]flash",
-   "input": 0.15,
-   "cached": 0.003,
-   "output": 0.6,
+   "input": 0.02,
+   "cached": 0.001,
+   "output": 0.2,
    "peak": 2.0
   },
   "glm-5.3-flash": {
    "api": "Z.ai",
    "openrouter": "z-ai/glm-5.3-flash",
    "match": "glm[-_.]?5\\.3[-_.]?flash",
-   "input": 0.15,
+   "input": 0.0356,
    "cached": 0.03,
-   "output": 0.5
+   "output": 0.0815
   },
   "minimax-m3.1-flash": {
    "api": "MiniMax",
@@ -30,9 +30,9 @@
    "api": "Tencent",
    "openrouter": "tencent/hy4-flash",
    "match": "(?:^|[/_.-])hy[-_.]?4[-_.]?flash",
-   "input": 0.035,
-   "cached": 0.0015,
-   "output": 0.1405
+   "input": 0.07,
+   "cached": 0.003,
+   "output": 0.281
   },
   "qwen3.8-flash": {
    "api": "Qwen",
@@ -46,9 +46,9 @@
    "api": "Thinking Machines",
    "openrouter": "thinkingmachines/inkling-2-mini",
    "match": "inkling[-_.]?2[-_.]?mini",
-   "input": 0.075,
-   "cached": 0.015,
-   "output": 0.3
+   "input": 0.06,
+   "cached": 0.012,
+   "output": 0.24
   }
  }
 }
