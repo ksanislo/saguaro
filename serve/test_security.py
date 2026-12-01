@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -229,6 +230,26 @@ class MediaDownloadSizeLimit(unittest.TestCase):
                 os.environ.pop("SAGUARO_MAX_BODY_MIB", None)
             else:
                 os.environ["SAGUARO_MAX_BODY_MIB"] = was
+
+
+class NetworkImagePathRefused(unittest.TestCase):
+    r"""Vision.load's local-file branch: the QFN engine's loader (serve/qfn_engine.py) refuses a source that
+    names another computer - on Windows the first look at \\host\share connects and signs in with this
+    PC's NTLM credentials, so a request can harvest hashes from any host it names.  The shared server's
+    loader read those paths happily (\host\share, //host/share, \\?\UNC\.. and file://host/...)."""
+
+    def test_network_paths_are_refused_and_local_ones_are_read(self):
+        for src in ("\\\\attacker\\share\\x.png", "//attacker/share/x.png",
+                    "file://attacker/share/x.png", "\\\\?\\UNC\\attacker\\share\\x.png",
+                    "file://192.168.40.9/share/x.png"):
+            with self.assertRaises(ValueError) as cm:
+                Vision.load(src)
+            self.assertIn("network paths", str(cm.exception))       # refused before anything looks at them
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.png"
+            p.write_bytes(b"\x89PNG fake")
+            self.assertEqual(Vision.load(str(p)), b"\x89PNG fake")  # a path on this PC reads as before
+            self.assertEqual(Vision.load("file://" + str(p)), b"\x89PNG fake")
 
 
 if __name__ == "__main__":

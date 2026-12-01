@@ -2790,6 +2790,17 @@ def clean_stale_picture_dirs(older_than: float = 86400.0, temp: str | None = Non
     return n
 
 
+def network_path(path: str) -> bool:
+    r"""A path to another computer: \\host\share or //host/share (either slash), \\?\UNC\host\..., \\.\UNC\host\...
+    or the NT form \??\UNC\host\...  Windows connects to that host at the first look at the path (os.path.isfile is
+    enough) and signs in with the user's NTLM credentials.  \\?\ and \??\ name local files too; no client needs them.
+    (R7: the QFN engine's loader - serve/qfn_engine.py, from engines/qfn - has had this helper and refused these
+    since its own review; the shared server's Vision.load reads the same paths a request names, so it refuses them
+    the same way.)"""
+    p = path.replace("/", "\\")
+    return p.startswith("\\\\") or p.startswith("\\??\\")
+
+
 class Vision:
     """The resident image encoder: `vision-glm` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
@@ -2918,8 +2929,18 @@ class Vision:
                         raise ValueError(f"the downloaded media is larger than {limit >> 20} MiB "
                                          "(SAGUARO_MAX_BODY_MIB raises the limit)")
         path = source[7:] if source.startswith("file://") else source
+        # (R7: refuse a path that names another computer before anything looks at it: on Windows even
+        #  os.path.isfile connects to \\host\share and signs in there with this PC's NTLM credentials -
+        #  an arbitrary host a request names.  serve/qfn_engine.py's loader refuses them the same way.)
+        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
+        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, "
+                             "//host/share, file://host/...) are not read")
         if path and os.path.isfile(path):
-            return Path(path).read_bytes()
+            try:
+                return Path(path).read_bytes()
+            except OSError as e:                    # (a picture that vanished mid-request is a 400, as in QFN's)
+                raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
