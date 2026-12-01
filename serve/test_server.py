@@ -3966,6 +3966,116 @@ class GlmQuotedReasoning(unittest.TestCase):
                     httpd.server_close()
 
 
+class GlmToolProtocol(unittest.TestCase):
+    def test_serialized_markup_in_undeclared_argument(self):
+        tok = LiteralSpecials.GlmTok()
+        engine = MockEngine(tok, "", max_context=CTX)
+        httpd = serve(Service(engine, tok, ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")), port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+        schema = {"type": "object", "properties": {
+            "operation": {"type": "string"}, "record_id": {"type": "integer"},
+            "version": {"type": "string"}, "payload": {"type": "string"},
+        }, "required": ["operation"]}
+        expected = {"operation": "edit", "record_id": 123, "version": "r1",
+                    "payload": "Preserve <arg_key>example</arg_key> in this text."}
+        valid = "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in expected.items())
+        corrupt = "<arg_key>edit</arg_key><arg_value>operation</arg_key><arg_value>edit"
+        cases = (
+            ("closed schema", corrupt + "</arg_value>", {**schema, "additionalProperties": False}, None),
+            ("unclosed value", valid + corrupt, schema, None),
+            ("valid", valid, schema, expected),
+            ("extra value", valid + "<arg_key>extra</arg_key><arg_value>plain</arg_value>",
+             schema, {**expected, "extra": "plain"}),
+            ("open schema", valid + corrupt + "</arg_value>",
+             {**schema, "additionalProperties": True}, {**expected, "edit": "operation</arg_key><arg_value>edit"}),
+        )
+        for label, args, parameters, want in cases:
+            for stream in (False, True):
+                with self.subTest(case=label, stream=stream):
+                    engine.script = tok.encode(f"<tool_call>update_record{args}</tool_call>" + IM_END, parse_special=True)
+                    body = {"model": "m", "messages": [{"role": "user", "content": "Call the fixture tool."}],
+                            "tools": [{"type": "function", "function": {"name": "update_record", "parameters": parameters}}],
+                            "reasoning_effort": "none", "stream": stream, "max_tokens": 1024}
+                    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                                     headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            status = response.status
+                            if stream:
+                                chunks = [json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                                error = next((c["error"] for c in chunks if "error" in c), {})
+                                choices = [c["choices"][0] for c in chunks if "choices" in c]
+                                sent = "".join(call["function"].get("arguments", "") for c in choices
+                                               for call in c["delta"].get("tool_calls", []))
+                                finish = choices[-1]["finish_reason"]
+                            else:
+                                choice = json.load(response)["choices"][0]
+                                sent = choice["message"]["tool_calls"][0]["function"]["arguments"]
+                                finish = choice["finish_reason"]
+                                error = {}
+                    except urllib.error.HTTPError as response:
+                        with response:
+                            status = response.code
+                            error = json.load(response)["error"]
+                        sent, finish = "", None
+                    if want is None:
+                        self.assertEqual(status, 200 if stream else 400)
+                        self.assertIn("does not match the expected", error.get("message", ""))
+                        self.assertNotIn('"edit":', sent)
+                        self.assertIsNone(finish)
+                    else:
+                        self.assertEqual(status, 200)
+                        self.assertEqual(error, {})
+                        self.assertEqual(finish, "tool_calls")
+                        self.assertEqual(json.loads(sent), want)
+
+    def test_streaming_quoted_value_of_a_held_field(self):
+        # The jstr arm (#1412's note): a rewriter that quotes string values as they stream (DsmlRewriter) and
+        # the reject gate have never shipped together (and dsml=True takes no schemas), so the parser is built
+        # with both flags and the schema a future pair would pass.  An undeclared field's pieces wait with its
+        # "name": prefix: neither may leave ahead of the markup check of the whole value.
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+
+        def fresh():
+            parser = OutputParser(thinking=False, stream_tools=True, dsml=True, reject_tool_protocol=True)
+            parser.schemas = {"update_record": {"name": "update_record", "parameters": {
+                "type": "object", "properties": {"operation": {"type": "string"}},
+                "additionalProperties": False}}}
+            return parser
+
+        def args_of(events):
+            return "".join(e.text for e in events if e.kind == "tool_args")
+
+        head = CALL_START + "update_record<arg_key>edit</arg_key><arg_value>"
+        parser = fresh()
+        sent = args_of(parser.feed(head))
+        sent += args_of(parser.feed('"ope'))
+        self.assertEqual((sent, args_of(parser.feed('ration'))), ("{", ""))    # held: the key has not left either
+        sent += args_of(parser.feed('"</arg_value>'))                          # check passed: prefix + pieces
+        self.assertEqual(sent, '{"edit":"operation"')
+        sent += args_of(parser.feed(CALL_END))
+        self.assertEqual(json.loads(sent), {"edit": "operation"})
+
+        parser = fresh()                                                       # the closed value smuggles markup
+        sent = args_of(parser.feed(head + '"a'))
+        args_of(parser.feed("</arg_key>b"))
+        with self.assertRaises(ValueError):
+            parser.feed('"</arg_value>')
+        self.assertEqual(sent, "{")                                            # no key, no pieces, no rejection bypassed
+
+        parser = fresh()                                                       # the call ends inside the string
+        sent = args_of(parser.feed(head + '"abc'))
+        sent += args_of(parser.finish())
+        self.assertEqual(json.loads(sent), {"edit": "abc"})
+
+        parser = fresh()                                                       # ... with markup in its held pieces
+        args_of(parser.feed(head + '"a</arg_key>b'))
+        with self.assertRaises(ValueError):
+            parser.finish()
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -4141,112 +4251,3 @@ class NetworkSettings(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
             apply_server_env({})
             self.assertEqual(priority_idle_seconds(), 5.0)      # (and the default stays 5)
-
-
-class GlmToolProtocol(unittest.TestCase):
-    def test_serialized_markup_in_undeclared_argument(self):
-        tok = LiteralSpecials.GlmTok()
-        engine = MockEngine(tok, "", max_context=CTX)
-        httpd = serve(Service(engine, tok, ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")), port=0)
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
-        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
-        schema = {"type": "object", "properties": {
-            "operation": {"type": "string"}, "record_id": {"type": "integer"},
-            "version": {"type": "string"}, "payload": {"type": "string"},
-        }, "required": ["operation"]}
-        expected = {"operation": "edit", "record_id": 123, "version": "r1",
-                    "payload": "Preserve <arg_key>example</arg_key> in this text."}
-        valid = "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in expected.items())
-        corrupt = "<arg_key>edit</arg_key><arg_value>operation</arg_key><arg_value>edit"
-        cases = (
-            ("closed schema", corrupt + "</arg_value>", {**schema, "additionalProperties": False}, None),
-            ("unclosed value", valid + corrupt, schema, None),
-            ("valid", valid, schema, expected),
-            ("extra value", valid + "<arg_key>extra</arg_key><arg_value>plain</arg_value>",
-             schema, {**expected, "extra": "plain"}),
-            ("open schema", valid + corrupt + "</arg_value>",
-             {**schema, "additionalProperties": True}, {**expected, "edit": "operation</arg_key><arg_value>edit"}),
-        )
-        for label, args, parameters, want in cases:
-            for stream in (False, True):
-                with self.subTest(case=label, stream=stream):
-                    engine.script = tok.encode(f"<tool_call>update_record{args}</tool_call>" + IM_END, parse_special=True)
-                    body = {"model": "m", "messages": [{"role": "user", "content": "Call the fixture tool."}],
-                            "tools": [{"type": "function", "function": {"name": "update_record", "parameters": parameters}}],
-                            "reasoning_effort": "none", "stream": stream, "max_tokens": 1024}
-                    request = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                                     headers={"Content-Type": "application/json"})
-                    try:
-                        with urllib.request.urlopen(request, timeout=10) as response:
-                            status = response.status
-                            if stream:
-                                chunks = [json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
-                                error = next((c["error"] for c in chunks if "error" in c), {})
-                                choices = [c["choices"][0] for c in chunks if "choices" in c]
-                                sent = "".join(call["function"].get("arguments", "") for c in choices
-                                               for call in c["delta"].get("tool_calls", []))
-                                finish = choices[-1]["finish_reason"]
-                            else:
-                                choice = json.load(response)["choices"][0]
-                                sent = choice["message"]["tool_calls"][0]["function"]["arguments"]
-                                finish = choice["finish_reason"]
-                                error = {}
-                    except urllib.error.HTTPError as response:
-                        with response:
-                            status = response.code
-                            error = json.load(response)["error"]
-                        sent, finish = "", None
-                    if want is None:
-                        self.assertEqual(status, 200 if stream else 400)
-                        self.assertIn("does not match the expected", error.get("message", ""))
-                        self.assertNotIn('"edit":', sent)
-                        self.assertIsNone(finish)
-                    else:
-                        self.assertEqual(status, 200)
-                        self.assertEqual(error, {})
-                        self.assertEqual(finish, "tool_calls")
-                        self.assertEqual(json.loads(sent), want)
-    def test_streaming_quoted_value_of_a_held_field(self):
-        # The jstr arm (#1412's note): a rewriter that quotes string values as they stream (DsmlRewriter) and
-        # the reject gate have never shipped together (and dsml=True takes no schemas), so the parser is built
-        # with both flags and the schema a future pair would pass.  An undeclared field's pieces wait with its
-        # "name": prefix: neither may leave ahead of the markup check of the whole value.
-        from serve.frontend import CALL_END, CALL_START, OutputParser
-
-        def fresh():
-            parser = OutputParser(thinking=False, stream_tools=True, dsml=True, reject_tool_protocol=True)
-            parser.schemas = {"update_record": {"name": "update_record", "parameters": {
-                "type": "object", "properties": {"operation": {"type": "string"}},
-                "additionalProperties": False}}}
-            return parser
-
-        def args_of(events):
-            return "".join(e.text for e in events if e.kind == "tool_args")
-
-        head = CALL_START + "update_record<arg_key>edit</arg_key><arg_value>"
-        parser = fresh()
-        sent = args_of(parser.feed(head))
-        sent += args_of(parser.feed('"ope'))
-        self.assertEqual((sent, args_of(parser.feed('ration'))), ("{", ""))    # held: the key has not left either
-        sent += args_of(parser.feed('"</arg_value>'))                          # check passed: prefix + pieces
-        self.assertEqual(sent, '{"edit":"operation"')
-        sent += args_of(parser.feed(CALL_END))
-        self.assertEqual(json.loads(sent), {"edit": "operation"})
-
-        parser = fresh()                                                       # the closed value smuggles markup
-        sent = args_of(parser.feed(head + '"a'))
-        args_of(parser.feed("</arg_key>b"))
-        with self.assertRaises(ValueError):
-            parser.feed('"</arg_value>')
-        self.assertEqual(sent, "{")                                            # no key, no pieces, no rejection bypassed
-
-        parser = fresh()                                                       # the call ends inside the string
-        sent = args_of(parser.feed(head + '"abc'))
-        sent += args_of(parser.finish())
-        self.assertEqual(json.loads(sent), {"edit": "abc"})
-
-        parser = fresh()                                                       # ... with markup in its held pieces
-        args_of(parser.feed(head + '"a</arg_key>b'))
-        with self.assertRaises(ValueError):
-            parser.finish()
