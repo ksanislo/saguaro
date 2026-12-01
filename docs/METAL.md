@@ -6,10 +6,14 @@ GLM-5.3-Flash on a Mac with Apple Silicon, on its GPU through Metal, with the sa
 OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, tool calls, thinking levels). It reads
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
-DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash are NVIDIA / AMD only for now.
+its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
+offers no other model here: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash and Inkling 2 Mini are NVIDIA / AMD only
+for now, and picking one stops the setup with that reason.
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
-two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl`). **Context:** the menu goes up to 262144, the trained context.
+two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower
+and no draft layer there yet; its Mac figures are on [SPEEDS.md](SPEEDS.md). **Context:** the menu goes from 16384 up to
+262144, the trained context.
 The NVIDIA / AMD configs reach 1M past it with elastic YaRN (plain RoPE while a conversation stays under 262K, the
 YaRN table above it), but the Metal decode window rotates with its own plain RoPE table and the per-conversation
 YaRN switch is NVIDIA / AMD only, so the Mac menu stops at the trained context until the Metal engine has them. The
