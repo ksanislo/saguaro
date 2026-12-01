@@ -83,6 +83,10 @@ The setup recommends one for your PC. How they're made and measured: [MAYA-S](..
 [MAYA-S24](../bench/results/MAYA-S24.md), [MAYA-M](../bench/results/MAYA-M.md), [MAYA-L](../bench/results/MAYA-L.md). On
 [Hugging Face](https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF).
 
+The same question also offers turboderp's **EXL3 3.05** and **EXL3 4.05** bpw files (125.3 and 165.2 GB, NVIDIA V100
+and newer, AMD RDNA 3 / 4) - [what they are](#community-quants-of-glm-53-flash). Their `EXL3-sc_4.10bpw` sibling is not
+in the list; you take it by hand (`--model EXL3-sc_4.10bpw`).
+
 Its context menu: 8192 to 1048576 tokens, 32768 by default - GLM-5.3-Flash's own reach, which the engine runs with
 elastic caches; on the Mac the menu stops at 131072, the length the Metal engine is measured to. Maya-XS asks for the
 131072 it is made for, with its int8 KV cache and its thinking budget of 8192.
@@ -278,7 +282,7 @@ is offered as a quant of the same engine (`--model cyber-frost`, every old id st
 | unsloth's [Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (`qwen3.8-flash-next-q8_0`): every weight in 8 bits, the most accurate quant | 188.2 GB | the same; not set up on a Mac |
 | IST-DASLab's [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) (`qwen3.8-flash-next-iq3_s`): the model re-quantized with GSQ + RCO (Apache 2.0), for one 16-24 GB card | 83.6 GB | the same; on a Pascal card it is the one measured (a Tesla P40); on a Mac the first one offered |
 | IST-DASLab's [GSQ-RCO Coder IQ1_M](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) (`qwen3.8-flash-next-coder-iq1_m`): the code-tuned GSQ-RCO variant - half of the 512 experts pruned - for one 16 GB card | 58.4 GB | the same; not set up on a Mac |
-| Blackfrost-AI's CYBER-FROST-3.8 in [peasantsmith's GGUF](https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF) (`cyber-frost`): the fine-tune's one file, its Q5_K experts; the drafter is built from the NextN block inside it | 112.5 GB | the same; not set up on a Mac |
+| Blackfrost-AI's [CYBER-FROST-3.8 Q5_K_M](https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF) (`cyber-frost`, in peasantsmith's GGUF): the fine-tune's one file, its Q5_K experts; the drafter is built from the NextN block inside it | 112.5 GB | the same; not set up on a Mac |
 
 - **What it needs:** about 96 GB of RAM beside the 16 GB card - the experts a card does not hold are cached in a
   pinned RAM tier of the RAM less 20 GB (`--resident-budget-gib`) and the rest is read from the SSD as tokens route
