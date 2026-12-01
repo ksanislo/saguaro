@@ -12,7 +12,7 @@ The state of this version (keep this table, the setup's `NO_ENGINE` list in `sag
 | MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | compiles for HIP (gfx1201 checked); not yet run on an AMD GPU |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | not run on an AMD GPU yet: the setup does not offer it on AMD |
 | Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card |
-| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | does not build with this version yet (its port to our `src/ds4` is owed, `FIX-REPORT-u84b.md`): the setup does not offer it on AMD, nor on NVIDIA - [below](#ling-32-air) says what it runs on once the port lands |
+| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds for NVIDIA (its five CMake targets are in the default CUDA build, `REPORT-l0-ling-build.md`), but its HIP compile has never been run: the setup does not offer it on AMD - [below](#ling-32-air) says what it runs on once that check (`tools/hip_syntax_check.py` for `src/ling`) lands |
 
 `./saguaro.sh --check` on an AMD PC lists the same. Report how a model runs on your card in an
 [issue](https://github.com/ksanislo/saguaro/issues).
@@ -303,8 +303,9 @@ bit-identical. Q8_0 (177 GB) on the same PC: KL 0.0050 against the T4's Q8_0, an
 
 ### Ling-3.2-air
 
-Not with this version: its engine does not build against our `src/ds4` yet, so the setup refuses it in step 1 on AMD and
-on NVIDIA alike (the port is recorded in `FIX-REPORT-u84b.md`). What it runs on when the port lands:
+Not on AMD with this version: its engine builds for NVIDIA, but its HIP compile has never been run anywhere, so the
+setup refuses it in step 1 here (the check owed is `tools/hip_syntax_check.py` for `src/ling`, gfx1100 / gfx1201;
+`REPORT-l0-ling-build.md` records the CUDA build). What it runs on when that check lands:
 
 `./saguaro.sh --setup --backend hip --model ling-3.2-air-maya-s` (Linux). Its engine (`maya-ling`) runs on one RDNA 3 /
 3.5 / 4 GPU (gfx11 / gfx12) of 8 GB or more - the experts the card does not hold are computed from RAM, as on NVIDIA -

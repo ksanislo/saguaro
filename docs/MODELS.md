@@ -16,7 +16,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
 - [Hy4-Flash](#hy4-flash)
-- [Ling-3.2-air](#ling-32-air) (its engine does not build with this version yet)
+- [Ling-3.2-air](#ling-32-air) (its engine builds for NVIDIA; its AMD build is still owed)
 - [Inkling 2 Mini](#inkling-2-mini)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
@@ -196,10 +196,11 @@ What it needs, the install on four cards, the clock lock for Tesla T4s and the m
 
 ## Ling-3.2-air
 
-> **Not installable with this version yet.** The setup, the Models page and the server read a `saguaro-ling` config
-> already, but the engine itself does not build against this tree's `src/ds4` yet (its five CMake targets are
-> `EXCLUDE_FROM_ALL` and its port is recorded in `FIX-REPORT-u84b.md`), so `--setup --model ling-3.2-air-maya-s`
-> stops in step 1 with that reason and nothing is built or downloaded. The section below is what it will run.
+> **Installable on NVIDIA (Linux and Windows).** The setup, the Models page and the server read a `saguaro-ling`
+> config and `saguaro-ling` builds with it: its five CMake targets are in the default CUDA build since L0
+> (`REPORT-l0-ling-build.md` says how, and what it checked). On AMD its engine's HIP compile has never been run, so
+> `--setup --backend hip --model ling-3.2-air-maya-s` stops in step 1 and nothing is built or downloaded - the check
+> owed there is `tools/hip_syntax_check.py` for `src/ling` (gfx1100 / gfx1201). The section below is what it runs.
 
 **Ling-3.2-air** (inclusionAI; 512 experts a layer of which 8 run a token; MIT) on an engine of its own
 (`saguaro-ling`, upstream Maya v1.1.84's), in Project Maya's GGUF quants
@@ -209,7 +210,7 @@ The GGUF is read in place (`--gguf`, the file or its first shard) - no pack.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| **Ling-3.2-air · Maya-S** (`ling-3.2-air-maya-s`): the experts in ~2 bits (IQ2_XXS) | 36.9 GB | NVIDIA sm_70+ (V100 / RTX 20 and newer, the Tesla T4 among them), Linux and Windows; one AMD RDNA 3 / 3.5 / 4 GPU (Radeon RX 7000 / 9000, a Ryzen AI Max APU) under Linux; about 48 GB of VRAM + RAM at its full 262K context |
+| **Ling-3.2-air · Maya-S** (`ling-3.2-air-maya-s`): the experts in ~2 bits (IQ2_XXS) | 36.9 GB | NVIDIA sm_70+ (V100 / RTX 20 and newer, the Tesla T4 among them), Linux and Windows; one AMD RDNA 3 / 3.5 / 4 GPU (Radeon RX 7000 / 9000, a Ryzen AI Max APU) under Linux once its HIP build is checked (the note above); about 48 GB of VRAM + RAM at its full 262K context |
 | Ling-3.2-air · Maya-M (`ling-3.2-air-maya-m`): IQ2_S | 46.0 GB | the same engine; ~56 GB of memory at 262K |
 | Ling-3.2-air · Maya-L (`ling-3.2-air-maya-l`): IQ3_S, two shards | 59.2 GB | the same engine; ~68 GB of memory at 262K |
 
