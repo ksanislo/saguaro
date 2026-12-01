@@ -322,7 +322,7 @@ const DevCfg& dev_cfg() {
 bool mla_dec_ok(int n_head, int kv_lora, int qk_rope, bool any_device) {
     if (kv_lora != kLora || qk_rope != kRope || n_head <= 0) return false;
     const DevCfg& c = dev_cfg();
-    // (any_device: where it fits - hpw > 0 - whatever auto_device and MAYA_GLMD_MLA_DEC say)
+    // (any_device: where it fits - hpw > 0 - whatever auto_device and SAGUARO_GLMD_MLA_DEC say)
     return (c.on || (any_device && c.hpw > 0)) && n_head % (kWarps * c.hpw) == 0;
 }
 
