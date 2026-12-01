@@ -14,8 +14,8 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   from scratch ...` - engines/qfn's build options are `-DSAGUARO_*` now and the old `-DSTRATA_*` names have no
   aliases, so a build folder whose cache still holds one cannot be re-used: the setup drops the folder and
   configures it fresh itself, and the next start compiles with the new names. Building engines/qfn by hand, the
-  configure stops instead and names every old name with its replacement (`STRATA_USE_HIP: use SAGUARO_USE_HIP
-  instead (delete the old entry from this cache and pass -DSAGUARO_USE_HIP=...)`): delete that build folder or its
+  configure stops instead and names every old name with its replacement (`<old name>: use SAGUARO_USE_HIP
+  instead (delete the old entry from this cache and pass -DSAGUARO_USE_HIP=...)`, for the old HIP switch): delete that build folder or its
   old cache entries, and pass the new names.
 - **Slow, with the SSD busy all the time:** not enough free RAM for the experts. Close programs or add RAM.
 - **Windows: answers suddenly several times slower:** the card is too full and Windows moves GPU memory to RAM.
