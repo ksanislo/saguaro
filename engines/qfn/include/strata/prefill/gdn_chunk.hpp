@@ -49,8 +49,13 @@
 //
 // Kernels are hand-written CUDA, FP32 throughout (the q/k staging through FP16 and the m8n8k4/wmma of the
 // reference's TileLang output are a later step; nothing here depends on TileLang).  Dispatch is a runtime
-// compute-capability check in `gdn_recurrence` - sm_80 and up keep the old recurrence unless SAGUARO_GDN_CHUNK
-// overrides it.
+// compute-capability check in `gdn_recurrence`: the default stays the recurrence everywhere, and the forced
+// SAGUARO_GDN_CHUNK=1/2 switch is gated by `gdn_chunk_path_of` (G14: a forced switch that outran the gate
+// on sm_61 died in a refused launch - the gate refuses it with one line instead).  The gate asks the
+// DEVICE how much dynamic shared memory it will actually give a block
+// (`cudaDevAttrMaxSharedMemoryPerBlockOptin`), not a compute-capability table - the P40 re-check showed
+// why: capability 6.x has no opt-in above the 48 KB per-block limit, and a table that "knew" sm_6x had a
+// 64 KB ceiling died the request a second time.
 #pragma once
 
 #include <cstdint>
@@ -60,6 +65,49 @@ namespace strata::prefill {
 /// Is the chunked recurrence worth dispatching to on this device?  Volta (cc 7.0) only - that is where the
 /// token chain hurts and where this was measured; every other architecture keeps the existing recurrence.
 bool gdn_chunk_available();
+
+/// The chunked path's geometry and the dynamic shared memory its launches ask for.  The gate below tests
+/// these against the device's own opt-in ceiling, and src/prefill/gdn_chunk.cu opts in and launches with
+/// these same constants - one definition, so a tile resize moves the kernel, the opt-in and the gate
+/// together (kGdnChunkWmmaSmem is the WMMA_SMEM formula: Ks/Qs f16, W16 f16, Ug f32, As/Ps f16, dlt f32 + f16).
+constexpr int kGdnChunkS = 128;   // the head dim (the recurrence's S)
+constexpr int kGdnChunkCH = 64;   // tokens per chunk (the reference's chunk)
+constexpr int kGdnChunkNS = 32;   // value columns per fwd CTA
+constexpr int kGdnChunkKktSmem = 2 * kGdnChunkCH * (kGdnChunkS + 1) * 4;   // the kkt k/q tiles at stride S + 1: 66048 B
+constexpr int kGdnChunkWmmaSmem = (2 * kGdnChunkCH * kGdnChunkS + kGdnChunkS * kGdnChunkNS) * 2 +
+                                  kGdnChunkS * kGdnChunkNS * 4 + 2 * kGdnChunkCH * kGdnChunkCH * 2 +
+                                  kGdnChunkCH * kGdnChunkNS * 4 + kGdnChunkCH * kGdnChunkNS * 2;   // 86016 B
+
+/// G14: which chunked path can LAUNCH on a device of this runtime compute capability (major * 10 + minor,
+/// 0 when the query failed) and this dynamic-shared-memory opt-in ceiling in bytes - the card's own
+/// cudaDevAttrMaxSharedMemoryPerBlockOptin, 0 when that query failed?  0: neither - SAGUARO_GDN_CHUNK=1/2
+/// is refused with one line and the recurrence runs; 1: the wmma path (sm_70+ instructions AND the
+/// 86016 B tile within the ceiling); 2: the FP32 FMA path (the 66048 B kkt tile within the ceiling - the
+/// fwd kernel's 43520 B of STATIC smem is under every arch's 48 KB static limit, so kkt is the stage
+/// that decides).  Wherever 1 fits, 2 fits too: the =2 oracle runs wherever =1 does.
+///
+/// Two checks, and the second one follows the hardware, not a cc table (that is what the P40 re-check
+/// was for): the cc gate keeps the tier Volta - wmma is sm_70+, and 6.x/72/75+ keep the recurrence as
+/// before - and the CEILING is what the launch bytes are tested against, so the "can this card opt in to
+/// 66048/86016 B" answer comes from the card.  Round 1 answered that from a guide-table belief that sm_6x
+/// opts in to 64 KB; a real P40 reports 49152 (48 KB - the opt-in above the per-block limit arrived with
+/// Volta) and refused the "packed" 65536 B tile too, dying the request a second time.  A Volta whose
+/// query fails (0), or that reports less than the kkt tile, is refused as well: the forced switch must
+/// never reach a launch its device cannot make - check()'s exit after a refused launch killed the
+/// request at 0 tokens.
+constexpr int gdn_chunk_path_of(int cc, int optin) {
+    if (cc != 70) return 0;   // the measured tier, and the wmma instruction gate
+    if (optin >= kGdnChunkWmmaSmem) return 1;
+    if (optin >= kGdnChunkKktSmem) return 2;
+    return 0;
+}
+
+/// `gdn_chunk_path_of` on the calling thread's current device - its capability and its own opt-in ceiling;
+/// 0 in a build that does not compile the kernels (HIP, or a CUDA build with no pre-sm_75 architecture).
+int gdn_chunk_path();
+
+/// The current device's runtime compute capability (major * 10 + minor; 0 when the query fails).
+int gdn_chunk_cc();
 
 /// The chunked recurrence over `T` tokens (T a multiple of 64 - the caller keeps `T % 64` for the recurrent
 /// kernel; `gdn_recurrence` does this itself).  Same buffers and conventions as `gdn_recurrence`, minus the

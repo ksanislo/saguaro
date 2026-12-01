@@ -25,16 +25,17 @@
 namespace strata::prefill {
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;  // the geometry of src/prefill/kernels.cu
-constexpr int CH = 64;                               // tokens per chunk (the reference's chunk)
-constexpr int NS = 32;                               // value columns per fwd CTA
+// S / CH / NS are the header's (kGdnChunkS / kGdnChunkCH / kGdnChunkNS) so the gate that decides whether a
+// device can launch these tiles reads the very sizes the tiles are made of: the geometry of src/prefill/
+// kernels.cu
+constexpr int S = kGdnChunkS, HK = 16, HV = 48, C = 10240;
+constexpr int CH = kGdnChunkCH;                      // tokens per chunk (the reference's chunk)
+constexpr int NS = kGdnChunkNS;                      // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head
 constexpr int SEG = 32;                              // chunks per pipeline segment (sizes the workspace)
 // the wmma kernel's dynamic shared memory: Ks/Qs f16, W16 f16, Ug f32 (Gram scratch / U out), As/Ps f16,
 // dlt f32 and its f16 image - 84 KB, past the 48 KB default (opt-in), under the 96 KB Volta ceiling
-constexpr int WMMA_SMEM = (2 * CH * S + S * NS) * (int) sizeof(__half) + S * NS * (int) sizeof(float) +
-                          2 * CH * CH * (int) sizeof(__half) + CH * NS * (int) sizeof(float) +
-                          CH * NS * (int) sizeof(__half);
+constexpr int WMMA_SMEM = kGdnChunkWmmaSmem;
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -69,12 +70,22 @@ __global__ void __launch_bounds__(CH) gdn_chunk_cumsum_kernel(float* __restrict_
 // in f32 (CH x CH per chunk-head; the upper triangle of A and P is never written and never read).  Every
 // decay factor is a decay from a LATER token back to an EARLIER one - <= 1 for a real GDN gate - so nothing
 // here can overflow, and delta stays O(beta v) in the fwd solve (gdn_chunk.hpp derives the form).
+//
+// G14 (P40, round 2): these tiles are 2 * CH * (S + 1) * 4 = 66048 B (kGdnChunkKktSmem) of DYNAMIC shared
+// memory, which needs the cudaFuncAttributeMaxDynamicSharedMemorySize opt-in - and compute capability 6.x
+// has no opt-in above the 48 KB per-block limit (it arrived with Volta: sm_6x's
+// cudaDevAttrMaxSharedMemoryPerBlockOptin reports 49152).  Launching this past it was refused
+// "invalid argument" and check()'s exit killed the request at 0 tokens - twice, the second time with the
+// pad dropped to a "64 KB Pascal ceiling" that does not exist.  There is therefore no SP variant that
+// saves Pascal: the launch site runs only where gdn_chunk_path_of has read the device's OWN opt-in ceiling
+// and found it admits these bytes (Volta's 96 KB does; every Pascal card refuses).
 __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ A, float* __restrict__ P,
                                                             const float* __restrict__ h,
                                                             const float* __restrict__ beta,
                                                             const float* __restrict__ gcum, int nchunks) {
-    // 2 * CH * SP f32: the k and q tiles (opt-in, > 48 KB).  SP pads the row so the dot loop's row-strided
-    // reads do not all land in one shared bank (S = 128 floats is a whole number of bank rows).
+    // 2 * CH * SP f32 of dynamic shared memory (the launch site opts in per device).  SP pads the row so
+    // the dot loop's row-strided reads do not all land in one shared bank (S = 128 floats is a whole
+    // number of bank rows).
     constexpr int SP = S + 1;
     extern __shared__ float sh[];
     float* ks = sh;
@@ -509,6 +520,39 @@ int gdn_chunk_cc_of(int dev) {
     return cc[dev];
 }
 
+// G14 round 2 (the P40 re-check): the dynamic-smem ceiling the gate tests against is the DEVICE's answer,
+// not a compute-capability table - cudaDevAttrMaxSharedMemoryPerBlockOptin reports 49152 on sm_60/61/62
+// (no opt-in above the 48 KB per-block limit before Volta), which is where the 66048 B kkt tile and the
+// 86016 B wmma tile stop being launchable.  0 (the card said nothing) refuses.  CUDA-only: the HIP build
+// never dispatches the chunked path (gdn_chunk_path returns 0 there).
+#if !defined(__HIPCC__)
+int gdn_chunk_optin_of(int dev) {
+    static int optin[64] = {};
+    if (dev < 0 || dev >= 64) return 0;
+    if (optin[dev] == 0) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        optin[dev] = v;
+    }
+    return optin[dev];
+}
+#if defined(SAGUARO_PRE75_BUILD)   // gdn_chunk_path() is the only caller, and it is pre-sm_75-only
+int gdn_chunk_optin() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return gdn_chunk_optin_of(dev);
+}
+#endif
+#endif
+
+}  // namespace
+
 int gdn_chunk_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -518,13 +562,19 @@ int gdn_chunk_cc() {
     return gdn_chunk_cc_of(dev);
 }
 
-}  // namespace
-
 bool gdn_chunk_available() {
 #if defined(__HIPCC__) || !defined(SAGUARO_PRE75_BUILD)
     return false;  // the chunked path is compiled and dispatched only in the Volta pre-sm_75 build
 #else
     return gdn_chunk_cc() == 70;
+#endif
+}
+
+int gdn_chunk_path() {
+#if defined(__HIPCC__) || !defined(SAGUARO_PRE75_BUILD)
+    return 0;
+#else
+    return gdn_chunk_path_of(gdn_chunk_cc(), gdn_chunk_optin());
 #endif
 }
 
@@ -549,6 +599,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaGetLastError();
         dev = 0;
     }
+    if (dev < 0 || dev >= 64) dev = 0;   // the per-device tables below are indexed by dev
+    // G14: a device whose OWN cudaDevAttrMaxSharedMemoryPerBlockOptin does not admit these launches (every
+    // Pascal card: 48 KB, no opt-in above it) must never reach one - the refused "invalid argument" ended in
+    // check()'s exit, a dead request.  The dispatch gate already refuses it; this is the second lock.
+    if (gdn_chunk_path_of(gdn_chunk_cc_of(dev), gdn_chunk_optin_of(dev)) == 0) return;
 #if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
 #else
@@ -565,9 +620,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     {
         std::lock_guard<std::mutex> lk(attr_mu);
         if (dev >= 0 && dev < 64 && !attr_done[dev]) {
+            // the byte count is the gate's kGdnChunkKktSmem - the same constant gdn_chunk_path_of tested
+            // against the device's opt-in, so opt-in bytes == launch bytes == the rule's size
             const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                        2 * CH * (S + 1) * (int) sizeof(float));
+                                                        kGdnChunkKktSmem);
             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
             cudaGetLastError();
@@ -603,7 +660,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("wmma");
         } else {
-            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, 2 * CH * (S + 1) * sizeof(float), cs>>>(
+            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, kGdnChunkKktSmem, cs>>>(
                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("kkt");
         }
