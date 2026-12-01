@@ -28,7 +28,7 @@ alesha-pro contributed (PR #1224).
 On AMD the engine is the same program built with ROCm (HIP), as the other models' AMD engines are. Run by Maya's
 team on a Gorgon Halo (Radeon 8065S, gfx1151, Ubuntu, ROCm 7.14); Radeon RX 7000 / 9000 cards build the same engine
 but have not been run here yet. On an APU the GPU's share is the PC's memory less max(8 GB, 10%) for the system
-(and no more than Linux lets the GPU take: `ttm.pages_limit`, see [AMD_MAYA.md](AMD_MAYA.md)).
+(and no more than Linux lets the GPU take: `ttm.pages_limit`, see [AMD_SAGUARO.md](AMD_SAGUARO.md)).
 
 ## 3. Setting it up
 
