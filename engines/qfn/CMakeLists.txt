@@ -400,6 +400,12 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
 
+  # G14: the SAGUARO_GDN_CHUNK arch gate (gdn_chunk_path_of_cc) and the shared-memory sizes of the two kkt
+  # tile layouts (the 66048 B pad is the sm_61 refusal, the 65536 B pack is the fix): header-only, no GPU
+  add_executable(gdn_chunk_arch_gate_test tests/prefill/gdn_chunk_arch_gate_test.cpp)
+  target_include_directories(gdn_chunk_arch_gate_test PRIVATE include)
+  add_test(NAME gdn_chunk_arch_gate_test COMMAND gdn_chunk_arch_gate_test)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
