@@ -237,9 +237,13 @@ the one item marked as such.
   words, High/Normal/Low, #ID to five digits, context to "10.0M", cache "999.9 GB", took "99:59:59") - pad, and a
   value that could still grow takes a k/M suffix rather than widening; the conversation's words are the one column
   that flexes, and they are filled to their cell, so the header and every row share the same grid at any width and
-  the 80-column fold holds. The same fixed fields hold the Throughput card's numbers (the big digits, its DECODE and
+  the 80-column fold holds. The same fixed fields hold the Throughput card's numbers (the big digits - past 999.9
+  with a k suffix, so twelve chats of a fast small model read 1.2k rather than a wrong 999.9 - its DECODE and
   PREFILL lines and the four KPIs: 9.9 -> 100 -> 1,234 never changes a line's length) and the GPUs and Recent
-  requests tables' numeric columns. *(docs/MONITOR.md)*
+  requests tables' numeric columns; a box too narrow for a table's whole fixed set (Rich counts each cell plus
+  the padding beside it) gives up whole columns - Recent requests its API and Prefill, the GPUs table its Load
+  bar - rather than show its own numbers as "…", and a duration or counter past its field's top reads the top
+  ("99:59:59", "99+"). *(docs/MONITOR.md)*
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers

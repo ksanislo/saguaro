@@ -5,7 +5,8 @@ dashboard** in the terminal: the same screen the foreground run shows (tools/set
 in the dashboard's desert colours), attached to a running server. It polls the server's `GET /metrics` once a second
 and draws the web Monitor's sections in the same order and wording:
 
-- **Throughput** - the decode speed big (one answer's own, the engine's total while several chats write), prefill
+- **Throughput** - the decode speed big (one answer's own, the engine's total while several chats write - past 999.9
+  in the web's shortened words, 1.2k), prefill
   beside it, both over the last minute: chats · peak · all chats; the time per token, the VRAM hit, the drafts kept
   and the request count in fixed slots.
 - **Now** - what every running request is doing right now (reading N of M, thinking, writing, a tool call, stepped
@@ -19,7 +20,10 @@ and draws the web Monitor's sections in the same order and wording:
 - **Context** and **Experts** - the context in use against the ceiling with the K/V split (VRAM / RAM / parked) and
   where the routed experts live on this engine.
 - **GPUs** and **System** - one row a card (load, VRAM, power, temp, PCIe, and an "All" totals row) over the system
-  strip; **Recent requests** - the table with each one's priority, reused % and took m:ss, and the totals strip.
+  strip; **Recent requests** - the table with each one's priority, reused % and took m:ss, and the totals strip. Its
+  numeric columns are fixed too; a box too narrow to hold the whole set of columns gives up whole columns (the GPUs
+  table the load bar then the PCIe link, Recent requests the API and Prefill columns) rather than clip its own
+  numbers, so which figures show depends on the box, never on a changing value.
 
 The card above the boxes names what runs there the way the web Monitor's header does: the model's own name first, then
 its quant exactly as the server named it, then its context in the web app's words ("1M context", never "1024K").
