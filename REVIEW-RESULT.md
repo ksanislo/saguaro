@@ -1,112 +1,106 @@
-# Review - S13 the console Monitor's fixed columns (e4bd70e1..82884d3f)
+# Review - S13 the console Monitor's fixed columns (e4bd70e1..1054d1dcd, full range incl. the review-fix round)
 
-FIX-FIRST - the Conversations / NOW / Throughput-card work is right and well tested, but the two
-Rich tables (Recent requests, GPUs) now ellipsize their own numbers at ordinary terminal
-widths, a regression this change introduces, and their tests never render those widths.
+MERGE-WITH-NITS - both HIGH findings of the first round are genuinely fixed (fit-ladders that give up
+whole columns, pinned by the 80/90/100/116 sweep), the k-suffix and the honest clamps landed, and
+38/38 tests pass; what is left is one narrow rounding band that can still put a "…" in a number
+cell, plus small honesty/consistency nits, none worth blocking the merge.
 
 All checks were run in this worktree; `PYTHONPATH=./scratch/pylibs
-/opt/llm/saguaro/.venv/bin/python tools/test_setup_dash.py` -> **36 tests OK** (the report's claim
+/opt/llm/saguaro/.venv/bin/python tools/test_setup_dash.py` -> **38 tests OK** (the report's claim
 reproduced, golden compares green). Rich 15 / Textual 8.2.8 under the ignored `scratch/pylibs`.
+The first run showed one failure, `test_only_maya_s_tabs_and_starting_maya_before_it_runs`
+(tools/test_setup_dash.py:636-663) - a timing race in the serve-screen test (the stand-in server
+read "Ready" before the 0.2 s pause asserted "Starting Saguaro"); it exercises code this diff does
+not touch, and the full module was green on an immediate re-run. Pre-existing flake, not S13.
 
 ## Findings by severity
 
-### 1. HIGH - the Recent requests table truncates its own numbers at almost every width under ~105
-tools/setup_dash.py:692-693 (`RW`), :702-707 (`add_column(..., width=RW[col], overflow="ellipsis")`
-over `Table(..., expand=True, padding=(0, 1), pad_edge=False)`), :703 (`wide = width >= 90`).
-The fixed cells sum 85, but Rich measures a `width=w` column as `w + 2` for the horizontal
-padding, so the wide layout's natural width is ~105 (the narrow one ~83). When the box is
-narrower, Rich's fallback in `_calculate_column_widths` ("last resort, reduce columns evenly",
-rich/table.py ~:565-570) shrinks the fixed columns and `overflow="ellipsis"` eats the cells the
-code just padded to full width. Rendered probes (scratch/probe_rows.py, scratch/probe_edges.py):
-- box 90: `'16:59:…'`, `'103,3…'`, `'Reu…'`, `'2…'`, `'VRAM …'` - even the Time column truncates;
-- box 95 and 100 (a 100-column terminal gives the box ~95): Prompt `'103,3…'`, Prefill `'2…'`,
-  Decode `'29…'`;
-- box 75 and 80 - the 80-column fold rule the plan orders kept: `'16:59:…'`, `'Reus…'`, `'29…'`.
-Clean only at box >= 104 (wide) or 82-89 (narrow). The base commit renders the same fixture clean
-at every width 75..116 (scratch/setup_dash_old.py + scratch/probe_old.py), so this is introduced
-by this change; the `wide >= 90` threshold predates the fixed widths and was not raised. Columns
-no longer move when values change (the grid test passes), but which numbers show as "…" moves
-when the terminal width changes - what the ticket was about, in a different guise.
+### 1. LOW - gbfix's GB band 999.95..1000 GB renders "1000.0 GB" and field() clips it to "1000.0 …"
+tools/setup_dash.py:251-255: `f"{g:.1f} GB" if g < 1000 else ...` - a value whose GB figure *rounds*
+to 1000.0 (bytes/2^30 in [999.95, 1000), a ~52 MB window near a TB of K/V) is 9 cells in an 8-cell
+CACHE field, and `field()` (setup_dash.py:240-241) clips it with an ellipsis: verified
+`D.gbfix(999.96 * 2**30)` -> `"1000.0 …"`. That is the exact class of cell the fix round removed
+elsewhere - a number showing as "…". The TB branch below it already guards this shape
+(`min(g / 1024, 999.9)`, :255); the GB branch needs the same (`min(g, 999.949...)` or testing
+`g < 999.95`). None of the sweep/grid fixtures lands in the band (the tests use exact 999 * 2^30
+and TB-scale values), so the tests miss it; one assert would pin it.
 
-### 2. HIGH - the GPUs table clips its numeric columns at boxes under ~95
-tools/setup_dash.py:588 (`GW`), :603-607. Fixed cells 83 + 2 padding a column leave the flex
-name column (ratio=1) nothing once the box shrinks, and the same even-reduce then clips the
-numbers themselves: box 90 renders `'15.7 /    16…'`, `'71 /     …'`, `'58…'`; box 80 worse
-(`'1.7 …'`). Base code was clean from box 90 up. The re-pinned golden at 96
-(tools/goldens/dashboard-mangonel.txt, "gpus" section) is the *first* width where the numbers are
-whole, so it hides this; the report's open question mentions only the name ellipsis under ~105
-columns, not number clipping. The GPUs box gets no width gate at all (setup_dash.py:919).
+### 2. NIT - the big digits' empty state is 3 cells wider than any reading, so "tok/s" slides there
+tools/setup_dash.py:306-309: `dg = "-"` pads to `"    -"` = five 4-cell glyphs = 20 cells, while
+every real reading carries the dot's single cell and totals 17 (`big` :201-210, "." keeps one
+column): verified the card's line 1 at 28 cells with rate=None vs 25 at 52.1 tok/s. It is far
+better than the base commit's 4-vs-17 shift and only occurs before any request has a decode speed,
+but the report (:22 "never moves whatever the speed is") and CHANGELOG overstate: the card test
+(tests/test_setup_dash.py `test_the_card_lines_hold_their_length`) compares non-None readings only,
+so the empty state is unpinned. `big(" -")`-style 17-cell blank (or "-" as two glyphs) would close
+it.
 
-Both share one root cause: the width tables are honoured only above the (padding-included)
-natural width, and neither table's threshold was raised to match. Fix: gate `wide` on
-sum(RW)+2-a-column (or drop per-column padding / shrink the cells), gate the GPUs numbers the
-same way, and pin it in the test (see 6).
+### 3. NIT - the card's 2-cell chats counter ellipsizes past 99 where the NOW counters read "99+"
+tools/setup_dash.py:313 and :320 (`nfix(chats, 2)` / `nfix(reading_n, 2)`): 100 concurrent chats
+read `"1… chats"` (`clip` at :236-237) - verified - while the review round made the NOW counters
+honest ("99+", :361-363) for exactly this reason. Theoretical value (100 simultaneous writers),
+but the two counters now disagree about what past-99 means.
 
-### 3. MEDIUM - the Throughput big digits show a wrong number, not a suffix, past 999.9
-tools/setup_dash.py:299-300: any rate >= 1000 renders the five glyphs "999.9". `rate` is the
-engine's total across chats when several write (setup_dash.py:289), so a fast small model with
-12 chats really can read 1,200 tok/s - the headline number then lies by hundreds instead of
-taking the k-suffix shortening the plan orders (font8x8 has no "k" glyph; DIGITS space added at
-:39, but no k). Verified: rate 1500.0 renders "999.9".
+### 4. NIT - both fit-ladders bottom out without a floor; under the last rung the even-reduce returns
+tools/setup_dash.py:746 (`requests`) and :627 (`gpus`): `next(..., REQ_LAYOUTS[-1] /
+GPU_LAYOUTS[-1])` still draws the smallest fixed set when the box cannot hold even that - at a
+40-cell render the last rung's own columns clip again ("Re…", "Dec…"; verified at 40 and 55 cells).
+Unreachable on the real screen (the 80-column fold gives these boxes `full` = width-5 >= 75 > 61 /
+50), so benign today; a `width < 61` / `< 50` "table too narrow" line would make the guarantee total.
 
-### 4. LOW - `dur` clamps the hours digit but keeps the real minutes/seconds
-tools/setup_dash.py:120-121: dur(101 h 00:47) -> "99:00:47" - an off-by-hours reading in the NOW
-TIME column and requests' Took; `ago_s` (:128) same shape ("999h Xm" past 999 h). Width holds
-(8 cells) as the plan allows shortening, but "99:59:59" (or "100h +") would be honest; today it
-looks like a real clock.
+### 5. NIT - the big digits parse the rate with `float()` where every other number goes through `num()`
+tools/setup_dash.py:306 (`float(rate)`): the review round hardened the KPI against a fact arriving
+as text via `num` (:339-340) and `nfix`/`r5` (:305) tolerate a string too, but a text rate would
+raise here and drop the whole card behind the draw() banner (:930-936) instead of blanking. `rate`
+comes from numeric fields today - consistency note only.
 
-### 5. LOW - NOW counters silently cap at 99 and `speed()` re-shadows `h`
-tools/setup_dash.py:350: 123 queued reads "Writing 99" (disclosed in the report's counters line).
-tools/setup_dash.py:329 rebinds `h` - the history dict from :285 - to the VRAM-hit number; no
-later use of either, so no bug today, but the name collision is a trap one edit away.
+### 6. Carried, disclosed and accepted (no action asked)
+- `compact()` of a negative can reach 6 cells ("-99.9k") and `field()` would clip it
+  (setup_dash.py:100-113, :240-241) - no negative counts exist; the FIX-REPORT explains the stay.
+- NOW's prio/meter/meta cells (2/10/12) stay literals beside `CW` (setup_dash.py:393-404); correct
+  and grid-pinned, the "one width table" claim is partial for NOW.
+- The NOW meta column needs a 49-cell box: the 96-column golden's "now" section lost "136/32.0k"
+  (threshold 44 -> 49, setup_dash.py:389) - the trade the report discloses as its open question.
 
-### 6. TEST GAP - the tests that "exercise" the Rich tables never render a width where they fit
-tools/test_setup_dash.py:331-332 renders requests only at 116, :338 renders GPUs at the default
-120, and both only assert the two readings' line *lengths* match - ellipsised columns would pass
-the same assertion (finding 1 truncates at 90-103 where real monitors are, e.g. a 100-column
-terminal). Boxes renders requests at 116 (:135) and GPUs at 120 (:127); the Snapshot pins GPUs at
-96 (:687), the narrowest whole-numbers width. Add a render at 80/90/100/116 asserting no "…"
-inside the numeric cells (and no truncated header words) and both HIGH findings would have
-surfaced. The Conversations / NOW / card tests are genuinely strong (80/120/200, every state
-word, every priority with dot and dash, tiny and longest values per column, header-vs-row grid
-offsets on style-stripped lines).
-
-### 7. NITs
-- Report overstates: "a full NOW row is one cell narrower than its box at every width" - true
-  only from box 70 up; at 49-59 and 60-69 the rows hold fixed 49 / 60 cells (verified, no wrap,
-  so benign); the thresholds move meta/meter to 49/60 from 44/55, dropping "136/32.0k" from NOW
-  on ~100-column terminals (visible in the re-pinned golden's "now" section) - disclosed.
-- compact() of a negative can reach 6 chars ("-99.9k") and `field()` would clip it to "-99..."
-  (setup_dash.py:99-112, :233-234) - no negative token counts exist in practice; compact's
-  "1000k" (999,999) fills the 5-cell field exactly, as the report says.
-- The NOW rows' prio/meter/meta cells (2/10/12) are hard-coded magic beside CW
-  (setup_dash.py:380-391), unlike the Conversations grid's all-CW layout; correct, but the "one
-  width table" claim is partial for NOW.
+## Previous round's findings - verified fixed
+- HIGH 1/2 (the Rich tables ellipsizing their own numbers): `REQ_LAYOUTS`/`req_fit` (105/83/73/61,
+  setup_dash.py:729-737) and `GPU_LAYOUTS`/`gpu_fit` (96/74/50, :605-611) give up whole columns;
+  `fill()` now passes `full` to `gpus` (:962). `test_the_rich_tables_never_ellipsize_their_own_numbers`
+  renders 80/90/100/116 with smallest+huge readings, asserts no "…" anywhere, surviving headers
+  whole, and API/Load appearing exactly at the ladders' rungs - it fails on the pre-fix code, so it
+  really pins the fix. I re-probed 80/90/100/116: clean.
+- MEDIUM 3 (the lying 999.9 clamp): k glyph in `DIGITS` (:41), `1.2k` past 999.9 (top 99.9k,
+  :307-308), pinned by the card test's 1,000/1,500/9.9M renders.
+- LOW 4/5: `dur` reads "99:59:59" and `ago_s` "999h 59m" at their tops (:123, :135) with the honest
+  readings pinned under the top; the NOW counters read "99+" (:361-363); `speed()`'s VRAM-hit local
+  is `hit_n`, the `h` shadow is gone (:339).
+- The report-overstatement nit is corrected in the S13 report (the 49/60-cell NOW rungs now stated).
 
 ## Brief checklist - verified
-- Correctness of the core: one CW table (setup_dash.py:142-143) drives both the convs header
-  (:446-448) and `_conv_row` (:417-426) - header/row offsets and the box-1 fold verified at 74
-  cells on an 80 render; "Tool call" at 9 fixes the reported shift; the words column is the only
-  flex and is padded (:420).
+- Correctness of the core: `CW` (setup_dash.py:149-150) drives both the convs header (:459-461) and
+  `_conv_row` (:430-439) - same cells, same separators; row = 73+vw = box-1 with
+  `vw = width - CW_FIXED - 1` (:457); "Tool call" at 9 kills the reported shift; words are the only
+  flex and are `ljust`-filled (:433). NOW rows: the same slots, meta counts its full 12 (:388, :403),
+  full row = box-1 from the 70-cell box up (arithmetic verified: 60+vw, vw = width-61, :393).
 - Behaviour with the feature OFF / byte-identical paths: no flag exists; `git diff --name-only`
-  shows exactly CHANGELOG.md, REPORT, docs/MONITOR.md, tools/setup_dash.py, tools/test_setup_dash.py,
-  tools/goldens/dashboard-mangonel.txt - nothing under serve/, so no serve path changes at all
-  (the check is vacuous rather than passed by the code itself).
-- Locks / threads / stdout: no lock appears anywhere in setup_dash.py; the one-second poll thread
-  (:859-868) and draw()/put() (:870-934) are untouched by the diff; no print() in the file and no
-  new stdout writes, so no line interleaving risk.
-- Generated file: serve/qfn_engine.py untouched (zero serve/ files in the diff), so no
-  extract_qfn_engine.py run was needed and none was faked; no generated file hand-edited.
-- Tests really exercise the change: FixedColumns (:201-339) asserts the grid on stripped text and
-  the card's min/max line-length equality; 36/36 OK including the re-pinned golden; the plan's
-  `grep -rn setup_dash tests/ serve/` finds no serve test (only a docstring in
-  tools/saguaro_top/main.py), matching the report. Gap: finding 6.
-- Paths / secrets: no paths outside the repo and no secrets anywhere in the diff.
-- Commits: four, matching the plan's steps; no Co-Authored-By / Claude-Session / Assisted-by
-  trailers; CHANGELOG 1.2.5 draft and docs/MONITOR.md match the behaviour.
+  shows only CHANGELOG.md, FIX-REPORT.md, REPORT-s13-dash-fixed-columns.md, REVIEW-RESULT.md,
+  docs/MONITOR.md, tools/setup_dash.py, tools/test_setup_dash.py,
+  tools/goldens/dashboard-mangonel.txt - zero files under serve/, so every server/web path is
+  untouched.
+- Locks / threads / stdout: no lock anywhere in setup_dash.py (nothing to nest); the poll thread
+  (:902-911) and draw()/put() (:913-977) are untouched by the diff; no print() and no new stdout
+  writes, so no interleaving risk.
+- Generated file: serve/qfn_engine.py untouched (zero serve/ files in the range), so no
+  extract_qfn_engine.py run was due and none was faked; no generated file hand-edited.
+- Tests really exercise the change: `FixedColumns` asserts the header-vs-row grid at style-stripped
+  offsets on `CW` itself, the clamps, the k glyph in `DIGITS`, the ladders via `req_fit`/`gpu_fit` -
+  all would fail pre-S13; the golden re-pinned; 38/38 OK (modulo the unrelated flake above).
+- Paths / secrets: no paths outside the repo in code; docs only mention `scratch/pylibs` and the
+  venv's python as how the tests ran; no secrets anywhere in the diff.
+- Commits: 10 in range, one per review step (2 code + k + docs + report, then this round's),
+  house-style messages, no Co-Authored-By / Claude-Session / Assisted-by trailers.
 
 ## Verdict
-FIX-FIRST: raise the two tables' thresholds (or their padding/cell budgets) so the fixed cells
-are only drawn when the box can hold them, add the width sweep test from finding 6, and fix the
-big-digits clamp (finding 3) while in there. The Conversations/NOW/card half of the change is
-mergeable as-is.
+MERGE-WITH-NITS: fix the gbfix rounding band (finding 1, one-line `min` plus one assert) when next
+in there; the rest are notes. The fix round resolved both HIGH findings and the MEDIUM exactly as
+asked, and pinned each with a test that fails on the old code.
