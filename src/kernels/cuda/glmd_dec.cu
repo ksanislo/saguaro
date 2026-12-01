@@ -560,9 +560,9 @@ const DevCfg& dev_cfg() {
     const int sw = maya::glmenv::parse(std::getenv("SAGUARO_GLMD_MLA_DEC"));
     c.on = c.hpw > 0 && (sw == maya::glmenv::kOn || auto_device(dev));
     if (c.tile == 16 && c.hpw > 0)
-        std::fprintf(stderr, "glmd_dec mla_dec: device %d takes 16-cell tiles (%zu KB of shared memory - the 32-cell "
-                             "form needs %zu KB, past this card family's %d KB opt-in): the Pascal path, L3\n",
-                     dev, smem_bytes(c.hpw, 16) / 1024, smem_bytes(1) / 1024, optin / 1024);
+        std::fprintf(stderr, "glmd_dec mla_dec: device %d takes 16-cell tiles (%zu B of shared memory - the 32-cell "
+                             "form needs %zu B, past this card family's %d KB opt-in): the Pascal path, L3\n",
+                     dev, smem_bytes(c.hpw, 16), smem_bytes(1), optin / 1024);
     return c;
 }
 
