@@ -7,7 +7,8 @@ OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, 
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash are NVIDIA / AMD only for now. Qwen3.8-Flash-Next has its own Metal
-engine (`saguaro-qfn`, `engines/qfn/metal`), and since MP4 it answers two chats at once there - see the last section.
+engine (`saguaro-qfn`, `engines/qfn/metal`); since MP4 it answers two chats at once there, and since MP5 it reads
+to a 1M context - see the last two sections.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), but the
@@ -173,3 +174,41 @@ their turns, and its reply goes on in the solo session (the refusal rides to the
 The wait is patient by design - under continuous load a new request can be admitted the moment a slot frees, so
 the drain re-arms and the refusal repeats, one token per cycle, until the chats quiet; a picture request that sits
 a while beside two busy chats is that, not a hang (it returns what streamed if cancelled).
+
+### A 1M context on the Mac: the window rotates with YaRN (MP5, 1.2.6)
+
+The setup's Mac context menu now reaches the 1M every other engine offers: 512K and 1M sit beside the trained
+262144. Past it the config writes the same YaRN triple the CUDA setup writes - `--rope-scaling yarn`,
+`--rope-scale` (`context / 262144`: 512K writes 2, 1M writes 4), `--yarn-orig-ctx 262144` - and the decode
+window builds its rotation table from that config (`window.cpp` fills `cs_` through `rope_table_rows.hpp`, the
+same angles, correction window and mscale `build_rope_table_range` computes on CUDA; the CPU test
+`qfn_metal_yarn_table_test` holds the Mac's values to CUDA's formula on any machine). At or below 262144 the
+writer says nothing about scaling and the table stays the plain one, exactly as before MP5. `--context N` past
+262144 must be a whole 64K step up to 1M, refused plainly otherwise (the CUDA rule).
+
+Two things to know, both said by the engine at load (`strata metal: the rotation table follows the config's
+rope scaling: ...`):
+
+- **Static, not elastic.** CUDA's `SAGUARO_YARN_ELASTIC` moves a conversation from plain RoPE to YaRN the moment
+  it passes 262K, re-rotating the keys it stored on the way (`generate.cpp`'s `yarn_move`). A Mac has no
+  re-rotation (the `yarn_step` entry points are stubs that stop the engine), so it rotates ONE level for the
+  whole process: a 1M Mac is YaRN from the first token, and a chat that stays under 262K reads slightly duller
+  than the same chat on a CUDA box. Setting `SAGUARO_YARN_ELASTIC=1` by hand on a Mac changes nothing - the
+  engine says so and the configured scaling stays in force.
+- **The 1M ceiling costs nothing at load.** The K/V was already backed lazily as a conversation grows; the
+  rotation table and the M-RoPE table now are too (filled in 32K-row steps as positions are reached), so the
+  load's memory line at `--max-context 1048576` is the line at 262144 - g13's card check, which is Ken's step:
+
+```sh
+./saguaro.sh --setup --context 262144 && ./saguaro.sh --bench    # note the load's memory line
+./saguaro.sh --setup --context 1048576                           # --context 999999 must be refused
+./saguaro.sh                                                     # the same memory line, plus the
+                                                                 # "rotation table ... yarn" line
+# then one long read: a document past 300K tokens with a needle near its end - the bench sends its own
+# (tools/needle_bench.py --lengths 300k --depths 90) - the needle must be found and the answer stay coherent
+# past the 262144 line, and decoding must still stream (a stall-free BT rate at 300K).
+```
+
+If the answer degrades exactly past 262144 or the needle is lost there, the Mac is rotating with a table the
+config did not set - report the engine log's rotation-table line with it.
+
