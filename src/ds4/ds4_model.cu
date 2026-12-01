@@ -12303,7 +12303,7 @@ struct Model::Impl {
     }
     size_t topk_stride() const { return (size_t) std::max(g.ix_topk, 32); }
     size_t cand_stride() const { return (size_t) std::max(g.cand_topk, 32); }
-    size_t bm_stride() const {   // (a pack without a candidate source (ERNIE, plain V4.1-Flash): nothing writes the mask)
+    size_t bm_stride() const {   // (a pack without a candidate source (ERNIE's among them): nothing writes the mask)
         return g.cand_src >= 0 ? (size_t) (o.max_context + 64) / std::max(1, g.cand_blk) + 64 : 64;
     }
     static constexpr int kSlots = kWin * kPicks;   // the CPU lane's (token, expert) rows a window can need
