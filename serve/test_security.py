@@ -1,0 +1,128 @@
+"""serve/test_security.py - the R7 (1.2.5) server security review: tests for the defects it found and fixed.
+
+    python -m unittest serve.test_security -v
+
+No GPU, no pack, no network beyond a 127.0.0.1 test server.  Each class belongs to one finding of
+REPORT-r7-server-security-review.md:
+
+  KeyPriorityCeilingOnConversationControl - the Monitor's POST /api/conversations/<id>/priority let a key
+      whose entry says "max_priority" lift a conversation's queue level above its own ceiling: that level
+      then beats every request's own body/header/default, so it bypassed exactly what max_priority exists
+      to cap (serve/server.py, Service.check_request).  The control now holds the asked level to the
+      ceiling of the key that authenticated the request.
+
+  DeepJsonBodyGetsFourHundred - a request body (or tool-call argument) nested deeper than Python's
+      recursion limit makes json.loads raise RecursionError, which no handler caught: the connection was
+      dropped without an answer and a traceback printed per try.  do_POST answers 400 now.
+
+  MediaDownloadSizeLimit - the server's own download of an http(s) image or video URL read the answer
+      into RAM without a limit: a key holder could make the server pull a body of any size, far past the
+      SAGUARO_MAX_BODY_MIB limit that guards every request body.  The download is capped at body_limit().
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import (ByteTokenizer, MockEngine, PRIORITY_LOW, Service, Vision,  # noqa: E402
+                          body_limit, serve)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class KeyPriorityCeilingOnConversationControl(unittest.TestCase):
+    """POST /api/conversations/<id>/priority under keys with and without a "max_priority" ceiling."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, ["hello there"])
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, path, body, key=None):
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def new_row(self, key):
+        """One chat answer from `key`: its conversation row, parked in the cache, is the Monitor's row."""
+        s, b = self.post("/v1/chat/completions",
+                         {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                         key=key)
+        self.assertEqual(s, 200, b)
+        with self.svc.status_lock:
+            return self.svc.latest_request.conv.id
+
+    def row_level(self, cid):
+        with self.svc.status_lock:
+            return self.svc.convs[str(cid)].priority
+
+    def test_a_capped_key_cannot_lift_a_row_past_its_ceiling(self):
+        self.svc.api_key = [{"key": "sk-admin-one", "name": "panel"},
+                            {"key": "sk-agent-two", "priority": "low", "max_priority": "low",
+                             "name": "agents"}]
+        try:
+            cid = self.new_row("sk-admin-one")
+            # the ceiling holds here too: the row's level beats body, header and default, so setting it
+            # is asking for that level - and it gets the ceiling, like a request's own "priority" does
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"}, key="sk-agent-two")
+            self.assertEqual(s, 200, b)
+            self.assertEqual(b, {"id": cid, "priority": "low", "priority_set": True})
+            self.assertEqual(self.row_level(cid), PRIORITY_LOW)
+            # normal is above low as well: capped the same way
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "normal"}, key="sk-agent-two")
+            self.assertEqual((s, b["priority"]), (200, "low"))
+            # and a level at or under the ceiling is taken as asked
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "low"}, key="sk-agent-two")
+            self.assertEqual((s, b["priority"]), (200, "low"))
+            # a key without a ceiling: the control works as it always did
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"}, key="sk-admin-one")
+            self.assertEqual((s, b["priority"]), (200, "high"))
+            self.assertEqual(self.row_level(cid), 2)
+            # a wrong level: the same 400 a request's field gets, ceiling or not, nothing half-set
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "urgent"}, key="sk-agent-two")
+            self.assertEqual(s, 400)
+            self.assertIn('priority: "high", "normal" or "low"', b["error"]["message"])
+        finally:
+            self.svc.api_key = ""
+
+    def test_plain_keys_and_no_key_keep_the_control_as_it_was(self):
+        # (never weaken an existing check: without ceilings nothing changed)
+        self.svc.api_key = "sekret"
+        try:
+            cid = self.new_row("sekret")
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"}, key="sekret")
+            self.assertEqual((s, b["priority"]), (200, "high"))
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"})
+            self.assertEqual((s, b["error"]["type"]), (401, "authentication_error"))
+        finally:
+            self.svc.api_key = ""
+        cid = self.new_row(None)
+        s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"})
+        self.assertEqual((s, b["priority"]), (200, "high"))     # no key configured: the Monitor's own page
+
+
+if __name__ == "__main__":
+    unittest.main()

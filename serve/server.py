@@ -9033,11 +9033,19 @@ def make_handler(svc: Service):
                     # (task f1) the Monitor's H/N/L control: this conversation's own queue priority override,
                     #  keyed by the id its Conversations row shows.  API key like every POST here (the check at
                     #  the door); a level that is not one of the three: the same 400 a request's "priority"
-                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404
+                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404.
+                    #  (R7) the key's 1.2.5 "max_priority" caps this control as it caps a request's own level:
+                    #  the row's level beats body, header and default alike, so a capped key must not be able
+                    #  to lift a row above its ceiling here either: the asked level is held to the ceiling,
+                    #  as check_request holds a request's own level (a bad level still reads its 400 first)
                     cid = path[len("/api/conversations/"):-len("/priority")]
                     try:
                         req = json.loads(self._body() or b"{}")
-                        out = svc.set_conv_priority(cid, req.get("priority") if isinstance(req, dict) else None)
+                        want = req.get("priority") if isinstance(req, dict) else None
+                        cap = (self._auth_key or {}).get("max_priority")
+                        if want is not None and cap is not None:
+                            want = PRIORITY_NAMES[min(priority_level(want), cap)]
+                        out = svc.set_conv_priority(cid, want)
                     except (TypeError, ValueError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
