@@ -144,7 +144,7 @@ NODE_STUBS = """
 const noop = () => {};
 const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
   : k === "classList" ? (t[k] = {add: noop, remove: noop, toggle: noop}) : noop)});
-globalThis.navigator = {userAgent: "node", platform: "node", maxTouchPoints: 0};
+Object.defineProperty(globalThis, "navigator", {value: {userAgent: "node", platform: "node", maxTouchPoints: 0}, configurable: true, writable: true});
 globalThis.matchMedia = () => ({matches: false, addEventListener: noop, addListener: noop});
 globalThis.localStorage = {getItem: () => null, setItem: noop, removeItem: noop};
 globalThis.document = {documentElement: el, body: el, head: el, addEventListener: noop, querySelector: () => null,

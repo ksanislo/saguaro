@@ -947,7 +947,7 @@ PAGE_STUBS = """
 const noop = () => {};
 const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
   : k === "classList" ? (t[k] = {add: noop, remove: noop, toggle: noop}) : noop)});
-globalThis.navigator = {platform: "linux", userAgent: "node"};   // (lib.js' MOD: platform or user agent)
+Object.defineProperty(globalThis, "navigator", {value: {platform: "linux", userAgent: "node"}, configurable: true, writable: true});   // (lib.js' MOD: platform or user agent)
 globalThis.matchMedia = () => ({matches: false, addEventListener: noop, addListener: noop});
 globalThis.localStorage = {getItem: () => null, setItem: noop, removeItem: noop};
 const docL = {};                                                   // (the document's listeners: a test can fire them)

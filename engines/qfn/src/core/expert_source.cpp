@@ -259,7 +259,7 @@ void count_cache_complement(const std::vector<uint64_t>& offsets, int64_t n_expe
     for (size_t i = 0; i < offsets.size(); ++i) {
         // a live slot reads as an offset, a trimmed one as kNoCacheComplement; the atomic view is the race
         // against relief's phase-1 flips and the exchange commits (the same one relieve_ram's snapshot takes)
-        const uint64_t at = std::atomic_ref<const uint64_t>(offsets[i]).load(std::memory_order_acquire);
+        const uint64_t at = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(offsets[i])).load(std::memory_order_acquire);
         if (at == kNoCacheComplement) continue;
         const size_t layer = i / (size_t) n_expert;
         if (layer >= layer_blob_bytes.size()) continue;   // (a table past its geometry is not counted)
