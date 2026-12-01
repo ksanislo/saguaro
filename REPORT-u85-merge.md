@@ -42,7 +42,10 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
 - **Server**: the thinking-note rewriter and streaming tool-call fixes (`serve/frontend.py`, `inkling_note`,
   `IK2_NOTE_MAX`), `IK2_HIDDEN_THINK` + `IK2_TEXT_PREFILL` in the config/prepare path, the #827 answer-cut
   error semantics (`EngineFault`), `serve/test_inkling2_nothink.py`, `tools/test_inkling2v_patch.py`,
-  the inkling2v vision patch.
+  the inkling2v vision patch. (Round 3: the note half came in and the streaming half had not - the class kept
+  upstream's docstring and scan state while `_text`'s call mode still returned `""`, so a call went out whole
+  at its end as ours always did. `_stream` / `_end_call` and upstream's five tests are in now, the class byte
+  for byte upstream's; the report line is true from that commit on, not at the merge. `FIX-REPORT.md`.)
 
 ## Kept ours deliberately
 
@@ -54,6 +57,13 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   one our own leftover at the drafter-couple line) with `SAGUARO_` - the names `saguaro-ik2` reads -
   and dropped the `docs/SETTINGS.md` pointer beside `SAGUARO_IK2_PIN_CAP_GB` (our SETTINGS.md has no Inkling
   table). Said in docs/DIVERGENCE.md's rename list.
+- **Two of upstream's own names, kept ours in round 3 where the merge had taken upstream's**: the engine's
+  `INFO` line ends `path=%s\n` as ours always did - upstream appends `starts=1 think=1`, and this tree has
+  neither the GEN `starts=` opening those words advertise nor a reader for `think=` (dev's Inkling serve
+  implementation came first; upstream's serve pieces stayed deferred at U84a) - and the offload lane's
+  calibration file is `~/.saguaro/ik2-offload-calib.txt` again, `~/.maya/` only read as a fallback, where the
+  merge had taken upstream's `~/.maya` default (its own comment two lines from the reader still said
+  `.saguaro`). Both with their reasons in `FIX-REPORT.md`, findings 1 and 4.
 - **serve/models.py and serve/model_pull.py: OURS whole** - our one-server catalog; upstream's reads their
   `maya.py` tables (`maya_names`, the hy4 dfly2 sizes, `hy4_ram_gb`, `machine_gpus`), which we do not have.
   Consequence: the dashboard row carries no `ik2_size`/`ik2_verdict`/`ik2_max_gpus` fields - so the Models
@@ -117,6 +127,12 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   degrades); their second `hy4Fields` was removed as a duplicate (ours kept - it matches our row fields).
 - `src/ik2/ik2_kernels.cu`: the mail kernels compile and link on CUDA but nothing calls them; on HIP they
   are `#ifndef`'d out (the mail blocks are NVIDIA-only upstream too).
+- `src/ling/ling_model.cu`: its `+7` is the new trailing `any_device` argument to `glmd::mla_dec` (`:2136-2137`,
+  `:4122-4124` - Ling takes `mla_dec` on every AMD arch it fits, having no other decode attention there). No
+  CMake target names `src/ling` (its test went by path at U84a, `tools/test_setup_ling.py` above), so nothing
+  compiles it here: the call is right against `include/maya/kernels/glmd_dec.hpp` and unproven by a build until
+  a target carries the file. (`src/kernels/cuda/glmd_dec.cu`, the kernel it calls, is in the same case: no
+  target of the sm_75 configs or of CI's compiles it - its names appear only in `cmake/glm_dsa.d/`.)
 - `data/expert-profile-ik2small.bin` is never read until the Small setup entry lands.
 
 ## Changes that can alter answers (KL check on the card - the manager runs it)
@@ -128,7 +144,12 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   Mini's `--bench` prompts keep the old order.
 - **`--gpus 3..8`** (new): same greedy tokens as `--gpus 2`/one card where the cards are of one kind
   (upstream's claim: same kernels, same sums, rows filled by the holds-map); a card of another kind leaves
-  its share to GPU 0. Two-card behavior unchanged.
+  its share to GPU 0. Two-card behavior unchanged. One order note with it: dev's early split plans the experts'
+  room before the prompt scratch is reserved (`ik2_main.cu:12637-12639`, `pfx_reserve` at `:13041`), where
+  upstream reserves the scratch first and plans each peer's experts from what is left - so a peer with little
+  room keeps its experts here and leaves that GPU's prompt pass to GPU 0 (`:4424`'s line), where upstream would
+  shrink its expert share instead. On such a rig the two builds put the same experts on different cards, which
+  is the risk this bullet is about; one-card and two-card rigs are outside it.
 - **`SAGUARO_IK2_SPLIT_FETCH`** (default ON where the split leaves experts in RAM and the cards are of one
   kind - `ik2_main.cu:5346, 5827-5833`; missing from this list until the fix round): each such miss is
   fetched by one card over its own PCIe link and run there, so which card's staging and CPU lane hold an
@@ -176,14 +197,30 @@ ran over the merged files; the bare `IK2_*` engine settings of the new upstream 
   CI gate). The sm_75 CUDA build does exercise the `MAYA_USE_HIP`-guarded `#else` branches' compile-out.
 - The plan's named tests were the five above, run one at a time; no GPU, no servers.
 - **Fix round (the review's findings, FIX-REPORT.md): the same five, one at a time, on the fixed
-  branch** - `serve/test_server` **OK (213)**, `serve/test_priority` **OK (95)**, `serve/test_dashboard`
-  **OK (99)** (it renders models.js through node, so the restored `ik2Fields` is exercised), `tools/run_qfn_serve_tests.py`
-  **OK (13)**, `serve/test_tools` 29 ran, the same **1 error** (the pre-existing ds4-template case).
-  `rename_upstream.py --check` OK again after the doc renames; `serve/qfn_engine.py` still byte-unchanged
-  (nothing touched `engines/qfn/serve/server.py`); `serve/web/models.js` parses (`node --check`).
-  `serve/test_inkling2_nothink.py` / `serve/test_inkling2_frontend.py` were NOT run here (the run names only
-  the plan's five modules; CI's serve discovery runs both) - they compile, every `server.`/`frontend.` name
-  they touch exists, and the two assertions that could not pass on our tree are fixed (finding 6).
+   branch** - `serve/test_server` **OK (213)**, `serve/test_priority` **OK (95)**, `serve/test_dashboard`
+   **OK (99)** (its node run loads `serve/web/models.js` - `serve/test_dashboard.py:1797`'s version-string test
+   imports it - so the restored `ik2Fields` is exercised at module load and no further: no test here calls
+   `fieldsOf`/`ik2Fields` (corrected in round 3; the function is byte-identical to dev's, one `hy4Fields`,
+   dispatched at `serve/web/models.js:302`), `tools/run_qfn_serve_tests.py`
+   **OK (13)**, `serve/test_tools` 29 ran, the same **1 error** (the pre-existing ds4-template case).
+   `rename_upstream.py --check` OK again after the doc renames; `serve/qfn_engine.py` still byte-unchanged
+   (nothing touched `engines/qfn/serve/server.py`); `serve/web/models.js` parses (`node --check`).
+   `serve/test_inkling2_nothink.py` / `serve/test_inkling2_frontend.py` were NOT run here (the run names only
+   the plan's five modules; CI's serve discovery runs both) - they compile, every `server.`/`frontend.` name
+   they touch exists, and the two assertions that could not pass on our tree are fixed (finding 6).
+ - **Round 3 (the review of this branch, REVIEW-RESULT.md; findings and fixes in `FIX-REPORT.md`): the plan's
+   five again, one at a time** - `serve/test_server` **OK (213)**, `serve/test_priority` **OK (95)**,
+   `serve/test_tools` **OK (29)**, `serve/test_dashboard` **OK (99)**, `tools/run_qfn_serve_tests.py`
+   **OK (13)**; `serve/test_tools`'s ds4-template case the two rounds above carried as the pre-existing error
+   **passes** now (it came and went with the template work, not with this round's - nothing here touched
+   `tools/ds4/chat_template.jinja`). Plus the CI-discovered modules the review listed as never run here, and
+   the ones covering what this round changed: `serve/test_new_engines_ui` **OK (39)** (the INFO pin, the
+   round's blocker), `serve/test_inkling2_frontend` **OK (45)**, `serve/test_inkling2_nothink` **OK (17)**,
+   `tools/test_bench` **OK (51)**, `tools/test_inkling2v_patch` **OK (6, 1 skip)** - its mtmd half needs
+   `third_party/llama.cpp`, which CI checks out and this worktree has not, so it skips here - and
+   `tools/test_rename_upstream` **OK (37)**. `saguaro-ik2` rebuilt clean in `scratch/u85dev-sm75-cuda` after
+   the INFO line, the calibration path and the NOTE names; `rename_upstream.py --check` OK; `check_hip_compat.py`
+   OK (the ROCm compile stays CI's gate: no hipcc here). Logs `scratch/fixr*-*.log`.
 
 ## Open questions
 
