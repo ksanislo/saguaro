@@ -688,4 +688,12 @@ inline size_t load_restore_dir(const std::string& dir, const RestoreExpect& ex, 
     return loaded;
 }
 
+// Where a serve run keeps its restore points when nothing named --restore-dir: beside the model file it reads,
+// <gguf folder>/saguaro-ling/restore-points - the folder the setup names in the config too, so conversations are
+// kept across the engine's restarts by default. An explicit --restore-dir still decides; an explicit empty one
+// keeps the points in memory only, the state from before this default.
+inline std::filesystem::path default_restore_dir(const std::filesystem::path& gguf_path) {
+    return gguf_path.parent_path() / "saguaro-ling" / "restore-points";
+}
+
 }  // namespace ling::sys

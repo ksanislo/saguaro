@@ -959,7 +959,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     vg->image_token, vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels,
                     vg->min_pixels, model.vision_room(), model.vision_room_bytes() >> 20);
     }
-    // Restore points: in-memory rolling cache + optional disk persistence across restarts.
+    // Restore points: in-memory rolling cache + disk persistence across restarts, in the default folder beside the
+    // model unless --restore-dir named another (empty = memory only; see main).
     // Measured before READY: the READY line's words name what the cut lines below really keep.
     const size_t snap_bytes = model.kda_snapshot_bytes();
     const uint64_t avail_after = hy4::ram_available();
@@ -1606,6 +1607,7 @@ int main(int argc, char** argv) {
     int top_k = 40;
     unsigned seed = 42;
     bool print_text = false, no_stop = false, mtp_check = false, serve_mode = false;
+    bool restore_dir_named = false;   // the command named --restore-dir (its empty value too: that one means OFF)
     int spec_k = 0;           // 0=off, 1..3=fixed max drafts, -1=auto
     bool draft_measure = true;   // spec_k -1: measured at the first start (--drafting auto), or used as is (on)
     int lookup_mode = -1;     // -1=auto (on where wins), 0=off, 1=on
@@ -1708,7 +1710,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile") opt.profile_path = val("--profile");
         else if (a == "--profile-out") opt.profile_out = val("--profile-out");
         else if (a == "--cal-file") opt.cal_file = val("--cal-file");
-        else if (a == "--restore-dir") opt.restore_dir = val("--restore-dir");
+        else if (a == "--restore-dir") { opt.restore_dir = val("--restore-dir"); restore_dir_named = true; }
         else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
@@ -1745,6 +1747,13 @@ int main(int argc, char** argv) {
     }
 
     if (const char* sd = std::getenv("LING_SEAM_DIR")) opt.seam_dir = sd;
+
+    // Conversations kept by default: a serve run that named no --restore-dir keeps its .lingrp restore points in the
+    // folder beside the model (ling::sys::default_restore_dir) - the same folder the setup writes into the config -
+    // so a restart answers on from its restore points instead of re-reading every prompt. --restore-dir still
+    // decides (its empty value keeps the points in memory only, the old state); a folder that cannot be written
+    // skips its saves with a line in the log, as every disk restore path does.
+    if (serve_mode && !restore_dir_named) opt.restore_dir = ling::sys::default_restore_dir(gguf).string();
 
     try {
         const auto t_load0 = std::chrono::steady_clock::now();

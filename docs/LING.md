@@ -101,8 +101,10 @@ beside the model is used as it is. No VRAM is kept for it: the engine borrows ro
 
 ## 7. Restore points on disk
 
-Off by default. `--restore-dir <folder>` in the config's arguments turns them on (`--restore-dir-max-mb`, default
-2048, caps the folder; the oldest files go first). The files hold the conversation's tokens in plain form.
+On by default: the setup writes `--restore-dir <model folder>/saguaro-ling/restore-points` into the config's
+arguments, and a serve run with no `--restore-dir` keeps its points in that same folder beside the model file
+(`--restore-dir ""` puts them back in memory only, `--restore-dir-max-mb`, default 2048, caps the folder; the
+oldest files go first). The files hold the conversation's tokens in plain form.
 
 ## 8. Not there yet
 

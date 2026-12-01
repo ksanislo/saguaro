@@ -10129,8 +10129,9 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     size, saguaro-ling-3.2-air.json for a GGUF of the user's own (Q.config_stem, found under either name family by
     tools/config_names.py).  A setup again keeps what the config before says that this one does not ask (the engine
     flags set by hand: LING_KEPT_FLAGS, where the server listens and its key); the model's own sampling and thinking
-    level every setup (its generation_config.json: tools/maya_quants.py).  Disk restore points stay off unless the
-    config before named a --restore-dir."""
+    level every setup (its generation_config.json: tools/maya_quants.py).  Conversations are kept by default: the
+    config names <model folder>/saguaro-ling/restore-points as the engine's --restore-dir (the folder a hand-run
+    engine falls back to itself, ling::sys::default_restore_dir); one the config before named stays."""
     step(8, "the configuration and the start script")
     cfg_path = CN.locate(ROOT, Q.config_stem("ling", key))
     old = read_json(cfg_path) if cfg_path.exists() else {}
@@ -10151,6 +10152,10 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
         args += ["--mmproj", str(mmproj)]
     cal_file = d / LING_DIR / "ling-calibration.txt"
     args += ["--cal-file", str(cal_file)]
+    # conversations kept by default: the validated .lingrp restore points live beside the model, the same folder a
+    # hand-run engine defaults to (ling::sys::default_restore_dir); the engine's cap (--restore-dir-max-mb, 2 GiB
+    # of folder, oldest first) rides with it, and a --restore-dir the config before named stays (LING_KEPT_FLAGS)
+    args += ["--restore-dir", str(d / LING_DIR / "restore-points")]
     if LING_PROFILE.is_file():
         args += ["--profile", str(LING_PROFILE)]
     kept = keep_args(old.get("args") or [], args, LING_KEPT_FLAGS)

@@ -104,7 +104,8 @@ struct Options {
     std::string profile_path;        // binary LNGP expert profile path
     std::string profile_out;         // optional output path to save accumulated routing profile
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
-    std::string restore_dir;         // opt-in directory for persistent disk restore points (empty = OFF by default)
+    std::string restore_dir;         // directory for persistent disk restore points; a serve run defaults it to
+                                     // ling::sys::default_restore_dir (beside the model), an explicit empty one is OFF
     size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
     std::string seam_dir;
     std::string mmproj_path;
