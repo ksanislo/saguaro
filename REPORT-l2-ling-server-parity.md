@@ -21,33 +21,35 @@ thrown away.
 
 Now, all in `src/ling/ling_main.cu`:
 
-* **ServeLines** (:595, parser :651) parses `PAUSE` and `PAUSE keep`. The cut itself lands through
-  the existing `stop` flag - that is what   the prefill `stop_flag` (ling_model.cu:3467, checked at
-  :3790/:3910/:3918/:4019) and the decode tick (emit_token, ling_main.cu:1389) already
+* **ServeLines** (:618, parser :651-656) parses `PAUSE` and `PAUSE keep`. The cut itself lands through
+  the existing `stop` flag - that is what the prefill `stop_flag` (ling_model.cu:3467, checked at
+  :3790/:3910/:3918/:4019) and the decode tick (emit_token, ling_main.cu:1385) already
   watch - and `pause` is the word that says the state stays. GLM's shape (src/program/generate.cpp
   :1320-1322: `PAUSE` = `pause_req` + the stop path), in the one place Ling's loop can take it.
-  The flags reset at every request start (:1061-1064) as `stop`/`wrap` do; DONE keeps printing
+  The flags reset at every request start (:1090-1093) as `stop`/`wrap` do; DONE keeps printing
   `cancel`, so the wire does not change and the server reads the pause from the fact it sent one.
-* **The cut read keeps state** (:1283-1300): instead of clearing, the serve loop finds the deepest
-  restore point that is a prefix of this prompt (`deepest_prefix_snap`, :1023 - the same prefix +
-  picture rule the normal reuse at :1146-1156 uses), restores the model to it
+* **The cut read keeps state** (:1277-1299): instead of clearing, the serve loop finds the deepest
+  restore point that is a prefix of this prompt (`ling::sys::deepest_prefix_snap`,
+  ling_restore.hpp:727 - since the review round one function for both uses, deepest wins and the
+  newest entry wins an equal-depth tie, called at ling_main.cu:1153 for normal reuse and :1282
+  here), restores the model to it
   (`Model::restore_kda_snapshot`, ling_model.cu:4903 - self-contained: KDA states, MLA rows,
   rope_delta, mtp_tokens) and leaves `live_tokens`/`live_pics` there. That is DS4's `keepread`
   semantic ("the same prompt re-reads only the rest", ds4_main.cpp:750-757): the keep point is the
   read's own cut marks (shared start / last user turn / marks / every 16K, pushed at
-  ling_main.cu:1236) or an earlier turn's snapshot - never a dirty mid-block position, so
+  ling_main.cu:1237-1245) or an earlier turn's snapshot - never a dirty mid-block position, so
   multi-GPU pipeline aborts (ling_model.cu:3788-3830, where one GPU's stages can pass another's)
   cannot poison it. A read cut before its first restore point still clears and resets as before,
   with one stderr line either way when the cut was a PAUSE.
 * **The cut answer** already kept the live conversation at the token reached (the decode feeds
-  every token it writes; cancel falls through to the `DONE ... cancel` + `push_snap` at :1538-1572
-  without a reset) - unchanged, now logged at :1575 on a pause. `PAUSE keep`'s set-the-prompt-aside
-  is what the snapshot every full read takes at its end (:1289 `push_snap(live_tokens...)`) already
-  is; the flag is parsed and documented (struct comment :601-609) rather than doing extra work.
-* **READY** (:988) prints `READY <ctx> stop pause` and adds `keepread` only where restore points
+  every token it writes; cancel falls through to the `push_snap` + `DONE ... cancel` at :1558-1567
+  without a reset) - unchanged, now logged at :1570-1572 on a pause. `PAUSE keep`'s set-the-prompt-aside
+  is what the snapshot every full read takes at its end (:1309 `push_snap(live_tokens...)`) already
+  is; the flag is parsed and documented (struct comment :624-630) rather than doing extra work.
+* **READY** (:994) prints `READY <ctx> stop pause` and adds `keepread` only where restore points
   exist at all (`max_snaps > 0 || !rdir.empty()`) - without a single snapshot a cut read starts
   over, so the word would lie (the ik2 precedent the server comment cites at server.py:1657-1658:
-  the word is printed only where the keep is real). The serve usage line (:990) gained PAUSE.
+  the word is printed only where the keep is real). The serve usage line (:996) gained PAUSE.
 
 No test reads Ling's READY words yet (nothing in tests/ or serve/ cites them); serve/server.py
 needs no change - it reads `pause`/`keepread` generically (:1599, :1611-1613).
@@ -55,7 +57,7 @@ needs no change - it reads `pause`/`keepread` generically (:1599, :1611-1613).
 ### Step 2 - fatal-signal stack print (commit ed010710e)
 
 `saguaro_fatal_trace`, copied from QFN (engines/qfn/src/program/generate.cpp:2833-2843) into
-`src/ling/ling_main.cu:43-61` and registered at main's start (:1600) on Linux for
+`src/ling/ling_main.cu:43-62` and registered at main's start (:1594-1597) on Linux for
 SIGSEGV/BUS/ABRT/FPE/ILL: the frame list goes to stderr (the engine log) via
 `backtrace_symbols_fd`, then `SIG_DFL` + `raise` so the exit code and the server's death handling
 are unchanged. QFN's caveats (not formally async-signal-safe, no sigaltstack, a 3-frame trace
@@ -66,20 +68,22 @@ signal handler" (its Ling row) is now half of it closed for real crashes.
 
 ### Step 3 - conversations kept by default (commit daae526cc)
 
-* `ling::sys::default_restore_dir` (`src/ling/ling_restore.hpp:689-697`): the folder a serve run
+* `ling::sys::default_restore_dir` (`src/ling/ling_restore.hpp:691-699`): the folder a serve run
   keeps its `.lingrp` points in when nothing named another - `<gguf folder>/saguaro-ling/restore-points`.
-* `src/ling/ling_main.cu`: main remembers whether `--restore-dir` was named (:1712,
-  `restore_dir_named`), and a serve run that did not name one defaults it (:1752-1755); an
+* `src/ling/ling_main.cu`: main remembers whether `--restore-dir` was named (:1708,
+  `restore_dir_named`), and a serve run that did not name one defaults it (:1745-1751); an
   explicit `--restore-dir ""` stays memory-only, the old state. `Options::restore_dir`'s comment
   (ling_model.hpp:107-108) and the serve_loop section comment follow. Writes are already safe:
-  `save_restore_file` creates the folder (ling_restore.hpp:342) and skips a directory it cannot
-  write with the log line the serve loop already prints (:1010-1013, :1040-1043).
+  `save_restore_file` creates the folder (ling_restore.hpp:343) and skips a directory it cannot
+  write with the log line the serve loop already prints (:1002, :1032-1037).
 * `saguaro.py` `write_config_ling`: every Ling config now names `--restore-dir
-  <model folder>/saguaro-ling/restore-points` (:10158) - beside the tokenizer and calibration file
+  <model folder>/saguaro-ling/restore-points` (:10161) - beside the tokenizer and calibration file
   the setup writes there - so a new or re-run setup keeps conversations across engine restarts by
-  default (QFN's `--session-dir`, saguaro.py:8485, is the precedent). A hand-set folder from the
+  default (QFN's `--session-dir`, saguaro.py:8488, is the precedent). A hand-set folder from the
   config before wins through the existing `LING_KEPT_FLAGS` + `keep_args` replacement
-  (:10087-10089, :4353-4366) - which is what `test_a_setup_again_keeps_the_users_choices` checks
+  (:10090-10092, :4353-4371 - since the review round `keep_args` keeps the LAST occurrence of a
+  named flag, so an appended user entry wins over the setup-written default) - which is what
+  `test_a_setup_again_keeps_the_users_choices` checks
   and still passes its `--restore-dir /r` line unchanged. The cap is the engine's own
   `--restore-dir-max-mb` (2 GiB default, oldest `.lingrp` first); the disk points stay
   model-keyed and validated (the fingerprint/ctx/KV checks in ling_restore.hpp).
@@ -155,12 +159,45 @@ Build dir `scratch/l2-cfg` - `cmake -S . -B scratch/l2-cfg -G Ninja -DCMAKE_BUIL
 6. Multi-GPU (2 cards): the pause's read-keep deliberately stands at the last snapshot boundary,
    not at the block the pipeline aborter left - worth one T4-pair run of case 2 to confirm the
    two-GPU cut and continue matches the single-GPU answer.
+7. CPU, with the card pass: `python -m unittest tools.test_setup_ling` - the review round's
+   `keep_args` fix targets exactly this module (finding 1); 33 OK (1 skip) is the expected count.
+
+## Review round 1 (REVIEW-RESULT 79c236a23..eff85f49e -> fixes)
+
+* Finding 1 (HIGH) - `keep_args` kept the FIRST occurrence of a kept flag, so with the setup now
+  writing `--restore-dir` into every config, a user's appended pair was dropped and
+  `test_a_setup_again_keeps_the_users_choices` failed. The engine's argument loop lets the last
+  named flag win, so `keep_args` now keeps the LAST occurrence (saguaro.py:4353-4371); the module's
+  assertions hold again (replayed in `scratch/fix-keep-args-check.py`).
+* Finding 2 (MEDIUM) - the default folder makes every `push_snap` carry the per-token MLA rows, so
+  up to 24 slot-capped snapshots could stand at many times the KDA-only bytes the RAM headroom was
+  measured with. The serve loop now budgets the cache in bytes too (  `ling::sys::restore_snapshot_ram_bytes`,
+  `ling_main.cu:968-980` + `:1038-1059`): the oldest give way first when a push would pass the
+  budget, and one deeper than the whole budget is not held in memory (disk only, said once).
+  Ready words unchanged - `keepread` still says what a cut read really keeps.
+* Finding 3 (LOW) - the cut-read prefix scan picked the OLDEST of an equal-depth tie; the rule moved
+  into `ling_restore.hpp` (`pics_match_prefix` :715, `deepest_prefix_snap` :727) as the reuse loop
+  had it (newest wins) and both serve_loop sites call it.
+* Finding 5 (LOW) - CPU unit tests for the two pure paths: `tests/ling_unit_test.cpp` gains
+  `test_default_restore_dir` and `test_prefix_snap_rule_and_ram_bytes` (the tie case fails against
+  the pre-fix header - not tautological); 15 PASS, was 13. Findings 4 (the documented, unread
+  `pause_keep`) and 6 (fatal-handler precedent) left as the review accepted them; nit 7 is this
+  file's refreshed line references.
+
+| what re-ran (CPU, one module at a time) | result | log |
+| --- | --- | --- |
+| `ninja saguaro-ling` + `ling_unit_test` (sm_75 build) | rc=0 each | `scratch/fix3-engine-build.log`, `scratch/fix2-engine-build.log`, `scratch/fix5-unit-build.log` |
+| `ling_unit_test` | 15 PASS, `ALL ling_unit_test PASSED`, rc=0 | `scratch/fix-unit-test.log` |
+| `ling_mv_heads_test` / `ling_gu_clamp_test` | PASSED / 480 cases 0 differ, rc=0 | `scratch/fix-mv-heads-test.log`, `scratch/fix-gu-clamp-test.log` |
+| `python -m unittest serve.test_server` | Ran 197, OK, rc=0 | `scratch/fix-test-server.log` |
+| `tools/check_hip_compat.py` over the changed sources | rc=0 | `scratch/fix-hip-compat.log` |
 
 ## Open questions
 
 1. `tools.test_setup_ling` was not run here (the plan names only the unit tests and
-   `serve.test_server`); `test_the_config` changed with the mandated default - the manager's CPU
-   run should see 33 OK (1 skip) again with the two touched assertions.
+   `serve.test_server`); `test_the_config` changed with the mandated default, and round 1's default
+   broke `keep_args` (finding 1 above, fixed) - the manager's CPU run should see 33 OK (1 skip)
+   again with the two touched assertions.
 2. The read-keep is deliberately coarse: the exact abort position is known only to the PP line
    (`done_abs`) and is not a state the model can be trusted in after a multi-GPU pipeline abort,
    so the keep point is the deepest snapshot (16K/marks granularity, like DS4's keep points). If a
