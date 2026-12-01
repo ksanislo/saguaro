@@ -137,6 +137,11 @@ LOG_RULES = [
     (re.compile(r'(["\'])(' + LOG_NAME + r')( ' + _P + r')(?=: )'), r"\1" + LOG_NEW + r"\3"),                  # "strata part: x"
     (re.compile(r'(["\'])(' + LOG_NAME + r')( ' + _P + r')(?= \()'), r"\1" + LOG_NEW + r"\3"),                 # "strata part (x"
     (re.compile(r'(["\'])(' + LOG_NAME + r')-([a-z0-9]+)(?=(?:: | [A-Za-z(]))'), r"\1" + LOG_NEW + r" \3"),    # "maya-ds4: x"
+    # ... the same with the line's level in front of the name, which is how the ik2 engine prints its notes
+    # ("NOTE maya-ik2: the VRAM left beside the model holds ..." v1.1.86): the quote alone is not in front of it there,
+    # so the rule above walks past the line and the gate says nothing about the name the user reads.
+    (re.compile(r'(["\'])((?:NOTE|WARN|WARNING|ERROR|FATAL|END|INFO|DBG|TRACE) )(' + LOG_NAME + r')-([a-z0-9]+)'
+                r'(?=(?:: | [A-Za-z(]))'), r"\1\2" + LOG_NEW + r" \4"),                                        # "NOTE maya-ik2: x"
     (re.compile(r'(["\'])(ds4)(?=[: ])'), r"\1" + LOG_NEW + r" ds4"),                                   # "ds4: x", "ds4 x"
     (re.compile(r'(["\'])(' + LOG_NAME + r') (batch GPU stages|decode GPU stages|KV prefetch|DMA|DBG|Q2_0)'),
      r"\1" + LOG_NEW + r" \3"),                                                                           # "strata GPU/DBG ... :"

@@ -10227,10 +10227,10 @@ void pin_ram_check(size_t need, const char* what, const char* more) {
     if (tot > 0 && (long long) need + (1LL << 30) > tot && !(getenv("SAGUARO_IK2_UNSUPPORTED") && std::atoi(getenv("SAGUARO_IK2_UNSUPPORTED")))) {
         std::snprintf(m, sizeof m, "%s and this PC has %.1f GiB in all: a smaller context (--max-context), %s or more "
                       "RAM (SAGUARO_IK2_UNSUPPORTED=1 tries anyway)", w, tot / 1073741824.0, more);
-        std::printf("NOTE maya-ik2: %s\n", m), std::fflush(stdout);
+        std::printf("NOTE saguaro ik2: %s\n", m), std::fflush(stdout);
         die(m);
     }
-    std::printf("NOTE maya-ik2: %s, %.1f GiB is free now - other programs' memory may have to make room (the load may "
+    std::printf("NOTE saguaro ik2: %s, %.1f GiB is free now - other programs' memory may have to make room (the load may "
                 "run out of memory)\n", w, av / 1073741824.0);
     std::fflush(stdout);
 }
@@ -12493,7 +12493,7 @@ int main(int argc, char** argv) {
             if (g_drem.dev >= 0)
                 std::printf("drafter: on GPU %d (SAGUARO_IK2_DRAFT_GPU): its VRAM is that GPU's, GPU 0's expert tier keeps the room\n", g_drem.dev);
         } else {
-            std::printf("NOTE maya-ik2: the drafter left out: beside it the cache would not hold every expert (%.2f "
+            std::printf("NOTE saguaro ik2: the drafter left out: beside it the cache would not hold every expert (%.2f "
                         "GiB short%s) - a smaller --max-context leaves it room\n", short_b / 1073741824.0,
                         kv_want == "f16" ? " with FP16 context rows" : "");
             draft_path.clear();
@@ -12911,7 +12911,7 @@ int main(int argc, char** argv) {
                 }
                 g_off_draft = false;
                 off_cache = true;
-                std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for the "
+                std::printf("NOTE saguaro ik2: the system would not lock all the experts the VRAM tier does not hold for the "
                             "GPU: %.1f of their %.1f GiB pinned, the rest in plain RAM - the cache path copies them in "
                             "(slower than the offload path; more free RAM pins more)\n", kept / 1073741824.0,
                             (pinned.load() + left_b.load()) / 1073741824.0);
@@ -13817,7 +13817,7 @@ int main(int argc, char** argv) {
             const size_t per = slot_bytes(M);
             const int fit = 1 + (int) std::min<size_t>(kParMax - 1, fr > kParKeep ? (fr - kParKeep) / per : 0);
             if (fit < g_par) {
-                std::printf("NOTE maya-ik2: --parallel %d: the VRAM left beside the model holds %d conversations at once "
+                std::printf("NOTE saguaro ik2: --parallel %d: the VRAM left beside the model holds %d conversations at once "
                             "(%.2f GiB free, %.2f GiB a conversation)%s\n", g_par, fit, fr / 1073741824.0,
                             per / 1073741824.0, fit > 1 ? "" : " - one at a time");
                 g_par = fit;
