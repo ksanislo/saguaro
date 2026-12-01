@@ -24,6 +24,7 @@
 // seams.  Settings (SAGUARO_IK2_*): docs/SETTINGS.md.
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
+#include "ik2_draft_key.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -41,6 +42,16 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+// the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
+#if __has_include("maya_build_id.h")
+#include "maya_build_id.h"
+#endif
+#ifndef MAYA_BUILD_ID
+#define MAYA_BUILD_ID "unknown"
+#endif
+#ifndef MAYA_RELEASE
+#define MAYA_RELEASE "?"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -4589,7 +4600,7 @@ void pfx_init(Model& M, ExpertCache& EC) {
 // a layer of a pass: which GPU runs which expert (g_pfx_own); false - GPU 0 all of them
 bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const ExpertCache& EC, const Work& W) {
     Pfx& X = g_pfx;
-    if (!X.on || !g_pfx_pass || T < 64 || T > X.cap || g_held.empty()) return false;
+    if (!X.on || !g_pfx_pass || T <= kTwoWin || T > X.cap || g_held.empty()) return false;
     const Config& c = M.c;
     const int E = c.E, N = g_n_peer;
     const double rowb = (double) c.C * 4, sb = (double) M.L[l].slot_bytes;
@@ -7299,6 +7310,15 @@ struct SlotVisit {
 std::vector<std::vector<SlotVisit>> g_slots;   // [slot][visit]; slot 0: the visits' own buffers
 int g_par = 1;                                 // --parallel
 size_t g_dense_bytes = 0, g_exp_bytes = 0;     // (the VRAM line's weights and STAT's experts, as the plan counted them)
+// the VRAM line's parts a device (d < n_gpu), as the load measured them: its free memory before and after each step
+struct VramParts { size_t weights = 0, act = 0, prompt = 0, window = 0; bool measured = false; };
+VramParts g_vparts[16];
+size_t free_on(int d) {
+    DevScope on(d);
+    size_t f = 0, t = 0;
+    CU(mem_info(&f, &t));
+    return f;
+}
 
 // --serve's watchdog (#29, #539 as maya-ds4's): a request has hung when its heartbeat - a prompt pass, a token, a step -
 // has not moved for SAGUARO_IK2_WATCHDOG_S seconds (600; 0: off) while it runs; the engine then ends (exit 3) with a line
@@ -8774,6 +8794,14 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     };
 
     int nb_pre = 0, n_bank = 0;   // (a looped core: the blocks before it, the states of the pass before's bank)
+    // (the split: a prompt's pass here - more tokens than a verify window - gives its layers' experts to every GPU as
+    //  forward_prefill_sup's do (pfx_plan): a short prompt no longer streams the other GPUs' experts and the ones in
+    //  host memory through GPU 0's link alone - ~1.7 s of a 21-token prompt on 3 x V100; the same bits, pfx_take)
+    struct PfxPass {
+        bool was;
+        explicit PfxPass(bool on) : was(g_pfx_pass) { g_pfx_pass = on || was; }
+        ~PfxPass() { g_pfx_pass = was; }
+    } pfx_pass(T > kTwoWin && !(getenv("SAGUARO_IK2_PFX_SHORT") && !std::atoi(getenv("SAGUARO_IK2_PFX_SHORT"))));
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;   // (the layer: its weights, its experts in the cache; the state is the visit's)
         Layer& Ly = bind_visit(M, vis);
@@ -9732,8 +9760,9 @@ void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, in
 
 // --drafting auto: which of no drafting, the prompt lookup, the drafter, and both decodes fastest on this PC -
 // measured once at the first start (before READY, on SAGUARO_IK2_DRAFT_IDS's requests: the server's chat, code and tool call
-// in the model's own template) and remembered in SAGUARO_IK2_DRAFT_FILE (the server's data folder) a line a key: the GPU, its
-// driver, the model and the drafter files, the context and the cache; SAGUARO_IK2_DRAFT_MEASURE=1 measures again.  A line:
+// in the model's own template) and remembered in SAGUARO_IK2_DRAFT_FILE (the server's data folder) a line a key: the engine
+// build (ik2_draft_key.hpp: another build's choice is not read - measured once by this one), the GPU, its driver, the
+// model and the drafter files, the context and the cache; SAGUARO_IK2_DRAFT_MEASURE=1 measures again.  A line:
 // "<key>\t<none> <lookup> <drafter> <both> tok/s <date>" (-1: not measured here).
 const char* kDraftNames[4] = {"no drafting", "the prompt lookup", "the drafter", "the drafter and the prompt lookup"};
 std::string draft_key(const std::string& model, const std::string& draft_path, int ctx) {
@@ -9748,7 +9777,7 @@ std::string draft_key(const std::string& model, const std::string& draft_path, i
     };
     const std::string base = model.substr(model.find_last_of("/\\") + 1);
     char buf[640];
-    std::snprintf(buf, sizeof buf, "ik2 drafting v1|%s %.0f GB sm_%d%d|driver %d|%s %lld|drafter %lld|ctx %d %s",
+    std::snprintf(buf, sizeof buf, "%s %.0f GB sm_%d%d|driver %d|%s %lld|drafter %lld|ctx %d %s",
                   p.name, p.totalGlobalMem / 1e9, p.major, p.minor, drv, base.c_str(), fsize(model),
                   draft_path.empty() ? -1LL : fsize(draft_path), ctx, g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"));
     std::string key = buf;
@@ -9759,7 +9788,7 @@ std::string draft_key(const std::string& model, const std::string& draft_path, i
         std::snprintf(buf, sizeof buf, "|gpu%d %s %.0f GB sm_%d%d", d, p1.name, p1.totalGlobalMem / 1e9, p1.major, p1.minor);
         key += buf;
     }
-    return key;
+    return ik2::dkey::make(MAYA_RELEASE, MAYA_BUILD_ID, key);
 }
 // the remembered choice (0 .. 3, kDraftNames), or -1; tps: its four figures
 int draft_remembered(const std::string& key, double* tps, std::string& date) {
@@ -9771,7 +9800,7 @@ int draft_remembered(const std::string& key, double* tps, std::string& date) {
     int c = -1;
     while (std::getline(in, line)) {
         const size_t tab = line.find('\t');
-        if (tab == std::string::npos || line.compare(0, tab, key) != 0) continue;
+        if (tab == std::string::npos || !ik2::dkey::own(line, key)) continue;
         char d[64] = "";
         int ch = -1;
         if (std::sscanf(line.c_str() + tab + 1, "%lf %lf %lf %lf %d %63s", &tps[0], &tps[1], &tps[2], &tps[3], &ch,
@@ -9788,7 +9817,7 @@ void draft_remember(const std::string& key, const double* tps, int c) {
         std::ifstream in(f);
         std::string line;
         while (std::getline(in, line))
-            if (line.compare(0, key.size() + 1, key + "\t") != 0) keep.push_back(line);
+            if (!ik2::dkey::own(line, key)) keep.push_back(line);   // (the other builds' lines stay)
     }
     char day[32];
     const std::time_t tt = std::time(nullptr);
@@ -10268,6 +10297,8 @@ bool pin_from_file(Model& M, int key, size_t* pinned) {
         }
     }
     Ly.nopin[(size_t) e] = 0;
+    if (Ly.pin_edge.empty()) Ly.pin_edge.assign((size_t) c.E, 0);
+    Ly.pin_edge[(size_t) e] = 1;   // (its end pages may be its neighbours' pinned pieces: copy_in splits it there)
     if (pinned) *pinned = b > a ? b - a : 0;
     return true;
 #endif
@@ -11353,6 +11384,8 @@ int main(int argc, char** argv) {
     // the dense weights
     const double t_dense = now();
     load_mem("plan");   // (the review 11-28 measurement: every later line is what its step took)
+    size_t f_dense0[16] = {};
+    for (int d = 0; d < std::min(n_gpu, 16); ++d) f_dense0[d] = free_on(d);
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
     Model* const M0p = &M;
@@ -11797,10 +11830,28 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "saguaro ik2 kv: %zu buffers, unit %zu MiB, %zu units committed each\n",
                          g_kvvma.size() * 2, g_kv_chunk_b >> 20, (size_t) g_kvc.used);
     }
+    // (a device's K / V cache in VRAM, and in pinned RAM - KV streaming's visits, the swing's staging pair - in *ram)
+    auto kv_vram = [&](int d, size_t* ram) {
+        const size_t el = g_kv_fp8 ? 1 : 2;
+        size_t v = 0, h = 0;
+        for (const auto& Vi : M.V) {
+            if ((g_tpn > 1 ? Vi.mem : M.L[Vi.l].dev) != d) continue;
+            const size_t b = (size_t) Vi.kv_cap * KD * el * 2;
+            (Vi.kv_host ? h : v) += b;
+            if (g_swing_dk && (g_kv_fp8 ? (void*) Vi.kc8 : (void*) Vi.kc) == g_swing_dk) h += b;
+        }
+        if (d == 0 && g_ring_k[0]) v += (size_t) kKvRing * 2 * g_ring_rows * KD * el;
+        if (ram) *ram = h;
+        return v;
+    };
     size_t fr = 0, tot = 0;
     for (int d = 0; d < n_gpu; ++d) {
         use_dev(d);
         CU(mem_info(&fr, &tot));
+        if (d < 16) {   // (the VRAM line's weights: what this step took here, less its K / V cache)
+            const size_t took = f_dense0[d] > fr ? f_dense0[d] - fr : 0, kv = kv_vram(d, nullptr);
+            g_vparts[d].weights = took > kv ? took - kv : 0, g_vparts[d].measured = true;
+        }
         std::printf("dense weights in VRAM: %.1f s; GPU %d: %.1f GiB of %.1f free\n", now() - t_dense, d,
                     fr / 1073741824.0, tot / 1073741824.0);
         std::fflush(stdout);
@@ -12110,6 +12161,11 @@ int main(int argc, char** argv) {
                 any_q6 = any_q6 || q6(*m);
         if (any_q6) k::q6k_cols_reserve();
     }
+    {   // (the VRAM line's verify window: what the steps above took on GPU 0 beside the drafter's head copy)
+        const size_t head = g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0, f = free_on(0);
+        const size_t took = fr_plain0 > f ? fr_plain0 - f : 0;
+        g_vparts[0].window = took > head ? took - head : 0;
+    }
 
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -12280,6 +12336,12 @@ int main(int argc, char** argv) {
         W.lp_g = dalloc<float>(3 * Tm * (2 * (size_t) c.rank + 2));
         W.lp_a = dalloc<float>(3 * Tm * (size_t) c.rank);
         W.lp_f = dalloc<float>(2 * Tm * C);
+    }
+    if (d < 16) {   // (the VRAM line's work buffers: a prompt pass's - sup_bytes' - and one token's, the rest of them)
+        size_t f1 = 0, t1 = 0;
+        CU(mem_info(&f1, &t1));
+        const size_t w = fr > f1 ? fr - f1 : 0, sup = W.T_sup > 0 ? std::min(w, sup_bytes(T_buf)) : 0;
+        g_vparts[d].prompt = sup, g_vparts[d].act = w - sup;
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
@@ -13839,11 +13901,11 @@ int main(int argc, char** argv) {
             //  starts= and this server reads no think= - so the line ends as ours always did, which is what
             //  serve/test_new_engines_ui.py pins)
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s\n",
+                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s lane=%d\n",
                         g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"), g_kv_run,
                         g_two.on ? 1 + g_n_peer : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
-                        g_fast ? "resident" : g_off ? "offload" : "cache");
+                        g_fast ? "resident" : g_off ? "offload" : "cache", g_off && g_lane ? 1 : 0);
             // what fills each GPU (the Monitor's map): the dense weights, the experts' pool, the K / V cache
             // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes; more: each one's)
             for (int d = 0; d < (g_two.on ? 1 + g_n_peer : n_gpu); ++d) {
@@ -13855,13 +13917,23 @@ int main(int argc, char** argv) {
                 CU(mem_info(&fr, &tot));
                 char pci[32] = "-";
                 cudaDeviceGetPCIBusId(pci, sizeof pci, pd);
-                size_t kv_d = d == 0 ? slot_extra : 0;
-                if (!peer)
-                    for (const auto& Vi : M.V)
-                        if ((g_tpn > 1 ? Vi.mem : M.L[Vi.l].dev) == d) kv_d += (size_t) Vi.kv_cap * KD * kv_elem_b * 2;
-                std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu pool=%zu\n", d, pci, tot, fr,
-                            n_gpu == 1 && d == 0 ? g_dense_bytes : (size_t) 0, kv_d,
-                            peer ? g_peer[d - 1].bytes : g_dev[d].EC.total_bytes());
+                size_t kv_d = d == 0 ? slot_extra : 0, kv_ram = 0;
+                if (!peer) kv_d += kv_vram(d, &kv_ram);
+                // (GPU 0's: the drafter - its head's FP16 copy, its own weights and context rows, the taps it reads -
+                //  and the verify window's records and staging; the offload path's staging with one token's buffers)
+                const VramParts V = !peer && d < 16 ? g_vparts[d] : VramParts{};
+                size_t dr_b = 0, act_b = V.act, win_b = V.window;
+                if (!peer && d == 0) {
+                    dr_b = (g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0) +
+                           (drafter && g_drem.dev < 0 ? ik2::draft::bytes(drafter) : 0) +
+                           (g_taps ? (size_t) (g_final_tap + 1) * g_taps_ld * c.C * 4 : 0);
+                    for (const auto& st : g_offs.stage) act_b += (size_t) st.n * (st.sb + 8) + 4;
+                    for (const auto& st : g_offs.wstage) win_b += (size_t) st.n * (st.sb + 8) + 4;
+                }
+                std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=%zu pool=%zu act=%zu "
+                            "prompt=%zu drafter=%zu window=%zu\n", d, pci, tot, fr,
+                            V.measured ? V.weights : n_gpu == 1 && d == 0 ? g_dense_bytes : (size_t) 0, kv_d, kv_ram,
+                            peer ? g_peer[d - 1].bytes : g_dev[d].EC.total_bytes(), act_b, V.prompt, dr_b, win_b);
             }
             // (P125u a4: the elastic K / V's chunk map beside the VRAM one - the ceiling's range split into the
             //  committed prefix and the free rest.  A conversation ending gives its grown chunks back (each
@@ -13962,6 +14034,27 @@ int main(int argc, char** argv) {
         // STAT's expert tiers and K / V figures (the Monitor's "Where the experts live", Throughput and Context): the
         // experts in VRAM and in RAM (count, GB), the share of the picks VRAM held and those a token fetched from RAM or
         // ran on the CPU lane since the last reading; the positions held, the cache's size
+        // GPU 0's offload counters with the split's own fetches folded in: GPU 0 counts every pick, and a pick another
+        // GPU took from RAM (SAGUARO_IK2_SPLIT_FETCH's peers, SAGUARO_IK2_PART's parts - kHeldElsewhere / kFetchHere in its table)
+        // as held - those picks (theirs less the ones found in their staging) move from held to fetched
+        auto off_now = [&]() -> k::OffCount {
+            k::OffCount oc{};
+            CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            auto fold = [&](const k::OffCount* d, int dev) {
+                if (!d) return;
+                k::OffCount a{};
+                CU(cudaSetDevice(dev));
+                CU(cudaMemcpy(&a, d, sizeof a, cudaMemcpyDeviceToHost));
+                const unsigned long long took = a.picks > a.stage ? a.picks - a.stage : 0;
+                oc.tier -= std::min(oc.tier, took);
+                oc.fetched += a.fetched, oc.bytes += a.bytes;
+            };
+            if (g_mpart.on) fold(g_mpart.g0.cnt, 0);
+            for (int q = 0; g_pfetch && q < g_n_peer; ++q) fold(g_peer[q].cnt, g_peer[q].dev);
+            CU(cudaSetDevice(g_cur));
+            return oc;
+        };
         k::OffCount oc_prev{};
         double ec_h_prev = ec_sum([](ExpertCache& e) { return e.hits; });
         double ec_m_prev = ec_sum([](ExpertCache& e) { return e.misses; });
@@ -13972,14 +14065,15 @@ int main(int argc, char** argv) {
                 for (int v : D.EC.loc) nv += v >= 0;
                 vb += (double) D.EC.total_bytes();
             }
+            for (int p = 0; g_two.on && p < g_n_peer; ++p) nv += g_peer[p].n_exp, vb += (double) g_peer[p].bytes;
             nv = std::min(nv, c.n_layer * c.E);
             double hit = 1, fetch = 0, cpu = 0;
             if (g_off) {
-                k::OffCount oc{};
-                CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
-                CU(cudaStreamSynchronize(g_s));
+                const k::OffCount oc = off_now();
                 const double p = (double) (oc.picks - oc_prev.picks);
-                if (p > 0) hit = (double) (oc.tier - oc_prev.tier + oc.stage - oc_prev.stage) / p;
+                if (p > 0)
+                    hit = std::min(1.0, std::max(0.0, ((double) oc.tier - (double) oc_prev.tier + (double) oc.stage -
+                                                       (double) oc_prev.stage) / p));
                 if (toks > 0) fetch = (double) (oc.fetched - oc_prev.fetched) / toks, cpu = (double) (oc.cpu - oc_prev.cpu) / toks;
                 oc_prev = oc;
             } else if (!g_fast) {
@@ -13998,9 +14092,7 @@ int main(int argc, char** argv) {
         // a request's expert picks found in VRAM and all of them, as counters (DONE's last two fields: the differences)
         auto pick_counts = [&](int decoded, unsigned long long& h, unsigned long long& n) {
             if (g_off) {
-                k::OffCount oc{};
-                CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
-                CU(cudaStreamSynchronize(g_s));
+                const k::OffCount oc = off_now();
                 h = oc.tier + oc.stage, n = oc.picks;
             } else if (g_fast) {
                 h = n = (unsigned long long) decoded * c.n_visit * c.K;
@@ -14629,7 +14721,7 @@ int main(int argc, char** argv) {
                 lk.append(ids.data(), ids.size());
             }
             int stat_n = 0;      // (the tokens and the time at the last STAT: its rate the interval's)
-            double stat_t = 0;
+            double stat_t = 0, stat_t0 = 0;   // (stat_t0: the first answer token's time)
             auto stat_line = [&](int made, double t_now) {
                 const double dt = t_now - stat_t;
                 const int dn = made - stat_n;
@@ -14642,8 +14734,12 @@ int main(int argc, char** argv) {
                                   req_draft_s * 1e3, req_verify_s * 1e3);
                     dr = b;
                 }
-                std::printf("STAT tok_s=%.1f ms_tok=%.2f active=1 %s%s\n", dt > 0 && dn > 0 ? dn / dt : 0.0,
-                            dn > 0 ? dt * 1e3 / dn : 0.0, tier_kv(dn, (long long) hist.size()).c_str(), dr.c_str());
+                // (a reading right after the last - the answer's stop token just after a window's STAT: one token in
+                //  microseconds - says nothing of the rate: the answer's own since its first token instead)
+                const bool brief = dt < 0.25 && made > 0 && t_now > stat_t0;
+                const double rt = brief ? made / (t_now - stat_t0) : dt > 0 && dn > 0 ? dn / dt : 0.0;
+                std::printf("STAT tok_s=%.1f ms_tok=%.2f active=1 %s%s\n", rt, rt > 0 ? 1e3 / rt : 0.0,
+                            tier_kv(dn, (long long) hist.size()).c_str(), dr.c_str());
                 stat_n = made, stat_t = t_now;
             };
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -14912,7 +15008,7 @@ int main(int argc, char** argv) {
             const char* reason = "length";
             int n_out = 0;
             int greedy_tok = temp <= 0 && !last.empty() ? pick(last.data()) : -1;
-            stat_t = t1;
+            stat_t = stat_t0 = t1;
             unsigned long long ph0 = 0, pn0 = 0;
             pick_counts(0, ph0, pn0);
             for (int i = 0; i < max_new; ++i) {
@@ -14921,7 +15017,9 @@ int main(int argc, char** argv) {
                     reason = "cancelled";
                     break;
                 }
-                if (serve_maya && !req_spec && n_out && n_out % 32 == 0) stat_line(n_out, now());
+                // (a STAT every 32 tokens - drafting or not: with drafting on, the plain steps between its windows
+                //  printed none, and an answer that drafted little left the Monitor's tiers a minute stale)
+                if (serve_maya && n_out - stat_n >= 32) stat_line(n_out, now());
                 const int tok = temp <= 0             ? greedy_tok
                                 : pending_sample >= 0 ? pending_sample
                                 : cand                ? pick_cand()
@@ -14970,7 +15068,7 @@ int main(int argc, char** argv) {
                         hist.push_back(next[j]);
                         lk.append(next[j]);
                     }
-                    if (serve_maya && req_rounds % 8 == 0) stat_line(n_out + (int) next.size() - 1, now());
+                    if (serve_maya && n_out + (int) next.size() - 1 - stat_n >= 32) stat_line(n_out + (int) next.size() - 1, now());
                     std::fflush(stdout);
                     n_out += (int) next.size() - 1;
                     i += (int) next.size() - 1;

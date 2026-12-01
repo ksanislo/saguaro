@@ -1113,6 +1113,11 @@ int main() {
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
                           Threads::Threads maya_spec strata_fmt)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+    # (--drafting auto's remembered choice is this build's: maya-ds4's maya_build_id.h, written at every build)
+    if(TARGET maya_build_id)
+      add_dependencies(saguaro-ik2 maya_build_id)
+      target_include_directories(saguaro-ik2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    endif()
     if(_ik2_hip)   # (the growable K / V of the elastic start (P125o a2, src/ik2/ik2_vmm.hpp): hipMemAddressReserve /
                    #  hipMemCreate / hipMemMap when this ROCm ships them; where a piece is missing the engine keeps
                    #  today's plain commit for the start step and says so once at the load)

@@ -3,6 +3,8 @@
 Everything on this page is optional: the engine sizes itself for the PC it runs on. Back to the
 [README](../README.md).
 
+On Linux ROCm, see [device allowlisting](ROCM-DEVICE-ALLOWLIST.md) for running Saguaro on selected physical GPUs.
+
 The settings below are environment variables named `SAGUARO_*`: set them before a start, or keep them in the config
 with `./saguaro.sh --setup --env SAGUARO_NAME=value`. Every setting has one name: the earlier `MAYA_*` and `STRATA_*`
 spellings no longer count (tools/saguaro/migrate_configs.py moves a config's `env` to the new names).

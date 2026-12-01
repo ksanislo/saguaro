@@ -1672,7 +1672,9 @@ class StrataEngine:
                 head.append(line)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
+                    k, eq, v = kv.partition("=")
+                    if not eq or not k:      # (a sentence after INFO - saguaro-ik2's "INFO hand-offs between GPUs: ..."
+                        continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
@@ -6750,6 +6752,10 @@ class Service:
                                                  getattr(self, "engine_kind", None) in ("qfn", "glm",
                                                                                          "minimax", "hy4"))
                                                 and self.think_end_id is not None),
+                                quoted_think_end=getattr(self.template, "glm_effort", False),   # (#1407: a GLM quoting
+                                                 # `</think>` in its reasoning keeps it - read only where the thinking
+                                                 # ends as text, which here is a tokenizer with no end-of-thinking
+                                                 # token (glm_dsa is not a Saguaro template))
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 strict_tools=responses, single_tool=single_tool, inkling_note=note)
