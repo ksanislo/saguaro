@@ -1,132 +1,128 @@
-# U84b FIX-REPORT - round 2 (review of the Ling-3.2-air wiring, bccf5698f..ae5f3124b)
+# L0 FIX-REPORT - round 1 (the Ling-3.2-air engine port, `8ef6252c1..970e971f7`)
 
-Finding -> what was done, which commit, how it was checked. `REVIEW-RESULT.md` round 2's verdict was FIX-FIRST.
-The records this one replaces stay where they are: round 1's coder record is `FIX-REPORT-u84b.md` (untracked until
-this round committed it, with its item 4 and its test counts corrected), and the U84a manager report - with the
-manager's "Round 1 review" section appended to it in `d1a0c9cd4`, whose item 4 named the three gaps and whose last
-line counted `tools.test_maya_quants` at 32 - is `d1a0c9cd4:FIX-REPORT.md` (rounds before it: `30fe793b0`,
-`ab7203c8b`); both are superseded here and in `REPORT-u84b-ling.md` step 3, which carry the corrected list and
-counts. Every step below was committed on its own; the test modules were run one at a time and the builds only through
-CMake; nothing outside this worktree was touched (scratch logs: `scratch/r2-objcheck.log`,
-`scratch/r2-ling-target.log`, `scratch/r2-ling-target2.log`, `scratch/r2-recfg.log`, `scratch/r2-catalog.py`,
-`scratch/r2-gguf-probe.py`).
+Finding -> what changed, which commit, how it was checked. `REVIEW-RESULT.md` round 1's verdict was
+FIX-FIRST on one finding with five nits. The record this one replaces is `970e971f7:FIX-REPORT.md`
+(the U84b round-2 report, superseded by `REPORT-u84b-ling.md` and by this branch's
+`REPORT-l0-ling-build.md`, whose new "Review round 1" section carries the same account as part of the
+L0 story); `FIX-REPORT-u84b.md` and `REVIEW-RESULT.md` are left exactly as they are - they are those
+rounds' records, as round 3's review asked.
 
-## 1. "The gate record and the port tracker are outside the repo" - fixed (`b433bd0e6`, `95732e893`, `11952d0c8`)
+Nothing here ran on a card: no CUDA or HIP test binary, no engine start, no model. Every build was
+through CMake in `scratch/l0-cfg` (CUDA sm_75, `MAYA_BUILD_TESTS=ON`) and its logs are under
+`scratch/` (`r5-*`); every test module was run one at a time, and the GPU ones were only built. The
+GPU runs this branch still owes are listed at the end.
 
-- `REPORT-u84b-ling.md` step 3 is written instead of "(see below)": the default build (338 targets, no ling among
-  them), `saguaro-hy4` compiling and linking at sm_75, `saguaro-ling` not building with its two real port items, the
-  HIP syntax check owed (no ROCm here, now doubly), `--setup --dry-run` not existing in `saguaro.py` (so
-  `tools/test_setup_ling` stands in, and the refusal in `check_pc` is the dry run users actually get), and the six
-  modules with the counts this HEAD prints.
-- `FIX-REPORT-u84b.md` - the file `CMakeLists.txt` sends its reader to - is committed, with its item 4 rewritten into
-  the list a port engineer can follow: (i) `ling_model.cu` wants `maya::ds4::gguf::iq::mv_heads` at :2127, :2142,
-  :4108, :4130 while the flat `src/ds4/ds4_iq.cuh` its `#include "ds4_iq.cuh"` resolves to declares `mv` alone
-  (this tree carries `mv_heads` only in the nested `src/hy4/ds4/ds4_iq.cuh:168`, where upstream's flat header has it
-  at `v1.1.84:src/ds4/ds4_iq.cuh:168`); (ii) `ling_parity.cpp` reads both copies of `ds4_gguf_cpu.hpp` in one TU
-  (its own include the flat `src/ds4` one, `ling_parity.hpp:5` -> `src/hy4/hy4_lane.hpp:15` the nested one) and the
-  two define `maya::ds4::gguf`'s `kMxCpuMaxN`, `IqCpu`, `MxTier`, `mx_act_bytes`, `mx_quant` twice, plus
-  `mx_rows_tier`'s default argument.
-- The two claims that were wrong are named as wrong, not quietly dropped: `ds4_iq::mma_run` is called nowhere in
-  `src/ling` (`grep -rn "mma_run\|dsmm_run" src/ling` empty), and `ds4_iq.cuh` is on this target's include path
-  (`src/ds4` in `target_include_directories`, `CMakeLists.txt:1155`, the same list `v1.1.84:CMakeLists.txt:1248`
-  gives). The third round-1 item (what `ling_parity.cpp` wants is the nested copy's `iq_cpu_q4x_*` lane, declared at
-  `src/hy4/ds4/ds4_gguf_cpu.hpp:86` and not called from `src/ling` at all) is restated as the header-collision item.
-- `scratch/ling-final.rc` is `RC=124`: recorded in both files, so the round-1 "final" pass is not read as a clean run.
-- `CMakeLists.txt`'s EXCLUDE_FROM_ALL note now states what the tree shows (and the count: fourteen objects, twelve
-  compile, two fail - the `9254cdda0` message's "13" was my miscount). Re-configured over the edited file: rc=0, and
-  `ninja -n` still plans no `saguaro-ling` target.
+## 1. The blocker - "`mv_heads` advances each head's `y` in bytes; the stride is float elements" - fixed (`fa69b2d32`)
 
-## 2. "`glm_env.hpp:16` includes `maya/platform/env_alias.hpp`, which this tree does not have" - fixed (`9254cdda0`)
+The review is right and there is nothing to argue: the heads kernel moves the member
+(`v1.1.84:src/ds4/ds4_iq.cu:1554`, whose copy in this tree is `src/hy4/ds4/ds4_iq.cu:1360`), hy4's own
+hand-built jobs do it (`src/hy4/hy4_model.cu:5556`, two lines under the `mv_heads` call at `:5543`
+that `hy4_experts_test` keeps bit-equal to it), and all four Ling call sites pass output-float counts
+(`src/ling/ling_model.cu:2126-2127`, `:2140-2142`, `:4107-4108`, `:4129-4130`). Byte arithmetic on
+`b.y` put head `h` at `h * y_stride / 4` floats, inside the buffer and on top of the heads before it.
 
-`include/maya/platform/env_alias.hpp` is taken from the renamed intake (`ed251f755`, v1.1.84 + the Saguaro rename
-layer), byte-identical to it - the same provenance its six siblings have, so the next intake merges here without a
-conflict and nothing is hand-renamed in the tree (`docs/UPSTREAM.md` section 2: a missed name is a tool bug, never a
-hand edit). The intake's header comment reads oddly where the rename tool rewrote the prefix words in prose
-("Maya's settings are SAGUARO_X; the older SAGUARO_X still works as a fallback") while its code still aliases
-`STRATA_*` to `MAYA_*`, which nothing here reads: left exactly as the tool wrote it and flagged here rather than
-fixed by hand - the tool's rule table (`tools/saguaro/rename_rules.py`) is where that belongs, and the alias itself
-is inert for Saguaro.
-Checked with the target's own flags: `glmd_dec.cu.o` and `glmd_batch.cu.o` compile (RC=0), and `ninja saguaro-ling`
-now gets through 12 of its 14 objects - the fatal include is gone and what is left is the port. Nothing else in the
-tree includes the header (only `src/kernels/cuda/glmd_dec.cu` / `glmd_batch.cu`, which build only into
-`saguaro-ling`), so no other engine's environment handling moves.
+- **What changed.** The offsets come from a new header, `src/ling/ling_mv_heads.hpp`:
+  `mv_head_ptrs(w, xq, xd, y, h, w_stride, xq_stride, xd_stride, y_stride)` advances `w` and `xq` in
+  bytes and `xd` and `y` in float elements, typed per member (`const uint8_t*`, `const int8_t*`,
+  `const float*`, `float*`) so the units are the members' own, and `src/ling/ling_ds4_compat.cu`
+  copies the four into the job member by member. The header says where the units come from (the
+  kernel's per-member arithmetic, the callers' values) rather than asserting them.
+- **The comments that hid it** are corrected: the `.cu`'s "the strides in bytes", `src/ling/ds4_iq.cuh`'s
+  `mv_heads` doc (which now names the units per member and points at the header), and
+  `REPORT-l0-ling-build.md`'s "the same kernels, the same bits", which is annotated as the intent the
+  landed adapter did not keep until this round rather than quietly rewritten.
+- **The test it should have landed with**, two halves:
+  - `tests/ling_mv_heads_test.cpp` (new target `ling_mv_heads_test`, no card): the offsets for the
+    engine's four call shapes plus two where the caller leaves slack - each member's byte distance per
+    head (so a byte step on `y` fails the `float`-step check), head `h + 1`'s `y` exactly `y_stride`
+    floats past head `h`'s, head `h` starting on the float after head `h - 1`'s last row where
+    `y_stride == n`, and a marking pass over the kernel's write set (`y[c * ycs + row]`) that fails if
+    two heads write a float, if a head writes outside the buffer the call sizes, or if output floats
+    are never written. **`ALL ling_mv_heads_test PASSED`**, rc=0, directly and through
+    `ctest -R ^ling_mv_heads_test$`. Proof it is a check and not a tautology: with the byte form pasted
+    back into the header (`scratch/r5/badinc/`) the same binary reports **30,193 failures** and rc=1.
+  - `tests/ling_mv_heads_parity_test.cu` (new target `ling_mv_heads_parity_test`, needs a card):
+    `mv_heads` against the same H jobs built by hand the callers' way, 36 cases - Q8_0 / Q4_K / IQ4_XS,
+    H 1, 2, 8, 9, 17, 65 (across `mv()`'s `kMaxJobs` and past the 64 jobs a call takes at most), ncol 1
+    and 4, 0 and 3 floats of slack - compared bit for bit over a buffer poisoned with a NaN no GEMV can
+    produce, so a wrong stride shows as heads piled on head 0 *and* a tail left poisoned, with the
+    first differing float named by activation and head. **Built here (rc=0, linked); not run** - it is
+    a card run (below).
 
-## 3. "The branch offers a setup that cannot complete anywhere today" - fixed (`eea53eb7b`)
+## 2. Nit 2 - "no test exercises `mv_heads` at all" - fixed with the same two targets (`fa69b2d32`)
 
-The sizes stay pinned and the wiring stays; the promise is taken back, through the mechanism the review named:
+Grep-clean before; now `mv_heads` is the subject of `ling_mv_heads_test` (host arithmetic, every CI
+box) and of `ling_mv_heads_parity_test` (the device side, a card).
 
-- `saguaro.py`: `LING_PORT_PENDING` (one plain line beside `NO_ENGINE`) is what `family_unavailable("ling", ...)`
-  returns for CUDA and HIP (Metal keeps its `NO_ENGINE` line, checked first) - so the picker row is marked
-  "not on this PC's GPU yet" with the reason, picking it stops the setup with `NOT_HERE` before anything is built or
-  downloaded, and an earlier Ling config no longer becomes the default; `check_pc` says the same for
-  `--setup --model ling*` in step 1, beside the `hy4` / `ik2` arms, so the command line cannot reach the failing
-  build either; `--model`'s help says its engine does not build with this version yet.
-- `serve/model_pull.py`: the Models-page catalog lists no ling sizes while the port is owed, so neither the page nor
-  `/api/pull` offers a download whose setup would refuse it. `ling_published` keeps its table meaning.
-- `README.md`'s table row, `docs/MODELS.md` (TOC line plus a note above the section) and `docs/AMD_SAGUARO.md` (the
-  what-runs-on-AMD table, whose own header asks it to track `NO_ENGINE`, and a note under its section) say it plainly.
-- `tools/test_setup_ling.py`: the picker test asserts the mark and the reason and the demoted default, and a new test
-  asserts a pick of the row fails with `LING_PORT_PENDING` / `NOT_HERE`. 33 OK (1 Windows-only skip).
-- Feature-off check: `family_unavailable` gains a `family == "ling"` arm after the `NO_ENGINE` lookup, `check_pc` a
-  `family == "ling"` arm, `catalog()` one `fam == "ling"` line - every other family's path is the same code as before.
+## 3. Nit 3 - "`kHeadBatch` duplicates `kMaxJobs`; `mv()` batches internally anyway" - fixed (`b57e75b84`)
 
-## 4. "The 2c Models-page/server changes have no test at all" - fixed (`73fe7b188`, with nit 1's `7a348bf9c`)
+`kHeadBatch = 8` was a private copy of `src/ds4`'s `kMaxJobs` with nothing tying the two. Removing the
+outer loop entirely is not safe - `mv()` refuses more than 64 jobs a call (`src/ds4/ds4_iq.cu:2572-2573`,
+`bool done[64]`), so a 128-head k_b would return false - so the loop now chunks at that ceiling
+(`kMvChunk = 64`), exactly as the hand-built reference does (`src/hy4/hy4_model.cu:5560`), and lets
+`mv()` split by type into `kMaxJobs` a launch inside each call. One call for a 32-head k_b instead of
+four; nothing left here to drift out of step with `src/ds4`. Rebuilt `saguaro-ling` and
+`ling_mv_heads_parity_test` rc=0, `ling_mv_heads_test` still `ALL PASSED`.
 
-`tools/test_ling_fit.py`'s set-aside line is gone and its `serve/models.py` parity class is here. Upstream's
-(`v1.1.84:tools/test_ling_fit.py:96`) rides along in shape - the shown settings, the one-at-a-time refusal, a `--kv`
-rewrite - and the rest covers what this tree's 2c actually wrote: the config `write_config_ling` writes read back
-(context `--max-context` and `--ctx`, `--kv fp16` -> f16, `--drafting auto` shown as on, pictures from `--mmproj`,
-parallel 1); `choices` are the engine's own (draft on/none, kv f16/q8, images only with the mmproj); `apply` writes
-only flags `saguaro-ling` parses (`--kv`, `--drafting`, `--vision`, `--gpus 0,1`, `--prefill-chunk`, `--cpu-threads`,
-asserted against the engine's flag set), leaves a config alone when nothing changed, and refuses a KV it has not
-got, `dspark` as its drafter and a key that is not a ling setting; `ONE_AT_A_TIME` refuses `parallel: 2` and takes
-`parallel: 1` without a flag; and `describe` gives the card family `ling`, `ok` with its files, `LING_CONTEXTS` and a
-Context range of the `ling` engine kind with the GGUF's trained 262,144 top. 12 OK.
-Checked that it bites: passing the `--gguf` file where the folder is asked for and writing `--kv` under an unknown
-flag both fail here (4 failures), with `serve/models.py` unchanged afterwards.
-What is *not* covered: `serve/server.py`'s ling hunks. They are the same three lines of plumbing the review listed
-(`REPORT_LINES`, `NO_LIVE_TURBO`, `--ctx`/`--layer-split` at the two start sites, `INFO spec=`), and this branch's
-serve tests exercise no ling path in the server; the Models-page half - the part U84a deferred a test for - is the
-one that now has one. Adding server-level ling starts would mean new fixtures rather than restoring a deferred test,
-which is a different piece of work.
+## 4. Nit 1 - the report's reason for "a CPU-only `all` holds no ling target" - fixed in the report (`d4d0cbced`)
 
-## 5. Nit 1 (`trained_context_of` passed the file to a directory glob) - fixed (`7a348bf9c`)
+Checked rather than restated: `cmake -S . -B scratch/l0-cfg-default -DMAYA_BUILD_TESTS=ON` rc=0, then
+`cmake --build scratch/l0-cfg-default --target help` lists `ling_gu_clamp_test` and `ctest -N` registers it -
+that target (`CMakeLists.txt:1743`) sits under `MAYA_NATIVE_EXPERTS` (`:1615/1620`), `MAYA_BUILD_TESTS`
+(`:1720`) and `MAYA_CPU_X86` (`:1728`), never under a GPU condition, and at the base it was
+`EXCLUDE_FROM_ALL`, so it is step 2 dropping that which put it in a CPU-only plan. What the GPU
+condition really keeps out is the rest: `saguaro-ling` / `ling_kernels_test` / `ling_mixed_gu_test`
+behind the engine's gate (`:1150`) and `ling_unit_test` / `ling_mv_heads_test` inside
+`if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)` (`:377`) - the last needing no card to run, only a
+GPU-configured build to exist in, which is how it ran here. The step-2 paragraph now says this; the
+scratch directory was configured back with `MAYA_BUILD_TESTS=OFF`, as it was found.
 
-`serve/models.py` passes `gp.parent` in both cases, as the GLM arm above it does; a shard set has its
-`-00001-of-NNNNN` there anyway. Before: `trained_context("<file>")` is None (`serve/models.py:280` globs a
-directory), so every ling config's slider showed `CONTEXT_FALLBACK_MAX` by coincidence and no `trained` top;
-`scratch/r2-gguf-probe.py` shows the two sides (dir -> 262144, file -> None). Covered by the parity class's
-trained-context test.
+## 5. Nit 4 - "`tools/ling_fit.py`'s refusals still say `maya-ling`" - fixed (`beb83cd09`)
 
-## 6. Nit 2 (the record's test counts) - fixed (`b433bd0e6`)
+The six the review named (`:298`, `:310`, `:313`, `:315`, `:326`, `:333`) and that function's own doc
+line (`:295`) now say `saguaro-ling`, the binary the setup builds and what `saguaro.py`'s
+`LING_HIP_PENDING` prints through `LING_EXE.name`. The module header and its planner comments keep
+`saguaro-ling`'s upstream name `maya-ling`, which is what the engine prints as - report open question 4
+says which is which now. `tools.test_ling_fit` 12 OK; no test reads those sentences except for the
+word `AVX2`, which is unchanged.
 
-`tools.test_maya_quants` runs 26 (1 env skip), not the 32 the round-1 record's module list said. The counts now in
-`FIX-REPORT-u84b.md` and `REPORT-u84b-ling.md` step 3 are the ones this HEAD prints: 26 / 33 / 3 / 197 / 7 / 12.
+## 6. Nit 5 - the Models page lists the three Ling sizes on AMD PCs - not changed, deliberately
 
-## 7. Nit 3 (`catalog()` re-imported `saguaro` inside the per-row loop) - fixed (`62e2a305b`)
+`serve/model_pull.py:44-53` reads no backend, and making it silent on AMD needs `catalog()` to know
+which backend this PC is on: it reads NVIDIA cards through `this_pc()`, so the honest version needs the
+same detection `machine_gpus("hip")` does - a ROCm probe added to the path every Models page load
+takes - plus an AMD-row test that no catalog test exercises today. That is a design decision with a
+cost, not a cheap nit, and it changes nothing a user can act on: `--setup --backend hip --model
+ling-...` stops in step 1 through `family_unavailable` (`saguaro.py:8995-8996`) before a byte is
+downloaded, which is what `docs/MODELS.md` and `docs/AMD_SAGUARO.md` say. Report open question 2 keeps
+it as the manager's call, including the one-line revert the review mentions.
 
-Read once for the loop, and only when the table has a ling row at all, matching the file's other three lazy
-imports. Checked both ways: no ling ids today; with `LING_PORT_PENDING` patched empty the three sizes come back at
-their `download.json` sizes (36.9 / 46.0 / 59.2).
+## Followed through from the same round: the count that went stale (`43f96b011`)
 
-## Observations - no code change, noted where they belong
+Two docs (`docs/AMD_SAGUARO.md:15`, `docs/MODELS.md:200`), `saguaro.py`'s AMD comment and the CMake
+block said "five CMake targets"; with the two `mv_heads` tests they are seven, and the CMake note names
+the two and which one needs a card. `tools.test_docs_new_engines` 7 OK, `tools.test_setup_ling` 33 OK
+(1 skip), `saguaro.py` / `tools/ling_fit.py` `py_compile` clean.
 
-- `--setup --dry-run`: no such flag; recorded in step 3 rather than invented.
-- The HIP syntax check stays owed (no ROCm on this box) and step 3 now says it is doubly owed; whoever lands the
-  port runs CUDA sm_75 and `gfx1100` / `gfx1201` together.
-- `serve/web/lib.js`'s `NAME_WORDS` without "ling" is upstream v1.1.84's behavior too - cosmetic, left alone.
-- `saguaro.py`'s `FAMILIES` order (`ling` between `hy4` and `ik2`) vs `tools/maya_quants.py:19` (ling last): nothing
-  pairs the two lists, as the review verified; left as the picker's order.
+## What was re-run here, and what a card still owes
 
-## Verification (one module at a time, as the plan names them)
+One module at a time, at this HEAD, CUDA sm_75 configuration, no GPU used:
 
-- `python -m unittest serve.test_server` - Ran 197, OK.
-- `python -m unittest tools.test_maya_quants` - Ran 26, OK (1 env skip).
-- `python -m unittest tools.test_setup_ling` - Ran 33, OK (1 Windows-only skip).
-- `python -m unittest tools.test_maya_refresh_targets` - Ran 3, OK.
-- `python -m unittest tools.test_docs_new_engines` - Ran 7, OK.
-- `python -m unittest tools.test_ling_fit` - Ran 12, OK (planner + the restored `serve/models.py` parity).
-- `python tools/saguaro/extract_qfn_engine.py` reproduces `serve/qfn_engine.py` byte-identical; the tree stayed
-  clean afterwards (it was not hand-edited).
-- CMake: re-configuring `scratch/u84b-review-cfg` over the edited `CMakeLists.txt` - rc=0, default plan still free of
-  ling; `ninja -k 0 saguaro-ling` - 12 of 14 objects, the two port failures as recorded.
+| what | result |
+| --- | --- |
+| `maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `saguaro-ik2`, `saguaro-ling` (builds) | rc=0, no `error:` in any log |
+| `ling_unit_test` | `ALL ling_unit_test PASSED` |
+| `ling_gu_clamp_test` | `480 cases (0 types not run), 0 results differ from ggml-cpu's dot - OK` |
+| `ling_mv_heads_test` | `ALL ling_mv_heads_test PASSED`; also green under `ctest -R` |
+| `ds4_iq1_rows_test` | `36 cases, 0 results differ` under `DS4_IQ1_PDEP=0` and `=1` |
+| `ds4_mx_rows_test` | `74392 values compared, 0 differ (18117 NaN = NaN)` |
+| `tools.test_setup_ling` / `tools.test_docs_new_engines` / `tools.test_ling_fit` | 33 OK (1 skip) / 7 OK / 12 OK |
+| `tools/saguaro/extract_qfn_engine.py` | `serve/qfn_engine.py` byte-identical, 153 definitions, tree clean after |
+| `tools/check_hip_compat.py` | rc=0 over `src/`, new `src/ling/ling_mv_heads.hpp` included (`*.hpp` is in `SOURCES`) |
+
+**Left for the manager, because they need a card** (all three build at sm_75 here, rc=0):
+`ling_mv_heads_parity_test` (new - minutes, no GGUF; the run that would have caught the blocker at
+speed), `ling_kernels_test`, `ling_mixed_gu_test`. And the two bigger owed runs: the end-to-end Ling
+run with a GGUF (report OQ5) and `tools/hip_syntax_check.py` for `src/ling` - now also over the new
+`ling_mv_heads.hpp` and the rewritten adapter - on a box with ROCm's clang (report's HIP section).
+`saguaro.py` still refuses a Ling setup on AMD until that lands.
