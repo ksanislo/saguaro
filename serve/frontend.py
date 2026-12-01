@@ -1594,6 +1594,7 @@ class OutputParser:
         self.sval_started = False
         self.sdeclared = {}
         self.sunknown = None
+        self.sjval = None            # pieces of an undeclared jstr value, held with its prefix (see _jval)
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
 
@@ -1619,6 +1620,19 @@ class OutputParser:
             raise ValueError("Generated tool call does not match the expected arguments: "
                              f"undeclared field {name[:80]!r} contains serialized tool markup")
         return prefix
+
+    def _jval(self, tail: str) -> str:
+        """The held pieces of an undeclared field whose value streams as a quoted string (the jstr arm):
+        nothing of it may go out before _raw_prefix has checked the whole value and released the "name":
+        it held - `tail` completes the JSON text for the decode when the call ended inside the string."""
+        pieces = self.sjval or ""
+        self.sjval = None
+        whole = pieces + tail
+        try:
+            v = json.loads(whole)
+        except ValueError:
+            v = whole
+        return self._raw_prefix(v) + pieces
 
     def _scan(self) -> list[Event]:
         """Advance the streaming view of the call body in self.buf (see stream_tools)."""
@@ -1727,9 +1741,15 @@ class OutputParser:
                 # DsmlRewriter's value: JSON string content between quotes as it is written (its closing quote comes
                 # with the end tag), or a string="false" value whole.  A value that is not complete yet is a string's:
                 # its pieces go out as they are (issue #403); one that arrives complete takes the raw path.
+                # An undeclared field holds its pieces with its prefix (see _jval): #403 streams values the client
+                # is entitled to, not the markup a held field must be checked for first.
                 end = rest.find(self.vend)
                 if end >= 0 and self.sval_started:
-                    args(rest[:end])                 # (its last piece and the closing quote)
+                    if self.sunknown is not None:
+                        self.sjval = (self.sjval or "") + rest[:end]
+                        args(self._jval(""))         # (check + prefix + the pieces, in order)
+                    else:
+                        args(rest[:end])             # (its last piece and the closing quote)
                     self.sp += end + len(self.vend)
                     self.ss = "between"
                     continue
@@ -1738,7 +1758,10 @@ class OutputParser:
                     continue
                 if not rest or (not self.sval_started and rest[0] != '"'):
                     return out                       # (a string="false" value: complete at its end tag)
-                args(rest)
+                if self.sunknown is not None:
+                    self.sjval = (self.sjval or "") + rest
+                else:
+                    args(rest)
                 self.sp += len(rest)
                 self.sval_started = True
                 return out
@@ -1768,8 +1791,10 @@ class OutputParser:
         if self.scall is None or self.ss == "done":
             return out
         tail = ""
-        if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
+        if self.ss == "str":
             tail += '"'
+        elif self.ss == "jstr" and self.sval_started:
+            tail += (self._jval('"') if self.sunknown is not None else "") + '"'
         elif self.ss in ("raw", "jstr"):
             value = self.buf[self.sp:].strip("\n")
             tail += self._raw_prefix(value) + json.dumps(value)

@@ -4207,3 +4207,46 @@ class GlmToolProtocol(unittest.TestCase):
                         self.assertEqual(error, {})
                         self.assertEqual(finish, "tool_calls")
                         self.assertEqual(json.loads(sent), want)
+    def test_streaming_quoted_value_of_a_held_field(self):
+        # The jstr arm (#1412's note): a rewriter that quotes string values as they stream (DsmlRewriter) and
+        # the reject gate have never shipped together (and dsml=True takes no schemas), so the parser is built
+        # with both flags and the schema a future pair would pass.  An undeclared field's pieces wait with its
+        # "name": prefix: neither may leave ahead of the markup check of the whole value.
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+
+        def fresh():
+            parser = OutputParser(thinking=False, stream_tools=True, dsml=True, reject_tool_protocol=True)
+            parser.schemas = {"update_record": {"name": "update_record", "parameters": {
+                "type": "object", "properties": {"operation": {"type": "string"}},
+                "additionalProperties": False}}}
+            return parser
+
+        def args_of(events):
+            return "".join(e.text for e in events if e.kind == "tool_args")
+
+        head = CALL_START + "update_record<arg_key>edit</arg_key><arg_value>"
+        parser = fresh()
+        sent = args_of(parser.feed(head))
+        sent += args_of(parser.feed('"ope'))
+        self.assertEqual((sent, args_of(parser.feed('ration'))), ("{", ""))    # held: the key has not left either
+        sent += args_of(parser.feed('"</arg_value>'))                          # check passed: prefix + pieces
+        self.assertEqual(sent, '{"edit":"operation"')
+        sent += args_of(parser.feed(CALL_END))
+        self.assertEqual(json.loads(sent), {"edit": "operation"})
+
+        parser = fresh()                                                       # the closed value smuggles markup
+        sent = args_of(parser.feed(head + '"a'))
+        args_of(parser.feed("</arg_key>b"))
+        with self.assertRaises(ValueError):
+            parser.feed('"</arg_value>')
+        self.assertEqual(sent, "{")                                            # no key, no pieces, no rejection bypassed
+
+        parser = fresh()                                                       # the call ends inside the string
+        sent = args_of(parser.feed(head + '"abc'))
+        sent += args_of(parser.finish())
+        self.assertEqual(json.loads(sent), {"edit": "abc"})
+
+        parser = fresh()                                                       # ... with markup in its held pieces
+        args_of(parser.feed(head + '"a</arg_key>b'))
+        with self.assertRaises(ValueError):
+            parser.finish()
