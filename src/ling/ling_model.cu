@@ -765,15 +765,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::vector<int> hs((size_t) ngpu, 0);
         if (!o_.tp_heads.empty()) {
             if (o_.tp_heads.size() != (size_t) ngpu)
-                throw std::runtime_error("maya-ling: --tp head list count must match GPU count");
+                throw std::runtime_error("saguaro ling: --tp head list count must match GPU count");
             int sum = 0;
             for (int v : o_.tp_heads) {
                 if (v < 2 || (v & 1) != 0)
-                    throw std::runtime_error("maya-ling: --tp head counts must be even and >= 2");
+                    throw std::runtime_error("saguaro ling: --tp head counts must be even and >= 2");
                 sum += v;
             }
             if (sum != c.n_head)
-                throw std::runtime_error("maya-ling: --tp head counts must sum to n_head (" + std::to_string(c.n_head) + ")");
+                throw std::runtime_error("saguaro ling: --tp head counts must sum to n_head (" + std::to_string(c.n_head) + ")");
             hs = o_.tp_heads;
         } else {
             const int base = (c.n_head / ngpu) & ~1;
