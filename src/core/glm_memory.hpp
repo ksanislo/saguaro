@@ -1,7 +1,5 @@
 #pragma once
 
-#include "maya/platform/env_switch.hpp"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -9,10 +7,12 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#include "maya/platform/env_switch.hpp"
+
 
 namespace maya::core::glmfast {
 
-// The all-resident launch skip (SAGUARO_GLM_RESIDENT_SKIP; the complete pool was here too until v1.1.35): on by
+// The all-resident launch skip (MAYA_GLM_RESIDENT_SKIP; the complete pool was here too until v1.1.35): on by
 // default on AMD, where the Strix / Gorgon Halo APUs hold every expert (measured there); an NVIDIA build launches
 // every route's kernels unless the setting is 1.  The setting, when given, wins either way.
 inline bool on_by_default_on_amd(const char* env) {
@@ -23,13 +23,13 @@ inline bool on_by_default_on_amd(const char* env) {
     return false;
 #endif
 }
-// The complete pool (SAGUARO_GLM_COMPLETE_POOL): on by default on every GPU since v1.1.35 - it is taken only where
+// The complete pool (MAYA_GLM_COMPLETE_POOL): on by default on every GPU since v1.1.35 - it is taken only where
 // the budget holds every expert, the spares and the prompt path's tail (complete_pool_slots), so the capped pool
 // stays wherever it is needed.  NVIDIA kept the capped pool before, even where the budget held a complete one: a long
 // prompt's borrow then evicted ~270 residents a layer for good and the CPU lane ran the decode's misses (#474: 4x A100,
 // 33 tok/s instead of 83).  The setting, when given, wins either way (0: the capped pool, for A/B).
 inline bool complete_pool_on() {
-    if (const char* v = std::getenv("SAGUARO_GLM_COMPLETE_POOL")) return std::atoi(v) != 0;
+    if (const char* v = std::getenv("MAYA_GLM_COMPLETE_POOL")) return std::atoi(v) != 0;
     return true;
 }
 // ... and the other way round: on by default on NVIDIA, off on AMD unless the setting is 1
@@ -41,18 +41,18 @@ inline bool off_by_default_on_amd(const char* env) {
     return true;
 #endif
 }
-// SAGUARO_GLM_GROUP_EXPERTS=1: the batched rows' routed experts each run once for all the rows of a group (glm_rows.cu)
+// MAYA_GLM_GROUP_EXPERTS=1: the batched rows' routed experts each run once for all the rows of a group (glm_rows.cu)
 inline bool group_experts_on() {
     static const bool on = [] {
-        const char* v = std::getenv("SAGUARO_GLM_GROUP_EXPERTS");
+        const char* v = std::getenv("MAYA_GLM_GROUP_EXPERTS");
         return v != nullptr && std::atoi(v) != 0;
     }();
     return on;
 }
-// SAGUARO_GLM_SKIP_EMPTY=1: the batched rows leave out the launches their routes have no work for (glm_rows.cu)
+// MAYA_GLM_SKIP_EMPTY=1: the batched rows leave out the launches their routes have no work for (glm_rows.cu)
 inline bool skip_empty_on() {
     static const bool on = [] {
-        const char* v = std::getenv("SAGUARO_GLM_SKIP_EMPTY");
+        const char* v = std::getenv("MAYA_GLM_SKIP_EMPTY");
         return v != nullptr && std::atoi(v) != 0;
     }();
     return on;
@@ -75,6 +75,17 @@ inline std::pair<size_t, bool> pool_reserve(size_t device_free, size_t reserve, 
                                             size_t small) {
     if (given || fixed || device_free >= reserve + floor || device_free < floor + small) return {reserve, false};
     return {device_free - floor, true};
+}
+
+// What the "no room for the expert pool" error says about a reserve set by hand (#899): a smaller one is named only
+// where it can make the room - the pool's budget measured more than 0 and what is short fits in the reserve.  A budget
+// of 0 means the free VRAM read was no more than the reserve: something else holds the VRAM, and a smaller reserve
+// only moves that figure.  A default reserve is not named (the start already lowers it where that helps).
+enum class ReserveHint { none, smaller, budget_zero, short_beyond };
+inline ReserveHint reserve_hint(bool given, size_t budget, size_t short_bytes, size_t reserve) {
+    if (!given) return ReserveHint::none;
+    if (budget == 0) return ReserveHint::budget_zero;
+    return short_bytes <= reserve ? ReserveHint::smaller : ReserveHint::short_beyond;
 }
 
 // The check of a written budget: the bytes it gives back once `have` of the `asked` bytes were allocated and touched
@@ -169,6 +180,139 @@ inline size_t pagefile_hint_gib(size_t commit_limit, size_t ram_total, size_t ke
 // more than there are experts (a complete pool has more slots than experts: the warm-up's order lists each once)
 inline int warm_pool_slots(bool unified, int slots, int experts, int spares) {
     return full_unified_pool(unified, slots, experts) ? experts : std::min(experts, std::max(0, slots - spares));
+}
+
+// Ordinary tiers and staging-only APU tiers retain their existing sizing policy.
+inline bool balanced_resident_ram(bool requested, bool resident, bool staging_only) {
+    return requested && resident && !staging_only;
+}
+
+// Reserve each class's mandatory slots before spending anything on optional slack.
+// Failure leaves slots untouched. Counts must fit RamClass::n (int), and every
+// multiplication is bounded by the remaining byte budget before it is performed.
+inline bool ram_class_plan(uint64_t budget, const std::vector<size_t>& stride,
+                           const std::vector<int64_t>& required, const std::vector<int64_t>& preferred,
+                           std::vector<int64_t>& slots) {
+    if (stride.size() != required.size() || stride.size() != preferred.size()) return false;
+    std::vector<int64_t> plan(required);
+    uint64_t left = budget;
+    long double optional_bytes = 0;
+    for (size_t c = 0; c < stride.size(); ++c) {
+        if (!stride[c] || required[c] < 0 || preferred[c] < required[c] ||
+            preferred[c] > std::numeric_limits<int>::max()) return false;
+        if ((uint64_t) required[c] > left / stride[c]) return false;
+        left -= (uint64_t) required[c] * stride[c];
+        optional_bytes += (long double) (preferred[c] - required[c]) * stride[c];
+    }
+    const uint64_t extra_budget = left;
+    if (optional_bytes > 0) {
+        for (size_t c = 0; c < stride.size(); ++c) {
+            const int64_t room = preferred[c] - required[c];
+            const long double share = (long double) extra_budget * room / optional_bytes;
+            const uint64_t extra = std::min<uint64_t>((uint64_t) std::min<long double>(room, share),
+                                                       left / stride[c]);
+            plan[c] += (int64_t) extra;
+            left -= extra * stride[c];
+        }
+    }
+    // Spend rounding residue without violating any cap or the byte budget.
+    for (size_t c = 0; c < stride.size(); ++c) {
+        const uint64_t extra = std::min<uint64_t>((uint64_t) (preferred[c] - plan[c]), left / stride[c]);
+        plan[c] += (int64_t) extra;
+        left -= extra * stride[c];
+    }
+    slots.swap(plan);
+    return true;
+}
+
+// The room a RAM tier keeps pinnable above it under a pinning cap (Windows).  `cap`: the bytes pinned under the cap
+// plus what more pinned when it was measured (before that: what the tier holds so far).  512 MB by default - the
+// driver's own buffers for a pageable copy (#105); on NVIDIA more held experts back that the disk then served (#129).
+// A discrete AMD card under Windows (HIP) failed its start with the tier 512 MB under the cap ("the warmed expert
+// tables did not upload (unspecified launch failure)") and started with it a few GB under, lower for a model with
+// larger experts (#924): there the room is a tenth of the cap, so it follows the cap measured with this model's own
+// buffers in place.  `room_mb` >= 0 (MAYA_GLM_PIN_ROOM_MB) sets it.  Rounded up to whole 256 MB (pin_room's probes).
+inline int64_t pin_cap_room(bool discrete_amd_windows, int64_t cap, int64_t room_mb) {
+    static constexpr int64_t kStep = int64_t{256} << 20, kRoom = int64_t{512} << 20;
+    const auto up = [](int64_t b) { return (b + kStep - 1) & ~(kStep - 1); };
+    if (room_mb >= 0) return up(std::min<int64_t>(room_mb, int64_t{1} << 30) << 20);
+    if (!discrete_amd_windows) return kRoom;
+    return std::max(kRoom, up(std::max<int64_t>(0, cap) / 10));
+}
+
+// Whether the pinning cap is measured before the expert pool (#924, #1035).  On Windows with a discrete Radeon (HIP),
+// pinning host memory up to Windows' refusal while the card's VRAM is nearly full leaves the device unusable for the
+// rest of the process - the next upload fails ("unspecified launch failure") even once everything is freed - while
+// the same search with VRAM to spare is harmless (measured on an RX 7900 XT 20 GB with 64 GB of RAM).  So there the
+// cap is measured before the pool fills the card, the RAM tier is sized under it, and nothing pinned after the pool
+// goes up to a refusal.  Not on an APU (HIP does not refuse there: apu_shared_room sizes its tier), nor in a split
+// (its parts load at once: a later part's search would run with another card's pool in place).  `force`
+// (MAYA_GLM_PIN_MEASURE_FIRST): "0" off, "1" on for every one-GPU host (tests, with MAYA_GLM_PIN_CAP_MB).
+inline bool pin_cap_before_pool(bool windows_hip, bool integrated, int n_parts, const char* force) {
+    if (n_parts != 1) return false;
+    if (force != nullptr && force[0] != '\0') return std::atoi(force) != 0;
+    return windows_hip && !integrated;
+}
+
+// What more pins now under a cap measured earlier: what more pinned then, less what was pinned since (never below 0)
+inline int64_t pin_left_since(int64_t measured_more, int64_t pinned_since) {
+    return std::max<int64_t>(0, measured_more - std::max<int64_t>(0, pinned_since));
+}
+
+// Windows with an NVIDIA card: what a pinning probe may ask for, `limit` bounded by the process's WDDM system-memory
+// budget left (DXGI NON_LOCAL: Budget less CurrentUsage, which counts every pinned byte - an RTX 3050 under Windows 11
+// pinned 46.75 GB in 1 GB / 256 MB pieces and was refused the next 256 MB with 0.15 GB of it left).  So a probe stops
+// under the cap instead of at a refusal: on an RTX 3090 under Windows 10 the first refusal left the device unusable for
+// the rest of the process - the VRAM then read 0 of 0 GB and every later pin was refused (#1366).  No budget read
+// (`have` false, or a budget of 0): `limit` as before.
+inline int64_t pin_probe_limit(int64_t limit, bool have, uint64_t budget, uint64_t usage) {
+    if (!have || budget == 0) return limit;
+    const uint64_t left = budget > usage ? budget - usage : 0;
+    return left < (uint64_t) std::max<int64_t>(0, limit) ? (int64_t) left : limit;
+}
+
+// ... and whether a RAM tier's plan (`need`: its bytes and the room kept above it) passes that budget: the cap is then
+// measured under the budget before the tier's first pin, not by a refused pin (#1366).  No budget read: false.
+inline bool pin_plan_over_budget(int64_t need, bool have, uint64_t budget, uint64_t usage) {
+    return pin_probe_limit(need, have, budget, usage) < need;
+}
+
+// A RAM tier class's slots under a pinning cap: `left` more pins, `keep` stays pinnable above the tier, `planned` the
+// bytes this class and the classes after it planned, `n` this class's planned slots.  Taken class by class (each one's
+// bytes off `left` before the next), the classes together never pass left - keep.
+inline int64_t pin_cap_share(int64_t left, int64_t keep, int64_t planned, int64_t n) {
+    const double f = (double) std::max<int64_t>(0, left - keep) / (double) std::max<int64_t>(1, planned);
+    return (int64_t) (f * (double) n);
+}
+
+// The shared GPU memory a Windows APU's RAM tier leaves free above it and what is pinned after it (glm_fast_path's
+// apu_shared_room): an eighth of Windows' shared GPU memory limit, 1 to 4 GB, in whole 256 MB.  With the prompt
+// path's buffers in place (a GLM-5.3 quant the batched prompt path now covers) a Radeon 8065S (15.84 GB limit) failed
+// its start with the tier 0.96 GB under the limit - the same "warmed expert tables did not upload (unspecified launch
+// failure)" as #924's discrete card - and started with it 1.71 GB under; 1 GB was enough while those buffers were not
+// there.  That limit keeps 2 GB; the buffers do not grow with the limit, hence the 4 GB ceiling.
+inline int64_t apu_shared_margin(int64_t limit) {
+    static constexpr int64_t kStep = int64_t{256} << 20, kMin = int64_t{1} << 30, kMax = int64_t{4} << 30;
+    return std::min(kMax, std::max(kMin, (std::max<int64_t>(0, limit) / 8 + kStep - 1) & ~(kStep - 1)));
+}
+
+// An expert demoted at the last boundary (fast_boundary step 3) has no table entry until its copy to the RAM tier
+// lands, so a route that uses it reaches the host as a disk miss (glm_fast_path's fast_service).  drain_of: the demotion
+// of RAM slot (rclass, rslot) for that expert's key - its index in the drains, -1 none.
+template <class Drain>
+inline int drain_of(const std::vector<Drain>& drains, int rclass, int rslot, int key) {
+    for (size_t i = 0; i < drains.size(); ++i)
+        if (drains[i].rclass == rclass && drains[i].rslot == rslot && drains[i].key == key) return (int) i;
+    return -1;
+}
+// drain_reads_vram: such a miss reads the bytes from the VRAM slot the copy reads them from while that slot is still
+// draining (nothing writes it before the boundary that lands the copy frees it) - the same bytes, with no wait on the
+// copy stream.  A route's service that waited for that copy instead stalled a two-GPU drafting decode on Windows (#860:
+// RTX PRO 5000 + RTX 4090): the copy did not run while the device spun on that very route's answer, the device gave
+// the wait up after ~30 s and went on with the previous answer's sources ("invalid expert ID or non-finite score").
+// False (the slot is no longer the expert's, or another layer's): the RAM slot once the copy landed, as before.
+inline bool drain_reads_vram(int drain_layer, int route_layer, char vslot_state, char draining_state) {
+    return drain_layer == route_layer && vslot_state == draining_state;
 }
 
 // The deepest main-slot keep the prompt path may lend the pool's tail down to (P125w, PLAN-p125w-glm-hip-lazy).  The

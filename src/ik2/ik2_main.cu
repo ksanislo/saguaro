@@ -8796,7 +8796,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     int nb_pre = 0, n_bank = 0;   // (a looped core: the blocks before it, the states of the pass before's bank)
     // (the split: a prompt's pass here - more tokens than a verify window - gives its layers' experts to every GPU as
     //  forward_prefill_sup's do (pfx_plan): a short prompt no longer streams the other GPUs' experts and the ones in
-    //  host memory through GPU 0's link alone - ~1.7 s of a 21-token prompt on 3 x V100; the same bits, pfx_take)
+    //  host memory through GPU 0's link alone; the same bits, pfx_take)
     struct PfxPass {
         bool was;
         explicit PfxPass(bool on) : was(g_pfx_pass) { g_pfx_pass = on || was; }
@@ -10091,6 +10091,9 @@ void hot_save(const Model& M) {
     bool ok = std::fwrite(magic, 1, 8, o) == 8 && std::fwrite(hdr, 4, 2, o) == 2 &&
               std::fwrite(g_hot.score.data(), 4, g_hot.score.size(), o) == g_hot.score.size();
     ok = std::fclose(o) == 0 && ok;
+#ifdef _WIN32   // (Windows: rename does not replace a file - the scores were kept from a PC's first answers only)
+    if (ok) std::remove(g_hot.file.c_str());
+#endif
     if (!ok || std::rename(tmp.c_str(), g_hot.file.c_str()) != 0) std::remove(tmp.c_str());
 }
 bool hot_read(const Model& M) {
