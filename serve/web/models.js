@@ -378,38 +378,6 @@ export function fieldsOf(m, d) {
 // (m.choices.draft: "none" alone on Pascal, two GPUs, AMD's offload path, a streamed cache, no room, --tp); answers at once on one GPU that
 // holds every expert (elsewhere the engine answers one at a time and says so)
 const IK2_KV = [{id: "f16", label: "FP16"}, {id: "fp8", label: "FP8"}];
-function ik2Fields(m, d, ch, gpus) {
-  const kvb = engineKvBytes(m, ch, "kv");
-  return [
-    {label: "Model", rows: [
-      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["kv"]),
-      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
-        hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
-          : "This model was set up without its image encoder."}>
-        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
-        hint=${m.choices.draft.length < 2 ? "Not on this GPU or layout: Pascal cards, two GPUs, an AMD card that keeps experts in RAM, a cache partly in RAM and tensor parallel decode without drafting."
-          : "The prompt lookup" + (m.choices.draft.includes("dspark") ? " and the model's own drafter (DSpark)" : "") + " draft tokens the model checks: faster where drafts are kept (on a Tesla T4 with experts in RAM the window rounds slightly differently, so an answer may differ at a near-tie). Auto measures once on this PC which is fastest."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(m.choices.draft.includes("auto") ? [{id: "auto", label: "Auto"}] : []), ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all. Only where one GPU holds every expert; elsewhere one at a time. Drafting is off while it is above 1.">
-        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
-    {label: "GPUs and memory", rows: [gpus]},
-    {label: "Prompts and cache", rows: [
-      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")} hint="The prompt tokens one pass reads at most. Empty: the engine picks."
-        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="SAGUARO_IK2_KV" changed=${ch("kv")}
-        hint="The attention cache's format: FP16 is the engine's own, FP8 half the bytes (it changes some tokens).">
-        <${Seg} label="KV cache" value=${d.kv} options=${IK2_KV.map((f) => ({id: f.id, label: f.label}))}
-          onChange=${(v) => setDraft({kv: v})}/><//>`]},
-    {label: "Speed", rows: [
-      html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
-  ];
-}
 
 // Hy4-Flash's (saguaro-hy4: it stops at a flag it does not know, so only its own are offered; one answer at a time).
 // Its latent cache a context token, on each GPU of a tensor-parallel group: 13 layers keep every position - 16.6 KB in
@@ -570,6 +538,49 @@ function qfnFields(m, d, s, ch, gpus) {
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
 }
+
+
+// Our field set for Inkling 2 (the shared GPU row above: one or two GPUs with --gpus, the Prompt chunk,
+// the CPU threads, SAGUARO_IK2_KV); its cache's bytes a position come from the running engine's INFO, never a
+// table here.  Upstream's Small-aware variant (m.ik2_size/ik2_verdict/ik2_max_gpus, its own one-GPU picker)
+// comes back with the deferred Inkling-2-Small setup entry, 1.2.6 (serve/models.py has no such fields).
+function ik2Fields(m, d, ch, gpus) {
+  const kvb = engineKvBytes(m, ch, "kv");
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["kv"]),
+      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
+          : "This model was set up without its image encoder."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
+        hint=${m.choices.draft.length < 2 ? "Not on this GPU or layout: Pascal cards, two GPUs, an AMD card that keeps experts in RAM, a cache partly in RAM and tensor parallel decode without drafting."
+          : "The prompt lookup" + (m.choices.draft.includes("dspark") ? " and the model's own drafter (DSpark)" : "") + " draft tokens the model checks: faster where drafts are kept (on a Tesla T4 with experts in RAM the window rounds slightly differently, so an answer may differ at a near-tie). Auto measures once on this PC which is fastest."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(m.choices.draft.includes("auto") ? [{id: "auto", label: "Auto"}] : []), ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all. Only where one GPU holds every expert; elsewhere one at a time. Drafting is off while it is above 1.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus]},
+    {label: "Prompts and cache", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")} hint="The prompt tokens one pass reads at most. Empty: the engine picks."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="KV cache" flag="SAGUARO_IK2_KV" changed=${ch("kv")}
+        hint="The attention cache's format: FP16 is the engine's own, FP8 half the bytes (it changes some tokens).">
+        <${Seg} label="KV cache" value=${d.kv} options=${IK2_KV.map((f) => ({id: f.id, label: f.label}))}
+          onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
+// Ling-3.2-air's field set (its own LING_KEYS, tools/ling_fit.py's figures, its On/Off drafting) is not here:
+// the Ling wiring stays deferred with the 1.2.6 list (REPORT-u85-merge.md), and fieldsOf has no ling
+// dispatch - upstream's lingFields/lingFitNote/lingDraftOptions came in with the merge as dead code and went
+// out with it; 1.2.6 brings the three back beside the dispatch that calls them.
 
 // the command as "--flag value" pairs, one a line; the pairs the saved command does not have are the changes
 function pairs(args) {

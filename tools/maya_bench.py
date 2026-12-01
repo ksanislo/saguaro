@@ -7,7 +7,8 @@ engine for - rounds of 1, 2 and 4 different 2K prompts sent together (ref/parall
 figure includes its prompt read and its turn waiting; --bench-parallel off skips it).  Medians with min-max, what
 drafting chose, the wall time of each phase, and one result line (machine, GPU, driver, model, config, commit,
 release, date) appended to saguaro-bench-results.txt.  --compare: the same on this build and another one (a folder
-or a git ref), alternated A, B, A, B on the same model files, config and learned files (copied, never learned
+or a git ref), alternated A, B | B, A | A, B ... (the build that opens a
+round alternates: round_order) on the same model files, config and learned files (copied, never learned
 again): exactness first, then the speed medians and the difference.
 
 The pure parts (parsing, medians, the result line, the quiet-machine verdict, the comparison) have no GPU, network or
@@ -153,8 +154,8 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
         text = "\n".join(engine_lines).lower()
         if family in ("glm", ""):
             said = "MTP" if "glm mtp:" in text else "DFlash2" if "glm dflash" in text else ""
-        elif family == "deepseek":
-            said = "DSpark" if re.search(r"^dspark", text, re.M) else ""
+        elif family == "deepseek":           # (the CLI's 'dspark: ...' line, the server's '... (DSpark 12 of 20)')
+            said = "DSpark" if re.search(r"^dspark|\(dspark \d", text, re.M) else ""
         elif family == "qfn":                # (QFN's INFO line: mtp=1 when its --mtp folder loaded a drafter;
             #  mtp_max=1 when its drafts are off (--mtp-max-t 1: windows of one token, prompt-lookup drafts only);
             #  no INFO line seen: what the config's args say.  Which drafter --mtp names is the folder: CYBER-FROST's
@@ -166,9 +167,13 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
                 said = "MTP drafts off (--mtp-max-t 1)" if re.search(r"\bmtp_max=1\b", text) else drafter
             elif flag("--mtp"):
                 said = "MTP drafts off (--mtp-max-t 1)" if flag("--mtp-max-t") == "1" else drafter
-        said = said or "no drafting"
     acc = sum(x["d_acc"] for x in answers)
     off = sum(x["d_off"] for x in answers)
+    # (no branch above said anything: this is where every family's answer comes from - the merge kept dev's
+    #  `said = said or "no drafting"` at the end of that block as well, which filled `said` before this line could
+    #  see it, so a run whose engine kept 150 of 200 drafts was still reported as "no drafting")
+    if not said:                             # (drafts offered: drafting was on, whatever the log called it)
+        said = "drafting on" if off > 0 else "no drafting"
     return said + (f", {100.0 * acc / off:.0f}% of drafts accepted" if off > 0 and acc <= off else "")
 
 
@@ -884,6 +889,13 @@ def prime_session(start, warm, say, label):
         s.gen(warm, WARM_TOKENS)
     finally:
         s.close()
+
+
+def round_order(r: int) -> tuple:
+    """--compare: the two builds' order in round r (from 0).  The start that opens a round comes out a little slower
+    than the one after it, so the opening build alternates (this, other | other, this | ...): over an even number of
+    rounds each build opens as often as the other and the order adds nothing to their difference."""
+    return ("this", "other") if r % 2 == 0 else ("other", "this")
 
 
 class LearnedState:

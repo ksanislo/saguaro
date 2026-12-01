@@ -760,8 +760,11 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   see the item above); the Strata pack format
   (`src/strata_fmt`), `tools/strata/` and the Python module names; the quant names; the browser's `maya.*` keys; and
   `tools/maya_bench.py`, whose filename is kept to ease merges. ref/reports/REPORT-upstream-v1.1.75.md:50-57, 86.
-- **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5),
-  `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` / `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
+- **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5), and
+  the same for what v1.1.85/v1.1.86 brought into `docs/INKLING2.md` - its multi-card, PFX, split-fetch, pin-piece
+  and Turing paragraphs arrived with the bare `IK2_*` names (the rename tool only rewrites `MAYA_`/`STRATA_`, so it
+  could not catch them; `saguaro-ik2` reads `SAGUARO_IK2_*` only), `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` /
+  `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
   hot-flag variables -> `SAGUARO_*` (`tools/maya_bench.py:34`), and the `MAYA_*` names the rename left behind in
   comments (e58d740a3). ref/reports/REPORT-upstream-v1.1.75.md:111-118.
 - **Bare per-engine families stay bare, with the prefix accepted**: the DS4 engine reads each switch as `SAGUARO_DS4_*`

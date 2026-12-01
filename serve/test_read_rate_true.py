@@ -663,7 +663,7 @@ class SplitReadFollowsEngineFigure(Base):
     """P124v2 review round 5 (P2): a two-card layer split (each card half the layers, 78 passes each), one
     fresh 13,824-token read in three 4,608-token units, replayed as the engine really prints it: RHB lines
     every 230 ms from EITHER card's host points, done= the read's ONE shared figure - ReadProgress
-    (engines/qfn/include/strata/program/read_progress.hpp) gives no part credit while no boundary above a
+    (engines/qfn/include/maya/program/read_progress.hpp) gives no part credit while no boundary above a
     card's unit position has been revealed, so between boundaries done == pos0 - reused for BOTH cards and
     their pass fractions differ - and BRP steps carrying that figure at the chunk ends.  Before this round
     every such beat added its own share and the belt kept the MAX: the counter followed the leading card,

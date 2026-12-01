@@ -311,7 +311,9 @@ class M1FromV1178(unittest.TestCase):
     def test_settings_lines_match_our_commit(self):
         for rel, needle in (("src/core/vram_late.hpp", "SAGUARO_VRAM_LATE_MB=0 turns this off"),
                             ("src/ds4/ds4_model.cu", 'std::getenv("SAGUARO_DS4_PROMPT_SKIP")'),
-                            ("src/core/glm_window.cu", "SAGUARO_GLM_DSA_SCORE2's kernel")):   # the 02c95f94a comment
+                            # a comment mention, as 02c95f94a's was: that one's sentence was re-indented and re-wrapped
+                            # by our tree since (the block moved), so a line of it no longer stands for the rename
+                            ("src/core/glm_window.cu", "SAGUARO_GLM_WIN_MLA=0: mla() per token")):
             with self.subTest(rel, needle=needle):
                 self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
 

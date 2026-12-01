@@ -35,7 +35,10 @@ HAS_SAGUARO = re.compile(r"\b" + "SAGUARO" + r"_([A-Z0-9_]+)\b")
 # not settings, and not recognised as words automatically because a script or a config spells them anyway (a usage
 # example's placeholder for the metal engine's binary, and the hip build scripts' CMake variable / C++ macro names)
 ALLOW = {"MA" + "YA_METAL", "MAYA_USE_HIP", "STRATA_USE_HIP", "STRATA_HIP_ARCHS", "MAYA_HIP_ARCHS",
-         "STRATA_VISION_HIP_ARCHS", "MAYA_VISION_HIP_ARCHS"}
+         "STRATA_VISION_HIP_ARCHS", "MAYA_VISION_HIP_ARCHS",
+         # the CMake option of engines/qfn (its project keeps STRATA_ names): gone since the Pascal / Volta
+         # tier landed (S11) - tools/test_setup_qfn.py quotes it to say so and to pin its absence from the build
+         "STRATA_EXPERIMENTAL_SM60"}
 
 # ---- the internal family (tools/saguaro/rename_internal_maya.py) ------------------------------------------------
 
@@ -136,6 +139,11 @@ LOG_RULES = [
     (re.compile(r'(["\'])(' + LOG_NAME + r')( ' + _P + r')(?=: )'), r"\1" + LOG_NEW + r"\3"),                  # "strata part: x"
     (re.compile(r'(["\'])(' + LOG_NAME + r')( ' + _P + r')(?= \()'), r"\1" + LOG_NEW + r"\3"),                 # "strata part (x"
     (re.compile(r'(["\'])(' + LOG_NAME + r')-([a-z0-9]+)(?=(?:: | [A-Za-z(]))'), r"\1" + LOG_NEW + r" \3"),    # "maya-ds4: x"
+    # ... the same with the line's level in front of the name, which is how the ik2 engine prints its notes
+    # ("NOTE maya-ik2: the VRAM left beside the model holds ..." v1.1.86): the quote alone is not in front of it there,
+    # so the rule above walks past the line and the gate says nothing about the name the user reads.
+    (re.compile(r'(["\'])((?:NOTE|WARN|WARNING|ERROR|FATAL|END|INFO|DBG|TRACE) )(' + LOG_NAME + r')-([a-z0-9]+)'
+                r'(?=(?:: | [A-Za-z(]))'), r"\1\2" + LOG_NEW + r" \4"),                                        # "NOTE maya-ik2: x"
     (re.compile(r'(["\'])(ds4)(?=[: ])'), r"\1" + LOG_NEW + r" ds4"),                                   # "ds4: x", "ds4 x"
     (re.compile(r'(["\'])(' + LOG_NAME + r') (batch GPU stages|decode GPU stages|KV prefetch|DMA|DBG|Q2_0)'),
      r"\1" + LOG_NEW + r" \3"),                                                                           # "strata GPU/DBG ... :"

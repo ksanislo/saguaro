@@ -19,6 +19,8 @@ from pathlib import Path
 FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ik2")
 # ("qfn": Qwen3.8-Flash-Next on its own engine, saguaro-qfn - its own family since the identity split; CYBER-FROST
 #  -3.8-PS, the fine-tune, is a quant of it since the Qwen path went - its old ids are aliases, QWEN_IDS)
+# ("ik2": thinkingmachines' Inkling 2 on saguaro-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on
+#  the same engine: its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
          "qfn": "Qwen3.8-Flash-Next", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini"}
 SHOWN = {"glm": "GLM-5.3", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1", "hy4": "Hy4-Flash",
@@ -45,9 +47,16 @@ MODEL_DEFAULTS = {
     # top_p 0.95, top_k 20; thinking on, its template's default effort xhigh (CYBER-FROST's quant too: the
     # fine-tune's generation_config names the same numbers)
     "qfn": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"),
-    # Inkling 2 (saguaro-ik2): its card and files name no sampling, so plain sampling; "auto" its template's own effort
-    "ik2": ({"temperature": 1.0, "top_p": 1.0}, "auto"),
-    # Inkling 2 Mini as the setup installs it: its generation_config's sampling; "high" its template's default by name
+    # Inkling-2-Small (saguaro-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (its
+    # generation_config.json, 885d78b: the end and pad tokens only), so plain sampling - temperature 1.0, top_p 1.0;
+    # the level its template's own default, 0.9 - "high" by name (the template is Inkling-2-Mini's, the same file and
+    # the same levels)
+    "ik2": ({"temperature": 1.0, "top_p": 1.0}, "high"),
+    # Inkling-2-Mini (the setup's Inkling 2; the "ik2-mini" row of this table), its author's values (PR
+    # #1095): thinkingmachines/Inkling-2-Mini's generation_config.json - temperature 1.0, top_p 1.0, no top-k, no
+    # penalties; the level its template's own default, 0.9 - "high" by name (the page offers none / low / medium /
+    # high / max: its xhigh is max's 0.99; a client's "minimal" reaches its template as its own 0.1, where the server
+    # reads it as off for the other models)
     "ik2-mini": ({"temperature": 1.0, "top_p": 1.0}, "high"),
 }
 IK2_MINI = "ik2-mini"
@@ -62,9 +71,24 @@ def model_defaults(cfg: dict) -> tuple:
     """(sampling, reasoning_effort): a config's model's own defaults (MODEL_DEFAULTS by its family, the quant's own
     sampling where it has one: QUANT_SAMPLING), copies."""
     fam = family_of(cfg)
-    key = IK2_MINI if fam == "ik2" and (cfg.get("installer") or {}).get("ik2_quant") else fam
-    sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["glm"])
-    return dict(QUANT_SAMPLING.get((fam, tier_of(cfg)), sampling)), effort
+    key = IK2_MINI if fam == "ik2" and is_ik2_mini(cfg) else fam     # (upstream's model_key: this tree has no GLM-5.3
+    sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["glm"])  #  (744B) beside its Flash, so no "glm53" key;
+    return dict(QUANT_SAMPLING.get((fam, tier_of(cfg)), sampling)), effort   #  both ik2 rows are the same numbers)
+
+
+def is_ik2_mini(cfg: dict) -> bool:
+    """An Inkling 2 config that runs Inkling-2-Mini rather than Inkling-2-Small: Mini unless the config says Small -
+    its installer record (the setup's own), or a hand-written one naming a Small file set (its quant, one of its ids,
+    or its GGUF's name).  The fallback is Mini, not Small: the setup offers only Mini here (the Small entry is
+     deferred, REPORT-u85-merge.md), and serve/server.py:11287's hidden thinking and the model's name on screen follow
+    this - a hand-made Mini config that says nothing of its size must not be read as Small."""
+    inst = cfg.get("installer") or {}
+    if inst.get("ik2_quant"):
+        return str(inst["ik2_quant"]).lower() not in IK2_SMALL_QUANTS
+    args = [str(a) for a in cfg.get("args") or []]
+    gguf = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
+    name, file = str(cfg.get("model_name") or "").lower(), Path(gguf).name.lower()
+    return not any(k in name or k in file for k in (*IK2_SMALL_IDS, *IK2_SMALL_QUANTS))
 
 
 # The thinking budget (the config's "thinking_budget": tokens, 0 = no limit; the reasoning ends there and the answer
@@ -145,7 +169,9 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("minimax", "exl3"): "EXL3 3.5 bpw",
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",   # (unsloth's GGUF of Inkling-2-Mini)
           ("ik2", "strata-sq-20"): "Strata SQ-20", ("ik2", "strata-sq-15"): "Strata SQ-15",
-          ("ik2", "strata-sq-10"): "Strata SQ-10"}   # (Strata's .strata packs of Inkling-2-Mini)
+          ("ik2", "strata-sq-10"): "Strata SQ-10",   # (Strata's .strata packs of Inkling-2-Mini)
+          ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",     # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
+          ("ik2", "iq1_s-mix"): "IQ1_S-mix"}         # (its smaller GGUF, the same repo: 129.7 GB)
 # installer keys the setup's quant list never names, whose files have a label of their own: DeepSeek's one old
 # "abliterated" alias (saguaro.py's DS4_ABL_ALIAS - newer installs record abliterated-128g/-256g, OTHERS' two).
 # quant_name and serve/models.py's quant_label read this one map (the model-names review's nit 3: the page's
@@ -184,6 +210,34 @@ QFN_SETUP_IDS = {GSQ_IQ3_S: "qwen3.8-flash-next-iq3_s", GSQ_CODER_IQ1_M: "qwen3.
 def qfn_setup_id(key: str) -> str:
     """A Qwen3.8-Flash-Next quant's setup id (qwen3.8-flash-next-ud-q4_k_xl)."""
     return QFN_SETUP_IDS.get(key, "qwen3.8-flash-next-" + key)
+# Inkling-2-Small (594B, the same engine and family): its GGUF (peasantsmith/Inkling-2-Small-GGUF, tools/ik2/
+# download.json's "small") - one more file set of the family, with its own name, config and defaults (model_key "ik2")
+IK2_SMALL = "Inkling-2-Small"
+IK2_SMALL_SHOWN = "Inkling 2 Small"
+IK2_SMALL_QUANT = "iq2_xxs-mix"
+# (its two file sets: IQ2_XXS-mix, ~150 GB - the setup's where it fits - and IQ1_S-mix, 129.7 GB - the setup's where
+#  the larger one does not fit; download.json's "small" and its "sizes").  The model's name alone: the setup picks
+IK2_SMALL_IQ1S = "iq1_s-mix"
+IK2_SMALL_QUANTS = (IK2_SMALL_QUANT, IK2_SMALL_IQ1S)
+IK2_SMALL_FILE_IDS = {"inkling-2-small-iq2_xxs-mix": IK2_SMALL_QUANT, "inkling-2-small-iq1_s-mix": IK2_SMALL_IQ1S,
+                      "inkling-2-small-iq1s": IK2_SMALL_IQ1S}
+IK2_SMALL_IDS = ("inkling-2-small", "inkling2-small", "ik2-small", *IK2_SMALL_FILE_IDS)
+
+
+def ik2_small_key(key) -> bool:
+    """Whether an Inkling 2 file set (the setup's key) is Inkling-2-Small's."""
+    return str(key or "").lower() in IK2_SMALL_QUANTS
+
+
+def ik2_fit_size(key) -> str:
+    """tools/ik2_fit.py's size of an Inkling 2 file set: "mini", "small" (IQ2_XXS-mix) or "small-iq1s" (IQ1_S-mix)."""
+    k = str(key or "").lower()
+    return "small-iq1s" if k == IK2_SMALL_IQ1S else "small" if k in IK2_SMALL_QUANTS else "mini"
+# files of another model than the family's shown name: its own name on screen.  Read by nothing here yet: shown() takes
+# the family's name and saguaro.py's ik2_cfg_shown names a Small install by hand - upstream reads this table there,
+# and it comes into play with the Small setup entry (REPORT-u85-merge.md, 1.2.6) that brings the file sets.
+SHOWN_KEY = {("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
+             ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
 # --mm3-quant also takes the tier as DeepSeek's --ds4-quant does (maya-xs), beside its first names (gguf-xs)
 MM3_QUANT_ALIASES = {"maya-xs": "gguf-xs", "maya-s": "gguf-s"}
 # Inkling 2 Mini: unsloth's UD-Q4_K_XL, its one file set - the setup ids it is asked for by (the first: the Models page's)
@@ -236,8 +290,8 @@ def config_stem(family: str, key: str | None) -> str | None:
         if key == CYBER_FROST_QUANT:
             return "maya-cyber-frost"
         return "maya-" + qfn_setup_id(key)
-    if family == "ik2":                                # (Inkling 2 Mini: UD-Q4_K_XL's name kept; a Strata pack its own)
-        return "maya-" + ik2_setup_id(key)
+    if family == "ik2":                                # (Inkling 2: Mini keeps UD-Q4_K_XL's name, a Strata pack its
+        return "maya-inkling-2-small" if ik2_small_key(key) else "maya-" + ik2_setup_id(key)   #  own; Small its own)
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
 
 
@@ -268,6 +322,9 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
             return "ik2", k
     if low == "hy4":                                   # (the model by its short name: its size then asked)
         return "hy4", None
+
+    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small: a file set by its id; the model: the larger)
+        return "ik2", IK2_SMALL_FILE_IDS.get(low, IK2_SMALL_QUANT)
     for f in ("deepseek", "minimax", "hy4"):
         if low == MODEL[f].lower():
             return f, None
@@ -275,7 +332,7 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"ik2" for an Inkling 2 config (saguaro-ik2), "minimax" for a MiniMax-M3.1-Flash config (saguaro-mm3), "qfn" for
+    """"ik2" for an Inkling 2 config (saguaro-ik2: Inkling-2-Mini and Inkling-2-Small), "minimax" for a MiniMax-M3.1-Flash config (saguaro-mm3), "qfn" for
     Qwen3.8-Flash-Next on saguaro-qfn (CYBER-FROST's quant too), "deepseek" for a DeepSeek-V4.1-Flash config (the
     engine's --pack: configs written before the programs got their Saguaro names count too), else "glm".
 
