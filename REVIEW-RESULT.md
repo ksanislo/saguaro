@@ -1,140 +1,132 @@
-# REVIEW-RESULT - E1 (1.2.6) ERNIE-5.5-Flash on saguaro-ds4 (round 2, the fix round)
+# REVIEW-RESULT - E2 (1.2.6) ERNIE-5.5 to 1M context on elastic caches
 
-**MERGE-WITH-NITS** - every round-1 BLOCKER and HIGH is fixed and verified in the tree and in the
-artifacts, the engine builds, the plan's four test modules pass (re-run here, one at a time), the
-generated file holds, and the OFF paths hold. What is left is three NITs and the INFOs the report
-already records; none of them is a code change this merge needs. The card run on mortar stays the
-first real exercise of the ERNIE path, as the report says.
+**MERGE-WITH-NITS** - the engine change is correct and the OFF paths are byte-identical, the
+`el_add_mu` guards the one concurrent `Pool::add` with no nested/non-reentrant acquire and no new
+stdout interleaving, the generated file is respected (`serve/qfn_engine.py` is out of the diff and
+`engines/` untouched), the CUDA sm_75 artifact builds `ds4_model.cu` with zero diagnostics and the
+HIP syntax check is rc=0, and all eight plan-named CPU modules re-run here one at a time match the
+report (8 / 213 / 43 / 8 / 22 OK; the three `test_docs_new_engines` failures are README-only and
+pre-existing since `README.md` is unchanged, and its former 4th - link resolution - now passes on
+the CHANGELOG `MODELS.md` link this step fixed). What is left are NITs and the engine's inherent
+fact that no CPU test can exercise `ds4_model.cu`: the card run stays the real test, as designed.
 
-Reviewed: `git diff fba6d7e02..HEAD` (18 commits: step 1, the `pr-1360` merge `24a6decc6`, step 2b,
-step 3, the round-1 review, and its fix round `f46e07a8c`..`58ba15478`). Everything below re-checked
-against HEAD, not against the FIX-REPORT's words.
+Reviewed: `git diff d11115314..HEAD` (6 commits: step 1 `4ca254476`, step 2 `a1ddf92f8` +
+`fe3517954`, step 3 `324d70a05`, the comment-only `04026c9d3`, the report `5b11d0e3c`). Every line
+re-checked against HEAD, not against the report's words.
 
-## Round-1 findings - all closed
+## Correctness - verified, no bug
 
-1. **Fixed, verified** - `f46e07a8c` commits the `}` at `src/ds4/ds4_model.cu:3878`: the `for (r < 3)`
-   body ends before `return true;` as in both parents, so an expert read pulls all three matrices
-   again. The compiler agrees: `ds4_model.cu.o` is newer than every `src/ds4` change
-   (obj 14:47 > last source write 14:34/commit 14:39) and `ninja -n saguaro-ds4` now lists only the
-   build-id stamp and its re-link. `scratch/c-sm75-e1/saguaro-ds4` (53 MB, 15:21) and
-   `scratch/fix/build.log` (no diagnostics) exist.
-2. **Fixed, verified** - `3a9f0067a`: `layer_state()` at `ds4_model.cu:7931`, called from the ERNIE
-   branch at `:7957`; the helper is byte-equal to `ed83c7f91:7209`'s and allocates what the
-   non-ernie inline block (`:8040-8052`) does, its last `dalloc` just returned instead of checked.
-   The ERNIE `continue` no longer skips an undefined call.
-3. **Fixed, verified** - `f3f223edf`: `grep remote_part\|part_from` over `src/ds4/*.{cu,cpp,hpp}` is
-   empty; the guard clause that referenced the part-rig our fork does not carry is gone.
-4. **Fixed, verified** - `d46192e4b`: `mla_kvb` converts through `maya::kernels::bf16_from_f32`
-   (`ds4_model.cu:24392`, `include/maya/kernels/bf16_bits.hpp:31`), same round-to-nearest-even;
-   `f32_to_bf16` appears nowhere. INFO kept: our helper lacks upstream's NaN-quieting branch
-   (`ed83c7f91:346-351`) - immaterial for `e4m3_host(w) * scale`, finite by construction.
-5. **Fixed, verified** - the build above; `bash scratch/fix/hip_syntax_check.sh` re-run here: **rc=0**
-   (`ds4_ernie_rx.cu` under `MAYA_USE_HIP`/`MAYA_DS4_IQ_ONLY` through `include/maya/hip_compat` over
-   `scratch/hipstub`); the report's step 2b/3/4/5 sections exist, and the step-4 note checks the
-   agreement the step-1 map demanded: the elastic pool's units stay per-conversation ckv/ik
-   (`:1837-1851`), the MLA rows are whole-context `dalloc`s into `d.caches` (`:24442-24443`), and
-   `slot_keep` carries them in the new section (`mla_slot` `:11837`, size `:11856`, restore check
-   `:12127` - all three consistent with `mla_row_b()` `:11836`). The hipcc device pass staying
-   ROCm-side is said in REPORT §5.
-6./7. **Fixed, verified** - the setup writes `--tp 1` and no `--threads` (`saguaro.py:7372`,
-   `keep_args` list `:7379-7380`); `ernie_supported` clamps `tp != 1` at `ds4_model.cu:24307-24311`
-   (whole-line stderr print), called at `:4169` - inside `load()` after `pk.load`/`g.from` and
-   **before** devices are picked and groups formed, so the clamp is seen everywhere; the group-width
-   clamp at `:4403` can only lower `tp`, so it survives, and the `load_dense` guard `:7953-7956`
-   stays as the backstop. The clamp-not-refuse choice is right: a one-GPU config that names no
-   `--tp` loads today through the group-width clamp, and refusing it would break working configs.
-   `--prefill-chunk` staying is correct too - `layer_chunk_ernie` is defined at `:20172` and
-   dispatched at `:20206`, and the stale upstream comment was fixed (`ed606680a`).
-8. **Fixed, verified** - `docs/MODELS.md:39, 297` now tell DeepSeek's own story (engine compiles for
-   HIP, gfx1201 checked; no AMD run of the ERNIE path measured) beside the measured side card, and
-   the HIP syntax check that was the condition for keeping AMD in the UI offer ran (5).
-9. **Fixed, verified** - `docs/ERNIE55.md:44` names `SAGUARO_DS4_SLOT_KEEP`, on by default
-   (`src/ds4/ds4_main.cpp:883`, `docs/SETTINGS.md:1821`).
-10./11. **Done** - tree clean at review time; the four plan-named modules re-run here, one at a time
-    (run log below). Coverage gaps stay as REPORT §5 states them, with one NIT below.
-12./21. **Done** - the `token_only_end` comment records the ERNIE exception without changing behaviour
-    (`serve/server.py:6695-6706`); `docs/ERNIE55.md:5` cites #1360 and the changelog line always did.
+- **Elastic MLA reservations vs the whole-context buffer are the same bytes.** `mla_cache_alloc`
+  reserves `m_cache` at row 1152 B ((`m_kv_lora` 512 + `m_rope` 64) x 2) and `m_ik` at 256 B
+  (`ix_hd` 128 x 2), `max_rows = max_context + 64` (`ds4_model.cu:24424-24426`); the fallback's
+  `dalloc(... cap*(m_kv_lora+m_rope) ...)` and `dalloc(... cap*ix_hd ...)` with `n` in *elements*
+  (`dalloc` at :2934-2938 does `n*sizeof(T)` = `cap*1152` / `cap*256` B) match those row bytes, and
+  match the pre-change lines byte for byte. `Pool::add` reserves address space and `grow` maps + zeroes
+  granules on demand (`ds4_elastic.hpp:113-123,152-183`); `bytes_for` (ratio 1) caps at `cap`, so a
+  grow never writes past the reservation.
+- **The OFF path is unchanged.** `DS4_ELASTIC_CONV=0`, no virtual memory, or a card with no
+  lendable tail all land on `pool == nullptr` and run the two `dalloc` calls with the original
+  arguments and order; `load_layer_ernie`'s `else` branch (`:24468-24476`) short-circuits the same
+  way, so nothing about the ERNIE load moved relative to `d11115314`.
+- **`el_layers_ok` / `el_take_refusal` are no-ops for DeepSeek.** The only place a non-MTP layer's
+  `n_exp` is zeroed is the `g.ernie` branch (`:4592-4594`), so the new `l.n_exp == 0` skip
+  (`:1858`) and `l.n_exp > 0` clause (`:10808`) can only fire for ERNIE's dense layer 0 - which is
+  exactly what lets ERNIE open the pool; V4.1 behaviour is untouched.
+- **`bm_stride()` (`:12306-12308`) is safe both ways.** It returns the old context-wide mask when
+  `g.cand_src >= 0`; the `64` floor applies only to a pack with no candidate source, where
+  `cand_blocks` (the sole writer of `d.bm`/`c.bm`, `:20378`, `:23809`) is gated by `l.cand_src`
+  (`= il == g.cand_src`, `:4599`) and never runs; allocation (`:4953`), the chunk layout
+  (`:5886`) and the checkpoint `put` all key off the same `bm_stride()`, so they agree.
+- **The no-lendable fallback covers the MLA caches too.** After `el.reset()` the reservations are
+  gone, so `mla_cache_alloc(..., whole=true)` re-`dalloc`s them whole (`:5402-5403`), and the loop
+  is a no-op for V4.1 (`l.mla` false everywhere outside ERNIE). The `d.caches` accounting is right:
+  `el_fill` has not run in that branch (`made==0`), so subtracting `made*gran` is a no-op and the
+  full whole-cache `dalloc`s restore the charge.
+- **Conversation 0's own reservations are correct** because `ernie_supported` refuses `--parallel`
+  (`:24300-24304`), so `o.seqs == 1`; the write guards `el_cover(sq_bound, ...)` (`:11997`
+  slot_load, `:22686`, `:23397`) back *all* of conversation 0's buffers - now including the MLA
+  rows - before a step writes them, and `slot_load` covers `n_pos` before `mla_slot` copies back in
+  (`:11996-11997`, `:12141`), while `seq_release`'s `Pool::release(0)` gives the MLA granules back
+  with the rest.
 
-## NITs (none blocks the merge)
+## Locks / threads / stdout - clean
 
-1. **`serve/test_server.py:3928` sits above two test classes** (`AllowNetworks` `:3932`,
-   `NetworkSettings` `:3975`): `python -m serve.test_server` runs **199** tests, and only
-   `python -m unittest serve.test_server` runs the full **213** (both all-green here). Pre-existing -
-   the file is untouched by this diff - but the report's "213 OK" is only reproducible with the
-   second form; worth knowing before the next person re-runs it. Moving the `__main__` block to EOF
-   is a one-line fix for whenever the file is next touched.
-2. **The CPU-lane SiTU branch is host-testable and untested.** `iq_cpu_gate_up`'s
-   `kIqActSitu` path (`src/ds4/ds4_iq_cpu.cpp:1123-1144`) is pure host code, but
-   `IqCpu::act` stays 0 in `ds4_iq_host_test` (`src/ds4/ds4_gguf_cpu.hpp:28-35`), so nothing runs
-   its epilogue offline. The FIX-REPORT's reason ("the kernels need a device") holds for the CUDA
-   half but not for this one; a host test comparing it against a `tanh/sigmoid` reference needs no
-   GPU. Not asked for by the plan; a line for the card-run round.
-3. **The step-5 build reused `scratch/c-sm75-e1` instead of a new dir** (plan: "a NEW scratch/ dir").
-   Justified and said in FIX-REPORT §5: a fresh configure re-runs FetchContent, and the plan itself
-   forbids downloads. Recorded so the deviation is a decision, not an oversight.
+- `el_add_mu` (`:1841`) wraps only the two `Pool::add` calls (`:24422-24427`); `Pool::add` reaches
+  no other mutex, so there is no nested/non-reentrant acquire and no lock-order cycle. It is the
+  only concurrent `Pool::add`: the source rows are added in the serial device loop (`:5031-5052`)
+  before the per-device `load_dense` threads spawn (`:5170-5177`).
+- No new stdout/stderr from the threaded path: `mla_cache_alloc` only sets `err` (returned, printed
+  serially), and `el_open`'s one message (`:1875`) runs in that serial loop.
 
-## INFO (state as merged; 4, 6 and 7's substance is already in REPORT §2)
+## Build / generated file - corroborated
 
-4. `src/ds4/ds4_kernels.cu:1035-1036`: `compress_kernel` stores `score + (ape ? ape[..] : 0.0f)` for
-   every pack; a `-0.0f` in a persisted state reads back `+0.0f` (softmax and values identical).
-5. `src/ds4/ds4_gguf.cu:1984` now passes `two_pass = true`: a hypothetical non-ernie pack of mixed
-   low-bit gate/up types is no longer refused in `iq_args` but fails one step later in
-   `ds4_iq::set_gate_up` on `graw == nullptr` (`src/ds4/ds4_iq.cu:2508` -> `fail("... not covered")`).
-   Error either way, no crash path, and no pack in this fork splits gate from up; fine as is.
-6. `src/ds4/ds4_gguf.cu:1662`'s `c0 % 128 == 0` scale-view assumption is upstream's and latent
-   (nothing builds unaligned FP8 views) - left, as round 1 said.
-7. Slot geometry is self-consistent and version-fenced: `slot_bytes` `:11856` = save `:11934-11940`
-   = restore check `:12127-12134`, all keyed on `l.mla`, which only a pack with `mla_layer_ids` -
-   which no existing pack has - ever sets.
-8. The two E4M3 decoders agree bit for bit: `e4m3_host` (`ds4_model.cu:24343-24347`, ldexp form) and
-    `e4m3_value` (`ds4_gguf.cu`, exponent-bias form) give the same F32 for all 256 bytes' values
-    (the two NaN patterns decode to 480 in both; the kernel's comment notes a checkpoint holds
-    none).
+- `ds4_model.cu` compiled with **zero diagnostics** at sm_75: `grep 'ds4_model.cu(' scratch/fix/e2-build.log`
+  is empty (all warnings are the pre-existing #177-D of other libs); `scratch/fix/e2-build2.log`
+  shows `ds4_model.cu.o` + `saguaro-ds4` relinked clean after the comment-only `04026c9d3`.
+- `bash scratch/fix/hip_syntax_check.sh` -> **rc=0** here (re-run). It parses `ds4_ernie_rx.cu`
+  (untouched by E2), not `ds4_model.cu`; E2's engine edits are HIP-neutral by construction (the HIP
+  `Pool` stub refuses `init`, so `mla_cache_alloc` takes the whole-buffer path and `add` is dead
+  but compiles) - the engine-wide HIP compile stays a ROCm box's job.
+- `serve/qfn_engine.py` is not in the diff and nothing under `engines/` changed, so the generated
+  file is untouched as required.
 
-## OFF-path check (feature off) - clean
+## Tests (re-run here, one at a time, on `/opt/llm/saguaro/.venv/bin/python`)
 
-Every branch in shared code sits behind a flag no existing pack or template sets:
-`g.ernie` (`Geo::ernie` from the pack), `g.edim()` (= `dim` unless ernie, `:593`), `l.mla`
-(`:1076`, needs `mla_layer_ids`), `m.fmt == kFmtF8` (no `kFmtF8` at base, so the dense F8 route
-takes only previously-refused packs), `g_act == kActSitu` (`ds4_gguf.cu:1570/1575`, set only by
-`set_expert_act` in `ernie_supported` (`ds4_model.cu:24315`, ernie packs only) and in the side
-card's own configure (`ds4_ernie_rx.cu:99`, itself ernie and opt-in)), `iq_args`' `two_pass`
-(default false), `act_out`/`act_split`'s new defaults (old values keep the old act exactly),
-`Model::eos()` returning `"1"` for every non-ernie pack (`:26051`) with `ds4_main.cpp:4820`'s
-`eos.empty()` fallback. Python: `ChatTemplate.ernie` / `maya_quants.ernie_key` gate every new
-branch (`serve/frontend.py:84-144`, `serve/server.py:3602/3622/6708`, `serve/models.py:902/975`);
-`strata_tokenizer.py` only adds the `ernie5` scheme; `lib.js` adds one `NAME_WORDS` entry. Apart
-from INFO 4 (a sign bit), the non-ernie paths compute what they computed at `fba6d7e02`.
+- `serve.test_ernie55` 8 OK; `serve.test_server` 213 OK; `tools.test_mem_vs_ctx` 43 OK;
+  `tools.test_ds4_pack` 8 OK; `tools.test_config_names` 22 OK; `ds4_cpu_prepare_stub_test` and
+  `ds4_iq_host_test` (CPU-only: `maya_kernels_cpu`) both OK / ALL OK, rc=0.
+- `tools.test_docs_new_engines`: 7 run, **3 fail** - all three read `README.md` (Inkling/Hy4 wording,
+  the `32` speed), and `README.md` is unchanged in the diff, so they are pre-existing at `d11115314`;
+  the former 4th failure (`test_links_resolve`, the CHANGELOG `](MODELS.md)` link this step retargets
+  to `docs/MODELS.md`) now passes.
+- The two C++ host tests compile `ds4_iq_cpu.cpp`, not `ds4_model.cu`, so they do not exercise this
+  change - their pass is regression-only (see NIT 4).
 
-## Brief items - each verified at HEAD
+## Nits / observations (none a merge blocker)
 
-- **Locks/threads/stdout**: the diff adds no mutex/`lock_guard` to `ds4_model.cu`/`ds4_main.cpp`;
-  the RX side card is byte-identical to what round 1 audited (one job in flight, release/acquire
-  pair, `RxStop` joins before the contexts go, every new line a whole stderr write) and nothing
-  touched it since the merge. The new `--tp` clamp line is one `fprintf(stderr)`.
-- **Generated file**: `serve/qfn_engine.py` is not in the diff; `tools/saguaro/extract_qfn_engine.py`
-  re-run here leaves it byte-identical (153 definitions) and `git status` stays clean;
-  `engines/qfn/` is untouched by the whole diff.
-- **Upstream's added files**: all eight byte-identical to `pr-1360`
-  (`serve/ernie55_encoding.py`, `serve/test_ernie55.py`, `tools/ds4/{pack_ernie55.py,ref_ernie55.py,
-  ernie55_chat_template.jinja,build_ernie_rx.sh}`, `src/ds4/ds4_ernie_rx.{cu,h}`): zero-line diffs
-  re-run here. Only docs and the wiring were ours; step 2b's own files (`download_ernie55.json`,
-  `LICENSE.ernie55`, the setup and page entries) are ours by right.
-- **No paths outside the repo, no secrets**: the diff's only absolute path is
-  `${ROCM_PATH:-/opt/rocm}` in `tools/ds4/build_ernie_rx.sh` (upstream's); `api_key` handling only
-  carries a user's existing value as the other families do; `download_ernie55.json` pins nothing yet
-  (empty `files`, said so) and carries no hashes pretending to be real.
-- **Licence**: `LICENSE.ernie55` is Apache 2.0 per the HF card, as the plan required; no logo
-  upstream, and `serve/web/lib.js` adds the name word only - correct.
+1. **LOW (robustness) - `el_open()` is called inside `mla_cache_alloc` outside `el_add_mu`**
+   (`:24420`). It is safe today because the serial source loop at `:5040` opens the pool before the
+   `load_dense` threads spawn (`:5170`), and ERNIE always carries at least one compressed
+   (`kv_src`) layer (a non-MLA ERNIE layer without a source is refused at `:24456`). If that
+   invariant ever broke (an all-MLA pack), the first `el_open()` from two `load_dense` threads would
+   race on the non-atomic `el_tried`/`el`. Cheap hardening: open the pool (or take the mutex) before
+   the threads.
+2. **NIT - `dense_bytes` still books whole-context MLA bytes** (`:4639`, value unchanged) for the
+   layer-split estimate even though with the pool open those bytes are address space at load.
+   Harmless on the single-GPU path (one GPU a layer; it only feeds a placement heuristic and the
+   expert-room estimate, and over-reserving is conservative), but on a multi-GPU ERNIE at 1M it
+   over-counts each MLA layer by ~1.2 GB against the split budget.
+3. **NIT - `set_up_ernie`'s extrapolation note keys on a hardcoded `131072`** (`saguaro.py:7454`)
+   while the menu is the `ERNIE_CONTEXTS` list; fine now, a magic number if the list changes.
+4. **NIT - no test covers the changed Python surface.** No test file references `ERNIE_CONTEXTS`,
+   `ernie_kv_gb`, `ernie_recommended_context` or `set_up_ernie`, and `tools.test_ds4_pack` does not
+   touch `geometry()`, so nothing asserts the menu reaches 1M, the worst-case fit rule, or that
+   `pack_ernie55.py` writes `max_position_embeddings`. `serve/test_dashboard.py:111-116` covers
+   `trained_context_ds4` reading ds4.txt but is not in the plan's run set. `trained_context_ds4`
+   (`serve/models.py:277-282`) reads the new key correctly (returns `None` for a missing/`0`/float
+   value, so the slider keeps its fallback range).
+5. **INFO - `serve/models.py:51` aliases `ERNIE_CONTEXTS = DS4_CONTEXTS`** (shared object), matching
+   the `MM3_CONTEXTS` precedent; safe while the menus stay read-only.
+6. **INFO - `CONTEXT_TESTED["ds4"] = 1048576` is per engine** (`serve/models.py:71`), so the
+   dashboard's "tested" reads 1M for ERNIE where 128K was measured - the report records this
+   (UI wording only).
+7. **NIT - the report's closing "Commits:" list omits `04026c9d3`** (the comment-only polish commit).
 
-## Run log (one at a time, all inside the worktree, no GPU, no servers, no downloads)
+## For the manager's card run (this fence could not do these - as the report lists)
 
-- `serve.test_ernie55`: **8 OK**. `serve.test_server`: **213 OK** (`python -m unittest`;
-  `python -m serve.test_server` gives 199 - NIT 1).
-- `scratch/c-sm75-e1/ds4_iq_host_test`: **ALL OK (0 failed)**; `ds4_cpu_prepare_stub_test`: **OK**
-  (both current with the tree: `ninja -n` says no work to do).
-- `ninja -C scratch/c-sm75-e1 -n saguaro-ds4`: only the build-id stamp + re-link pending - the
-  committed tree's `ds4_model.cu` is the one that compiled.
-- `bash scratch/fix/hip_syntax_check.sh`: **rc=0** (re-run).
-- `tools/saguaro/extract_qfn_engine.py`: byte-identical, tree clean.
-- `ds4_gguf_test` (compiles `ds4_gguf.cu`/`ds4_iq.cu`) needs a GPU - the card run, as REPORT §5 says.
+1. `python3 tools/mem_vs_ctx.py saguaro-ernie55.json --contexts 32768,1048576`: RSS / pinned / GPU
+   used equal within max(2%, 256 MiB) and the "a shared pool of Y MB" line equal. The pool line is
+   context-independent (`el_fill` sizes it from `DS4_ELASTIC_BUDGET_MB` plus a fixed per-buffer
+   slack, `:11312-11339`); the check's real crux is the context-stride **score slabs** which stay
+   whole by design - `d.scores` (W x cap) plus `c.scores` (AI x cap, `AI` floored to 32 past ~512K,
+   `:6013`) move ~65 MB + ~117 MB 32K->1M, i.e. ~180 MB: under the 256 MiB floor but **not** under
+   2% of a 12 GB card (~240 MB), so the 256 MiB floor is what carries the PASS. Confirm the actual
+   delta and that the log prints the elastic line, not "no card's expert tail can give the pool
+   granules ... caches allocated whole".
+2. A 1M ERNIE start (READY + VRAM equal to the 32K start), then a long conversation past the pool:
+   the "elastic ... takes X MB" / "experts give X MB" lines, give-back at request end, and a kept
+   conversation resuming its MLA rows through `slot_load`/`seq_release`.
+3. The 1M needle beside 128K (first plain-RoPE-past-trained-length run for the MLA layers; the pack's
+   YaRN factor is whatever the card's `config.json` carried).
+4. `ds4_gguf_test` (GPU) and the engine-wide HIP build + hipcc device pass of the rx objects - both
+   inherited from E1; the host side shares the new `load_layer_ernie` lines.
