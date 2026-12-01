@@ -42,24 +42,54 @@ plus the summary line instead of one page. The P124d parser/decision tests are k
 
 - `tools/page_check.py` - widened to the four pages (PAGES table, `view_drawn()`, `decide(..., view, name)`, per-page loop)
 - `docs/RELEASE-CHECKS.md` - the per-machine page bullet, + the automated-half sentence
-- `tools/test_page_check.py` - ViewMarker class, four-page real run, app-marker tripwire
-- `REPORT-w2-page-console-gate.md` - this report (force-added past the shared REPORT-*.md exclude, the house way)
+- `tools/test_page_check.py` - ViewMarker class, four-page real run, app-marker tripwire (+ the route-table pin)
+- `serve/web/chat-view.js` - the review round's fix: `onScroll` returns when the scroller ref is gone (the boot's
+  view switch unmounts the chat under a queued scroll - the flake that made this gate red)
+- `REPORT-w2-page-console-gate.md` - this report (committed as an ordinary file: no `REPORT-*.md` exclude exists in
+  this tree - `.gitignore` and the gitdir exclude carry none, and `git check-ignore` is clean for it; the wording
+  here said "force-added past the shared exclude" until the review's nit 4 corrected it)
 
 ## Tests run (all CPU-only: no engine, no GPU binaries; chromium runs `--headless --disable-gpu`)
 
 - `/opt/llm/saguaro/.venv/bin/python -m unittest tools.test_page_check -v`, stdin /dev/null:
-  after step 1 (old test file against the new tool): **9 OK**; after step 3 (final): **13 OK in 106 s** with
-  chromium 156 at /usr/bin/chromium - includes the live four-page run against the mock engine.
+  after step 1 (old test file against the new tool): **9 OK**; after step 3: **13 OK in 106 s** with chromium 156 at
+  /usr/bin/chromium. That flat number is not the whole story, and this is where the review said so (REVIEW-RESULT.md
+  HIGH): the same module run twice more on the same machine gave **run 1: 12 OK + 1 FAIL, run 2: 13 OK**. The FAIL
+  was the gate being right - loading `#monitor` logged `Uncaught TypeError: Cannot read properties of null (reading
+  'scrollHeight')`, an intermittent page-side race: a scroll queued while ChatPage was on screen is delivered after
+  the boot's `route()` switches to Monitor and the unmount nulls `scroller.current` (serve/web/app.js:121-122). Not
+  code this diff touched, but W2 made that red the always-run tools suite, so it was fixed here: the null-ref guard
+  in `onScroll` (`ea1d7f23e`, the guard chats.js:356 already had). Re-measured on the fixed tree: **13 OK three times
+  over** - 112.2 s / 108.7 s / 106.2 s (scratch/fix-module-run1.log, -run2, -run3) - and **12 direct `#monitor`
+  loads through the tool's own loader (8 sequential, 4 parallel) with 0 console errors**
+  (scratch/monitor_hammer.py -> scratch/fix-monitor-hammer.log). The flake was cold-start timing dependent (the
+  reviewer saw 1 FAIL in 2 module runs and 0 in 12 direct loads of their own), so the guard - not the run count - is
+  what closes it; a manager run on the machine where the race was easiest to catch is still worth it.
 - By hand against the same mock server: all four pages PASS ("all 4 page(s) loaded clean", exit 0, ~106 s), and a
-  dead port FAILs all four pages with exit 1.
+  dead port FAILs all four pages with exit 1. Re-run after the review round (scratch/fix-tool-run2.log): the four
+  PASS lines again, the chat one now printed as the bare base rather than `http://host/:`.
 - Scratch logs under `scratch/` (server log, exit note); `serve/qfn_engine.py` untouched (not generated - not needed).
+
+## Review round (REVIEW-RESULT.md)
+
+One FIX-FIRST - the flake above, closed by the page-side guard (`ea1d7f23e`) - and four nits, each with its own
+commit: the chat line prints the base it loaded (`c06074574`, corrected by `92102480c`, because the loaded URL must
+keep its `/` - chromium loses a `#hash` off a path-less `http://host#models`), the loading-screen rule said out loud
+in the tool's docstring and in the release-checks bullet (`5c05702dd`, `f07db4175`), the tripwire pinned to
+`app.js`'s route table beside the view classes (`45ddb5750`), and this report's exclude wording corrected.
+`FIX-REPORT.md` maps every finding to its commit or to the reason it was left, and lists what runs on a card. The
+round touched no GPU: it ran the plan's one module and the tool by hand against `serve.server --engine mock`.
 
 ## GPU tests for the manager
 
-Nothing GPU is owed by these three files (two Python, one doc). For completeness, the page line itself is a
+Nothing GPU is owed by these files (two Python, one JS guard, two docs). For completeness, the page line itself is a
 per-machine release item, not a GPU test - but running `python3 tools/page_check.py http://127.0.0.1:<port>`
 against a machine's LIVE install (engine loaded, under llama-swap where that is how the box runs) is exactly what
-docs/RELEASE-CHECKS.md now says to do on every machine at release; the browser side is CPU-only.
+docs/RELEASE-CHECKS.md now says to do on every machine at release; the browser side stays CPU-only (`--disable-gpu`).
+The round that adds it asks one thing of a card box rather than of a card: run the four-page line, and
+`python -m unittest tools.test_page_check` a couple of times, on the machine where the flake was easiest to catch -
+with a real model loaded the boot's chat -> Monitor switch races the first paint differently than the mock engine
+does, and the guard should read green there.
 
 ## Open questions
 
