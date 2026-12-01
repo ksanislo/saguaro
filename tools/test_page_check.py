@@ -1,8 +1,12 @@
-"""tools/test_page_check.py - P124d's page check: the CONSOLE-line parser on fixed chromium logs (both formats it
-writes, the new 'CONSOLE:1' and the old 'CONSOLE(34)', plus its own WARNING noise which must not count), the
-decision on fixed inputs (the shell, the loading screen, a console error on either, nothing drawn, and the class
-names that sit INSIDE .start but are not it), and the real check against a local `python -m serve.server --engine
-mock` on a free port - run only when this PC has a chromium (skipped otherwise, the tool's own SKIP case).
+"""tools/test_page_check.py - P124d's page check, widened by W2 to every page the server serves: the CONSOLE-line
+parser on fixed chromium logs (both formats it writes - the new 'CONSOLE:1', the old 'CONSOLE(34)' - escaped quotes,
+and chromium's own WARNING lines, which are not console messages), the decision on fixed inputs (the shell, the
+loading screen, a console error on either, nothing drawn, the class names that sit INSIDE .start but are not it, and
+W2's view markers - a shell that drew without its page's own view is a FAIL, chat-head is not the chat view,
+mon__scroll is not the Monitor, and the PAGES table is pinned to the root classes serve/web really writes), and the
+real check against a local `python -m serve.server --engine mock` on a free port, which loads the chat and the
+#models, #monitor and #settings pages - run only when this PC has a chromium (skipped otherwise, the tool's own
+SKIP case).
 
     python -m unittest tools.test_page_check -v
 """
@@ -40,6 +44,16 @@ DOM_START = '<!doctype html><html><body><div id="app"><div class="start"><div cl
             '</div></body></html>'
 DOM_NOTHING = '<!doctype html><html lang="en"><head></head><body><div id="app"></div>' \
               '<noscript><p>Saguaro\'s page needs JavaScript.</p></noscript></body></html>'
+# the same shell with one of the app's own views drawn in it (W2): the root elements carry the class the check asks
+# for; the parts inside are dash/underscore-joined and must not pass for the view
+DOM_CHAT = '<!doctype html><html><body><div id="app"><div class="shell"><main class="chat chat--empty">' \
+           '<header class="chat-head"></header></main></div></div></body></html>'
+DOM_MONITOR = '<!doctype html><html><body><div id="app"><div class="shell shell--closed"><main class="mon">' \
+              '<div class="mon__scroll"><div class="mon__page"></div></div></main></div></div></body></html>'
+DOM_MODELS = '<!doctype html><html><body><div id="app"><div class="shell"><main class="mon mdl">' \
+             '<div class="mon__scroll"><div class="mdl__page mdl-add"></div></div></main></div></div></body></html>'
+DOM_SETTINGS = '<!doctype html><html><body><div id="app"><div class="shell"><main class="chat"></main>' \
+               '<div class="dialog-scrim"><div class="dialog settings" role="dialog"></div></div></div></div></body></html>'
 
 
 class Parser(unittest.TestCase):
@@ -95,10 +109,61 @@ class Decision(unittest.TestCase):
         self.assertIn("2 console error(s)", reason)
 
 
+class ViewMarker(unittest.TestCase):
+    """W2: the shell stands for every page of the one-page app - the view's own root class is what says which
+    page drew, and a shell without its view (a view that throws during render) is the break this catches."""
+
+    def test_view_tokens_are_whole_class_tokens(self):
+        self.assertTrue(PC.view_drawn(DOM_CHAT, "chat"))
+        self.assertTrue(PC.view_drawn(DOM_MONITOR, "mon"))
+        self.assertTrue(PC.view_drawn(DOM_MODELS, "mdl"))
+        self.assertTrue(PC.view_drawn(DOM_MODELS, "mon"))          # Models' main is "mon mdl" as well
+        self.assertTrue(PC.view_drawn(DOM_SETTINGS, "settings"))
+
+    def test_nearby_class_names_are_not_the_view(self):
+        # chat-head is a header, mon__scroll and mdl__page are inner parts, dialog-scrim and settings-btn
+        # are the scrim and a button: none of them says the VIEW drew
+        self.assertFalse(PC.view_drawn('<header class="chat-head chat-head--float">', "chat"))
+        self.assertFalse(PC.view_drawn('<div class="mon__scroll mon__page">', "mon"))
+        self.assertFalse(PC.view_drawn('<div class="mdl__page mdl-add">', "mdl"))
+        self.assertFalse(PC.view_drawn('<div class="dialog-scrim"><button class="settings-btn">', "settings"))
+        self.assertFalse(PC.view_drawn(DOM_NOTHING, "chat"))
+
+    def test_shell_without_the_view_fails(self):
+        ok, reason = PC.decide([], DOM_SHELL, "mdl", "Models")     # the shell drew, the Models view did not
+        self.assertFalse(ok)
+        self.assertIn("shell drew", reason)
+        self.assertIn("Models", reason)
+        ok, reason = PC.decide([], DOM_MODELS, "mdl", "Models")    # and the right view on its page passes
+        self.assertTrue(ok)
+        self.assertIn("Models view", reason)
+        ok, reason = PC.decide([], DOM_CHAT, "chat", "chat")
+        self.assertTrue(ok)
+        self.assertIn("chat view", reason)
+        ok, reason = PC.decide([], DOM_SETTINGS, "settings", "Settings")
+        self.assertTrue(ok)
+        self.assertIn("Settings view", reason)
+
+    def test_pages_match_the_app(self):
+        # the page addresses and the markers the check asks for, against what serve/web writes today: a renamed
+        # root class or a changed hash route must trip here, not turn the check green over a page it no longer reads
+        want = {"chat": ("", "chat", "chat-view.js", 'class=${`chat'),
+                "Models": ("#models", "mdl", "models.js", 'class="mon mdl"'),
+                "Monitor": ("#monitor", "mon", "monitor.js", 'class="mon"'),
+                "Settings": ("#settings", "settings", "settings.js", 'class="dialog settings"')}
+        self.assertEqual({n for n, _, _ in PC.PAGES}, set(want))
+        for name, frag, view in PC.PAGES:
+            w_frag, w_view, file, marker = want[name]
+            self.assertEqual((frag, view), (w_frag, w_view))
+            self.assertIn(marker, (ROOT / "serve" / "web" / file).read_text(encoding="utf-8"),
+                          f"serve/web/{file} no longer writes the {name} view's root class {view}")
+
+
 @unittest.skipUnless(PC.find_browser(), "no chromium on this PC (the tool's own SKIP case)")
 class RealPage(unittest.TestCase):
-    """the tool end to end: the page a local mock engine serves really draws, and the check says PASS -
-    the exact first paint that killed 1.2.2 (startingView(null)) would now be a FAIL."""
+    """the tool end to end: every page a local mock engine serves really draws - the chat, Models, Monitor and
+    Settings - and the check says PASS for all four; the exact first paint that killed 1.2.2 (startingView(null)),
+    or a single view whose component throws, would now be a FAIL."""
 
     proc = None
 
@@ -136,12 +201,15 @@ class RealPage(unittest.TestCase):
         cls.log.close()
         Path(cls.log.name).unlink(missing_ok=True)
 
-    def test_the_page_load_passes(self):
+    def test_every_page_load_passes(self):
         r = subprocess.run([sys.executable, str(ROOT / "tools" / "page_check.py"), self.base],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(r.stdout.startswith("PASS"), r.stdout)
-        self.assertIn("the page drew", r.stdout)
+        self.assertNotIn("FAIL", r.stdout)
+        self.assertIn(f"PASS {self.base}: all {len(PC.PAGES)} page(s) loaded clean", r.stdout)
+        for name, frag, _ in PC.PAGES:
+            self.assertIn(f"PASS {self.base}/{frag}: the page drew its {name} view", r.stdout)
 
 
 if __name__ == "__main__":
