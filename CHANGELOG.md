@@ -494,6 +494,14 @@ Based on Project Maya v1.1.78.
   our adapters and our copy of `serve/test_inkling2_frontend.py` stayed, and upstream's duplicated test class - which
   adds only a `glm_dsa` case this tree has no flag for - was dropped.
 
+- **One break found on the way, fixed here**: the HIP `Range` of `src/ik2/ik2_vmm.hpp` for a ROCm without the virtual
+  memory API had no `resv.base` - the field the expert-pool give-way has read since the batch 6 - so `saguaro-ik2` did
+  not compile there at all; it built wherever `hipMemCreate` exists, which is every card test we run. The tool that
+  found it is `tools/hip_syntax_check.py` (gfx1201), where 81 of the 86 compiles are clean and the five that are not
+  are files this tree does not build - `src/ling`'s three, whose include path needs a target there is no target for,
+  and `glmd_batch.cu` / `glmd_dec.cu`, whose glm-dsa headers were dropped by path in M1; all five fail the same way on
+  the commit before this intake.
+
 ### Upstream Project Maya v1.1.85 - v1.1.86 taken in (2026-11-30)
 
 - **Inkling 2 Mini's engine** (`src/ik2`, reconciled as U85 with our 1.2.5 offload and lane work): `--gpus N` for
