@@ -423,6 +423,31 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
     return false;
 }
 
+// Hand the backing above `tok_end` back in every KV region of this GPU (kv_conv_advance / restore roll the cards
+// that already grew back when a later card refused, so refused requests do not ratchet physical backing up).
+// Granules wholly above `tok_end`'s row boundary unmap; every row the conversation can still read (its own span
+// never exceeds what a successful advance backed) keeps its granule, and no kernel of an earlier call can be
+// writing rows above the line the roll-back restores - those rows were not backed when its work was launched.
+void Model::kv_unback_gpu(Gpu& gp, int64_t tok_end) {
+    if (!elastic_kv_ || gp.kv_reg.empty() || gp.kv_backed <= tok_end) return;
+    set_dev(gp.dev);
+    const size_t gran = gp.gran;
+    for (auto& rg : gp.kv_reg) {
+        const uint64_t end_b =
+            std::min<uint64_t>(rg.mapped, align_up((uint64_t) std::max<int64_t>(tok_end, 0) * rg.row, gran));
+        while (rg.mapped > end_b) {
+            const uint64_t i = rg.mapped / gran - 1;
+            if (rg.h[i] != 0) {
+                vmm::unback(gp.kv_base, rg.off + (size_t) i * gran, gran);
+                vmm::release(rg.h[i]);
+                rg.h[i] = 0;
+            }
+            rg.mapped -= gran;
+        }
+    }
+    gp.kv_backed = tok_end;
+}
+
 // Give `need_b` of the expert pool back to the driver: the layer with the most giveable slots loses its top ones
 // (never below a route's experts + 2 spares, and only layers whose experts have a host-RAM or SSD copy the runtime
 // cache refills a miss from).  The slot tables follow, the CUDA graphs die (n_res is baked into their launches),
@@ -581,11 +606,16 @@ void Model::rope_raise() {
 // writes (the expert pool gives way if the driver says no), then the rope crossover for the same span.
 void Model::kv_conv_advance(int64_t tok_end) {
     if (elastic_kv_) {
-        for (auto& gp : gpus_)
-            if (!kv_back_gpu(gp, tok_end))
-                throw RouteError("ling: out of VRAM growing the context cache past " + std::to_string(tok_end) +
-                                 " positions (the expert pool is at its floor) - a shorter prompt, a larger "
-                                 "--expert-vram-gib headroom of the other cards, or --kv q8 helps");
+        std::vector<int64_t> was(gpus_.size());   // (what each card backed before this call: the roll-back line)
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            was[gi] = gp.kv_backed;
+            if (kv_back_gpu(gp, tok_end)) continue;
+            for (size_t rj = 0; rj <= gi; ++rj) kv_unback_gpu(gpus_[rj], was[rj]);
+            throw RouteError("ling: out of VRAM growing the context cache past " + std::to_string(tok_end) +
+                             " positions (the expert pool is at its floor) - a shorter prompt, a larger "
+                             "--expert-vram-gib headroom of the other cards, or --kv q8 helps");
+        }
     }
     if (yarn_elastic_ && rope_level_ == 0 && !conv_mrope_ && tok_end > c_.ctx_train && conv_hi_ <= c_.ctx_train)
         rope_raise();
@@ -5388,10 +5418,15 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     // elastic KV: back the span the restore writes before writing it
     if (elastic_kv_) {
         const int64_t n_snap = std::min<int64_t>((int64_t) snap.tokens.size(), (int64_t) o_.ctx);
-        for (auto& gp : gpus_)
-            if (!kv_back_gpu(gp, n_snap))
-                throw RouteError("ling: out of VRAM backing the context for a restore point of " +
-                                 std::to_string(n_snap) + " positions");
+        std::vector<int64_t> was(gpus_.size());
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            was[gi] = gp.kv_backed;
+            if (kv_back_gpu(gp, n_snap)) continue;
+            for (size_t rj = 0; rj <= gi; ++rj) kv_unback_gpu(gpus_[rj], was[rj]);
+            throw RouteError("ling: out of VRAM backing the context for a restore point of " +
+                             std::to_string(n_snap) + " positions");
+        }
     }
     size_t ki = 0, mi = 0;
     for (int il = 0; il < c.n_layers; ++il) {

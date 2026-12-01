@@ -519,6 +519,7 @@ private:
     // ---- elastic state (growable K/V, give-way expert pool, elastic YaRN) ----
     void kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b);  // VA for the whole ctx, backed from 0
     bool kv_back_gpu(Gpu& gp, int64_t tok_end);  // back tokens [0, tok_end); the expert pool gives way if asked
+    void kv_unback_gpu(Gpu& gp, int64_t tok_end);  // hand the backing above tok_end back (a refused grow's roll-back)
     void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
     size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
