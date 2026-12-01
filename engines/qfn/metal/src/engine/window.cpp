@@ -829,6 +829,18 @@ bool Window::init_slots(const std::vector<strata::core::SessionState*>& slots, s
 // window's head pick straight into out[], committed (its row is always kept: --batch-mtp stays off on Metal).
 bool Window::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                            std::string& err) {
+    // MP4 review F3: a deferred fold replays from the SHARED window scratch (qkvL_/alL_/beL_/zL_/ydump_) - the
+    // rows below write their own rows over it.  Land the main leg's pending fold here, where that scratch still
+    // holds the very commit it waits on (checkpoint_save's flush, the same parity); after this none survives
+    // into a slot's window.  A slot can never hold one: its row is T=1, and commit(1) never defers a fold.
+    if (!conv_.empty() && conv_[0]->pend_fold_ > 0) {
+        ConvState& m = *conv_[0];
+        std::vector<mtl::Dispatch> ds;
+        nb_ = false;
+        fold(m, ds, m.pend_fold_, 1 - m.hp_);
+        cx_->run_graph(ds);
+        m.pend_fold_ = 0;
+    }
     for (int t = 0; t < S; ++t) {
         const int b = rows[t];
         ConvState* c = b >= 0 && b < (int) conv_of_slot_.size() ? conv_[(size_t) conv_of_slot_[(size_t) b]].get()
