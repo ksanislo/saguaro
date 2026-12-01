@@ -22,7 +22,7 @@ Docs + one test only; no code under serve/ or saguaro.py was touched; nothing GP
    `reasoning_effort` / `reasoning.effort` / `chat_template_kwargs` / Anthropic `thinking.budget_tokens` /
    `output_config.effort`, the `repeat_penalty`/`repeat_last_n` aliases, `ignore_eos`, `logit_bias`,
    `logprobs`+`top_logprobs`, `loop_guard`, `turbo`, `priority` + `X-Saguaro-Priority`), the Responses allowed-field
-   set (anything else is a 400), and five short curl examples (chat, messages, responses, pull; the priority
+   set (anything else is a 400), and four short curl examples (chat, messages, responses, pull; the priority
    header is covered by the existing bullet and the field lists). The existing `8080` claim was checked against
    the code: saguaro.py's `--port` default is 8080 (the `serve.server` module's own CLI default is 8095, dev
    only) - kept as is.
