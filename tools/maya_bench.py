@@ -235,6 +235,34 @@ def engine_start_fingerprint(lines) -> dict:
     return out
 
 
+# the expert arena may differ a little between two builds: they size their caches slightly differently (the 12-01
+# release sweep refused pairs like 4417 vs 4420, 4651 vs 4654 and 1949 vs 1931, a difference far below what a
+# prompt-read or decode median can tell apart).  The settings that change the command - the batch window above all
+# (its own number, like the config's "parallel", context and kv, what bench_start_command builds) - stay strict.
+EXPERT_SLOT_TOL_PCT = 0.01
+EXPERT_SLOT_TOL_SLOTS = 32
+
+
+def fingerprint_pair(a: dict, b: dict) -> tuple:
+    """(the disagreements that refuse an A/B, the expert_slots difference that is allowed and must be said): the two
+    sides must have started the same engine (11-30 mortar batch 19b: 2443 expert slots with --batch against 2886
+    without, and the A/B read -25.9 % decode for the harness's own difference) - so every number the pair's INFO
+    lines carry must agree, expert_slots within EXPERT_SLOT_TOL_PCT / EXPERT_SLOT_TOL_SLOTS of the other's."""
+    bad, note = [], ""
+    for key, _rx in INFO_START_KEYS:
+        x, y = a.get(key), b.get(key)
+        if x == y:
+            continue
+        said = lambda v: v if v is not None else "not said"     # noqa: E731
+        if key == "expert_slots" and x is not None and y is not None and \
+                abs(x - y) <= max(EXPERT_SLOT_TOL_SLOTS, EXPERT_SLOT_TOL_PCT * max(x, y)):
+            note = (f"expert_slots {x} vs {y} ({y - x:+d}): allowed within the 1 % / {EXPERT_SLOT_TOL_SLOTS}-slot "
+                    "tolerance - the builds size their expert caches slightly differently")
+        else:
+            bad.append(f"{key}={said(x)} vs {said(y)}")
+    return bad, note
+
+
 def pct(new: float, base: float) -> str:
     return f"{(new - base) / base * 100.0:+.1f}%" if base > 0 else "n/a"
 

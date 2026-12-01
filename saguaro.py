@@ -6010,14 +6010,20 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     finally:
         learned.finish()
         shutil.rmtree(conv, ignore_errors=True)   # (the throwaway conversation folders go with the run)
-    # what each side's engine said about its own shape at load: a pair that starts with a different expert arena
-    # or batch window measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.
+    # what each side's engine said about its own shape at load: a pair that starts with a different batch window
+    # measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.  expert_slots is
+    # the one number with a tolerance: builds legitimately size their expert caches a little differently (12-01:
+    # 4417 vs 4420, 4651 vs 4654, 1949 vs 1931 refused runs that measured the same thing), said in the output.
     fp = {side: MB.engine_start_fingerprint(runs[side][0]["engine_lines"]) for side in ("this", "other")}
-    if fp["this"] != fp["other"]:
-        fail(f"--compare {spec}: the two sides did not start the same engine: this side's INFO said "
-             f"{fp['this'] or 'nothing about slots'}, the other's {fp['other'] or 'nothing about slots'}",
+    bad, slot_note = MB.fingerprint_pair(fp["this"], fp["other"])
+    if bad:
+        fail(f"--compare {spec}: the two sides did not start the same engine: " + ", ".join(bad) +
+             f" (this side's INFO said {fp['this'] or 'nothing about slots'}, the other's "
+             f"{fp['other'] or 'nothing about slots'})",
              "the A/B would measure that difference, not the builds - make both sides start the same command "
              "(the config, its \"parallel\" and this version's bench_start_command), then run it again")
+    if slot_note:
+        say("  " + slot_note)
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
     verdict, exact = MB.exact_verdict([r["tokens"] for r in runs["this"]], [r["tokens"] for r in runs["other"]])
     again = {k: MB.exactness(v[0]["tokens"], v[-1]["tokens"]) for k, v in runs.items() if len(v) > 1}
@@ -6033,6 +6039,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
         lines += [f"{side} build {names[side]}: {root}"] + [
             "  " + x for x in bench_text(ver, cfg_path, cfg, ctx, gpu_text, res[side], drafting, runs[side],
                                          t_quiet, t_all)[2:]]
+    if slot_note:
+        lines.append("engine start: " + slot_note)
     lines.append("exactness (greedy tokens of every bench request, this vs other, every pairing of rounds): " +
                  verdict + ("" if not exact else " - " + "; ".join(exact)))
     for side, d in again.items():

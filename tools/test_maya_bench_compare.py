@@ -203,5 +203,38 @@ class OtherBuildCmake(unittest.TestCase):
             self.assertEqual(self._flag(build, "--target"), "saguaro-qfn")   # (the top's custom target, unchanged)
 
 
+class InfoStartTolerance(unittest.TestCase):
+    """Defect 3: the INFO start check refused a pair whose expert arena differed by a few slots (12-01: 4417 vs
+    4420, 4651 vs 4654, 1949 vs 1931) - the builds size their caches slightly differently.  A small expert_slots
+    difference now passes and is said; everything that changes the command stays strict."""
+
+    def test_small_expert_slot_differences_pass_and_are_said(self):
+        for x, y in ((4417, 4420), (4654, 4651), (1949, 1931), (4000, 4040)):     # (4040: right on 1 %)
+            bad, note = MB.fingerprint_pair({"expert_slots": x, "batch_slots": 2},
+                                            {"expert_slots": y, "batch_slots": 2})
+            self.assertEqual(bad, [], (x, y))
+            self.assertIn(f"expert_slots {x} vs {y}", note)
+
+    def test_big_differences_stay_refused(self):
+        bad, note = MB.fingerprint_pair({"expert_slots": 1000}, {"expert_slots": 1200})   # 200 > 1 % / 32 slots
+        self.assertEqual(bad, ["expert_slots=1000 vs 1200"])
+        self.assertEqual(note, "")
+        bad, _ = MB.fingerprint_pair({"expert_slots": 4000}, {"expert_slots": 4041})      # just over the 1 %
+        self.assertTrue(bad)
+
+    def test_the_batch_window_and_one_sided_numbers_stay_strict(self):
+        bad, _ = MB.fingerprint_pair({"expert_slots": 4000, "batch_slots": 2},
+                                     {"expert_slots": 4000, "batch_slots": 1})
+        self.assertEqual(bad, ["batch_slots=2 vs 1"])
+        bad, _ = MB.fingerprint_pair({"expert_slots": 2443, "batch_slots": 2},
+                                     {"expert_slots": 2886})          # (the 11-30 pair, refused as ever)
+        self.assertEqual(bad, ["expert_slots=2443 vs 2886", "batch_slots=2 vs not said"])
+        bad, _ = MB.fingerprint_pair({"expert_slots": 4417}, {})      # (one side silent: another engine, not a
+        self.assertEqual(bad, ["expert_slots=4417 vs not said"])      #  rounding of the same arena)
+
+    def test_silent_engines_still_agree(self):
+        self.assertEqual(MB.fingerprint_pair({}, {}), ([], ""))       # (the line engines: no INFO numbers at all)
+
+
 if __name__ == "__main__":
     unittest.main()
