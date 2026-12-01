@@ -1290,15 +1290,14 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 live_tokens = sp.tokens;
                 live_pics = sp.pics;
                 if (in.pause.load())
-                    std::fprintf(stderr, "ling pause: read cut at %zu of %zu tokens; the conversation stands at %zu\n",
-                                 cur_pos, r.ids.size(), live_tokens.size());
+                    std::fprintf(stderr, "ling pause: read cut; the conversation stands at its %zu-of-%zu restore point\n",
+                                 live_tokens.size(), r.ids.size());
             } else {
                 live_tokens.clear();
                 live_pics.clear();
                 model.reset();
                 if (in.pause.load())
-                    std::fprintf(stderr, "ling pause: read cut at %zu of %zu tokens before its first restore point; "
-                                         "nothing to keep\n", cur_pos, r.ids.size());
+                    std::fprintf(stderr, "ling pause: read cut before its first restore point; the read goes back\n");
             }
             g_wd_busy.store(false);
             continue;
