@@ -396,8 +396,18 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
                 if (!vmm::back(gp.dev, gp.kv_base, rg.off + need[i].off, gran, got[i])) {
                     std::fprintf(stderr, "ling elastic: CUDA%d could not map a context-cache granule at +%llu\n",
                                  gp.dev, (unsigned long long) (rg.off + need[i].off));
-                    for (size_t j = 0; j <= i; ++j) vmm::release(got[j]);
-                    for (size_t j = i + 1; j < need.size(); ++j) vmm::release(got[j]);
+                    vmm::release(got[i]);   // (the chunk that would not map: held, never mapped - release it)
+                    // the granules THIS call already mapped go back the way they came (unback + release, and the
+                    // region's bookkeeping with them): releasing handles that rg.h/rg.mapped still record as
+                    // backed would hand the destructor a double release and the next grow a stale rg.mapped
+                    for (size_t j = 0; j < i; ++j) {
+                        Gpu::ElasticRegion& bj = gp.kv_reg[need[j].reg];
+                        const uint64_t k = need[j].off / gran;
+                        vmm::unback(gp.kv_base, bj.off + need[j].off, gran);
+                        vmm::release(bj.h[k]);
+                        bj.h[k] = 0;
+                        bj.mapped = std::min(bj.mapped, need[j].off);
+                    }
                     return false;
                 }
                 rg.h[need[i].off / gran] = got[i];
