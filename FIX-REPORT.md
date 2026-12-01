@@ -120,6 +120,13 @@ One module at a time, at this HEAD, CUDA sm_75 configuration, no GPU used:
 | `tools/saguaro/extract_qfn_engine.py` | `serve/qfn_engine.py` byte-identical, 153 definitions, tree clean after |
 | `tools/check_hip_compat.py` | rc=0 over `src/`, new `src/ling/ling_mv_heads.hpp` included (`*.hpp` is in `SOURCES`) |
 
+`scratch/l0-cfg/saguaro-ling` was run once **with no arguments**, which prints its env line and its usage and exits
+(`src/ling/ling_main.cu:448` and `:1494`): the first `cudaSetDevice` in that file is in `print_mem` (`:204-206`, a
+memory report this path never takes) and every other one is after a model load, so no device was touched - no model,
+no serving, as round 1's review did to the same binary.
+No other engine or test binary was executed here; the CUDA-linked ones the table does not name (`ling_kernels_test`,
+`ling_mixed_gu_test`, `ling_mv_heads_parity_test`) were only built.
+
 **Left for the manager, because they need a card** (all three build at sm_75 here, rc=0):
 `ling_mv_heads_parity_test` (new - minutes, no GGUF; the run that would have caught the blocker at
 speed), `ling_kernels_test`, `ling_mixed_gu_test`. And the two bigger owed runs: the end-to-end Ling
