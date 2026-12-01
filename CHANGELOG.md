@@ -115,6 +115,12 @@ the items marked as such.
   now says once that several conversations at once are not in the Mac build yet and answers one at a time,
   instead of claiming batch slots and dying at the first request; the setup no longer writes `--parallel` into a
   Metal config and says that plainly instead.
+- **The Qwen context menu on the Mac stops at the trained 262144:** the Metal window's K/V is lazy, so a bigger
+  ceiling would cost nothing at the load - but the window has no YaRN to reach past the trained context with:
+  it rotates with its own plain cos/sin table and never reads the resolved rope config, so the NVIDIA / AMD
+  engines' past-262144 entries (which just add YaRN args) would change no angle there. The menu stays at 262144
+  - the recommendation on a 32 GB Mac stays 32768 - until the Metal engine itself grows the table, and
+  `docs/METAL.md` says why.
 
 **Pascal (Qwen3.8-Flash-Next)**
 - **The bit-exact speed switches have Pascal twins, all off by default:** `SAGUARO_ATTN_V3` (the INT8 decode
@@ -128,7 +134,14 @@ the items marked as such.
   replacement, and a build folder whose cache still holds the old names re-configures from scratch on the next
   start), and naming sm_60/61/70 in `CMAKE_CUDA_ARCHITECTURES` builds them outright: upstream's
   `-DSTRATA_EXPERIMENTAL_SM60` gate is gone, the pre-Turing paths follow the arch list. Target and output names
-  (`saguaro-qfn`, the `libstrata_kq*` ABI) and the engine version string are unchanged.
+  (`saguaro-qfn`, the `libstrata_kq*` ABI) and the engine version string are unchanged. The runtime sm_60
+  defaults off-switch went the same way: the engine reads `SAGUARO_SM60_PERF` and no longer the old
+  `STRATA_SM60_PERF` (a hand-set one has no effect - the setup never wrote it).
+- **`SAGUARO_GDN_CHUNK` on a card that cannot launch the chunked kernels is ignored, not fatal:** forcing it
+  on a Pascal asked the kernel for 66 KB of dynamic shared memory, past the 48 KB per-block ceiling those cards
+  offer - the launch refused and the request died at 0 tokens. The engine now asks the card its own ceiling and
+  capability first: where the force cannot run it prints one line saying the switch is not available there and
+  answers with the default recurrence. Off, or on a card that can run it, nothing changes.
 
 **GLM-5.3-Flash**
 - **The 1M context costs nothing until it is used:** the elastic state is on by default now (`SAGUARO_GLM_ELASTIC`
@@ -175,6 +188,13 @@ the items marked as such.
   8K / 32K-token prompts (was 118 / 210 / 200) and answers 14-31 tok/s, with no swapping; on AMD Linux the setup
   writes `--ssd-cache auto` into DeepSeek GGUF configs - the experts neither VRAM nor RAM holds are read around
   the page cache (the engine turns it off where every expert fits in RAM). NVIDIA unchanged.
+- **Fix: the prompt stream waits the previous staging copy before reusing the ring** (#1382): with the CPU lane
+  on, the host-side wait and the ring-reuse wait could queue in the wrong order and a prefill could sit on a
+  staging buffer whose copy had not landed; the order is fixed, and the copied bytes are the same.
+- **`pack_gguf --engram` takes a single file, and can replace the tables** (#1386): the DeepSeek single-file
+  packer's `--engram` now accepts one `.gguf` as well as a folder, and given one against a quant that already
+  holds Engram tables it replaces that quant's own embedding tables (shapes checked, emptied shards dropped) -
+  Maya-S's trunk with a smaller IQ4_NL Engram GGUF, for instance.
 
 **MiniMax-M3.1-Flash**
 - **Elastic by default:** the index keys start at 32768 positions and take more as a conversation grows (where it
@@ -205,6 +225,10 @@ the items marked as such.
   growth read answered, 299 experts demoted, 1 GiB returned).
 - An offload-path start preloads its VRAM expert tier at the load, so the first requests no longer fetch every
   cold expert from the host.
+- **Fix: the two-GPU split stops pinning the other card's experts** (#1381): the host pin pass now plans the
+  `--gpus 2` split before it pins, so the experts that stay on GPU 1 are never pinned in host RAM beside them -
+  the pinned-expert figure at the load drops by GPU 1's share; the same bytes, read from the card that holds
+  them, and the same answers.
 - **"minimal" effort thinks a little (0.1), not not at all:** Inkling 2's own template has a `minimal` level of its
   own (thinking effort `0.1`); the server read every word without a number as thinking off, so `reasoning_effort:
   "minimal"` rendered as `none` (0.0) and the model answered without thinking. `minimal` now reaches its template as
@@ -259,10 +283,28 @@ the items marked as such.
   **High / Normal / Low** in a fixed eight-cell column (the dot for a level set on the conversation stays, and so does
   the dash for a row that carries none), and the column is headed PRIORITY. NOW and the Recent requests table keep the
   compact badge the web shows there. *(docs/MONITOR.md)*
+- **GLM, DeepSeek and MiniMax now report the request's own read progress:** their prompt-read lines carry
+  Qwen3.8's `new_read=` / `read_ms=` - this read's own tokens over its own running time - and the server takes
+  those for the conversation's read rate and clock instead of inferring them from the position fields; an engine
+  without the fields keeps the old fallback, and Hy4-Flash and Inkling 2 print no such fields, so they are
+  unchanged.
+- **The end-of-thinking rule needs the end-of-thinking token:** a DeepSeek-shaped prompt on a tokenizer that
+  names no `</think>` token was made to close its reasoning only on that token - one the engine could never
+  send - so the reasoning never closed and the request came back as the think-stop note with the answer sitting
+  unread inside the reasoning. The token-only rule now applies only where the vocabulary has the token; there
+  the text `</think>` closes the reasoning again. Packs whose tokenizer names the token (every real one so far)
+  behave exactly as before.
 - **Opening or reloading the web page no longer wakes an unloaded model behind llama-swap:** the Models page
   listed models through `/v1/models`, a model-routed path llama-swap starts a model for; it now reads
   llama-swap's own model list, and every request the page makes at load or on a timer waits for the model to be
   up.
+- **The web page's chat view no longer throws on a late scroll:** a scroll queued while the chat was on screen
+  could land after the page had switched to another view and unmounted it, and the handler tripped over its
+  gone view (the console error also reddened the page-load release check). The handler is guarded now.
+- **A model that fails to load now tells the supervisor why:** the failed-load health page set its
+  failure-seen flag before writing its answer, and under a supervisor (llama-swap) the stop that flag wakes tore
+  that very answer mid-write - the supervisor saw a cut poll, then a closed port, and never the failure. The
+  answer is written first and the flag set after; the failed page answers until it ends.
 - **`--bench --compare` works for QFN again:** the other commit's QFN engine now builds with this build's settings
   in the folder that engine actually lives in, and both sides of an A/B start from one engine command - so a
   batch-vs-solo pair can no longer read as a speed difference between the commits (one such pair faked -25.9 %
@@ -349,7 +391,8 @@ the items marked as such.
 - **Fix: an Inkling 2 tool result goes back under its tool's name.** The template writes a result's header as
   `<|message_tool|>NAME`; the OpenAI and Anthropic adapters pass a call's `id`, a result's `tool_call_id`
   (Anthropic's `tool_use_id`) and a tool message's `name` to it now, where they kept them for other models only - a
-  nameless result was why the turn after a tool call could come back empty (#1395).
+  nameless result was why the turn after a tool call could come back empty (#1395). *(changes answers: the turn
+  after a tool call is now prompted with its result's tool name.)*
 - **Docs:** running on selected GPUs under ROCm (#1408): `docs/ROCM-DEVICE-ALLOWLIST.md`. Not taken: upstream's
   `DS4_ARENA_THP` row (#1391) - this DeepSeek engine asks the arena for huge pages under `DS4_COPY_THP` already, so
   the row would document a switch that does nothing here.
