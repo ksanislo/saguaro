@@ -307,19 +307,29 @@ you and a low, capped key for agents:
  {"key": "k-for-agents", "priority": "low", "max_priority": "low", "name": "agents"}]
 ```
 
-**A conversation's own priority** (the Monitor's control). `POST /api/conversations/<id>/priority` with
-`{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names them;
-an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
+**A conversation's own priority** (the Monitor's and the chat's control). `POST /api/conversations/<id>/priority`
+with `{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names
+them; an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
 everything that conversation does. It beats what the conversation's requests ask for (the body field, the header,
 the config default), and it sticks while the conversation is in a slot or parked - gone when its row leaves the
-cache, after which the requests' own levels apply again as usual. An answer running now takes it at its next
-pause point: from the next tick its step-aside decisions run at the conversation's level - an agent's long answer
-can be pushed to `low` while it is being written and give its place up from there, or brought back to `high` and
-stop giving it up - and its claim in the queue moves to the new level when it does. `/metrics` conversations rows
+cache, after which the requests' own levels apply again as usual. A turn that is still WAITING moves in the queue
+the moment it is set: the place it stands in is found and regraded, so raising a queued turn to `high` puts it in
+front of the normals that arrived before it (and pushes it down again just as plainly). An answer running now takes
+it at its next pause point: from the next tick its step-aside decisions run at the conversation's level - an
+agent's long answer can be pushed to `low` while it is being written and give its place up from there, or brought
+back to `high` and stop giving it up - and its grant moves to the new level there. Where the engine cannot pause
+what it holds (a batch slot's prompt read on an engine that keeps no stopped read) the level applies from that
+turn's end, and both controls say so in their tooltip. The caller's key caps the set exactly as it caps a request's
+own level (g9): a key whose `max_priority` is `low` cannot raise a conversation above `low` - the answer carries
+the level it was allowed plus `"capped": true`, and the log says so once per key
+(`[saguaro] key 'agents': conversation priority high asked, low allowed`). `/metrics` conversations rows
 carry `"priority"` (the level the row runs at: the conversation's own when one is set, its running turn's
-otherwise, `null` for a parked row with neither) and `"priority_set"` (an override is set - the Monitor's
-"set here" dot). In the Monitor's Conversations card the `P` badge is the control: hover or tap it for the
-`H` / `N` / `L` choices; the level shows in the badge the moment the server has it.
+otherwise, `null` for a parked row with neither) and `"priority_set"` (an override is set - the "set here" dot). In
+the Monitor's Conversations card the `P` badge is the control: hover or tap it for the `H` / `N` / `L` choices; in
+the chat itself the same control sits in the header, keyed by the conversation the server names in the answer's
+stream (`strata_conv`, which only the app's own chats are sent), so what either shows is what the server says. A
+choice that no longer has a row to set - the conversation left the server's memory - is a 404 the page says out
+loud; the chat's next turn starts a new one.
 
 
 **An agent's alias at low** (the example below was validated with `llama-swap -validate` on llama-swap v260):
