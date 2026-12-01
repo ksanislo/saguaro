@@ -6165,16 +6165,26 @@ std::vector<int> lane_classes(const Model& M) {
     return cls;
 }
 
-// The per-PC calibration's file (SAGUARO_IK2_CALIB: its file, default ~/.maya/ik2-offload-calib.txt; "0" or empty: none)
-// and this GPU's, CPU's and lane's key in it; lane_calib_read: the key's last line (false: none kept yet)
+// The per-PC calibration's file (SAGUARO_IK2_CALIB: its file, default ~/.saguaro/ik2-offload-calib.txt - the dot-dir
+// every other file this install writes lives in, tools/maya_bench.py's ~/.saguaro/locks and ~/.saguaro/hot; "0" or
+// empty: none) and this GPU's, CPU's and lane's key in it; lane_calib_read: the key's last line (false: none yet)
 std::string lane_calib_path() {
     const char* ce = getenv("SAGUARO_IK2_CALIB");
     std::string cal_path = ce && *ce ? ce : "";
     if (cal_path.empty()) {
         const char* home = getenv("HOME") ? getenv("HOME") : getenv("USERPROFILE");
-        if (home) cal_path = std::string(home) + "/.maya/ik2-offload-calib.txt";
+        if (home) cal_path = std::string(home) + "/.saguaro/ik2-offload-calib.txt";
     }
     return cal_path;
+}
+// ... and upstream's name of the same file, read when ours has nothing for this key: an install that learned its lane
+// under Project Maya keeps its figures instead of re-measuring the CPU lane on every start. Only read - what is
+// learned from now on goes to ours. (SAGUARO_IK2_CALIB naming a file leaves no second one to look in.)
+std::string lane_calib_other_path() {
+    const char* ce = getenv("SAGUARO_IK2_CALIB");
+    if (ce && *ce) return "";
+    const char* home = getenv("HOME") ? getenv("HOME") : getenv("USERPROFILE");
+    return home ? std::string(home) + "/.maya/ik2-offload-calib.txt" : "";
 }
 bool lane_iq(int t) { return t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M; }
 // the lane's NUMA placement (ik2::lane::place): Inkling 2 Small's IQ experts by default (SAGUARO_IK2_LANE_NUMA=1: any
@@ -6265,24 +6275,14 @@ bool lane_init(Model& M, const std::string& want, int threads) {
             if (!np[e] && k-- == 0) return e;
         return 0;
     };
-    // The per-PC calibration (SAGUARO_IK2_CALIB: its file, default ~/.saguaro/ik2-offload-calib.txt; 0: measured every start,
-    // not kept): the lane's size and the split's figures measured once for this GPU, CPU and layer formats, kept
-    // under that key and read back on the next start (the decode re-times the lane as it goes either way).
+    // The per-PC calibration (SAGUARO_IK2_CALIB: its file, default ~/.saguaro/ik2-offload-calib.txt; 0: measured every
+    // start, not kept): the lane's size and the split's figures measured once for this GPU, CPU and layer formats,
+    // kept under that key and read back on the next start (the decode re-times the lane as it goes either way).
     const std::string cal_path = lane_calib_path(), key = lane_calib_key(M, threads);
     k::LaneCost cal{};
     int cal_thr = 0;
-    bool have = false;
-    if (!cal_path.empty() && cal_path != "0")
-        if (std::ifstream in(cal_path); in)
-            for (std::string ln; std::getline(in, ln);) {
-                std::istringstream is(ln);
-                std::string kk;
-                k::LaneCost t{};
-                int th = 0;
-                if ((is >> kk >> th >> t.cpu[0] >> t.cpu[1] >> t.fetch[0] >> t.fetch[1] >> t.gpu[0] >> t.gpu[1] >> t.lat) &&
-                    kk == key && th > 0)
-                    cal = t, cal_thr = th, have = true;   // (the last line of the key wins)
-            }
+    bool have = lane_calib_read(cal_path, key, cal, cal_thr);
+    if (!have) have = lane_calib_read(lane_calib_other_path(), key, cal, cal_thr);   // (a Maya install's file, read only)
     if (have) g_offs.lane->set_threads(cal_thr - 1);
     if (threads < 0 && !have) {   // the lane's size: counts below the CPU's cores timed on experts read from memory, the
                          // fastest kept (a smaller one within 5%) - a lane as wide as the CPU loses on a busy PC
