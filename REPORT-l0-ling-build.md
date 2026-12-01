@@ -262,7 +262,8 @@ points a reader at them for the port.
 
 `REVIEW-RESULT.md` (round 1) said FIX-FIRST on one finding: the adapter's `y` heads. Its five nits are
 the report's wrong reason, the missing test, the duplicated batch size, the `maya-ling` naming and the
-Models page listing Ling on AMD. Four commits, in order:
+Models page listing Ling on AMD. Four commits carry the changes, in order (the records of this round - this
+section, `FIX-REPORT.md`, and `a294208df`'s line-number corrections - follow them):
 
 1. `fa69b2d32` - **the blocker**: `mv_heads` advanced each head's `y` by `y_stride` **bytes** while
    the heads kernel (`v1.1.84:src/ds4/ds4_iq.cu:1554`, this tree's `src/hy4/ds4/ds4_iq.cu:1360`),
