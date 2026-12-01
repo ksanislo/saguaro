@@ -1,9 +1,10 @@
 // tests/ling_gu_clamp_test.cpp - maya-ling's CPU lane: the gate/up rows with a NEGATIVE swiglu limit (the post-SiLU clamp
 // Ling's GGUF asks for: h = min(silu(g), L) * clamp(u, -L, L), L = -limit) against ggml-cpu's own dot, bit for bit.
-// src/ds4/ds4_iq_cpu.cpp is built here with MAYA_LING_SWIGLU, as the maya-ling target builds it (every other engine builds
-// it without; the same rows with limit > 0 and limit == 0 are checked too, they must keep their own meaning).
+// src/hy4/ds4/ds4_iq_cpu.cpp (the copy saguaro-ling builds) is built here with MAYA_LING_SWIGLU, as the saguaro-ling
+// target builds it (every other engine builds it without; the same rows with limit > 0 and limit == 0 are checked too,
+// they must keep their own meaning).
 // Every ggml type a Ling GGUF's experts use, 1 to 5 tokens a call, whole matrices and ranges that start mid-way.  No GPU.
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/hy4/ds4/ds4_gguf_cpu.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"
