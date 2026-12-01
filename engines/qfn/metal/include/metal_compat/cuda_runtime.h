@@ -62,6 +62,7 @@ struct cudaPointerAttributes { cudaMemoryType type = cudaMemoryTypeUnregistered;
 inline cudaError_t cudaGetLastError() { return strata::gpu::get_last_error(); }
 inline cudaError_t cudaPeekAtLastError() { return strata::gpu::peek_last_error(); }
 inline const char* cudaGetErrorString(cudaError_t e) { return strata::gpu::error_string(e); }
+inline const char* cudaGetErrorName(cudaError_t e) { return strata::gpu::error_string(e); }   // (Metal: no separate name)
 inline cudaError_t cudaGetDevice(int* d) { return strata::gpu::get_device(d); }
 inline cudaError_t cudaSetDevice(int d) { return strata::gpu::set_device(d); }
 inline cudaError_t cudaGetDeviceCount(int* n) { return strata::gpu::device_count(n); }
