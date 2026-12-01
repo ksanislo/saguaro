@@ -3,10 +3,10 @@ parser on fixed chromium logs (both formats it writes - the new 'CONSOLE:1', the
 and chromium's own WARNING lines, which are not console messages), the decision on fixed inputs (the shell, the
 loading screen, a console error on either, nothing drawn, the class names that sit INSIDE .start but are not it, and
 W2's view markers - a shell that drew without its page's own view is a FAIL, chat-head is not the chat view,
-mon__scroll is not the Monitor, and the PAGES table is pinned to the root classes serve/web really writes), and the
-real check against a local `python -m serve.server --engine mock` on a free port, which loads the chat and the
-#models, #monitor and #settings pages - run only when this PC has a chromium (skipped otherwise, the tool's own
-SKIP case).
+mon__scroll is not the Monitor, and the PAGES table is pinned to the root classes serve/web really writes and to
+the hash routes serve/web/app.js routes them by), and the real check against a local
+`python -m serve.server --engine mock` on a free port, which loads the chat and the #models, #monitor and
+#settings pages - run only when this PC has a chromium (skipped otherwise, the tool's own SKIP case).
 
     python -m unittest tools.test_page_check -v
 """
@@ -157,6 +157,14 @@ class ViewMarker(unittest.TestCase):
             self.assertEqual((frag, view), (w_frag, w_view))
             self.assertIn(marker, (ROOT / "serve" / "web" / file).read_text(encoding="utf-8"),
                           f"serve/web/{file} no longer writes the {name} view's root class {view}")
+        # and the hash routes themselves: serve/web/app.js route() is where the PAGES addresses come from, so a
+        # renamed route trips here too - the CI runners have no chromium to fail the real load on
+        app = (ROOT / "serve" / "web" / "app.js").read_text(encoding="utf-8")
+        body = app[app.index("function route()"):]
+        body = body[:body.index("\n}") + 2]
+        for _name, frag, _view in PC.PAGES:
+            self.assertIn("!h" if not frag else f'h === "{frag[1:]}"', body,
+                          f"serve/web/app.js no longer routes the {frag or 'chat (no hash)'} page")
 
 
 @unittest.skipUnless(PC.find_browser(), "no chromium on this PC (the tool's own SKIP case)")
