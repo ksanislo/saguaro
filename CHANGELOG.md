@@ -149,6 +149,15 @@ the items marked as such.
   past it, and the prompt chunk no longer shrinks with the ceiling, so a 20K read at 1M ran 0.99x the 32K time with
   0 MiB pinned at the load; the setup's context menu reaches 1048576. `SAGUARO_GLM_ELASTIC=0` (what the AMD configs
   write - the elastic path is CUDA-only) is the old whole-context carve.
+- **The dense one-token Q4_K GEMVs run in one persistent launch** (#1413): a decode token's dense projections
+  (KDA q / k / v, the attention outputs, the shared experts) go as one launch with the rows through a `cp.async`
+  ring, each row's sum through `mv`'s butterfly order, CPU-verified identical to `mv`'s kernels here (author:
+  decode 39.8 -> 43.9 tok/s on a CMP 170HX, KL 0 - upstream's shipped reduce mixed the rows of every width but
+  16384, so that KL cannot have covered them; this port fixes the mixing, and the sm_80+ A/B + KL/top-token
+  check stays owed before the claim is ours).
+  It takes a card whose block can hold 163,840 bytes of shared memory - sm_80 / sm_90 / sm_100 data-centre parts;
+  T4, P40, V100, RTX 30-50 and AMD keep `mv`'s kernels, and `SAGUARO_GLM_DENSE_MV=0` gives them back everywhere.
+  NVIDIA only.
 
 **Hy4-Flash**
 - **The K/V grows with what a conversation writes** (CUDA): the streamed host rows pin in 32K-position steps (the
@@ -195,6 +204,14 @@ the items marked as such.
   packer's `--engram` now accepts one `.gguf` as well as a folder, and given one against a quant that already
   holds Engram tables it replaces that quant's own embedding tables (shapes checked, emptied shards dropped) -
   Maya-S's trunk with a smaller IQ4_NL Engram GGUF, for instance.
+- **The CPU lane's idle spin reads the clock 256x less often** (#1417): the lane's wait loop asked the vDSO clock
+  on every spin, which was a third of the lane's samples in a profile; the deadline is now checked every 256th spin,
+  a batch still wakes on the first spin that sees it and the answers are untouched.
+- **New opt-in `DS4_EXL3_NT`** (#1428): the EXL3 decode kernels can read their weight tiles as nontemporal loads -
+  on gfx11 `slc dlc`: L0/L1 hit-evict, L2 stream, no allocation in the Infinity Cache, so weights a decode step
+  reads once stop evicting what the card reads again. `1` the expert windows, `2` the dense GEMVs, `3` both,
+  `DS4_EXL3_NT<dev>` for one device; **off** by default and the values loaded are the same, so outputs are
+  identical - the 9070 XT numbers are owed before any config turns it on. AMD only.
 
 **MiniMax-M3.1-Flash**
 - **Elastic by default:** the index keys start at 32768 positions and take more as a conversation grows (where it
@@ -322,6 +339,12 @@ the items marked as such.
   the padding beside it) gives up whole columns - Recent requests its API and Prefill, the GPUs table its Load
   bar - rather than show its own numbers as "…", and a duration or counter past its field's top reads the top
   ("99:59:59", "99+"). *(docs/MONITOR.md)*
+- **Fix: a GLM tool call that smuggles serialized tool markup through is rejected** (#1412): a call that hides
+  `<arg_key>` / `<arg_value>` text inside a parameter its tool's schema does not declare made the client receive a
+  broken arguments object; the request now fails with a 400 (an error chunk on a stream) naming the field, and a
+  quoted `<arg_key>` inside a declared parameter's value stays ordinary text, as before. OpenAI and web API calls
+  under the GLM template, where the schema does not open extra properties; other templates and open schemas
+  unchanged.
 
 **Upstream (Project Maya v1.1.88)**
 - **GLM-5.3-Flash with part of the model in RAM: about 8% faster decode** (#1347, upstream's `--bench` Maya-S on one

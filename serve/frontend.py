@@ -770,6 +770,7 @@ CALL_END = "</tool_call>"
 FUNC_START = "<function="                       # Qwen's form: <function=NAME><parameter=P>V</parameter>...</function>
 ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # GLM's form: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
+_TOOL_PROTOCOL_MARKUP = re.compile(r"</?(?:arg_key|arg_value|tool_call|function|parameter)\b", re.IGNORECASE)
 
 
 def _arg_value(value: str, declared) -> object:
@@ -1495,7 +1496,7 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, inkling: bool = False,
-                 inkling_note: bool = False, quoted_think_end: bool = False):
+                 inkling_note: bool = False, quoted_think_end: bool = False, reject_tool_protocol: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1504,6 +1505,7 @@ class OutputParser:
         # MiniMax's </mm:think>, Hy4's suffixed tag and QFN's are single tokens too); a vocabulary with none - Inkling
         # 2, whose reasoning ends at segment marks - keeps the text search.
         self.token_only_end = token_only_end
+        self.reject_tool_protocol = reject_tool_protocol
         self.quoted_think_end = quoted_think_end   # (#1407: a template whose thinking ends as text keeps a quoted tag)
         self._think_tail = ""
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
@@ -1591,6 +1593,8 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sunknown = None
+        self.sjval = None            # pieces of an undeclared jstr value, held with its prefix (see _jval)
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
 
@@ -1598,10 +1602,37 @@ class OutputParser:
         self.scall = ToolCall(name=name, arguments={})
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        parameters = (self.schemas.get(name) or {}).get("parameters") or {}
+        props = parameters.get("properties") or {}
         self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+        self.scheck_unknown = (self.reject_tool_protocol and bool(props)
+                               and parameters.get("additionalProperties", False) is False
+                               and not parameters.get("patternProperties"))
         out.append(Event("tool_start", call=self.scall))
         args("{")
+
+    def _raw_prefix(self, value) -> str:
+        if self.sunknown is None:
+            return ""
+        name, prefix = self.sunknown
+        self.sunknown = None
+        if isinstance(value, str) and _TOOL_PROTOCOL_MARKUP.search(value):
+            raise ValueError("Generated tool call does not match the expected arguments: "
+                             f"undeclared field {name[:80]!r} contains serialized tool markup")
+        return prefix
+
+    def _jval(self, tail: str) -> str:
+        """The held pieces of an undeclared field whose value streams as a quoted string (the jstr arm):
+        nothing of it may go out before _raw_prefix has checked the whole value and released the "name":
+        it held - `tail` completes the JSON text for the decode when the call ended inside the string."""
+        pieces = self.sjval or ""
+        self.sjval = None
+        whole = pieces + tail
+        try:
+            v = json.loads(whole)
+        except ValueError:
+            v = whole
+        return self._raw_prefix(v) + pieces
 
     def _scan(self) -> list[Event]:
         """Advance the streaming view of the call body in self.buf (see stream_tools)."""
@@ -1645,7 +1676,12 @@ class OutputParser:
                 if not after[v0:].startswith(ARG_VAL):
                     return out
                 pname = stripped[len(ARG_KEY):k1].strip()
-                args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
+                prefix = ("" if self.sfirst else ",") + json.dumps(pname) + ":"
+                if self.scheck_unknown and pname not in self.sdeclared:
+                    # Wait for the value before sending an undeclared field to the client.
+                    self.sunknown = (pname, prefix)
+                else:
+                    args(prefix)
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
                 if self.sdeclared.get(pname) == "string":
@@ -1705,9 +1741,15 @@ class OutputParser:
                 # DsmlRewriter's value: JSON string content between quotes as it is written (its closing quote comes
                 # with the end tag), or a string="false" value whole.  A value that is not complete yet is a string's:
                 # its pieces go out as they are (issue #403); one that arrives complete takes the raw path.
+                # An undeclared field holds its pieces with its prefix (see _jval): #403 streams values the client
+                # is entitled to, not the markup a held field must be checked for first.
                 end = rest.find(self.vend)
                 if end >= 0 and self.sval_started:
-                    args(rest[:end])                 # (its last piece and the closing quote)
+                    if self.sunknown is not None:
+                        self.sjval = (self.sjval or "") + rest[:end]
+                        args(self._jval(""))         # (check + prefix + the pieces, in order)
+                    else:
+                        args(rest[:end])             # (its last piece and the closing quote)
                     self.sp += end + len(self.vend)
                     self.ss = "between"
                     continue
@@ -1716,7 +1758,10 @@ class OutputParser:
                     continue
                 if not rest or (not self.sval_started and rest[0] != '"'):
                     return out                       # (a string="false" value: complete at its end tag)
-                args(rest)
+                if self.sunknown is not None:
+                    self.sjval = (self.sjval or "") + rest
+                else:
+                    args(rest)
                 self.sp += len(rest)
                 self.sval_started = True
                 return out
@@ -1734,7 +1779,7 @@ class OutputParser:
                     v = json.loads(value)
                 except ValueError:
                     v = value
-                args(json.dumps(v, ensure_ascii=False))
+                args(self._raw_prefix(v) + json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(self.vend)
                 self.ss = "between"
             else:
@@ -1746,10 +1791,13 @@ class OutputParser:
         if self.scall is None or self.ss == "done":
             return out
         tail = ""
-        if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
+        if self.ss == "str":
             tail += '"'
+        elif self.ss == "jstr" and self.sval_started:
+            tail += (self._jval('"') if self.sunknown is not None else "") + '"'
         elif self.ss in ("raw", "jstr"):
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            value = self.buf[self.sp:].strip("\n")
+            tail += self._raw_prefix(value) + json.dumps(value)
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"

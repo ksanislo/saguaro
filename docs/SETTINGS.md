@@ -101,6 +101,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_PREFILL_LEND_PCT`, `SAGUARO_GLM_PREFILL_MB` | 90 or 85, unset | `--prefill auto`: the share of each card's expert-pool slots a prompt may borrow for its buffers: 90 when at least 90% of the experts' bytes are held pinned (in VRAM or the RAM tier), else 85 - or a fixed budget in MB |
 | `SAGUARO_PREFILL_FAST_DEQUANT` | 1 | Prompts: IQ2_XXS / IQ2_S experts dequantized to FP16 for the FP16 expert path (`SAGUARO_GLM_PREFILL_BLAS`) by Saguaro's own kernel - bit-identical to ggml's, about twice its speed on a CMP 170HX. `0` = ggml's. NVIDIA only. |
 | `SAGUARO_GLM_LEND_PARK_LRU` | 1 | when a prompt borrows the pool's tail, an expert leaving VRAM is moved over a RAM-tier expert of a lower use count - and, at `1`, on equal counts over the one used less recently (the counts age, so most are equal). A V100, Maya-S24, 512 tokens after a fresh 24K prompt: disk reads 520-578 -> 309-337, decode +2-5%. `0` = a strictly lower count only (before v1.1.21). `SAGUARO_GLM_TIER_DIAG=1` counts the disk reads by cause (`SAGUARO_GLM_TIER_DIAG_EVERY`: every N boundaries, 64) |
+| `SAGUARO_GLM_DENSE_MV` | 1 where it fits (per card) | GLM decode: the one-token Q4_K GEMVs of the dense weights, with the BF16 jobs of the same input, in one persistent launch an input width (`src/kernels/cuda/glm_dense_mv.cuh`): rows through a `cp.async` ring, each row's sum taken through `mv`'s butterfly order (CPU-verified identical here; upstream's shipped `reduce_rows` folded different rows' partials together at every width but 16384 - fixed in this port, and the on-card KL/top-token identity check is owed). It runs on cards whose block can take up to 163,840 bytes of shared memory: sm_80 / sm_90 / sm_100 data-centre parts (A100, CMP 170HX, H100, B200); RTX 30 / 40 / 50 cards (99 KB), older cards and a mixed rig's other cards keep `mv`'s kernels. `0` = `mv`'s kernels. CUDA only. |
 | `SAGUARO_GLM_PREFILL_TAIL_SKIP` | on | single-device prompts without a loaded NextN/MTP block: skip the last layer's attention output projection and FFN after updating all its caches; `0` restores the full computation. Splits and `GLM_CB_DIR` seam dumps keep the full path |
 | `SAGUARO_GLM_PREFILL_WINDOW` | the chunk's tokens | prompts: the expert output rows kept on the GPU at once - each expert set's rows are added into the layer's output as the window fills, instead of every routed row waiting for one combine (~40 KB a token instead of ~185, so a chunk holds ~2x the tokens); `0` = every row (the old layout) |
 | `SAGUARO_GLM_PREFILL_FUSED` | on for gfx1151 and gfx1100 | HIP with MMQ built: fused int8 WMMA gate/up, clipped SwiGLU and down for GLM routed experts (4096/2048 geometry and covered IQ types). `0` retains MMQ and its scratch layout. Strix Halo measured +13.2/+7.5/+4.8% prompt speed at 4K/8K/16K on the v1.0.16-based prototype; with the wmma2 attention on a Radeon 8065S (Windows, Maya-S), 3K / 8K-token prompts 233 / 253 -> 271 / 278 tokens/s. 4x RX 7900 XT (gfx1100, Maya-S24, ROCm 10): +5-13% at 1.3K-16K-token prompts. Other AMD architectures retain MMQ. |
@@ -2095,6 +2096,22 @@ path; unset it or use `1` to restore automatic single-row selection. Use this ex
 
 The input-split planner stays unchanged, preserving the order of partial sums. This does not expand weights, reserve
 another expert cache, or change model quantization. It affects native EXL3 matrix jobs; GGUF jobs use their own path.
+
+## HIP EXL3 nontemporal weight loads (opt-in)
+
+`DS4_EXL3_NT` makes the EXL3 decode kernels of a device read their weight tiles as nontemporal loads. On gfx11 these
+are `slc dlc` loads: hit-evict in L0 and L1, stream in L2, and no allocation in the MALL (Infinity Cache), so weights a
+decode step reads once do not displace what the device reads again. The values are the same, so outputs are identical.
+
+| Value | Kernels |
+|---|---|
+| `0` (default) | none |
+| `1` | expert windows (`win_gu`, `win_down` and their mixed-K forms) |
+| `2` | dense matrix-vector jobs (`mv_kernel`) |
+| `3` | both |
+
+`DS4_EXL3_NT<dev>` (for example `DS4_EXL3_NT2=1`) sets it for one device and takes precedence over `DS4_EXL3_NT`. A
+window whose groups take more than one pass of eight entries reads its tiles again and keeps the cached loads.
 
 Validation command after building `exl3_test` on an idle GPU:
 
