@@ -1091,21 +1091,21 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     endif()
   endif()
 
-  # saguaro-ling: Ling-3.2-air (llama.cpp's bailingmoe3): its own engine (src/ling) on saguaro-ds4's ggml block-type
-  # GEMVs (src/ds4/ds4_iq), saguaro-hy4's small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_70+ on Linux and
+  # saguaro-ling: Ling-3.2-air (llama.cpp's bailingmoe3): its own engine (src/ling) on the ggml block-type GEMVs of
+  # the ds4 module it builds (src/hy4/ds4, the copy saguaro-hy4 builds: iq::mv_heads and the iq_cpu_q4x_* CPU lane
+  # are in it and not in src/ds4's), saguaro-hy4's small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_70+ on Linux and
   # Windows, AMD (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
   # kernel is CUDA's only) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
   option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
-  # EXCLUDE_FROM_ALL on all five saguaro-ling targets (U84b step 3, review fix 4): two of its fourteen
-  # objects still fail against this tree's src/ds4 (the other twelve, glmd_dec.cu and glmd_batch.cu among
-  # them, compile): ling_model.cu wants maya::ds4::gguf::iq::mv_heads (:2127, 2142, 4108, 4130), which this
-  # tree carries only in its nested src/hy4/ds4 copy of ds4_iq.cuh (:168) while the flat src/ds4 one this
-  # target's -I order picks has mv alone; and ling_parity.cpp pulls in both copies of ds4_gguf_cpu.hpp
-  # (its own include the flat one, src/hy4/hy4_lane.hpp:15 the nested one), which define the same
-  # maya::ds4::gguf entities twice. The setup, the Models page and the server wiring land either way, and
-  # the setup refuses the model until the port lands (saguaro.py LING_PORT_PENDING); the port is tracked in
-  # FIX-REPORT-u84b.md. Build them by name with cmake --build . --target saguaro-ling.
+  # All five saguaro-ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0:
+  # the CUDA sm_75 build gets through 14 of 14 objects and links (REPORT-l0-ling-build.md, which also carries the
+  # port's two items - the ds4 copy above, and upstream v1.1.84's MAYA_LING_SWIGLU clamp hooks, added to this copy's
+  # ds4_iq.cu / ds4_iq_cpu.cpp as guarded regions and byte-equal to it, so saguaro-hy4's objects are the code they were).
+  # Nothing here is EXCLUDE_FROM_ALL; if a target breaks again, exclude it and say why here, the way U84b step 3 had
+  # to.  Owed, and it is not a build gate: the HIP path of src/ling has never been compiled in this tree -
+  # tools/hip_syntax_check.py for src/ling (gfx1100 / gfx1201) is that check, and saguaro.py still refuses a Ling
+  # setup on hip until it is done.
   set(_ling_os OFF)
   if(NOT WIN32 OR SAGUARO_LING_WINDOWS)
     set(_ling_os ON)
@@ -1147,7 +1147,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # not in this tree's src/ds4, whose own behaviour DeepSeek's engine keeps untouched.  The nested copy carries
     # upstream v1.1.84's MAYA_LING_SWIGLU clamp hooks in its ds4_iq.cu / ds4_iq_cpu.cpp (the same guarded lines as
     # src/ds4's, taken from the intake), so ling's negative limits clamp on the GPU and on the CPU lane alike.
-    add_executable(saguaro-ling EXCLUDE_FROM_ALL src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
+    add_executable(saguaro-ling src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
                                 src/ling/ling_parity.cpp
                                 src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
                                 src/kernels/cuda/glmd_dec.cu src/kernels/cuda/glmd_batch.cu
@@ -1178,7 +1178,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_link_libraries(saguaro-ling PRIVATE roc::hipblaslt)
     endif()
     if(MAYA_BUILD_TESTS)
-      add_executable(ling_kernels_test EXCLUDE_FROM_ALL tests/ling_kernels_test.cu src/ling/ling_kernels.cu)
+      add_executable(ling_kernels_test tests/ling_kernels_test.cu src/ling/ling_kernels.cu)
       target_include_directories(ling_kernels_test PRIVATE ${_maya_gpu_include_directories} include src/ling src/hy4)
       target_link_libraries(ling_kernels_test PRIVATE ${_maya_gpu_runtime_target})
       if(_ling_filter)
@@ -1187,7 +1187,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       add_test(NAME ling_kernels_test COMMAND ling_kernels_test)
       # the routed experts whose gate and up are of different types (Maya-M / Maya-L), ds4_iq.cu built as saguaro-ling
       # builds it: the token / window / prompt-set paths against a double reference on ggml's dequantized rows (no model)
-      add_executable(ling_mixed_gu_test EXCLUDE_FROM_ALL tests/ling_mixed_gu_test.cu src/hy4/ds4/ds4_iq.cu)
+      add_executable(ling_mixed_gu_test tests/ling_mixed_gu_test.cu src/hy4/ds4/ds4_iq.cu)
       target_include_directories(ling_mixed_gu_test PRIVATE ${_maya_gpu_include_directories} include src/hy4/ds4 src/ds4
                                                             third_party/ggml)
       target_link_libraries(ling_mixed_gu_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
@@ -1200,7 +1200,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     endif()
   endif()
   if(MAYA_BUILD_TESTS AND _ling_os)
-    add_executable(ling_unit_test EXCLUDE_FROM_ALL tests/ling_unit_test.cpp)
+    add_executable(ling_unit_test tests/ling_unit_test.cpp)
     target_include_directories(ling_unit_test PRIVATE include src/ling src/ds4)
     target_link_libraries(ling_unit_test PRIVATE Threads::Threads)
     add_test(NAME ling_unit_test COMMAND ling_unit_test)
@@ -1717,7 +1717,7 @@ if(MAYA_NATIVE_EXPERTS)
       set_tests_properties(ds4_iq1_rows_measured PROPERTIES ENVIRONMENT DS4_IQ1_PDEP=1)
       # saguaro-ling's CPU lane (the post-SiLU clamp: iq_cpu_gate_up / iq_cpu_q4x_gate_up with a negative limit, built
       # with MAYA_LING_SWIGLU as saguaro-ling builds that file) against ggml-cpu's dot, bit for bit.  No GPU.
-      add_executable(ling_gu_clamp_test EXCLUDE_FROM_ALL tests/ling_gu_clamp_test.cpp src/hy4/ds4/ds4_iq_cpu.cpp)
+      add_executable(ling_gu_clamp_test tests/ling_gu_clamp_test.cpp src/hy4/ds4/ds4_iq_cpu.cpp)
       target_include_directories(ling_gu_clamp_test PRIVATE include src/hy4/ds4 src/ds4 third_party/ggml)
       target_compile_definitions(ling_gu_clamp_test PRIVATE MAYA_LING_SWIGLU)
       target_link_libraries(ling_gu_clamp_test PRIVATE maya_kernels_cpu)
