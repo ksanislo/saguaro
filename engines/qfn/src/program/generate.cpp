@@ -1026,7 +1026,7 @@ void usage() {
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
                  "                       auto (also SAGUARO_PARK_MIB=auto, which wins): they share the live K/V's pool of\n"
                  "                       --max-context x batch slots positions - what the live conversations do not hold -\n"
-                 "                       and leave when the host's available RAM falls under SAGUARO_PARK_FREE_MIB (16384)\n"
+                 "                       and leave when the host's available RAM falls under SAGUARO_PARK_FREE_MIB (16384, at most RAM/8)\n"
                  "                       or memory stalls pass SAGUARO_PARK_PSI (10.0), entries on disk first; one not yet\n"
                  "                       on disk is written at once and freed after.  SAGUARO_PARK_IDLE_S=N also releases\n"
                  "                       entries idle for N seconds (default 0: never).  --conversation-cache-slots auto: 64\n"
@@ -11031,7 +11031,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 o.conversation_cache_pool = std::strcmp(v, "auto") == 0;
                 o.conversation_cache_mib = o.conversation_cache_pool ? 1 : std::max(0LL, std::atoll(v));
             }
-            park_lim.free_bytes = (uint64_t) env_num("SAGUARO_PARK_FREE_MIB", 16384.0) << 20;
+            if (const char* v = std::getenv("SAGUARO_PARK_FREE_MIB"); v != nullptr && *v != 0) {
+                park_lim.free_bytes = (uint64_t) env_num("SAGUARO_PARK_FREE_MIB", 16384.0) << 20;
+            } else {   // 16 GiB, at most an eighth of the host's RAM (park_policy.hpp default_free_floor)
+                const auto hm = strata::core::sample_host_memory();
+                park_lim.free_bytes = strata::core::park::default_free_floor(hm ? hm->limit : 0);
+            }
             park_lim.severe_bytes = (uint64_t) o.conversation_cache_min_free_mib << 20;
             park_lim.psi = env_num("SAGUARO_PARK_PSI", 10.0);
             park_lim.idle_s = env_num("SAGUARO_PARK_IDLE_S", 0.0);

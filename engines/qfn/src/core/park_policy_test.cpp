@@ -29,6 +29,14 @@ std::string said(const std::vector<Action>& a) {
 }  // namespace
 
 int main() {
+    {   // the default floor: 16 GiB, at most an eighth of the host (12-01: a fixed 16 GiB emptied a 32 GB box's RAM tier)
+        const uint64_t g = 1ull << 30;
+        check(default_free_floor(0) == 16 * g && default_free_floor(251 * g) == 16 * g, "the floor stays 16 GiB on a big host");
+        check(default_free_floor(32 * g) == 4 * g && default_free_floor(96 * g) == 12 * g, "an eighth of a small host's RAM");
+        Limits l; l.free_bytes = default_free_floor(32 * g);
+        Memory m; m.available = (uint64_t) (6.9 * g);
+        check(pressure_need(m, l) == 0, "6.9 GiB free on a 32 GB host is not pressure");
+    }
     Limits lim;   // the defaults: 16 GiB free floor, 2.5 GiB hard floor, PSI 10, no idle limit
     lim.pool_bytes = 100 * G;
     const Memory calm{64 * G, 0.0};
