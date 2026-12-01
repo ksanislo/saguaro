@@ -301,7 +301,9 @@ class M1FromV1178(unittest.TestCase):
     def test_settings_lines_match_our_commit(self):
         for rel, needle in (("src/core/vram_late.hpp", "SAGUARO_VRAM_LATE_MB=0 turns this off"),
                             ("src/ds4/ds4_model.cu", 'std::getenv("SAGUARO_DS4_PROMPT_SKIP")'),
-                            ("src/core/glm_window.cu", "SAGUARO_GLM_DSA_SCORE2's kernel")):   # the 02c95f94a comment
+                            # a comment mention, as 02c95f94a's was: that one's sentence was re-indented and re-wrapped
+                            # by our tree since (the block moved), so a line of it no longer stands for the rename
+                            ("src/core/glm_window.cu", "SAGUARO_GLM_WIN_MLA=0: mla() per token")):
             with self.subTest(rel, needle=needle):
                 self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
 
@@ -312,7 +314,10 @@ class M1FromV1178(unittest.TestCase):
                 self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
 
     def test_name_and_brand_lines_match_our_commit(self):
-        for rel, needle in (("docs/RELEASE-CHECKS.md", "sit on `./saguaro.sh --bench`"),               # b2e85aa52
+        # b2e85aa52: `./maya.sh --bench` in this doc. The intro sentence the commit renamed first ("All three sit on ...")
+        # is "The first three sit on ..." since the section grew a fourth check, so v1.1.78's line of it is no longer our
+        # line; this one still is.
+        for rel, needle in (("docs/RELEASE-CHECKS.md", "`./saguaro.sh --bench --compare <previous release>`"),
                             ("docs/RELEASE-CHECKS.md", "`saguaro-nightly.json` in the checkout"),
                             ("docs/SETUP.md", "Saguaro checks the Installer"),                          # 2d4246a26
                             ("docs/SETUP.md", "restart Saguaro"),
