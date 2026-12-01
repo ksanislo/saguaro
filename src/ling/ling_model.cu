@@ -979,7 +979,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             }
         }
         if (yarn_elastic_) {
-            for (auto& gp : gpus_) gp.d_rope = (k::RopeLevel*) dev_alloc(gp, sizeof(k::RopeLevel));
+            for (auto& gp : gpus_) {
+                gp.d_rope = (k::RopeLevel*) dev_alloc(gp, sizeof(k::RopeLevel));
+                CK(cudaMemset(gp.d_rope, 0, sizeof(k::RopeLevel)));   // (level 0 = plain: a prefill before the
+            }                                                          //  first reset/raise must not read garbage)
         }
     }
 
