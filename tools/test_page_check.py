@@ -217,7 +217,7 @@ class RealPage(unittest.TestCase):
         self.assertNotIn("FAIL", r.stdout)
         self.assertIn(f"PASS {self.base}: all {len(PC.PAGES)} page(s) loaded clean", r.stdout)
         for name, frag, _ in PC.PAGES:
-            self.assertIn(f"PASS {self.base}{frag}: the page drew its {name} view", r.stdout)
+            self.assertIn(f"PASS {self.base}{'/' + frag if frag else ''}: the page drew its {name} view", r.stdout)
 
 
 if __name__ == "__main__":

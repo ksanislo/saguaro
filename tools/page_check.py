@@ -186,13 +186,14 @@ def main(argv=None) -> int:
             key_note = f" ({key_note})"
     passed = 0
     for name, frag, view in PAGES:
-        url = base + frag        # the chat's own address is the base (load_page adds the "/" the http root needs)
+        url = f"{base}/{frag}"   # the "/" is needed: chromium loses a #hash off a path-less http://host#models
+        shown = url if frag else base       # the chat page IS the base, and its line says so as the summary does
         dom, log, problem = load_page(url, browser)
         ok, reason = decide(console_errors(log), dom, view, name)
         if problem:
             reason += f" ({problem})"
         passed += ok
-        print(f"{'PASS' if ok else 'FAIL'} {url}: {reason}")
+        print(f"{'PASS' if ok else 'FAIL'} {shown}: {reason}")
     if passed == len(PAGES):
         print(f"PASS {base}: all {len(PAGES)} page(s) loaded clean{key_note}")
         return 0
