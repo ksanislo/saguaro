@@ -180,14 +180,14 @@ Build dir `scratch/l2-cfg` - `cmake -S . -B scratch/l2-cfg -G Ninja -DCMAKE_BUIL
   had it (newest wins) and both serve_loop sites call it.
 * Finding 5 (LOW) - CPU unit tests for the two pure paths: `tests/ling_unit_test.cpp` gains
   `test_default_restore_dir` and `test_prefix_snap_rule_and_ram_bytes` (the tie case fails against
-  the pre-fix header - not tautological); 15 PASS, was 13. Findings 4 (the documented, unread
+  the pre-fix header - not tautological); 14 PASS lines, was 12. Findings 4 (the documented, unread
   `pause_keep`) and 6 (fatal-handler precedent) left as the review accepted them; nit 7 is this
   file's refreshed line references.
 
 | what re-ran (CPU, one module at a time) | result | log |
 | --- | --- | --- |
 | `ninja saguaro-ling` + `ling_unit_test` (sm_75 build) | rc=0 each | `scratch/fix3-engine-build.log`, `scratch/fix2-engine-build.log`, `scratch/fix5-unit-build.log` |
-| `ling_unit_test` | 15 PASS, `ALL ling_unit_test PASSED`, rc=0 | `scratch/fix-unit-test.log` |
+| `ling_unit_test` | 14 PASS, `ALL ling_unit_test PASSED`, rc=0 | `scratch/fix-unit-test.log` |
 | `ling_mv_heads_test` / `ling_gu_clamp_test` | PASSED / 480 cases 0 differ, rc=0 | `scratch/fix-mv-heads-test.log`, `scratch/fix-gu-clamp-test.log` |
 | `python -m unittest serve.test_server` | Ran 197, OK, rc=0 | `scratch/fix-test-server.log` |
 | `tools/check_hip_compat.py` over the changed sources | rc=0 | `scratch/fix-hip-compat.log` |
