@@ -319,6 +319,13 @@ class FixedColumns(unittest.TestCase):
         a, b = text(D.speed(small, 56)).splitlines(), text(D.speed(big, 56)).splitlines()
         self.assertEqual(len(a), len(b))
         self.assertEqual([len(x) for x in a], [len(x) for x in b])    # every line: the same line, the same width
+        # (S13 review: past 999.9 the big digits take the k suffix the plan orders - twelve chats of a fast small
+        # model really do read 1,200 - and never a "999.9" that lies by hundreds; the five glyphs keep their room)
+        self.assertIn("k", D.DIGITS)                                  # (font8x8's k, added for it)
+        self.assertEqual(len(D.big("1.2k")), 4)
+        for rate in (1000.0, 1500.0, 9876543.0):
+            k = text(D.speed(m(rate, None, None, 0.5, 10, 12), 56)).splitlines()
+            self.assertEqual([len(x) for x in k[:4]], [len(x) for x in a[:4]])
 
     def test_the_request_and_gpu_columns_never_move(self):
         """The two Rich tables: the same rows with the smallest and the largest values render with their columns

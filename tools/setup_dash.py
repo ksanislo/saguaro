@@ -36,8 +36,9 @@ DIGITS = {"0": (0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00), "1": (0x0C, 0x0
           "6": (0x1C, 0x06, 0x03, 0x1F, 0x33, 0x33, 0x1E, 0x00), "7": (0x3F, 0x33, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x00),
           "8": (0x1E, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x1E, 0x00), "9": (0x1E, 0x33, 0x33, 0x3E, 0x30, 0x18, 0x0E, 0x00),
           ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00), "-": (0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00),
-          " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
-          "%": (0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00)}
+           " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+           "%": (0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00),
+           "k": (0x02, 0x02, 0x12, 0x0A, 0x06, 0x0A, 0x12, 0x00)}   # (S13 review: the big digits take a k past 999.9)
 BLOCKS = "▁▂▃▄▅▆▇█"
 TIERS = (("ram_fetch", "From RAM", INFO_TEXT, "/tok"), ("disk", "From SSD", WARN, "/tok"),
          ("promo", "Promoted", ACCENT, "/tok"))   # per token
@@ -297,7 +298,10 @@ def speed(m: dict, width: int):
     # and under them never move, whatever the speed: 9.9, 10.0, 100 and 1.23k all take the same room)
     r5 = nfix(rate, 5, 1)
     dg = "-" if rate is None else f"{float(rate):.1f}"
-    digits = big(" " * (5 - min(len(dg), 5)) + (dg if len(dg) <= 5 else "999.9"))
+    if len(dg) > 5:                                     # (S13 review: past 999.9 the big digits take the k suffix
+        dg = f"{min(float(rate), 99900.0) / 1000:.1f}k"  #  the plan orders - twelve chats of a fast small model
+    digits = big(" " * (5 - len(dg)) + dg)               #  really read 1,200 - never a "999.9" that lies by hundreds;
+    #  always four full glyphs and the dot's: the five glyph cells keep their room whatever the speed is)
     p_d, p_e = nfix(pk["peak_decode"] or None, 5, 1), \
         nfix(pk["peak_decode_engine"] or None, 5, 1) if pk["peak_decode_engine"] else None
     both = f"{nfix(chats, 2)} chats" if gen or many else f"last {r5}"
