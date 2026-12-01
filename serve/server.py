@@ -7014,11 +7014,13 @@ class Service:
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
                             if held:
-                                for ev in parser.feed(held):
+                                was = parser.state
+                                for ev in with_lp(parser.feed(held), was):
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
                                 held = ""
-                            for ev in parser.release():  # (Inkling's held note: the answer's text, as before)
+                            was = parser.state          # (the answer's last buffered log-probs go with its text)
+                            for ev in with_lp(parser.release(), was):   # (Inkling's held note: the answer's text)
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
