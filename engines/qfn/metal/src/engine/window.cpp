@@ -823,6 +823,15 @@ bool Window::init_slots(const std::vector<strata::core::SessionState*>& slots, s
         slot_ss_.push_back(x);
         register_owner(x, ci);
         conv_of_slot_[(size_t) b] = ci;
+        // MP4 round-3 review F-1: run()'s PLE block reads the TABLE and the CONSTS off the conversation's own
+        // session (window.cpp:1326,1330), and they are not per-conversation state - the only wiring in the
+        // engine is the main session's (generate.cpp:4786), and session_init never touches the PleRun.  Without
+        // this the slot's first T=1 window calls nullptr->gather_batch.  The read side only: CUDA's batch
+        // staging uses the stage session's table/consts for every row too (verify.cpp:4251-4262), the gather
+        // lands in the window's own emb_, and ple_prev - the one per-conversation piece - the session has.
+        // (The slot-admit wiring generate.cpp:18062 is the same pattern; hist/scratch/emb never go through a
+        // slot session on Metal.)
+        if (ss_ != nullptr && ss_->ple.ready()) { x->ple.table = ss_->ple.table; x->ple.consts = ss_->ple.consts; }
     }
     std::fprintf(stderr, "strata metal: %zu batch slots answer from their own state sets beside the main one "
                          "(%.0f MB of running state each, K/V lazily backed)\n",
