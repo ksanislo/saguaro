@@ -70,6 +70,7 @@ inline const char* cudaGetErrorName(cudaError_t e) {
         case strata::gpu::kNotReady: return "cudaErrorNotReady";
         case strata::gpu::kErrorInvalidValue: return "cudaErrorInvalidValue";
         case strata::gpu::kErrorMemoryAllocation: return "cudaErrorMemoryAllocation";
+        case strata::gpu::kErrorPeerAccessAlreadyEnabled: return "cudaErrorPeerAccessAlreadyEnabled";   // (704: the alias above it - round-3 nit, the switch said cudaErrorUnknown)
         case strata::gpu::kErrorUnsupported: return "cudaErrorStreamCaptureUnsupported";
         case strata::gpu::kErrorLaunchFailure: return "cudaErrorLaunchFailure";
     }
