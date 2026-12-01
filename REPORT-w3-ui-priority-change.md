@@ -109,7 +109,7 @@ CPU-only, one module at a time, stdin from `/dev/null`, `/opt/llm/saguaro/.venv/
 |---|---|
 | `serve.test_fair` | 14 OK (before and after the `FairLock` change) |
 | `serve.test_priority` | 95 OK after step 1; **99 OK** after step 3 (the 4 new tests) |
-| `serve.test_priority.ConversationPriority` + `…PriorityApi` | 11 OK; `…PriorityApi` alone 5 OK, run twice for the new order |
+| the two `Conversation…` classes | 11 OK; `…PriorityApi` alone 5 OK, run twice |
 | `serve.test_dashboard` | **102 OK** (the new header test plus the two Monitor control/table tests, 3 OK, first) |
 | `serve.test_server` | 214 OK |
 | `serve.test_conversations` | 14 OK |
