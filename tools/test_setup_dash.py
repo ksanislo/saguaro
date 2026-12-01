@@ -338,6 +338,37 @@ class FixedColumns(unittest.TestCase):
         t1, t2 = text(D.gpus(g1)).splitlines(), text(D.gpus(g2)).splitlines()
         self.assertEqual([len(l) for l in t1], [len(l) for l in t2])
 
+    def test_the_rich_tables_never_ellipsize_their_own_numbers(self):
+        """S13 review: the fixed cells only draw whole when the box can hold them - at every width a real monitor
+        gives these boxes (80 / 90 / 100 / 116 columns) no number and no header word shows as "…"; what does not
+        fit is a whole column given up (API and Prefill, the Load bar), never a digit."""
+        one = dict(METRICS["requests"][0])
+        small = dict(one, prompt_tokens=5, reused=0, output_tokens=1, decode_tok_s=0.1, hit_rate=0.0,
+                     duration_s=0.4, prefill_tok_s=0.05)
+        huge = dict(one, prompt_tokens=123456789, reused=123456789, output_tokens=99999999,
+                    decode_tok_s=123456.7, hit_rate=1.0, duration_s=99 * 3600 + 59, prefill_tok_s=123456789.0)
+        g_small = {"hardware": dict(METRICS["hardware"], gpus=[dict(GPU, util=0, temp=0, power=0.0, mem_used=0,
+                                                                    pcie_rx_mb=0.04)])}
+        g_huge = {"hardware": dict(METRICS["hardware"], gpus=[dict(GPU, util=100, temp=99, power=1999.0,
+                                                                   mem_used=1024 * 2 ** 30, pcie_rx_mb=99999.0)])}
+        for width in (80, 90, 100, 116):
+            for order in ([small, huge], [huge, small]):
+                out = text(D.requests({"requests": order, "totals": {"requests": 1}}, width), width)
+                self.assertNotIn("…", out)               # (no cell of its own truncated at this box)
+            head = text(D.requests({"requests": [small, huge], "totals": {}}, width), width).splitlines()[0]
+            for word in ("Prompt", "Reused", "Output", "Decode", "Took"):     # (the whole columns stay everywhere)
+                self.assertIn(word, head)
+            api = "API" in head                          # (the set the box cannot hold is given up whole)
+            self.assertEqual(api, width >= D.req_fit(D.REQ_LAYOUTS[0]), (width, head))
+            outs = [text(D.gpus(g, width), width) for g in (g_small, g_huge)]
+            for out in outs:
+                self.assertNotIn("…", out)
+            self.assertEqual([len(l) for l in outs[0].splitlines()],
+                             [len(l) for l in outs[1].splitlines()])          # (the grid: same rows, same places)
+            head = outs[0].splitlines()[0]
+            self.assertTrue(head.startswith("GPU "), head)                    # (no cut header word)
+            self.assertEqual("Load" in head, width >= D.gpu_fit(D.GPU_LAYOUTS[0]), (width, head))
+
 
 @unittest.skipIf(T is None, "Textual is not installed (./saguaro.sh --setup installs it)")
 class Screen(unittest.IsolatedAsyncioTestCase):
@@ -687,7 +718,7 @@ class Snapshot(unittest.TestCase):
     def plain_all(self, width: int = 96) -> str:
         secs = (("throughput", D.speed(self.m, width // 2)), ("now", D.now(self.m, width // 2)),
                 ("conversations", D.convs(self.m, width - 4)), ("context", D.ctx(self.m, width // 2)),
-                ("experts", D.tiers(self.m, width // 2)), ("gpus", D.gpus(self.m)))
+                ("experts", D.tiers(self.m, width // 2)), ("gpus", D.gpus(self.m, width)))   # (96: the full set fits)
         return "".join(f"== {name} ==\n{text(box, width)}" for name, box in secs)
 
     def test_the_rendered_text_is_the_pinned_one(self):

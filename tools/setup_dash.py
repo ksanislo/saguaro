@@ -585,12 +585,23 @@ def tiers_sub(m: dict) -> Text:
 
 # S13: the GPUs table's fixed cells: Load bar + share + " mean", VRAM "999.9 / 1,024 GB", Power "1,000 / 1,000 W",
 # Temp "100 °C", PCIe "Gen5 x16 · 99,999 MB/s" (a rate past it takes the k suffix) - only the GPU's name flexes
-GW = {"load": 20, "vram": 18, "power": 17, "temp": 6, "pcie": 22}
+GW = {"Load": 20, "VRAM": 18, "Power": 17, "Temp": 6, "PCIe": 22}
+# S13 review: the same gate as the requests table - Rich counts a fixed column at w + the 1-cell padding each side
+# (edges shared) and the flexing name its share, so the numbers draw whole only from 96 cells; a narrower box drops
+# the Load bar (20 cells) and then PCIe (22) rather than let the even-reduce clip what the cells just formatted.
+GPU_LAYOUTS = (("GPU", "Load", "VRAM", "Power", "Temp", "PCIe"),
+               ("GPU", "VRAM", "Power", "Temp", "PCIe"),
+               ("GPU", "VRAM", "Power", "Temp"))
 
 
-def gpus(m: dict) -> Table:
+def gpu_fit(cols) -> int:                               # cells the table needs: the fixed widths, the shared
+    return sum(GW[c] for c in cols if c in GW) + 2 * len(cols) + 1       # padding, and room for the "GPU" header
+
+
+def gpus(m: dict, width: int = 120) -> Table:
     """One row a GPU: its load, memory, power, temperature and PCIe link (the Monitor's GPUs table) - every
-    numeric column a fixed width, so a changing reading never moves the columns beside it."""
+    numeric column a fixed width, so a changing reading never moves the columns beside it; a box too narrow for
+    the whole set drops the Load bar and then the PCIe link (gpu_fit) rather than clip a number."""
     hw, st = m.get("hardware") or {}, m.get("hardware_static") or {}
     cards = hw.get("gpus") or ([{"index": "", **{k[4:]: v for k, v in hw.items() if k.startswith("gpu_")}}]
                                if hw.get("gpu_mem_total") else [])   # (one card: the server sends its gpu_* only)
@@ -600,9 +611,10 @@ def gpus(m: dict) -> Table:
         x = num(v)
         return nfix(None if x is None else x / 2**30, w, d)
 
+    cols = next((c for c in GPU_LAYOUTS if width >= gpu_fit(c)), GPU_LAYOUTS[-1])
     t = Table(box=None, expand=True, padding=(0, 1), header_style=f"bold {MUTED}", pad_edge=False)
-    for col, w in (("GPU", None), ("Load", GW["load"]), ("VRAM", GW["vram"]), ("Power", GW["power"]),
-                   ("Temp", GW["temp"]), ("PCIe", GW["pcie"])):
+    for col in cols:
+        w = GW.get(col)
         t.add_column(col, justify="right" if w and col != "Load" else "left", no_wrap=True,
                      width=w, ratio=1 if w is None else None, overflow="ellipsis")
     for i, g in enumerate(cards):
@@ -611,17 +623,21 @@ def gpus(m: dict) -> Table:
         util, temp = g.get("util"), g.get("temp")
         gen = g.get("pcie_gen_max") or g.get("pcie_gen")
         rx = g.get("pcie_rx_mb")
-        t.add_row(Text.assemble((f"{g.get('index')} ", f"bold {INK}"), (name, MUTED)),
-                  Text.assemble(bar((util or 0) / 100, 10), (f" {fmt(util):>3}%", INK)),
-                  Text.assemble((gib(g.get("mem_used"), 7), INK), (f" / {gib(g.get('mem_total'), 5, 0)} GB", MUTED)),
-                  Text.assemble((nfix(g.get("power"), 6), INK), (f" / {nfix(g.get('power_limit'), 6)} W", MUTED)),
-                  Text(f"{nfix(temp, 3)} °C", DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
-                  Text.assemble((f"Gen{gen}" if gen else "–", INK),
-                                (f" x{g.get('pcie_width')}" if g.get("pcie_width") else "", MUTED),
-                                (f" · {nfix(rx, 6, 1 if rx is not None and rx < 10 else 0)} MB/s"
-                                 if rx is not None else "", MUTED)))
+        cell = {"GPU": Text.assemble((f"{g.get('index')} ", f"bold {INK}"), (name, MUTED)),
+                "Load": Text.assemble(bar((util or 0) / 100, 10), (f" {fmt(util):>3}%", INK)),
+                "VRAM": Text.assemble((gib(g.get("mem_used"), 7), INK),
+                                      (f" / {gib(g.get('mem_total'), 5, 0)} GB", MUTED)),
+                "Power": Text.assemble((nfix(g.get("power"), 6), INK),
+                                       (f" / {nfix(g.get('power_limit'), 6)} W", MUTED)),
+                "Temp": Text(f"{nfix(temp, 3)} °C",
+                             DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
+                "PCIe": Text.assemble((f"Gen{gen}" if gen else "–", INK),
+                                      (f" x{g.get('pcie_width')}" if g.get("pcie_width") else "", MUTED),
+                                      (f" · {nfix(rx, 6, 1 if rx is not None and rx < 10 else 0)} MB/s"
+                                       if rx is not None else "", MUTED))}
+        t.add_row(*[cell[c] for c in cols])
     if not cards:
-        t.add_row(Text("no GPU readings (nvidia-smi / NVML did not answer)", MUTED), "", "", "", "", "")
+        t.add_row(Text("no GPU readings (nvidia-smi / NVML did not answer)", MUTED), *[""] * (len(cols) - 1))
         return t
     def agg(key, how):                                      # the web "All" row: what the GPU tiles used to carry
         v = [g.get(key) for g in cards if g.get(key) is not None]
@@ -635,15 +651,17 @@ def gpus(m: dict) -> Table:
     plim = plim if plim is not None else agg("power_limit", "sum")
     rx = hw.get("gpu_pcie_rx_mb") if hw.get("gpu_pcie_rx_mb") is not None else agg("pcie_rx_mb", "sum")
     gen = hw.get("gpu_pcie_gen_max") or hw.get("gpu_pcie_gen")
-    t.add_row(Text("All", f"bold {INK}"),
-              Text.assemble(bar((util or 0) / 100, 10), (f" {fmt(util):>3}%", INK), (" mean", MUTED)),
-              Text.assemble((gib(hw.get("gpu_mem_used"), 7), INK),
-                            (f" / {gib(hw.get('gpu_mem_total'), 5, 0)} GB", MUTED)),
-              Text.assemble((nfix(pw, 6), INK), (f" / {nfix(plim, 6)} W", MUTED)),
-              Text(f"{nfix(temp, 3)} °C", DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
-              Text.assemble((f"Gen{gen}" if gen else "–", INK),
-                            (f" · {nfix(rx, 6, 1 if rx is not None and rx < 10 else 0)} MB/s"
-                             if rx is not None else "", MUTED)))
+    cell = {"GPU": Text("All", f"bold {INK}"),
+            "Load": Text.assemble(bar((util or 0) / 100, 10), (f" {fmt(util):>3}%", INK), (" mean", MUTED)),
+            "VRAM": Text.assemble((gib(hw.get("gpu_mem_used"), 7), INK),
+                                  (f" / {gib(hw.get('gpu_mem_total'), 5, 0)} GB", MUTED)),
+            "Power": Text.assemble((nfix(pw, 6), INK), (f" / {nfix(plim, 6)} W", MUTED)),
+            "Temp": Text(f"{nfix(temp, 3)} °C",
+                         DANGER if (temp or 0) >= 87 else WARN if (temp or 0) >= 80 else INK),
+            "PCIe": Text.assemble((f"Gen{gen}" if gen else "–", INK),
+                                  (f" · {nfix(rx, 6, 1 if rx is not None and rx < 10 else 0)} MB/s"
+                                   if rx is not None else "", MUTED))}
+    t.add_row(*[cell[c] for c in cols])
     return t
 
 
@@ -691,6 +709,19 @@ def hardware(m: dict, width: int) -> Table:
 # (then a k/M suffix), "999.9" tok/s, "100.0%", took up to "99:59:59"; status and API words are cut to their cell
 RW = {"P": 2, "Time": 8, "Status": 10, "API": 9, "Prompt": 9, "Reused": 6, "Prefill": 9, "Output": 9,
       "Decode": 7, "VRAM hit": 8, "Took": 8}
+# S13 review: Rich measures a fixed column at w + the 1-cell padding each side (the table's edges share theirs), so
+# the whole set needs sum(RW) + 2n - 2 = 105 cells; a box under that made Rich's even-reduce shrink the fixed
+# columns and "…" the numbers the cells just padded. The table therefore drops whole columns (widest first) down
+# a ladder instead: 105 all, 83 without API and Prefill, 73 and 61 without VRAM hit and Status too.
+REQ_COLS = ("P", "Time", "Status", "API", "Prompt", "Reused", "Prefill", "Output", "Decode", "VRAM hit", "Took")
+REQ_LAYOUTS = (REQ_COLS,
+               tuple(c for c in REQ_COLS if c not in ("API", "Prefill")),
+               tuple(c for c in REQ_COLS if c not in ("API", "Prefill", "VRAM hit")),
+               tuple(c for c in REQ_COLS if c not in ("API", "Prefill", "VRAM hit", "Status")))
+
+
+def req_fit(cols) -> int:                               # cells a fixed set needs: the widths and the shared padding
+    return sum(RW[c] for c in cols) + 2 * len(cols) - 2
 
 
 def requests(m: dict, width: int, rows: int = 8):
@@ -699,10 +730,9 @@ def requests(m: dict, width: int, rows: int = 8):
     reqs, t = m.get("requests") or [], m.get("totals") or {}
     if not reqs:
         return Text("No requests yet: they show here as the dashboard's chat and the API send them.", MUTED)
+    cols = next((c for c in REQ_LAYOUTS if width >= req_fit(c)), REQ_LAYOUTS[-1])
     table = Table(box=None, expand=True, padding=(0, 1), header_style=f"bold {MUTED}", pad_edge=False)
-    wide = width >= 90
-    for col in ("P", "Time", "Status", *(("API",) if wide else ()), "Prompt", "Reused",
-                *(("Prefill",) if wide else ()), "Output", "Decode", "VRAM hit", "Took"):
+    for col in cols:
         table.add_column(col, justify="left" if col in ("Time", "Status", "API") else "right", no_wrap=True,
                          width=RW[col], overflow="ellipsis")      # (S13: every column its fixed cell)
     for r in reqs[:rows]:
@@ -710,15 +740,15 @@ def requests(m: dict, width: int, rows: int = 8):
         pre, hit, pr = prefill_rate(r), r.get("hit_rate"), r.get("priority")
         reused = (f"{100 * r['reused'] / r['prompt_tokens']:.1f}%"
                   if r.get("reused") is not None and r.get("prompt_tokens") else "–")
-        table.add_row(Text(prio_tag(pr), prio_role(pr)),
-                      Text(datetime.fromtimestamp(r.get("time") or 0).strftime("%H:%M:%S"), MUTED),
-                      Text(clip(status, RW["Status"]), tone),
-                      *((Text(API.get(r.get("api"), r.get("api") or ""), MUTED),) if wide else ()),
-                      nfix(r.get("prompt_tokens"), RW["Prompt"]), reused,
-                      *((nfix(pre, RW["Prefill"]),) if wide else ()),
-                      nfix(r.get("output_tokens"), RW["Output"]),
-                      Text(nfix(r.get("decode_tok_s"), RW["Decode"], 1), f"bold {INK}"),
-                      "–" if hit is None else f"{100 * hit:.1f}%", dur(r.get("duration_s")))
+        cell = {"P": Text(prio_tag(pr), prio_role(pr)),
+                "Time": Text(datetime.fromtimestamp(r.get("time") or 0).strftime("%H:%M:%S"), MUTED),
+                "Status": Text(clip(status, RW["Status"]), tone),
+                "API": Text(API.get(r.get("api"), r.get("api") or ""), MUTED),
+                "Prompt": nfix(r.get("prompt_tokens"), RW["Prompt"]), "Reused": reused,
+                "Prefill": nfix(pre, RW["Prefill"]), "Output": nfix(r.get("output_tokens"), RW["Output"]),
+                "Decode": Text(nfix(r.get("decode_tok_s"), RW["Decode"], 1), f"bold {INK}"),
+                "VRAM hit": "–" if hit is None else f"{100 * hit:.1f}%", "Took": dur(r.get("duration_s"))}
+        table.add_row(*[cell[c] for c in cols])
     out = [table]
     if t.get("requests"):
         out.append(totals_strip(m))
@@ -916,7 +946,7 @@ class Dashboard(VerticalScroll):
         gpu_count = len((m.get("hardware") or {}).get("gpus") or [])
         self.query_one("#dash-gpus").border_subtitle = Text(f"{gpu_count} cards" if gpu_count > 1 else "",
                                                             f"italic {FAINT}")
-        self.put("#dash-gpus", gpus(m))
+        self.put("#dash-gpus", gpus(m, full))
         self.put("#dash-hw", hardware(m, full))
         self.put("#dash-reqs", requests(m, full))
 
