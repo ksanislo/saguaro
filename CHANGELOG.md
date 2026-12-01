@@ -21,7 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.5 (unreleased - draft)
 
-Based on Project Maya v1.1.87. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
+Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
 the one item marked as such.
 
 **Reliability (Qwen3.8-Flash-Next)**
@@ -281,6 +281,49 @@ the one item marked as such.
   bar - rather than show its own numbers as "…", and a duration or counter past its field's top reads the top
   ("99:59:59", "99+"). *(docs/MONITOR.md)*
 
+**Upstream (Project Maya v1.1.88)**
+- **GLM-5.3-Flash with part of the model in RAM: about 8% faster decode** (#1347, upstream's `--bench` Maya-S on one
+  GPU): when an expert's move to RAM has not landed yet, a missing spare now waits for that demotion instead of
+  demoting another resident at every boundary - the VRAM tier no longer churns a slot a refill at a time. On such a
+  layout the answers can differ from before (more experts stay in VRAM), and they are the same from run to run;
+  where every expert is in VRAM nothing changes.
+- **GLM-5.3-Flash with the DFlash2 drafter (NVIDIA): the other layers keep their CUDA graphs** (#1403). Loading the
+  drafter used to switch the graphs off for every layer; now only the layers the drafter captures launch directly.
+  The answers are the same with the graphs on or off; `SAGUARO_GLM_KDA_GRAPH=0` switches them off.
+- **GLM on Windows with an NVIDIA card: the RAM tier's pinning limit is worked out from Windows' own budget for the
+  process** (#1366) - on an RTX 3090 the first refused pin left the device unusable and GLM could not start with the
+  automatic RAM tier. We have no Windows PC with an NVIDIA card to run it on; and the tier's cap machinery, which
+  our tree had been missing since its GLM branch, lands again with this intake (below).
+- **New opt-ins, all off by default.** `SAGUARO_GLM_DFLASH_GPU_STAGE=1` keeps the DFlash2 drafter's trunk-feature
+  staging in VRAM instead of RAM - it takes some VRAM, so answers can differ where part of the model is in RAM
+  (#1424); `SAGUARO_GLM_WIN_CPU_MERGE=1`, for one-socket PCs with DFlash2, reads a drafting window's repeated CPU-lane
+  experts once instead of once a token, with the same answers (#1426); `SAGUARO_GLM_WIN_ALLCPU_MAX_T=<T>` sends the
+  RAM-tier experts of short drafting windows to the CPU and can change answers; `SAGUARO_GLM_WIN_STAGGER_MIN_T=<T>`
+  sets the smallest drafting window that is staggered (default 2: the behaviour does not move) (#1426).
+- **GLM-5.3-Flash on several GPUs: the prompt prestage of a part stays opt-in** (`SAGUARO_GLM_PRESTAGE`, default 0 on
+  a split) - upstream shipped prestage-by-default mid-release and reverted it within v1.1.88, so what lands here is
+  v1.1.87's behaviour: nothing changes for you.
+- **EXL3 packs: the sm_120 (RTX 50) GPU kernels gained their own shared-memory layout and block counts, and
+  `SAGUARO_EXL3_WIN_TOK=1` (opt-in) specializes the drafting-window kernels to 2 or 4 tokens on CUDA** (#1423). The
+  same per-token arithmetic; nothing moves on the T4s and V100s, which keep the legacy kernels.
+- **EXL3 at 4 bpw: a new CPU kernel for CPUs with AVX-512 VNNI and VBMI2, on by default there** - bit for bit the
+  same results as the path it replaces; `SAGUARO_EXL3_NO_VBMI2=1` goes back (#1422). Our Xeon hosts have no AVX-512,
+  so nothing changes on them.
+- **DeepSeek on two GPUs (`--tp 2`, NVIDIA): opt-in `SAGUARO_DS4_PEER_VMM=1`** grants the pair's peer buffers to the
+  partner per allocation instead of mapping the whole peer context through its BAR1 - for cards whose BAR1 is smaller
+  than the VRAM the engine holds on each (the RTX 4090 D 48 GB case). The same transport and the same sums, so the
+  same answers; off by default, and we have no such card to run it on (#1238).
+- **Fix: DeepSeek read a whole prompt again after a stopped read** (#1272): a prompt that continues the state now
+  takes back a kept conversation when that conversation covers clearly more of the prompt (a 597K-token conversation
+  that had to re-read 590K tokens).
+- **DeepSeek: a redundant routing-table zeroing at start is skipped**, with the same answers (#1375 - upstream's own
+  revert of it at v1.1.86 is itself reverted: it lands now).
+- **Fix: Inkling 2 on Windows kept only its first saved list of the most-used experts** - the learned scores file is
+  now written at every round (Windows' rename does not replace an existing file), so the experts kept in VRAM follow
+  your own use. Linux: the same text only.
+- **For testers:** `tools/ci` holds the quick check of a test box - one load, three fixed greedy requests, and the
+  answers' token hashes, to compare two builds (`check.sh`, `t1.py`; README inside).
+
 **Upstream (Project Maya v1.1.87)**
 - **The dashboard stopped offering an update you already installed** (#1411): the update check now asks git whether
   this folder already holds the release's tag, so a release whose `VERSION` file was left at the one before (upstream
@@ -460,6 +503,35 @@ Based on Project Maya v1.1.78.
   README's speed tables brought to v1.1.78's and a "Measured on Saguaro" table; an upstream intake is one rename command.
 - Project Maya v1.1.76 - v1.1.78 taken in (the Maya Qwen path dropped: QFN runs on saguaro-qfn).
 - **Not run on a card in this release:** the Hy4-Flash engine (built and syntax-checked; not run on a card).
+
+### Upstream Project Maya v1.1.88 taken in (2026-12-01)
+
+- **GLM** (`src/core/glm_fast_path.cu`, `glm_memory.hpp`, `glm_window.cu`, `glm_dflash.cu`, reconciled as U88 with our
+  elastic, Turbo and NUMA work): the spare's demotion wait (#1347), the per-layer capture gate so DFlash2's non-capture
+  layers keep their CUDA graphs (#1403), the Windows pinning budget (#1366: `pin_probe_limit` / `pin_plan_over_budget`)
+  - and with them the pin-cap family our tree had been missing since its GLM branch (g6) was reconciled with upstream:
+  `pin_cap_room`, `pin_cap_before_pool`, `pin_left_since`, `pin_cap_share`, `apu_shared_margin`, `drain_of`,
+  `drain_reads_vram` and the `glmfast::` pre-pool cap measurement (their users came back with the merge; their CPU-only
+  checks, which upstream's `tests/glm_memory_test.cpp` covers, pass here again). `SAGUARO_GLM_WIN_CPU_MERGE` /
+  `_WIN_ALLCPU_MAX_T` / `_WIN_STAGGER_MIN_T` (#1426) and `SAGUARO_GLM_DFLASH_GPU_STAGE` (#1424) are in, all off by
+  default; the stagger's minimum reads our `SAGUARO_GLM_WIN_STAGGER` switch, not upstream's measured-`auto` mode, which
+  our branch does not carry. Upstream's `glmknob` request-knob registry is not in our tree, so the graphs gate keeps our
+  per-sequence Turbo key instead of `GraphsOff` / `PromoteMin`, and the window's held-route test keeps its no-helper-
+  link form.
+- **DeepSeek** (`src/ds4/`): the peer-VMM allocator `src/ds4/ds4_peer_vmm.hpp` with `SAGUARO_DS4_PEER_VMM` (#1238), the
+  stopped-read conversation take-back (#1272, adapted: this serve has no per-request ablation or `cold=`), and the
+  startup zeroing skip (#1375) - `dalloc` takes upstream's `DeviceInit` and keeps our `rd_sync_note`. The `DS4_AR_P2P`
+  doc section came back with upstream's AMD (#809) sentence and the `DS4_PEER_AR_PROBE_MS` row, which an earlier
+  resolution had dropped while the switches themselves stayed live.
+- **EXL3**: the sm_120 kernels and `SAGUARO_EXL3_WIN_TOK` (#1423) and the bit-exact AVX-512 VBMI2 CPU rows with
+  `SAGUARO_EXL3_NO_VBMI2` (#1422).
+- **Inkling 2**: the Windows hot-scores rewrite fix; a comment's figure out (`ik2_main.cu`, 5 lines).
+- **tools/ci**: the T1 quick check (`check.sh`, `t1.py`, `prompt2k.txt`, README), renamed for Saguaro - the configs it
+  reads are `saguaro-*.json`, the engine names `saguaro-*` (the old ones still map), results under `~/saguaro-ci`.
+- **Not taken**: the GLM expert-helper link window and the multi-window measurement path in the held-route test (this
+  tree carries no `glmknob` and no hlink); the `MAYA_DS4_*` doc rows for switches our engine never read
+  (`DS4_COPY_ROOM`, `DS4_CPU_SPLIT_COLS`, `DS4_CPU_W16`, `EXL3_AVX2_SHUF` - their code never survived our earlier
+  intakes, see the report); upstream's own `## v1.1.88` CHANGELOG section; `VERSION` stays `1.2.5-dev`.
 
 ### Upstream Project Maya v1.1.87 taken in (2026-12-01)
 
