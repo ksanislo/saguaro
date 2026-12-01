@@ -78,8 +78,9 @@ serializations, the test and the setup).
   maya-metal/GLM, keeps MP2's refusal, now worded "this Metal build").
 - `engines/qfn/tests/program/batch_gate_test.cpp`: the Mac arm of the test asserts the new rule — Metal
   `--serve --batch 2/4/8` stays on (8 is clamped by the caller, not switched off), the shared reasons hold,
-  `mac_slot_cap == 4`; off Metal the old 26 checks stand as they were (16 checks now, the Mac block is the
-  only one that changed).
+  `mac_slot_cap == 4`; off Metal every shared check stands exactly as it was.  (The file now runs 16 checks: the
+  Mac block is 6 checks where MP2's was a 16-entry loop, and the 10 shared ones carry over verbatim — the old 26
+  was the *runtime* count, 16 Mac-loop + 10 shared.  The Mac block is the only one that changed.)
 - `docs/METAL.md`: new last section "Qwen3.8-Flash-Next on Apple Silicon: two chats at once (MP4, 1.2.6)" —
   Ken's steps: rebuild (`./saguaro.sh --setup`), start (`./saguaro.sh --parallel 2`), the exact two-`curl`
   check, the log lines that prove both slots ran (`batch_slots=2`, "2 batch slots answer from their own state
