@@ -4352,12 +4352,15 @@ def set_vram_reserve(args: list, family: str, mib: int, backend: str | None = No
 
 def keep_args(old: list, new: list, flags: tuple) -> list:
     """The engine arguments `flags` as the old config had them (edited by hand, or written by an earlier setup):
-    their values replace the new ones, or are added.  `new` is changed in place; what was kept is returned."""
+    their values replace the new ones, or are added.  `new` is changed in place; what was kept is returned.
+    A flag the old args named twice keeps the LAST value: the engine's argument loop assigns each occurrence
+    over the previous one, so the last is what the engine runs with - and a setup that now writes such a flag
+    by default (--restore-dir) leaves an appended user entry as the effective one."""
     kept = []
     for flag in flags:
         if flag not in old[:-1]:
             continue
-        v = old[old.index(flag) + 1]
+        v = old[max(i for i in range(len(old) - 1) if old[i] == flag) + 1]
         if flag in new[:-1]:
             if new[new.index(flag) + 1] == v:
                 continue
