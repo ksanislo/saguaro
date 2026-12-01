@@ -1,135 +1,120 @@
-# L0 FIX-REPORT - round 1 (the Ling-3.2-air engine port, `8ef6252c1..970e971f7`)
+# L2 FIX-REPORT - round 1 (review of the pause/stack/saved-conversations round, 79c236a23..e5e36ad7c)
 
-Finding -> what changed, which commit, how it was checked. `REVIEW-RESULT.md` round 1's verdict was
-FIX-FIRST on one finding with five nits. The record this one replaces is `970e971f7:FIX-REPORT.md`
-(the U84b round-2 report, superseded by `REPORT-u84b-ling.md` and by this branch's
-`REPORT-l0-ling-build.md`, whose new "Review round 1" section carries the same account as part of the
-L0 story); `FIX-REPORT-u84b.md` and `REVIEW-RESULT.md` are left exactly as they are - they are those
-rounds' records, as round 3's review asked.
+Fixes for `REVIEW-RESULT.md` (verdict FIX-FIRST) on the L2 branch. Each finding: what changed (or
+why not), which commit, how it was checked. Steps ran one at a time; nothing GPU was run - the
+sm_75 engine and the test binaries were only compiled in `scratch/l2-cfg`. `serve/server.py`,
+`serve/qfn_engine.py` and `engines/` were not touched (nothing to extract: the fixes are setup-side
+and engine-side, not wire-side).
 
-Nothing here ran on a card: no CUDA or HIP test binary, no engine start, no model. Every build was
-through CMake in `scratch/l0-cfg` (CUDA sm_75, `MAYA_BUILD_TESTS=ON`) and its logs are under
-`scratch/` (`r5-*`); every test module was run one at a time, and the GPU ones were only built. The
-GPU runs this branch still owes are listed at the end.
+## 1. HIGH "the diff breaks tools/test_setup_ling.py" - fixed (3e8659bfd)
 
-## 1. The blocker - "`mv_heads` advances each head's `y` in bytes; the stride is float elements" - fixed (`fa69b2d32`)
+Chose the review's second option: `keep_args` (saguaro.py:4353-4371) now keeps the LAST occurrence
+of a kept flag instead of the first. That is what the engine already runs with - its argument loop
+(ling_main.cu:1708) assigns every occurrence over the previous one, so in a duplicated config the
+appended user value is the effective one - and it keeps `test_a_setup_again_keeps_the_users_choices`
+as the real-world scenario (a user appending their own pair) instead of rewriting the test toward
+the in-place-edit case. With the setup now writing `--restore-dir` by default, the user's `/r`
+replaces the default in place (no second pair in the new config).
 
-The review is right and there is nothing to argue: the heads kernel moves the member
-(`v1.1.84:src/ds4/ds4_iq.cu:1554`, whose copy in this tree is `src/hy4/ds4/ds4_iq.cu:1360`), hy4's own
-hand-built jobs do it (`src/hy4/hy4_model.cu:5556`, two lines under the `mv_heads` call at `:5543`
-that `hy4_experts_test` keeps bit-equal to it), and all four Ling call sites pass output-float counts
-(`src/ling/ling_model.cu:2126-2127`, `:2140-2142`, `:4107-4108`, `:4129-4130`). Byte arithmetic on
-`b.y` put head `h` at `h * y_stride / 4` floats, inside the buffer and on top of the heads before it.
+Checked by replaying the module's exact lists against the real `keep_args` source -
+`scratch/fix-keep-args-check.py` rc=0 (before the fix the same replay gives the review's FAIL:
+`/r` dropped, :532 would fail), plus single-occurrence cases unchanged (unchanged default not
+"kept", hand-set value wins). `py_compile` clean. The module itself is not plan-named, so the run
+stays the manager's - now expected 33 OK (1 skip) again; it is added to the report's card list
+(item 7) and open question 1 was corrected. No other keep_args caller sees duplicate flags (the
+hy4/qfn tests append single pairs).
 
-- **What changed.** The offsets come from a new header, `src/ling/ling_mv_heads.hpp`:
-  `mv_head_ptrs(w, xq, xd, y, h, w_stride, xq_stride, xd_stride, y_stride)` advances `w` and `xq` in
-  bytes and `xd` and `y` in float elements, typed per member (`const uint8_t*`, `const int8_t*`,
-  `const float*`, `float*`) so the units are the members' own, and `src/ling/ling_ds4_compat.cu`
-  copies the four into the job member by member. The header says where the units come from (the
-  kernel's per-member arithmetic, the callers' values) rather than asserting them.
-- **The comments that hid it** are corrected: the `.cu`'s "the strides in bytes", `src/ling/ds4_iq.cuh`'s
-  `mv_heads` doc (which now names the units per member and points at the header), and
-  `REPORT-l0-ling-build.md`'s "the same kernels, the same bits", which is annotated as the intent the
-  landed adapter did not keep until this round rather than quietly rewritten.
-- **The test it should have landed with**, two halves:
-  - `tests/ling_mv_heads_test.cpp` (new target `ling_mv_heads_test`, no card): the offsets for the
-    engine's four call shapes plus two where the caller leaves slack - each member's byte distance per
-    head (so a byte step on `y` fails the `float`-step check), head `h + 1`'s `y` exactly `y_stride`
-    floats past head `h`'s, head `h` starting on the float after head `h - 1`'s last row where
-    `y_stride == n`, and a marking pass over the kernel's write set (`y[c * ycs + row]`) that fails if
-    two heads write a float, if a head writes outside the buffer the call sizes, or if output floats
-    are never written. **`ALL ling_mv_heads_test PASSED`**, rc=0, directly and through
-    `ctest -R ^ling_mv_heads_test$`. Proof it is a check and not a tautology: with the byte form pasted
-    back into the header (`scratch/r5/badinc/`) the same binary reports **30,193 failures** and rc=1.
-  - `tests/ling_mv_heads_parity_test.cu` (new target `ling_mv_heads_parity_test`, needs a card):
-    `mv_heads` against the same H jobs built by hand the callers' way, 36 cases - Q8_0 / Q4_K / IQ4_XS,
-    H 1, 2, 8, 9, 17, 65 (across `mv()`'s `kMaxJobs` and past the 64 jobs a call takes at most), ncol 1
-    and 4, 0 and 3 floats of slack - compared bit for bit over a buffer poisoned with a NaN no GEMV can
-    produce, so a wrong stride shows as heads piled on head 0 *and* a tail left poisoned, with the
-    first differing float named by activation and head. **Built here (rc=0, linked); not run** - it is
-    a card run (below).
+## 2. MEDIUM "the budget counts no MLA-row bytes" - fixed (b2d54b510)
 
-## 2. Nit 2 - "no test exercises `mv_heads` at all" - fixed with the same two targets (`fa69b2d32`)
+Chose the review's "cap by bytes" option (sizing the count on the MLA term is impossible up front -
+a snapshot's rows grow with the prompt, the 1M-context house rule). serve_loop keeps its slot count
+as measured (KDA-only, `kda_snapshot_bytes`) and now also holds the whole cache within the measured
+budget (`snap_budget` = (avail - headroom)/20, 2 GiB top): every snapshot's real host bytes counted
+by the new pure helper `ling::sys::restore_snapshot_ram_bytes` (ling_restore.hpp:704 - KDA state +
+convs + per-token MLA lat/kpe + the token/pics index), the disk-loaded points counted in at startup
+(ling_main.cu:1003), the oldest evicted first when a push would pass the budget (:1038-1059), and a
+snapshot deeper than the whole budget not held in memory at all - it stays on disk where it was just
+written, said once on stderr. The `avail_after == 0` fallback keeps the old count-only rule (nothing
+was measured there to budget against). Disk paths (the 2 GiB folder cap, validation) unchanged;
+READY words unchanged - `keepread` still says only what a cut read really keeps (a shallower point,
+or a clean start). Results unaffected (host RAM only), as the review said.
 
-Grep-clean before; now `mv_heads` is the subject of `ling_mv_heads_test` (host arithmetic, every CI
-box) and of `ling_mv_heads_parity_test` (the device side, a card).
+Checked: sm_75 rebuild rc=0 (scratch/fix2-engine-build.log); the helper's arithmetic unit-tested
+(finding 5); the eviction loop is serve_loop-inline - a card run of item 3 in the card list,
+watching RSS and the new `ling restore: a ... snapshot exceeds ...` line, is the manager's.
 
-## 3. Nit 3 - "`kHeadBatch` duplicates `kMaxJobs`; `mv()` batches internally anyway" - fixed (`b57e75b84`)
+## 3. LOW "deepest_prefix_snap picks the OLDEST of a tie" - fixed (8fa425b70)
 
-`kHeadBatch = 8` was a private copy of `src/ds4`'s `kMaxJobs` with nothing tying the two. Removing the
-outer loop entirely is not safe - `mv()` refuses more than 64 jobs a call (`src/ds4/ds4_iq.cu:2572-2573`,
-`bool done[64]`), so a 128-head k_b would return false - so the loop now chunks at that ceiling
-(`kMvChunk = 64`), exactly as the hand-built reference does (`src/hy4/hy4_model.cu:5560`), and lets
-`mv()` split by type into `kMaxJobs` a launch inside each call. One call for a 32-head k_b instead of
-four; nothing left here to drift out of step with `src/ds4`. Rebuilt `saguaro-ling` and
-`ling_mv_heads_parity_test` rc=0, `ling_mv_heads_test` still `ALL PASSED`.
+`pics_match_prefix` and the deepest-prefix scan moved from serve_loop's two lambdas into
+ling_restore.hpp (:715, :727) with the reuse loop's rule - `< best_len` skip, so the LAST of two
+equal-depth matches wins - and both call sites (reuse :1153, cut-read keep :1282) now use the one
+function: the rule cannot drift again, and the cut read stands at the newer snapshot exactly where
+the next request would have restored it. Token content of a tie stays forced equal by the prefix
+match; nothing else about the scan changed.
 
-## 4. Nit 1 - the report's reason for "a CPU-only `all` holds no ling target" - fixed in the report (`d4d0cbced`)
+Checked: the new unit test's tie cases (finding 5) pass at HEAD and FAIL against the pre-fix `<=`
+rule put back into a scratch copy of the header (scratch/nontaut/ - non-tautology, like L0's
+mv_heads check); sm_75 rebuild rc=0.
 
-Checked rather than restated: `cmake -S . -B scratch/l0-cfg-default -DMAYA_BUILD_TESTS=ON` rc=0, then
-`cmake --build scratch/l0-cfg-default --target help` lists `ling_gu_clamp_test` and `ctest -N` registers it -
-that target (`CMakeLists.txt:1743`) sits under `MAYA_NATIVE_EXPERTS` (`:1615/1620`), `MAYA_BUILD_TESTS`
-(`:1720`) and `MAYA_CPU_X86` (`:1728`), never under a GPU condition, and at the base it was
-`EXCLUDE_FROM_ALL`, so it is step 2 dropping that which put it in a CPU-only plan. What the GPU
-condition really keeps out is the rest: `saguaro-ling` / `ling_kernels_test` / `ling_mixed_gu_test`
-behind the engine's gate (`:1150`) and `ling_unit_test` / `ling_mv_heads_test` inside
-`if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)` (`:377`) - the last needing no card to run, only a
-GPU-configured build to exist in, which is how it ran here. The step-2 paragraph now says this; the
-scratch directory was configured back with `MAYA_BUILD_TESTS=OFF`, as it was found.
+## 4. LOW "pause_keep is parsed, stored and reset, never read" - not changed
 
-## 5. Nit 4 - "`tools/ling_fit.py`'s refusals still say `maya-ling`" - fixed (`beb83cd09`)
+As the review itself concluded: deliberate, documented wire parity (the ServeLines comment says
+`PAUSE keep`'s set-the-prompt-aside lands as the snapshot every full read already takes), matching
+what the report wrote, and QFN/GLM keep the same shape. Deleting the flag would only make the
+parse-site comment the lone record; the review accepted it ("Acceptable as documented"). No change.
 
-The six the review named (`:298`, `:310`, `:313`, `:315`, `:326`, `:333`) and that function's own doc
-line (`:295`) now say `saguaro-ling`, the binary the setup builds and what `saguaro.py`'s
-`LING_HIP_PENDING` prints through `LING_EXE.name`. The module header and its planner comments keep
-`saguaro-ling`'s upstream name `maya-ling`, which is what the engine prints as - report open question 4
-says which is which now. `tools.test_ling_fit` 12 OK; no test reads those sentences except for the
-word `AVX2`, which is unchanged.
+## 5. LOW "no automated test exercises any of the new engine paths" - fixed (3d9018f57)
 
-## 6. Nit 5 - the Models page lists the three Ling sizes on AMD PCs - not changed, deliberately
+tests/ling_unit_test.cpp (the plan's CPU module) gains the two tests the review named:
+`test_default_restore_dir` (folder beside the model, deep and bare gguf paths, and the two segments
+`saguaro-ling` + `restore-points` that write_config_ling writes - the cross-language pin the review's
+"engine default == config folder" check rests on) and `test_prefix_snap_rule_and_ram_bytes`
+(strict prefix / deepest / non-match / whole-prompt cases, the pics filter over the kept part, the
+newest-wins tie of finding 3, and the RAM byte count with its MLA term). 14 PASS lines, was 12; ALL
+ling_unit_test PASSED rc=0 (scratch/fix-unit-test.log, ...-final.log). The finding's deeper point -
+that `serve_loop` itself has no driver - stands as the review left it for a future round; the two
+pure paths are now pinned. The finding's "also the gap that let finding 1 through" is answered by
+the keep_args replay script plus the manager's tools.test_setup_ling run.
 
-`serve/model_pull.py:44-53` reads no backend, and making it silent on AMD needs `catalog()` to know
-which backend this PC is on: it reads NVIDIA cards through `this_pc()`, so the honest version needs the
-same detection `machine_gpus("hip")` does - a ROCm probe added to the path every Models page load
-takes - plus an AMD-row test that no catalog test exercises today. That is a design decision with a
-cost, not a cheap nit, and it changes nothing a user can act on: `--setup --backend hip --model
-ling-...` stops in step 1 through `family_unavailable` (`saguaro.py:8995-8996`) before a byte is
-downloaded, which is what `docs/MODELS.md` and `docs/AMD_SAGUARO.md` say. Report open question 2 keeps
-it as the manager's call, including the one-line revert the review mentions.
+## 6. INFO "fatal handler unconditional; keep-path restore can throw" - not changed
 
-## Followed through from the same round: the count that went stale (`43f96b011`)
+No action requested and none taken: the review verified both as existing precedent (QFN identical;
+the base reuse path has the same throw exposure, disk points validated at load). Still true at HEAD.
 
-Two docs (`docs/AMD_SAGUARO.md:15`, `docs/MODELS.md:200`), `saguaro.py`'s AMD comment and the CMake
-block said "five CMake targets"; with the two `mv_heads` tests they are seven, and the CMake note names
-the two and which one needs a card. `tools.test_docs_new_engines` 7 OK, `tools.test_setup_ling` 33 OK
-(1 skip), `saguaro.py` / `tools/ling_fit.py` `py_compile` clean.
+## 7. NIT "the report's file:line references drifted" - fixed (88171c589)
 
-## What was re-run here, and what a card still owes
+REPORT-l2-ling-server-parity.md re-anchored to HEAD - every reference the review listed, plus the
+ones the fix commits themselves shifted (ServeLines :618/:651-656, resets :1090-1093, keep :1277-1299,
+cut-mark push :1237-1245, answer :1558-1572, full-read snap :1309, struct comment :624-630, READY
+:994/usage :996, trace :43-62 + :1594-1597, ling_restore.hpp :691-699 + :343, main :1708/:1745-1751,
+skip logs :1002/:1032-1037, saguaro.py :10161/:10090-10092/:4353-4371/:8488). The report also gained
+a review-round-1 section (the four fixes - including the RAM growth finding 2 says it never
+mentioned - and its re-ran CPU modules), open question 1 corrected (keep_args fixed; 33 OK expected),
+and card-list item 7.
 
-One module at a time, at this HEAD, CUDA sm_75 configuration, no GPU used:
+## What this round ran (CPU only, one module at a time; logs under scratch/)
 
-| what | result |
-| --- | --- |
-| `maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `saguaro-ik2`, `saguaro-ling` (builds) | rc=0, no `error:` in any log |
-| `ling_unit_test` | `ALL ling_unit_test PASSED` |
-| `ling_gu_clamp_test` | `480 cases (0 types not run), 0 results differ from ggml-cpu's dot - OK` |
-| `ling_mv_heads_test` | `ALL ling_mv_heads_test PASSED`; also green under `ctest -R` |
-| `ds4_iq1_rows_test` | `36 cases, 0 results differ` under `DS4_IQ1_PDEP=0` and `=1` |
-| `ds4_mx_rows_test` | `74392 values compared, 0 differ (18117 NaN = NaN)` |
-| `tools.test_setup_ling` / `tools.test_docs_new_engines` / `tools.test_ling_fit` | 33 OK (1 skip) / 7 OK / 12 OK |
-| `tools/saguaro/extract_qfn_engine.py` | `serve/qfn_engine.py` byte-identical, 153 definitions, tree clean after |
-| `tools/check_hip_compat.py` | rc=0 over `src/`, new `src/ling/ling_mv_heads.hpp` included (`*.hpp` is in `SOURCES`) |
+| what | result | log |
+| --- | --- | --- |
+| keep_args replay (test's exact lists + single-occurrence cases) | OK, rc=0 | `scratch/fix-keep-args-check.py` |
+| `ninja saguaro-ling` sm_75 (after each C++ step; again at HEAD) | rc=0, 0 errors | `scratch/fix3-engine-build.log`, `scratch/fix2-engine-build.log`, `scratch/fix-final-build.log` |
+| the six ling test targets built (kernels/mixed_gu/mv_heads_parity for the card, NOT run) | rc=0 | `scratch/fix-final-build.log` |
+| `ling_unit_test` | 14 PASS, ALL PASSED, rc=0 | `scratch/fix-unit-test.log`, `scratch/fix-unit-test-final.log` |
+| non-tautology: same test vs pre-fix `<=` header copy | FAILS on the tie case, as it must | `scratch/nontaut/` |
+| `ling_mv_heads_test` | ALL PASSED, rc=0 | `scratch/fix-mv-heads-test.log` |
+| `ling_gu_clamp_test` | 480 cases, 0 differ, rc=0 | `scratch/fix-gu-clamp-test.log` |
+| `python -m unittest serve.test_server` | Ran 197, OK, rc=0 | `scratch/fix-test-server.log` |
+| `tools/check_hip_compat.py` (changed sources) | rc=0 | `scratch/fix-hip-compat.log` |
 
-`scratch/l0-cfg/saguaro-ling` was run once **with no arguments**, which prints its env line and its usage and exits
-(`src/ling/ling_main.cu:448` and `:1494`): the first `cudaSetDevice` in that file is in `print_mem` (`:204-206`, a
-memory report this path never takes) and every other one is after a model load, so no device was touched - no model,
-no serving, as round 1's review did to the same binary.
-No other engine or test binary was executed here; the CUDA-linked ones the table does not name (`ling_kernels_test`,
-`ling_mixed_gu_test`, `ling_mv_heads_parity_test`) were only built.
+## Left for the manager (touch a card, the ROCm copy this box lacks, or are not plan-named)
 
-**Left for the manager, because they need a card** (all three build at sm_75 here, rc=0):
-`ling_mv_heads_parity_test` (new - minutes, no GGUF; the run that would have caught the blocker at
-speed), `ling_kernels_test`, `ling_mixed_gu_test`. And the two bigger owed runs: the end-to-end Ling
-run with a GGUF (report OQ5) and `tools/hip_syntax_check.py` for `src/ling` - now also over the new
-`ling_mv_heads.hpp` and the rewritten adapter - on a box with ROCm's clang (report's HIP section).
-`saguaro.py` still refuses a Ling setup on AMD until that lands.
+All of REPORT-l2-ling-server-parity.md "What a card test must check" 1-6: the end-to-end pause
+(`READY ... stop pause keepread`, the `ling pause:` lines, no `ERR unsupported command`,
+continuation `reused` > 0), the keep point bit-identical to an uncut run (and losing below the
+first mark), the default restore points (folder fills, restart reuses, 2 GiB cap, `""` writes
+nothing - now also watch RSS against the headroom and the new budget log line of finding 2), the
+`kill -SEGV` trace with the exit code intact, L0's owed `ling_mv_heads_parity_test` (first) /
+`ling_kernels_test` / `ling_mixed_gu_test` / end-to-end generation, the two-card cut-and-continue;
+plus CPU: `python -m unittest tools.test_setup_ling` (expect 33 OK 1 skip - the finding-1 fix), and
+the HIP syntax check on gfx1100/gfx1201 with `--ggml` passed explicitly. This round ran no card
+test, no engine, no nvidia-smi; the CUDA binaries were compiled only.
