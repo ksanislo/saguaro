@@ -9,8 +9,10 @@
 
 namespace maya::ds4::gguf::iq {
 
-/// H jobs alike but for their offsets, in one launch (a 3D matrix's heads): job h = b with w + h w_stride (bytes),
-/// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
+/// H jobs alike but for their offsets, in one launch (a 3D matrix's heads): job h = b with w + h w_stride and
+/// xq + h xq_stride (bytes: the weight rows, the int8 activations) and xd + h xd_stride and y + h y_stride (float
+/// elements: the F32 scales, the F32 output) - the units the heads kernel's own `b.y += blockIdx.y * y_st` and friends
+/// give them (src/ling/ling_mv_heads.hpp); each row's sums as mv's.  false: a type or size mv refuses.
 /// (Here, in this tree's copy, "one launch" is mv's own: mv() takes the H jobs and launches them kMaxJobs a grid, so
 /// the heads of one call come out in H/8 launches with the same bits - see src/ling/ling_ds4_compat.cu.)
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,

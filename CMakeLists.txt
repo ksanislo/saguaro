@@ -1197,6 +1197,20 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       endif()
       add_test(NAME ling_mixed_gu_test COMMAND ling_mixed_gu_test)
       set_tests_properties(ling_mixed_gu_test PROPERTIES TIMEOUT 600)
+      # mv_heads (src/ling/ling_ds4_compat.cu, built as saguaro-ling builds it) against the same H jobs built by hand
+      # the callers' way - w / xq in bytes, xd / y in float elements: bit for bit, and every head writing its own rows
+      # of the output and nothing else (a poison buffer shows both).  Needs a card: the build only proves it compiles.
+      add_executable(ling_mv_heads_parity_test tests/ling_mv_heads_parity_test.cu src/ds4/ds4_iq.cu
+                                               src/ling/ling_ds4_compat.cu)
+      target_include_directories(ling_mv_heads_parity_test PRIVATE ${_maya_gpu_include_directories} include src/ling
+                                                                   src/ds4 third_party/ggml)
+      target_link_libraries(ling_mv_heads_parity_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+      target_compile_definitions(ling_mv_heads_parity_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+      if(_ling_filter)
+        set_target_properties(ling_mv_heads_parity_test PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
+      endif()
+      add_test(NAME ling_mv_heads_parity_test COMMAND ling_mv_heads_parity_test)
+      set_tests_properties(ling_mv_heads_parity_test PROPERTIES TIMEOUT 600)
     endif()
   endif()
   if(MAYA_BUILD_TESTS AND _ling_os)
@@ -1204,6 +1218,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(ling_unit_test PRIVATE include src/ling src/ds4)
     target_link_libraries(ling_unit_test PRIVATE Threads::Threads)
     add_test(NAME ling_unit_test COMMAND ling_unit_test)
+    # mv_heads' head offsets (src/ling/ling_mv_heads.hpp, which src/ling/ling_ds4_compat.cu fills its jobs from): each
+    # stride counts what its member points at - w / xq bytes, xd / y float elements - so the heads of a k_b / v_b fill
+    # their output back to back instead of overwriting one another.  No GPU: the offsets are host arithmetic, and the
+    # device side of the same contract is the parity test above.
+    add_executable(ling_mv_heads_test tests/ling_mv_heads_test.cpp)
+    target_include_directories(ling_mv_heads_test PRIVATE src/ling)
+    add_test(NAME ling_mv_heads_test COMMAND ling_mv_heads_test)
   endif()
 
   if(MAYA_ENABLE_HIP)

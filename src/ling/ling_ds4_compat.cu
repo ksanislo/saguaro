@@ -3,10 +3,15 @@
 // their offsets.  src/ds4's lane has mv(), which takes an array of jobs and launches them kMaxJobs (8) at a time, each
 // row's sums its own - and mv_heads is defined as exactly that ("H jobs alike but for their offsets ... each row's sums
 // as mv's", v1.1.84:src/ds4/ds4_iq.cuh:166), so this is the H offset jobs handed to mv(): the same kernels, the same
-// bits, H/8 launches a call instead of the heads kernel's one.  An adapter here rather than new kernels in src/ds4, so
+// bits, a launch per 8 heads instead of the heads kernel's one.  An adapter here rather than new kernels in src/ds4, so
 // the engine DeepSeek runs keeps the object code it has; if the heads GEMV ever needs its speed back, the kernel to
 // take is v1.1.84:src/ds4/ds4_iq.cu's mv_heads_kernel family.
+// The offsets each head gets are src/ling/ling_mv_heads.hpp's - w_stride and xq_stride in bytes, xd_stride and y_stride
+// in float elements, the units mv_heads_kernel's own pointer arithmetic gives them - and the head is filled from them
+// member by member; tests/ling_mv_heads_test.cpp holds that to it without a card, tests/ling_mv_heads_parity_test.cu
+// bit-compares the calls with a card.
 #include "ds4_iq.cuh"    // (this folder's: src/ds4/ds4_iq.cuh and the declaration defined below)
+#include "ling_mv_heads.hpp"
 
 #include <algorithm>
 
@@ -21,13 +26,10 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
     for (int h0 = 0; h0 < H; h0 += kHeadBatch) {
         MvJob jobs[kHeadBatch];
         const int nh = std::min(H - h0, kHeadBatch);
-        for (int i = 0; i < nh; ++i) {   // (job h = b with the h-th head's offsets, the strides in bytes)
+        for (int i = 0; i < nh; ++i) {   // (job h = b with the h-th head's offsets, each in its member's units)
             MvJob j = b;
-            j.w = b.w + (size_t) (h0 + i) * w_stride;
-            j.xq = b.xq + (size_t) (h0 + i) * xq_stride;
-            j.xd = b.xd + (size_t) (h0 + i) * xd_stride;
-            j.y = reinterpret_cast<float*>(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(b.y)) +
-                                           (size_t) (h0 + i) * y_stride);
+            const MvHeadPtrs p = mv_head_ptrs(b.w, b.xq, b.xd, b.y, h0 + i, w_stride, xq_stride, xd_stride, y_stride);
+            j.w = p.w, j.xq = p.xq, j.xd = p.xd, j.y = p.y;
             jobs[i] = j;
         }
         if (!mv(jobs, nh, s)) return false;   // (a type or size mv refuses: the same false mv_heads gives)
