@@ -12161,10 +12161,10 @@ int main(int argc, char** argv) {
                 any_q6 = any_q6 || q6(*m);
         if (any_q6) k::q6k_cols_reserve();
     }
-    {   // (the VRAM line's verify window: what the steps above took on GPU 0 beside the drafter's head copy)
-        const size_t head = g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0, f = free_on(0);
-        const size_t took = fr_plain0 > f ? fr_plain0 - f : 0;
-        g_vparts[0].window = took > head ? took - head : 0;
+    {   // (the VRAM line's verify window: what the steps above took on GPU 0 - here with nothing to take off, since
+     //  our head's FP16 copy comes with the dense weights and the drafter's fold adds no VRAM of its own)
+        const size_t f = free_on(0);
+        g_vparts[0].window = fr_plain0 > f ? fr_plain0 - f : 0;
     }
 
     // the work buffers and the expert cache, a set a GPU
@@ -13919,13 +13919,13 @@ int main(int argc, char** argv) {
                 cudaDeviceGetPCIBusId(pci, sizeof pci, pd);
                 size_t kv_d = d == 0 ? slot_extra : 0, kv_ram = 0;
                 if (!peer) kv_d += kv_vram(d, &kv_ram);
-                // (GPU 0's: the drafter - its head's FP16 copy, its own weights and context rows, the taps it reads -
-                //  and the verify window's records and staging; the offload path's staging with one token's buffers)
+                // (GPU 0's: the drafter - its own weights and context rows, the taps it reads - and the verify
+                //  window's records and staging; the offload path's staging with one token's buffers.  Ours has no
+                //  drafter head copy of its own: `draft_head` is the head's FP16 copy the weights line already counts)
                 const VramParts V = !peer && d < 16 ? g_vparts[d] : VramParts{};
                 size_t dr_b = 0, act_b = V.act, win_b = V.window;
                 if (!peer && d == 0) {
-                    dr_b = (g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0) +
-                           (drafter && g_drem.dev < 0 ? ik2::draft::bytes(drafter) : 0) +
+                    dr_b = (drafter && g_drem.dev < 0 ? ik2::draft::bytes(drafter) : 0) +
                            (g_taps ? (size_t) (g_final_tap + 1) * g_taps_ld * c.C * 4 : 0);
                     for (const auto& st : g_offs.stage) act_b += (size_t) st.n * (st.sb + 8) + 4;
                     for (const auto& st : g_offs.wstage) win_b += (size_t) st.n * (st.sb + 8) + 4;
