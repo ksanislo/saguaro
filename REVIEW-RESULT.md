@@ -1,108 +1,157 @@
-# REVIEW-RESULT - L0 (Ling-3.2-air's engine builds in this tree), round 2
+# REVIEW-RESULT - L1 elastic K/V for Ling (diff 79c236a2..526d2dd3)
 
-MERGE
+FIX-FIRST
 
-The round-1 blocker is fixed and the fix is exactly what the kernel and every caller define: the head offsets now
-live in `src/ling/ling_mv_heads.hpp`, where `w`/`xq` advance in bytes and `xd`/`y` in float elements - the units
-`mv_heads_kernel`'s own typed-pointer arithmetic gives them - and the two tests round 1 asked for landed with it.
-All four fixable nits landed; the fifth (Models page on AMD) stands as the manager's open question, unchanged and
-documented. Nothing blocks the merge; what is still owed is card time, not code. My runs are in `scratch/r6-*`
-(logs, `blockcheck.txt`, `badhdr/` + `badtest` for the tautology check).
+## Blockers
 
-Reviewed: `git diff 8ef6252c1c080a37963c6f09287c69c39261c5cd..HEAD` (16 commits, 19 files, +1211/-327; the code is
-`59e31f6b3..beb83cd09` plus the two new test files, the rest being the round's records) against
-`PLAN-l0-ling-build.md` and `REPORT-l0-ling-build.md` (whose "Review round 1" section is this round's subject).
+1. **Elastic KV backs every region at the wrong address - engine cannot start with elastic ON.**
+   `kv_back_gpu` maps granules with `vmm::back(gp.dev, gp.kv_base, need[i].off, ...)`
+   (src/ling/ling_model.cu:394) where `need[i].off` counts from 0 inside the region
+   (`for (o = rg.mapped; o < end_b; ...)`, :380, `end_b` compared to `rg.cap` at :379) -
+   `rg.off` is never added. But the layer pointers are `kv_base + rg.off`
+   (src/ling/ling_model.cu:691-692, offsets laid out in `kv_reserve_gpu` :322-336), the pool
+   path maps at `rg.off + i*gran` (:501), and the destructor unbacks at `rg.off + i*gran`
+   (:2053). So region 0 (first MLA lat) lands correctly and region 1 (its k_pe) tries to map
+   the already-mapped bytes at `kv_base+0` -> `cuMemMap` ALREADY_MAPPED -> `kv_back_gpu`
+   false -> the constructor's start-back loop halves 4096..128 and throws
+   "could not back even 128 positions" (:1041-1050). Elastic is **default on** on every
+   VMM-capable discrete card (gate :929-953), so this kills every Ling card start
+   (`SAGUARO_LING_ELASTIC_KV=0` is the only way to boot). No CPU test can see it; card test
+   #1 hits it at start. Fix: map at `rg.off + off` (and index `rg.h` consistently).
 
-## The blocker is fixed, and fixed with the test it should have landed with
+2. **HIP build of the engine is a guaranteed compile break.** `ling_vmm.hpp` under
+   `MAYA_USE_HIP` defines only `granule`/`available` (src/ling/ling_vmm.hpp:116-119), but
+   ling_model.cu calls `vmm::reserve/make/back/release/unback/addr_free` unconditionally
+   (:353, :387, :394, :407, :462-463, :500-503, :1391, :2053-2059), and CMake compiles
+   saguaro-ling from ling_model.cu on HIP (CMakeLists.txt:1150). The report's "the new code
+   is plain CUDA/HIP-common C++" (REPORT-l1-ling-elastic.md:83-84) is wrong; the owed
+   `tools/hip_syntax_check.py` run will fail as committed. Provide HIP stubs (or `#if`
+   the call sites) before asking the manager to compile gfx1100/gfx1201.
 
-- `src/ling/ling_mv_heads.hpp:32-33` advances each head with typed pointer arithmetic - `w + h*w_stride`
-  (`const uint8_t*`), `xq + h*xq_stride` (`int8_t*`), `xd + h*xd_stride` and `y + h*y_stride` (both `float*`) - which
-  is byte-for-byte the contract of the kernel it replaces: `b.w/xq += blockIdx.y * *_st` moves bytes,
-  `b.xd/y += blockIdx.y * *_st` moves float elements
-  (`v1.1.84:src/ds4/ds4_iq.cu:1551-1554`, same lines of this tree's `src/hy4/ds4/ds4_iq.cu:1357-1360`). It also
-  matches the tree's hand-built reference, `src/hy4/hy4_model.cu:5545-5556` (`j.y = y + (size_t) h * ldyh` on a
-  `float*`, kept bit-equal to the `mv_heads` call at `:5543`), and all four Ling call sites, which pass `y_stride`
-  as the head's own output in elements: `src/ling/ling_model.cu:2127` (`KL`), `:2142` (`v_head`), `:4108`, `:4130`
-  (window forms, with `ycs = H * KL` / `H * v_head` so the activations stride all heads - mirrored exactly by the
-  test's `k_b window` / `v_b window` shapes).
-- `src/ling/ling_ds4_compat.cu:29-39` chunks only at what `mv()` takes a call (64: `src/ds4/ds4_iq.cu:2572`
-  `if (n > 64) return false`), the way the hand-built form does (`src/hy4/hy4_model.cu:5560`); round 1's
-  `kHeadBatch = 8` duplicate of `kMaxJobs` is gone (nit 3 done), and a whole `MvJob` copy keeps `ld`/`ycs`/`bias`/
-  `alpha` shared exactly as the reference jobs do.
-- The tests are real, not tautologies. `tests/ling_mv_heads_test.cpp` (CPU, new target at `CMakeLists.txt:1226-1228`)
-  holds the offsets to the engine's four call shapes plus two padded ones and to the buffer a call sizes; I re-ran
-  it - `ALL ling_mv_heads_test PASSED`, rc=0 - and independently poisoned the header the sanctioned way (a
-  scratch copy with round 1's byte-form `y` re-inserted, tree untouched): **30,193 failures**, rc=1, matching the
-  report's number exactly (`scratch/r6-mv-heads.log`, `scratch/r6-badtest.log`).
-  `tests/ling_mv_heads_parity_test.cu` (36 cases, poison buffer `0x7fc00001`, bit-compares `mv_heads` against the
-  hand-built jobs, H across `mv()`'s 8-jobs-a-launch and 64-jobs-a-call boundaries) **builds** rc=0 at this HEAD
-  and was **not run** - it needs a card.
+3. **New restore refusals escape the request's try block and take the process down.**
+   `restore_kda_snapshot` gained two throws - the yarn-level refusal
+   (src/ling/ling_model.cu:5368-5372) and a restore-time `RouteError` (:5376-5380) - but
+   ling_main calls it outside every per-request try (src/ling/ling_main.cu:1090; the tries
+   start at :1145 and :1308). A >ctx_train restore point on a yarn-less start, or a restore
+   whose span cannot be backed, propagates out of the serve loop instead of printing
+   `ERR ... + DONE ... cancel` and continuing: the engine dies, the opposite of the report's
+   card test 2 ("the ERR line, the recovery, the engine's alive",
+   REPORT-l1-ling-elastic.md:100-105). Wrap the call or catch at the loop level.
 
-## Behaviour with the feature OFF is unchanged - checked, not trusted
+## Medium
 
-- `git diff 8ef6252c1..HEAD -- src/ds4 engines` is empty; the only shared source that changed is
-  `src/hy4/ds4/ds4_iq_cpu.cpp` (+53, nothing removed), and its four added blocks are **contiguous, byte-equal
-  slices of `v1.1.84:src/ds4/ds4_iq_cpu.cpp`** at its lines 1828, 1879, 1894 and 1980 - the exact positions the
-  report names (`scratch/r6/blockcheck.txt`; all 53 lines also byte-equal line-for-line, `scratch/r6/added_lines.txt`).
-- `MAYA_LING_SWIGLU` is defined for the four Ling-feature targets only (`CMakeLists.txt:1174` saguaro-ling,
-  `:1196` ling_mixed_gu_test, `:1210` ling_mv_heads_parity_test, `:1745` ling_gu_clamp_test); a scan of
-  `scratch/l0-cfg/build.ninja` finds it in no other target's DEFINES.
-- I ran the report's preprocess check rather than verify it structurally: with each engine's **recorded** command
-  (`ninja -t commands`) over the current file and the base blob, `maya-hy4` and `saguaro-ik2` both preprocess to
-  the **same 136,807 non-blank lines, identical sha256** at base and HEAD; with saguaro-ling's flags the file
-  becomes 136,847 lines, so the define demonstrably adds only the hooks. Those two engines' objects are the same
-  code with the feature off.
-- `ling_gu_clamp_test` compiles the very CPU lane the engine links: the two defines the engine passes besides
-  `MAYA_LING_SWIGLU` (`MAYA_DS4_IQ_ONLY`, `DS4_IQ_MIN_FORMS`) appear nowhere in `src/hy4/ds4/ds4_iq_cpu.cpp` or
-  any header it reaches (only in `src/hy4/ds4/ds4_iq.cu`, the GPU file), so the test's flag set compiles exactly
-  the engine's CPU-lane code. It is green at this HEAD.
+4. **Restore sets the YaRN level for M-RoPE snapshots whose rows are plain.**
+   `conv_mrope_` blocks `rope_raise` for a conversation (:578-579), so a vision/rope_delta
+   conversation keeps plain rows even past `ctx_train`; but restore sets
+   `rope_level_ = 1` purely from `snap.tokens.size() > ctx_train`
+   (src/ling/ling_model.cu:5409-5412) right after setting `conv_mrope_` (:5408) without
+   using it. Restoring such a snapshot (elastic-YaRN start, ctx > 262144) continues with
+   YaRN-rotated queries against plain stored keys - silently wrong output. The mirror case,
+   the refusal at :5369, over-refuses plain-row mrope snapshots on yarn-less starts
+   (conservative, harmless). Level policy across restore is report open question 2, but the
+   term `&& !conv_mrope_` is simply missing here.
 
-## Routing, gate, generator, hygiene
+5. **Partial-map failure releases handles that stay recorded as mapped.** In the map loop,
+   a failed `vmm::back` releases **all** `got[j]` including `j < i`, whose handles were just
+   stored in `rg.h` with `rg.mapped` advanced (src/ling/ling_model.cu:401-402 before the
+   failure branch :394-399). `rg.h` then holds released handles, `rg.mapped` claims backed
+   bytes the destructor will unback-and-release a second time (:2050-2055), and the next
+   `kv_back_gpu` trusts the stale `rg.mapped`. Roll back `rg.mapped`/`rg.h` (with `unback`)
+   for the j < i granules instead, like the make-failure path does for unmapped chunks.
 
-- Header routing holds: `src/ling/ling_parity.cpp:4`'s quoted include lands on `src/ling/ds4_gguf_cpu.hpp` (the
-  file's own folder), which is one `#include "../hy4/ds4/ds4_gguf_cpu.hpp"` - the same file
-  `src/hy4/hy4_lane.hpp:15` reaches through its folder - so one TU reads the entities once; `src/hy4/ds4/
-  ds4_gguf_cpu.cpp:2` takes its own. The engine's `-I` puts `src/ling` first (`CMakeLists.txt:1167`) and
-  `src/ds4/ds4_iq.cu` keeps finding its own header by the same rule.
-- The gate: `family_unavailable("ling", …)` verified live at this HEAD - `None`/`None` for None/cuda,
-  `LING_HIP_PENDING` for hip, the NO_ENGINE Metal line for metal (`saguaro.py:8995-8996`); `check_pc`'s arm kept
-  (`saguaro.py:1834-1839`); no stale `LING_PORT_PENDING` in live code (the only hit is the comment recording its
-  removal, `serve/model_pull.py:49`). All five old targets plus the two new tests are in the CUDA `all` - the one
-  remaining `EXCLUDE_FROM_ALL` in the ling block is the comment saying none is excluded (`CMakeLists.txt:1111`).
-  A plain CPU-only configure's `all` holds no ling target because tests are off there; with tests on it holds
-  exactly `ling_gu_clamp_test`, CPU-only and green - the report's step-2 paragraph now says this correctly (nit 1's
-  wrong reason fixed).
-- Generated file: `serve/qfn_engine.py` is absent from the branch diff, and `tools/saguaro/extract_qfn_engine.py`
-  regenerates it byte-identical (153 definitions) with the tree clean afterwards - no hand edit.
-- No new locks, threads or stdout in any added line (scan clean; the only `thread_local` is inside the byte-equal
-  upstream hook copy); no path outside the repo and no secret in the added lines; `FIX-REPORT.md`/`REVIEW-RESULT.md`
-  replacement follows the tree's convention and cites the superseded record by hash.
+6. **`d_rope` is allocated uninitialized.** `dev_alloc` is a bare `cudaMalloc`
+   (src/ling/ling_model.cu:299-305) and the rope level is only written from `reset()`
+   (:2102), restore (:5413) and `rope_raise` (:563). ling_main's tps probe calls
+   `model.reset()` before its first prefill (src/ling/ling_main.cu:526), so today's binary
+   is safe, but any direct `Model::prefill` on a yarn-armed engine before a reset replays
+   rope kernels on garbage (`yarn` != 0, `scale` garbage) - zero it at allocation (:970).
 
-## Rebuilt and re-run here, one module at a time, nothing on a card (scratch/r6-*)
+## Nits
 
-`ninja` rebuilt `maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `saguaro-ik2`, `saguaro-ling`,
-`ling_mv_heads{,_parity}_test`, `ling_unit_test`, `ling_gu_clamp_test`, `ds4_iq1_rows_test`,
-`ds4_mx_rows_test` rc=0, no `error:` (`scratch/r6-build.log`); `ling_kernels_test` / `ling_mixed_gu_test`
-up to date. CPU tests: `ling_mv_heads_test` ALL PASSED; `ling_unit_test` ALL PASSED; `ling_gu_clamp_test`
-480 cases, 0 differ; `ds4_iq1_rows_test` 36 cases, 0 differ under `DS4_IQ1_PDEP=0` **and** `=1`;
-`ds4_mx_rows_test` 74,392 values, 0 differ. Python: `tools.test_setup_ling` 33 OK (1 skip),
-`tools.test_ling_fit` 12 OK, `tools.test_docs_new_engines` 7 OK. Every number matches the report.
+7. **REPORT-l1-ling-elastic.md does not match the tree.** (a) "The change is one commit:
+   `15b39b6f8`" (:3-5) - that object does not exist; the branch is three commits and the
+   fixup 526d2dd3a says the committed tree could not build until the header was added
+   (the report was committed before it, e5278e027). (b) `pool_take_back_gpu` (:27-29) is
+   not in the code or the header - the pool gives way but never takes space back, so card
+   test 2's "restore it after the pool took back the region it needs" (:101-103) cannot
+   happen. (c) The quoted log lines at :102-111 ("restore point refused...", "cannot back
+   %d positions for this request...", "ling elastic: CUDA%d crossed the trained...") are
+   not in the tree - the actual texts are "ling: out of VRAM growing the context cache
+   past ..." (:574), "ling yarn: the conversation crosses the trained ..." (:548) and
+   nothing for the restore refusal. (d) "Restore snapshots record the level" (:38-39):
+   `RestoreSnapshotData` (src/ling/ling_restore.hpp:46-55) gained no field; the level is
+   inferred from the token count (finding 4). (e) "4000 random vectors - 24000 comparisons"
+   (:44-45) vs 20000 trials in tests/ling_yarn_test.cpp:47.
+8. **The new test is weaker than its header claims.** tests/ling_yarn_test.cpp never uses
+   fp16 although k_pe stores are half (the kernel round-trips rows through `__half` twice),
+   and the promised check "the level's factor must be ctx / ctx_train" (CMakeLists.txt:1231
+   comment) is not in the test. Fine as a mirror test; say so.
+9. **No docs**: `SAGUARO_LING_ELASTIC_KV` / `SAGUARO_LING_YARN_ELASTIC` are in no doc; the
+   GLM elastic knobs of the same family are rows in docs/SETTINGS.md (:136).
+10. **Cross-GPU backing failure leaves earlier GPUs over-backed** (no rollback in
+    `kv_conv_advance`, src/ling/ling_model.cu:571-578) - bounded by ctx, but repeated
+    refused requests ratchet physical backing up.
+11. **Feature OFF prints a new startup line** ("ling elastic: kv=off ... yarn=off",
+    src/ling/ling_model.cu:955-962); results/paths are unchanged, stdout is not.
 
-## Owed to a card (built here, not run - the cards serve other work)
+## What is right (checked)
 
-`ling_mv_heads_parity_test` (the small run, minutes, no GGUF - it decides the "same bits" question open question 1
-kept asserting), then `ling_kernels_test`, `ling_mixed_gu_test`, and the first end-to-end `saguaro-ling` run
-(open question 5). Note for the manager's ctest picks: like the tree's existing GPU tests
-(`tests/ling_kernels_test.cu`'s `CHECK_CUDA`), the new parity test fails loudly rather than skipping when no device
-exists. The HIP syntax check of `src/ling` is owed exactly as the report's section says; `LING_HIP_PENDING` holds
-the AMD offer until it lands.
+- **OFF is bit-identical**: rope calls pass `gp.d_rope == nullptr` when yarn is off and the
+  kernel's null/`yarn==0` branch keeps `theta` and multiplies cos/sin by the exact identity
+  `1.0f` (src/ling/ling_kernels.cu:62-74); new call sites pass the old default values
+  (`nullptr, 24, 0`); el_kv==-1 keeps the old `dev_alloc` caches (:693-696); borrow/vlend/
+  vision-tail changes are all guarded by `!elastic_kv_`.
+- **Yarn math composes correctly** (`R(scale*th) = R(th*(scale-1))*R(th)`, mscale applied
+  once on both write paths, src/ling/ling_kernels.cu:67-71 vs :853-866) and the CPU test
+  passes (24000 checks, 0 failures). Restore across different `--ctx` is refused by
+  `RestoreKey.ctx` (src/ling/ling_restore.hpp:161), so the factor cannot ride between
+  different ctx starts.
+- **Locks/threads**: no new mutexes, no nested acquire; every elastic path runs from the
+  request thread (constructor, step/prefill/step_window/mtp entry points, restore), the
+  warmup thread only does GEMMs; new stderr lines are complete single lines.
+- `pool_give_gpu` direction of rounding is the safe one (keeps `align_up(keep*blob)` mapped,
+  frees only granules wholly above the kept slots, src/ling/ling_model.cu:458-466),
+  promotions are completed and streams synced before the tables move (:421-438), graphs are
+  dropped because `n_res` is baked in (:439), and only layers with a host/SSD copy give
+  (:452-453). `RouteError` from a mid-walk miss is caught per request in serve
+  (src/ling/ling_main.cu:1185, :1453) - engine survives, conversation resets.
+- Generated file: `serve/qfn_engine.py` is not in the diff. No out-of-repo paths or secrets
+  in the diff (the only `/opt/rocm` is prose in the report).
 
-## Notes (no action required)
+## Verification run (CPU only, one module at a time; no GPU touched)
 
-1. OQ2 unchanged by design: the Models page still lists the three Ling sizes on an AMD PC (`serve/model_pull.py`'s
-   `catalog()` has no backend notion); the setup still refuses in step 1 before anything downloads, and the report
-   says plainly why silencing it is a decision rather than a nit-sized edit. The manager's call.
-2. `CMakeLists.txt:1106` says the build "gets through 14 of 15 objects" - the target has 15 sources and the link
-   proves all 15 compile; one word off in a comment.
-3. OQ1 (the adapter's one-launch-per-8-heads vs upstream's heads-kernel family) and OQ3 (HIP path never compiled)
-   stay open as the report records them - both now have a concrete, testable next step rather than an assertion.
+Fresh configure `scratch/rev-cfg` (CUDA 13.1, sm_75, tests ON):
+`ninja saguaro-ling ling_yarn_test ling_unit_test ling_mv_heads_test ling_gu_clamp_test`
+rc=0, 0 `error:` lines - the committed tree (fixup included) builds.
+
+| module | result |
+| --- | --- |
+| `ling_yarn_test` | ALL PASSED: 24000 checks, 0 failures |
+| `ling_unit_test` | ALL ling_unit_test PASSED |
+| `ling_mv_heads_test` | ALL PASSED (3 checks) |
+| `ling_gu_clamp_test` | 480 cases, 0 differ from ggml-cpu - OK |
+| `tools.test_setup_ling` | Ran 33 - OK (skipped=1) |
+| `tools.test_ling_fit` | Ran 12 - OK |
+| `tools.test_docs_new_engines` | Ran 7 - OK |
+| `serve.test_server` | Ran 197 - OK |
+| `tools/check_hip_compat.py` | rc=0 (name map only - it cannot see finding 2) |
+
+## Owed on a card / on ROCm (manager)
+
+1. After fixing findings 1-3: **elastic startup smoke** on T4 sm_75 (`--ctx` >= 1M) - the
+   reservation lines appear, start succeeds, then REPORT card test 1 (walk growth, pool
+   give, answers identical to a small-`--ctx` start - note the quoted log strings need the
+   corrected texts of finding 7c).
+2. **Crossing 262144** on a yarn-armed start: "ling yarn: the conversation crosses..." once,
+   continuation identical to the yarn-off start; and a 262144-1-token conversation to prove
+   no raise below the line.
+3. **Restore matrix**: >ctx_train snapshot into a yarn-less start must print ERR + DONE
+   cancel and keep the engine (today it dies - finding 3); mrope and non-mrope snapshots at
+   >ctx_train into a yarn start (finding 4); the "hole" scenario of REPORT card test 2 does
+   not exist until pool take-back is implemented.
+4. **HIP syntax check gfx1100 + gfx1201** for `src/ling/ling_model.cu`,
+   `src/ling/ling_kernels.cu`, `src/ling/ling_main.cu` (expect compile failure until
+   finding 2 is fixed) plus `src/hy4/ds4/ds4_iq_cpu.cpp` as L0 listed.
+5. **YaRN kernel vs CPU numbers** (REPORT item 4): `kv_rerotate_yarn_kernel` rows for a
+   handful of (pos, pair) against tests/ling_yarn_test.cpp formulas.
+6. `ling_kernels_test` / `ling_mv_heads_parity_test` and the L0 card list still apply.
