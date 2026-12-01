@@ -38,6 +38,29 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <execinfo.h>
+// Copied from QFN's saguaro_fatal_trace (engines/qfn/src/program/generate.cpp, 1.2.4-pre): a fatal signal prints
+// the stack to stderr (the engine log) before the default action - a serve run holds GBs of pinned host memory and
+// a multi-GB KV, too large for a core to finish writing before the server restarts it, and the log is what
+// survives. Resolve: addr2line -f -C -e build/saguaro-ling <frame - (the address printed - nm saguaro-ling
+// saguaro_fatal_trace)>. Debug aid, not a guarantee (QFN's own note): backtrace() and snprintf are not formally
+// async-signal-safe (only backtrace_symbols_fd is), there is no sigaltstack so a stack-overflow SIGSEGV prints
+// nothing, and a handler that faults on an already corrupted stack dies by the kernel's hand - a missing or
+// 3-frame trace means the stack itself was the damage.
+static void saguaro_fatal_trace(int sig) {
+    void* f[64];
+    const int n = backtrace(f, 64);
+    char head[160];
+    const int len = std::snprintf(head, sizeof head, "saguaro: FATAL signal %d - stack (%d frames), saguaro_fatal_trace at %p:\n", sig, n,
+                                  (void*) &saguaro_fatal_trace);
+    if (len > 0) (void) !write(2, head, (size_t) len);
+    backtrace_symbols_fd(f, n, 2);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+#endif
+
 namespace {
 
 std::vector<int> parse_ints(const std::string& buf) {
@@ -1572,6 +1595,10 @@ static void print_usage(FILE* f) {
 }
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // the fatal-signal stack print (the watchdog's stall report names a hang; this names a crash), QFN's line
+    for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
+#endif
     std::string gguf, ids_file, prompt, tok_bin = "llama-tokenize";
     ling::Options opt;
     int n_predict = 0;
