@@ -75,5 +75,133 @@ class KeptConversations(unittest.TestCase):
         self.assertNotIn("runs[side].append(MB.run_session(here", src)    # (no fixed per-side start any more)
 
 
+class OtherBuildCmake(unittest.TestCase):
+    """Defect 2: --compare <ref> configured the other checkout from only part of this build's cache (the 12-01
+    mortar HIP configure lost CMAKE_PREFIX_PATH / MAYA_PREFILL_MMQ's build), the renamed engines/qfn options of a
+    pre-S11 ref never arrived (v1.2.4 knows those only as STRATA_), and a standalone engines/qfn build folder
+    (the P40's build-p40) could not build the other commit at all."""
+
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    CACHE = ("# This is the CMakeCache file.\n"
+             "CMAKE_BUILD_TYPE:STRING=Release\n"
+             "CMAKE_CXX_COMPILER:FILEPATH=/usr/bin/c++\n"
+             "CMAKE_CXX_COMPILER_ID:STRING=GNU\n"
+             "CMAKE_CXX_COMPILER_VERSION:STRING=14.2.0\n"
+             "CMAKE_CXX_COMPILER_AR:FILEPATH=/usr/bin/gcc-ar-14\n"
+             "CMAKE_AR:FILEPATH=/usr/bin/ar\n"
+             "CMAKE_MAKE_PROGRAM:FILEPATH=/usr/bin/ninja\n"
+             "CMAKE_PREFIX_PATH:UNINITIALIZED=/opt/rocm/lib/cmake\n"
+             "CMAKE_MODULE_PATH:UNINITIALIZED=/m/cmake\n"
+             "CMAKE_HIP_COMPILER:FILEPATH=/opt/rocm/lib/llvm/bin/clang++\n"
+             "CMAKE_HIP_ARCHITECTURES:STRING=gfx1100\n"
+             "MAYA_ENABLE_HIP:BOOL=ON\nMAYA_PREFILL_MMQ:BOOL=ON\nDS4_CUDA_PEER_AR:BOOL=ON\n"
+             "SAGUARO_ENABLE_CUDA:BOOL=ON\nSAGUARO_GGML_DIR:PATH=/m/third_party/llama.cpp\n"
+             "SAGUARO_QFN:BOOL=ON\nSTRATA_VERSION:STRING=0.1.49.2\n"
+             "CMAKE_DLLTOOL:FILEPATH=CMAKE_DLLTOOL-NOTFOUND\n"
+             "CMAKE_CACHEFILE_DIR:INTERNAL=/m/build-hip\nCMAKE_GENERATOR:INTERNAL=Ninja\n"
+             "CMAKE_HOME_DIRECTORY:INTERNAL=/m/saguaro\nprobe_BINARY_DIR:STATIC=/m/build-hip\n")
+
+    def test_every_own_setting_is_carried(self):
+        opts = MB.cmake_options(self.CACHE)
+        for want in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=/usr/bin/c++",
+                     "-DCMAKE_PREFIX_PATH=/opt/rocm/lib/cmake",          # (the mortar loss: UNINITIALIZED, was never
+                     "-DCMAKE_MODULE_PATH=/m/cmake",                      #  in the old keep-list at all)
+                     "-DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++",
+                     "-DCMAKE_HIP_ARCHITECTURES=gfx1100", "-DMAYA_PREFILL_MMQ=ON", "-DDS4_CUDA_PEER_AR=ON",
+                     "-DSAGUARO_ENABLE_CUDA=ON", "-DSTRATA_VERSION=0.1.49.2"):
+            self.assertIn(want, opts, want)
+
+    def test_cmakes_own_entries_stay_out(self):
+        opts = MB.cmake_options(self.CACHE)
+        for off in ("-DCMAKE_CXX_COMPILER_ID=GNU", "-DCMAKE_CXX_COMPILER_VERSION=14.2.0",
+                    "-DCMAKE_CXX_COMPILER_AR=/usr/bin/gcc-ar-14", "-DCMAKE_AR=/usr/bin/ar",
+                    "-DCMAKE_MAKE_PROGRAM=/usr/bin/ninja", "-DCMAKE_DLLTOOL=CMAKE_DLLTOOL-NOTFOUND",
+                    "-DCMAKE_CACHEFILE_DIR=/m/build-hip", "-DCMAKE_GENERATOR=Ninja",
+                    "-DCMAKE_HOME_DIRECTORY=/m/saguaro", "-Dprobe_BINARY_DIR=/m/build-hip"):
+            self.assertNotIn(off, opts, off)
+
+    def test_renamed_options_get_their_old_spelling_for_a_pre_s11_ref(self):
+        opts = MB.cmake_options(self.CACHE, old_engine_names=True)
+        self.assertIn("-DSTRATA_PREFILL_MMQ=ON", opts)            # (MAYA_: the top project's older spelling, as ever)
+        self.assertIn("-DSTRATA_ENABLE_CUDA=ON", opts)            # (S11 table: engines/qfn's SAGUARO_ as STRATA_)
+        self.assertIn("-DSTRATA_GGML_DIR=/m/third_party/llama.cpp", opts)
+        self.assertNotIn("-DSTRATA_QFN=ON", opts)                 # (the top's SAGUARO_QFN switch: never renamed)
+        self.assertEqual(opts.count("-DSTRATA_VERSION=0.1.49.2"), 1)   # (a kept name: carried once, as itself)
+        modern = MB.cmake_options(self.CACHE)                     # (a post-S11 checkout FATALs on a STRATA_ name:
+        self.assertIn("-DSAGUARO_ENABLE_CUDA=ON", modern)         #  saguaro_old_names.cmake - so no old twins)
+        self.assertNotIn("-DSTRATA_ENABLE_CUDA=ON", modern)
+
+    # ---- the checkout's build: same project, same target, from the cache's own CMAKE_HOME_DIRECTORY
+
+    def _cmakes(self, here, exe, target, build_dir=None, home=None, pre_s11=False, extra_cache=""):
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append([str(x) for x in cmd])
+            if "worktree" in cmd:                 # (a real worktree add leaves the checkout folder behind)
+                wt = Path(cmd[cmd.index("--detach") + 1])
+                (wt / "engines" / "qfn").mkdir(parents=True, exist_ok=True)
+                if not pre_s11:                   # (a checkout of 1.2.5 or newer refuses STRATA_ names there)
+                    old = wt / "engines" / "qfn" / "cmake"
+                    old.mkdir(parents=True, exist_ok=True)
+                    (old / "saguaro_old_names.cmake").write_text("")
+            r = MagicMock()
+            r.returncode, r.stderr, r.stdout = 0, "", ""
+            return r
+
+        src = build_dir if build_dir is not None else exe.parent
+        src.mkdir(parents=True, exist_ok=True)
+        cache = extra_cache or "MAYA_ENABLE_HIP:BOOL=ON\n"
+        if home:
+            cache += f"CMAKE_HOME_DIRECTORY:INTERNAL={home}\n"
+        (src / "CMakeCache.txt").write_text(cache)
+        with patch.object(MB, "_out", lambda a: self.SHA + "\n"), \
+                patch.object(MB.subprocess, "run", fake_run), \
+                patch.object(MB.shutil, "which", lambda n: "/usr/bin/ninja" if n == "ninja" else None):
+            MB.other_root("50582ac95", here, exe, lambda *a: None, target, build_dir=build_dir)
+        return [c for c in seen if c[0] == "cmake"]
+
+    @staticmethod
+    def _flag(cmd, flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+    def test_standalone_qfn_build_configures_the_engine_project(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-p40" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn", home=here / "engines" / "qfn")
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt / "engines" / "qfn"))    # (not the top project, which
+            self.assertEqual(self._flag(cfg, "-B"), str(wt / "build-p40"))          #  has no target for this folder)
+            self.assertEqual(self._flag(build, "--target"), "strata")               # (its engine target, as build.sh)
+
+    def test_standalone_qfn_names_follow_the_checked_out_tree(self):
+        cache = "SAGUARO_ENABLE_CUDA:BOOL=ON\n"
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-p40" / "saguaro-qfn"
+            cfg, _ = self._cmakes(here, exe, "saguaro-qfn", home=here / "engines" / "qfn",
+                                  pre_s11=True, extra_cache=cache)
+            self.assertIn("-DSTRATA_ENABLE_CUDA=ON", cfg)     # (a pre-S11 checkout: only the old names mean
+            self.assertIn("-DSAGUARO_ENABLE_CUDA=ON", cfg)    #  anything there, the new ones are warnings at most)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-p40" / "saguaro-qfn"
+            cfg, _ = self._cmakes(here, exe, "saguaro-qfn", home=here / "engines" / "qfn", extra_cache=cache)
+            self.assertIn("-DSAGUARO_ENABLE_CUDA=ON", cfg)
+            self.assertNotIn("-DSTRATA_ENABLE_CUDA=ON", cfg)  # (1.2.5+ refuses STRATA_ names: none are passed)
+
+    def test_top_layout_build_still_configures_the_top_project(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-hip" / "qfn" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn", build_dir=here / "build-hip",
+                                      home=here)             # (the top cache's home is the checkout itself)
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt))
+            self.assertEqual(self._flag(build, "--target"), "saguaro-qfn")   # (the top's custom target, unchanged)
+
+
 if __name__ == "__main__":
     unittest.main()

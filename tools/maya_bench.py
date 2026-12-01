@@ -1027,8 +1027,14 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     """--compare's other build: a Saguaro folder (its engines built), or a git ref of this repository - checked out in
     .bench-builds/<commit> and its engine built there with this build's CMake settings (kept for the next time).  target:
     the CMake target (ours keep the maya / maya-ds4 / ... names; the program is saguaro-*), the program's name when None.
-    build_dir: this build's CMake build folder when it is not the exe's own folder (QFN: <build>/qfn holds the engine,
-    <build> the cache and the saguaro-qfn target - see other_build_paths)."""
+    build_dir: this build's CMake build folder when it is not the exe's own folder (QFN built by the TOP project:
+    <build>/qfn holds the engine, <build> the cache and the saguaro-qfn target - see other_build_paths); None covers
+    every other family and a standalone engines/qfn build (the P40's build-p40) - and what gets configured is whatever
+    project that build's own CMakeCache was written from: the checkout's top, or the same subproject of the other
+    checkout.  A standalone engines/qfn folder is that case: the top project never made it and has no target for it;
+    its cache names engines/qfn, whose `strata` target (OUTPUT_NAME saguaro-qfn, as in the P40's tools/qfn/build.sh)
+    builds the exe - the top project's saguaro-qfn custom target does not exist in that project (12-01: the P40's
+    --compare "cannot build at all", ninja: unknown target 'saguaro-qfn')."""
     p = Path(spec).expanduser()
     if p.is_dir() and (p / "saguaro.py").exists():
         return p.resolve()
@@ -1046,15 +1052,26 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     bdir = wt / rel_build
     if not (wt / rel_exe).exists():
         cache = (build_dir if build_dir is not None else exe.parent) / "CMakeCache.txt"
-        opts = cmake_options(cache.read_text(errors="replace") if cache.exists() else "")
+        cache_text = cache.read_text(errors="replace") if cache.exists() else ""
+        src, tgt = wt, target or exe.stem
+        home = cmake_home(cache_text)
+        try:      # (which CMake project this build folder was configured from: the checkout's top, or a subproject
+            rel = Path(home).resolve().relative_to(Path(here).resolve()) if home else Path(".")     #  of its own)
+        except ValueError:
+            rel = Path(".")                 # (a cache of some other checkout: the top project is all we can know)
+        if rel.parts[:2] == ("engines", "qfn") and Path(tgt).stem == "saguaro-qfn":
+            tgt = "strata"                  # (engines/qfn and its metal/ project both build the engine as `strata`)
+        opts = cmake_options(cache_text,
+                             old_engine_names=not (wt / "engines" / "qfn" / "cmake"
+                                                   / "saguaro_old_names.cmake").exists())
         t = time.time()
         say(f"  building {exe.name} of {sha[:8]} (once; kept in {bdir}) ...")
         bcache = bdir / "CMakeCache.txt"      # (a reused .bench-builds folder: -G must agree with the generator it
         m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.+)$", bcache.read_text(errors="replace"), re.M) \
             if bcache.exists() else None      #  was configured with the first time - a fresh one takes Ninja)
         gen = ["-G", m.group(1)] if m else (["-G", "Ninja"] if shutil.which("ninja") else [])
-        for cmd in (["cmake", *gen, "-S", str(wt), "-B", str(bdir), *opts],
-                    ["cmake", "--build", str(bdir), "--target", target or exe.stem, "-j", str(os.cpu_count() or 8)]):
+        for cmd in (["cmake", *gen, "-S", str(wt if rel == Path(".") else wt / rel), "-B", str(bdir), *opts],
+                    ["cmake", "--build", str(bdir), "--target", tgt, "-j", str(os.cpu_count() or 8)]):
             with open(wt / "bench-build.log", "a") as log:
                 if subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode:
                     raise RuntimeError(f"building {spec} failed: {wt / 'bench-build.log'}")
@@ -1062,23 +1079,55 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     return wt
 
 
-CMAKE_KEEP = re.compile(r"^((?:CMAKE_BUILD_TYPE|CMAKE_(?:CUDA|HIP)_ARCHITECTURES|CMAKE_(?:CUDA|HIP|CXX|C)_COMPILER|"
-                        r"CMAKE_CUDA_HOST_COMPILER|(?:MAYA|STRATA|SAGUARO|GGML)_[A-Z0-9_]+)):[A-Z]+=(.*)$")
+CMAKE_ENTRY = re.compile(r"^([A-Za-z0-9_.+-]+):([A-Z]+)=(.*)$")     # one KEY:TYPE=VALUE line of a CMakeCache.txt
+
+# what NOT to carry into another checkout's configure: CMake's own bookkeeping (its INTERNAL / STATIC entries carry
+# the folder it wrote them for), the tool programs it probes again itself (CMAKE_MAKE_PROGRAM among them - a make
+# program forced on a Ninja folder fails it), and the values it computes from this machine's compiler (forcing a
+# compiler's ID or version in rewrites the build's identity).  Everything else - options, flags, and the
+# UNINITIALIZED entries a -D left behind (CMAKE_PREFIX_PATH, CMAKE_MODULE_PATH ...) - is this build's own setting:
+# the 12-01 mortar A/B configured the other commit without its ROCm search path because the old keep-list had no
+# room for it, and built a HIP engine without MAYA_PREFILL_MMQ's companions likewise.
+CMAKE_SKIP = re.compile(r"^(?:CMAKE_(?:CACHEFILE_DIR|CACHE_\w+_VERSION|COMMAND|CPACK_COMMAND|CTEST_COMMAND|UNAME|"
+                        r"GENERATOR(?:_.*)?|HOME_DIRECTORY|ROOT|INSTALL_SO_NO_EXE|NUMBER_OF_MAKEFILES|"
+                        r"PLATFORM_INFO_INITIALIZED|EXECUTABLE_FORMAT|SYSTEM(?:_.*)?|HOST(?:_.*)?|"
+                        r"DETECT_TEST_COMPILER|CUDA_TOOLKIT_.*)|"
+                        r"CMAKE_(?:AR|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP|READELF|ADDR2LINE|LINKER|DLLTOOL|TAPI|"
+                        r"MAKE_PROGRAM|RC|MT|DUMPBIN|CXXFILT|ELFINK)$|"
+                        r".*(?:_COMPILER_ID|_COMPILER_VERSION|_COMPILER_TARGET|_COMPILER_EXTERNAL_TOOLCHAIN|"
+                        r"_SIMULATE_ID|_SIMULATE_VERSION|_IGNORE_PATHS)$|"
+                        r"CMAKE_\w*_(?:AR|RANLIB)$)")      # (the compiler's binutils - and an option like
+                                                           #  DS4_CUDA_PEER_AR is no CMAKE_ tool, it stays)
 
 
-def cmake_options(cache_text: str) -> list:
-    """This build's CMake settings as -D options for another checkout (the older STRATA_ names given too, for a
-    ref from before the rename)."""
+def cmake_options(cache_text: str, old_engine_names: bool = False) -> list:
+    """This build's CMake settings as -D options for another checkout: every cache entry CMake did not write or
+    probe itself (the 12-01 mortar A/B lost CMAKE_PREFIX_PATH / MAYA_PREFILL_MMQ's build that way).  The old
+    STRATA_ spelling goes beside every MAYA_ (the top project's rename, and a pre-v1.1.75 checkout knows only
+    that one); with `old_engine_names`, beside every SAGUARO_ engine option too - a checkout from before
+    engines/qfn's S11 rename (cmake/saguaro_old_names.cmake, 1.2.5) knows those only as STRATA_, while one after
+    it FATALs on a STRATA_ name, so other_root decides the flag from the checkout it has."""
     out = []
     for line in cache_text.splitlines():
-        m = CMAKE_KEEP.match(line.strip())
-        if not m or m.group(2) == "" or m.group(1).endswith(("_AR", "_RANLIB")):
+        m = CMAKE_ENTRY.match(line.strip())
+        if not m or m.group(2) in ("INTERNAL", "STATIC"):
             continue
-        k, v = m.groups()
+        k, _, v = m.groups()
+        if not v or v.endswith("-NOTFOUND") or CMAKE_SKIP.match(k):
+            continue
         out.append(f"-D{k}={v}")
         if k.startswith("MAYA_"):
             out.append(f"-DSTRATA_{k[5:]}={v}")
-    return out
+        elif old_engine_names and k.startswith("SAGUARO_") and not k.startswith("SAGUARO_QFN"):
+            out.append(f"-DSTRATA_{k[8:]}={v}")      # (the S11 table: every STRATA_X became SAGUARO_X except the
+    return out                                       #  six kept ones, which never appear as SAGUARO_, and the
+                                                     #  top's SAGUARO_QFN switch, which was never renamed)
+
+
+def cmake_home(cache_text: str) -> str:
+    """The source folder a CMakeCache.txt was configured from (its CMAKE_HOME_DIRECTORY line; "" without one)."""
+    m = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", cache_text, re.M)
+    return m.group(1).strip() if m else ""
 
 
 def map_cfg(cfg: dict, here: Path, there: Path) -> dict:

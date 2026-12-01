@@ -5681,12 +5681,18 @@ def bench_exe(cfg: dict) -> Path:
 
 def bench_build_dir(cfg: dict) -> Path | None:
     """--bench --compare: this build's CMake build folder for the other checkout - None (the exe's own folder) for
-    every family whose engine is built straight into the build folder; for QFN the folder above the exe: the top
-    project builds engines/qfn as its qfn_engine external project into <build>/qfn (CMakeLists' saguaro-qfn
-    target), so the CMakeCache.txt whose settings the other checkout gets and the saguaro-qfn target itself live
-    one level above <build>/qfn/saguaro-qfn - configuring the top project into <build>/qfn itself leaves the other
-    checkout with no qfn target (the 11-30 mortar failure: "building <ref> failed")."""
-    return Path(cfg["exe"]).parent.parent if config_family(cfg) == "qfn" else None
+    every family whose engine is built straight into the build folder; for QFN the folder above the exe when the top
+    project built it: the top project builds engines/qfn as its qfn_engine external project into <build>/qfn
+    (CMakeLists' saguaro-qfn target), so the CMakeCache.txt whose settings the other checkout gets and the
+    saguaro-qfn target itself live one level above <build>/qfn/saguaro-qfn - configuring the top project into
+    <build>/qfn itself leaves the other checkout with no qfn target (the 11-30 mortar failure: "building <ref>
+    failed").  A STANDALONE engines/qfn build (the P40's build-p40, tools/qfn/build.sh) has no such folder above:
+    its own one holds the cache of the engines/qfn project, and other_root configures that project there (12-01:
+    the P40's --compare could not build the other commit at all)."""
+    if config_family(cfg) != "qfn":
+        return None
+    exe = Path(cfg["exe"])
+    return exe.parent.parent if (exe.parent.parent / "CMakeCache.txt").exists() else None
 
 
 def bench_start_command(cfg: dict, tok=None) -> tuple:

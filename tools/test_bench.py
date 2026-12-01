@@ -358,11 +358,14 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(sorted(MB.plan_prompts(doc, 4096)[0]), [2048])         # (8K does not fit the context)
 
     def test_cmake_options_carry_both_names(self):
+        # every entry CMake did not write or probe itself is this build's own setting and goes (12-01: the old
+        # keep-list dropped CMAKE_PREFIX_PATH from the mortar A/B) - the empty and the probed ones stay out
         cache = ("CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=70\n"
                  "CMAKE_CXX_COMPILER_AR:FILEPATH=/usr/bin/gcc-ar\nMAYA_GGML_DIR:PATH=/x/llama.cpp\n"
                  "MAYA_BUILD_ID:STRING=\nFOO:BOOL=ON\n")
         self.assertEqual(MB.cmake_options(cache), ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CUDA_ARCHITECTURES=70",
-                                                   "-DMAYA_GGML_DIR=/x/llama.cpp", "-DSTRATA_GGML_DIR=/x/llama.cpp"])
+                                                   "-DMAYA_GGML_DIR=/x/llama.cpp", "-DSTRATA_GGML_DIR=/x/llama.cpp",
+                                                   "-DFOO=ON"])
 
     def test_learned_files_restored_and_copied(self):
         with tempfile.TemporaryDirectory() as t:
@@ -780,8 +783,19 @@ class CompareBuildDir(unittest.TestCase):
             self.assertEqual(self._flag(cfg, "-G"), "Ninja")                    # (a fresh folder still takes Ninja)
 
     def test_bench_build_dir_only_qfn_moves_one_up(self):
-        with patch.object(maya, "config_family", return_value="qfn"):
-            self.assertEqual(maya.bench_build_dir({"exe": "/m/build-hip/qfn/saguaro-qfn"}), Path("/m/build-hip"))
+        # the top project's layout: <build>/qfn holds the engine, <build> the cache one level above it - but a
+        # standalone engines/qfn build (the P40's build-p40) has no such folder: its own one holds the cache
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d) / "build-hip"
+            (top / "qfn").mkdir(parents=True)
+            (top / "CMakeCache.txt").write_text("")
+            with patch.object(maya, "config_family", return_value="qfn"):
+                self.assertEqual(maya.bench_build_dir({"exe": str(top / "qfn" / "saguaro-qfn")}), top)
+            p40 = Path(d) / "build-p40"
+            p40.mkdir()
+            (p40 / "CMakeCache.txt").write_text("")
+            with patch.object(maya, "config_family", return_value="qfn"):
+                self.assertIsNone(maya.bench_build_dir({"exe": str(p40 / "saguaro-qfn")}))
         with patch.object(maya, "config_family", return_value="deepseek"):
             self.assertIsNone(maya.bench_build_dir({"exe": "/m/build/saguaro-ds4"}))
 
