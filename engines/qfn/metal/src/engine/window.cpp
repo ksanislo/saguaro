@@ -53,6 +53,9 @@ namespace strata::metal_engine {
 namespace {
 
 constexpr int N = 2560, HC = 4, LR = 320, NFF = 640, TOPK = 10, NEXP = 512, MAXT = 8, NVOCAB_MAX = 248320;
+// the most ConvStates the Window can own: the wcache_ key carries the conversation in these 3 bits (the key's last
+// factor, and init_slots' state-set cap - one source, so a wider key and a bigger cap land together - review F5)
+constexpr int MAX_CONV = 8;
 constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
@@ -800,8 +803,8 @@ void Window::copy_running(ConvState& f, ConvState& t, int64_t tokens) {
 // main leg's conv 0 rides along beside them - the prompt path stays on it until P4).
 bool Window::init_slots(const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     if (conv_.empty()) { err = "metal window: init_slots before the window is up"; return false; }
-    // the wcache_ key carries the conv in 3 bits (8 state sets at most: the gate's cap is 4 slots + the main leg)
-    if (slots.size() + 1 > (size_t) MAXT) {
+    // the wcache_ key carries the conv in 3 bits (MAX_CONV state sets at most: the gate's cap is 4 slots + the main leg)
+    if (slots.size() + 1 > (size_t) MAX_CONV) {
         err = "metal window: " + std::to_string(slots.size()) + " slots are more than the Mac build's state sets";
         return false;
     }
@@ -1336,7 +1339,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     // the encoded lists bind a conversation's state buffers: they are keyed per conv as well as per shape
     const int key = ((((((Tn * 2 + (head ? 1 : 0)) * 2 + cur_->hp_) * (MAXT + 1)) + cur_->pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
-                     (mrope_on() ? 1 : 0)) * 8 + cur_->idx;
+                     (mrope_on() ? 1 : 0)) * MAX_CONV + cur_->idx;
     mrope_sync(pos0, Tn);
     const int fold_n = cur_->pend_fold_;
     cur_->pend_fold_ = 0;
