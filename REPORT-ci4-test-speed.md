@@ -2,8 +2,7 @@
 
 Scope: the `serve/` test modules (1363 tests) that the `tests.yml` python job's "Server tests" step runs with
 `python -X faulthandler ... unittest discover -s serve -p "test_*.py" -t . -v`. Everything below ran on this host,
-CPU-only - no GPU binary, no engine, nothing that touches the cards. (Work in progress: the after/fixes sections
-are added as the steps land.)
+CPU-only - no GPU binary, no engine, nothing that touches the cards.
 
 ## Step 1 - timing every module and the 30 slowest tests
 
@@ -124,4 +123,121 @@ above the single-process total below).
 | pre-B | 1363 tests, OK, 16 skipped | 1094.2 s |
 
 (1360 tests ~14 min on the 2026-11-30 CI runner; this box says ~18 min for 1363. Background load on the box: the live
-model server and another agent's test runs share it - both totals saw it.)
+model server and another agent's test runs share it - both totals saw it.
+`pre-A`'s single failure was `test_stop.ScreenStops.test_maya_killed`: it counts the server's child processes once,
+right after the port starts listening, and on a loaded box the fake engine can still be fork-exec'ing. It did not
+reproduce in the two after runs or the per-module runs; its assertion was left untouched (widening the race window
+is the manager's call, not a speed fix).)
+
+## Step 2 - causes found, and what was changed
+
+Nothing was deleted or merged: before and after runs both execute **1363 tests** with the same 16 skips.
+
+### serve/test_read_rate_true.py (351.9 s -> 1.6 s) - the fake pump waited out its own real-time heartbeat
+
+`_admission_wait` polls a slot's line queue with `get(timeout=0.5)` and yields a keep-alive only once 10 real
+seconds passed without a line. The tests feed the recorded engine lines by hand: for every non-yielding line (a `BRP`
+step) the generator fell into that empty-queue poll and stepped returned ~10 s later - the tests' beats are clock
+ticks, so nothing advanced in real time and each `BRP` cost the full 10 s (the two 70 s tests had seven of them).
+Fix is test-side only (`serve/test_read_rate_true.py`): the harness's slot queues became `NowQueue` (an empty timed
+`get` answers `Empty` at once), and `step()` runs the pump under a `BeatClock` whose `monotonic()` walks a heartbeat
+per call - scoped to the `next()` call, so no other code, and the Service's booked times least of all, ever sees it.
+The pump's parsing, routing, hook calls and its beat-`yield None` stay the code under test, and all 18 tests still
+assert what they asserted (18 OK).
+
+### serve/server.py - the suite's two shared hot spots (byte-for-byte behavior)
+
+- `ByteTokenizer.encode` (server.py:3302): with `parse_special` off it returns `text.encode()` whole, and with it on
+  it scans the specials with one compiled alternation instead of six `startswith` per character - the ds4
+  restore-points test alone ran ~91.5 M of those over its re-rendered 100 K+-token histories. `plain`-protected text
+  keeps the old one-character walk. A differential run (40 k random strings x random plain ranges x two SPECIALS
+  classes) encodes identically to the old scan.
+- `serve()` / `serve_loading()`: `serve_forever(poll_interval=0.05)` (server.py:9777, :10243). `shutdown()` waits out
+  the loop's poll, so the stock 0.5 s was a **fixed 0.5 s paid by every per-test `httpd.shutdown()` teardown** - some
+  250 of them across the suite (`NetworkSettings`, the `Served` classes, `ResponseCase`...). Server 0.15 s -> close
+  0.501 s became close 0.050 s.
+
+### serve/test_priority.py (135.6 s -> 108.0 s)
+
+- `ReadEngine` gained an `answer_delay` (None = the read's pace, as before) so
+  `test_an_unqueued_long_read_gets_no_empty_events` can keep its ~0.45 s three-chunk read (the >0.3 s
+  `SAGUARO_WAIT_EVENT_S` shape it tests) without also pacing the *answer* at 0.15 s/token - that answer pacing was
+  the test's 13.6 s, not the thing it checks.
+- `test_an_unqueued_slow_answer_keeps_the_plain_framing`: engine pace 0.006 -> 0.002 s/token - still ~0.8 s, 2.7x
+  over the 0.3 s `SAGUARO_WAIT_SPACE_S` gate whose absence of padding it pins.
+- `test_every_turn_of_the_row_takes_the_level_not_just_its_newest`: mock engine 60 -> 120 tok/s; the blocker still
+  holds the engine a clear beat past both row turns entering the queue (the 1 ms poll that asserts it is unchanged).
+
+### serve/test_telemetry.py (10.0 s -> 5.5 s)
+
+`test_a_hanging_call_is_left_out` TIMEOUT 3.0 -> 1.0 s, and `test_a_slow_init_and_a_slow_read_are_waited_for`'s fake
+reader delays and its `TIMEOUT`/`INIT_TIMEOUT` halved *together* (3 s init vs 6 s limit, 1 s reads vs 1.5 s
+limit -> 1.5 vs 3, 0.5 vs 0.75): the same margins, half the wall time.
+
+### serve/test_switch.py (19.5 s -> 9.8 s)
+
+The switch's mock slow engine: `W20_SLOW` 8 -> 2 s (the existing env hook the wrapper reads). `test_starting`'s 10 s
+load stayed: there the test asserts the page answers *within* that load (`assertLess(elapsed, 9)`).
+
+### Measured, then left deliberately
+
+- `test_dashboard` PageLogic (47.4 s): Node process startups + the page's own 5 s/2 s reconnect waits. Scaling the
+  node timers collides with tests whose assertions *are* the interval (the gate test prints between the first stream
+  try and its 2 s retry; "waits one second and becomes the page" measures the 1 s poll).
+- `test_stop` (22.8 s): the stop contract is real subprocesses; its sleeps are margins, not the bulk.
+- `test_server.MaxTokens` long answers (~0.6 ms/token): the streaming `Detokenizer` re-decode for a tokenizer without
+  `token_bytes`. Adding `token_bytes` to `ByteTokenizer` *was* tried and reverted: `_closed_as_rendered`
+  (server.py:6239) deliberately relies on its absence (its `except AttributeError` gate), a test then failed with
+  reasoning text leaking into content, and `serve/test_server.py:1076` exists to test that very path.
+- `QuietReadsPreempt`'s 3 s fake-reader silence (the rc2 shape the test pins; ~2.5 s of it per race).
+
+## Step 3 - considered, not taken
+
+Parallelizing independent modules behind `&` is exactly what broke step 1's first pass on this box: a backgrounded
+Python inherits ignored SIGHUP/SIGINT, the servers under test inherit *that*, and `stop_signals`
+(server.py:10473) honors inherited-ignored signals - so the SIGHUP/SIGINT stop tests stand forever off a background
+lane. On top of that the suite is not per-module independent: `test_starting`, `test_switch` and `test_load_crash`
+all read and write the repo's own `LAST_GOOD`/`SWITCH` note files, which a parallel lane would interleave. With the
+step down to ~10 min on this (loaded) box against a 25 min ceiling, the plan's "only if the results stay identical"
+condition cannot be honestly met for the gain, so CI's step stays a single foreground `unittest discover`.
+
+## After - totals on this host (same command, foreground, 2 runs)
+
+| run | result | wall | vs pre |
+|---|---|---|---|
+| post-A | 1363 tests, OK, 16 skipped | 588.3 s | -45.7% |
+| post-B | 1363 tests, OK, 16 skipped | 580.2 s | -47.0% |
+
+Per-module sum (foreground, per-module processes): **964.1 s -> 425.5 s**. Slowest modules now: test_priority 108.0,
+test_server 63.3, test_dashboard 47.4, test_starting 25.1, test_stop 22.8, test_model_api 11.6; slowest single tests
+now: dashboard's closed-gate page test 11.3 s, starting's slow-engine page test 11.2 s (both are their contracts),
+priority's every_turn 7.7 s, server's unset-budget 7.5 s. All 56 module processes exited 0; the full suite green
+twice (no failures, no new skips, no removed test).
+
+## Files changed
+
+- `serve/server.py` - ByteTokenizer.encode fast path + alternation scan (step 2a/2c); serve()/serve_loading() poll
+  interval 0.5 -> 0.05 (step 2b).
+- `serve/test_read_rate_true.py` - NowQueue + BeatClock harness (step 2b).
+- `serve/test_priority.py` - ReadEngine.answer_delay, QuickRead, slow-answer pace, every_turn tok_s (step 2b).
+- `serve/test_telemetry.py` - fake-reader waits and timeouts halved together (step 2b).
+- `serve/test_switch.py` - W20_SLOW 8 -> 2 (step 2b).
+- `REPORT-ci4-test-speed.md` - this file.
+
+## Not run here - left to the manager (GPU)
+
+Nothing in this report needs a card and nothing GPU-side was run: no CUDA/HIP test binary, no engine, no GPU probe.
+Left to the manager per CONTRIBUTING/tests.yml: the engine's CUDA build and its GPU ctests on the V100s, the
+`qfn-hip-compile` job (manual `workflow_dispatch`, gfx1201 in the ROCm image), the AMD parity ctests
+(`tools/qfn/build_hip.sh`), and the per-card runs (`scratch/card-test-lost-read.sh` and friends, the live-install
+page line from W2). The python job this plan sped up is CPU-only by design, and stays so.
+
+## Open questions
+
+1. `ScreenStops.test_maya_killed` counts children once right after the port listens (a fork-exec race on a loaded
+   box; seen once in five full runs here, none after). A poll-until-stable loop would fix it but changes what the
+   assertion pins - manager's call.
+2. `KeyPriorityHTTP.test_the_ceiling_caps_a_body_high_through_the_handler` spends a flat ~5 s inside one request
+   through the handler (the idle-grace default?) - worth a look if the step ever needs more headroom.
+3. Whether CI's runner sees the same ~10 min as this box (14 min -> should land near ~10 min at the same relative
+   speed; the 25 min timeout can drop, but that is the manager's threshold to move).
