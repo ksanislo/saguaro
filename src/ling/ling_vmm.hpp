@@ -115,8 +115,17 @@ inline void unback(uint64_t base, size_t off, size_t bytes) { api().unmap((CUdev
 
 #else  // MAYA_USE_HIP: no VMM here (the engine keeps its static allocations)
 
+// granule() returning 0 is the gate (ling_model.cu's elastic gate reads it), so nothing on the HIP path ever
+// reaches these; they exist because ling_model.cu calls them unconditionally and CMake builds saguaro-ling
+// from it on HIP too - without the stubs the HIP compile breaks on the call sites, not on the gate.
 inline size_t granule(int) { return 0; }
 inline bool available(int) { return false; }
+inline bool reserve(uint64_t*, size_t, size_t) { return false; }
+inline void addr_free(uint64_t, size_t) {}
+inline bool make(int, size_t, uint64_t*) { return false; }
+inline void release(uint64_t) {}
+inline bool back(int, uint64_t, size_t, size_t, uint64_t) { return false; }
+inline void unback(uint64_t, size_t, size_t) {}
 
 #endif
 
