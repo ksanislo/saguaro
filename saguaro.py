@@ -8763,7 +8763,17 @@ QFN_METAL_GPU_FILE_GB = {"gsq-iq3_s": 54.8, "ud-q4_k_xl": 82.6}   # the file the
 QFN_METAL_OVERHEAD_GB = 12.0 * 1.073741824         # prompt buffers, K/V, the hyper-connection copies, macOS
 QFN_METAL_SHARE = 0.75                             # Metal's recommendedMaxWorkingSetSize, conservatively
 QFN_METAL_MTP_FROM_GB = 96
-QFN_METAL_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+QFN_METAL_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+# MP5 (the g13 gate, opened): the Mac menu reaches the 1M every other engine offers, because the Metal window now
+# rotates with the config's YaRN - window.cpp builds cs_ from rope_scaling() through rope_table_rows.hpp, the same
+# angles, mscale and correction the CUDA engine's build_rope_table_range computes (tools/test_setup_qfn.py's
+# MacContextMP5 holds the menu, the writer's triple and the elastic rule together; the table's values:
+# tests/qfn_metal_yarn_table_test.cpp).  Past 262144 the writer below adds --rope-scaling yarn / --rope-scale
+# ctx/262144 / --yarn-orig-ctx 262144 and the whole process rotates YaRN; at or below it nothing is written and the
+# table stays plain.  Static, not the CUDA engine's elastic switch: with no K re-rotation on a Mac
+# (stubs_saguaro.cpp's missing() entry points), a 1M Mac conversation is YaRN from its FIRST token - a chat that
+# stays under 262K reads a little duller than a CUDA box's plain-below-262K behaviour, and SAGUARO_YARN_ELASTIC is
+# never written here (generate.cpp's Metal arm refuses it and the configured scaling stays in force anyway).
 # A streaming Mac's expert arena, set by the setup: the engine's own sizing reads macOS's free memory at the start, which
 # on a 32 GB M2 Max with apps closed gave 3.8 GB (IQ3_S: 7.7 tok/s) where 12 GB ran at 15 and 15 GB at 13-19 tok/s with
 # no swapping while it answered.  Metal's share of the memory, less what the process holds beside the arena (measured
@@ -8830,9 +8840,26 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
            "an arena); the model's files must be on the internal SSD")
     dflt = 65536 if ram >= 96 else 32768
     ctx = choose_context(a, prev_ctx, QFN_METAL_CONTEXTS, dflt,
+                         extra={c: "past 256K (YaRN)" for c in QFN_METAL_CONTEXTS if c > QF.YARN_ORIG_CTX},
                          intro=["Context length = how much text the model sees at once. Measured on a Mac up to 32K;",
-                                "past that it runs, unmeasured:"])
+                                "past that it runs, unmeasured. Past the trained 256K the Mac window rotates with",
+                                "YaRN (from the conversation's first token - the Mac has no elastic switch yet):"])
+    # MP5 (g13's item 4, the guard the CUDA path has at its C18 block and the Mac flow lacked): --context N is
+    # trusted by choose_context, so a past-262K size the window can honor is checked here before anything is
+    # said or written - whole 64K steps up to 1M, refused plainly otherwise, never fitted.
+    if ctx > QF.YARN_ORIG_CTX and (ctx > QF.CONTEXT_MAX or ctx % QF.CONTEXT_STEP):
+        fail(f"{ctx} is not a context {Q.QFN_SHOWN} runs on a Mac: past {context_label(QF.YARN_ORIG_CTX)} the YaRN "
+             f"extension goes in whole {context_label(QF.CONTEXT_STEP)} steps, up to "
+             f"{context_label(QF.CONTEXT_MAX)}",
+             "--context 524288 (512K) or --context 1048576 (1M), any other whole 64K step up to 1M, "
+             "or 262144 or below")
     ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == dflt else ""))
+    if ctx > QF.YARN_ORIG_CTX:
+        ok(f"past {context_label(QF.YARN_ORIG_CTX)}: YaRN - the window's rotation table is built at "
+           f"--rope-scale {QF.yarn_scale_text(ctx)} (= {ctx} / {QF.YARN_ORIG_CTX}), --yarn-orig-ctx "
+           f"{QF.YARN_ORIG_CTX}: the same angles and magnitude correction the CUDA engine's table computes, and "
+           "static on the Mac - every position, also below 256K, rotates there (no SAGUARO_YARN_ELASTIC: without "
+           "a K re-rotation a conversation could not move levels mid-flight)")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = models / m["name"]
@@ -8901,6 +8928,13 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     if stream:
         args += ["--suffix-draft", "0"]
     args += ["--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
+    if ctx > QF.YARN_ORIG_CTX:      # (MP5: the triple the CUDA writer writes at its C18 block, and the day the
+                                    #  Mac window learned to read it (window.cpp builds cs_ from rope_scaling()).
+                                    #  At or below the trained context NOTHING is written: there is no elastic on
+                                    #  a Mac, so a 32K config keeps the plain table - writing the triple there
+                                    #  would rotate that whole run at the 1M factor from its first token)
+        args += ["--rope-scaling", "yarn", "--rope-scale", QF.yarn_scale_text(ctx), "--yarn-orig-ctx",
+                 str(QF.YARN_ORIG_CTX)]
     arena = qfn_metal_arena_gb(quant, ram) if stream else None
     env = {"SAGUARO_METAL_STREAM": "1" if stream else "0",
            **({"SAGUARO_METAL_ARENA_GB": str(arena)} if arena else {}),
