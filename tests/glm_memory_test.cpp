@@ -352,5 +352,88 @@ int main() {
     // the page file that keeps 33 GiB more on the GPU, with 128 GiB of RAM and a 32 GiB page file now: 65 GiB
     assert(pagefile_hint_gib(160 * G, 128 * G, 33 * G) == 65);
     assert(pagefile_hint_gib(160 * G, 128 * G, 33 * G - 1) == 65 && pagefile_hint_gib(128 * G, 128 * G, 1) == 1);
+    {
+        // #924: the room kept above the RAM tier at a pinning cap.  NVIDIA (or any non-AMD-Windows host): 512 MB
+        // whatever the cap; a discrete AMD card under Windows: a tenth of the cap, rounded up to 256 MB - a 25.5 GB
+        // cap (the report's 7900 XT) keeps 2.75 GB, so the tier lands ~2.2 GB lower than before, and a larger cap
+        // keeps more; never under 512 MB; the setting wins on every host (rounded up, 0 = no room).
+        using maya::core::glmfast::pin_cap_room;
+        const int64_t M = int64_t{1} << 20, GB = int64_t{1} << 30;
+        assert(pin_cap_room(false, 25 * GB, -1) == 512 * M && pin_cap_room(false, 0, -1) == 512 * M);
+        assert(pin_cap_room(false, 200 * GB, -1) == 512 * M);
+        const int64_t cap = 25 * GB + 512 * M;
+        const int64_t room = pin_cap_room(true, cap, -1);
+        assert(room == 2816 * M && room >= cap / 10 && room % (256 * M) == 0);
+        assert(pin_cap_room(true, 60 * GB, -1) == 6144 * M && pin_cap_room(true, 2 * GB, -1) == 512 * M);
+        assert(pin_cap_room(true, -1, -1) == 512 * M);
+        assert(pin_cap_room(true, 25 * GB, 4096) == 4 * GB && pin_cap_room(false, 25 * GB, 3000) == 3072 * M);
+        assert(pin_cap_room(true, 25 * GB, 0) == 0 && pin_cap_room(false, 25 * GB, 512) == 512 * M);
+        // the tier the old and the new room give under the report's cap (17.5 GB more pin over 7.97 pinned)
+        const int64_t held = 7970 * M, more = 17920 * M;
+        assert(more - pin_cap_room(false, held + more, -1) > more - pin_cap_room(true, held + more, -1) + 2 * GB);
+        // a Windows APU's shared-memory margin: an eighth of the limit, 1 to 4 GB, whole 256 MB (15.84 GB -> 2 GB,
+        // above the 1.71 GB under the limit its start needed)
+        using maya::core::glmfast::apu_shared_margin;
+        assert(apu_shared_margin(16220 * M) == 2 * GB && apu_shared_margin(16220 * M) > 1751 * M);
+        assert(apu_shared_margin(4 * GB) == GB && apu_shared_margin(0) == GB && apu_shared_margin(-1) == GB);
+        assert(apu_shared_margin(25 * GB) == 3 * GB + 256 * M && apu_shared_margin(64 * GB) == 4 * GB);
+    }
+    {
+        // #924 / #1035: the cap measured before the expert pool - Windows + a discrete Radeon, one GPU only; never
+        // on NVIDIA, Linux, an APU or a split; the setting wins on one GPU (an empty one counts as unset), never in a
+        // split
+        using maya::core::glmfast::pin_cap_before_pool;
+        assert(pin_cap_before_pool(true, false, 1, nullptr) && pin_cap_before_pool(true, false, 1, ""));
+        assert(!pin_cap_before_pool(false, false, 1, nullptr) && !pin_cap_before_pool(true, true, 1, nullptr));
+        assert(!pin_cap_before_pool(true, false, 2, nullptr) && !pin_cap_before_pool(false, true, 3, nullptr));
+        assert(!pin_cap_before_pool(true, false, 1, "0") && pin_cap_before_pool(false, false, 1, "1"));
+        assert(pin_cap_before_pool(false, true, 1, "1") && !pin_cap_before_pool(false, true, 2, "1"));
+        using maya::core::glmfast::pin_left_since;
+        const int64_t M = int64_t{1} << 20, GB = int64_t{1} << 30;
+        assert(pin_left_since(29 * GB, 300 * M) == 29 * GB - 300 * M && pin_left_since(GB, 2 * GB) == 0);
+        assert(pin_left_since(GB, -5) == GB && pin_left_since(0, 0) == 0);
+        // #1366: a probe no further than Windows' pinning budget left (an RTX 3050, Windows 11: budget 46.97 GB, 0.07
+        // in use, 46.75 GB pinned in 1 GB / 256 MB pieces before a refusal) - pin_room's pieces then stop at 46.75
+        // without one; no budget read, or a budget of 0: the limit as before
+        using maya::core::glmfast::pin_probe_limit;
+        using maya::core::glmfast::pin_plan_over_budget;
+        const uint64_t ub = 48094 * (uint64_t) M, uu = 72 * (uint64_t) M;   // (46.97 GB, 0.07 GB)
+        assert(pin_probe_limit(100 * GB, true, ub, uu) == (int64_t) (ub - uu));
+        {
+            int64_t got = 0;   // (pin_room's pieces under that limit)
+            const int64_t lim = pin_probe_limit(100 * GB, true, ub, uu);
+            for (const int64_t piece : {GB, 256 * M})
+                while (got + piece <= lim) got += piece;
+            assert(got == 46 * GB + 768 * M);
+        }
+        assert(pin_probe_limit(8 * GB, true, ub, uu) == 8 * GB && pin_probe_limit(100 * GB, false, ub, uu) == 100 * GB);
+        assert(pin_probe_limit(100 * GB, true, 0, 0) == 100 * GB && pin_probe_limit(GB, true, ub, ub + 1) == 0);
+        assert(pin_probe_limit(0, true, ub, uu) == 0 && pin_probe_limit(-1, true, ub, uu) == -1);
+        // a class and its room past the budget left: measured first; under it, or no budget read: pinned as before
+        assert(pin_plan_over_budget(55 * GB, true, ub, uu) && !pin_plan_over_budget(40 * GB, true, ub, uu));
+        assert(!pin_plan_over_budget(55 * GB, false, ub, uu) && !pin_plan_over_budget(55 * GB, true, 0, 0));
+        assert(pin_plan_over_budget(GB, true, ub, ub) && !pin_plan_over_budget(0, true, ub, ub));
+        // the classes sized one after another under a measured cap never pass it less the room kept above them,
+        // and with room to spare each keeps its planned slots (the caller's min with the plan)
+        using maya::core::glmfast::pin_cap_share;
+        using maya::core::glmfast::pin_cap_room;
+        const int64_t stride[] = {6 * M + 3 * 4096, 9 * M + 512, 2 * M + 7};
+        const int64_t plan[] = {3000, 1500, 900};   // ~35 GB planned: more than the cap below
+        for (const int64_t left0 : {29 * GB + 768 * M, 12 * GB, 40 * GB, 600 * M}) {
+            const int64_t keep = pin_cap_room(true, left0, -1);
+            int64_t left = left0, pinned = 0;
+            for (int c = 0; c < 3; ++c) {
+                int64_t planned = 0;
+                for (int k = c; k < 3; ++k) planned += plan[k] * stride[k];
+                const int64_t n = std::min(plan[c], pin_cap_share(left, keep, planned, plan[c]));
+                assert(n >= 0);
+                left -= n * stride[c];
+                pinned += n * stride[c];
+            }
+            assert(pinned + keep <= left0 || (left0 <= keep && pinned == 0));
+            if (left0 == 40 * GB) assert(pinned == plan[0] * stride[0] + plan[1] * stride[1] + plan[2] * stride[2]);
+            if (left0 == 29 * GB + 768 * M) assert(pinned > left0 - keep - 3 * 9 * M);   // (no more than a slot a class lost)
+        }
+    }
     std::puts("GLM memory policy checks passed (CPU only)");
 }

@@ -660,8 +660,14 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         const char* v = getenv("SAGUARO_GLM_WIN_ALLCPU");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const int win_allcpu_max_t = [] {
+        const char* v = getenv("SAGUARO_GLM_WIN_ALLCPU_MAX_T");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
     unsigned long long win_plan = F->cpu_plan;
-    if (all_cpu_env && F->cpu_plan != 0ull && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) {
+    if (F->cpu_plan != 0ull &&
+        ((all_cpu_env && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) ||
+         (win_allcpu_max_t > 0 && T <= win_allcpu_max_t))) {
         win_plan = 0ull;
         for (int f = 1; f <= 8; ++f) win_plan |= (unsigned long long) f << (4 * f);
     }
@@ -712,8 +718,15 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
                           scr, t0 + T, 8, wdisk, wmiss, 0, true, 0, wres);
             ++F->expected;
-            // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
-            if (!F->all_resident) {
+            // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
+            // (only after the start's warm check: SAGUARO_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
+            // disk needs the wait's answer)
+            static const bool warm_checked = [] {
+                const char* v = getenv("SAGUARO_GLM_WARM");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+            if (!F->all_resident && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
                 gf::moe_wait(mt, E, s);
                 gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
             }
@@ -1026,13 +1039,18 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     // answers one group's experts the device runs the other group's attention and routes, where it used to wait.
     // One stream: the order alone keeps every dependency (B's attention reads A's caches and recurrent state at the
     // layer; the routes reach the host in order A(l), B(l), A(l + 1), ..), and each token's arithmetic is the same.
-    // SAGUARO_GLM_WIN_STAGGER=0: all the tokens a layer at a time (A/B)
+    // SAGUARO_GLM_WIN_STAGGER=0: all the tokens a layer at a time (A/B); SAGUARO_GLM_WIN_STAGGER_MIN_T: the smallest
+    // window that staggers (2)
     static const bool stagger_env = [] {
         const char* v = getenv("SAGUARO_GLM_WIN_STAGGER");
         return v == nullptr || std::atoi(v) != 0;
     }();
     static const bool batch_env = glmfast::off_by_default_on_amd("SAGUARO_GLM_WIN_BATCH");   // (fast_moe_window's)
-    const bool stagger = stagger_env && batch_env && T >= 2 && !W.per_token && W.mplan_ptr != nullptr;
+    static const int stag_min_t = [] {
+        const char* v = getenv("SAGUARO_GLM_WIN_STAGGER_MIN_T");
+        return v != nullptr ? std::max(2, std::atoi(v)) : 2;
+    }();
+    const bool stagger = stagger_env && batch_env && T >= stag_min_t && !W.per_token && W.mplan_ptr != nullptr;
     if (stagger) {
         const int ka = (T + 1) / 2, kb = T - ka;
         if (!pre(l0_, 0, ka, 1, 0) || !pre(l0_, ka, kb, 1, 1)) return false;
