@@ -1,90 +1,124 @@
-# REVIEW-RESULT - W2 page-load gate (diff ec560a76..d093d8e9, PLAN/REPORT-w2-page-console-gate.md)
+# REVIEW-RESULT - W2 page-load gate, round 2 (diff ec560a76..1599ecd1, PLAN/REPORT/FIX-REPORT-w2-page-console-gate.md)
 
-FIX-FIRST
+MERGE-WITH-NITS
 
-## Findings by severity
+Round 1 (REVIEW-RESULT as of 0e831882b, kept in history) was FIX-FIRST. The FIX-FIRST and three of the four nits
+are closed as described below; the fourth nit's own "correction" is wrong now (LOW 1). No new correctness bug found;
+the plan's module ran green here twice (tests below). Findings, by severity.
 
-### HIGH - the delivered gate test is flaky at HEAD here; the report's "13 OK" is not reproducible
-`tools/test_page_check.RealPage.test_every_page_load_passes` (tools/test_page_check.py:204) FAILED on the first
-full run here and passed on the second, on the same machine (chromium 156.0.8078.79, mock engine, CPU-only):
+## Findings
 
-- run 1 (scratch/review-page-check-tests.log): `FAIL http://127.0.0.1:43269/#monitor: 1 console error(s), first:
-  Uncaught TypeError: Cannot read properties of null (reading 'scrollHeight')` - tool exit 1, module 12 OK + 1 FAIL
-  in 109.5 s.
-- run 2 (scratch/review-page-check-tests2.log): 13 OK in 104.9 s.
+### LOW 1 - the report's exclude wording, "corrected" by round 1's nit 4, is the wrong way round again
+REPORT-w2-page-console-gate.md:48-50 now states "no `REPORT-*.md` exclude exists in this tree - `.gitignore` and the
+gitdir exclude carry none, and `git check-ignore` is clean for it". The shared gitdir exclude DOES carry it:
+`git check-ignore --no-index -v` reports `REPORT-*.md` (exclude line 28), `REVIEW-RESULT.md` (line 42),
+`FIX-REPORT.md` (line 43) - and FIX-REPORT.md:80 itself cites that same exclude's line 43 for its own force-add.
+The plain `git check-ignore` that round 1's nit relied on says "clean" only because the file has been TRACKED since
+d093d8e90 force-added it (the index beats the ignore rules; `--no-index` is what the check needs). d093d8e90's own
+message ("force-added past the shared REPORT-*.md exclude") matches the tree; the round-2 wording inverted it.
+Cosmetic - all three files are tracked either way - but the sentence now documents a verification method that gives
+the wrong answer. Re-verify with `git check-ignore --no-index -v` before touching the wording again.
 
-The tool's verdict was correct by its own contract (a console error is a FAIL - page_check.py:108-109): the gate
-caught a REAL, intermittent uncaught TypeError while loading `#monitor`. It is not code this diff touches (the diff
-is two Python files and a doc): the throw is page-side, and the only unguarded `.scrollHeight` read on an object
-that can be null is the chat scroller's `onScroll` reading `scroller.current` after the component has unmounted
-(serve/web/chat-view.js:557-558) - which is exactly what a `#monitor` boot does: boot renders ChatPage, route()
-(serve/web/app.js:101-106, 122) switches the view, the unmount nulls the ref. Every other read is guarded
-(serve/web/chats.js:356-357, serve/web/chat-view.js:388 and 393, 523-524, serve/web/ui.js:70-72). Flake rate seen
-here: 1 FAIL in 2 module runs; 0 in 12 direct `#monitor`/four-page loads against cold and warm mock servers
-(4 single loads, 2 whole-tool runs, 4 parallel loads) - cold-start timing dependent, not reproducible on demand.
+### LOW 2 - the Monitor page's marker is not Monitor's own: a #monitor that renders the Models view still passes
+PAGES asks for the whole class token `mon` on the Monitor page (tools/page_check.py:59, checked at 113-115), but
+`mon` is the shared layout class of BOTH views: Monitor's root is `class="mon"` (serve/web/monitor.js:1128) and
+Models' root is `class="mon mdl"` (serve/web/models.js:996) - the test even pins the sharing
+(tools/test_page_check.py:120, "Models' main is `"mon mdl"` as well"). So a `#monitor` load whose router delivered
+the Models page would draw `mon`, pass the check, and never exercise the Monitor. The route tripwire
+(tools/test_page_check.py:160-167) catches the likeliest cause (a renamed route), so the residual risk is a router
+that misroutes without renaming - narrow, and strictly better than the pre-W2 one-page check; recorded rather than
+blocking. If it is ever tightened: require `mon` and NOT `mdl` for the Monitor entry, or give Monitor a root token
+of its own.
 
-Why this blocks: the diff makes this the always-run half of the gate (docs/RELEASE-CHECKS.md:240-243 "the tools
-suite (always run, section 1)"; section 1 line 33; CI runs `unittest discover -s tools` - .github/workflows/tests.yml:72),
-and the per-machine release line can now fail on it too. Before merge: triage the page-side throw (a one-line
-`if (!s) return;`-style guard in chat-view.js, or whatever the trace shows) or otherwise stabilise the test - and
-either way the REPORT's flat "13 OK in 106 s" (REPORT-w2-page-console-gate.md:50-52) must record the flake, since
-the whole point of W2 is that a console error on load is a FAIL.
+### INFO 1 - the chat-page route pin matches a substring any `!h…` would satisfy
+The route-table tripwire asserts the literal `"!h"` for the chat page (tools/test_page_check.py:166) inside
+`route()` (serve/web/app.js:101-106). The three hash assertions `h === "models"|"monitor"|"settings"` fail loudly on
+a rename, but `!h` also matches `!hash`, `!hsh`, ... - a renamed hash variable would slip past only the chat pin.
+`"else if (!h "` or a small regex would pin it as tightly as the others.
 
-### LOW - the loading screen greens all four pages without any view ever drawing
-tools/page_check.py:115-116 keeps P124d's rule - `.start` passes on its own - so with a model that never loads, all
-four pages PASS while no view is exercised (the only hint is the --key-file note "the key was not checked (the model
-is still loading)", tools/page_check.py:152-153). Pre-existing semantics multiplied by four, deliberately kept;
-fine for a live-install smoke (a loaded model is the precondition) - worth one doc sentence if not intended.
+### INFO 2 - a base carrying a query string gets its slash into the query
+`url = f"{base}/{frag}"` (tools/page_check.py:189): `http://host/?q=x` becomes `http://host/?q=x/#models`, so the
+added `/` lands inside the query value and `?q=` reads `x/`. The tool's documented input is a bare
+`http://host:port` base (page_check.py:23-24, docs/RELEASE-CHECKS.md:232), so this is out of the contract; noted
+only.
 
-### LOW - the tripwire pins source strings, not the router, and nothing in CI catches route drift
-tools/test_page_check.py:147-159 pins PAGES to marker strings inside chat-view.js/models.js/monitor.js/settings.js,
-not to the hash-route table in serve/web/app.js:101-106. A renamed route makes RealPage FAIL loudly (a `#models`
-load renders the chat view, no `mdl` token - good, no silent green), but on the chromium-less CI runner (no chromium
-step in tests.yml; the skip at tools/test_page_check.py:162) no per-push test catches that drift at all. Accepted
-plan-wise ("skip cleanly when no Chromium"); noted for the record.
+### INFO 3 - RealPage's free-port grab is the usual bind-then-release race
+tools/test_page_check.py:180-183 binds port 0, closes, and starts the server on that port; a colliding process in
+between makes the server die and setUpClass raise with its log (196-197) - a loud failure, not a false green.
+Existing pattern; no action.
 
-### LOW - cosmetic report/doc inaccuracies
-- The chat page line prints `PASS http://host/:` (tools/page_check.py:187 builds `f"{base}/{frag}"`) while the
-  summary prints the bare base (194-197). Cosmetic; grep shows no consumer of the lines outside docs.
-- The report says the report file was "force-added past the shared REPORT-*.md exclude"
-  (REPORT-w2-page-console-gate.md:46) - no REPORT-*.md exclude exists in this tree (.gitignore and the gitdir
-  exclude carry none; `git check-ignore` is clean for every committed REPORT-*). Harmless wording.
+## Round 1 - closed
 
-## Checked clean (with file:line)
+- HIGH (the gate test flaky, `#monitor` `scrollHeight` throw): fixed on the page side - the `onScroll` null guard,
+  serve/web/chat-view.js:557-561, the same `if (!s) return;` form as serve/web/chats.js:356; `node --check` clean;
+  the report records the flake the flat "13 OK" hid (REPORT-w2-page-console-gate.md:54-67) and FIX-REPORT.md
+  explains why the test was NOT softened (a console error is the tool's own FAIL contract, tools/page_check.py:110-111).
+  This round adds two green module runs on this tree (tests below): post-guard, five consecutive clean module runs
+  across the two machines, 0 FAILs. A race is closed by the guard, not the run count - the manager box repeat stays
+  listed (FIX-REPORT.md:103-106).
+- LOW nit (loading screen greens four pages with no model): said out loud in the tool's docstring
+  (tools/page_check.py:11-13) and the release bullet (docs/RELEASE-CHECKS.md:237-240); behaviour kept, as the nit allowed.
+- LOW nit (tripwire pinned strings, not the router): tools/test_page_check.py:160-167 now pins `route()`'s table too
+  (see INFO 1 for the strength of the chat pin); the rendered-page half stays RealPage-only, which is the plan's
+  skip-cleanly case.
+- LOW nit (the `PASS http://host/:` line): only the printed chat address is the bare base
+  (tools/page_check.py:189-190, asserted at tools/test_page_check.py:219-220); the loaded URL keeps the `/` chromium
+  needs before a `#hash` (92102480c).
+- LOW nit (the REPORT-*.md-exclude wording): "corrected", and the correction is finding LOW 1.
 
-- Generated file: `serve/qfn_engine.py` is not in the diff (`git diff --name-only` over the range: the four files
-  only). No generator run, none needed.
-- Feature-off / no-browser path byte-identical: SKIP line + exit 0 unchanged (tools/page_check.py:167-169); the
-  key-file proof is untouched (142-156, 170-184); `decide()`'s new args default to the old shell-only verdict
-  (104, 114), exit codes unchanged (194-198).
-- Locks/threads/stdout: nothing added - page_check is single-threaded with sequential prints (185-198), the test
-  starts its mock server and tool as sequential subprocesses (tools/test_page_check.py:178, 205). No nested lock
-  acquisition anywhere in the diff.
-- Whole-token markers are collision-free in the current tree: `view_drawn` (98-101) cannot match chat-head,
-  mon__scroll, mdl-add or settings-btn; grep over serve/web/*.js finds the bare tokens `chat`, `mon`, `mdl`,
-  `settings` only in the four view roots (chat-view.js:565, models.js:996 `"mon mdl"`, monitor.js:1128,
-  settings.js:584) - and the marker strings the tripwire asserts are all present there.
-- No paths outside the repo (tempfile profiles are P124d's existing behaviour, tools/page_check.py:124), no secrets:
-  the key is read from a file and never printed (171-184).
-- Plan honoured: step 1 extended the existing P124d check (grep `page_check`/`p124d-page-check` finds only
-  tools/page_check.py - no page check under tools/card_tests/); the why-chromium-not-playwright reason is stated
-  (tools/page_check.py:13-15, report) and no playwright exists to rely on; step 2 keeps one per-machine line and
-  names the automated half (docs/RELEASE-CHECKS.md:232-243; maya_nightly.py indeed runs no browser - grep clean);
-  step 3 tests the widened check with a clean skip without chromium.
-- Commits: exactly one numbered step each - 9f47c066 (tool), eee45a1b (doc), 08e56ad5 (test), d093d8e9 (report),
-  one file per commit, no Co-Authored-By/Claude-Session/Assisted-by trailers in any of the four.
+## Checked clean (file:line)
 
-## Tests run here (CPU-only; stdin /dev/null; one module at a time; mock engine, chromium --disable-gpu)
+- Generated file: `serve/qfn_engine.py` is not in the range - `git diff --name-only ec560a76..HEAD` lists exactly
+  seven files (FIX-REPORT.md, REPORT-w2-page-console-gate.md, REVIEW-RESULT.md, docs/RELEASE-CHECKS.md,
+  serve/web/chat-view.js, tools/page_check.py, tools/test_page_check.py). No hand edit, no regeneration owed.
+- Feature OFF: the no-chromium SKIP + exit 0 (tools/page_check.py:169-171) and the whole `--key-file` proof
+  (144-158, 172-186) are outside the diff - byte-identical to P124d; `decide()`'s new args default to the old
+  shell-only rule (106-116); exit codes unchanged (197-201). The only shipped page-code change is the `onScroll`
+  guard (serve/web/chat-view.js:560-561): every path that did not previously throw a TypeError runs the identical
+  statements. `serve/web/*.js` is served straight from the tree (serve/server.py:8799) - no bundle to miss;
+  `node --check` and `py_compile` clean.
+- Locks / threads / stdout: the diff adds no locks and no threads anywhere; the tool is one sequential page loop
+  printing one line per page then the summary (tools/page_check.py:187-201); the test starts the mock server and the
+  tool as sequential subprocesses with captured output (tools/test_page_check.py:186-187, 213) and the server's log
+  to a file (185) - nothing can interleave into the asserted stdout. No nested acquisition of a non-reentrant lock
+  (none exists).
+- Tests really exercise the change: ViewMarker drives `view_drawn`/`decide` on fixed DOMs including the
+  shell-without-view FAIL (tools/test_page_check.py:112-145); the tripwire pins PAGES to the four root classes and
+  the route table (147-167) - all marker strings verified present in the current serve/web (chat-view.js:569,
+  models.js:996, monitor.js:1128, settings.js:584, app.js:101-106); RealPage runs the real tool end to end and
+  asserts the four page lines plus the summary (212-220). CI runs this suite on every push
+  (.github/workflows/tests.yml:72, the "always" suite docs/RELEASE-CHECKS.md:33), RealPage skipping without chromium
+  (:170) - the plan's "skip cleanly when no Chromium". The why-chromium-not-playwright reason holds: the venv has no
+  playwright (`ModuleNotFoundError` re-checked here).
+- Whole-token matching: `view_drawn` (tools/page_check.py:100-103) cannot read `chat-head`, `mon__scroll`,
+  `mdl__page`, `settings-btn` as a view; the bare tokens `chat|mon|mdl|settings` occur only in the four view roots
+  (grep over serve/web; LOW 2 is the one sharing that remains).
+- No paths outside the repo, no secrets: the chromium profile is a `tempfile.mkdtemp` (tools/page_check.py:126 -
+  P124d's existing behaviour); the key is read from `--key-file` and never printed (172-186); the only
+  personal-looking path is the unchanged chromium-log fixture string tools/test_page_check.py:30,32, which is parsed,
+  never opened; this round's logs are under ignored `scratch/` (.gitignore:21) and the tree is clean.
+- Commits: 13 in the range, `%(trailers)` empty on every one (no Co-Authored-By / Claude-Session / Assisted-by);
+  one numbered step per commit (9f47c066 tool, eee45a1b doc, 08e56ad5 test, d093d8e9 report); the review round is one
+  commit per finding - the two two-file commits (c06074574, 92102480c) are each the tool fix plus its own assertion.
+- Plan: step 1 extended the existing P124d check (no page check exists under tools/card_tests/ - only card shell
+  scripts there); step 2 keeps one per-machine line and names the automated half (docs/RELEASE-CHECKS.md:232-244,
+  and maya_nightly.py indeed runs no browser - grep clean); step 3 is the test above. Open questions 1-4 in the
+  report are questions for the manager, not claims of unmet scope.
 
-- `python -m unittest tools.test_page_check -v`: run 1 -> 12 OK + RealPage FAIL (the #monitor console error above);
-  run 2 -> 13 OK in 104.9 s. Logs in scratch/review-page-check-tests{,2}.log.
-- `tools/page_check.py` by hand against a fresh mock server twice: exit 0, all four pages PASS
-  ("all 4 page(s) loaded clean"); direct #monitor loads: 4 cold-server + 4 parallel, all clean.
-- No GPU touched: no engine, no CUDA/HIP binaries, no nvidia-smi.
+## Tests run here (CPU-only; stdin /dev/null; one module at a time; mock engine; chromium `--headless --disable-gpu`)
+
+- `/opt/llm/saguaro/.venv/bin/python -m unittest tools.test_page_check -v`: run 1 -> **13 OK in 111.1 s**
+  (scratch/review2-module-run1.log); run 2 -> **13 OK in 109.7 s** (scratch/review2-module-run2.log). No FAIL - the
+  round-1 flake did not reproduce on the guarded tree.
+- Static: `node --check serve/web/chat-view.js` clean; `py_compile` clean on both tools files; playwright absent from
+  the venv (the tool's stated reason for the chromium CLI).
+- No GPU touched: no engine, no CUDA/HIP binary, no nvidia-smi.
 
 ## GPU tests for the manager
 
-Nothing GPU is owed by these four files. The only browser run with a model loaded is the per-machine release line
-itself - `python3 tools/page_check.py http://127.0.0.1:<port> [--key-file ...]` against a live install under
-llama-swap where that is how the box runs (docs/RELEASE-CHECKS.md:232-241) - a manager/per-machine run, not a GPU
-test; worth repeating on the machine where the HIGH flake's page race is easier to catch.
+Nothing this diff owes a card: two Python tools files, one docs file, one three-line JS guard, and three report/review
+files. What stays a per-machine run (it needs the machine's loaded model, the browser side is CPU-only):
+`python3 tools/page_check.py http://127.0.0.1:<port> [--key-file <the install's key file>]` against each machine's
+LIVE install at release (docs/RELEASE-CHECKS.md:232-241), and the repeat of that line plus
+`python -m unittest tools.test_page_check` a couple of times on the box where the `#monitor` race was easiest to
+catch, so the guard reads green with a real model (FIX-REPORT.md:99-106).
