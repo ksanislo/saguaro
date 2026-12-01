@@ -201,7 +201,10 @@ class TestLingFit(unittest.TestCase):
     def test_windows_nvidia_supported_amd_refused(self):
         # (v1.1.83: Windows + NVIDIA as Linux, the same card rules; AMD on Windows refused in one line)
         self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 8, "cc": 86}], 64))
-        self.assertIn("sm_70", LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 61}], 128))
+        # (L3: Pascal 6.1 accepted second class - the Tesla P40 / GTX 10 take the FP32 / DP4A kernels; 6.0 - no DP4A -
+        # is refused, and so is anything older)
+        self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 61}], 128))
+        self.assertIn("Pascal", LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 60}], 128))
         self.assertIn("VRAM", LINGF.unsupported("cuda", True, [{"vram_gb": 6, "cc": 86}], 128))
         # (L3: a CPU without AVX2 runs the lane's AVX1 rows - not a refusal)
         self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 86}], 128))
@@ -211,7 +214,9 @@ class TestLingFit(unittest.TestCase):
 
     def test_unsupported_refusals(self):
         self.assertIsNotNone(LINGF.unsupported("hip", True, [{"vram_gb": 24, "cc": 86}], 128))
-        self.assertIsNotNone(LINGF.unsupported("cuda", False, [{"vram_gb": 24, "cc": 61}], 128))
+        # (L3: sm_61 - the P40 - is no longer refused; 5.2 (Maxwell) still is)
+        self.assertIsNone(LINGF.unsupported("cuda", False, [{"vram_gb": 24, "cc": 61}], 128))
+        self.assertIsNotNone(LINGF.unsupported("cuda", False, [{"vram_gb": 24, "cc": 52}], 128))
         self.assertIsNotNone(LINGF.unsupported("cuda", False, [{"vram_gb": 6, "cc": 86}], 128))
         # (L3: the CPU is no longer asked: a CPU without AVX2 takes the lane's AVX1 rows)
         self.assertIsNone(LINGF.unsupported("cuda", False, [{"vram_gb": 24, "cc": 86}], 128))

@@ -51,7 +51,9 @@ __device__ __forceinline__ int n_live(int n_sel, const int* n_sel_dev) {
     return n_sel_dev != nullptr ? min(n_sel, *n_sel_dev) : n_sel;
 }
 // the splits for n live cells: whole tiles, at most s_max (the combine computes the same)
-__device__ __forceinline__ int n_splits(int n, int s_max) { return min((n + kTile - 1) / kTile, s_max); }
+__device__ __forceinline__ int n_splits(int n, int s_max, int tile = kTile) {
+    return min((n + tile - 1) / tile, s_max);
+}
 
 // 4 INT8 codes (one word) times an FP16 scale, as 2 half2: each value is __float2half((float) code * scale) - the
 // FP16 product of two exact halves is the correctly rounded exact product, which that f32 product (19 bits) is too.
@@ -67,9 +69,13 @@ __device__ __forceinline__ void dec4(uint32_t w, __half2 sc2, uint32_t& lo, uint
 }
 
 // grid (s_max, n_head / (8 HPW)): block (b, g) walks tiles [b T / S, (b + 1) T / S) for heads 8 HPW g ..; warp w
-// holds heads 8 HPW g + HPW w ..  Dynamic shared memory: the tile (kTile x kStride halves), q (HPW x 8 heads x kK f32),
-// the tile's cells.
-template <int LQ8, int HPW>
+// holds heads 8 HPW g + HPW w ..  Dynamic shared memory: the tile (TILE x kStride halves), q (HPW x 8 heads x kK f32),
+// the tile's cells.  TILE 32 (the default, one cell a lane) is what every device ran before L3; TILE 16 keeps the
+// lanes' cell work the same for lane < TILE (the other lanes score -INFINITY and contribute 0, which the tile's
+// padding lanes already do) and halves the staged tile: 37 KB instead of 55 KB, so a device with no opt-in shared
+// memory past 48 KB - Pascal (sm_61, the P40 target) - takes the same kernel where the 32-cell tile does not fit.
+// Its sums run one 16-cell online-softmax step per half of a 32-cell tile: f32 rounding apart from TILE 32's.
+template <int LQ8, int HPW, int TILE = kTile>
 __global__ void __launch_bounds__(kThreads, 1)
     mla_dec_kernel(const float* __restrict__ q_abs, const float* __restrict__ q, int q_stride, int q_pe_off,
                    const void* __restrict__ lat, const uint16_t* __restrict__ k_pe, const int* __restrict__ cells,
@@ -78,13 +84,13 @@ __global__ void __launch_bounds__(kThreads, 1)
     constexpr int HB = kWarps * HPW;
     extern __shared__ __align__(16) unsigned char smem[];
     uint16_t* sL = (uint16_t*) smem;
-    float* sQ = (float*) (smem + kTile * kStride * 2);
+    float* sQ = (float*) (smem + TILE * kStride * 2);
     int* s_cell = (int*) (sQ + HB * kK);
     const int n = n_live(n_sel, n_sel_dev);
-    const int S = n_splits(n, s_max);
+    const int S = n_splits(n, s_max, TILE);
     const int b = blockIdx.x;
     if (b >= S) return;
-    const int n_tiles = (n + kTile - 1) / kTile;
+    const int n_tiles = (n + TILE - 1) / TILE;
     const int t0 = (int) ((long long) b * n_tiles / S), t1 = (int) ((long long) (b + 1) * n_tiles / S);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int h0 = blockIdx.y * HB + warp * HPW;
@@ -107,14 +113,14 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     for (int t = t0; t < t1; ++t) {
         __syncthreads();   // (the previous tile's reads of sL / s_cell are done; q is staged)
-        if (tid < kTile) {
-            const int i = t * kTile + tid;
+        if (tid < TILE) {
+            const int i = t * TILE + tid;
             s_cell[tid] = i < n ? cells[i] : -1;
         }
         __syncthreads();
         // stage the tile: latents as FP16 (an INT8 record decoded as mla2 stages it), then k_pe; -1 = zeros
         if constexpr (LQ8 == 0) {
-            for (int i = tid; i < kTile * (kLora / 8); i += kThreads) {
+            for (int i = tid; i < TILE * (kLora / 8); i += kThreads) {
                 const int s = i >> 6, j = i & 63;
                 const int c = s_cell[s];
                 uint4 v = make_uint4(0, 0, 0, 0);
@@ -124,7 +130,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                 d[1] = make_uint2(v.z, v.w);
             }
         } else {
-            for (int i = tid; i < kTile * (kLora / 16); i += kThreads) {
+            for (int i = tid; i < TILE * (kLora / 16); i += kThreads) {
                 const int s = i >> 5, j = i & 31;   // codes [16 j, 16 j + 16) of cell s
                 const int c = s_cell[s];
                 uint32_t pk[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -143,7 +149,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                 for (int e = 0; e < 4; ++e) d[e] = make_uint2(pk[2 * e], pk[2 * e + 1]);
             }
         }
-        for (int i = tid; i < kTile * kRope / 8; i += kThreads) {
+        for (int i = tid; i < TILE * kRope / 8; i += kThreads) {
             const int s = i >> 3, j = i & 7;
             const int c = s_cell[s];
             uint4 v = make_uint4(0, 0, 0, 0);
@@ -154,7 +160,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
         __syncthreads();
         // scores: lane = cell; four partial sums a head (each staged value read once for the warp's heads)
-        const uint16_t* Lc = sL + lane * kStride;
+        const uint16_t* Lc = sL + (lane < TILE ? lane : 0) * kStride;
         float acc[HPW][4];
 #pragma unroll
         for (int e = 0; e < HPW; ++e) acc[e][0] = acc[e][1] = acc[e][2] = acc[e][3] = 0.0f;
@@ -171,8 +177,8 @@ __global__ void __launch_bounds__(kThreads, 1)
                 acc[e][3] = fmaf(f1.y, x.w, acc[e][3]);
             }
         }
-        // the online softmax (f32 m, l; a tile of padding changes nothing)
-        const bool valid = s_cell[lane] >= 0;
+        // the online softmax (f32 m, l; a tile of padding changes nothing; TILE 16: so do lanes 16..31)
+        const bool valid = lane < TILE && s_cell[lane] >= 0;
         float ew[HPW];
 #pragma unroll
         for (int e = 0; e < HPW; ++e) {
@@ -187,7 +193,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
         // O += P . L: lane holds values {2 lane + 64 j, + 1} of its heads; each staged pair read once for them
 #pragma unroll 4
-        for (int c = 0; c < kTile; ++c) {
+        for (int c = 0; c < TILE; ++c) {
             float w[HPW];
 #pragma unroll
             for (int e = 0; e < HPW; ++e) w[e] = __shfl_sync(0xffffffffu, ew[e], c);
@@ -215,14 +221,15 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 }
 
-// one block a head: the S partials merged in f32 (mla2_combine_kernel's rule), ctx = O / l
+// one block a head: the S partials merged in f32 (mla2_combine_kernel's rule), ctx = O / l.  tile: the split kernel's
+// tile (the same n_splits both sides)
 __global__ void __launch_bounds__(kThreads) mla_dec_combine_kernel(const float* __restrict__ part, int n_sel,
                                                                    const int* __restrict__ n_sel_dev, int n_head,
-                                                                   int s_max, float* __restrict__ ctx) {
+                                                                   int s_max, float* __restrict__ ctx, int tile) {
     __shared__ float s_w[kMaxSplits];
     __shared__ float s_inv;
     const int h = blockIdx.x, tid = threadIdx.x;
-    const int S = n_splits(n_live(n_sel, n_sel_dev), s_max);
+    const int S = n_splits(n_live(n_sel, n_sel_dev), s_max, tile);
     if (tid < 32) {
         float mb[2], lb[2], M = -INFINITY;
 #pragma unroll
@@ -252,13 +259,16 @@ __global__ void __launch_bounds__(kThreads) mla_dec_combine_kernel(const float* 
     }
 }
 
-size_t smem_bytes(int hpw) { return (size_t) kTile * kStride * 2 + (size_t) kWarps * hpw * kK * 4 + kTile * 4; }
+size_t smem_bytes(int hpw, int tile = kTile) {
+    return (size_t) tile * kStride * 2 + (size_t) kWarps * hpw * kK * 4 + (size_t) tile * 4;
+}
 
 // the device's choice (cached): heads a warp (2: 16 heads a block, 74 KB of shared memory; 1: 8 heads, 55 KB, the
-// devices with 64 KB a block - the AMD GPUs; 0: neither fits - mla2 keeps its own kernels), the blocks a multiprocessor
-// holds, and whether mla2 takes it on this device (on: it fits and the policy below says yes)
+// devices with 64 KB a block - the AMD GPUs; 1 with 16-cell tiles: 37 KB, the devices without opt-in past 48 KB -
+// Pascal, L3; 0: none fits - mla2 keeps its own kernels), the blocks a multiprocessor holds, and whether mla2 takes it
+// on this device (on: it fits and the policy below says yes)
 struct DevCfg {
-    int hpw = -1, per_sm = 0, sms = 0;
+    int hpw = -1, per_sm = 0, sms = 0, tile = kTile;
     bool on = false;
 };
 
@@ -287,26 +297,37 @@ const DevCfg& dev_cfg() {
     int optin = 0;
     cudaDeviceGetAttribute(&c.sms, cudaDevAttrMultiProcessorCount, dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    for (const int hpw : {2, 1}) {
-        const size_t sm = smem_bytes(hpw);
+    struct Cand {
+        int hpw, tile;
+    };
+    for (const Cand cd : {Cand{2, kTile}, Cand{1, kTile}, Cand{1, 16}}) {
+        const size_t sm = smem_bytes(cd.hpw, cd.tile);
         if ((size_t) optin < sm) continue;
         bool ok = true;
         int per = 0;
-        if (hpw == 2) {
+        if (cd.hpw == 2) {
             ok = cudaFuncSetAttribute(mla_dec_kernel<0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) ==
                      cudaSuccess &&
                  cudaFuncSetAttribute(mla_dec_kernel<1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) ==
                      cudaSuccess &&
                  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, mla_dec_kernel<1, 2>, kThreads, sm) == cudaSuccess;
-        } else {
+        } else if (cd.tile == kTile) {
             ok = cudaFuncSetAttribute(mla_dec_kernel<0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) ==
                      cudaSuccess &&
                  cudaFuncSetAttribute(mla_dec_kernel<1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) ==
                      cudaSuccess &&
                  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, mla_dec_kernel<1, 1>, kThreads, sm) == cudaSuccess;
+        } else {   // (Pascal, L3: the 32-cell tile's 55 KB needs opt-in shared memory this card family does not have)
+            ok = cudaFuncSetAttribute(mla_dec_kernel<0, 1, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      (int) sm) == cudaSuccess &&
+                 cudaFuncSetAttribute(mla_dec_kernel<1, 1, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      (int) sm) == cudaSuccess &&
+                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, mla_dec_kernel<1, 1, 16>, kThreads, sm) ==
+                     cudaSuccess;
         }
         if (ok && per > 0) {
-            c.hpw = hpw;
+            c.hpw = cd.hpw;
+            c.tile = cd.tile;
             c.per_sm = per;
             break;
         }
@@ -314,6 +335,10 @@ const DevCfg& dev_cfg() {
     }
     const int sw = maya::glmenv::parse(std::getenv("SAGUARO_GLMD_MLA_DEC"));
     c.on = c.hpw > 0 && (sw == maya::glmenv::kOn || auto_device(dev));
+    if (c.tile == 16 && c.hpw > 0)
+        std::fprintf(stderr, "glmd_dec mla_dec: device %d takes 16-cell tiles (%zu KB of shared memory - the 32-cell "
+                             "form needs %zu KB, past this card family's %d KB opt-in): the Pascal path, L3\n",
+                     dev, smem_bytes(c.hpw, 16) / 1024, smem_bytes(1) / 1024, optin / 1024);
     return c;
 }
 
@@ -346,7 +371,7 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
     const int s_max = mla_dec_splits(n_head);
     if (n_sel > 0) {
         const dim3 grid(s_max, n_head / (kWarps * c.hpw));
-        const size_t sm = smem_bytes(c.hpw);
+        const size_t sm = smem_bytes(c.hpw, c.tile);
         const unsigned short* kp = k_pe;
         if (c.hpw == 2) {
             if (lat_q8)
@@ -355,16 +380,23 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
             else
                 mla_dec_kernel<0, 2><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
                                                                 n_sel_dev, n_head, scale, s_max, part);
-        } else {
+        } else if (c.tile == kTile) {
             if (lat_q8)
                 mla_dec_kernel<1, 1><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
                                                                 n_sel_dev, n_head, scale, s_max, part);
             else
                 mla_dec_kernel<0, 1><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
                                                                 n_sel_dev, n_head, scale, s_max, part);
+        } else {   // (16-cell tiles: the same kernel, the same split-K, on the card family without 55 KB of smem)
+            if (lat_q8)
+                mla_dec_kernel<1, 1, 16><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
+                                                                    n_sel_dev, n_head, scale, s_max, part);
+            else
+                mla_dec_kernel<0, 1, 16><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
+                                                                    n_sel_dev, n_head, scale, s_max, part);
         }
     }
-    mla_dec_combine_kernel<<<n_head, kThreads, 0, s>>>(part, n_sel, n_sel_dev, n_head, s_max, ctx);
+    mla_dec_combine_kernel<<<n_head, kThreads, 0, s>>>(part, n_sel, n_sel_dev, n_head, s_max, ctx, c.tile);
     return launch_ok("mla_dec");
 }
 
