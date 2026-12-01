@@ -93,7 +93,8 @@ class Pieces(unittest.TestCase):
                           "published_at": "2026-11-20T10:00:00Z"}).encode()
         r = mock.MagicMock()
         r.__enter__.return_value.read.return_value = rel
-        u = U.Updater("1.0.17")
+        u = U.Updater("1.0.17", root=Path(tempfile.gettempdir()) / "saguaro-no-such-checkout")   # (no git here: this
+        # checkout really does hold v1.0.18 in its history, and holds() would say the release is already installed)
         with mock.patch.object(U.urllib.request, "urlopen", return_value=r):
             info = u.check()
         self.assertTrue(info["newer"])

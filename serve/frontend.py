@@ -1504,6 +1504,8 @@ class OutputParser:
         # MiniMax's </mm:think>, Hy4's suffixed tag and QFN's are single tokens too); a vocabulary with none - Inkling
         # 2, whose reasoning ends at segment marks - keeps the text search.
         self.token_only_end = token_only_end
+        self.quoted_think_end = quoted_think_end   # (#1407: a template whose thinking ends as text keeps a quoted tag)
+        self._think_tail = ""
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
