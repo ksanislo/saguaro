@@ -1227,6 +1227,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(ling_mv_heads_test tests/ling_mv_heads_test.cpp)
     target_include_directories(ling_mv_heads_test PRIVATE src/ling)
     add_test(NAME ling_mv_heads_test COMMAND ling_mv_heads_test)
+    # elastic YaRN (L1): the level rotation must be the plain rotation bit for bit at scale 1 (the "exact below the
+    # trained context" claim), the level step must compose into the direct level rotation within one fp16 rounding,
+    # and the level's factor must be ctx / ctx_train.  Host arithmetic only - no GPU.
+    add_executable(ling_yarn_test tests/ling_yarn_test.cpp)
+    add_test(NAME ling_yarn_test COMMAND ling_yarn_test)
   endif()
 
   if(MAYA_ENABLE_HIP)
