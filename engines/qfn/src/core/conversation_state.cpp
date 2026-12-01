@@ -290,9 +290,12 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     // the running state is the Metal window's (one set per conversation, MP4 P1): the session's own state buffers
     // are not what it reads (and the stream path gave them back).  The K/V moves through the snapshot route.
     if (!strata::metal_engine::window_checkpoint_copy(&from, &to, (int64_t) ids.size(), error)) return false;
-    const size_t tokens = ids.size();
-    to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
-    to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    {   // (the #if opens no scope: without these braces the tail below re-declares `tokens` on Metal - the fix
+        // round 2 caught, the Mac build's first compile error)
+        const size_t tokens = ids.size();
+        to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+        to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    }
     return true;
 #endif
     ConversationStateSizes zf, zt;
