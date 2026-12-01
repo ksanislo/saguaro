@@ -36,6 +36,13 @@ const PRIO = {high: ["high", "H", "high priority: it steps longer answers aside 
               normal: ["normal", "N", "normal priority"],
               low: ["low", "L", "low priority: it waits its turn behind the others"]};
 export const priorityTag = (p) => PRIO[p] || null;
+// W3, g9's rule said out loud: the caller's key has a ceiling under the level that was clicked, so the server set
+// the level it was allowed and the answer says `capped`. One wording for both controls (the Monitor's row and the
+// chat header's), because both would otherwise let the badge quietly disagree with the click.
+export function prioCapped(j, who) {
+  toast("warn", "The key's ceiling",
+        `This API key may not raise a conversation above ${j.priority}, so ${who} is ${j.priority}.`, 6000);
+}
 const PrioBadge = ({p, via}) => { const x = priorityTag(p);   // (via: the request's key, by its NAME - never the key)
   const tip = x ? (via ? `${x[2]} · via key "${via}"` : x[2]) : null;
   return x ? html`<span class=${`prio prio--${x[0]}`} title=${tip}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
@@ -67,9 +74,7 @@ export function PrioCell({c}) {       // (exported: a page-logic test can render
         const rows = ((S.metrics || {}).live || {}).conversations || [];   //  it: the same level, and the dot)
         const me = rows.find((y) => y.id === c.id);
         if (me) { me.priority = j.priority; me.priority_set = j.priority_set; }
-        if (j.capped) toast("warn", "The key's ceiling",       // (W3: g9's rule - a key may not raise a
-                            `This API key may not raise a conversation above ${j.priority}, so #${c.id} is `
-                            + `${j.priority}.`, 6000);         //  conversation above its own ceiling)
+        if (j.capped) prioCapped(j, `#${c.id}`);      // (W3) the key's ceiling held it to j.priority
         emit();
       })
       .catch((e) => toast("error", "The priority did not change", e.message, 4000));

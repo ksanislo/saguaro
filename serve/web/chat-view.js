@@ -5,7 +5,7 @@ import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./p
 import {SPRITE, api, coarse, ctxfmt, esc, fmt, isPhone, modelLabel, timeStr, tokfmt} from "./lib.js";
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, switchingView} from "./server.js";
-import {priorityTag} from "./monitor.js";
+import {prioCapped, priorityTag} from "./monitor.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters, regenerate,
         removeAttachment, scrollDown, send, setChatTurbo, setThinking, stopAnswer, thinkingOf, turboOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
@@ -42,7 +42,6 @@ export function chatPrio(chat, metrics) {     // the pure half, for serve/test_d
           gone: id != null && row === null};
 }
 const PRIO_LEVELS = ["high", "normal", "low"];
-const PRIO_CAPPED = "This API key may not raise a conversation above ";
 const PRIO_GONE = "That conversation is no longer in the server's memory - the next turn starts a new one.";
 const RUN_NOTE = "an answer being written takes it at its next pause point, and from its next turn where the "
                + "engine cannot pause";
@@ -59,7 +58,7 @@ export function setChatPrio(chat, lvl) {
   return api(`api/conversations/${id}/priority`, {method: "POST", body: {priority: lvl}})
     .then((j) => {
       if (row) { row.priority = j.priority; row.priority_set = j.priority_set; }
-      if (j.capped) toast("warn", "The key's ceiling", PRIO_CAPPED + `${j.priority}, so this chat is ${j.priority}.`, 6000);
+      if (j.capped) prioCapped(j, "this chat");       // (monitor.js' one wording for both controls)
       emit();
       return j;
     })
