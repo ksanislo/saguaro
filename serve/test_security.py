@@ -124,5 +124,52 @@ class KeyPriorityCeilingOnConversationControl(unittest.TestCase):
         self.assertEqual((s, b["priority"]), (200, "high"))     # no key configured: the Monitor's own page
 
 
+class DeepJsonBodyGetsFourHundred(unittest.TestCase):
+    """A body nested past Python's recursion depth: json.loads raises RecursionError, which no handler
+    used to catch - the connection died without an answer and the log got a traceback per try."""
+
+    DEEP = b"[" * 200000 + b"]" * 200000
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(cls.tok, ["hello there"]), cls.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc.api_key = "sekret"
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def send(self, method, path, raw):
+        req = urllib.request.Request(self.base + path, data=raw, method=method,
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": "Bearer sekret"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
+
+    def test_chat_route_answers_400(self):
+        s, b = self.send("POST", "/v1/chat/completions", self.DEEP)
+        self.assertEqual(s, 400)                       # not a dropped connection, not a traceback
+        self.assertIn("nested too deeply", json.loads(b)["error"]["message"])
+
+    def test_settings_and_the_model_api_answer_400(self):
+        # the same json.loads on two other routes: /settings parses in its own handler, and
+        # DELETE /api/delete parses in _mapi_post - outside do_POST's try, hence its own catch
+        s, b = self.send("POST", "/settings", self.DEEP)
+        self.assertEqual(s, 400)
+        self.assertIn("nested too deeply", json.loads(b)["error"]["message"])
+        s, b = self.send("DELETE", "/api/delete", self.DEEP)
+        self.assertEqual(s, 400)
+        self.assertIn("nested too deeply", json.loads(b)["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8333,6 +8333,10 @@ def make_handler(svc: Service):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
                     self._mapi_chat(path.rsplit("/", 1)[1], req)
+            except RecursionError:                 # (R7: deeply nested JSON, as in do_POST; this path also runs
+                if self.answer_started:            #  under do_DELETE, outside that handler's try)
+                    raise
+                self._json(400, {"error": "the request body is nested too deeply to read"})
             except ValueError as e:
                 if self.answer_started:
                     raise
@@ -9171,6 +9175,11 @@ def make_handler(svc: Service):
                     self._json(404, {"error": {"message": "not found"}})
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
+            except RecursionError:
+                # (R7: a body - or a tool-call argument string - nested past Python's recursion depth makes
+                #  json.loads raise this: a 400 like any other malformed body, not a traceback in the log
+                #  and a connection dropped without an answer)
+                self._fail(400, "invalid_request_error", "the request body is nested too deeply to read")
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
