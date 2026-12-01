@@ -184,7 +184,7 @@ def main(argv=None) -> int:
             key_note = f" ({key_note})"
     passed = 0
     for name, frag, view in PAGES:
-        url = f"{base}/{frag}"
+        url = base + frag        # the chat's own address is the base (load_page adds the "/" the http root needs)
         dom, log, problem = load_page(url, browser)
         ok, reason = decide(console_errors(log), dom, view, name)
         if problem:
