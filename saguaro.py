@@ -9475,9 +9475,11 @@ def ik2_man(small: bool = False) -> dict:
 
 def ik2_vision_model(small: bool = False) -> dict | None:
     """The model's vision tower as offer_download reads it (the manifest's "vision": the mmproj of the model's tower
-    from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest names none."""
-    man = read_json(IK2_MANIFEST).get("vision") or {}
-    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+    from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest names none - or, for
+    Inkling-2-Small, until its "ready" says the image encoder reads its tower (its repo and files are the small
+    table's own: the top one is Mini's BF16 tower, a different file of a different repo)."""
+    man = ik2_man(small).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision") or not man.get("ready", True):
         return None
     return {"about": f"{IK2_SMALL_SHOWN if small else IK2_SHOWN}'s vision tower (it lets the model read pictures): "
                      f"the mmproj of the model's own tower ({'F16' if small else 'BF16'})", "format": "mmproj",
