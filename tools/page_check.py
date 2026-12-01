@@ -8,7 +8,9 @@ this PC has; a clear SKIP line and exit 0 when it has none) and waits for the ap
 the loading screen (.start) while the model is still loading - and FAILS (exit 1) on any uncaught JS error, console
 error or failed request: all three land as the CONSOLE lines chromium writes to stderr with --enable-logging=stderr
 (a failed subresource is logged there as a console error too). One line per page, one summary line; exit 0 on PASS
-or SKIP, 1 on FAIL.
+or SKIP, 1 on FAIL. The loading screen passes on its own for every page (P124d's rule kept): a loaded model is this
+check's precondition, so a machine whose model never loads prints four PASS lines without exercising a view - run it
+once the page says the model is up (the --key-file note says when the key could not be checked either).
 
 Why chromium's CLI and not playwright: the venv ships no playwright and the check must run on every machine's own
 box - the browser the person already installed is the one dependency to rely on, and a PC without one prints SKIP
