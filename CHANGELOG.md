@@ -288,23 +288,24 @@ the one item marked as such.
   GPUs pairs even when the boot card reports a few MiB less.
 
 **Docs**
-- The README is a short front page (448 -> 242 lines): the speed tables, the long usage and troubleshooting walks,
+- The README is a short front page (448 -> 147 lines): the speed tables, the long usage and troubleshooting walks,
   and the quality/quant-picking guidance moved to `docs/BENCHMARKS.md`, `docs/USING.md`, `docs/TROUBLESHOOTING.md`
   and `docs/MODELS.md`; stale links follow the `AMD_MAYA.md` -> `AMD_SAGUARO.md` rename.
 - **`docs/SPEEDS.md` and `docs/BENCHMARKS.md` gained our own `--bench` figures** (clocks locked as served):
   DeepSeek-V4.1 GSQ-RCO IQ2_XS 21.1 tok/s writing / 382 reading and MiniMax-M3.1 Maya-S 7.7 / 191 on 4 x T4, and
-  Qwen3.8-Flash-Next UD-Q4_K_XL 25.6 / 721 on 2 x T4 and 20.6 / 725 on one T4.
+  Qwen3.8-Flash-Next UD-Q4_K_XL 25.6 / 721 on 2 x T4 and 20.6 / 725 on one T4; on the RX 9070 XT, DeepSeek-V4.1
+  GSQ-RCO IQ2_XS 14.6 / 729 and MiniMax-M3.1 Maya-S 5.0 / 113.
 
 **Known issues**
 
 *Carried from 1.2.4 - fixed in this draft:* a parked conversation dropped before the expert RAM tier gives way (the
 tier gives way first now); Apple Silicon "builds but is not ready" for Qwen3.8-Flash-Next (sessions keep on Metal
-now, as above - GLM's experimental `maya-metal` Mac build is unchanged).
+now, as above - GLM's experimental `maya-metal` Mac build is unchanged); on AMD (HIP) GLM-5.3's latent cache was
+pinned whole at load (2.8 GB at 262K) - it starts empty now (0 MiB at 32K and 262K, RX 9070 XT).
 
 *Still open from 1.2.4:*
 - A stop or restart during a long prompt read waits for the current chunk; on slower cards (Pascal) that can pass
   the 15 s grace and the engine is then killed instead of quitting (the conversations are saved first).
-- On AMD (HIP), GLM-5.3's latent cache is still pinned whole at load (2.8 GB at 262K).
 - Under `--batch`, a follow-up that arrives while another conversation is answering can be read again in full.
 - A low-priority prompt read already in progress finishes its current chunk - on Qwen3.8, its current layer -
   before stepping aside.
