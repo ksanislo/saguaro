@@ -1042,7 +1042,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         if (snap_budget > 0 && nb > snap_budget) {
             if (!snap_budget_said) {
                 snap_budget_said = true;
-                std::fprintf(stderr, "ling restore: a %zu MiB snapshot exceeds the %zu MiB RAM budget; the cache keeps its shallower points\n",
+                std::fprintf(stderr, "ling restore: a %zu MiB snapshot exceeds the %zu MiB RAM budget; "
+                                     "the cache keeps its shallower points\n",
                              (size_t) (nb >> 20), (size_t) (snap_budget >> 20));
             }
             return;

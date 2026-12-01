@@ -7,6 +7,8 @@
 //   6. DirectGgufReader O_DIRECT + buffered + deterministic fallback + /dev/shm tmpfs
 //   7. GGUF fingerprint: same size + same first 64 KiB but different quant bytes / tensor table never collide
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
+//   9. default_restore_dir: the folder a serve run keeps its points in when nothing named --restore-dir
+//  10. The serve loop's prefix rule (deepest wins, newest wins the tie, pictures too) + snapshot RAM bytes
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
@@ -328,6 +330,86 @@ static void test_restore_dir_cap_eviction() {
 
     fs::remove_all(td, ec);
     std::printf("PASS test_restore_dir_cap_eviction (oldest evicted, total<=cap, oversized refused)\n");
+}
+
+// Where a serve run keeps its restore points when nothing named --restore-dir: <gguf folder>/saguaro-ling/
+// restore-points, the folder write_config_ling names in the config too (saguaro.py: d / LING_DIR /
+// "restore-points", LING_DIR = "saguaro-ling"), so a setup and a hand-run engine fall back to the same place.
+static void test_default_restore_dir() {
+    namespace fs = std::filesystem;
+    EXPECT(ling::sys::default_restore_dir("/models/Ling-3.2-air-Maya-S.gguf") ==
+               fs::path("/models/saguaro-ling/restore-points"), "the default folder sits beside the model");
+    EXPECT(ling::sys::default_restore_dir("/m/a/b/Ling.gguf") == fs::path("/m/a/b/saguaro-ling/restore-points"),
+           "the gguf's own folder, however deep");
+    EXPECT(ling::sys::default_restore_dir("Ling.gguf") == fs::path("saguaro-ling/restore-points"),
+           "a bare gguf name keeps its points beside it (relative to the cwd)");
+    const auto d = ling::sys::default_restore_dir("/m/L.gguf");
+    EXPECT(d.parent_path().filename() == "saguaro-ling" && d.filename() == "restore-points",
+           "engine default == <model folder>/saguaro-ling/restore-points, the folder the setup writes");
+    EXPECT(d.parent_path().parent_path() == fs::path("/m"), "the model's folder is the parent of the engine's");
+    std::printf("PASS test_default_restore_dir\n");
+}
+
+// The serve loop's one prefix rule (ling_restore.hpp): the deepest restore point that strictly prefix-matches
+// the prompt (pictures matching over the kept part too), a tie of equal depth going to the newest entry; and
+// the byte count the RAM budget runs on, which has to hold every buffer a snapshot really carries.
+static void test_prefix_snap_rule_and_ram_bytes() {
+    namespace S = ling::sys;
+    const std::vector<int> ids{1, 2, 3, 4, 5, 6, 7, 8};
+    auto snap_of = [](std::vector<int> toks, std::vector<std::pair<int64_t, uint64_t>> pics = {}) {
+        S::RestoreSnapshotData sp;
+        sp.tokens = std::move(toks);
+        sp.pics = std::move(pics);
+        return sp;
+    };
+    std::deque<S::RestoreSnapshotData> snaps;
+    EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == -1, "empty cache: nothing to stand on");
+    snaps.push_back(snap_of({1, 2, 3}));
+    snaps.push_back(snap_of({1, 2, 3, 4, 5}));
+    EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == 1, "deepest of two prefixes wins");
+    snaps.push_back(snap_of({1, 2, 3}));
+    EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == 1, "a newer shallow entry does not beat the deeper one");
+    snaps.push_back(snap_of({9, 9, 9}));
+    EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == 1, "a non-matching entry never wins");
+    snaps.push_back(snap_of(ids));
+    EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == 1, "the whole prompt is not a strict prefix");
+    {   // a shallower entry with mismatching pictures loses even as the newest (the review's pics-filter tie)
+        std::deque<S::RestoreSnapshotData> tie;
+        tie.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 7}}));
+        tie.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 7}, {7, 8}}));
+        const std::vector<std::pair<int64_t, uint64_t>> req{{0, 7}, {7, 8}};
+        EXPECT(S::deepest_prefix_snap(tie, ids, req) == 1, "tie: the newer state (later picture) stands");
+        std::deque<S::RestoreSnapshotData> bad;
+        bad.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 7}}));
+        bad.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 6}}));   // a different picture inside the kept part
+        EXPECT(S::deepest_prefix_snap(bad, ids, req) == 0, "the newest with wrong pictures loses to the match");
+    }
+    {   // the pictures rule: only pictures starting inside the kept part decide
+        EXPECT(S::pics_match_prefix({{5, 7}}, {}, 5), "a picture at the cut itself is out of the kept part");
+        EXPECT(!S::pics_match_prefix({{4, 7}}, {}, 5), "a picture inside the kept part must be known");
+        EXPECT(S::pics_match_prefix({{0, 7}, {6, 8}}, {{0, 7}, {7, 9}}, 6), "later pictures do not break a match");
+    }
+    {   // the RAM byte count: KDA state + convs, the MLA rows of every token, and the index
+        const auto ex = make_test_expect(8192, 0);
+        const std::vector<int> toks{1, 2, 3, 4, 5, 6, 7, 8};
+        const auto sp = make_test_snap(ex, toks);
+        const uint64_t want = toks.size() * sizeof(int) + sizeof(std::pair<int64_t, uint64_t>) +
+                              (uint64_t) ex.n_kda_layers * (ex.kda_state_bytes + ex.kda_conv_bytes) +
+                              (uint64_t) ex.n_mla_layers * toks.size() * (ex.mla_lat_row_bytes + ex.mla_kpe_row_bytes);
+        EXPECT(S::restore_snapshot_ram_bytes(sp) == want, "ram bytes: kda + mla rows + index (got %llu want %llu)",
+               (unsigned long long) S::restore_snapshot_ram_bytes(sp), (unsigned long long) want);
+        auto kda_only = sp;
+        kda_only.mla_lat.clear();
+        kda_only.mla_kpe.clear();
+        EXPECT(S::restore_snapshot_ram_bytes(kda_only) < S::restore_snapshot_ram_bytes(sp),
+               "without the MLA rows the count drops to the KDA part (what kda_snapshot_bytes sizes on)");
+        const auto longer = make_test_snap(ex, std::vector<int>(toks.size() * 2, 3));
+        const uint64_t d = S::restore_snapshot_ram_bytes(longer) - S::restore_snapshot_ram_bytes(sp);
+        EXPECT(d == toks.size() * sizeof(int) +
+                        (uint64_t) ex.n_mla_layers * toks.size() * (ex.mla_lat_row_bytes + ex.mla_kpe_row_bytes),
+               "double tokens: the MLA rows and the index grow, the KDA state does not");
+    }
+    std::printf("PASS test_prefix_snap_rule_and_ram_bytes\n");
 }
 
 static void test_numa_helpers() {
@@ -830,6 +912,8 @@ int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
     test_restore_dir_cap_eviction();
+    test_default_restore_dir();
+    test_prefix_snap_rule_and_ram_bytes();
     test_split_gguf_fingerprint();
     test_gguf_fingerprint_depth();
     test_dense_to_q8_0();
