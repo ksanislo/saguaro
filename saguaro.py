@@ -626,8 +626,11 @@ ERNIE_PACK_TOOLS = ("tools/ds4/pack_ernie55.py", "tools/strata_tokenizer.py", "t
 ERNIE_QUANTS = Q.ERNIE_QUANTS                          # ernie-xs / ernie-s / ernie-m -> Maya-XS / -S / -M
 ERNIE_ALIAS = "ernie"
 ERNIE_MEMORY_GB = {"ernie-xs": 65.0, "ernie-s": 81.0, "ernie-m": 127.0}   # VRAM + RAM holding each (docs/ERNIE55.md)
-# (the engine's ernie path stops at 128K for now - a 1M context on it is E1's "note for later")
-ERNIE_CONTEXTS = [32768, 65536, 131072]
+# elastic conversation caches since 1.2.6 (E2): at load the K/V costs the same pool whatever --max-context says,
+# a conversation takes expert room as it grows past it (DS4_ELASTIC_CONV, DeepSeek's own rule); the compressed
+# layers run the pack's YaRN, the six MLA layers plain RoPE measured to 128K - sizes past the model's trained
+# reach are extrapolation, said plainly in docs/ERNIE55.md
+ERNIE_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]
 ERNIE_DEFAULT_CONTEXT = 32768
 ERNIE_SAMPLING = {"temperature": 1.0, "top_p": 0.95}   # baidu's generation_config.json (docs/ERNIE55.md)
 ERNIE_KV_GB = 1.1                                      # a 128K context's caches on a 12 GB card (docs/ERNIE55.md)
@@ -2293,7 +2296,8 @@ def choose_family(a, prev: dict) -> str:
              "Baidu's ERNIE-5.5-Flash-Preview (~300B) on DeepSeek's engine (saguaro-ds4): peasantsmith's Maya quants "
              "- Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB) or Maya-M IQ3_S (127 GB of VRAM + RAM), the experts "
              "that do not fit read from RAM and the SSD; NVIDIA from V100 on and AMD, Linux; its own think blocks "
-             "and tool calls, a 128K context, and an opt-in AMD side card reading experts beside the NVIDIA one.")]
+             "and tool calls, up to a 1M context on the elastic caches, and an opt-in AMD side card reading experts "
+             "beside the NVIDIA one.")]
     for i, f in enumerate(FAMILIES):   # (a model this PC's GPUs have no engine for: listed, with the reason)
         why = family_unavailable(f, backend)
         if why:
@@ -7341,15 +7345,19 @@ def ernie_pack_step(a, d: Path, announce: bool = True) -> Path:
 
 
 def ernie_kv_gb(ctx: int) -> float:
-    """ERNIE's K/V caches for a context, in GB: its head is small - one 128K context's caches measured at 1.1 GB
-    beside a 12 GB card (docs/ERNIE55.md), the latent cache and the indexer's keys growing with the context."""
+    """ERNIE's K/V caches for a context written full, in GB: one 128K context measured at 1.1 GB beside a 12 GB
+    card (docs/ERNIE55.md), the latent cache and the indexer's keys growing with the positions used.  The caches
+    are elastic since 1.2.6 - nothing of this stands in VRAM before the conversation writes it - so the figure
+    sizes the worst case a conversation of this length can reach for, room it takes from the experts as it goes."""
     return ERNIE_KV_GB * ctx / 131072
 
 
 def ernie_recommended_context(vram: float, ram: float, need: float, parallel: int = 1) -> int:
-    """The context the setup recommends for ERNIE on this PC: the largest of its three (to 128K for now) whose
-    caches fit in what VRAM + RAM hold beyond the quant's files - else its smallest.  parallel: --parallel's
-    conversations, each a whole context's caches."""
+    """The context the setup recommends for ERNIE on this PC: the largest of those offered whose worst-case
+    caches fit in what VRAM + RAM hold beyond the quant's files - else its smallest.  The caches are elastic
+    (DS4_ELASTIC_CONV): a conversation takes them from the expert room as it writes, so the figure is what a
+    context this long can cost when it is full, not what its start costs.  parallel: --parallel's conversations,
+    each its own (the ERNIE path takes one - the argument keeps the shape of DeepSeek's)."""
     total = vram + ram
     if total <= 0:
         return ERNIE_DEFAULT_CONTEXT
@@ -7428,8 +7436,9 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
 
 def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
     """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from V100 on, AMD, Linux), the quant this
-    PC's VRAM + RAM hold, the context (to 128K for now), the engine (the DeepSeek build), the GGUFs, the pack, the
-    config.  No tuning and no drafter: the engine balances its own split, and the model drafts nothing."""
+    PC's VRAM + RAM hold, the context (up to 1M on the elastic caches, docs/ERNIE55.md), the engine (the DeepSeek
+    build), the GGUFs, the pack, the config.  No tuning and no drafter: the engine balances its own split, and the
+    model drafts nothing."""
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = quant or choose_ernie_quant(a, prev)
@@ -7442,7 +7451,8 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
     ctx = choose_context(a, prev_ctx, ERNIE_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else "") +
-       (" (ERNIE-5.5-Flash-Preview runs up to 128K for now)" if ctx == ERNIE_CONTEXTS[-1] else ""))
+       (" (the elastic caches take the experts' room as a conversation grows; upstream measured to 128K, past "
+        "the model's trained reach the answer is extrapolation - docs/ERNIE55.md)" if ctx > 131072 else ""))
     inst = prev.get("installer") or {}
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())

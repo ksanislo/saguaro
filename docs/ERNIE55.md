@@ -39,8 +39,18 @@ Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the
 `<|ernie:im_end|>` or `<|ERNIE_MASK|>` (the card's two end tokens). One GPU, text only, one request at a time; the
 DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are off for this model.
 
-- **128K on a 12 GB card**: the head is held as Q8_0 (`DS4_ERNIE_HEAD_Q8=0`: BF16) and the indexer's keys in FP16,
-  which leaves the chunked prompt path its buffers beside a 128K context's caches (1.1 GB).
+- **Contexts up to 1M on elastic caches**: the caches cost what a conversation writes, not what `--max-context`
+  says (§4, `DS4_ELASTIC_CONV`): a pool a card (`DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
+  rows as it grows and the conversation takes expert slots past it (`DS4_ELASTIC_TAKE`), giving them back when it
+  ends - a `--max-context 1048576` start holds the same VRAM as a 32K one. Upstream measured everything at 128K
+  (§5, §6); past the model's trained reach (its `ds4.txt`, shown by the Models page) the compressed layers
+  extrapolate on the pack's YaRN and the six plain-RoPE MLA layers extrapolate too - unmeasured quality.
+- **128K on a 12 GB card**: the head is held as Q8_0 (`DS4_ERNIE_HEAD_Q8=0`: BF16), which leaves the chunked
+  prompt path its buffers beside a 128K conversation's caches (~1.1 GB).
+- **The elastic rule is a card test**: `python3 tools/mem_vs_ctx.py saguaro-ernie55.json --contexts 32768,1048576`
+  starts the same model at both ceilings and holds when RSS, pinned RAM and GPU used differ by less than
+  max(2%, 256 MiB) and the engine's "a shared pool of Y MB" line says the same Y at both - context not in use
+  costs nothing, measured, not promised (P124n; the manager's card run).
 - **Conversations kept** (`SAGUARO_DS4_SLOT_KEEP`, on by default;
   [SETTINGS.md](SETTINGS.md#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)): a slot holds the
   MLA layers' latent caches and indexer keys beside V4.1's state, so an agent's short side requests (a title, a
