@@ -286,7 +286,8 @@ the items marked as such.
   GPU): when an expert's move to RAM has not landed yet, a missing spare now waits for that demotion instead of
   demoting another resident at every boundary - the VRAM tier no longer churns a slot a refill at a time. On such a
   layout the answers can differ from before (more experts stay in VRAM), and they are the same from run to run;
-  where every expert is in VRAM nothing changes. *(Answers change with part of GLM in RAM.)*
+  where every expert is in VRAM nothing changes. On our 4x Tesla T4 (Maya-L IQ3_S, part of it in RAM) decode
+  measured the same within noise (16.2 vs 16.1 tok/s, two loads each). *(Answers change with part of GLM in RAM.)*
 - **GLM-5.3-Flash with the DFlash2 drafter (NVIDIA): the other layers keep their CUDA graphs** (#1403). Loading the
   drafter used to switch the graphs off for every layer; now only the layers the drafter captures launch directly.
   The answers are the same with the graphs on or off; `SAGUARO_GLM_KDA_GRAPH=0` switches them off.
