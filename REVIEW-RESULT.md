@@ -1,115 +1,99 @@
-# REVIEW-RESULT - R6 docs/USING.md API audit (diff 61c3043..HEAD)
+# REVIEW-RESULT - R6 docs/USING.md API audit, second pass (diff 61c3043..HEAD, fixes 2c7a4bc..a0a74bd reviewed)
 
-**FIX-FIRST** - the diff's scope, the test and 65 of the 69 doc rows are right, but three sentences in the
-new docs section state things the code does not do (one of them an access-control claim), and this change
-exists precisely to make the docs say what the code does. All three are one-line fixes; nothing in code
-needs to change.
+**MERGE-WITH-NITS** - all three FIX-FIRST sentences and all four nits of the previous pass are fixed exactly as
+asked (each re-confirmed against the code below), the 69-route inventory holds in both directions, and the test is
+green in both CI shapes; what is left is one stale column in the report and one section-heading precision gap,
+neither worth blocking on.
 
-Files reviewed: `docs/USING.md` (+183), `tools/test_api_doc.py` (new, 166), `.github/workflows/tests.yml`
-(+3), `REPORT-r6-api-doc-audit.md` (new). Nothing under `serve/`, `engines/` or `saguaro.py` is touched, so
-every OFF-behaviour path is byte-identical and the generated `serve/qfn_engine.py` rule is not engaged; no
-locks, threads or stdout are touched either (the test is a single-threaded two-file read).
+Scope as before: `docs/USING.md` (+189), `tools/test_api_doc.py` (new), `.github/workflows/tests.yml` (+3), the
+report and fix-report. Nothing under `serve/`, `engines/` or `saguaro.py` changed in any of the 14 commits, so the
+OFF-behaviour paths stay byte-identical, the generated-file rule (`serve/qfn_engine.py` only via
+`engines/qfn/serve/server.py` + `tools/saguaro/extract_qfn_engine.py`) is not engaged, and no lock, thread or
+stdout path is touched (the test is a single-threaded two-file read). No secrets, no out-of-repo paths, no
+forbidden commit trailers in any of the 14 messages.
 
-## Findings
+## Findings by severity
 
-### Medium - docs text that the code contradicts (fix before merge)
+### Minor
 
-1. **`POST /api/tokens` is marked *own page* but has no own-page gate.** docs/USING.md:148 carries the
-   `**own page**` marker, whose meaning the same section defines at docs/USING.md:27-29 ("answered only for
-   Saguaro's own page and only with an `application/json` body (else 415)"). The handler -
-   serve/server.py:9130-9131 - has no `_own_page` call (compare `/api/thinking-budget` at 9058,
-   `/api/savings/reset` at 9083): any client holding the API key gets 200 from any Origin with any content
-   type, and a non-JSON body is the generic 400 from the parse at 9127, not a 415. The doc asserts a
-   protection that does not exist - drop the marker (or note the plan's answer: the code is the truth;
-   gating it is a code-side follow-up for the manager, together with REPORT finding 1). REPORT-r6-api-doc-audit.md:152 repeats the same wrong claim.
-2. **"Ollama-shaped model API (on while `model_management` is on; 404 off)" is false for `POST /api/show`.**
-   The header at docs/USING.md:130 covers the row at docs/USING.md:166, but `_mapi_post` answers `/api/show`
-   with no `_mapi_gate` call at all - serve/server.py:8316-8324 - while every sibling row is gated:
-   pull/pull-cancel/delete at 8326/8329/8332, the GET family in `_mapi_get` at 8299, chat/generate at 8482,
-   `/models/load|unload` at 8215, `/models/sse` at 8577. With `model_management` off, `/api/show` still
-   answers 200 for an installed name.
-3. **"Under a supervisor (llama-swap) they answer 409" overstates the dashboard section.** docs/USING.md:161
-   says *these* (the section's rows) answer 409 under a supervisor. The refusal list is only
-   serve/server.py:9020-9023 (`port`, `network`, `update`, `models/settings|switch|delete|leftovers`,
-   `context`, `turbo`, `pull`, `delete`, `savings/live`) and it lives in `do_POST` only, so every GET row of
-   the section reads normally, and these POST rows in the same section are **not** refused:
-   `/api/thinking-budget` (9056), `/api/turbo/options` (9074 - whose own comment at 9327-9328 says "it works
-   under llama-swap"), `/api/savings/reset` (9080), `/api/savings/prices` (9091),
-   `/api/conversations/{id}/priority` (9032). Say "the POSTs that would restart, move or rewrite" 409.
+1. **The report's `docs/USING.md` line column is stale at HEAD.** The route table at
+   REPORT-r6-api-doc-audit.md:43-113 was exact when written (`01cc2670f`: line 60 = `/v1/chat/completions`, 130 =
+   `/`, 222 = `/api/last-good/start` - verified in `git show 01cc2670f:docs/USING.md`), but the fix pass added
+   lines to USING.md above the tables (e.g. `27f3140c7` +4/-1, `cd0d45f62`/`83f55aebd` re-wrap) and never
+   re-synced it: every one of the 69 rows is now +1 (chat table, e.g. REPORT:109 claims USING.md:60, the row is
+   at 61), +2 (page/status + model API, e.g. REPORT:45 claims 168, DELETE `/api/delete` is at 170) or +6
+   (dashboard + loading tables, e.g. REPORT:112 claims 223, `/api/load-again` is at 229; measured per row in
+   scratch/doc_line_drift.txt). The `serve/server.py` column is still exact (server.py untouched). Fix: re-run
+   `python tools/test_api_doc.py --routes` and re-point the doc column, or say the drift aloud in FIX-REPORT -
+   a docs-deliverable bookkeeping miss, nothing user-facing.
+2. **The dashboard section's "(**own page**)" heading overstates `POST /api/conversations/{id}/priority`.**
+   docs/USING.md:181 marks the whole section own page and 183-184 promise "a foreign page gets 403 and any
+   content type but JSON a 415"; the row sits at USING.md:217. Its handler (serve/server.py:9032-9048) has the
+   door checks only (`_authorized` + `_foreign_page` at 8999 - so the 403 half is true, and the comment at
+   9033-9036 says door-only is intentional), but no `_own_page` call, unlike every other POST of the section
+   (9058, 9238, 9252, 9266, 9288, 9312, 9330, 9348, 9360): a non-JSON body there is a 400 from the parse at
+   9039-9043, never the 415 of 9209-9211. Same class as last round's finding 1 but weaker (a section heading,
+   no inline marker). Related precision: the intro's "answered only for Saguaro's own page" (USING.md:49-50) is
+   browser semantics only - curl and SDKs send no Origin and pass both 8979-8988 and 9205-9216 with the key.
+   One sentence (name the priority POST as door-gated, as the code comment already words it) or moving the row
+   out of the section closes it; gating it in code is the manager's call, like the `/api/tokens` sibling.
 
-### Minor - wording and report accuracy
+### Notes (no action wanted)
 
-4. docs/USING.md:30 lists "500 (a stored response that failed)" among the answer codes. The 500 is the
-   non-stream `POST /v1/responses` whose run failed (serve/server.py:9429); GET of a stored response with
-   `status: "failed"` is a 200 of the stored body (serve/server.py:8721-8722). "a response that failed" is
-   the truth; "a stored" misleads.
-5. The `/v1/responses` field list (docs/USING.md:88-96) ends "Any other field is a 400" but omits
-   `include: ["reasoning.encrypted_content"]`, which is accepted with `reasoning.effort=none`
-   (serve/responses.py:140-143); `include` itself only appears parenthetically for logprobs.
-6. docs/USING.md:160 ("the settings ones answer 202 when a reload or restart starts"): `POST /api/port`
-   answers 202 unconditionally (serve/server.py:9261), not only when the move restarts anything. The report
-   disclosed the sibling nuance at 9306 (REPORT finding 5) but not this one.
-7. REPORT-r6-api-doc-audit.md:25 says "five short curl examples" and then names four; `docs/USING.md` has
-   exactly four `curl` blocks (lines 90, 104, 121, 176). Miscount in the report only.
-8. Future-proofing of `tools/test_api_doc.py`: `do_blocks` ends a block at the first non-blank line indented
-   under 8 columns (tools/test_api_doc.py:62), so a triple-quoted string starting at column 0 inside a
-   `do_*` body would silently truncate the scan - and `test_the_extraction_saw_the_api` (131-138) only
-   guards six sentinel routes, so a *new* route behind such a cut would pass undocumented. Today there is
-   no such string (verified below); noted like the same trade-off already made in `test_settings_doc.py`.
+3. The previous round's finding-8 test trade-off stands as recorded (FIX-REPORT.md:16): the indentation-based
+   `do_blocks` scan silently drops routes behind a re-indented or annotated `def do_GET(self) -> None:` style,
+   and the sentinel test (tools/test_api_doc.py:131-138) only guards six routes. Observed today: `do_POST`'s
+   scan swallows every class method defined after it and `do_DELETE`'s swallows LoadingHandler's `do_OPTIONS`
+   (serve/server.py:10227, no path literal) - both harmless, and an independent scan of every `"/..."` literal
+   in the two handler scopes (scratch/scan_path_literals.txt, 112 hits) attributes no route wrongly: the
+   pre-do_* helpers match only paths already matched in the do_* blocks (`_mapi_get`/`_mapi_post`
+   8301-8335, `_static` 10130-10148, `_response_*` via the `/v1/responses/` prefixes).
+4. For the manager (pre-existing, outside this diff): docs/SETTINGS.md:2333 (`trusted_origins`) and :2365
+   (`/api-monitor` page, `/api/requests` route) name surfaces that appear nowhere in serve/ or saguaro.py -
+   the new test only enforces USING.md rows, and R6's SETTINGS.md scope was request-field lists, but the next
+   docs pass should reconcile them. The report's six "said, not changed" code findings still hold verbatim
+   (no `/v1/messages/count_tokens` anywhere; raw substring markers `"requests=all"`/`"force=1"` at
+   serve/server.py:8816/8915; CORS+OPTIONS `/v1/*`-only at 8602; background-replay 409 at 8657-8661; 202/200
+   split at 9306-9307).
 
-## What was verified independently (not taken from the report)
+## What was re-verified independently
 
-- **Route inventory.** An AST walk of both handlers' `do_GET`/`do_POST`/`do_DELETE`
-  (`ast`, nested defs excluded; scratch/check_ast.py) collects exactly the test's 69
-  `(method, path)` pairs == the 69 `| METHOD | /path |` rows of docs/USING.md. The only surface
-  differences are benign and intentional: `path == ""` after `rstrip("/")` (serve/server.py:8840, 10128) is
-  root `/`, which the test's `or "/"` maps correctly (tools/test_api_doc.py:96); the two `endswith` calls
-  not parsed by the test (`/cancel` 9006, `/priority` 9032) are companions of `startswith` checks already
-  mapped through `PREFIX_ROUTES` to the documented rows. No regex-based or variable-container path matching
-  exists in the handler bodies. `OPTIONS` answers no path literal - correctly prose, not a table row.
-- **Field lists.** Spot-checked against the code, all correct: roles incl. `developer`→system and
-  `reasoning_content`/`tool_calls` (serve/frontend.py:619-643), `image_url`/`input_image`/`video_url`
-  (211-212), `response_format` json_object/json_schema (529-536), `stop` vs `stop_sequences`
-  (serve/server.py:1217-1219), `repeat_penalty`/`repeat_last_n` aliases (1247-1252), `logit_bias` (1291),
-  `top_logprobs` 0-20 (1002), `ignore_eos` needing max_tokens (3725-3736), `loop_guard`/top-level `turbo`
-  (1276-1288), `return_progress`→`prompt_progress` with `stream` (7627), body-beats-header priority
-  (9218-9222), `max_completion_tokens`/`max_tokens` (9488), `chat_template_kwargs` (frontend.py:654-658),
-  thinking budget <2K/<8K→Low/High/Max (frontend.py:287), `output_config.effort` (724), Anthropic
-  `tool_choice` none/any/tool (718, 731-734), `?beta=true` ignored (9001), Responses allowed set with the
-  naming 400 (serve/responses.py:106-112), `background` needs `store` (127), metadata 16 pairs (152),
-  `truncation`/`service_tier` only (129, 144), `include` logprobs (131-139), stored only when `store: true`
-  (serve/server.py:9467), `input_items` page after/limit 1-100 default 20 order asc/desc (responses.py:76-96),
-  delete shape (8711), cancel-400-not-background (8742-8743), Ollama options/num_predict/think/format map
-  (serve/model_api.py:127-158), generate prompt/system/images (196-208), keep_alive 0 unloads (8572),
-  pull detach-202 / stream-false-waits / NDJSON default (8362-8375), delete 409 (8349), show verbose plan
-  (8323), load/unload 409/400 and mgmt gate (8215, 8237-8240).
-- **Auth, gates, codes.** 401 `authentication_error` (8641); CORS/OPTIONS `/v1/*` only (8599-8628);
-  foreign-page 403 (8979-8988); own-page 415/403 (9209-9214); 413 over `SAGUARO_MAX_BODY_MIB` before the
-  read (7952-7959, 8096); supervisor 409 (9025); 503+`Retry-After` while reloading/updating (9139-9146);
-  loading-handler behaviour incl. `/health` 503 with progress (10169), switch-window listing (10179) and
-  chat 503 `Retry-After: 5` (10211-10218); space padding (8140-8149); `[DONE]` (9537). Open routes are
-  exactly the page, `/web…`, `/fonts…` and `GET /health` (8784-8847). Port: `saguaro.py` defaults to 8080
-  (saguaro.py:4157), `serve()`'s own CLI default 8095 (serve/server.py:9766) - the report's note is right.
-- **REPORT line refs.** ~40 spot-checked across both columns (e.g. 8751/8749/8840/8762/8916/8925/8939/
-  9009/9020/9032/9056/9080/9091/9130-9139/9006/9015/10189/10198 and doc lines 60-65, 130-148, 159-173,
-  187-211, 222-223); all hit the claimed lines. The six code-side "said not changed" findings check out
-  (no `/v1/messages/count_tokens` anywhere; raw `requests=all`/`force=1` substring checks at 8816/8915;
-  `/settings` returns only `{shared, defaults}` at 8833; 9306 status split; 8657-8661 background 409).
-- **Tests.** `python tools/test_api_doc.py` and `python -m unittest discover -s tools -p "test_api_doc.py"`
-  (the CI shapes, plan-named, CPU-only, touches no engine/GPU) - 4 tests, OK, both. Both check directions
-  are real (the AST set and the doc set must match exactly; the fault-injection story in the report is
-  consistent with the code). `.github/workflows/tests.yml:42-44` adds the own step and the tools discover
-  (line 78) picks the module up.
-- **Housekeeping.** No `Co-Authored-By`/`Claude-Session`/`Assisted-by` in the three commits; no secrets
-  (`$KEY` placeholders only); the test reads two repo-relative files and writes nothing; no out-of-repo
-  paths anywhere in the diff.
+- **Fixes 1-7** (the previous review's findings): the `/api/tokens` row (USING.md:150) lost the marker and the
+  code really has no `_own_page` (serve/server.py:9127-9131); the model-API header (USING.md:154) excepts
+  `/api/show`, which is the *only* ungated member - `_mapi_get` gates at 8299, `_mapi_chat` at 8482, pull /
+  pull-cancel / delete at 8326/8329/8332, `/models/load|unload` at 8215, `/models/sse` at 8577, and only
+  `/api/show` at 8316-8324 skips the gate; the supervisor sentence (USING.md:186-189) names exactly the 13
+  refusals of 9020-9023 and nothing else (thinking-budget, turbo/options, savings/reset|prices and the
+  priority POST indeed keep working, all GETs read normally); the 500/GET-200 wording matches 9429 and
+  8721-8722; the `include` values match serve/responses.py:134-143; `/api/port` 202 matches 9261; exactly four
+  curl blocks (USING.md:90, 104, 122, 177).
+- **Route inventory again from zero:** the test's extraction yields 97 match-sites / 69 unique
+  `(method, path)` pairs with no unmapped prefix; docs/USING.md has exactly the 69 matching rows, both test
+  directions green; the report's 69 code-line refs all hit their literal (the six pointing at the multi-line
+  supervisor list at 9020 are the convention its preamble states, and equal the test's own line numbers).
+- **Docs claims sampled against the code:** auth exceptions exactly `/`, `/web…`, `/fonts…`, `GET /health`
+  (every other table row calls `_authorized` - do_GET 8812-8975, `_models_sse` 8581, `_response_resource`
+  8691, do_POST door 8999, loading handlers 10181-10220); 401 body 8641; 413 pre-read 8094-8111; OPTIONS
+  204/403 8618-8628; responses allowed-field set = USING.md:111-120 (responses.py:106-109); `input_items`
+  after/limit 1-100 default 20/order desc (responses.py:76-97); thinking budget <2K/<8K tiers +
+  `output_config.effort` (frontend.py:287-292, 721-734); `repeat_penalty`/`repeat_last_n` aliases 1247-1252;
+  `top_logprobs` 0-20 1011-1020; `return_progress`→`prompt_progress` 7627; body-beats-header priority 9218-9225;
+  metrics "last 12" 5597; port 8080 (`port = a.port or 8080`, saguaro.py:4157) vs the dev-only 8095 CLI default
+  (serve/server.py:9766); loading page 503 `the model is loading` + `Retry-After: 5` (10115, 10218) and the
+  switch-window `/models` + chat rows (10179, 10211).
+- **CI:** the new tests.yml step sits after the venv is built and the tools `discover -p "test_*.py"` (line 78)
+  picks the module up regardless.
+- **Tests run here (CPU only, the plan's only named module):** `python tools/test_api_doc.py` and
+  `python -m unittest discover -s tools -p "test_api_doc.py"` - 4 tests, OK, both shapes. No other suite was
+  run (nothing under serve/ changed) and nothing GPU was built or run.
 
-## GPU tests
+## GPU tests for the manager
 
-None to hand to the manager: the diff touches no engine or server code, and the plan's named modules
-(`tools/test_api_doc.py`, in both invocation shapes) ran green on CPU here.
+None. The whole diff (audit + fix pass) is docs plus a CPU-only regex test; no engine, server or build file is
+touched, so the card round has nothing to run for this branch.
 
 ## Verdict
 
-FIX-FIRST: fix docs/USING.md findings 1-3 (and the report's two misstatements, 1 and 7), then merge;
-findings 4-6 are wording the manager may fold into the same pass. No code change is required or wanted.
+MERGE-WITH-NITS: mergeable as is - nit 1 (re-point or annotate the report's doc-line column) and nit 2 (one
+sentence on the priority POST's door-only gating) can ride in a docs follow-up or an amend; no code change is
+required.
