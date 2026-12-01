@@ -35,6 +35,7 @@ tree alone.
 
     python3 tools/mem_vs_ctx.py saguaro-inkling-2-mini.json
     python3 tools/mem_vs_ctx.py saguaro-qfn.json --contexts 262144,1048576 --port 8093
+    python3 tools/mem_vs_ctx.py saguaro-ernie55.json --contexts 32768,1048576   # the ERNIE check (E2): 32K against 1M
 
 The run copies live under scratch/mem-vs-ctx/<config>/ (one folder per context: the config copy, the engine log,
 the server's own output).  Needs Linux (/proc/self/status is checked before anything starts: a box without /proc
@@ -81,6 +82,9 @@ MEMINFO_KEYS = ("Mlocked", "Unevictable", "Shmem")  # host-wide: where pinned/un
 #   DS4      "... experts X GB (N of M in VRAM), caches ..." / "N routed experts on the CPU lane (X GB ...)" (ds4_model.cu)
 #   DS4      "their whole contexts X GB -> a shared pool of Y MB" - the elastic KV's pool, made at load and backed as
 #            the conversations write (PLAN-ds4-elastic): the KV pool (MB) figure, which must NOT move with --max-context
+#   ERNIE    the same engine and the same elastic line: from 1.2.6 its six MLA layers' latent rows and indexer keys
+#            (1408 B a layer a position) join the pool as conversation 0's reservations too, so the ERNIE card test
+#            (32768 against 1048576, E2) judges on the very same figures - equal at the load, pool included
 EXPERT_VRAM_RES = (                          # counts: summed over the matches (DS4 prints one line a card)
     re.compile(r"(\d[\d,]*) of \d[\d,]* (?:routed )?experts in VRAM"),
     re.compile(r"every expert in VRAM \((\d[\d,]*) copied"),
