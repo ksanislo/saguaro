@@ -113,10 +113,10 @@ lists all five (the same list `hy4_experts_test` / `hy4_kernels_test` are in); a
 re-ran) is rc=0 too and its `all` holds **no** ling target, because tests are off there by default.
 (Round 1's review: the reason is that, not the GPU condition - put `-DMAYA_BUILD_TESTS=ON` on that
 same CPU-only x86 configure and `make help` lists `ling_gu_clamp_test`, which sits behind
-`MAYA_NATIVE_EXPERTS` (`CMakeLists.txt:1613/1618`), `MAYA_BUILD_TESTS` (`:1718`) and `MAYA_CPU_X86`
-(`:1726`) and never behind a GPU condition, and ctest runs it - a CPU-only test, green. What the GPU
+`MAYA_NATIVE_EXPERTS` (`CMakeLists.txt:1615/1620`), `MAYA_BUILD_TESTS` (`:1720`) and `MAYA_CPU_X86`
+(`:1728`) and never behind a GPU condition, and ctest runs it - a CPU-only test, green. What the GPU
 condition does keep out of a CPU-only `all` are the others - `saguaro-ling`, `ling_kernels_test`,
-`ling_mixed_gu_test` behind the engine's own gate (`:1148`), and `ling_unit_test` plus the fix
+`ling_mixed_gu_test` behind the engine's own gate (`:1150`), and `ling_unit_test` plus the fix
 round's `ling_mv_heads_test` behind the whole `if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)` they sit in
 (`:377`; that one needs no card to *run*, only a GPU-configured build to exist in, which is how it
 was run here). So a CPU-only PC builds one ling-named test with tests on and
@@ -298,8 +298,8 @@ Models page listing Ling on AMD. Four commits, in order:
 
 **Nit 1** (the wrong reason) is fixed in the step-2 paragraph above. Checked rather than argued:
 `cmake -S . -B scratch/l0-cfg-default -DMAYA_BUILD_TESTS=ON` rc=0, `cmake --build ... --target help`
-lists `ling_gu_clamp_test` (CMakeLists.txt:1741, under `MAYA_NATIVE_EXPERTS` `:1613/1618`,
-`MAYA_BUILD_TESTS` `:1718`, `MAYA_CPU_X86` `:1726` - no GPU condition), and `ctest -N` lists it; the
+lists `ling_gu_clamp_test` (CMakeLists.txt:1743, under `MAYA_NATIVE_EXPERTS` `:1615/1620`,
+`MAYA_BUILD_TESTS` `:1720`, `MAYA_CPU_X86` `:1728` - no GPU condition), and `ctest -N` lists it; the
 directory was configured back with tests off, as it was found. It is CPU-only and green here either
 way: `480 cases (0 types not run), 0 results differ from ggml-cpu's dot - OK`. **Nit 2** (no
 test exercises `mv_heads`) is what finding 1's two tests are.
