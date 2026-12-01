@@ -47,7 +47,8 @@ MiniMax conversations in the background, and adds a terminal Monitor and per-key
 **macOS (Apple Silicon, Qwen3.8-Flash-Next)**
 - **Conversations keep on Metal:** the per-turn save, parking, the exit save and the restore work, and macOS
   memory is read for real, so the pressure rules finally apply on the Mac (1.2.4 crashed after every reply).
-- The Metal window's K/V grows with the conversation; `--batch` / `--parallel` gets one warning, not a crash loop.
+- The Metal window's K/V grows with the conversation; the context menu stops at the trained 262144 - the Metal
+  engine has no YaRN to reach past it with; `--batch` / `--parallel` gets one warning, not a crash loop.
 
 **Web page and Monitor**
 - **The server answers only the networks you allow:** the new `allow` setting (config key, `--allow`,
