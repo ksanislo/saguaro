@@ -1,5 +1,5 @@
 // tests/ling_mixed_gu_test.cu - maya-ling's routed experts whose gate and up are of different types (Maya-M / Maya-L
-// give a few layers a larger up), on the src/hy4/ds4/ds4_iq.cu built as maya-ling builds it (MAYA_LING_SWIGLU: the
+// give a few layers a larger up), on the shared src/ds4/ds4_iq.cu built as maya-ling builds it (MAYA_LING_SWIGLU: the
 // post-SiLU clamp, a negative limit), random blocks, no model:
 //   * the token path (iq::gate_up, a plan of experts) and the window path (groups of entries): h against a double
 //     reference on ggml's own dequantized rows and the int8 inputs, the clamp off, Ling's post-SiLU clamp, DeepSeek's;
@@ -8,7 +8,7 @@
 //     gate's F32 sums kept in graw between the two passes;
 //   * a layer of one type keeps the one-pass kernels: tu = the gate's type gives the bits of tu = 0.
 // ling_mixed_gu_test
-#include "../src/hy4/ds4/ds4_iq.cuh"
+#include "../src/ds4/ds4_iq.cuh"
 
 #include "ggml.h"
 
