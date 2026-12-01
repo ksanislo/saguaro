@@ -1100,7 +1100,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # kernel is CUDA's only) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
   option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
-  # All five saguaro-ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0:
+  # All seven ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0 - the
+  # engine, U84b's four tests, and the two mv_heads tests the review round added (ling_mv_heads_test, which holds the
+  # head offsets to their units with no card, and ling_mv_heads_parity_test, which compares the calls on one):
   # the CUDA sm_75 build gets through 14 of 15 objects and links (REPORT-l0-ling-build.md, which also carries the two
   # port items - the two ds4 copies above with src/ling/ds4_iq.cuh and src/ling/ds4_gguf_cpu.hpp routing each engine's
   # own files to them, and upstream v1.1.84's MAYA_LING_SWIGLU clamp hooks in src/hy4/ds4/ds4_iq_cpu.cpp, added as

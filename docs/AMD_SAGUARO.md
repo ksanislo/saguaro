@@ -12,7 +12,7 @@ The state of this version (keep this table, the setup's `NO_ENGINE` list in `sag
 | MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | compiles for HIP (gfx1201 checked); not yet run on an AMD GPU |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | not run on an AMD GPU yet: the setup does not offer it on AMD |
 | Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card |
-| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds for NVIDIA (its five CMake targets are in the default CUDA build, `REPORT-l0-ling-build.md`), but its HIP compile has never been run: the setup does not offer it on AMD - [below](#ling-32-air) says what it runs on once that check (`tools/hip_syntax_check.py` for `src/ling`) lands |
+| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds for NVIDIA (its seven CMake targets are in the default CUDA build, `REPORT-l0-ling-build.md`), but its HIP compile has never been run: the setup does not offer it on AMD - [below](#ling-32-air) says what it runs on once that check (`tools/hip_syntax_check.py` for `src/ling`) lands |
 
 `./saguaro.sh --check` on an AMD PC lists the same. Report how a model runs on your card in an
 [issue](https://github.com/ksanislo/saguaro/issues).

@@ -197,7 +197,7 @@ What it needs, the install on four cards, the clock lock for Tesla T4s and the m
 ## Ling-3.2-air
 
 > **Installable on NVIDIA (Linux and Windows).** The setup, the Models page and the server read a `saguaro-ling`
-> config and `saguaro-ling` builds with it: its five CMake targets are in the default CUDA build since L0
+> config and `saguaro-ling` builds with it: its seven CMake targets are in the default CUDA build since L0
 > (`REPORT-l0-ling-build.md` says how, and what it checked). On AMD its engine's HIP compile has never been run, so
 > `--setup --backend hip --model ling-3.2-air-maya-s` stops in step 1 and nothing is built or downloaded - the check
 > owed there is `tools/hip_syntax_check.py` for `src/ling` (gfx1100 / gfx1201). The section below is what it runs.

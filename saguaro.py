@@ -809,8 +809,8 @@ NO_ENGINE = {
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
-# Why Ling-3.2-air is still not settable on an AMD PC (L0, after the port): its engine builds - the five
-# saguaro-ling targets are in the default CUDA build and link (CMakeLists.txt, REPORT-l0-ling-build.md), so on NVIDIA
+# Why Ling-3.2-air is still not settable on an AMD PC (L0, after the port): its engine builds - the seven
+# ling targets are in the default CUDA build and link (CMakeLists.txt, REPORT-l0-ling-build.md), so on NVIDIA
 # the setup runs it - but the HIP path of src/ling has never been compiled anywhere, and that is what this line waits
 # on: tools/hip_syntax_check.py for src/ling (gfx1100 / gfx1201) with ROCm's clang. Drop it when that comes back clean.
 LING_HIP_PENDING = (f"{LING_SHOWN}'s engine ({LING_EXE.name}) has not been built for AMD yet - its HIP compile has "
