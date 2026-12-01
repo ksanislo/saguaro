@@ -233,8 +233,10 @@ What still needs a person:
   page the server serves - the chat, and the Models, Monitor and Settings views (`#models`, `#monitor`,
   `#settings`) - in headless chromium and fails on any uncaught error, console error or failed request, or when a
   page draws its shell without its own view (or without even the loading screen: 1.2.2 shipped a page that died
-  on load while every API smoke passed - none of them opened the page; W2 widened the one page load to every
-  page, since the views break on their own).
+   on load while every API smoke passed - none of them opened the page; W2 widened the one page load to every
+   page, since the views break on their own). A loaded model is the precondition: while the model is still loading
+   every page answers with the loading screen, which passes on its own, so a machine whose model never loads shows
+   four PASS lines without exercising a view - run the line once the page says the model is up.
   Where a machine uses llama-swap, the page of the install it runs as well - that server's own port, with
   llama-swap holding it loaded (the page only answers while the Saguaro runs); `--key-file <the install's key file>`
   proves the install's key against `/v1/models` too (the page renders without it - the app asks inside). A PC with
