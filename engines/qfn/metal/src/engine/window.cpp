@@ -126,6 +126,7 @@ struct ConvState {
     std::vector<float> last_norm_;   // the window's normalized PLE rows (T x hc_dim), for commit
     strata::core::SessionState* ss = nullptr;   // the session it answers for: its ple_prev is the PLE n-gram window
     int idx = 0;                     // its place in Window::conv_
+    int max_rows_ = 0;               // the pooled_ sets' row count (new_conv's MB): the bound a copy may write
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
@@ -711,6 +712,7 @@ std::unique_ptr<ConvState> Window::new_conv(int64_t cells) {
     auto c = std::make_unique<ConvState>();
     c->idx = (int) conv_.size();
     const int MAXC = (int) std::max<int64_t>(4096, (cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
+    c->max_rows_ = MB;   // (copy_running bounds its pooled-row write by the TARGET set's own count, review F4)
     c->pleHist_ = cx_->alloc(4 * 9 * 10240);
     for (int l = 0; l < 48; ++l) {
         if (l % 4 != 3) {
@@ -785,8 +787,8 @@ void Window::copy_running(ConvState& f, ConvState& t, int64_t tokens) {
         std::memcpy(t.dead_[j].ptr, f.dead_[j].ptr, dsz);
         if (tokens > 0) {   // (as conversation_checkpoint_copy: the dead row into the pooled row the next token fills)
             const size_t row = (size_t) (tokens / strata::kernels::qsa_real_shapes().idx_block);
-            if (row < (size_t) (max_cells_ / 4 + 2))
-                std::memcpy(t.pooled_[j].as<float>() + row * 128, f.dead_[j].ptr, dsz);
+            if (row < (size_t) t.max_rows_)   // (review F4: the TARGET set's rows - equal to max_cells_/4 + 2 only
+                std::memcpy(t.pooled_[j].as<float>() + row * 128, f.dead_[j].ptr, dsz);   // while slots are carved alike)
         }
     }
     t.pend_fold_ = 0;   // the copied state is complete: nothing of the target's own may survive into it
