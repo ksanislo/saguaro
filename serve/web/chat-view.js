@@ -555,7 +555,11 @@ export function ChatPage() {
     };
   }, []);
   const onScroll = () => {
-    const s = scroller.current, gap = s.scrollHeight - s.scrollTop - s.clientHeight;
+    // (a scroll queued while the chat was on screen can be delivered after the view switched away and the unmount
+    // nulled the ref - the W2 gate caught this throwing on a #monitor boot; the same guard as chats.js:356)
+    const s = scroller.current;
+    if (!s) return;
+    const gap = s.scrollHeight - s.scrollTop - s.clientHeight;
     if (s.scrollTop < chatView.lastTop - 2 && gap >= 8) chatView.follow = false;             // moved up: keys, scrollbar
     else if (s.scrollTop > chatView.lastTop && gap < 8 && !chatView.held) chatView.follow = true;   // back down at the end
     chatView.lastTop = s.scrollTop;
