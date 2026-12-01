@@ -23,6 +23,8 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/rope_table_rows.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -458,7 +460,30 @@ private:
     // the vision path: the embedding row of an absolute position (an image row, or null), the M-RoPE table rows a
     // window reads copied into mrope_ (qsa_prep's buffer 20, function constant 24)
     const float* img_row(int64_t pos) const { return g_embd_rows ? g_embd_rows[pos] : nullptr; }
-    mtl::Buffer mrope_;
+    mtl::Buffer mrope_;   // lazily backed (MP5): its rows are copied by mrope_sync as the cells arrive, so with no
+                          //  picture in sight the 12 B x (max_cells + 16) table costs no memory at load
+    // the rotation table cs_ ([pos][32] float2 cos/sin, the layout qsa.metal reads): MP5 fills it from the
+    // process's resolved rope scaling (rope_scaling.hpp) through the one row math the CUDA builder and the CPU
+    // parity test share (rope_table_rows.hpp) - plain for none (bit for bit the table every Mac ran before),
+    // the YaRN angles and mscale for yarn, exactly what build_rope_table_range (rope.cu:78-103) writes.  Like the
+    // K/V it is lazily BACKED and filled as a conversation reaches: cs_fill computes the rows in kCsRowStep
+    // steps before the first window that reads past them, so a 1M ceiling costs the same backed memory at load
+    // as a 262K one (the g13 card check).  The Mac has no per-conversation level switch (no K re-rotation: the
+    // yarn_step entry points are missing() stubs), so there is one level for the whole process and the resolved
+    // config is read once, at init, after generate.cpp set it (rope_scaling.hpp's one-writer rule holds).
+    static constexpr int64_t kCsRowStep = 32768;   // the backed start, and the step a conversation grows it by
+    int64_t cs_filled_ = 0;
+    strata::kernels::RopeTableRows cs_par_;
+    void cs_fill(int64_t upto) {
+        const int64_t cap = max_cells_ + 16;   // the +16 rows the buffer always had
+        if (upto > cap) upto = cap;
+        if (upto <= cs_filled_) return;
+        const int64_t b = std::min(cap, (upto + kCsRowStep - 1) / kCsRowStep * kCsRowStep);
+        float* t = cs_.as<float>();
+        for (int64_t p = cs_filled_; p < b; ++p)
+            for (int i = 0; i < 32; ++i) cs_par_.pair(p, i, t[(p * 32 + i) * 2], t[(p * 32 + i) * 2 + 1]);
+        cs_filled_ = b;
+    }
     // the PLE conv kernel as F16 (ple_conv_add reads half): the file's own F16 tensor, or an F32 one (Unsloth's)
     // narrowed with round-to-nearest-even as the host loader does
     mtl::Buffer plekw_;
@@ -470,6 +495,11 @@ private:
     }
     bool mrope_on() const { return g_mrope_host != nullptr; }
     void mrope_sync(int64_t c0, int64_t n) {
+        // every entry point calls this before launching a window over cells [c0, c0 + n): it is where the
+        // position-indexed tables catch up.  cs_fill first: the rotation rows the window reads (the M-RoPE values
+        // a picture window rotates at sit within its own cell range - interleaved MRoPE keeps t, h, w below the
+        // cell count - so this range covers them too); then the vision table's rows, when there is a vision path.
+        cs_fill(std::max<int64_t>(0, c0 + n));
         if (!mrope_on()) return;
         const int64_t a = std::max<int64_t>(0, c0 & ~(int64_t) 3), b = std::min<int64_t>(max_cells_, c0 + n);
         if (b > a) std::memcpy(mrope_.as<int32_t>() + a * 3, g_mrope_host + a * 3, (size_t) (b - a) * 12);
@@ -584,14 +614,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * 12288); kcur_ = A(4 * MAXT * 512); vcur_ = A(4 * MAXT * 512);
     iqr_ = A(4 * MAXT * 512); ikr_ = A(4 * MAXT * 128); qcur_ = A(4 * MAXT * 24 * 256); qidx_ = A(4 * MAXT * 4 * 128);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * 2051); part_ = A(4 * (size_t) MAXT * 65 * 24 * 258);
-    cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
+    cs_ = cx_->alloc_lazy(8 * (size_t) (MAXC + 16) * 32);   // backed row-step by row-step (cs_fill), as the K/V is
+    lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * 10240);
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
     qkvL_ = A(4 * (size_t) 36 * MAXT * 10240); alL_ = A(4 * (size_t) 36 * MAXT * 48); beL_ = A(4 * (size_t) 36 * MAXT * 48);
     zL_ = A(4 * (size_t) 36 * MAXT * 6144); ydump_ = A(4 * MAXT * 6144);
     keyn_ = A(4 * MAXT * 10240); qn_ = A(4 * MAXT * 10240); gated_ = A(4 * MAXT * 10240); normW_ = A(4 * MAXT * 10240);
-    mrope_ = A(12 * (size_t) (MAXC + 16));
+    mrope_ = cx_->alloc_lazy(12 * (size_t) (MAXC + 16));   // written by mrope_sync as the cells arrive (MP5)
     auto act = [&](int n) { Act a; a.n = n; a.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return a; };
     XA_ = act(N); XF_ = act(N); XY_ = act(6144); XQ_ = act(6144); XH_ = act(NFF); XE_ = act(N);
     {   // Gyro (native_experts.txt v5 + hadamard.txt): the rotation's signs and the rotated gate/up input
@@ -616,14 +647,29 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                          had_block_);
         }
     }
-    // RoPE: cos/sin [pos][32] for the first 64 dims, NEOX pairs (i, i + 32), in double as build_rope_table
+    // RoPE: cos/sin [pos][32] for the first 64 dims, NEOX pairs (i, i + 32), in double as build_rope_table -
+    // MP5: under the process's resolved rope scaling.  generate.cpp resolved it before any session was made
+    // (rope_scaling.hpp), so the window and the CUDA engine's table answer to the same config; the row math is
+    // the shared one (rope_table_rows.hpp).  `none` keeps the model file's own base and is the table every Mac
+    // ran before, bit for bit; yarn/linear rotate every position at the config's level - the Mac has no
+    // per-conversation elastic switch (no K re-rotation), so SAGUARO_YARN_ELASTIC stays off there and a Mac
+    // configured past the trained context is scaled from its first token.  The table fills as it is reached.
     const double base = f_.meta_num.count("qwen4exp.rope.freq_base") ? f_.meta_num["qwen4exp.rope.freq_base"] : 1e7;
-    for (int p = 0; p < MAXC + 16; ++p)
-        for (int i = 0; i < 32; ++i) {
-            const double th = (double) p * std::pow(base, -2.0 * i / 64.0);
-            cs_.as<float>()[(p * 32 + i) * 2] = (float) std::cos(th);
-            cs_.as<float>()[(p * 32 + i) * 2 + 1] = (float) std::sin(th);
-        }
+    {
+        const strata::kernels::RopeScaling& sc = strata::kernels::rope_scaling();
+        cs_par_ = strata::kernels::RopeTableRows::resolve(sc, 64);
+        if (sc.type == strata::kernels::RopeScalingType::None)
+            cs_par_.freq_base = base;   // the file's own base, exactly the table this window built before MP5
+        if (sc.type != strata::kernels::RopeScalingType::None)
+            std::fprintf(stderr, "strata metal: the rotation table follows the config's rope scaling: %s, "
+                                 "factor %.6g (freq_scale %.6g, mscale %.6g, base %.6g) - every position of "
+                                 "every conversation rotates there (a Mac has no per-conversation YaRN switch: "
+                                 "SAGUARO_YARN_ELASTIC stays off)\n",
+                         sc.type == strata::kernels::RopeScalingType::YaRN ? "yarn" : "linear", sc.factor,
+                         cs_par_.freq_scale, cs_par_.mscale, cs_par_.freq_base);
+        cs_filled_ = 0;
+        cs_fill(1);   // the backed start: kCsRowStep rows, the same figure at every --max-context
+    }
     for (int t = 0; t < MAXT; ++t)
         for (int c = 0; c < 2051; ++c) qids_.as<int>()[t * 2051 + c] = c;
     conv_.push_back(new_conv(max_cells));   // slot 0: the main leg's state (the prompt path and every solo run)

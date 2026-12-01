@@ -4313,6 +4313,16 @@ int main(int argc, char** argv) {
         }
         strata::kernels::rope_scaling_set(rope_cfg);
         if (const char* ye = std::getenv("SAGUARO_YARN_ELASTIC"); ye != nullptr && ye[0] == '1') {
+#if defined(SAGUARO_GPU_METAL)
+            // The Metal window rotates ONE table for the whole process (MP5): there is no per-conversation level
+            // to switch and no K re-rotation to run (yarn_step's entry points are missing() stubs there - they
+            // stop the engine), so there is nothing elastic here whatever the knobs say.  The scaling resolved
+            // above stays in force and the window's table is built with it: a past-262K Mac config is YaRN from
+            // its first token (the setup never writes this variable; a hand-written one gets this line).
+            std::fprintf(stderr, "saguaro generate: SAGUARO_YARN_ELASTIC: the Metal window rotates one table for the "
+                                 "whole process - no per-conversation switch and no K re-rotation on a Mac; the "
+                                 "configured scaling stays in force\n");
+#else
             if (rope_cfg.type != RST::YaRN || !o.native_rope || !o.native_qsa_indexer ||
                 (o.kv != "int8" && o.kv != "k8v4" && o.kv != "f16") ||
                 (std::getenv("SAGUARO_KV_INT8_ROT") != nullptr && std::getenv("SAGUARO_KV_INT8_ROT")[0] == '1')) {
@@ -4336,6 +4346,7 @@ int main(int argc, char** argv) {
                                      "of it reaches past %lld tokens, then YaRN factor %.6g\n", (long long) yarn_thr,
                              rope_cfg.factor);
             }
+#endif
         }
         if (rope_cfg.type != RST::None) {
             const char* tn = rope_cfg.type == RST::YaRN ? "yarn" : "linear";
