@@ -13835,8 +13835,11 @@ int main(int argc, char** argv) {
             // (dspark= / lookup=: the drafters this start runs - the Monitor's Speculation; drafting= the choice)
             const bool sp = (drafter || g_lookup) && (g_fast || g_off_dynamic) && g_block;   // (B4)
             const char* wd = getenv("SAGUARO_IK2_WATCHDOG_S");
+            // (no starts= / think=: upstream's GEN starts= opening did not come with this intake - this engine reads no
+            //  starts= and this server reads no think= - so the line ends as ours always did, which is what
+            //  serve/test_new_engines_ui.py pins)
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s starts=1 think=1\n",
+                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s\n",
                         g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"), g_kv_run,
                         g_two.on ? 1 + g_n_peer : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
