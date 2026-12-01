@@ -112,7 +112,8 @@ curl -s localhost:8080/v1/messages -H "x-api-key: $KEY" \
 `function_call`, `function_call_output`), `instructions`, `tools` (function tools, `strict` accepted) with
 `tool_choice` (`auto`, `none`, `required`, or naming a function) and `parallel_tool_calls`, `reasoning.effort`
 (no `summary`: reasoning comes back as `reasoning_text`), `max_output_tokens`, `temperature`, `top_p`,
-`top_logprobs` 0-20 (or `include: ["message.output_text.logprobs"]`), `stream`, `store`,
+`top_logprobs` 0-20 (`include` is the other way to ask for those: `["message.output_text.logprobs"]`;
+`["reasoning.encrypted_content"]` is accepted only with `reasoning.effort` `"none"`), `stream`, `store`,
 `previous_response_id`, `background` (with `store: true`; then cancel and replay are above), `metadata` (16
 string pairs), `prompt_cache_key`, `client_metadata`, `text` (JSON-schema-validated output), `truncation` (only
 `disabled`), `service_tier` (only `auto` - OpenAI's billing tier, nothing like `priority`), `priority` and
