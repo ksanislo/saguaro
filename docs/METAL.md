@@ -170,3 +170,6 @@ P5), YaRN-re-rotated conversations, MTP drafting beside the slots (the draft lay
 decoding slots (a prompt reads into the main conversation and is copied into its slot between the chunks - P4
 moves the read itself).  A refused conversation still answers IN FULL: it waits for the decoding slots to end
 their turns, and its reply goes on in the solo session (the refusal rides to the server as `BADM <slot> 0 solo`).
+The wait is patient by design - under continuous load a new request can be admitted the moment a slot frees, so
+the drain re-arms and the refusal repeats, one token per cycle, until the chats quiet; a picture request that sits
+a while beside two busy chats is that, not a hang (it returns what streamed if cancelled).
