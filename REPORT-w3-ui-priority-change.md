@@ -96,10 +96,10 @@ keeps no stopped read - it lands when that turn ends, which is what both control
 `serve/test_dashboard.py`: `test_the_chat_header_control_shows_the_row_and_says_why_a_set_was_capped` - over a fake
 `/metrics`: nothing rendered where the chat has no conversation; the badge, the "set here" dot and the aria state
 of an override; the pause-point note in all four tips and *only* while `S.busy` holds the chat; "–" plus the
-left-the-cache wording when its row is gone; `chatPrio`'s four pure cases; and the POST - `api/conversations/12/priority`
-with `{"priority":"high"}`, a `capped` answer writing the ALLOWED level into the row and raising the ceiling toast,
-a plain answer raising nothing, and a 404 raising "no longer in the server's memory" while still handing the error
-to its caller.
+left-the-cache wording when its row is gone; `chatPrio`'s four pure cases; and the POST -
+`api/conversations/12/priority` with `{"priority":"high"}`, a `capped` answer writing the ALLOWED level into the row
+and raising the ceiling toast, a plain answer raising nothing, and a 404 raising "no longer in the server's memory"
+while still handing the error to its caller.
 
 ## 5. What was run, and with what result
 
@@ -109,7 +109,7 @@ CPU-only, one module at a time, stdin from `/dev/null`, `/opt/llm/saguaro/.venv/
 |---|---|
 | `serve.test_fair` | 14 OK (before and after the `FairLock` change) |
 | `serve.test_priority` | 95 OK after step 1; **99 OK** after step 3 (the 4 new tests) |
-| `serve.test_priority.ConversationPriority` + `…PriorityApi` | 11 OK; `…PriorityApi` alone 5 OK, twice, for the order the new tests introduce |
+| `serve.test_priority.ConversationPriority` + `…PriorityApi` | 11 OK; `…PriorityApi` alone 5 OK, run twice for the new order |
 | `serve.test_dashboard` | **102 OK** (the new header test plus the two Monitor control/table tests, 3 OK, first) |
 | `serve.test_server` | 214 OK |
 | `serve.test_conversations` | 14 OK |
