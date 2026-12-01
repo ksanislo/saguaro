@@ -2,16 +2,17 @@
 
 ## What runs on AMD
 
-The state of this version (keep this table, the setup's `NO_ENGINE` list in `saguaro.py` and the README in step):
+The state of this version (keep this table, the setup's `NO_ENGINE` list in `saguaro.py` and the README in step). The
+measured figures of every machine, this one among them, are on one screen: [SPEEDS.md](SPEEDS.md).
 
 | Model | Engine (CMake target) | On AMD (HIP) |
 | --- | --- | --- |
 | GLM-5.3-Flash | `saguaro-glm` (`maya`) | builds and runs; its GPU self-tests pass on an RX 9070 XT (gfx1201, ROCm 7.1). The quant that fits a 16 GB card + 96 GB of RAM is Maya-XS (73 GB); the setup recommends the largest one that fits VRAM + RAM |
-| Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL / Q8_0; Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own) | `saguaro-qfn` (`engines/qfn`) | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1) with 96 GB of RAM (27-41 tok/s answers, 520-1,080 tok/s 8K-16K prompt reads); the setup offers it (`--model qwen3.8-flash-next`, `--model cyber-frost` for the fine-tune) for one RDNA GPU (the layout it was measured on: 16 GB or more with ~96 GB of RAM; smaller cards and less RAM run it too, slowly - only a PC that cannot hold the model at all is refused): the experts the card does not hold in a pinned RAM tier and the rest read from the SSD - [below](#qwen38-flash-next-on-the-saguaro-qfn-engine) |
+| Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL / Q8_0, IST-DASLab's GSQ-RCO IQ3_S and Coder IQ1_M; Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own) | `saguaro-qfn` (`engines/qfn`) | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1) with 96 GB of RAM (27-41 tok/s answers, 520-1,080 tok/s 8K-16K prompt reads); the setup offers it (`--model qwen3.8-flash-next`, `--model qwen3.8-flash-next-iq3_s` / `-coder-iq1_m` for the smaller GSQ-RCO quants, `--model cyber-frost` for the fine-tune) for one RDNA GPU (the layout it was measured on: 16 GB or more with ~96 GB of RAM; smaller cards and less RAM run it too, slowly - only a PC that cannot hold the model at all is refused): the experts the card does not hold in a pinned RAM tier and the rest read from the SSD - [below](#qwen38-flash-next-on-the-saguaro-qfn-engine) |
 | DeepSeek-V4.1-Flash-1017 | `saguaro-ds4` (`maya-ds4`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with GGUF quants: ISTA-DASLab's GSQ-RCO IQ2_XS (252 GB of files) on 16 GB + 91 GB of RAM reads prompts at 160-1100 tok/s (2K-32K) and writes 14-31 tok/s (1.2.5-dev, 11-30), pictures too ([below](#deepseek-v41-flash-on-amd)); the EXL3 quants have not run on AMD |
 | MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with Saguaro's GGUF quants: Maya-S on 16 GB + 91 GB of RAM reads prompts at 69-118 tok/s (2K-8K) and writes ~5.5 tok/s (1.2.5-dev, 11-30), a third of its experts read from the SSD ([below](#minimax-m31-flash-on-amd)); the EXL3 quant has not run on AMD |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | builds and runs on an RX 9070 XT (gfx1201): Maya-S IQ2_S loaded and answered a 20K and a 78K-token prompt, 17.3 tok/s writing, 445 reading; the setup offers it (`--model hy4-flash-maya-s`, the engine's own card split at a 32K context), the vision tower's FP16 fallback picked per card (BF16 GEMMs need matrix BF16: gfx906 and RDNA 1 / 2 run them in FP16); it stays offered as a choice, not the recommendation (`HY4_AMD_RECOMMENDED` in `saguaro.py`) |
-| Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card |
+| Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card where no Qwen3.8-Flash-Next quant runs there (a 16 GB card with 96 GB of RAM gets Qwen3.8-Flash-Next in UD-Q4_K_XL); its files question offers unsloth's GGUF and Strata's SQ-20 / SQ-15 / SQ-10 packs |
 
 `./saguaro.sh --check` on an AMD PC lists the same. Report how a model runs on your card in an
 [issue](https://github.com/ksanislo/saguaro/issues).
@@ -239,6 +240,10 @@ by the GPU). Checked on an RX 9070 XT (16 GB, gfx1201, ROCm 7.1, PCIe 5) with a 
 | unsloth's UD-Q4_K_XL (offload path, the dynamic GPU cache) | 71.2 / 65.2 / 60.5 tok/s | 1,668 tok/s |
 | our one-T4 quant (every expert in VRAM; lower quality: KL 0.012 vs UD-Q4_K_XL) | 83.3 / 73.3 / 66.7 tok/s | 1,148 tok/s |
 
+The setup's files question here offers unsloth's UD-Q4_K_XL (the one measured above) and Strata's packs of the same
+model: SQ-20 (the original weights, a 24 GB card), SQ-15 (a 16 GB card) and SQ-10 (a 12 GB card) -
+`--ik2-quant strata-sq-15`, or `--model inkling-2-mini-sq-15`.
+
 Chat, thinking, tools, stops, pictures, the Monitor and kept conversations pass on both. Not checked on AMD yet:
 drafting, two AMD GPUs, a Strix / Gorgon Halo APU. [INKLING2.md](INKLING2.md) has the engine's AMD paths.
 
@@ -247,6 +252,9 @@ drafting, two AMD GPUs, a Strix / Gorgon Halo APU. [INKLING2.md](INKLING2.md) ha
 Measured on one RX 9070 XT (gfx1201) with 96 GB of RAM (figures below). This is Qwen3.8-Flash-Next as Qwen released it,
 in unsloth's GGUFs, on its own engine (`saguaro-qfn`, `engines/qfn`, from Strata); Blackfrost-AI's CYBER-FROST
 fine-tune is a quant of the same engine (`--model cyber-frost`, [SETTINGS.md](SETTINGS.md#cyber-frost-38-ps-the-cyber-frost-quant)).
+The quant question on this card lists all five of them - UD-Q4_K_XL (the default), Q8_0, IST-DASLab's GSQ-RCO IQ3_S and
+Coder IQ1_M and CYBER-FROST - and marks the largest that runs here recommended; the numbers below are UD-Q4_K_XL and
+Q8_0.
 The setup offers it for one AMD RDNA 3 / 4 GPU of 16 GB or more and about 96 GB of RAM (Linux; an APU not yet), and
 refuses with the reason below that. The same model sets up on NVIDIA too - one card of 16 GB or more, or up to four
 equal ones taking the 48 layers in turn - on Linux only: [SETUP.md](SETUP.md#what-the-first-run-does). Its settings are
