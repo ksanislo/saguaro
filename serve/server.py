@@ -2790,6 +2790,17 @@ def clean_stale_picture_dirs(older_than: float = 86400.0, temp: str | None = Non
     return n
 
 
+def network_path(path: str) -> bool:
+    r"""A path to another computer: \\host\share or //host/share (either slash), \\?\UNC\host\..., \\.\UNC\host\...
+    or the NT form \??\UNC\host\...  Windows connects to that host at the first look at the path (os.path.isfile is
+    enough) and signs in with the user's NTLM credentials.  \\?\ and \??\ name local files too; no client needs them.
+    (R7: the QFN engine's loader - serve/qfn_engine.py, from engines/qfn - has had this helper and refused these
+    since its own review; the shared server's Vision.load reads the same paths a request names, so it refuses them
+    the same way.)"""
+    p = path.replace("/", "\\")
+    return p.startswith("\\\\") or p.startswith("\\??\\")
+
+
 class Vision:
     """The resident image encoder: `vision-glm` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
@@ -2905,11 +2916,31 @@ class Vision:
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
             req = urllib.request.Request(source, headers={"User-Agent": "maya"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read()
+            limit = body_limit()                    # (R7: a request body may not exceed this either; reading
+            with urllib.request.urlopen(req, timeout=60) as r:   #  an URL of any size into RAM until the PC
+                parts, total = [], 0                              #  stops was a DoS the body limit denies)
+                while True:
+                    piece = r.read(1 << 20)
+                    if not piece:
+                        return b"".join(parts)
+                    parts.append(piece)
+                    total += len(piece)
+                    if total > limit:
+                        raise ValueError(f"the downloaded media is larger than {limit >> 20} MiB "
+                                         "(SAGUARO_MAX_BODY_MIB raises the limit)")
         path = source[7:] if source.startswith("file://") else source
+        # (R7: refuse a path that names another computer before anything looks at it: on Windows even
+        #  os.path.isfile connects to \\host\share and signs in there with this PC's NTLM credentials -
+        #  an arbitrary host a request names.  serve/qfn_engine.py's loader refuses them the same way.)
+        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
+        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, "
+                             "//host/share, file://host/...) are not read")
         if path and os.path.isfile(path):
-            return Path(path).read_bytes()
+            try:
+                return Path(path).read_bytes()
+            except OSError as e:                    # (a picture that vanished mid-request is a 400, as in QFN's)
+                raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
@@ -8333,6 +8364,10 @@ def make_handler(svc: Service):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
                     self._mapi_chat(path.rsplit("/", 1)[1], req)
+            except RecursionError:                 # (R7: deeply nested JSON, as in do_POST; this path also runs
+                if self.answer_started:            #  under do_DELETE, outside that handler's try)
+                    raise
+                self._json(400, {"error": "the request body is nested too deeply to read"})
             except ValueError as e:
                 if self.answer_started:
                     raise
@@ -9033,11 +9068,19 @@ def make_handler(svc: Service):
                     # (task f1) the Monitor's H/N/L control: this conversation's own queue priority override,
                     #  keyed by the id its Conversations row shows.  API key like every POST here (the check at
                     #  the door); a level that is not one of the three: the same 400 a request's "priority"
-                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404
+                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404.
+                    #  (R7) the key's 1.2.5 "max_priority" caps this control as it caps a request's own level:
+                    #  the row's level beats body, header and default alike, so a capped key must not be able
+                    #  to lift a row above its ceiling here either: the asked level is held to the ceiling,
+                    #  as check_request holds a request's own level (a bad level still reads its 400 first)
                     cid = path[len("/api/conversations/"):-len("/priority")]
                     try:
                         req = json.loads(self._body() or b"{}")
-                        out = svc.set_conv_priority(cid, req.get("priority") if isinstance(req, dict) else None)
+                        want = req.get("priority") if isinstance(req, dict) else None
+                        cap = (self._auth_key or {}).get("max_priority")
+                        if want is not None and cap is not None:
+                            want = PRIORITY_NAMES[min(priority_level(want), cap)]
+                        out = svc.set_conv_priority(cid, want)
                     except (TypeError, ValueError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -9163,6 +9206,11 @@ def make_handler(svc: Service):
                     self._json(404, {"error": {"message": "not found"}})
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
+            except RecursionError:
+                # (R7: a body - or a tool-call argument string - nested past Python's recursion depth makes
+                #  json.loads raise this: a 400 like any other malformed body, not a traceback in the log
+                #  and a connection dropped without an answer)
+                self._fail(400, "invalid_request_error", "the request body is nested too deeply to read")
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
