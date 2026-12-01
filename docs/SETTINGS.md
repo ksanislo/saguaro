@@ -2312,9 +2312,11 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"arch"` | `qwen4exp` | the model family: the prompt path, the tool-call forms and the default name (`qwen35moe` is the earlier Qwen3.5 pack) |
 | `"lib_dirs"` | unset | extra folders searched for the engine's shared libraries |
 | `"model_name"` | the family's name (`qwen3.8-flash-next` here) | the name the API reports |
+| `"label"` | from the quant (`"MiniMax M3.1 · Maya-XS"`) | the name the screen's model card shows |
 | `"aliases"` | unset | other names this model answers to |
 | `"tokenizer"` | the pack's tokenizer | the folder with the `tokenizer.json` the server encodes prompts with |
-| `"host"` | 127.0.0.1 | the address to listen on (the port comes only from `--port`) |
+| `"host"` | 127.0.0.1 | the address to listen on |
+| `"port"` | 8080 | the port to listen on; `--port` wins over it. Settings > Network saves a new port here, and it applies at once when the server was started by `saguaro.py` (`SAGUARO_RESTART_ON_UPDATE` above), else at the next start |
 | `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns. A list entry may also be an object `{"key": "...", "priority": "low", "max_priority": "low", "name": "agents"}` giving that key's requests a default level, a ceiling and a label - see *A key's own priority* above |
 | `"allowed_hosts"` | unset | extra `Host` names answered beside the listening address; `"*"`: any (the Host check off) |
 | `"trusted_proxies"` | unset | the proxy networks whose `X-Forwarded-For` may name the client in the logs |
@@ -2360,7 +2362,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"expert_profile_save"` | unset | the path where the engine saves its learned expert profile at QUIT and every `"expert_profile_save_every"` minutes (10; 0: QUIT only); the next start begins from it when it is a profile of this model |
 | `"slot_save_path"` | unset | the engine's slot save/restore folder: conversations can be written to disk and taken back (about 1.2 GB per 63K-token conversation; restore only files this server wrote) |
 | `"before_load"` | unset | a command run before the model first loads (free the GPU, mount the files); `"before_load_timeout_s"` (120), `"before_load_ignore_failure"` (load anyway), `"before_load_strict"` (503 when it fails) |
-| `"vision"` | unset | the picture encoder: `"exe"`, `"mmproj"`, `"model"` (the files it reads), `"gpu"` (true: on its card, with ~700 MiB of the engine's VRAM kept free for it unless the args set `--vram-reserve-mib` themselves; false: on the CPU), `"threads"` (CPU encode), `"max_tokens"` / `"min_tokens"` per picture (the defaults: 1024 on GPU, 300 on CPU; min is mtmd's floor), `"no_flash_attn"` (true: the encoder runs its attention in full precision instead of flash attention) and `"elastic"` - start with the first picture and stop `elastic_idle_s` (30) without one, `"elastic_mib"` (2048) lent by the engine's expert cache, the weights kept file-cache hot for `"elastic_keep_s"` (600); elastic needs the config's `"vram_elastic"` |
+| `"vision"` | unset | the picture encoder: `"exe"`, `"mmproj"`, `"model"` (the files it reads), `"gpu"` (true: on its card, with ~700 MiB of the engine's VRAM kept free for it unless the args set `--vram-reserve-mib` themselves; false: on the CPU), `"resident"` (true: the encoder runs beside the model and holds its VRAM, instead of the on-demand start that lends the tail of the expert cache while it encodes; Metal is always like this), `"threads"` (CPU encode), `"max_tokens"` / `"min_tokens"` per picture (the defaults: 1024 on GPU, 300 on CPU; min is mtmd's floor), `"no_flash_attn"` (true: the encoder runs its attention in full precision instead of flash attention) and `"elastic"` - start with the first picture and stop `elastic_idle_s` (30) without one, `"elastic_mib"` (2048) lent by the engine's expert cache, the weights kept file-cache hot for `"elastic_keep_s"` (600); elastic needs the config's `"vram_elastic"` |
 
 Two switches the running configs still carry are not settings any more and do nothing:
 `SAGUARO_BATCH_READS_OVERTAKE` and `SAGUARO_PARK_STAGING_MIB` are set in some configs' `"env"` but read nowhere in the
