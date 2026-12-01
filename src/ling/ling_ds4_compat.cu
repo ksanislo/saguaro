@@ -17,15 +17,18 @@
 
 namespace maya::ds4::gguf::iq {
 namespace {
-constexpr int kHeadBatch = 8;   // (mv's own kMaxJobs: what one mv() launch takes a grid)
+constexpr int kMvChunk = 64;   // (mv()'s own ceiling: more than 64 jobs a call it refuses (src/ds4/ds4_iq.cu:2572-2573)
+                               //  and inside one call it splits by type into kMaxJobs a launch - so this loop chunks
+                               //  only at what mv takes, exactly as the hand-built reference does (hy4_model.cu:5560),
+                               //  rather than duplicating kMaxJobs here)
 }  // namespace
 
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
               cudaStream_t s) {
     if (H <= 0 || b.n <= 0) return false;
-    for (int h0 = 0; h0 < H; h0 += kHeadBatch) {
-        MvJob jobs[kHeadBatch];
-        const int nh = std::min(H - h0, kHeadBatch);
+    for (int h0 = 0; h0 < H; h0 += kMvChunk) {
+        MvJob jobs[kMvChunk];
+        const int nh = std::min(H - h0, kMvChunk);
         for (int i = 0; i < nh; ++i) {   // (job h = b with the h-th head's offsets, each in its member's units)
             MvJob j = b;
             const MvHeadPtrs p = mv_head_ptrs(b.w, b.xq, b.xd, b.y, h0 + i, w_stride, xq_stride, xd_stride, y_stride);
