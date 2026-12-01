@@ -622,16 +622,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         if (gp.numa_node < 0 && !cpu_topo_.node_ids.empty()) gp.numa_node = cpu_topo_.node_ids[0];
         if (!o_.layer_split.empty()) {
             if (o_.layer_split.size() != (size_t) ngpu) {
-                throw std::runtime_error("maya-ling: --layer-split count (" + std::to_string(o_.layer_split.size()) +
+                throw std::runtime_error("saguaro ling: --layer-split count (" + std::to_string(o_.layer_split.size()) +
                                          ") must match GPU count (" + std::to_string(ngpu) + ")");
             }
             int sum = 0;
             for (int v : o_.layer_split) {
-                if (v < 1) throw std::runtime_error("maya-ling: --layer-split entries must be >= 1");
+                if (v < 1) throw std::runtime_error("saguaro ling: --layer-split entries must be >= 1");
                 sum += v;
             }
             if (sum != c.n_layers) {
-                throw std::runtime_error("maya-ling: --layer-split sum (" + std::to_string(sum) +
+                throw std::runtime_error("saguaro ling: --layer-split sum (" + std::to_string(sum) +
                                          ") must equal model layers (" + std::to_string(c.n_layers) + ")");
             }
             int cur = 0;
