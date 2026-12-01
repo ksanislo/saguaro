@@ -36,6 +36,9 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
       - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      # (the tools discover below picks this up too; the own step so a docs gap names itself in the run log)
+      - name: Every setting serve/ and saguaro.py reads is on docs/SETTINGS.md (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_settings_doc.py'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
