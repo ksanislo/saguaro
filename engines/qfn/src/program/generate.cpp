@@ -1117,10 +1117,12 @@ void usage() {
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
                  "                       the largest chunk up to 8192 whose buffers the expert cache can lend;\n"
-                 "                       auto:16384 / auto:32768 (or SAGUARO_PREFILL_AUTO_MAX) allow bigger ones\n"
+                 "                       auto:16384 / auto:32768 (or SAGUARO_PREFILL_AUTO_MAX) allow bigger ones.\n"
+                 "                       A long prompt reads in EQUAL chunks, never above this one and with no short\n"
+                 "                       tail (SAGUARO_QFN_EVEN_CHUNKS=0 keeps fixed chunks and the tail)\n"
                  "  --prefill-pipe R     opt-in, a layer split: prompt chunks sized so the stages read at once - R is\n"
                  "                       this PC's b/a in tokens (setup's --calibrate measures it); 1 only evens out\n"
-                 "                       the buffers' chunk count (SAGUARO_PREFILL_EQUAL's rule); 0 off (default; or\n"
+                 "                       the buffers' chunk count (SAGUARO_QFN_EVEN_CHUNKS' rule); 0 off (default; or\n"
                  "                       SAGUARO_PREFILL_PIPE)\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
@@ -8801,23 +8803,26 @@ int main(int argc, char** argv) {
                                     : ((tokens + 255) / 256) * 256;
         return std::min(max_chunk, rounded);
     };
-    // SAGUARO_PREFILL_EQUAL=1 (opt-in, PR #693): a segment of `tokens` reads in n = ceil(tokens / max_chunk) chunks of EQUAL
-    // size (ceil(tokens / n) rounded up to 256) instead of full chunks and a short last one.  A chunk of
-    // stream_all_min_tokens() or more streams every expert the GPU does not hold, whatever its length, so a prompt's cost
-    // is its number of such chunks and equal chunks borrow no more slots than that count needs.  A last chunk below
-    // stream_all_min_tokens() stays as it is (it moves only the experts its own tokens route to).  Used ONLY where a
+    // PF1 (1.2.6): ON BY DEFAULT - a segment of `tokens` reads in n = ceil(tokens / max_chunk) chunks of EQUAL size
+    // (ceil(tokens / n) rounded up to the 256-token tile, never above max_chunk) instead of full chunks and a short
+    // last one.  A chunk of stream_all_min_tokens() or more streams every expert the GPU does not hold, whatever its
+    // length, so the same number of chunks does the same total work and equal chunks borrow no more slots than that
+    // count needs; only such a last chunk is evened out, a shorter one stays as it is (it moves only the experts its
+    // own tokens route to, and evening it out would add a full pass).  The RX 9070 XT probe (11-30) caught the cost of
+    // the old geometry: a 60,006-token read in 4 x 14,336 + 2,662 ran its last chunk ~3 s at half power.
+    // SAGUARO_QFN_EVEN_CHUNKS=0 is the A/B off (today's fixed chunks); SAGUARO_PREFILL_EQUAL (#693's name) keeps its
+    // old meaning only while the new name is unset (its =1 turned this on, anything else off).  Used ONLY where a
     // segment's chunk is chosen (the serve lend, generate's prompt); `request_chunk` is unchanged because
-    // SAGUARO_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so it is off by default.
-    static const bool equal_chunks = [] { const char* e = std::getenv("SAGUARO_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
+    // SAGUARO_SPLIT_SMALL_OWN uses it too.
+    static const bool equal_chunks = [] {
+        if (const char* e = std::getenv("SAGUARO_QFN_EVEN_CHUNKS")) return e[0] != '0';
+        if (const char* e = std::getenv("SAGUARO_PREFILL_EQUAL")) return e[0] == '1';
+        return true;
+    }();
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
-        const int64_t plain = request_chunk(tokens, max_chunk);
-        if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
-        const int64_t n = tokens / max_chunk + (tokens % max_chunk != 0);
-        const int64_t last = tokens - (n - 1) * max_chunk;
-        if (n <= 1 || last < strata::prefill::Prefill::stream_all_min_tokens()) return plain;
-        const int64_t per = tokens / n + (tokens % n != 0);
-        const int64_t rounded = per > std::numeric_limits<int64_t>::max() - 255 ? per : ((per + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        if (!equal_chunks) return request_chunk(tokens, max_chunk);
+        return strata::program::prefill_plan::even_chunk(tokens, max_chunk,
+                                                         strata::prefill::Prefill::stream_all_min_tokens());
     };
     // #2824: the chunk a request of `tokens` reads in when the host-aware plan chose `plan` (< cap, the buffers' chunk = what the VRAM
     // scan picked).  A prompt that fits one chunk of `cap` keeps ONE chunk, as before (a single pass reads each expert once, so the
@@ -9995,6 +10000,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "saguaro serve: prompt chunk auto: %lld tokens, a %lld-slot ring\n",
                                  (long long) chunk,
                                  (long long) strata::prefill::Prefill::ring_slots_for(chunk));
+                    if (equal_chunks)
+                        std::fprintf(stderr, "saguaro serve: prompts longer than one chunk read in equal chunks, "
+                                             "no short tail (SAGUARO_QFN_EVEN_CHUNKS=0: fixed chunks)\n");
                     if (pf_plan_chunk > 0)
                         std::fprintf(stderr, "saguaro serve: prompts longer than %lld tokens read in equal chunks of at most %lld "
                                              "(the host-aware plan); shorter ones in one chunk\n",
