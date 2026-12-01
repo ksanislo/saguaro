@@ -1,7 +1,12 @@
-"""Focused pack compatibility tests; run .venv/bin/python -m unittest discover -s tools -p test_iq_pack.py."""
+"""Focused pack compatibility tests; run .venv/bin/python -m unittest discover -s tools -p test_iq_pack.py.
+
+Needs llama.cpp's gguf-py (what setup.py clones into third_party/llama.cpp, and what tests.yml checks out);
+without it the whole file skips, like tools/test_ds4_ref_gguf.py does.
+"""
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -12,9 +17,34 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
 
-from _paths import add_gguf_py
-add_gguf_py()
-from gguf import GGUFWriter, GGMLQuantizationType as Q, quants
+
+def _probe_gguf():
+    """gguf-py as tools/_paths.py finds it, or None (add_gguf_py sys.exit()s when it is missing)."""
+    try:
+        import gguf
+        return gguf
+    except ImportError:
+        pass
+    for d in (os.environ.get("GGUF_PY", ""), os.environ.get("SAGUARO_GGUF_PY", "")):
+        if d and (Path(d) / "gguf").is_dir():
+            sys.path.insert(0, d)
+    try:
+        import gguf
+        return gguf
+    except ImportError:
+        pass
+    try:
+        from _paths import add_gguf_py
+        add_gguf_py()
+        import gguf
+        return gguf
+    except (ImportError, SystemExit):
+        return None
+
+
+GGUF = _probe_gguf()
+if GGUF is not None:
+    GGUFWriter, Q, quants = GGUF.GGUFWriter, GGUF.GGMLQuantizationType, GGUF.quants
 import iq_pack
 
 
@@ -28,6 +58,7 @@ def write_gguf(path, tensors):
     writer.close()
 
 
+@unittest.skipIf(GGUF is None, "llama.cpp's gguf-py was not found: run setup.py, or set SAGUARO_GGUF_PY")
 class CompatibilityTests(unittest.TestCase):
     def test_bf16_halfway_rounds_to_even(self):
         values = np.array([0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000], dtype=np.uint32)
