@@ -506,7 +506,7 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
         return True
 
     def acquire(self, blocking: bool = True, timeout: float = -1, units: int | None = None,
-                priority: int | None = None) -> bool:
+                priority: int | None = None, tag=None) -> bool:
         k = self._units(units)
         p = PRIORITY_NORMAL if priority is None else priority
         with self._cv:
@@ -519,7 +519,7 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
                 return True                                      #  the start order names who steps aside first)
             if not blocking:
                 return False
-        me = self.enqueue(units, p)
+        me = self.enqueue(units, p, tag)
         if self.wait_turn(me, timeout):
             return True
         self.leave(me)
@@ -540,11 +540,14 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
             return -1.0
         return max(0.0, priority_idle_seconds() - (time.monotonic() - self._last_finish))
 
-    def enqueue(self, units: int | None = None, priority: int | None = None) -> object:
+    def enqueue(self, units: int | None = None, priority: int | None = None, tag=None) -> object:
         """A place in line (wait_turn waits for it, leave gives it up): a waiter that wakes up now and then (to send
-        a heartbeat) keeps its place."""
+        a heartbeat) keeps its place.  `tag` (task W3): whose place this is - a request hands in its own RequestStat
+        and `regrade_queued` then finds this entry again, so a level set on its conversation moves the place it is
+        already standing in; no tag (an encode, a reload, the context manager) and nothing can name it later."""
         me = [object(), self._units(units), time.monotonic(), False,     # (token, units, asked at: the queue watchdog's age, queued again by a fair slice)
-              PRIORITY_NORMAL if priority is None else priority]         # (R122: its place in the grant order)
+              PRIORITY_NORMAL if priority is None else priority,         # (R122: its place in the grant order)
+              tag]                                                       # (W3: whose place it is: regrade_queued)
         with self._cv:
             self._queue.append(me)
         return me
@@ -579,9 +582,10 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
         """(the runner's own thread, at a pause point - task f1) its running grant moves to level p: the
         conversation's own priority was set while this answer ran.  The (level, thread) pairs keep finding
         this request's entry: the `yield_place` that follows releases it at p, and the idle rule and
-        `_last_normal` count the level the answer really runs at from here.  A place in line is never touched
-        from another thread: a request that was already queued when the level was set keeps the claim it
-        made and moves at its first pause point like a running one."""
+        `_last_normal` count the level the answer really runs at from here.  A GRANT is only ever moved by the
+        thread that holds it; a PLACE IN LINE is another matter - `regrade_queued` moves one from the control's
+        thread, which is what makes a queued turn move up or down the queue the moment its conversation's level
+        is set (an entry with no tag - an encode, a reload - keeps the claim it made)."""
         tid = threading.get_ident()
         with self._cv:
             for i in range(len(self._held) - 1, -1, -1):
@@ -590,6 +594,31 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
                         self._held[i] = (p, tid)
                         self._cv.notify_all()               # (what runs changed: the idle rule and the
                     break                                   #  stepping-aside decisions around it deserve a look)
+
+    def regrade_queued(self, tag, p: int) -> bool:
+        """(task W3, from the control's thread) every place in line that carries `tag` moves to level p: the
+        conversation's own priority was set while its request WAITED, and a place in line is exactly what the
+        control is for - the grant order is recomputed from the entries' levels (`_first`, `waiting(above=)`,
+        `_idle_wait`), so moving this one moves the request in the queue at once: a turn raised to high is
+        granted before the normals that arrived before it and now steps them aside when it runs, and one pushed
+        to low waits behind them and out of the idle rule's grace.  A runner's own thread never has to agree:
+        the entry is only a place in line, and the grant it wins is taken at p under this same lock.  An entry
+        already granted is not here - that move is the runner's (`regrade_held`), at its next pause point.
+        True when something moved: the caller moves the request's `fifo_prio` with it, so the release of the
+        grant this entry wins names the level that grant was taken at."""
+        if tag is None:
+            return False
+        moved = False
+        with self._cv:
+            for e in self._queue:
+                if len(e) > 5 and e[5] is tag and e[4] != p:
+                    e[4] = p
+                    moved = True
+            if moved:
+                # (the grant order changed, and so did what runs: the idle rule and every runner's step-aside
+                #  decision around it deserve a look, and a waiter raised out of the grace must be re-looked-at)
+                self._cv.notify_all()
+        return moved
 
     def _unhold(self, p):
         """Giving one `_held` entry back (called under the lock): THIS thread's grant first - the (level, thread)
@@ -652,14 +681,16 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
             levels = [lvl for lvl, _ in self._held] + [self._eff(e) for e in self._queue]
         return max(levels, default=None)
 
-    def yield_place(self, units: int | None = 1, priority: int | None = None) -> object:
+    def yield_place(self, units: int | None = 1, priority: int | None = None, tag=None) -> object:
         """A runner's place given up, and a place in line behind whoever waits now, in one step (the claim ends with it:
         the free place is counted from here).  It keeps its priority (R122): the resumed request waits with the same
         claim it had before it gave way, so a high-priority answer cut for a person's question does not land behind
-        the agents' low queue."""
+        the agents' low queue.  `tag` (W3): the new place in line carries it too - an answer that gave its place up
+        and is standing in line again IS a waiting request, and a level set on its conversation while it waits
+        moves this entry just like the one it stood in before its first turn."""
         k = self._units(units)
         p = PRIORITY_NORMAL if priority is None else priority
-        me = [object(), k, time.monotonic(), True, p]
+        me = [object(), k, time.monotonic(), True, p, tag]
         with self._cv:
             self._queue.append(me)
             self._used -= min(k, self._used)
@@ -3754,13 +3785,15 @@ class Service:
                 self._lp_said = True
                 print("[saguaro] logprobs asked, but this engine does not report them: answered without", flush=True)
 
-    def _note_priority_cap(self, label, asked, cap):
+    def _note_priority_cap(self, label, asked, cap, what="priority"):
         """A request held to its key's ceiling (1.2.5): one line per key for the whole run, naming the key and the
-        level it was kept to - never the key itself (`label` is the key's name, or a short hash when it has none)."""
+        level it was kept to - never the key itself (`label` is the key's name, or a short hash when it has none).
+        `what` (W3): "priority" for a request's own level, "conversation priority" for the Monitor's control on a
+        conversation - the same rule and the same once-per-key line, said about the right thing."""
         if label is None or label in self._cap_said:
             return
         self._cap_said.add(label)
-        print(f"[saguaro] key '{label}': priority {PRIORITY_NAMES[asked]} asked, {PRIORITY_NAMES[cap]} allowed",
+        print(f"[saguaro] key '{label}': {what} {PRIORITY_NAMES[asked]} asked, {PRIORITY_NAMES[cap]} allowed",
               flush=True)
 
     def capabilities(self) -> dict:
@@ -5411,16 +5444,26 @@ class Service:
             rows.append(e)
         return rows
 
-    def set_conv_priority(self, cid, value) -> dict | None:
-        """(task f1, ADDENDUM 4) A conversation's OWN queue priority, keyed by the id its Monitor row shows:
-        it beats what the conversation's requests ask for (their "priority" field, header or config default)
-        for its next turns, and an answer running now takes it at its next pause point - _sliced decides at
-        stat.prio, which this updates, and moves the request's queue claim with it there (regrade_held).  It
-        lives on the conversation's row: kept while the conversation is in a slot or parked (idle in the
-        table), gone when the row leaves the cache - the requests' own levels apply again as usual.  Exactly
-        the three names, anything else a ValueError naming the field (a 400); an id the Monitor does not
-        show: None (a 404).  Returns the row's new level, which /metrics carries back to the control."""
+    def set_conv_priority(self, cid, value, ceiling=None, key_label=None) -> dict | None:
+        """(task f1, ADDENDUM 4; W3: the ceiling and the queue) A conversation's OWN queue priority, keyed by the
+        id its Monitor row shows: it beats what the conversation's requests ask for (their "priority" field,
+        header or config default) for its next turns, and an answer running now takes it at its next pause point
+        - _sliced decides at stat.prio, which this updates, and moves the request's grant with it there
+        (regrade_held).  A turn that is still WAITING moves now: its place in line is found by its tag and
+        regraded (`FairLock.regrade_queued`), so raising a queued turn to high puts it in front of the normals
+        that arrived before it - it is the waiting request the control is pressed for.  `ceiling` (W3, g9's rule
+        for keys): the highest level the caller may set, from the API key that authenticated the call - an ask
+        above it is kept to it, one line per key in the log, exactly as a request's own level is; `key_label` is
+        what that line calls the key.  It lives on the conversation's row: kept while the conversation is in a
+        slot or parked (idle in the table), gone when the row leaves the cache - the requests' own levels apply
+        again as usual.  Exactly the three names, anything else a ValueError naming the field (a 400); an id the
+        Monitor does not show: None (a 404).  Returns the row's new level - the level it was ALLOWED, which
+        /metrics carries back to the control - plus "capped" when the ceiling held the ask down."""
         p = priority_level(value)
+        capped = ceiling is not None and p > ceiling
+        if capped:                          # (g9) a key may not raise a conversation above its own ceiling;
+            self._note_priority_cap(key_label, p, ceiling, "conversation priority")
+            p = ceiling                     #  the row gets the level it was allowed, and says so back
         with self.status_lock:
             c = self.convs.get(str(cid))
             if c is None:
@@ -5431,14 +5474,26 @@ class Service:
             #  at its OWN stat.prio - skip it and that turn runs its whole turn at its request's own level,
             #  its ticks and pause points never seeing the set. A stat is in `waiting` until its turn starts
             #  and in `running` from there on, both moved under this lock, so the two sets are every live
-            #  turn. Only the decision level moves here: stat.fifo_prio keeps naming the level the grant was
-            #  taken at until the runner's own thread regrades its held entry at the next pause point
-            #  (regrade_held) - no queue entry of another thread is touched
-            for st in list(self.waiting) + list(self.running):
-                if st.conv is c:
-                    st.prio = p
-                    st.priority = PRIORITY_NAMES[p]
-        return {"id": c.id, "priority": PRIORITY_NAMES[p], "priority_set": True}
+            #  turn. Only the decision level moves here, and the queue claim right below (never under this
+            #  lock: the FIFO is nobody's guest); an answer that already has its grant keeps stat.fifo_prio
+            #  naming the level that grant was taken at until its own thread regrades it at the next pause
+            #  point (regrade_held)
+            turns = [st for st in list(self.waiting) + list(self.running) if st.conv is c]
+            for st in turns:
+                st.prio = p
+                st.priority = PRIORITY_NAMES[p]
+        # (W3) and the place each waiting turn stands in: an entry still in the line moves to the new level,
+        #  which is the reordering the control asks for; one already granted is its runner's own to move, at
+        #  its next pause point. A moved entry means the grant it wins will be taken at p, so the release that
+        #  names that grant has to name p too (stat.fifo_prio) - the two are only ever apart while the entry
+        #  waits, exactly as a running turn's are between a set and its pause point
+        for st in turns:
+            if self.fifo.regrade_queued(st, p):
+                st.fifo_prio = p
+        out = {"id": c.id, "priority": PRIORITY_NAMES[p], "priority_set": True}
+        if capped:
+            out["capped"] = True
+        return out
 
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): every chat in a slot - active or
@@ -6135,16 +6190,18 @@ class Service:
         waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take.
         `stat` (task f1): the request's own record - its release is named by the level its grant was taken at
         (stat.fifo_prio), which a conversation-priority set moves at the pause points, not by the level the
-        request opened with; without a stat (a maintenance path, an encode) the level given is the one to name."""
+        request opened with; without a stat (a maintenance path, an encode) the level given is the one to name.
+        And (task W3) the tag its place in line carries, which is how `set_conv_priority` finds that place again
+        to move it while the request still waits."""
         place = None
         try:
             if hold[0]:
                 pass                                    # (the turn taken already: _queue_wait's, with keep-alives)
             elif cancel is None:
-                self.fifo.acquire(units=units, priority=priority)
+                self.fifo.acquire(units=units, priority=priority, tag=stat)
                 hold[0] = True
             else:
-                place = self.fifo.enqueue(units, priority)
+                place = self.fifo.enqueue(units, priority, stat)
                 while not cancel.is_set():
                     if self.fifo.wait_turn(place, timeout=0.05):
                         hold[0] = True
@@ -6172,7 +6229,7 @@ class Service:
         if cancel is None:                              # (no way to leave the line: _turn waits as before)
             return
         every = queue_ping_seconds()
-        place = self.fifo.enqueue(units, priority)
+        place = self.fifo.enqueue(units, priority, stat)
         try:
             last = time.monotonic()
             while not cancel.is_set():
@@ -6621,7 +6678,8 @@ class Service:
             if prio != stat.fifo_prio:                  #  this answer ran - its pause point is where the queue
                 self.fifo.regrade_held(prio)            #  claim moves too: the held grant goes over first (the
                 stat.fifo_prio = prio                   #  release below names the new level), then the new place
-            place = self.fifo.yield_place(units=1, priority=prio)   # in line, and the place free, in one step:
+            place = self.fifo.yield_place(units=1, priority=prio, tag=stat)   # (W3: tagged, so a level set
+            #  while it stands in line again moves that place) in line, and the place free, in one step:
             #                                     behind whoever waits now - at its level NOW, so the resumed
             #                                     answer keeps its claim against the queue behind it
             stat.had_to_wait = True                     # (R122, Ken's trigger decision: back in line - a pause or
@@ -9033,11 +9091,16 @@ def make_handler(svc: Service):
                     # (task f1) the Monitor's H/N/L control: this conversation's own queue priority override,
                     #  keyed by the id its Conversations row shows.  API key like every POST here (the check at
                     #  the door); a level that is not one of the three: the same 400 a request's "priority"
-                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404
+                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404.  And
+                    #  (W3) the key's ceiling caps it like a request's own level: a key may not raise a
+                    #  conversation above the level it may not be asked past; the answer carries the level it
+                    #  was allowed, so the control shows the truth and can say why
                     cid = path[len("/api/conversations/"):-len("/priority")]
                     try:
                         req = json.loads(self._body() or b"{}")
-                        out = svc.set_conv_priority(cid, req.get("priority") if isinstance(req, dict) else None)
+                        ceiling, label = self._key_prio_cap()
+                        out = svc.set_conv_priority(cid, req.get("priority") if isinstance(req, dict) else None,
+                                                    ceiling=ceiling, key_label=label)
                     except (TypeError, ValueError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -9215,6 +9278,16 @@ def make_handler(svc: Service):
                 return False
             return True
 
+        def _key_prio_cap(self):
+            """(W3) The ceiling of the key that authenticated this request and what the cap log calls it:
+            (max_priority, label) - (None, None) with no key entry behind the request (no key configured, or a
+            plain key with no fields of its own), which is g9's rule saying nothing may be capped.  The label is
+            the key's name, or a short hash of it when it has none - never the key."""
+            e = getattr(self, "_auth_key", None)
+            if not e:
+                return None, None
+            return e.get("max_priority"), (e.get("name") or logctx.key_print(e["key"]))
+
         def _priority_header(self, req: dict):
             """The X-Saguaro-Priority header onto the request (R122): Service.check_request reads it together with
             the body's own "priority" - the body wins - and a bad value of either is the 400.  And the key that
@@ -9230,7 +9303,7 @@ def make_handler(svc: Service):
                     if e.get(src) is not None:
                         req[dst] = e[src]
                 # what the cap log calls the key: its name, or a short hash of it when it has none - never the key
-                req["_key_label"] = e.get("name") or logctx.key_print(e["key"])
+                req["_key_label"] = self._key_prio_cap()[1]
 
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it

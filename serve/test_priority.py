@@ -2306,7 +2306,12 @@ class ConversationPriority(Env):
         self.svc.set_conv_priority(cid, "high")           # the control, with both turns still queued
         self.assertEqual([(s.prio, s.priority) for s in queued],
                          [(PRIORITY_HIGH, "high")] * 2)   # every turn of the row takes it now
-        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_NORMAL})   # its claim's level: not from here
+        # (W3) and its claim in the queue moves with it: both turns now stand in line at the row's level, so a
+        #  queued turn the control raises is granted before the ones that arrived before it - not at a pause
+        #  point it has never reached
+        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_HIGH})
+        with self.svc.fifo._cv:
+            self.assertEqual([e[4] for e in self.svc.fifo._queue], [PRIORITY_HIGH, PRIORITY_HIGH])
         with contextlib.redirect_stdout(log):
             blocker.join(30)
             a.join(30)
