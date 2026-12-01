@@ -5950,8 +5950,8 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
 def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
                   t_quiet, t_all, SV, tok=None):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
-    (this, other | other, this | ...: MB.round_order), each round one engine session per build;
-    exactness first, then the medians."""
+    (this, other | other, this | ...: MB.round_order), each round one engine session per build, every session from
+    empty kept conversations (side_start's throwaway folders); exactness first, then the medians."""
     other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)),
                           build_dir=bench_build_dir(cfg))
     ocfg = MB.map_cfg(cfg, ROOT, other)
@@ -5965,8 +5965,18 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     # can lag this one's settings away (11-30 mortar batch 19b: this side ran --batch 2 from "parallel": 2 while
     # the other build's MB.start_command started it without - the A/B read -25.9 % decode for the harness's own
     # difference).  The engine INFO check below is the net if a pair still loads shaped differently.
-    cmd, env = bench_start_command(ocfg, tok)
-    there = start(ocfg, cmd, env, "-other")
+    family = config_family(cfg)
+    conv = work / "conversations"
+
+    def side_start(side: str, tag: str) -> tuple:
+        """One side's start of one session, its command from this build's one builder and its kept conversations
+        (the *_SLOT_DIR folders, QFN's --session-dir) pointed at a fresh throwaway folder: every session starts
+        with empty conversations, so a round never reads back the fixed bench prompts the round before it - or the
+        other side, on the same pack - kept (12-01 release sweep: from round 2 on, the 2K / 8K prompts "read" a
+        handful of new tokens and printed ~7 tok/s; the user's own conversation folders stay untouched)."""
+        c = MB.throwaway_conversations(ocfg if side == "other" else cfg, conv / f"{tag}-{side}", family)
+        cmd, env = bench_start_command(c, tok)
+        return start(c, cmd, env, "" if side == "this" else "-other")
     learned = MB.LearnedState(ROOT, cfg, work / "learned-snapshot")
     runs = {"this": [], "other": []}
     try:
@@ -5977,7 +5987,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
             # round starts from that state (the timing is the same in all of them)
             for side in ("this", "other"):
                 learned.restore(other if side == "other" else None)
-                MB.prime_session(here if side == "this" else there, warm, say, f"[{side}] ")
+                MB.prime_session(side_start(side, "prime"), warm, say, f"[{side}] ")
                 learned.prime_keep(other if side == "other" else ROOT)
             n = MB.share_timing(ROOT / "data" / MB.CAL_FILE, other / "data" / MB.CAL_FILE)
             if n:
@@ -5987,12 +5997,13 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
             for side in MB.round_order(r):      # (the build that opens a round alternates: the opener runs slower)
                 learned.restore(other if side == "other" else None)
                 say(f"  round {r + 1} of {rounds}: {side} build")
-                runs[side].append(MB.run_session(here if side == "this" else there, chats, prompts, warm,
+                runs[side].append(MB.run_session(side_start(side, f"r{r + 1}"), chats, prompts, warm,
                                                  f"[{side}] ", say))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
     finally:
         learned.finish()
+        shutil.rmtree(conv, ignore_errors=True)   # (the throwaway conversation folders go with the run)
     # what each side's engine said about its own shape at load: a pair that starts with a different expert arena
     # or batch window measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.
     fp = {side: MB.engine_start_fingerprint(runs[side][0]["engine_lines"]) for side in ("this", "other")}

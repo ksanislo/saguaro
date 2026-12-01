@@ -9,7 +9,8 @@ drafting chose, the wall time of each phase, and one result line (machine, GPU, 
 release, date) appended to saguaro-bench-results.txt.  --compare: the same on this build and another one (a folder
 or a git ref), alternated A, B | B, A | A, B ... (the build that opens a
 round alternates: round_order) on the same model files, config and learned files (copied, never learned
-again): exactness first, then the speed medians and the difference.
+again) with empty kept conversations every session (throwaway_conversations): exactness first, then the speed
+medians and the difference.
 
 The pure parts (parsing, medians, the result line, the quiet-machine verdict, the comparison) have no GPU, network or
 engine dependency: tools/test_bench.py tests them.
@@ -1087,6 +1088,39 @@ def map_cfg(cfg: dict, here: Path, there: Path) -> dict:
     c["exe"] = str(there / exe.relative_to(here)) if LearnedState._under(exe, here) else str(there / "build" / exe.name)
     if not c.get("cwd") or Path(c["cwd"]).resolve() == here.resolve():
         c["cwd"] = str(there)
+    return c
+
+
+SESSION_DIR_FLAG = "--session-dir"    # QFN's kept-conversation folder, a config argument (its INFO's session-dir)
+KEEP_BY_DEFAULT = ("glm", "deepseek")  # the families that keep conversations without the config naming a folder:
+#  GLM's slots (default <pack>/slots) and DeepSeek's (kept by default since 1.2.5) - both in the SHARED model folder,
+#  so an A/B must redirect them even when the config says nothing about them
+
+
+def throwaway_conversations(cfg: dict, folder: Path, family: str = "") -> dict:
+    """A copy of the config whose engine starts with its kept conversations in `folder`: every *_SLOT_DIR the
+    config's env names (GLM's, DeepSeek's, MiniMax's, Hy4's, Inkling's) and QFN's --session-dir are pointed there,
+    and the families that keep conversations without a word in the config (KEEP_BY_DEFAULT) get their folder set to
+    it too.  --compare gives every session its own fresh folder: the fixed bench prompts must never be read back as
+    the conversation the previous round kept (12-01 release sweep: every round after the first "read" a handful of
+    new tokens and printed ~7 tok/s), one side's slots must not answer the other's (both builds run on the same
+    pack), and the user's own conversations are neither written to nor wiped by a bench."""
+    c = json.loads(json.dumps(cfg))
+    folder.mkdir(parents=True, exist_ok=True)
+    env = dict(c.get("env") or {})
+    for k in list(env):
+        if str(k).endswith("_SLOT_DIR"):
+            env[k] = str(folder)
+    if family in KEEP_BY_DEFAULT:      # (their default folder is the shared pack's: redirect it when it is unnamed)
+        env.setdefault("SAGUARO_GLM_SLOT_DIR" if family == "glm" else "SAGUARO_DS4_SLOT_DIR", str(folder))
+    c["env"] = env
+    for key in ("args", "user_args"):  # (user_args win over args at the real start, so both get the redirect)
+        a = c.get(key)
+        if isinstance(a, list) and SESSION_DIR_FLAG in [str(x) for x in a]:
+            a = [str(x) for x in a]
+            i = a.index(SESSION_DIR_FLAG)
+            a[i + 1:i + 2] = [str(folder)]
+            c[key] = a
     return c
 
 

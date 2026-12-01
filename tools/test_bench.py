@@ -814,8 +814,8 @@ class OneCommandPerSide(unittest.TestCase):
     def test_compare_uses_this_builds_builder_not_the_others(self):
         import inspect
         src = inspect.getsource(maya.bench_compare)
-        self.assertIn("bench_start_command(ocfg", src)
-        self.assertNotIn("MB.start_command(other", src)                           # (the other build's builder: gone)
+        self.assertIn("bench_start_command(c, tok)", src)                         # (side_start: one builder, the
+        self.assertNotIn("MB.start_command(other", src)                           #  per-round conversation copy in c)
 
     def test_fingerprint_reads_the_info_numbers(self):
         fp = MB.engine_start_fingerprint(["INFO engine=0 batch_slots=2 slot_cache=1",
