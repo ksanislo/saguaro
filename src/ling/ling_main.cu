@@ -1010,31 +1010,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
 
-    auto pics_match_prefix = [](const std::vector<std::pair<int64_t, uint64_t>>& a,
-                                const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) -> bool {
-        std::vector<std::pair<int64_t, uint64_t>> fa, fb;
-        for (const auto& p : a) if ((size_t) p.first < prefix_len) fa.push_back(p);
-        for (const auto& p : b) if ((size_t) p.first < prefix_len) fb.push_back(p);
-        return fa == fb;
-    };
-
-    // The deepest restore point that is a strict prefix of `ids` (pictures matching too): where a cut read stays
-    // when its state is kept - this read's cut-mark snapshots, or an earlier turn's, whichever reaches deepest.
-    auto deepest_prefix_snap = [&](const std::vector<int>& ids,
-                                   const std::vector<std::pair<int64_t, uint64_t>>& pics) -> int {
-        int best = -1;
-        size_t best_len = 0;
-        for (int si = 0; si < (int) snaps.size(); ++si) {
-            const auto& sp = snaps[(size_t) si];
-            if (sp.tokens.size() <= best_len || sp.tokens.size() >= ids.size()) continue;
-            if (std::equal(sp.tokens.begin(), sp.tokens.end(), ids.begin()) &&
-                pics_match_prefix(sp.pics, pics, sp.tokens.size())) {
-                best_len = sp.tokens.size();
-                best = si;
-            }
-        }
-        return best;
-    };
+    // The prefix rule (pics matching too) and the deepest-prefix scan both live in ling_restore.hpp now, unit-
+    // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
+    // a cut read stands when its state is kept, deepest wins and a tie goes to the newest snapshot.
 
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
@@ -1140,25 +1118,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         const bool can_reuse_live =
             !live_tokens.empty() && live_tokens.size() < r.ids.size() &&
             std::equal(live_tokens.begin(), live_tokens.end(), r.ids.begin()) &&
-            pics_match_prefix(live_pics, req_pic_sig, live_tokens.size());
+            ling::sys::pics_match_prefix(live_pics, req_pic_sig, live_tokens.size());
         if (can_reuse_live) {
             reused = live_tokens.size();
         } else {
-            int best_snap = -1;
-            size_t best_len = 0;
-            for (int si = 0; si < (int) snaps.size(); ++si) {
-                const auto& sp = snaps[(size_t) si];
-                if (sp.tokens.size() < r.ids.size() && sp.tokens.size() > best_len &&
-                    std::equal(sp.tokens.begin(), sp.tokens.end(), r.ids.begin()) &&
-                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size())) {
-                    best_len = sp.tokens.size();
-                    best_snap = si;
-                }
-            }
+            const int best_snap = ling::sys::deepest_prefix_snap(snaps, r.ids, req_pic_sig);
             if (best_snap >= 0) {
                 beat("restore");
                 model.restore_kda_snapshot(snaps[(size_t) best_snap]);
-                reused = best_len;
+                reused = snaps[(size_t) best_snap].tokens.size();
             } else {
                 model.reset();
                 reused = 0;
@@ -1283,7 +1251,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             // - the snapshots pushed at this read's cut marks (shared start / last user turn / every 16K) or an
             // earlier turn's - so the same prompt next re-reads only the rest. A read cut before its first restore
             // point has nothing to stand on: as before, the live conversation and the model go back clean.
-            const int keep_si = deepest_prefix_snap(r.ids, req_pic_sig);
+            const int keep_si = ling::sys::deepest_prefix_snap(snaps, r.ids, req_pic_sig);
             if (keep_si >= 0) {
                 const ling::Model::KdaSnapshot& sp = snaps[(size_t) keep_si];
                 model.restore_kda_snapshot(sp);

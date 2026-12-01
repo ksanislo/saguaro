@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -694,6 +695,36 @@ inline size_t load_restore_dir(const std::string& dir, const RestoreExpect& ex, 
 // keeps the points in memory only, the state from before this default.
 inline std::filesystem::path default_restore_dir(const std::filesystem::path& gguf_path) {
     return gguf_path.parent_path() / "saguaro-ling" / "restore-points";
+}
+
+// Whether two conversations' picture lists agree over their first `prefix_len` tokens: a picture starting at or
+// after the cut is not in the kept part, so it neither matches against nor breaks the match.
+inline bool pics_match_prefix(const std::vector<std::pair<int64_t, uint64_t>>& a,
+                              const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) {
+    std::vector<std::pair<int64_t, uint64_t>> fa, fb;
+    for (const auto& p : a) if ((size_t) p.first < prefix_len) fa.push_back(p);
+    for (const auto& p : b) if ((size_t) p.first < prefix_len) fb.push_back(p);
+    return fa == fb;
+}
+
+// The index of the deepest restore point that is a strict prefix of `ids` (pictures matching too), or -1: the
+// normal reuse rule and a cut read's keep point alike. Equal-length matches resolve to the LAST (newest) entry:
+// a later push of the same prefix is the fresher state to stand at, as the serve loop's reuse loop has always
+// picked (deepest wins, newest wins the tie).
+inline int deepest_prefix_snap(const std::deque<RestoreSnapshotData>& snaps, const std::vector<int>& ids,
+                               const std::vector<std::pair<int64_t, uint64_t>>& pics) {
+    int best = -1;
+    size_t best_len = 0;
+    for (int si = 0; si < (int) snaps.size(); ++si) {
+        const auto& sp = snaps[(size_t) si];
+        if (sp.tokens.size() < best_len || sp.tokens.size() >= ids.size()) continue;
+        if (std::equal(sp.tokens.begin(), sp.tokens.end(), ids.begin()) &&
+            pics_match_prefix(sp.pics, pics, sp.tokens.size())) {
+            best_len = sp.tokens.size();
+            best = si;
+        }
+    }
+    return best;
 }
 
 }  // namespace ling::sys
