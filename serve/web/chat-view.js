@@ -2,9 +2,10 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelLabel, timeStr, tokfmt} from "./lib.js";
-import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
+import {SPRITE, api, coarse, ctxfmt, esc, fmt, isPhone, modelLabel, timeStr, tokfmt} from "./lib.js";
+import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, switchingView} from "./server.js";
+import {priorityTag} from "./monitor.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters, regenerate,
         removeAttachment, scrollDown, send, setChatTurbo, setThinking, stopAnswer, thinkingOf, turboOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
@@ -24,6 +25,71 @@ function Meter() {
   if (!c) return null;
   return html`<span class=${`meter${c.level ? ` meter--${c.level}` : ""}`} title=${c.title} role="img" aria-label=${c.title}>
     <${MeterRing} c=${c}/>${c.approx ? "≈" : ""}${tokfmt(c.tokens)} / ${ctxfmt(c.max)}</span>`;
+}
+// the chat's queue priority (W3, Ken 11-26: "the web UI can change the priority of a waiting or running
+// conversation ... on the Monitor's request row / the chat"): the Monitor's Conversations control, on the chat
+// itself.  It is keyed by the conversation id the server sends with the answer (`strata_conv`, kept on the chat by
+// chats.js) and reads its level from /metrics' row of that id, so what it shows is what the SERVER says - never
+// what was last clicked - and the next poll confirms it.  A chat the server has no row for yet (nothing sent, or
+// an answer that never reached the queue) has nothing to control, so nothing is shown up here.  The badge and its
+// H / N / L choices are keyboard reachable: the button and the three choices are buttons, and the choices open on
+// :focus-within (css), so Tab + Enter does the whole thing.
+export function chatPrio(chat, metrics) {     // the pure half, for serve/test_dashboard.py: which row is this chat's
+  const id = chat && chat.conv != null ? chat.conv : null;
+  const row = id == null ? null
+    : ((((metrics || {}).live || {}).conversations) || []).find((c) => c.id === id) || null;
+  return {id: id, p: row && row.priority != null ? row.priority : null, set: !!(row && row.priority_set),
+          gone: id != null && row === null};
+}
+const PRIO_LEVELS = ["high", "normal", "low"];
+const PRIO_CAPPED = "This API key may not raise a conversation above ";
+const PRIO_GONE = "That conversation is no longer in the server's memory - the next turn starts a new one.";
+const RUN_NOTE = "an answer being written takes it at its next pause point, and from its next turn where the "
+               + "engine cannot pause";
+let prioOpen = false;                 // (the header's one control: open or not, as the Monitor's rows keep theirs)
+
+// The choice's POST, apart from the markup so serve/test_dashboard.py can drive it with a fake fetch.  The server's
+// answer is the truth: it goes straight into the /metrics row the control reads, and the next poll confirms it.
+// Two answers are worth saying out loud: `capped` (g9's rule - the caller's key has a ceiling under the level that
+// was clicked, so the row got the level it was allowed) and a 404 (the conversation left the server's cache: its
+// next turn starts a new one, and there is nothing here to set until then).
+export function setChatPrio(chat, lvl) {
+  const id = chat && chat.conv;
+  const row = ((((S.metrics || {}).live || {}).conversations) || []).find((c) => c.id === id);
+  return api(`api/conversations/${id}/priority`, {method: "POST", body: {priority: lvl}})
+    .then((j) => {
+      if (row) { row.priority = j.priority; row.priority_set = j.priority_set; }
+      if (j.capped) toast("warn", "The key's ceiling", PRIO_CAPPED + `${j.priority}, so this chat is ${j.priority}.`, 6000);
+      emit();
+      return j;
+    })
+    .catch((e) => {
+      toast("error", "The priority did not change", e.status === 404 ? PRIO_GONE : e.message, 5000);
+      throw e;
+    });
+}
+
+export function ChatPrio() {
+  const c = S.current;
+  const {id, p, set, gone} = chatPrio(c, S.metrics);
+  if (id == null) { prioOpen = false; return null; }   // (the server has no conversation row for this chat yet)
+  const x = priorityTag(p), running = !!S.busy;
+  const tip = `${x ? x[2] : "no priority of its own yet"}${
+    set ? " - this chat's own level, set here" : " - the level its requests ask for · click to set this chat's own"}${
+    running ? ` · ${RUN_NOTE}` : ""}${gone ? " · this conversation has left the server's memory: the next turn "
+                                           + "starts a new one" : ""}`;
+  const pick = (lvl) => { prioOpen = false; setChatPrio(c, lvl).catch(() => {}); emit(); };
+  return html`<span class=${`pctl pctl--chat${prioOpen ? " is-open" : ""}`}>
+    <button type="button" class="pctl__b" aria-haspopup="true" aria-expanded=${String(prioOpen)}
+      aria-label=${`This chat's queue priority: ${p || "none"}`} title=${tip}
+      onClick=${() => { prioOpen = !prioOpen; emit(); }}>${x ? html`<span class=${`prio prio--${x[0]}`}>${x[1]}</span>`
+        : html`<span class="muted">–</span>`}${set ? html`<i class="prio__set"
+        title="set here: this chat's own priority, kept while the server holds the conversation"></i>` : null}</button>
+    <span class="pctl__opts" role="group" aria-label="set this chat's queue priority">
+      ${PRIO_LEVELS.map((lvl) => html`<button type="button" aria-pressed=${String(lvl === p)}
+        class=${`prio prio--${lvl}${lvl === p ? " is-on" : ""}`}
+        title=${priorityTag(lvl)[2] + (running ? ` · ${RUN_NOTE}` : "")}
+        onClick=${() => pick(lvl)}>${priorityTag(lvl)[1]}</button`)}</span></span>`;
 }
 
 export function ModelMenu({open, close, anchor}) {   // (exported for serve/test_dashboard.py: it walks the header's card)
@@ -58,6 +124,7 @@ function Header({empty}) {
       <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
       ${empty ? html`<span></span>` : html`<button type="button" ref=${mBtn} class="model-btn model-btn--phone" aria-haspopup="menu" aria-expanded=${String(model)}
         onClick=${() => setModel(!model)}>${name}<${Icon} name="chevron" sm/></button>`}
+      ${empty ? null : html`<${ChatPrio}/>`}
       <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>
       ${empty ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
     </header>`;
@@ -74,6 +141,7 @@ function Header({empty}) {
       </span>`}
     </div>
     <div class="chat-head__right">
+      ${empty ? null : html`<${ChatPrio}/>`}
       ${empty ? null : html`<${Meter}/>`}
       <span class="anchor">
         <button type="button" ref=${oBtn} class="icon-btn" aria-label="Chat options" title="Chat options" aria-haspopup="menu"

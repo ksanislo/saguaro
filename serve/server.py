@@ -6888,6 +6888,11 @@ class Service:
         conv_tail = conv_tail if isinstance(conv_tail, int) and not isinstance(conv_tail, bool) and conv_tail > 0 else 0
         with self.status_lock:
             stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail)
+            if isinstance(sampling, dict):
+                # (W3) back out to the caller's request: the id the Monitor's Conversations row shows for this
+                #  turn.  openai_chunks carries it to the web app once (as `strata_conv`), whose header control
+                #  then POSTs to the same endpoint the Monitor uses; nothing else reads it
+                sampling["_conv_id"] = stat.conv.id
             cp = stat.conv.priority                     # (task f1: the conversation's OWN priority beats what this
             if cp is not None:                          #  request asked for - body, header or config default
                 prio = cp
@@ -7647,6 +7652,26 @@ def json_from_text(text: str) -> str:
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
+    """The chat-completion stream, with one thing beside OpenAI's fields (W3): `strata_conv` - the id of the
+    Conversation this turn rides on - on the first chunk that knows it, and only for the web app's own chats
+    (`"_api" == "web"`, which its `strata_resume` marks it with), so every API client's stream is byte for byte
+    what it was, as with `strata_mcp`.  The page keeps that id with the chat: the header's priority control is
+    keyed by it, and the row's level comes back from /metrics.  Closing this closes its run with it (the 3.12
+    shape P124c's audit asked for)."""
+    body = _openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+    mine = isinstance(req, dict) and req.get("_api") == "web"
+    told = False
+    try:
+        for c in body:
+            if c is not None and mine and not told and req.get("_conv_id") is not None:
+                c["strata_conv"] = req["_conv_id"]        # (Service.run stamps it as the conversation opens)
+                told = True
+            yield c
+    finally:
+        body.close()
+
+
+def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
