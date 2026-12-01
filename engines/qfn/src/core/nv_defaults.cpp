@@ -50,7 +50,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_SM75_Q8ROWS1", "1"},   // dense Q8_0 GEMVs: one row per block at n_out >= 2048 (sm_86's rule)
         };
     } else if (mj == 6 && mn == 0) {
-        if (off("STRATA_SM60_PERF")) return t;
+        if (off("SAGUARO_SM60_PERF")) return t;
         t = {
             // 148-nv, Tesla P100 (IQ3_XXS, default flags, 8 pairs): the stack +17.8% (8/8), identity gate IDENTICAL.
             {"SAGUARO_ADAPT_NOWAIT", "1"},        // -10 points when removed (with ADAPT_LAG)
@@ -92,7 +92,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
         const char* arch = mj == 8 ? "sm_86 (Ampere)" : mj == 7 ? "sm_75 (Turing, SAGUARO_SM75_STACK=1)"
                        : sm61 ? "sm_61 (Pascal GP102)" : "sm_60 (Pascal)";
         const char* off_name = mj == 8 ? "SAGUARO_SM86_PERF" : mj == 7 ? "SAGUARO_SM75_STACK"
-                             : sm61 ? "SAGUARO_SM61_DEFAULTS" : "STRATA_SM60_PERF";
+                             : sm61 ? "SAGUARO_SM61_DEFAULTS" : "SAGUARO_SM60_PERF";
         std::fprintf(stderr, "saguaro: %s: %zu exact speed switches on by default (%s=0 turns them off; a switch you set is kept): ",
                      arch, set.size(), off_name);
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);

@@ -37,6 +37,14 @@ def upstream(rel):
     return got.stdout
 
 
+def committed(rel, sha):
+    """our committed text for a path at a commit - the text the hand-rename left; a later prose edit in the
+    working copy is no fault of the tool, which is only asked to reproduce the rename"""
+    got = subprocess.run(["git", "show", f"{sha}:{rel}"], cwd=ROOT, capture_output=True, text=True)
+    assert got.returncode == 0, got.stderr
+    return got.stdout
+
+
 def one(text, rel="x/y.md"):
     return run(F(rel, text))[0][rel]
 
@@ -312,13 +320,17 @@ class M1FromV1178(unittest.TestCase):
                 self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
 
     def test_name_and_brand_lines_match_our_commit(self):
-        for rel, needle in (("docs/RELEASE-CHECKS.md", "sit on `./saguaro.sh --bench`"),               # b2e85aa52
-                            ("docs/RELEASE-CHECKS.md", "`saguaro-nightly.json` in the checkout"),
-                            ("docs/SETUP.md", "Saguaro checks the Installer"),                          # 2d4246a26
-                            ("docs/SETUP.md", "restart Saguaro"),
-                            ("src/core/glm_fast_path.cu", "saguaro.py --speed-calibration marks")):    # a4a45bd71
+        # the commit column: HEAD where the line still reads as the hand-rename left it, and the commit that
+        # made the rename where the prose was edited afterwards - 27f3266e0 (P124n nit 8) turned "All three sit
+        # on" into "The first three" and re-wrapped the bench sentence in docs/RELEASE-CHECKS.md; the tool is
+        # not asked to undo that edit, only to reproduce the rename onto the text the intake commit left
+        for rel, needle, sha in (("docs/RELEASE-CHECKS.md", "sit on `./saguaro.sh --bench`", "b2e85aa52"),
+                                 ("docs/RELEASE-CHECKS.md", "`saguaro-nightly.json` in the checkout", "HEAD"),
+                                 ("docs/SETUP.md", "Saguaro checks the Installer", "HEAD"),              # 2d4246a26
+                                 ("docs/SETUP.md", "restart Saguaro", "HEAD"),
+                                 ("src/core/glm_fast_path.cu", "saguaro.py --speed-calibration marks", "HEAD")):  # a4a45bd71
             with self.subTest(rel, needle=needle):
-                self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
+                self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, committed(rel, sha)))
 
     def test_idempotent_on_the_upstream_text(self):
         again = {rel: [Path(rel), renv.family_of(Path(rel)), self.texts[rel], False, False] for rel in self.FILES}
