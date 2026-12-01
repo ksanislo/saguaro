@@ -118,15 +118,21 @@ def dur(s) -> str:                                      # durations m:ss / h:mm:
         return "–"
     s = int(round(s))
     h, s = divmod(s, 3600)
-    m, s = divmod(s, 60)                                # (over 100 h the hours clamp: the column never grows)
-    return f"{min(h, 99)}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+    m, s = divmod(s, 60)
+    # (past 99 h the cell reads its top - "99:00:47" for 101 h would look like a real clock; the 8 cells hold)
+    return "99:59:59" if h > 99 else (f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}")
 
 
 def ago_s(s) -> str:                                    # ages compact: 45s, 2m, 1h 34m (the web agoShort())
     if s is None:
         return "–"
-    s = int(s)                                          # (over 999 h the hours clamp: the TIME cell stays 8)
-    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{min(s // 3600, 999)}h {(s % 3600) // 60}m"
+    s = int(s)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    # (past 999 h the same top as dur's: the honest clamp, and the TIME cell stays 8)
+    return "999h 59m" if s >= 1000 * 3600 else f"{s // 3600}h {(s % 3600) // 60}m"
 
 
 # the priority badge (the web PRIO, task f1): H / N / L in one cell; "set here" gets the dot
@@ -330,8 +336,8 @@ def speed(m: dict, width: int):
     kept = "off" if spec_off else f"{100 * acc / off:.0f}%" if (acc is not None and off) else "–"
     # (the four KPIs: the numbers sit in fixed fields, so the second column never slides when the first's change)
     grid = Table.grid(expand=True, padding=(0, 2))
-    h = num(hit)                                        # (the engine's facts can come as text: num() reads them)
-    hit_fix = nfix(100 * h if h is not None else None, 5, 1)
+    hit_n = num(hit)                                    # (the engine's facts can come as text: num() reads them;
+    hit_fix = nfix(100 * hit_n if hit_n is not None else None, 5, 1)   #  not `h` - that name is the history dict)
     grid.add_row(label("Time/token", nfix(ms, 5, 1), "ms"), label("VRAM hit", hit_fix, "%"))
     grid.add_row(label("Drafts kept", field(kept, 4)), label("Requests", nfix(totals.get("requests") or None, 5)))
     return Group(*lines, grid)
@@ -350,10 +356,13 @@ def now(m: dict, width: int):
     cnt = [("Writing", live.get("writing") if live.get("writing") is not None else n["writing"]),
            ("Reading", live.get("reading_n") if live.get("reading_n") is not None else n["reading"]),
            ("Queued", live.get("queued") if live.get("queued") is not None else n["queued"])]
-    # (the counts sit in fixed 2-cell fields too: a bigger number never lengthens the line)
-    out = [Text.assemble(*sum(([("  " + k + " ", MUTED), (f"{min(int(num(v) or 0), 99):>2}",
-                                           f"bold {INK}" if v else FAINT)]
-                               for k, v in cnt), []))]
+    # (the counts sit in fixed 2-cell fields too: a bigger number never lengthens the line - and past 99 the field
+    # reads "99+" rather than silently showing a count that isn't the count)
+    def cnt_cell(v):
+        iv = int(num(v) or 0)
+        return "99+" if iv > 99 else f"{iv:>2}"
+    out = [Text.assemble(*sum(([("  " + k + " ", MUTED), (cnt_cell(v), f"bold {INK}" if v else FAINT)]
+                                for k, v in cnt), []))]
     for c in chats:
         paused = bool(c.get("paused_for_priority"))
         word, tone = PAUSED if paused else STATE.get(c.get("state") or "", (c.get("state") or "idle", MUTED))

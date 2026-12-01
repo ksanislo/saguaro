@@ -327,6 +327,20 @@ class FixedColumns(unittest.TestCase):
             k = text(D.speed(m(rate, None, None, 0.5, 10, 12), 56)).splitlines()
             self.assertEqual([len(x) for x in k[:4]], [len(x) for x in a[:4]])
 
+    def test_the_clamps_read_their_top(self):
+        """S13 review: a duration past the field's top reads the top - "99:00:47" for 101 h would look like a real
+        clock - and a NOW counter past its 2 cells reads "99+" rather than a count that is not the count."""
+        self.assertEqual(D.dur(101 * 3600 + 47), "99:59:59")
+        self.assertEqual(D.dur(99 * 3600 + 59), "99:00:59")          # (the last honest reading under the top)
+        self.assertEqual(D.dur(3661), "1:01:01")
+        self.assertEqual(D.ago_s(1000 * 3600), "999h 59m")
+        self.assertEqual(D.ago_s(3725), "1h 2m")
+        m = {"live": {"state": "generating", "writing": 123, "reading_n": 5, "queued": 4, "chats": [],
+                      "conversations": []}}
+        out = text(D.now(m, 76)).splitlines()[0]
+        self.assertIn("Writing 99+", out)                              # (the honest cap; the line stays fixed)
+        self.assertIn("Reading  5", out)
+
     def test_the_request_and_gpu_columns_never_move(self):
         """The two Rich tables: the same rows with the smallest and the largest values render with their columns
         at the same places (the lines match in length, reading by reading)."""
