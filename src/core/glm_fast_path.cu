@@ -854,6 +854,14 @@ static int64_t avail_ram_now() {
 #endif
 }
 
+// the RAM the tier leaves free for the OS, the server and the page cache (SAGUARO_GLM_RAM_HEADROOM_GB): 6 GB, 16 GB
+// where the GPU's memory is the system's (upstream's ram_headroom_b, read here for the cap measured before the pool)
+static int64_t ram_headroom_b(bool unified) {
+    double head_gb = unified ? 16.0 : 6.0;
+    if (const char* h = getenv("SAGUARO_GLM_RAM_HEADROOM_GB")) head_gb = std::max(0.0, std::atof(h));
+    return (int64_t) (head_gb * 1073741824.0);
+}
+
 static void numa_pinned_free(void* p, size_t bytes) {
 #ifdef __linux__
     cudaHostUnregister(p);

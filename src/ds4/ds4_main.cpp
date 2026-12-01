@@ -1585,7 +1585,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (2048 tokens: the one-GPU chunk) is read in place
         const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
         size_t slot_len = 0;
-        const bool slot_covers_more = in_place && !abl && !r.cold &&
+        // (upstream's `!abl && !r.cold`: this serve has no per-request ablation or cold=1 - nothing here forces a
+        // cold read, so the take-back asks on the kept conversation alone)
+        const bool slot_covers_more = in_place &&
                                       slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
         if (in_place && !slot_covers_more) {
             from = n_state;
