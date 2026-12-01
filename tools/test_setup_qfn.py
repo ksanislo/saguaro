@@ -2388,5 +2388,108 @@ class ModelsPage(unittest.TestCase):
                                                                                                   #  not a need)
 
 
+class MacContextMP5(unittest.TestCase):
+    """The Mac QFN context menu, MP5 (g13's gate, opened from its side): the menu offers the 1M every other
+    engine offers BECAUSE the Metal window now rotates with the config's YaRN (window.cpp builds cs_ from
+    rope_scaling(); tests/qfn_metal_yarn_table_test.cpp holds the table's values to CUDA's formula), so past the
+    trained 262144 the written config carries the YaRN triple the CUDA writer writes - and at or below it it
+    carries no --rope-scaling at all: a Mac has no elastic switch (no K re-rotation), so a 32K config that said
+    "yarn, factor 4" would rotate its whole run at the 1M factor.  SAGUARO_YARN_ELASTIC stays out of every Mac
+    config (generate.cpp's Metal arm refuses it: one table for the whole process).  And g13's item 4: --context is
+    trusted by choose_context, so a past-262K size must be a whole 64K step up to 1M - refused, not fitted."""
+
+    def run_metal_setup(self, t, ctx, capture=True):
+        exe, models = t / "build-metal" / "qfn" / "strata", t / "models"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"x")
+        files = [models / "Qwen3.8-Flash-Next-GSQ-IQ3_S-00001-of-00003.gguf"]
+        pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 24.0}]}
+        quiet = [patch("sys.stdout", new=io.StringIO())] if capture else []   # (capture=False: refusal() is
+        with contextlib.ExitStack() as stack, patch.object(maya, "ROOT", t), \
+                patch.object(maya, "QFN_PROFILE", t / "no-profile.bin"), \
+                patch.object(maya, "mem_gb", return_value=(32.0, 20.0)), \
+                patch.object(maya, "qfn_metal_streams", return_value=False), \
+                patch.object(maya, "qfn_exe", return_value=exe), \
+                patch.object(maya, "tools_step", return_value=t / "tools"), \
+                patch.object(maya, "build_step", return_value={}), \
+                patch.object(maya, "qfn_files_step", return_value=files), \
+                patch.object(maya, "run", return_value=None), \
+                patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                patch.object(maya.S, "UI", None):
+            for p in quiet:
+                stack.enter_context(p)
+            return maya.set_up_qfn_metal(args(backend="metal", qfn_quant="gsq-iq3_s", context=ctx,
+                                              models_dir=models), {}, pc)
+
+    def test_the_menu_offers_the_1M_the_parity_rule_promises(self):
+        self.assertEqual(maya.QFN_METAL_CONTEXTS, [16384, 32768, 65536, 131072, 262144, 524288, 1048576])
+        self.assertEqual(max(maya.QFN_METAL_CONTEXTS), maya.QF.CONTEXT_MAX)   # 1M, the CUDA menu's top too
+        self.assertEqual([c for c in maya.QFN_METAL_CONTEXTS if c > maya.QF.YARN_ORIG_CTX],
+                         [524288, 1048576])                                    # the rows the writer scales
+
+    def test_a_1m_mac_config_writes_the_yarn_triple_and_no_elastic(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = self.run_metal_setup(Path(t), 1048576)
+            cfg = json.loads(p.read_text())
+        self.assertEqual(cfg["backend"], "metal")
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "1048576")
+        self.assertEqual(cfg["args"][cfg["args"].index("--rope-scaling") + 1], "yarn")
+        self.assertEqual(cfg["args"][cfg["args"].index("--rope-scale") + 1], "4")        # 1048576 / 262144
+        self.assertEqual(cfg["args"][cfg["args"].index("--yarn-orig-ctx") + 1], "262144")
+        self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])   # the exit-86 story: never a Mac story
+
+    def test_512K_writes_2_and_384K_writes_1_5_as_computed(self):
+        for ctx, scale in ((524288, "2"), (393216, "1.5")):   # the whole 64K steps past 256K, never rounded
+            with tempfile.TemporaryDirectory() as t:
+                p = self.run_metal_setup(Path(t), ctx)
+                cfg = json.loads(p.read_text())
+            self.assertEqual(cfg["args"][cfg["args"].index("--rope-scale") + 1], scale, str(ctx))
+            self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])
+
+    def test_at_or_below_the_trained_context_the_config_says_nothing_about_scaling(self):
+        for ctx in (32768, 262144):
+            with tempfile.TemporaryDirectory() as t:
+                p = self.run_metal_setup(Path(t), ctx)
+                cfg = json.loads(p.read_text())
+            self.assertNotIn("--rope-scaling", cfg["args"], str(ctx))     # the plain table, as every Mac config
+            self.assertNotIn("--rope-scale", cfg["args"], str(ctx))       #  before MP5 (writing the triple at 32K
+            self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])          #  would scale that whole run by 4)
+
+    def test_the_guard_refuses_a_past_262K_size_the_window_cannot_honor(self):
+        for ctx in (999999, 262208, 1114112):     # not a whole 64K step / one step past the trained / past 1M
+            with tempfile.TemporaryDirectory() as t:
+                out = refusal(lambda: self.run_metal_setup(Path(t), ctx, capture=False))
+            self.assertIn("whole 64K steps", out, str(ctx))               # refused before any context line: the
+            self.assertNotIn("context: ", out, str(ctx))                  #  CUDA rule's wording, on the Mac now
+
+    def test_the_recommendation_still_stands_where_it_was(self):
+        for ram, want in ((32.0, 32768), (128.0, 65536)):
+            with tempfile.TemporaryDirectory() as t:
+                with patch.object(maya, "choose_context", return_value=32768) as cc:
+                    run_metal_setup_ctx(Path(t), ram)
+                self.assertEqual(cc.call_args.args[2], maya.QFN_METAL_CONTEXTS)
+                self.assertEqual(cc.call_args.args[3], want)   # (the 32K / 64K recommendation, unchanged by MP5)
+
+
+def run_metal_setup_ctx(t, ram):
+    """set_up_qfn_metal's context question alone, at ram GiB (the recommendation row MacContextMP5 checks)."""
+    exe = t / "build-metal" / "qfn" / "strata"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"x")
+    with patch.object(maya, "mem_gb", return_value=(ram, ram * 0.6)), \
+            patch.object(maya, "qfn_metal_streams", return_value=False), \
+            patch.object(maya, "qfn_exe", return_value=exe), \
+            patch.object(maya, "tools_step", return_value=t / "tools"), \
+            patch.object(maya, "build_step", return_value={}), \
+            patch.object(maya, "qfn_files_step", return_value=[t / "m.gguf"]), \
+            patch.object(maya, "run", return_value=None), \
+            patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+            patch.object(maya, "ROOT", t), patch.object(maya, "QFN_PROFILE", t / "no-profile.bin"), \
+            patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+        maya.set_up_qfn_metal(args(backend="metal", qfn_quant="gsq-iq3_s", context=32768,
+                                   models_dir=t / "models"), {},
+                              {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 24.0}]})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -360,6 +360,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_gate_test tests/program/batch_gate_test.cpp)
   target_include_directories(batch_gate_test PRIVATE include)
   add_test(NAME batch_gate_test COMMAND batch_gate_test)
+  # the rotation table's values (MP5): rope_table_rows.hpp - the math the Metal window fills its cs_ from - against
+  # a float64 transcription of CUDA's build_rope_table_range: header-only math, no GPU, no Metal (a CPU-only gate
+  # for the Mac's YaRN angles, mscale and switch point)
+  add_executable(qfn_metal_yarn_table_test tests/program/qfn_metal_yarn_table_test.cpp)
+  target_include_directories(qfn_metal_yarn_table_test PRIVATE include)
+  add_test(NAME qfn_metal_yarn_table_test COMMAND qfn_metal_yarn_table_test)
   # SAGUARO_STAGE_SERVE: the layer split's stages' cores, by their GPUs' NUMA nodes and their layers (header-only)
   add_executable(stage_cores_test tests/program/stage_cores_test.cpp)
   target_include_directories(stage_cores_test PRIVATE include)
