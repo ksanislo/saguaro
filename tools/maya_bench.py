@@ -167,9 +167,11 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
                 said = "MTP drafts off (--mtp-max-t 1)" if re.search(r"\bmtp_max=1\b", text) else drafter
             elif flag("--mtp"):
                 said = "MTP drafts off (--mtp-max-t 1)" if flag("--mtp-max-t") == "1" else drafter
-        said = said or "no drafting"
     acc = sum(x["d_acc"] for x in answers)
     off = sum(x["d_off"] for x in answers)
+    # (no branch above said anything: this is where every family's answer comes from - the merge kept dev's
+    #  `said = said or "no drafting"` at the end of that block as well, which filled `said` before this line could
+    #  see it, so a run whose engine kept 150 of 200 drafts was still reported as "no drafting")
     if not said:                             # (drafts offered: drafting was on, whatever the log called it)
         said = "drafting on" if off > 0 else "no drafting"
     return said + (f", {100.0 * acc / off:.0f}% of drafts accepted" if off > 0 and acc <= off else "")
