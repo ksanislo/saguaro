@@ -164,7 +164,9 @@ function Throughput({m}) {
   const mostlyCached = rstates.length > 0 && rReused > rNew;
   const prefill = readingN ? (mostlyCached && (rStaging || !live.prefill_tok_s) ? null : (live.prefill_tok_s || 0)) : null;
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
-  const ms = gen && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
+  // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
+  //  step time: their total rate is not one answer's pace)
+  const ms = many && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
   const hit = fresh && tn.vram_hit != null ? 100 * tn.vram_hit : last && last.hit_rate != null ? 100 * last.hit_rate : null;
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
@@ -473,7 +475,7 @@ const TIER_SETS = {
   // Inkling 2 (saguaro-ik2): every expert in VRAM (the resident path), or a tier of them with the rest in pinned RAM -
   // fetched over PCIe by the GPU or computed by the CPU lane (the offload path)
   ik2: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the GPU fetched from pinned RAM"},
+    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the GPUs copied from pinned RAM"},
     {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, sub: "experts the CPU lane computed from RAM"},
   ],
   // Qwen3.8-Flash-Next (saguaro-qfn, INFO engine_kind=qfn): the CPU computes the experts VRAM does not hold, from
@@ -610,6 +612,9 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
                    `${fmt(n.eg_lookup_reads || 0)} read from the SSD`;
           tip = tip.charAt(0).toUpperCase() + tip.slice(1);
         }
+        // (Inkling 2's mode A - lane parity off: drafting, the split - has no CPU lane: every expert runs on a GPU)
+        if (x.key === "cpu" && eng && eng.engine_kind === "ik2" && eng.lane === 0)
+          tip = "no CPU lane in this mode: every expert runs on a GPU";
         return html`<div class=${`mtile${v != null && v === 0 ? " is-zero" : ""}`} key=${x.key} title=${tip}>
           <span class="lbl">${x.label}</span>
           <b><span class="slot w4">${v == null ? "\u2013" : fmt(v, x.digits)}</span><span class="u">${x.unit.trim()}</span></b>
@@ -935,10 +940,14 @@ export function totalsStrip(t, lg = {}) {
   const readS = t.read_s != null ? t.read_s : t.prompt_ms / 1000, writeS = t.decode_s != null ? t.decode_s : t.decode_ms / 1000;
   const out = [{parts: [["Since ", 0], [since, 1]]},
                {parts: [["Read ", 0], [compact(read), 1]]
-                .concat(readS > 0 && read > 0 ? [[" at ", 0], [fmt(read / readS), 1], [" tok/s", 0]] : [])},
+                .concat(readS > 0 && read > 0 ? [[" at ", 0], [fmt(read / readS), 1], [" tok/s", 0]] : []),
+                title: "every request's tokens over all their time: a mean over the requests since the start, " +
+                       "not one answer's pace (Throughput shows that)"},
                {parts: [["Reused ", 0], [compact(t.reused), 1]]},
                {parts: [["Written ", 0], [compact(t.output_tokens), 1]]
-                .concat(writeS > 0 && t.output_tokens > 0 ? [[" at ", 0], [fmt(t.output_tokens / writeS, 1), 1], [" tok/s", 0]] : [])}];
+                .concat(writeS > 0 && t.output_tokens > 0 ? [[" at ", 0], [fmt(t.output_tokens / writeS, 1), 1], [" tok/s", 0]] : []),
+                title: "every request's tokens over all their time: a mean over the requests since the start, " +
+                       "not one answer's pace (Throughput shows that)"}];
   // the loop guard: the loops it saw and what it did about them (/metrics' loop_guard_* counters, here only; the
   // request rows say where), or that it is off
   const did = [[lg.penalised, "cut with a short penalty"], [lg.thinking_closed, "closed the thinking"],

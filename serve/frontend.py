@@ -1495,7 +1495,7 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, inkling: bool = False,
-                 inkling_note: bool = False):
+                 inkling_note: bool = False, quoted_think_end: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1504,6 +1504,8 @@ class OutputParser:
         # MiniMax's </mm:think>, Hy4's suffixed tag and QFN's are single tokens too); a vocabulary with none - Inkling
         # 2, whose reasoning ends at segment marks - keeps the text search.
         self.token_only_end = token_only_end
+        self.quoted_think_end = quoted_think_end   # (#1407: a template whose thinking ends as text keeps a quoted tag)
+        self._think_tail = ""
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
@@ -1780,7 +1782,11 @@ class OutputParser:
             delta = self.dsml.feed(delta)
         return self._feed(delta)
 
-    def _feed(self, delta: str) -> list[Event]:
+    def _reasoning(self, text: str) -> Event:
+        self._think_tail = (self._think_tail + text[-2:])[-2:]
+        return Event("reasoning", text)
+
+    def _feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.finished:
             return []
         self.buf += delta
@@ -1798,12 +1804,24 @@ class OutputParser:
                 if i < 0:
                     keep = self._hold(self.buf, (THINK_END,))
                     if len(self.buf) > keep:
-                        out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
+                        out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 if i:
-                    out.append(Event("reasoning", self.buf[:i]))
-                self.buf = self.buf[i + len(THINK_END):]
+                    out.append(self._reasoning(self.buf[:i]))
+                    self.buf = self.buf[i:]
+                after = self.buf[len(THINK_END):]
+                if self.quoted_think_end:
+                    # GLM can use the same token for a literal and for the protocol boundary.
+                    before, quote = self._think_tail[-2:-1], self._think_tail[-1:]
+                    if quote in ("`", '"', "'") and (not before or before.isspace() or before in "([{<=:,;"):
+                        if not after and not final:
+                            return out
+                        if after.startswith(quote):
+                            out.append(self._reasoning(THINK_END))
+                            self.buf = after
+                            continue
+                self.buf = after
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
@@ -1914,6 +1932,8 @@ class OutputParser:
         if self.finished:
             return []
         out = self._feed(self.dsml.finish()) if self.dsml is not None else []
+        if self.state == "reasoning" and self.quoted_think_end and self.buf:
+            out += self._feed("", final=True)
         if self.finished:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:

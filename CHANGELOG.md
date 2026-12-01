@@ -21,7 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.5 (unreleased - draft)
 
-Based on Project Maya v1.1.86. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
+Based on Project Maya v1.1.87. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
 the one item marked as such.
 
 **Reliability (Qwen3.8-Flash-Next)**
@@ -281,6 +281,35 @@ the one item marked as such.
   bar - rather than show its own numbers as "…", and a duration or counter past its field's top reads the top
   ("99:59:59", "99+"). *(docs/MONITOR.md)*
 
+**Upstream (Project Maya v1.1.87)**
+- **The dashboard stopped offering an update you already installed** (#1411): the update check now asks git whether
+  this folder already holds the release's tag, so a release whose `VERSION` file was left at the one before (upstream
+  v1.1.86's) is not offered again after every update - each click used to load the model over.
+- **Inkling 2 on several GPUs: a short prompt starts sooner.** A prompt of 9 to 64 tokens now reads its experts
+  through every GPU as a longer one already did; on three V100s a 21-token prompt lost about 1.7 s carrying the other
+  cards' experts and the host's through GPU 0's link alone. The same bits, and `SAGUARO_IK2_PFX_SHORT=0` gives the
+  old single-link path back.
+- **Inkling 2 on several GPUs: the Monitor's numbers are true.** VRAM hit, *From RAM* and the decode figure with
+  drafting on read 100% and 0 there, because a pick another card took from RAM counted as held; GPU 0's memory line
+  is now listed part by part - weights, K/V in VRAM and in RAM, the work buffers, the prompt pass, the drafter by
+  name, the verify window - and a card with no CPU lane says so on the *On the CPU* tile.
+- **Inkling 2: a Q8_0 drafter keeps its 8 bits on Volta too** (its blocks were expanded to 16 there), so it takes
+  less VRAM and more experts fit beside it, with the same answers.
+- **Inkling 2's `--drafting auto` measures once again after an update**: its remembered line names the engine build
+  that measured it, so a choice made by an older release is not reused for a path this one made faster. The other
+  builds' lines stay, so each finds its own again.
+- **Fix: a crash at load on builds made with gcc 13** (#1416): the DeepSeek CPU lane's form check walked a small
+  list that had gone out of scope; the lists are named arrays now.
+- **Fix: a GLM answer that quotes `</think>` keeps the quote in its reasoning** (#1407) where the tokenizer has no
+  end-of-thinking token - everywhere else that token closes the reasoning, as 1.2.5 already does.
+- **Fix: an Inkling 2 tool result goes back under its tool's name.** The template writes a result's header as
+  `<|message_tool|>NAME`; the OpenAI and Anthropic adapters pass a call's `id`, a result's `tool_call_id`
+  (Anthropic's `tool_use_id`) and a tool message's `name` to it now, where they kept them for other models only - a
+  nameless result was why the turn after a tool call could come back empty (#1395).
+- **Docs:** running on selected GPUs under ROCm (#1408): `docs/ROCM-DEVICE-ALLOWLIST.md`. Not taken: upstream's
+  `DS4_ARENA_THP` row (#1391) - this DeepSeek engine asks the arena for huge pages under `DS4_COPY_THP` already, so
+  the row would document a switch that does nothing here.
+
 **Upstream (Project Maya v1.1.85 - v1.1.86)**
 - **Taken in** - the full list is in the section below: Inkling 2 Mini's engine work (the split over three to eight
   GPUs, the split's misses over every card's link, the prompt's prefix passes, the drafter borrow, the prompt
@@ -431,6 +460,47 @@ Based on Project Maya v1.1.78.
   README's speed tables brought to v1.1.78's and a "Measured on Saguaro" table; an upstream intake is one rename command.
 - Project Maya v1.1.76 - v1.1.78 taken in (the Maya Qwen path dropped: QFN runs on saguaro-qfn).
 - **Not run on a card in this release:** the Hy4-Flash engine (built and syntax-checked; not run on a card).
+
+### Upstream Project Maya v1.1.87 taken in (2026-12-01)
+
+- **Inkling 2** (`src/ik2`, reconciled as U87 with our 1.2.5 offload, elastic K/V and `--tp` work): a prompt pass of
+  more tokens than a verify window takes the prefix-pass split (`pfx_plan`, `PfxPass` in `forward`), so a short prompt
+  on the split reads its experts through every GPU (`SAGUARO_IK2_PFX_SHORT=0` for the old path); the STAT counters fold
+  the peers' and the part mode's own RAM fetches into GPU 0's (`off_now`), print every 32 tokens with drafting on as
+  well, and take no rate from a reading microseconds after the last; the load measures each device's parts
+  (`VramParts`) and the VRAM line gains `kv_ram=` / `act=` / `prompt=` / `drafter=` / `window=`, INFO gains `lane=`;
+  an expert pinned late copies its pinned pieces (`pin_edge`); `--drafting auto`'s remembered choice is its engine
+  build's (`ik2_draft_key.hpp` + `maya_build_id.h`, its own line read and no other build's); a Q8_0 drafter's matrices
+  stay 8 bits on Volta (`q8_tile` on `mma.m8n8k4`, `ik2_draft.cu`); its kernels test covers 5 and 11 tokens
+  (`tests/ik2_kernels_test.cu`, a card test).
+- **Server, Monitor and the update check** (`serve/`): `Updater.holds()` (#1411), the parser's `quoted_think_end`
+  (#1407, wired to our GLM template alone - the `glm_dsa` half of upstream's condition is not a Saguaro template),
+  words after an engine's INFO line without an `=` are not engine facts, the Monitor's Decode figure takes its
+  milliseconds from the engine's own line while several chats answer, and the totals strip's two speeds say in their
+  tooltip that they are a mean over every request (ours is the wall-clock `read_s` / `decode_s` figure, and the strip
+  is ours, so upstream's "overall" wording went into the tooltip rather than the text).
+- **DeepSeek**: the CPU lane's form check no longer walks a list that went out of scope (#1416,
+  `src/ds4/ds4_lane_parity.cpp` - named arrays and `std::span`; the same pattern was grepped for over `src/`,
+  `include/`, `tests/` and `engines/`: no other copy, and the ternary-of-`std::vector` form is not the bug). That file
+  is built only by Ling's parity target, which this tree does not build; it passes `g++ -fsyntax-only` both with and
+  without `-DMAYA_LING_SWIGLU`.
+- **Docs**: `docs/ROCM-DEVICE-ALLOWLIST.md` (#1408), with the service unit and the wording renamed for Saguaro.
+- **Not taken**: `MAYA_DS4_ARENA_THP` and its `docs/SETTINGS.md` row (#1391) - this engine's arena asks for huge
+  pages under `DS4_COPY_THP` / `DS4_COPY_HUGETLB` already, so the row would document a switch that does nothing here;
+  `serve/test_glm_dsa_api.py` stays deleted by path (the glm-dsa serve path stays off, as since U84a), so its
+  `lane=` note went with it; Inkling 2 Small's setup entry and Models-page fields stay 1.2.6; upstream's own
+  `## v1.1.87` CHANGELOG section does not come into our history (our upstream entries stop at v1.1.50; the intake
+  sections above are the record). `e2bae9e38` (#1395, tool-call ids and names) was already ours from the PR intake:
+  our adapters and our copy of `serve/test_inkling2_frontend.py` stayed, and upstream's duplicated test class - which
+  adds only a `glm_dsa` case this tree has no flag for - was dropped.
+
+- **One break found on the way, fixed here**: the HIP `Range` of `src/ik2/ik2_vmm.hpp` for a ROCm without the virtual
+  memory API had no `resv.base` - the field the expert-pool give-way has read since the batch 6 - so `saguaro-ik2` did
+  not compile there at all; it built wherever `hipMemCreate` exists, which is every card test we run. The tool that
+  found it is `tools/hip_syntax_check.py` (gfx1201), where 81 of the 86 compiles are clean and the five that are not
+  are files this tree does not build - `src/ling`'s three, whose include path needs a target there is no target for,
+  and `glmd_batch.cu` / `glmd_dec.cu`, whose glm-dsa headers were dropped by path in M1; all five fail the same way on
+  the commit before this intake.
 
 ### Upstream Project Maya v1.1.85 - v1.1.86 taken in (2026-11-30)
 

@@ -667,5 +667,6 @@ class ToolRoundTripHttp(unittest.TestCase):
         self.assertIn("It is 18C in Paris.", json.dumps(out))
         self.assertIn(ToolRoundTrip.NAMED, self.sent())
 
+
 if __name__ == "__main__":
     unittest.main()

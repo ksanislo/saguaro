@@ -554,6 +554,7 @@ inline size_t granule_rounding(int) { return 0; }
 struct Range {
     int dev = -1;
     size_t gran = 0, cap = 0, mapped = 0, unit = 0;
+    uintptr_t base = 0;   // (0 always here: kv_take skips a pool whose reservation is 0, which is this build's answer)
     uint8_t* ptr() const { return nullptr; }
     bool open(int, size_t, size_t, std::string& err) {
         err = "a HIP build without the virtual memory API";
