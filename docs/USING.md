@@ -49,7 +49,8 @@ config's `cors_origins` lists ([SETUP.md](SETUP.md#web-pages-on-another-address)
 are refused with 403, and the rows marked **own page** - the ones that change what every client gets - are
 answered only for Saguaro's own page and only with an `application/json` body (else 415). Answers: 400
 `invalid_request_error` naming what in the body could not be read, 404, 409 (busy, or refused while a supervisor
-owns the models), 413 (a body over `SAGUARO_MAX_BODY_MIB`), 500 (a stored response that failed), and 503 with a
+owns the models), 413 (a body over `SAGUARO_MAX_BODY_MIB`), 500 (a non-stream response whose run failed - GETting
+a stored one that failed is a 200 of the stored body), and 503 with a
 `Retry-After` while the model loads, switches models or updates. While a **loading** page's engine is still
 starting, every route but the page's files and `/health` answers 503 `the model is loading`.
 
