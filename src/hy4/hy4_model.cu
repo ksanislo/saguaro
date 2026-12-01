@@ -2060,13 +2060,22 @@ struct Model::Impl {
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
         return (double) nix * (double) o.max_ctx * (double) kv_rb();
     }
+    // HY4_KV_VRAM_ELASTIC: on by default on NVIDIA; on AMD off unless set to 1 for 1.2.5 - the 12-01 release sweep's
+    // RX 9070 XT refused an 8K prompt ("cannot back ... more of layer 0's cache at position 6144") with it on
+    static bool kv_elastic_wanted() {
+        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+#if defined(MAYA_USE_HIP)
+        return e && *e && std::atoi(e) != 0;
+#else
+        return !(e && *e && std::atoi(e) == 0);
+#endif
+    }
     // (G4) whether the whole-context VRAM rows live as an elastic reservation this build and run: the plan then
     // charges one step of rows, not the context (el::charged_rows).  Where the rows really are one whole-context
     // allocation - HY4_KV_VRAM_ELASTIC=0, or a HIP build whose ROCm or GPU has no virtual memory API - the plan
     // charges the whole thing, as that allocation really costs.
     bool vram_lazy() const {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (e && *e && std::atoi(e) == 0) return false;
+        if (!kv_elastic_wanted()) return false;
 #if defined(MAYA_USE_HIP)
         return hip_vmm_here();   // (G12: ROCm's own VMM, where this build and these GPUs have it)
 #else
@@ -4342,8 +4351,7 @@ struct Model::Impl {
     // the whole-context rows: reserve instead of cudaMalloc where HY4_KV_VRAM_ELASTIC is on (default) and the GPU
     // manages virtual memory; the reservation or the driver's calls failing keep the plain allocation, as before
     bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t rb = kv_rb(), bytes = (uint64_t) rows * rb;
@@ -4379,8 +4387,7 @@ struct Model::Impl {
     // behind them (kv_grow_pool)
     bool kv_reserve_pool(Layer& l, Gpu& gp, size_t rows, std::string& err) {
         const size_t rb = (size_t) g.ix_dim * pool_b();
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t bytes = (uint64_t) rows * rb;
@@ -4526,8 +4533,7 @@ struct Model::Impl {
     // the whole-context rows: reserve instead of hipMalloc where HY4_KV_VRAM_ELASTIC is on (default) and this GPU
     // manages virtual memory; a reservation or a driver call failing keeps the plain allocation, as before
     bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t rb = kv_rb(), bytes = (uint64_t) rows * rb;
@@ -4561,8 +4567,7 @@ struct Model::Impl {
     // (G4) the indexer's pooled keys: the same elastic reservation on the group scale
     bool kv_reserve_pool(Layer& l, Gpu& gp, size_t rows, std::string& err) {
         const size_t rb = (size_t) g.ix_dim * pool_b();
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t bytes = (uint64_t) rows * rb;
