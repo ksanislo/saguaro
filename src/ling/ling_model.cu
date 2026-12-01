@@ -994,7 +994,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         elastic_kv_ = ekv;
         yarn_elastic_ = ling_env_on("SAGUARO_LING_YARN_ELASTIC", true) && c_.ctx_train > 0 && o_.ctx > c_.ctx_train;
         if (yarn_elastic_) yarn_factor_ = (double) o_.ctx / (double) c_.ctx_train;
-        {
+        if (elastic_kv_ || yarn_elastic_) {   // (both off: the startup says nothing it did not say before this
+                                              //  feature existed - stdout of a plain start is unchanged)
             const std::string kv_why =
                 elastic_kv_ ? "" : (why != nullptr ? std::string(" (") + why + ")" : std::string());
             const std::string yarn_why =
