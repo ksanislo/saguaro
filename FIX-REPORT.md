@@ -1,7 +1,9 @@
 # L2 FIX-REPORT - round 1 (review of the pause/stack/saved-conversations round, 79c236a23..e5e36ad7c)
 
 Fixes for `REVIEW-RESULT.md` (verdict FIX-FIRST) on the L2 branch. Each finding: what changed (or
-why not), which commit, how it was checked. Steps ran one at a time; nothing GPU was run - the
+why not), which commit, how it was checked. The record this replaces is `0c0350a5f:FIX-REPORT.md`
+(the L0 round's report, kept whole in git); `FIX-REPORT-u84b.md` and this round's `REVIEW-RESULT.md`
+are left exactly as they are. Steps ran one at a time; nothing GPU was run - the
 sm_75 engine and the test binaries were only compiled in `scratch/l2-cfg`. `serve/server.py`,
 `serve/qfn_engine.py` and `engines/` were not touched (nothing to extract: the fixes are setup-side
 and engine-side, not wire-side).
