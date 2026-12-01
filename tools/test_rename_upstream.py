@@ -33,6 +33,8 @@ def run(*files):
 def upstream(rel):
     """v1.1.78's own text for a path (the M1 intake's input; the tag is local, git only)"""
     got = subprocess.run(["git", "show", f"v1.1.78:{rel}"], cwd=ROOT, capture_output=True, text=True)
+    if got.returncode != 0 and "invalid object name" in got.stderr:   # (a checkout without upstream's tags: CI)
+        raise unittest.SkipTest("upstream tag v1.1.78 is not in this checkout")
     assert got.returncode == 0, got.stderr
     return got.stdout
 
