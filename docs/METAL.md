@@ -20,8 +20,9 @@ YaRN switch is NVIDIA / AMD only, so the Mac menu stops at the trained context u
 window's K/V is backed lazily as a conversation grows, so a longer context costs only what a conversation reads.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
-Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), but the
-Saguaro team has no Mac and has not run it with the real model. If you try it on a Mac, please tell us how it went in a
+Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
+Qwen3.8-Flash-Next runs on an Apple M2 Max with 32 GB (GSQ-RCO IQ3_S: [Speeds](SPEEDS.md)); GLM-5.3-Flash on Metal
+has not been run with the real model here. If you try it on a Mac, please tell us how it went in a
 [GitHub issue](https://github.com/ksanislo/saguaro/issues): the chip and its unified memory, the model, the speed
 `./saguaro.sh --bench` prints, and anything that went wrong (`./saguaro.sh --report` collects the details).
 
@@ -60,7 +61,8 @@ not resident, and so on the SSD.
 
 ## Speed
 
-Not measured by the Saguaro team yet (no Mac): your `./saguaro.sh --bench` numbers are welcome in an issue. What to expect:
+Qwen3.8-Flash-Next GSQ-RCO IQ3_S on an Apple M2 Max (32 GB): see [Speeds](SPEEDS.md). Your `./saguaro.sh --bench` numbers on
+other Macs are welcome in an issue. What to expect:
 with less unified memory than the model, part of the experts come from the SSD as a conversation needs them, and decode
 is bound by those reads rather than by the GPU - so MTP drafting is off then (`SAGUARO_GLM_MTP_DECODE=1` turns it on). A
 Mac that holds every expert (128 GB and more for the smaller quants) decodes from memory, where drafting pays.

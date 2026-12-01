@@ -7856,12 +7856,12 @@ def qfn_mtp_entry() -> dict:
 def qfn_about() -> str:
     m = qfn_entry()
     return (f"Qwen's Qwen3.8-Flash-Next itself (125B, 10 of 512 experts a token) in unsloth's GGUFs (UD-Q4_K_XL "
-            f"{m['download_gb']:.0f} GB, Q8_0 177 GB) on its own engine, saguaro-qfn (from Strata); one GPU with "
+            f"{m['download_gb']:.0f} GB, Q8_0 188 GB) on its own engine, saguaro-qfn (from Strata); one GPU with "
             "about 96 GB of RAM is the layout it was measured on (16 GB cards; smaller cards and less RAM run it "
             "too, slowly, and only a PC that cannot hold the model at all is refused): on AMD one RDNA "
             "3 / 4 card (measured on an RX 9070 XT), on NVIDIA one card, or the layers split across up to four equal "
             "ones (the live server: 4x Tesla T4) - the experts the cards do not hold in RAM, the rest read from the "
-            "SSD; MTP drafting, tool calls, up to a 256K context; pictures with its vision tower (the reader starts "
+            "SSD; MTP drafting, tool calls, up to a 1M context (past 256K by YaRN, per conversation); pictures with its vision tower (the reader starts "
             "when the first one arrives). Not CYBER-FROST: the model as Qwen released it (CYBER-FROST-3.8-PS is "
             "offered as a quant of its own, in the quant list).")
 
