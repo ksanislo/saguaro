@@ -9772,7 +9772,9 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
     svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # (poll 0.05, not the 0.5 default: shutdown() waits out the loop's sleep - every test class that starts a
+    #  server per test paid a fixed 0.5 s in tearDown for it, and the loading page's hand-over waits on it too)
+    threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
 
@@ -10238,7 +10240,7 @@ def serve_loading(state: LoadState, host="127.0.0.1", port=8095, allow=()) -> Th
     networks answered (parse_allow) - set before the first connection, kept when the real service takes over."""
     httpd = Server((host, port), make_loading_handler(state))
     httpd.allow = list(allow)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
 
