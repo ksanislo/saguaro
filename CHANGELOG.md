@@ -267,6 +267,19 @@ the one item marked as such.
   in the folder that engine actually lives in, and both sides of an A/B start from one engine command - so a
   batch-vs-solo pair can no longer read as a speed difference between the commits (one such pair faked -25.9 %
   decode).
+- **The terminal Monitor's columns never shift:** a state word changing (Thinking, 8 cells, to **Tool call**, 9) or a
+  number growing moved every column after it, because a column took the width of whatever stood in it and the header
+  used other widths still. Every table's column now has one fixed width - the longest value it can ever hold (state
+  words, High/Normal/Low, #ID to five digits, context to "10.0M", cache "999.9 GB", took "99:59:59") - pad, and a
+  value that could still grow takes a k/M suffix rather than widening; the conversation's words are the one column
+  that flexes, and they are filled to their cell, so the header and every row share the same grid at any width and
+  the 80-column fold holds. The same fixed fields hold the Throughput card's numbers (the big digits - past 999.9
+  with a k suffix, so twelve chats of a fast small model read 1.2k rather than a wrong 999.9 - its DECODE and
+  PREFILL lines and the four KPIs: 9.9 -> 100 -> 1,234 never changes a line's length) and the GPUs and Recent
+  requests tables' numeric columns; a box too narrow for a table's whole fixed set (Rich counts each cell plus
+  the padding beside it) gives up whole columns - Recent requests its API and Prefill, the GPUs table its Load
+  bar - rather than show its own numbers as "…", and a duration or counter past its field's top reads the top
+  ("99:59:59", "99+"). *(docs/MONITOR.md)*
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers
