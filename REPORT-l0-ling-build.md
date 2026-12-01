@@ -52,6 +52,11 @@ the two compile errors.
   (8) at a time, and `mv_heads` is documented as "H jobs alike but for their offsets … each row's
   sums as mv's" (`v1.1.84:src/ds4/ds4_iq.cuh:166`), so the adapter hands `mv()` the H offset jobs:
   the same kernels, the same bits, one launch per 8 heads instead of the heads kernel's one.
+  (Round 1's review: that sentence described the intent, not what landed - the adapter advanced each
+  head's `y` in bytes while the kernel and every caller count float elements, so heads 1..H-1 wrote
+  over the heads before them; fixed, and given the tests it should have landed with, in the fix
+  round - see "Review round 1" at the end. Nothing here claimed those bits had been *measured*: no
+  call of `mv_heads` ran anywhere, which is open question 5.)
 - `src/hy4/ds4/ds4_iq_cpu.cpp` +53 lines: the four `MAYA_LING_SWIGLU` regions of
   `v1.1.84:src/ds4/ds4_iq_cpu.cpp` (:1828 `gu_rows_post_clamp`, :1879 the gate/up epilogue, :1894 the
   split-rows path, :1980 the q4x epilogue). Ling hands the CPU lane a **negative** limit
@@ -105,8 +110,18 @@ the note that U84b step 3 wrote now says what is owed instead of what fails - th
 Checked both ways: `cmake -S . -B scratch/l0-cfg` over the edited file rc=0 and `ninja -t query all`
 lists all five (the same list `hy4_experts_test` / `hy4_kernels_test` are in); a plain
 `cmake -S . -B scratch/l0-cfg-default` (no CUDA, no HIP - the CPU-only configure the round-3 review
-re-ran) is rc=0 too and its `all` holds **no** ling target at all, because the whole block sits
-behind the GPU condition - a CPU-only PC still builds exactly what it built before.
+re-ran) is rc=0 too and its `all` holds **no** ling target, because tests are off there by default.
+(Round 1's review: the reason is that, not the GPU condition - put `-DMAYA_BUILD_TESTS=ON` on that
+same CPU-only x86 configure and `make help` lists `ling_gu_clamp_test`, which sits behind
+`MAYA_NATIVE_EXPERTS` (`CMakeLists.txt:1613/1618`), `MAYA_BUILD_TESTS` (`:1718`) and `MAYA_CPU_X86`
+(`:1726`) and never behind a GPU condition, and ctest runs it - a CPU-only test, green. What the GPU
+condition does keep out of a CPU-only `all` are the others - `saguaro-ling`, `ling_kernels_test`,
+`ling_mixed_gu_test` behind the engine's own gate (`:1148`), and `ling_unit_test` plus the fix
+round's `ling_mv_heads_test` behind the whole `if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)` they sit in
+(`:377`; that one needs no card to *run*, only a GPU-configured build to exist in, which is how it
+was run here). So a CPU-only PC builds one ling-named test with tests on and
+none with them off: `ling_gu_clamp_test`, which is CPU-only, green, and at the base was
+`EXCLUDE_FROM_ALL` - step 2 dropping that is what put it in a CPU-only plan.)
 
 ## Step 3 - the offer: lifted for what builds, kept where nothing was compiled
 
@@ -211,11 +226,13 @@ points a reader at them for the port.
 
 ## Open questions
 
-1. **`mv_heads` is the slow shape here.** The adapter gives the bits and costs a launch per 8 heads
-   where upstream has one `mv_heads_kernel` launch (plus its `mv_heads_reg_kernel` /
-   `mv_heads_rows_kernel` short-row forms, which is where Hy4's k_b/v_b decode time went down). It
-   needs a card measurement on a Ling GGUF before anyone can say what it costs; taking upstream's
-   kernel family into `src/ling` (or landing it in `src/ds4` as its own commit) is the follow-up.
+1. **`mv_heads` is the slow shape here.** The adapter costs a launch per 8 heads where upstream has
+   one `mv_heads_kernel` launch (plus its `mv_heads_reg_kernel` / `mv_heads_rows_kernel` short-row
+   forms, which is where Hy4's k_b/v_b decode time went down). It needs a card measurement on a Ling
+   GGUF before anyone can say what it costs; taking upstream's kernel family into `src/ling` (or
+   landing it in `src/ds4` as its own commit) is the follow-up. That "the same bits" is now something
+   a card can check rather than something this report asserts: `ling_mv_heads_parity_test` (the fix
+   round) compares it against the hand-built jobs.
 2. **The Models page now lists the three Ling sizes on every PC**, because `catalog()` has no
    backend notion of its own (it reads NVIDIA cards through `this_pc()`); on an AMD PC the setup
    still refuses in step 1, before anything is downloaded. If the manager wants the page silent
@@ -229,10 +246,82 @@ points a reader at them for the port.
    round 3's nit, which the lifted gate makes reachable on NVIDIA (a pre-Volta card, a CPU without
    AVX2, Windows + AMD). Six strings to rename to `saguaro-ling` if the manager wants them to match
    the file the setup builds - though the engine's own usage line still prints `maya-ling`, so a
-   reader may prefer them kept as the engine's name. Not touched here.
+   reader may prefer them kept as the engine's name. *Landed in the fix round: the six refusals and
+   that function's own doc line say `saguaro-ling` now; the module header and its planner comments
+   keep the engine's name, which is what it prints.*
 5. **No end-to-end Ling run** (no GGUF on this box): what is proven is the build, the engine's own
    kernel / clamp / mixed-type tests, the setup's offer and its config plumbing under test - not a
-   served answer. The first real card run is a manager step with a card and 37 GB free.
+   served answer. The first real card run is a manager step with a card and 37 GB free; the fix
+   round's `ling_mv_heads_parity_test` is the smaller card run that comes first (no GGUF, a minute),
+   and `ling_kernels_test` / `ling_mixed_gu_test` / `ling_gu_clamp_test` are the ones to re-run there.
 6. Unchanged from round 3 and untouched here: `serve/server.py`'s ling hunks still have no direct
    test of their own, and `serve/models.py:214`'s `model_file_of` reads `--gguf`/`-m` where
    `trained_context_of` reads `--model`.
+
+## Review round 1 - the blocker, the nits, and what a card still owes
+
+`REVIEW-RESULT.md` (round 1) said FIX-FIRST on one finding: the adapter's `y` heads. Its five nits are
+the report's wrong reason, the missing test, the duplicated batch size, the `maya-ling` naming and the
+Models page listing Ling on AMD. Four commits, in order:
+
+1. `fa69b2d32` - **the blocker**: `mv_heads` advanced each head's `y` by `y_stride` **bytes** while
+   the heads kernel (`v1.1.84:src/ds4/ds4_iq.cu:1554`, this tree's `src/hy4/ds4/ds4_iq.cu:1360`),
+   hy4's hand-built jobs (`src/hy4/hy4_model.cu:5556`, two lines under the `mv_heads` call it is kept
+   bit-equal to at `:5543`) and every Ling call site (`src/ling/ling_model.cu:2126/2140/4107/4129`)
+   count it in **float elements**: heads 1..H-1 wrote on top of the heads before them, so the MLA
+   k_b / v_b every decode token reads was garbage from the second head on, with no crash and nothing
+   in the tree looking at the symbol. The offsets moved to `src/ling/ling_mv_heads.hpp` (which says
+   the units per member and why), the `.cu` fills a job from them member by member, and the comments
+   that read "the strides in bytes" - this report's "the same kernels, the same bits" included - are
+   corrected above.
+   It landed with the tests the review asked for. **`tests/ling_mv_heads_test.cpp`** (new CMake target
+   `ling_mv_heads_test`, no GPU) holds the offsets to the four call shapes in `ling_model.cu` and two
+   padded ones: every member's byte distance per head, head `h + 1`'s `y` exactly `y_stride` floats
+   past head `h`'s, and a marking pass that fails on two heads writing a float, on a head writing
+   outside the buffer the call sizes, and on output floats never written - `ALL ling_mv_heads_test
+   PASSED`, and **30,193 failures** with the byte form put back into the header, so it is the check
+   and not a tautology. **`tests/ling_mv_heads_parity_test.cu`** (new target
+   `ling_mv_heads_parity_test`, needs a card) bit-compares `mv_heads` against the hand-built jobs over
+   a poison buffer: 36 cases - Q8_0 / Q4_K / IQ4_XS, H 1, 2, 8, 9, 17, 65 (across `mv()`'s `kMaxJobs`
+   and past the 64 jobs a call it takes at most), ncol 1 and 4, 0 and 3 floats of slack - and reports
+   a stride bug as heads piled on head 0 plus a tail left poisoned. Built here rc=0; **not run**,
+   which is open question 5's card.
+2. `b57e75b84` - **nit 3**: `kHeadBatch = 8`, a private copy of `src/ds4`'s `kMaxJobs`, is gone; the
+   loop chunks at what `mv()` accepts a call (its own 64, `src/ds4/ds4_iq.cu:2572-2573`) and lets
+   `mv()` split into `kMaxJobs` launches inside it, as the hand-built form does
+   (`src/hy4/hy4_model.cu:5560`). Nothing here can drift out of step with `src/ds4` now, and a
+   32-head k_b is one call instead of four.
+3. `beb83cd09` - **nit 4**: the six `tools/ling_fit.py` refusals the lifted gate makes reachable say
+   `saguaro-ling` (open question 4).
+4. `43f96b011` - the "five CMake targets" in two docs, `saguaro.py`'s AMD comment and the CMake block
+   are seven, and the CMake note names the two tests and which one needs a card.
+
+**Nit 1** (the wrong reason) is fixed in the step-2 paragraph above. Checked rather than argued:
+`cmake -S . -B scratch/l0-cfg-default -DMAYA_BUILD_TESTS=ON` rc=0, `cmake --build ... --target help`
+lists `ling_gu_clamp_test` (CMakeLists.txt:1741, under `MAYA_NATIVE_EXPERTS` `:1613/1618`,
+`MAYA_BUILD_TESTS` `:1718`, `MAYA_CPU_X86` `:1726` - no GPU condition), and `ctest -N` lists it; the
+directory was configured back with tests off, as it was found. It is CPU-only and green here either
+way: `480 cases (0 types not run), 0 results differ from ggml-cpu's dot - OK`. **Nit 2** (no
+test exercises `mv_heads`) is what finding 1's two tests are.
+
+**Nit 5, not changed**: the Models page still lists the three Ling sizes on an AMD PC. Silencing it
+needs `catalog()` to learn what backend this PC has - it reads NVIDIA cards through `this_pc()` and
+has no `machine_gpus("hip")` notion of its own - plus a test for the AMD row that no other catalog
+test exercises, which is not a nit-sized edit; the setup still refuses in step 1 before any download
+(`saguaro.py:8995-8996`), so what is wrong there is a list, not an action. Open question 2 stands as
+the manager's call.
+
+**Rebuilt and re-run here, one module at a time, nothing on a card** (`scratch/r5-*`): six engines
+`maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `saguaro-ik2`, `saguaro-ling` rc=0 with no `error:` in any
+log, and `ling_unit_test` `ALL PASSED`, `ling_gu_clamp_test` `480 cases ... 0 results differ`,
+`ling_mv_heads_test` `ALL PASSED` (also green through `ctest -R`), `ds4_iq1_rows_test` `36 cases, 0
+differ` under `DS4_IQ1_PDEP=0` and `=1`, `ds4_mx_rows_test` `74392 values compared, 0 differ`,
+`tools.test_setup_ling` 33 OK (1 skip), `tools.test_docs_new_engines` 7 OK, `tools.test_ling_fit` 12
+OK; `tools/saguaro/extract_qfn_engine.py` reproduces `serve/qfn_engine.py` byte-identical (153
+definitions, tree clean after), `tools/check_hip_compat.py` rc=0 over `src/` including the new
+`src/ling/ling_mv_heads.hpp` (`*.hpp` is in its `SOURCES`).
+
+**Owed to a card** (built here, deliberately not run - the cards serve other work):
+`ling_mv_heads_parity_test` (new, minutes, no GGUF), `ling_kernels_test`, `ling_mixed_gu_test` -
+and the end-to-end Ling run of open question 5. The HIP syntax check of `src/ling` (including the new
+adapter and header) is owed exactly as the section above says.
