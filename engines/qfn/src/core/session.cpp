@@ -376,6 +376,8 @@ void session_release(SessionState& s) {
 }  // namespace strata::core
 namespace strata::metal_engine {
 void window_reset();   // metal/src/engine/window.cpp: the decode window's running state back to a new sequence's
+// MP4 review F2: the same for the conversation a given session answers for (a batch slot's own state set)
+void window_reset_ss(const strata::core::SessionState* ss);
 }  // namespace strata::metal_engine
 namespace strata::core {
 #endif
@@ -383,9 +385,11 @@ namespace strata::core {
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     s.rope_level = 0;   // a fresh conversation starts plain (SAGUARO_YARN_ELASTIC)
 #if defined(SAGUARO_GPU_METAL)
-    // the running state lives in the Metal decode window; the session's own device buffers are not read there
+    // the running state lives in the Metal decode window; the session's own device buffers are not read there.
+    // The session says WHICH conversation to zero (F2): a slot's housekeeping (ram_reclaim, the elastic
+    // give-backs, PFMULTI) must not wipe the main leg's live state, and the slot's own set is the one to clear.
     (void) g; (void) R_init; (void) stream;
-    strata::metal_engine::window_reset();
+    strata::metal_engine::window_reset_ss(&s);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;

@@ -186,6 +186,9 @@ public:
         return true;
     }
     void reset();   // a new sequence (session_zero): the running state zeroed
+    // the zeroing of the conversation one session answers for (session_zero's session, MP4 review F2): the main
+    // leg's is reset() (the drafter's tails too), a batch slot's is its own set through conv_of()
+    void reset_ss(const strata::core::SessionState* ss);
     // the conversation a session answers for (nullptr: one the window has no state for)
     ConvState* conv_of(const strata::core::SessionState* ss) const {
         for (size_t k = 0; k < slot_ss_.size(); ++k)
@@ -1747,6 +1750,15 @@ void Window::reset() {
     }
 }
 
+// the zeroing session_zero asks for, routed by the session it zeros (MP4 review F2): a batch slot's housekeeping
+// (the RAM-pressure park, an elastic give-back, PFMULTI) must leave the main leg's live state alone, and the
+// slot's OWN ConvState is the one cleared.  A session the window has no set for zeroes nothing.
+void Window::reset_ss(const strata::core::SessionState* ss) {
+    if (ss != nullptr && ss == ss_) { reset(); return; }   // the main leg: the drafter's tails ride along
+    ConvState* c = conv_of(ss);
+    if (c != nullptr) reset_conv(*c);
+}
+
 std::array<uint64_t, 5> Window::checkpoint_sizes() const {
     const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
     if (conv_.empty()) return {0, 0, 0, 0, 0};
@@ -2863,6 +2875,12 @@ bool window_run_slot_rows(void* w, const int* rows, int S, const int32_t* tokens
 }
 void window_reset() {
     if (g_the_window != nullptr && g_the_window->ready()) g_the_window->reset();
+}
+// MP4 review F2: session_zero's route - the conversation the given session answers for takes the zeroing
+// (the main leg's own session through reset(), a batch slot's through its own state set)
+void window_reset_ss(const strata::core::SessionState* ss) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return;
+    g_the_window->reset_ss(ss);
 }
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss,
                             std::string& err) {
