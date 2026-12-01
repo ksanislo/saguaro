@@ -24949,15 +24949,21 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
+                bool mac_solo = false;   // (BADM <slot> 0 solo: the Mac scope refusal - the main session holds it)
 #if defined(SAGUARO_GPU_METAL)
                 // MP4 scope v1: the Mac window carries ONE M-RoPE table and one rotation level for every
                 // conversation (audit P5: per-slot rope tables are not ported): a picture or YaRN-re-rotated
-                // conversation answers on the main leg, one at a time, and the engine keeps serving.
+                // conversation answers on the main leg, one at a time, and the engine keeps serving.  The reply
+                // ended at its first token here (review F1): BADM 0 alone means "done" to the server, so the
+                // refusal rides the `solo` tag - the main session still holds the conversation, and the server
+                // asks again on the solo lane (like the `ram` flavour, but it waits for the slots to drain
+                // instead of ending the request).
                 if (cont && (!live_imgs.empty() || ss.rope_level != 0)) {
                     std::fprintf(stderr, "saguaro batch: a %s conversation answers on its own in the Mac build "
                                          "(MP4 v1): slot %d takes the next one\n",
                                  live_imgs.empty() ? "YaRN-re-rotated" : "picture", admit_slot);
                     cont = false;
+                    mac_solo = true;
                 }
 #endif
                 const auto tc0 = Clock::now();
@@ -25104,7 +25110,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
-                std::printf("BADM %d %d%s\n", admit_slot, cont ? 1 : 0, adm_ram ? " ram" : "");
+                std::printf("BADM %d %d%s%s\n", admit_slot, cont ? 1 : 0, adm_ram ? " ram" : "",
+                            mac_solo ? " solo" : "");
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();

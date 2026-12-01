@@ -168,4 +168,5 @@ Still solo on the Mac in MP4 v1 - each said by the engine, never a crash: pictur
 P5), YaRN-re-rotated conversations, MTP drafting beside the slots (the draft layer is window-global, B7 -
 `--batch-mtp` on the Mac says it is off and runs the slots without drafting), and admission reads beside
 decoding slots (a prompt reads into the main conversation and is copied into its slot between the chunks - P4
-moves the read itself).
+moves the read itself).  A refused conversation still answers IN FULL: it waits for the decoding slots to end
+their turns, and its reply goes on in the solo session (the refusal rides to the server as `BADM <slot> 0 solo`).

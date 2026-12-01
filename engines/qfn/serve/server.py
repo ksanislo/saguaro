@@ -2404,6 +2404,7 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         to_solo = False     # an admission the slot had no RAM for goes on in the solo session
+        mac_solo_said = False   # (MP4 Mac): the no-slot refusal's line, said once per request
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2679,6 +2680,35 @@ class StrataEngine:
                         slot, gen0 = None, None
                         prompt, left = list(ids) + out, int(max_new) - len(out)
                         solo_again += 1
+                        to_solo = True
+                        break
+                    if not cont and self._ctl_result and self._ctl_result[2:3] == ("solo",):
+                        # MP4 (Mac): the engine refused a slot for a picture or YaRN-re-rotated conversation
+                        # (one shared M-RoPE table per window).  BADM's `solo` tag says: the main session still
+                        # holds it - answer it on the solo lane.  A quiet moment first: the solo leg drives the
+                        # main leg, and while it answers the engine cannot step the slots.  Then the same
+                        # continue as `ram`: the conversation is re-requested and resumes from the main session.
+                        if cancel.is_set() or int(max_new) - len(out) <= 1:
+                            break                       # gone or out of budget: what streamed already stands
+                        if not mac_solo_said:
+                            mac_solo_said = True
+                            print("[strata] parallel: the Mac engine answers this conversation on its own (no slot "
+                                  "for it): it waits for the slots to drain and goes on in the solo session", flush=True)
+                        carry_leg(carry, self.last)
+                        self.slot_live[slot] = None
+                        with self.slot_cv:
+                            self.slot_busy[slot] = False
+                            self.slot_claims.discard(slot)
+                            self.slot_cv.notify_all()
+                        slot, gen0 = None, None
+                        prompt, left = list(ids) + out, int(max_new) - len(out)
+                        solo_again += 1
+                        if holding:
+                            self.ctl.release()
+                            holding = False             # (others go on while the slots drain)
+                        with self.slot_cv:
+                            while any(self.slot_busy) and not cancel.is_set():
+                                self.slot_cv.wait(timeout=1.0)
                         to_solo = True
                         break
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
