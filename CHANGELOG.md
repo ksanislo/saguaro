@@ -38,6 +38,13 @@ the one item marked as such.
   the plain prompt instead of hanging, and is read back on the next turn with more RAM.
 - **A parked conversation whose session file is still being written keeps its RAM until that file is complete** -
   the next request no longer reads straight back from disk the conversation it just dropped.
+- **The host K/V race that could end a long conversation is closed:** while a conversation's host K/V pools grew
+  and gave memory back under pressure, a host copy or a captured graph could be left pointed at a base that had
+  just been remapped - one such GPU fault ended a 181K-token conversation on 11-29. Writers and give-backs now
+  gate each other per pool, and a graph whose host bases moved is dropped and recaptured instead of replayed: an
+  ordinary grow or trim no longer stops the engine. If a fatal fault does land, the engine restarts leaving a
+  dump of its silent 512-entry ring of host-K/V moves in the log (SIGUSR1 prints it on a live engine; a run
+  with no fault prints nothing new).
 
 **Reliability (every engine)**
 - **A fatal crash prints its stack to the engine's log on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash,
@@ -104,6 +111,10 @@ the one item marked as such.
   (16 GB after a 21K-token conversation).
 - The Monitor's "What fills the GPU" counts the window's real parts on Metal: the `act` residual on a 32 GB Mac is
   ~2.5 GB, not the whole 5.7 GB it showed before.
+- **`--batch` / `--parallel` is refused with one warning, not crash-looped:** on Apple Silicon the QFN engine
+  now says once that several conversations at once are not in the Mac build yet and answers one at a time,
+  instead of claiming batch slots and dying at the first request; the setup no longer writes `--parallel` into a
+  Metal config and says that plainly instead.
 
 **Pascal (Qwen3.8-Flash-Next)**
 - **The bit-exact speed switches have Pascal twins, all off by default:** `SAGUARO_ATTN_V3` (the INT8 decode
@@ -143,6 +154,9 @@ the one item marked as such.
   the GPU you picked (the RX 9070 XT, not the boot card), and its VRAM plan reserves what HIP actually allocates
   after the experts are placed - a card run loaded the model and answered a 20K and a 78K-token read at 445 tok/s
   reading and 17.3 writing.
+- **A choice on AMD, not the recommendation:** the setup's description, the Models-page catalog line and the docs
+  now say Hy4-Flash ran there (RX 9070 XT, Maya-S IQ2_S: 17.3 tok/s writing, 445 reading) and it can be picked;
+  Qwen3.8-Flash-Next and Inkling 2 Mini stay the AMD recommendation.
 - **The elastic K/V works on AMD and on a single GPU too:** the context ceiling no longer takes VRAM or pins host
   RAM at the load - where the driver refuses the host-pointer attribute the rows' pin opens on a registration proof
   instead, the rows and the pooled keys reserve through ROCm's own virtual memory, and a 1M start that used to pin
@@ -157,6 +171,10 @@ the one item marked as such.
 - **A displaced conversation is kept by default:** `SAGUARO_DS4_SLOT_KEEP` was opt-in; now every serve run sets a
   conversation aside when another takes the model and brings it back without reading its prompt again, and the setup
   names `<model>/var/slots` for it (an explicit `0` turns it off).
+- **Runs on AMD:** on an RX 9070 XT a GSQ-RCO IQ2_XS GGUF at a 64K context reads 160 / 619 / 1097 tok/s at 2K /
+  8K / 32K-token prompts (was 118 / 210 / 200) and answers 14-31 tok/s, with no swapping; on AMD Linux the setup
+  writes `--ssd-cache auto` into DeepSeek GGUF configs - the experts neither VRAM nor RAM holds are read around
+  the page cache (the engine turns it off where every expert fits in RAM). NVIDIA unchanged.
 
 **MiniMax-M3.1-Flash**
 - **Elastic by default:** the index keys start at 32768 positions and take more as a conversation grows (where it
@@ -164,6 +182,16 @@ the one item marked as such.
   as conversations reach it - one 32768-position step, doubling, whole steps back at a trim - so a
   `--max-context 1048576` costs a short chat nothing. `SAGUARO_MM3_ELASTIC=0` / `SAGUARO_MM3_KV_HOST_ELASTIC=0` keep
   the old whole-context carve.
+- **MiniMax-M3.1: a conversation set aside to make room for another parks in the background:** the park runs on pooled background
+  threads instead of on the serve thread - the pool is sized to the parks (up to 32 GB, under half the free RAM)
+  and touched once when the engine opens, the log now says which path every park took, and a park with no room in
+  the pool still saves inline as before. A card run parking a 100K-token conversation while another one answered:
+  the answering chat's worst pause 14.5 s -> 7.5 s, and the parked conversation came back with 100033 tokens
+  reused.
+- **Runs on AMD:** Maya-S at a 16K context on an RX 9070 XT reads 69 / 118 tok/s (was 45 / 45) and answers 5.5
+  tok/s (was ~4.1), without the system swapping the pinned expert pool: RAM headroom is kept beside the pool, the
+  pool is registered rather than allocated, and the experts it leaves to the files are read unbuffered and evicted
+  after use. NVIDIA unchanged.
 
 **Inkling 2 Mini**
 - **A big ceiling no longer costs every expert:** where the full-attention cache for a 256K ceiling would crowd
@@ -231,6 +259,14 @@ the one item marked as such.
   **High / Normal / Low** in a fixed eight-cell column (the dot for a level set on the conversation stays, and so does
   the dash for a row that carries none), and the column is headed PRIORITY. NOW and the Recent requests table keep the
   compact badge the web shows there. *(docs/MONITOR.md)*
+- **Opening or reloading the web page no longer wakes an unloaded model behind llama-swap:** the Models page
+  listed models through `/v1/models`, a model-routed path llama-swap starts a model for; it now reads
+  llama-swap's own model list, and every request the page makes at load or on a timer waits for the model to be
+  up.
+- **`--bench --compare` works for QFN again:** the other commit's QFN engine now builds with this build's settings
+  in the folder that engine actually lives in, and both sides of an A/B start from one engine command - so a
+  batch-vs-solo pair can no longer read as a speed difference between the commits (one such pair faked -25.9 %
+  decode).
 
 **Upstream (Project Maya v1.1.79 - v1.1.84)**
 - **Taken in** - the full list is in the section below: faster matrix-vector kernels with the same answers
@@ -242,6 +278,9 @@ the one item marked as such.
 - The README is a short front page (448 -> 242 lines): the speed tables, the long usage and troubleshooting walks,
   and the quality/quant-picking guidance moved to `docs/BENCHMARKS.md`, `docs/USING.md`, `docs/TROUBLESHOOTING.md`
   and `docs/MODELS.md`; stale links follow the `AMD_MAYA.md` -> `AMD_SAGUARO.md` rename.
+- **`docs/SPEEDS.md` and `docs/BENCHMARKS.md` gained our own `--bench` figures** (clocks locked as served):
+  DeepSeek-V4.1 GSQ-RCO IQ2_XS 21.1 tok/s writing / 382 reading and MiniMax-M3.1 Maya-S 7.7 / 191 on 4 x T4, and
+  Qwen3.8-Flash-Next UD-Q4_K_XL 25.6 / 721 on 2 x T4 and 20.6 / 725 on one T4.
 
 **Known issues**
 
