@@ -62,6 +62,19 @@ struct cudaPointerAttributes { cudaMemoryType type = cudaMemoryTypeUnregistered;
 inline cudaError_t cudaGetLastError() { return strata::gpu::get_last_error(); }
 inline cudaError_t cudaPeekAtLastError() { return strata::gpu::peek_last_error(); }
 inline const char* cudaGetErrorString(cudaError_t e) { return strata::gpu::error_string(e); }
+// (the name too: device_error.hpp's P125z2 sticky-error line prints both, and asked for a name the shim never had -
+//  a Metal error's CUDA name is the name of the constant it aliases above)
+inline const char* cudaGetErrorName(cudaError_t e) {
+    switch (e) {
+        case strata::gpu::kSuccess: return "cudaSuccess";
+        case strata::gpu::kNotReady: return "cudaErrorNotReady";
+        case strata::gpu::kErrorInvalidValue: return "cudaErrorInvalidValue";
+        case strata::gpu::kErrorMemoryAllocation: return "cudaErrorMemoryAllocation";
+        case strata::gpu::kErrorUnsupported: return "cudaErrorStreamCaptureUnsupported";
+        case strata::gpu::kErrorLaunchFailure: return "cudaErrorLaunchFailure";
+    }
+    return "cudaErrorUnknown";
+}
 inline cudaError_t cudaGetDevice(int* d) { return strata::gpu::get_device(d); }
 inline cudaError_t cudaSetDevice(int d) { return strata::gpu::set_device(d); }
 inline cudaError_t cudaGetDeviceCount(int* n) { return strata::gpu::device_count(n); }
