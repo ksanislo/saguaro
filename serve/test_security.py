@@ -171,5 +171,65 @@ class DeepJsonBodyGetsFourHundred(unittest.TestCase):
         self.assertIn("nested too deeply", json.loads(b)["error"])
 
 
+class MediaDownloadSizeLimit(unittest.TestCase):
+    """Vision.load's own http(s) download: a request may carry an image or video URL and the SERVER fetches
+    it.  It read the answer with r.read(), no limit: any key holder could make the server pull a body of
+    any size into RAM, past the SAGUARO_MAX_BODY_MIB limit that guards every request body."""
+
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/small":
+                    body = b"p" * 3072
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:                                  # /big: media that keeps coming, no length said
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    try:
+                        while True:
+                            self.wfile.write(b"0" * (1 << 20))
+                            self.wfile.flush()
+                    except OSError:                    # (the reader stopped and hung up: that is the point)
+                        pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+        cls.httpd = Server(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def test_download_is_capped_at_the_body_limit(self):
+        was = os.environ.get("SAGUARO_MAX_BODY_MIB")
+        if was is None:
+            self.assertEqual(body_limit(), 256 << 20)  # (the documented default the cap follows)
+        os.environ["SAGUARO_MAX_BODY_MIB"] = "1"       # a 1 MiB world: the endless stream must stop there
+        try:
+            with self.assertRaises(ValueError) as cm:
+                Vision.load(self.base + "/big")
+            self.assertIn("larger than 1 MiB", str(cm.exception))
+            self.assertEqual(Vision.load(self.base + "/small"), b"p" * 3072)   # a real picture still loads
+        finally:
+            if was is None:
+                os.environ.pop("SAGUARO_MAX_BODY_MIB", None)
+            else:
+                os.environ["SAGUARO_MAX_BODY_MIB"] = was
+
+
 if __name__ == "__main__":
     unittest.main()

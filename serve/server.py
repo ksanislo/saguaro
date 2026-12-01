@@ -2905,8 +2905,18 @@ class Vision:
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
             req = urllib.request.Request(source, headers={"User-Agent": "maya"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read()
+            limit = body_limit()                    # (R7: a request body may not exceed this either; reading
+            with urllib.request.urlopen(req, timeout=60) as r:   #  an URL of any size into RAM until the PC
+                parts, total = [], 0                              #  stops was a DoS the body limit denies)
+                while True:
+                    piece = r.read(1 << 20)
+                    if not piece:
+                        return b"".join(parts)
+                    parts.append(piece)
+                    total += len(piece)
+                    if total > limit:
+                        raise ValueError(f"the downloaded media is larger than {limit >> 20} MiB "
+                                         "(SAGUARO_MAX_BODY_MIB raises the limit)")
         path = source[7:] if source.startswith("file://") else source
         if path and os.path.isfile(path):
             return Path(path).read_bytes()
