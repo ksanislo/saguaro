@@ -5418,10 +5418,12 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     mtp_done_ = 0;
     mtp_tokens_ = snap.tokens;
     // the conversation's rope level comes back with the rows: past the trained length they were stored on the
-    // YaRN level (save-time level == token count > ctx_train, and a level never lowers inside one conversation)
+    // YaRN level (save-time level == token count > ctx_train, and a level never lowers inside one conversation) -
+    // except an M-RoPE conversation's: rope_raise never runs for one, so its rows are plain however long the
+    // snapshot is, and it must come back on the plain level (queries plain against keys plain)
     conv_hi_ = (int) std::min<int64_t>((int64_t) snap.tokens.size(), (int64_t) o_.ctx);
     conv_mrope_ = !snap.pics.empty() || snap.rope_delta != 0;
-    rope_level_ = (yarn_elastic_ && !snap.mla_lat.empty() && c_.ctx_train > 0 &&
+    rope_level_ = (yarn_elastic_ && !snap.mla_lat.empty() && !conv_mrope_ && c_.ctx_train > 0 &&
                    (int64_t) snap.tokens.size() > c_.ctx_train)
                       ? 1
                       : 0;
