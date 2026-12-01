@@ -13,7 +13,7 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks;
@@ -58,8 +58,8 @@ jobs:
           "$RUNNER_TEMP/hy4_tp_summer_test"
       - name: Server tests
         # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
-        # step at 14 minutes instead of the job's 20 with nothing to read
-        timeout-minutes: 14
+        # step at 25 minutes instead of the job's 40 with nothing to read (1360 tests took ~14 min on 11-30)
+        timeout-minutes: 25
         run: |
           cat > "$RUNNER_TEMP/run_server_tests.py" <<'PYEOF'
           import faulthandler, sys, unittest
