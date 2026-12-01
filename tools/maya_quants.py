@@ -322,9 +322,12 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
             return "ik2", k
     if low == "hy4":                                   # (the model by its short name: its size then asked)
         return "hy4", None
-
-    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small: a file set by its id; the model: the larger)
-        return "ik2", IK2_SMALL_FILE_IDS.get(low, IK2_SMALL_QUANT)
+    # Inkling-2-Small's ids (IK2_SMALL_IDS, IK2_SMALL_FILE_IDS) resolve with its setup entry - 1.2.6,
+    # REPORT-u85-merge.md: the entry needs upstream's ik2_fit sizes and catalog fields our one-server
+    # serve/models.py does not have, and the setup's quant list (IK2_QUANTS) never names them.  Until it
+    # lands --model inkling-2-small is a name Saguaro does not know (as the Ling wiring stayed before its
+    # entry); the data layer stays in and inert: the file sets above (read by is_ik2_mini and serve's
+    # naming), download.json's "small", the profile, the kernels.
     for f in ("deepseek", "minimax", "hy4"):
         if low == MODEL[f].lower():
             return f, None
