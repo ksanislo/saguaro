@@ -2,11 +2,15 @@
 //  * rope_pair_d with no level (or freq_scale 1) must be the plain rotation bit for bit - the engine's
 //    "exact below the trained 262144" claim: theta*1.0 and cos*1.0f are exact identities;
 //  * the level step kv_rerotate_yarn_kernel applies to a stored k_pe row - rotate it by theta*(scale-1),
-//    times mscale - must land on the row the level's own rotation would have stored, within the rounding
-//    of two independent FP16 stores (R(scale*theta) = R(theta*(scale-1)) * R(theta) per pair).
-// The same formulas as the device kernels, on the host in double.  The factor follows QFN's elastic
-// configs (tools/qfn_fit.py): YaRN factor = ctx / 262144, freq_scale = 1/factor, ext_factor 0 -> mscale 1.
-// A card checks the kernels against these numbers (listed in REPORT-l1-ling-elastic.md for the manager).
+//    times mscale - must land on the row the level's own rotation would have stored
+//    (R(scale*theta) = R(theta*(scale-1)) * R(theta) per pair).
+// The same formulas as the device kernels, mirrored on the host.  This is the mirror test of the identity, not of
+// the store: an engine k_pe row is half-precision and the kernel round-trips it through __half twice (read,
+// level step, store), which the float/double arithmetic here does not model - the kernels vs. these numbers is
+// the card check REPORT-l1-ling-elastic.md item 4 lists for the manager.  The factors below are inputs; the
+// engine's own factor = ctx / ctx_train is ling_model.cu's arithmetic, not something this test checks.  The
+// factor follows QFN's elastic configs (tools/qfn_fit.py): YaRN factor = ctx / 262144, freq_scale = 1/factor,
+// ext_factor 0 -> mscale 1.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
