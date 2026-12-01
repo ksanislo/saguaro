@@ -2705,17 +2705,22 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
     const char* chunk_v = std::getenv("SAGUARO_GDN_CHUNK");
     const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
     static const bool volta = gdn_chunk_available();   // runtime cc == 7.0 (the kernels are compiled for sm_70 only)
-    // G14 (P40): the force used to outrun the arch gate - on sm_61 the kkt tile's 66048 B dynamic smem is past
-    // the 64 KB opt-in ceiling and the wmma kernel needs sm_70 instructions, the refused launch printed
-    // "gdn_chunk kkt: invalid argument", check() exited and the request answered 0 tokens.  A force now asks
-    // which path THIS device can launch (gdn_chunk_path_of_cc); where neither fits, one line says so and the
+    // G14 (P40, both rounds): the force used to outrun the arch gate - on sm_61 the kkt tile's 66048 B dynamic
+    // smem is past the device's opt-in ceiling, and capability 6.x has NO opt-in above the 48 KB per-block
+    // limit at all (that is the re-check's finding - the "64 KB Pascal ceiling" was a cc table, not the
+    // hardware), the refused launch printed "gdn_chunk kkt: invalid argument", check() exited and the request
+    // answered 0 tokens.  A force now asks which path THIS device can launch - gdn_chunk_path_of reads the
+    // card's own cudaDevAttrMaxSharedMemoryPerBlockOptin - and where nothing fits, one line says so and the
     // recurrence runs unchanged.
     const int chunk_path = gdn_chunk_path();
     if (chunk_env >= 0 && chunk_env != 0 && chunk_path == 0) {
         static std::atomic<bool> chunk_gate_shown{false};
         if (!chunk_gate_shown.exchange(true)) {
             const int cc = gdn_chunk_cc();
-            std::fprintf(stderr, "SAGUARO_GDN_CHUNK is not available on sm_%d%d: ignored\n", cc / 10, cc % 10);
+            if (cc >= 10)
+                std::fprintf(stderr, "SAGUARO_GDN_CHUNK is not available on sm_%d%d: ignored\n", cc / 10, cc % 10);
+            else   // a device the capability query itself failed on: still refuse, just do not claim "sm_00"
+                std::fprintf(stderr, "SAGUARO_GDN_CHUNK is not available on this device: ignored\n");
         }
     }
     const bool chunked = !serial && T > 0 && (chunk_env >= 0 ? chunk_env != 0 && chunk_path != 0 : false);
