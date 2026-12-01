@@ -9,10 +9,12 @@
 #   CFG=... ./tools/card_tests/p40_sweep.sh --dry-run                # the plan (switches, runs, wall estimate) only
 #   ./tools/card_tests/p40_sweep.sh --check-only                     # just the llama-swap gate: is the P40 free?
 #   CFG=... ./tools/card_tests/p40_sweep.sh --report-only            # the table from a finished or lost run's runs.jsonl
-#   CFG=... ./tools/card_tests/p40_sweep.sh --warm                   # a throwaway load+decode before the sweep and
-#                                                                    # before every pair: the cold page cache and the
-#                                                                    # first launches are paid OUTSIDE the measured runs
-#                                                                    # (opt-in; it costs about one load per pair)
+#   CFG=... ./tools/card_tests/p40_sweep.sh --warm                   # a throwaway FULL pass of the arm's own config
+#                                                                    # immediately before EVERY measured run: night 2
+#                                                                    # showed a run's speed state comes from what the
+#                                                                    # server before it touched, so the warm pass must be
+#                                                                    # the same full pass, not a 16-token one
+#                                                                    # (opt-in; it costs about one run per run)
 #   CFG=... ./tools/card_tests/p40_sweep.sh --lock-clocks            # hold the card at its max clocks for the run
 #                                                                    # (sudo nvidia-smi -lgc/-lmc, given back on exit;
 #                                                                    # opt-in and never the default - production box)
@@ -42,6 +44,30 @@
 # others is marked SIGN-SPLIT, and every run's state is printed with a state letter.  The sweep never changes the
 # card: --warm and --lock-clocks are the operator's call, and the table only prints the sudo nvidia-smi -lgc hint
 # (with this card's own maximum clocks) when the sweep could not keep one state.
+#
+# Night 2 (ref/run2-TABLE.txt + ref/run2-runs.jsonl, the sweep of this very tool) is why the tool now pairs on TWO
+# states and re-cut --warm.  (1) Every run recorded the SAME clock state - all 72 lines carry one run_sig
+# (sm=1531 mem=3615 limit=250 throttle mask=0x0), so t2's same-state filter said "same" for every pair - and the runs still
+# alternate ~12.6 / ~22 tok/s in a near-perfect sequence alternation (61 of 71 consecutive-run transitions flip):
+# the bimodality is HOST-side, not card-side.  The card ran at its maximum clocks and drew only ~60 W in EVERY run
+# (the lock was never asked for and never mattered), so it waited for data in both states; the data's path is the
+# page cache - 32 GB of RAM against a model whose experts stream -
+# and each run's FULL pass through the request sequence reorders that cache so the NEXT server starts in the opposite
+# state, while the state inside one server never changes (a slow run's second measured request is as slow as its
+# first).  The pair's two arms therefore always sit on opposite sides of the alternation: the first arm of a pair ran
+# slow in 31 of 36 pairs, the second fast in 29 of 36, so every switch's delta (+37% / -13%) and the NOISE arm's
+# +76.8% "noise floor" measured which arm won the coin, not the switch.  So the table now pairs runs on their
+# MEASURED speed state too - the largest gap in dec_0 splits the sweep into a fast and a slow cluster - a pair whose
+# arms fall on opposite sides is dropped like a drift pair, and the report prints the sequence's alternation rate
+# and every switch whose on/off arms saw a different fast/slow split.  (2) Night 2 ran with --warm and still
+# alternated, because a 16-token warm pass does not touch the page cache the way a full run does.  --warm therefore
+# became what the data supports: the arm's own full throwaway pass (its config, its env, its request sequence), run
+# immediately before EVERY measured run - the two measured arms then both start one flip past an identical
+# predecessor and share a state.  Night 2's second mystery, the greedy output: one binary produced two hashes
+# (58a48a2a x64, 586cba78 x8) and seven of the eight odd runs were in the FAST state, so the output split is not the
+# 12/22 split - the engine's placement/kernel path changes with the run's host-memory situation in a way runs.jsonl
+# cannot pin down (it records no engine-log path): an open question for the engine, and the identity gate keeps
+# refusing to vouch for those rows either way.
 #
 # The switches (SWITCHES=, comma or newline separated, NAME or NAME=value; the off arm UNSETS the variable, so the
 # engine's own default is the baseline): the Tesla P100's measured stack, which never fires on a P40 because
@@ -86,7 +112,7 @@
 # was recorded is still read, and its pairs are then marked "no card state") - a run already in it is skipped, so an
 # interrupted sweep resumes (FRESH=1 starts over).  Rough wall time per run: the load plus about 4 minutes (the 30K
 # read dominates), so 15 arms x 10 runs is a full night; --only, PAIRS=, CONTEXTS= and DECODE= scope it, and --warm
-# adds about one model load per pair.
+# adds one throwaway full pass per measured run (it doubles the request time, not the pairing's trust).
 set -u -o pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -102,7 +128,7 @@ IDLE_OK=${IDLE_OK:-0}
 ALLOW_OTHER_GPU=${ALLOW_OTHER_GPU:-0}
 FRESH=${FRESH:-0}
 TABLE=${TABLE:-0}                     # 1: leave SAGUARO_SM61_DEFAULTS alone (drop-one against a filled sm_61 table)
-WARM=${WARM:-0}                       # 1 / --warm: a throwaway load+decode before the sweep and before every pair
+WARM=${WARM:-0}                       # 1 / --warm: the arm's own throwaway full pass before every measured run
 LOCK_CLOCKS=${LOCK_CLOCKS:-0}         # 1 / --lock-clocks: hold the card's clocks for the run (needs root; opt-in,
                                       # it changes the card for every process on the box, so never the default)
 CONTEXTS=${CONTEXTS:-"0 8192 30720"}  # the 0 entry is a short prompt: its decode is the cold-cache figure
@@ -203,6 +229,25 @@ try:                                    # the same helper the runs are recorded 
     import p40_gpu_state as gs
 except Exception:
     gs = None
+
+# the sweep's OTHER state, the one night 2 proved is host-side: the run's own measured speed.  dec_0 splits the
+# sweep into a fast and a slow cluster when its largest sorted gap is past 20% of the split point (night 2:
+# 13.3 -> 21.4, a 47% gap); a pair whose arms fall on opposite sides of that split is then refused the way a
+# clock-state drift pair is, because its delta would measure the alternation, not the switch.
+def speed_split(rs):
+    vs = sorted(r["fig"]["dec_0"] for r in rs if r.get("fig", {}).get("dec_0"))
+    if len(vs) < 4:
+        return None
+    gap, thr = max(((vs[k + 1] - vs[k], (vs[k] + vs[k + 1]) / 2.0) for k in range(len(vs) - 1)))
+    if thr <= 0 or gap < 0.2 * thr:
+        return None
+    lo = sum(1 for v in vs if v <= thr)
+    return thr if 2 <= lo <= len(vs) - 2 else None
+
+speed_thr = speed_split(runs)
+for r in runs:
+    v = r.get("fig", {}).get("dec_0")
+    r["_spd"] = None if (speed_thr is None or not v) else ("F" if v > speed_thr else "S")
 sws = sorted({r.get("switch", "?") for r in runs})
 cols = [c for c in ["dec_" + c for c in contexts] + ["read_" + read_ctx]
         if any(r.get("fig", {}).get(c) is not None for r in runs)]
@@ -252,38 +297,44 @@ def pair_rows(sw):
 
 def pair_state(off, on):
     """(usable, off signature, on signature, kind).  A pair counts for the delta only when both arms measured in the
-    SAME clock state: night 1's OFF arm ran the sweep in two states (16.40 / 21.40 / 16.35 / 21.25 tok/s), so with
-    PAIRS=2 every delta was that swing - FUSE_DECODE -47%, FUSE_WAIT +27% - and not the switch.  unrec = both arms are
-    pre-fix lines with no card state: comparable, but the table says the delta cannot be vouched for."""
+    SAME state - the CARD's (night 1: the OFF arm ran the sweep in two clock states, 16.40 / 21.40 / 16.35 / 21.25
+    tok/s, and with PAIRS=2 every delta was that swing - FUSE_DECODE -47%, FUSE_WAIT +27% - not the switch) AND the
+    HOST-side speed state night 2 exposed (one clock state, 72/72 runs, and the runs still alternated 12.6 / 22
+    tok/s run after run).  unrec = both arms are pre-fix lines with no card state: comparable, but the table says
+    the delta cannot be vouched for."""
     so, sn = run_sig(off), run_sig(on)
     if off is None or on is None:
         return False, so, sn, "half"
-    if so is None and sn is None:
-        return True, so, sn, "unrec"
-    if so is None or sn is None:
+    both_none = so is None and sn is None
+    if both_none:
+        pass                                  # pre-state lines: no card verdict, the speed check still applies
+    elif so is None or sn is None:
         return False, so, sn, "unrec"
-    if so != sn:
+    elif so != sn:
         return False, so, sn, "drift" if so.startswith("DRIFT") or sn.startswith("DRIFT") else "diff"
-    return True, so, sn, "same"
+    if speed_thr is not None and off.get("_spd") != on.get("_spd"):
+        return False, so, sn, "speed"
+    return True, so, sn, "unrec" if both_none else "same"
 
 def clock_cell(stats):
-    full = stats["same"] + stats["unrec"] + stats["diff"] + stats["drift"]
+    full = stats["same"] + stats["unrec"] + stats["diff"] + stats["drift"] + stats["speed"]
     if not full:
         return "no pairs"
     if not stats["same"] and stats["unrec"] == full:
         return "no card state"
     cell = "%d/%d same" % (stats["same"], full) + ("" if stats["same"] else "!")
-    for k in ("diff", "drift", "unrec"):
+    for k in ("diff", "drift", "speed", "unrec"):
         if stats[k]:
             cell += " %d %s" % (stats[k], k)
     return cell
 
-# every switch, pair by pair: the delta is the mean of the PAIR deltas over same-clock-state pairs only, so one
-# bimodal card cannot leak into it, and the pairs that had to be dropped are printed instead of hidden
+# every switch, pair by pair: the delta is the mean of the PAIR deltas over same-state pairs (card clocks AND the
+# measured speed cluster) only, so neither a bimodal card nor a bimodal host can leak into it, and the pairs that
+# had to be dropped are printed instead of hidden
 info = {}
 for sw in sws:
     rows = pair_rows(sw)
-    stats = {"same": 0, "unrec": 0, "diff": 0, "drift": 0, "half": 0}
+    stats = {"same": 0, "unrec": 0, "diff": 0, "drift": 0, "half": 0, "speed": 0}
     drops, deltas, letters, pdelta = [], {c: [] for c in cols}, {}, {}
     for p, off, on in rows:
         for r in (off, on):
@@ -292,8 +343,8 @@ for sw in sws:
                 letters[s] = chr(ord("A") + len(letters))
         ok, so, sn, kind = pair_state(off, on)
         stats[kind] += 1
-        if kind in ("diff", "drift"):
-            drops.append((p, so, sn, kind))
+        if kind in ("diff", "drift", "speed"):
+            drops.append((p, so, sn, kind, (off or {}).get("_spd"), (on or {}).get("_spd")))
         d = {}
         if ok:
             for c in cols:
@@ -319,7 +370,7 @@ floors = {c: noise_floor(c) for c in cols}
 nz = [x for x in floors.values() if x is not None]
 noise_max = max(nz) if nz else None
 head = "switch".ljust(26) + "".join(label(c).ljust(11) for c in cols) \
-    + "noise%".rjust(9) + "  " + "identical".ljust(20) + "clock (same-state pairs)".ljust(27) + "pairs"
+    + "noise%".rjust(9) + "  " + "identical".ljust(20) + "state (clock & speed)".ljust(27) + "pairs"
 print(head)
 print("-" * len(head))
 id_diff, id_nopair, splits = [], [], []
@@ -390,8 +441,8 @@ else:
                 s, letter = run_sig(r), "?"
                 if s:
                     letter = "drift" if s.startswith("DRIFT") else info[sw]["letters"].get(s, "?")
-                print("  %-26s pair %-10s %-3s state %s  %s"
-                      % (sw, str(p), str(r.get("arm")), letter,
+                print("  %-26s pair %-10s %-3s state %s speed %s  %s"
+                      % (sw, str(p), str(r.get("arm")), letter, r.get("_spd") or "-",
                          " | ".join("%s: %s" % (k, gs.fmt_state(st.get(k))) for k in ("before", "during", "after"))))
     if not seen:
         print("  (no card state in these lines: they were written before the sweep recorded one. Every delta above is "
@@ -399,11 +450,12 @@ else:
 
 dropped = [(sw,) + t for sw in sws for t in info[sw]["drops"]]
 if dropped:
-    print("\ndropped pairs (their two arms did not measure in one clock state, so their delta measures the card, not "
-          "the switch):")
-    for sw, p, so, sn, kind in dropped:
-        print("  %-26s pair %-10s %-5s off [%s] / on [%s]"
-              % (sw, str(p), kind, so or "no state", sn or "no state"))
+    print("\ndropped pairs (their two arms did not measure in one state - the card's clocks or the host-side speed "
+          "night 2 showed - so their delta measures the box, not the switch):")
+    for sw, p, so, sn, kind, sp_o, sp_n in dropped:
+        print("  %-26s pair %-10s %-5s off [%s]%s / on [%s]%s"
+              % (sw, str(p), kind, so or "no state", " speed " + str(sp_o) if kind == "speed" else "",
+                 sn or "no state", " speed " + str(sp_n) if kind == "speed" else ""))
 if splits:
     print("\nSIGN-SPLIT: this switch was faster on some same-state pairs and slower on others, past the sweep's own")
     print("noise floor, so its row is not a verdict. Two pairs are all it takes - that is what a card sitting in two")
@@ -414,6 +466,39 @@ if splits:
             d, kind, so, sn = info[sw]["pdelta"][p]
             print("     pair %-10s %-5s %s" % (str(p), kind,
                   "  ".join(label(c) + " " + (("%+.1f%%" % d[c]) if c in d else "-") for c in cols)))
+
+# ---- night 2: the run ORDER is itself a measured quantity when the sequence alternates - which arm lands in which ----
+# ---- state is then decided by the pair rotation, by construction, and no clock reading says so ---------------------
+if speed_thr is not None:
+    spd = [r["_spd"] for r in runs if r["_spd"]]
+    flips = sum(1 for a, b in zip(spd, spd[1:]) if a != b)
+    print("\nsequence-position check (night 2: this box has TWO states - the card's clocks AND a host-side one the "
+          "runs only show in their own figures):")
+    print("  dec_0 splits this sweep at %.2f tok/s: %d slow runs, %d fast runs."
+          % (speed_thr, spd.count("S"), spd.count("F")))
+    if len(spd) >= 8 and flips >= 0.6 * (len(spd) - 1):
+        print("  SEQUENCE ALTERNATION: %d of %d consecutive runs flip fast<->slow. That is the signature of runs "
+              % (flips, len(spd) - 1))
+        print("  chasing each other's page cache (a 32 GB box streaming its experts), and a pair's two arms land on")
+        print("  opposite sides of it: those pairs are dropped above, and --warm (the arm's own full throwaway pass")
+        print("  before EVERY measured run) is what puts both arms in one state.")
+    biased = []
+    for sw in sws:
+        n = of = ff = 0
+        for p, off, on in info[sw]["rows"]:
+            if off is not None and on is not None and off.get("_spd") and on.get("_spd"):
+                n += 1
+                ff += 1 if on["_spd"] == "F" else 0
+                of += 1 if off["_spd"] == "F" else 0
+        if n and ff != of:
+            biased.append((sw, ff, of, n))
+    if biased:
+        print("  RUN-ORDER BIAS: these switches saw the fast state a different number of times per arm, so their")
+        print("  deltas measure the run order, not the switch (night 2: +37% / -13% was exactly this):")
+        for sw, ff, of, n in biased:
+            print("     %-26s on arm fast %d/%d pairs, off arm fast %d/%d" % (sw, ff, n, of, n))
+    else:
+        print("  every switch ran the same fast/slow split in both arms: the deltas above are not run-order artefacts.")
 if noise_max is not None:
     wide = [c for c in cols
             if mean_swing(c) is not None and mean_swing(c) > 2.0 * (floors.get(c) or 0.0) + 1.0]
@@ -433,9 +518,10 @@ for r in runs:
     if msm not in ("?", None):
         break
 if dropped or splits or not any((r.get("gpu_state") or {}) for r in runs):
-    print("\nthe card was not in one clock state for the whole sweep. Two ways to get one state:")
-    print("  --warm  one throwaway load+decode before the sweep and before every pair, so the cold page cache and the")
-    print("          card's first launches land outside the measured runs")
+    print("\nthe sweep could not keep one state for every run. Which state moved says which fix helps:")
+    print("  --warm  a throwaway FULL pass of the arm's own config immediately before every measured run: for the")
+    print("          host-side speed state (night 2's alternating 12.6/22 tok/s), both arms then start one flip past")
+    print("          an identical predecessor; it also pays the cold page cache outside the measured runs")
     print("  lock the clocks for the run, opt-in (--lock-clocks) and never by default, because it changes the card for")
     print("  every process on the box and needs root:")
     print("     sudo nvidia-smi -lgc %s,%s -i %s   (the SM clock, the card's own maximum)" % (msm, msm, idx))
@@ -518,9 +604,10 @@ fi
 
 MAXCTX=$(printf '%s\n' $CONTEXTS | sort -n | tail -1)   # the biggest read dominates the estimate (CONTEXTS= changes it)
 RUN_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 3 * DECODE / 15 + 3 * ID_TOKENS / 15 + 30 ))   # the load, the reads at ~200 tok/s, the answers at ~15 tok/s
-WARM_SECONDS=$(( 300 + DECODE / 15 + 20 ))    # a throwaway run is the load and one short answer: nothing measured
+WARM_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 2 * DECODE / 15 ))
+                                             # a throwaway FULL pass: the load, the reads, the answers, no probes
 TOTAL=$(( ( ${#SW[@]} + 1 ) * 2 * PAIRS ))
-WARMS=$(( 1 + ( ${#SW[@]} + 1 ) * PAIRS ))    # --warm: one before the sweep and one before every pair
+WARMS=$(( TOTAL ))                           # --warm: one full throwaway pass before every measured run
 EXTRA=0
 [ "$WARM" = 1 ] && EXTRA=$WARMS
 say "the plan"
@@ -528,8 +615,10 @@ printf 'switches: %d + NOISE   pairs: %s   runs: %s   contexts: %s   decode: %s 
     "${#SW[@]}" "$PAIRS" "$TOTAL" "$CONTEXTS" "$DECODE" "$PORT" "$OUT"
 printf 'card state: each run records the card (sm/mem clocks, max clocks, pstate, power draw and limit, temperature,\n'
 printf '  throttle reasons) before, during and after itself, and a delta is taken only over pairs whose two runs share\n'
-printf '  a clock state.  Nothing about the card is touched unless --lock-clocks is given.\n'
-printf 'warm-ups: %s throwaway load+decode runs (--warm: %s)   clock lock: %s\n' \
+printf '  a clock state.  Speed state: a sweep whose dec_0 splits into a fast and a slow cluster (night 2: the host-\n'
+printf '  side page-cache alternation, invisible to the card) is paired within its cluster too, and the report flags\n'
+printf '  a sequence-position correlation.  Nothing about the card is touched unless --lock-clocks is given.\n'
+printf 'warm-ups: %s throwaway full pass(es) (--warm: %s)   clock lock: %s\n' \
     "$([ "$WARM" = 1 ] && printf '%d' "$WARMS" || printf 'none')" "$([ "$WARM" = 1 ] && echo on || echo off)" \
     "$([ "$LOCK_CLOCKS" = 1 ] && echo "sudo nvidia-smi -lgc for the run (opt-in)" || echo off)"
 printf 'rough wall time: %.1f h (a run is the model load plus its reads; --only / PAIRS= / CONTEXTS= scope it)\n' \
@@ -733,12 +822,15 @@ json.dump(cfg, open(dst, "w", encoding="utf-8"), indent=1)
 PY
 }
 
-measure() {   # measure <switch> <pair> <arm> <card-state-before>: warm-up, the measured requests, the identity
-              # probes; the card's own state before / during / after; one jsonl line
+measure() {   # measure <switch> <pair> <arm> <card-state-before> [record=1]: warm-up, the measured requests, the
+              # identity probes; the card's own state before / during / after; one jsonl line.  record=0 runs the
+              # SAME requests and writes NOTHING - it is a --warm pass (night 2: only a full pass through the
+              # request sequence reorders the page cache the way a measured run does; a 16-token touch does not)
     "$PYTHON" - "$PORT" "$ELOG" "$DIR/probes" "$CONTEXTS" "$READ_CTX" "$DECODE" "$ID_TOKENS" "$1" "$2" "$3" \
-              "$RUNS" "$GPU_INDEX" "$GPU_NAME" "$4" <<'PY' || return 1
+              "$RUNS" "$GPU_INDEX" "$GPU_NAME" "$4" "${5:-1}" <<'PY' || return 1
 import hashlib, json, os, re, sys, time, urllib.request
-port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname, state0 = sys.argv[1:15]
+port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname, state0, record \
+    = sys.argv[1:16]
 contexts = contexts.split()
 decode, id_tok = int(decode), int(id_tok)
 sys.path.insert(0, "tools/card_tests")          # the sampler/signature helper the report uses too
@@ -837,14 +929,18 @@ try:
     state_before = json.loads(state0) if state0.strip() else {}
 except Exception:
     state_before = {"error": "unreadable before-state sample: %r" % (state0[:120],)}
-rec = {"switch": sw, "pair": int(pair), "arm": arm, "fig": fig, "gate": gate,
-       "ident": hashlib.sha256("\n".join(ids).encode()).hexdigest()[:16],
-       "gpu": f"{gpu}:{gname}",
-       "gpu_state": {"before": state_before, "during": card_during, "after": card_after},
-       "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-with open(runs_path, "a", encoding="utf-8") as f:
-    f.write(json.dumps(rec) + "\n")
-print("   " + "  ".join(f"{k}={v}" for k, v in sorted(fig.items())) + "  ident=" + rec["ident"])
+line = {"switch": sw, "pair": int(pair), "arm": arm, "fig": fig, "gate": gate,
+        "ident": hashlib.sha256("\n".join(ids).encode()).hexdigest()[:16],
+        "gpu": f"{gpu}:{gname}",
+        "gpu_state": {"before": state_before, "during": card_during, "after": card_after},
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+if record == "1":
+    with open(runs_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(line) + "\n")
+    print("   " + "  ".join(f"{k}={v}" for k, v in sorted(fig.items())) + "  ident=" + line["ident"])
+else:
+    print("   warm pass done (its figures and its ident are NOT recorded): "
+          + "  ".join(f"{k}={v}" for k, v in sorted(fig.items())))
 if gs is not None:
     print("   card during: " + gs.fmt_state(card_during))
     print("   card after:  " + gs.fmt_state(card_after))
@@ -903,40 +999,32 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     find "$DIR" -maxdepth 1 -name 'sessions.*' ! -name "${sess##*/}" -mmin +10 -exec rm -rf {} + 2>/dev/null
 }
 
-warm_decode() {   # one short answer through the warm-up server: the load is the cost, this is the decode that follows
-    "$PYTHON" - "$PORT" <<'PY'
-import json, sys, urllib.request
-port = sys.argv[1]
-MODEL = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=60))["data"][0]["id"]
-body = json.dumps({"model": MODEL, "temperature": 0, "max_tokens": 16,
-                   "messages": [{"role": "user", "content": "P40 sweep warm-up."}]}).encode()
-req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
-                             headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(req, timeout=7200) as r:
-    json.loads(r.read())
-print("   warm-up answered")
-PY
-}
-
-warm_run() {   # warm_run <spec> <index> <pair>: --warm - one throwaway load+decode, nothing recorded: the cold page
-               # cache, the first kernel launches and the card's ramp land OUTSIDE the measured pair.  It never sets
-               # the switch it warms for (a throwaway that warmed the switched kernels would itself decide which arm
-               # starts hot), and its figures are dropped, so it cannot tilt a delta either way.  Skipped when both
-               # arms of the pair are already in runs.jsonl, so resuming never pays for a useless load
-    local spec=$1 idx=$2 pair=$3
-    if already_ran "$spec" "$pair" off && already_ran "$spec" "$pair" on; then
+warm_run() {   # warm_run <spec> <index> <pair> <arm>: --warm's predecessor of ONE measured run - the SAME config,
+               # the SAME env and the SAME request sequence as the run that follows it, with nothing recorded.
+               # Night 2 ran the old warm (a 16-token touch ahead of a PAIR, env deliberately unset) and still
+               # alternated: a run's speed state comes from what the server BEFORE it touched, only a full pass
+               # reorders the page cache the way a measured run does, and an unset-env predecessor is not the
+               # predecessor the off arm got.  With the arm's own full pass immediately before every measured run,
+               # both arms start one flip past an identical predecessor and share a state.  The pass never gates:
+               # a failure says NOTE and the measured run runs anyway.  Skipped when this arm is already in
+               # runs.jsonl, so resuming never pays for a useless load.
+    local spec=$1 idx=$2 pair=$3 arm=$4
+    if already_ran "$spec" "$pair" "$arm"; then
         return 0
     fi
-    local cf="$DIR/cfg/warm-$idx-$pair.json" slog="$DIR/serve-warm-$idx-$pair.log"
-    ELOG="$DIR/engine-warm-$idx-$pair.log"       # its own log: the offsets measure() uses start at 0
+    local name=${spec%%=*} val=${spec#*=}
+    [ "$val" = "$spec" ] && val=1
+    [ "$spec" = "NOISE" ] && { name="-"; val="-"; }
+    local cf="$DIR/cfg/warm-$idx-$pair-$arm.json" slog="$DIR/serve-warm-$idx-$pair-$arm.log"
+    ELOG="$DIR/engine-warm-$idx-$pair-$arm.log"  # its own log: the offsets measure() uses start at 0
     : > "$ELOG"
-    local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM-w"
-    write_cfg "$cf" off "-" "-" "$sess"          # the untouched environment: neither arm of the A/B
-    echo "-- warm-up for $spec pair $pair (throwaway: its load and its answer are not recorded), log $slog"
+    local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM-w$arm"
+    write_cfg "$cf" "$arm" "$name" "$val" "$sess"   # the arm's own environment: the run behind it must match
+    echo "-- warm-up for $spec pair $pair arm=$arm (throwaway FULL pass: its figures are not recorded), log $slog"
     echo "   card before: $(gpu_state_show "$(gpu_state_json)")"
     busy_check
-    serve_start "$cf" "$slog" "warm-up for $spec pair $pair"
-    warm_decode || echo "NOTE: the warm-up request failed; the pair runs anyway (--warm warms the card, it is not a gate)"
+    serve_start "$cf" "$slog" "warm-up for $spec pair $pair $arm"
+    measure "$spec" "$pair" "$arm" "{}" 0 || echo "NOTE: the warm-up pass failed; the measured run runs anyway"
     echo "   card after:  $(gpu_state_show "$(gpu_state_json)")"
     cleanup
     rm -f "$DIR/serve.pid"
@@ -947,30 +1035,31 @@ if [ "$LOCK_CLOCKS" = 1 ]; then                  # opt-in only: the card is shar
     lock_clocks
     echo "   card now: $(gpu_state_show "$(gpu_state_json)")"
 fi
-[ "$WARM" = 1 ] && echo "NOTE: --warm adds one throwaway load+decode before the sweep and one before every pair - the"
-[ "$WARM" = 1 ] && echo "sweep takes roughly one load more per pair; the warm-up's own numbers are never recorded."
+[ "$WARM" = 1 ] && echo "NOTE: --warm adds one throwaway FULL pass (the arm's own config) before every measured run -"
+[ "$WARM" = 1 ] && echo "the sweep costs about twice its requests, and both arms of a pair then start from one state;"
+[ "$WARM" = 1 ] && echo "the warm-up's own numbers are never recorded."
 
 say "the sweep: ${#SW[@]} switches + NOISE, $PAIRS pairs, rotated order"
-if [ "$WARM" = 1 ]; then
-    warm_run NOISE 0 0                           # the sweep's own cold start, paid once up front
-fi
 i=0
 for spec in "${SW[@]}"; do
     i=$((i + 1))
     for p in $(seq 1 "$PAIRS"); do
-        [ "$WARM" = 1 ] && warm_run "$spec" "$i" "$p"
         # the order rotates with the pair AND the switch index: half the pairs start off-then-on, half on-then-off, and
-        # which half moves on every switch, so no arm always eats the card's warm-up or a neighbour's job
+        # which half moves on every switch, so no arm always eats a neighbour's job.  The rotation cannot bias a
+        # STATE any more: with --warm every arm's measured run starts after its own identical full pass (night 2
+        # showed the state comes from the server immediately before), and without --warm a pair whose two arms land
+        # on opposite sides of an alternation is dropped and flagged by the table instead of reported as a delta.
         if [ $(( (p + i) % 2 )) -eq 0 ]; then order="off on"; else order="on off"; fi
         for arm in $order; do
+            [ "$WARM" = 1 ] && warm_run "$spec" "$i" "$p" "$arm"
             run_one "$spec" "$i" "$p" "$arm"
         done
     done
 done
 for p in $(seq 1 "$PAIRS"); do                   # the noise arm: the baseline against itself
-    [ "$WARM" = 1 ] && warm_run NOISE 0 "$p"
     if [ $(( (p + 1) % 2 )) -eq 0 ]; then order="off on"; else order="on off"; fi
     for arm in $order; do
+        [ "$WARM" = 1 ] && warm_run "NOISE" 0 "$p" "$arm"
         run_one "NOISE" 0 "$p" "$arm"
     done
 done
@@ -978,10 +1067,12 @@ done
 say "the table"
 report
 echo
-echo "delta % is the on arm over the off arm, over the pairs whose two runs recorded the SAME card clock state"
-echo "(positive: the switch is faster); a pair whose two arms ran in different states is dropped and listed below the"
-echo "table.  noise % is the NOISE arm (unset against unset): the largest delta its own same-state pairs gave, so a"
-echo "card that moves cannot hide behind it.  identical is the greedy tokens against the baseline's, over every pair"
+echo "delta % is the on arm over the off arm, over the pairs whose two runs measured in the SAME state - the card's"
+echo "clocks AND the host-side speed cluster (night 2) - (positive: the switch is faster); a pair whose two arms"
+echo "ran in different states is dropped and listed below the table, and the sequence-position check says whether"
+echo "the run ORDER itself was moving under the sweep.  noise % is the NOISE arm (unset against unset): the largest"
+echo "delta its own same-state pairs gave, so a box that moves cannot hide behind it.  identical is the greedy"
+echo "tokens against the baseline's, over every pair"
 echo "measured; DIFFERS names the pair whose hashes disagree, NO PAIR MATCH that the two arms never shared a pair"
 echo "number.  SIGN-SPLIT means the switch won on some same-state pairs and lost on others, past that noise floor:"
 echo "its row is not a verdict, and --warm / --lock-clocks are the way to make the next one readable."
