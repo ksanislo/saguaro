@@ -180,7 +180,10 @@ curl -s localhost:8080/api/pull -d '{"model": "qwen3.8-flash-next:latest", "stre
 
 These change what every client gets - the web app drives them; a foreign page gets 403 and any content type but
 JSON a 415. A GET reads the current state, a POST changes it; the settings ones answer 202 when a reload or
-restart starts. Under a supervisor (llama-swap) they answer 409 and say to change models there.
+restart starts. Under a supervisor (llama-swap) the POSTs that would restart, move or rewrite - `/api/context`,
+`/api/port`, `/api/network`, `/api/turbo`, `/api/update`, `/api/models/settings|switch|delete|leftovers`,
+`/api/savings/live` (and the model API's `/api/pull` and `/api/delete` above) - answer 409 and say to change
+models there; every other row answers normally.
 
 | Method | Path | What it is |
 |---|---|---|
