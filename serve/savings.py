@@ -4,9 +4,10 @@ Every finished request adds its tokens to the running model's count: the prompt 
 its own cache (an API bills that as cached input, far cheaper) and what it wrote.  The count is kept per model (per run
 config) in token-savings.json beside the configs, so it adds up across starts; "this start" is the server's own.
 
-The prices are the model's own API's (the developer's, not a reseller's), per 1M tokens: the built-in table below and
-data/api-prices.json are prefilled from OpenRouter's public model list at each release
-(tools/refresh_prices.py), so nothing needs a hand-maintained price list.
+The prices are the model's own API's (the developer's, not a reseller's), per 1M tokens: one source,
+data/api-prices.json, refilled from OpenRouter's public model list at each release (tools/refresh_prices.py rewrites
+the file; the built-in table of this module is that same file read at import), so nothing needs a hand-maintained
+price list and no release has two copies to keep in step.
 DeepSeek charges twice its off-peak price at its peak hours (Monday to Friday, 01:00-04:00 and 06:00-10:00 UTC; its
 Chinese public holidays are off-peak too, which this does not know - those days count as peak), so a request finished
 then is counted at that price.  A model without a known API price is counted in tokens only.  Electricity is not
@@ -16,15 +17,16 @@ The page's Settings > Savings can change a model's prices (or give one to a mode
 same file ("prices", by model name) and every total is counted again with them - the file keeps tokens, not dollars.
 
 The default prices come from data/api-prices.json in this folder: {"as_of": "YYYY-MM", "prices": {model name: an entry}}
-- the same entries the built-in table below holds.  A file that cannot be read or does not check out (check_price) is
-ignored with one log line, and the built-ins are used; a model the file does not name keeps its built-in entry.
+- the same entries the built-in table is made of: it IS this file, read at import (below).  A file that cannot be read
+or does not check out (check_price) is ignored with one log line, and the built-ins are used; a model the file does not
+name keeps its built-in entry; a file that cannot be read at import leaves the built-ins empty, with one log line.
 
 With live_prices on (Settings > Savings, the run config's "live_prices", or SAGUARO_LIVE_PRICES=1 - off by default,
 nothing leaves the box unless the user turns it on), the server fetches OpenRouter's public model list at most once a
 day, and at a start whose cache is older (openrouter.ai/api/v1/models, no key, no user data; a background thread, a
 10 s timeout; the result cached with its fetch time beside the count file).  On any failure the cache or the shipped
 table counts, with one log line.  The precedence: the page's own prices > the fetched OpenRouter prices >
-data/api-prices.json > the built-ins; the Savings line says which of them counts."""
+data/api-prices.json > the built-ins (that same file as read at import); the Savings line says which of them counts."""
 from __future__ import annotations
 
 import json
@@ -47,27 +49,14 @@ def ledger_path(config: Path, env=None) -> Path | None:
     if v.lower() in ("off", "none", "0"):
         return None
     return Path(v).expanduser() if v else Path(config).parent / FILE
-PRICES_AS_OF = "2026-11"
-# per 1M tokens, in US dollars; "peak": the factor at DeepSeek's peak hours; "openrouter": the family's id in
-# OpenRouter's public model list (serve/savings.py's live fetch, tools/refresh_prices.py).  The figures are the
-# OpenRouter list's of November 2026; MiniMax's and Hy4-flash's are flat (no context tiers, no peak hours).
-REFERENCES = [
-    {"match": r"deepseek[-_.]?v?4\.1[-_.]?flash|deepseek[-_.]flash", "api": "DeepSeek",
-     "openrouter": "deepseek/deepseek-v4.1-flash-1017",
-     "input": 0.15, "cached": 0.003, "output": 0.60, "peak": 2.0},
-    {"match": r"glm[-_.]?5\.3[-_.]?flash", "api": "Z.ai", "openrouter": "z-ai/glm-5.3-flash",
-     "input": 0.15, "cached": 0.03, "output": 0.50},
-    {"match": r"minimax[-_.]?m3\.1[-_.]?flash", "api": "MiniMax", "openrouter": "minimax/minimax-m3.1-flash",
-     "input": 0.075, "cached": 0.0075, "output": 0.30},
-    {"match": r"(?:^|[/_.-])hy[-_.]?4[-_.]?flash", "api": "Tencent", "openrouter": "tencent/hy4-flash",
-     "input": 0.035, "cached": 0.0015, "output": 0.1405},
-    # Qwen3.8-Flash-Next, every quant of it: the API's price is the family's
-    {"match": r"qwen[-_.]?3\.?8[-_.]?flash", "api": "Qwen", "openrouter": "qwen/qwen3.8-flash",
-     "input": 0.15, "cached": 0.016, "output": 0.47},
-    {"match": r"inkling[-_.]?2[-_.]?mini", "api": "Thinking Machines", "openrouter": "thinkingmachines/inkling-2-mini",
-     "input": 0.075, "cached": 0.015, "output": 0.30},
-]
 BANDS = ("base", "peak")
+REFERENCES: list = []                       # (filled below by builtin_table: check_price/reference may run first)
+PRICES_AS_OF = ""
+# The built-in price table (REFERENCES and PRICES_AS_OF, loaded just below parse_price_file): one source - the entries
+# are data/api-prices.json read at import, the file tools/refresh_prices.py refills from OpenRouter's public model
+# list at each release (docs/RELEASE-CHECKS.md), so no release writes figures into code and no second copy drifts.
+# Per 1M tokens, in US dollars; "match": the regex of model names an entry fits; "peak": the factor at that API's
+# peak hours; "openrouter": the family's id in OpenRouter's public model list (the live fetch, tools/refresh_prices.py).
 
 
 def reference(model: str | None) -> dict | None:
@@ -159,6 +148,28 @@ def load_price_file(path: Path) -> dict | None:
     if doc is None:
         print(f"[saguaro] price file {path.name} ignored ({why}): the prices below it stay", flush=True)
     return doc
+
+
+def builtin_table() -> tuple:
+    """The built-in table, REFERENCES and PRICES_AS_OF: data/api-prices.json read at import - the file is the one
+    source (tools/refresh_prices.py is its one writer: a release that refills the file refills these with it).  A
+    file that is missing, unreadable or does not check out leaves the table empty with one log line: Saved counts
+    tokens only until the file is fixed (a shipped file that does not check out is a release bug - serve's
+    test_savings.py refuses to ship one)."""
+    try:
+        text = (ROOT / "data" / PRICE_FILE).read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"[saguaro] no built-in prices: data/{PRICE_FILE} not readable ({e}): Saved counts tokens only",
+              flush=True)
+        return [], ""
+    doc, why = parse_price_file(text)
+    if doc is None:
+        print(f"[saguaro] no built-in prices: data/{PRICE_FILE}: {why}: Saved counts tokens only", flush=True)
+        return [], ""
+    return list(doc["prices"].values()), doc["as_of"]
+
+
+REFERENCES, PRICES_AS_OF = builtin_table()
 
 
 def per_million(s) -> float:
