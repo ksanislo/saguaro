@@ -151,6 +151,15 @@ inline bool swap_high(const Memory& m, const Limits& l) {
 /// unbounded, `pressed` could never go true on a resident-RAM box and no release, unsaved ones included, ran).
 /// And it stops when swap is already in use (PLAN-p124x): the credit's premise was that the pinned tier stays
 /// resident; on a host that is swapping it does not, and the raw shortfall is what the parks must answer to.
+/// The default free-RAM floor (SAGUARO_PARK_FREE_MIB unset): 16 GiB, but never more than an eighth of the host's RAM
+/// (`total`: MemTotal or the cgroup limit; 0 = unknown -> 16 GiB).  A fixed 16 GiB on a 32 GB host asked for RAM the
+/// host never has free: under P125y the expert RAM tier gave back 11 of its 11 GiB right after the load (12-01 P40
+/// release sweep: decode -40 %), on a 96 GB host 3.3 GiB (prompt reads -14..-19 %).
+inline uint64_t default_free_floor(uint64_t total) {
+    const uint64_t cap = 16ull << 30;
+    return total == 0 ? cap : std::min(cap, total / 8);
+}
+
 inline uint64_t pressure_need(const Memory& m, const Limits& l) {
     if (l.free_bytes == 0 || !m.available) return 0;
     const bool credit_off = severe(m, l) || swap_high(m, l);
