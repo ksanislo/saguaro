@@ -149,7 +149,7 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | GET | `/v1/strata/stream` | the web app's answer it reconnects to: `?id=`, `?from=` (chunk index) |
 | POST | `/v1/strata/cancel` | **own page** stops such a running answer: `{"id": ...}` |
 
-### Ollama-shaped model API (on while `model_management` is on; 404 off)
+### Ollama-shaped model API (on while `model_management` is on; 404 off, except `POST /api/show`, which answers either way)
 
 Pulling, deleting and switching answer without a key only from this PC (403 to anyone else on the network);
 the rest take the key like every other route.
