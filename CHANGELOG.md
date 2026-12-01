@@ -138,7 +138,10 @@ the one item marked as such.
   write - the elastic path is CUDA-only) is the old whole-context carve.
 - **The dense one-token Q4_K GEMVs run in one persistent launch** (#1413): a decode token's dense projections
   (KDA q / k / v, the attention outputs, the shared experts) go as one launch with the rows through a `cp.async`
-  ring, every row's sum bit-identical to `mv`'s kernels (author: decode 39.8 -> 43.9 tok/s on a CMP 170HX, KL 0).
+  ring, each row's sum through `mv`'s butterfly order, CPU-verified identical to `mv`'s kernels here (author:
+  decode 39.8 -> 43.9 tok/s on a CMP 170HX, KL 0 - upstream's shipped reduce mixed the rows of every width but
+  16384, so that KL cannot have covered them; this port fixes the mixing, and the sm_80+ A/B + KL/top-token
+  check stays owed before the claim is ours).
   It takes a card whose block can hold 163,840 bytes of shared memory - sm_80 / sm_90 / sm_100 data-centre parts;
   T4, P40, V100, RTX 30-50 and AMD keep `mv`'s kernels, and `SAGUARO_GLM_DENSE_MV=0` gives them back everywhere.
   NVIDIA only.
