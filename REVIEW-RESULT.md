@@ -1,108 +1,96 @@
-# REVIEW-RESULT - L0 (Ling-3.2-air's engine builds in this tree), round 2
+# Review - L3 (saguaro/q1-l3-ling-cpu-pascal-hip), diff 79c236a..42425b5
 
-MERGE
+**MERGE-WITH-NITS**
 
-The round-1 blocker is fixed and the fix is exactly what the kernel and every caller define: the head offsets now
-live in `src/ling/ling_mv_heads.hpp`, where `w`/`xq` advance in bytes and `xd`/`y` in float elements - the units
-`mv_heads_kernel`'s own typed-pointer arithmetic gives them - and the two tests round 1 asked for landed with it.
-All four fixable nits landed; the fifth (Models page on AMD) stands as the manager's open question, unchanged and
-documented. Nothing blocks the merge; what is still owed is card time, not code. My runs are in `scratch/r6-*`
-(logs, `blockcheck.txt`, `badhdr/` + `badtest` for the tautology check).
+Reviewed `git diff 79c236a23bd0c81a315c735bde6ee645b8a344ac..HEAD` (16 files, +577/-115) against
+PLAN-l3-ling-cpu-pascal-hip.md and REPORT-l3-ling-cpu-pascal-hip.md. No correctness bug found that
+blocks; every deferred risk is one this box cannot run (no CUDA 12.x, no ROCm, no GPU) and each is
+already listed as a card item in the report. Re-run by this review (all CPU, one at a time, the
+sm_75 tree at HEAD rebuilt first: `ninja -C scratch/l3-cfg saguaro-ling + the six ling test targets`
+- "no work to do", i.e. the build is current with the tree): ling_unit_test PASSED,
+ling_mv_heads_test PASSED, ling_gu_clamp_test 480/0 with the AVX1-rows line, ds4_iq1_rows_test 36/0,
+ds4_mx_rows_test 74,392/0, serve.test_server 197 OK, tools.test_ling_fit 12, tools.test_setup_ling 32,
+tools.test_docs_new_engines 7, tools.test_hip_archs 5, tools.test_hip_compat 5, tools.test_maya_hip 64,
+tools/check_hip_compat.py clean - all matching the report's numbers. ling_kernels_test was built but
+not run (it exercises the wmma kernel; a GPU run is the manager's).
 
-Reviewed: `git diff 8ef6252c1c080a37963c6f09287c69c39261c5cd..HEAD` (16 commits, 19 files, +1211/-327; the code is
-`59e31f6b3..beb83cd09` plus the two new test files, the rest being the round's records) against
-`PLAN-l0-ling-build.md` and `REPORT-l0-ling-build.md` (whose "Review round 1" section is this round's subject).
+## Verified correct / behaviour-with-feature-OFF unchanged
 
-## The blocker is fixed, and fixed with the test it should have landed with
+- **TILE 16 (src/kernels/cuda/glmd_dec.cu:81-225)**: lanes 16..31 clamp their staged-row read
+  (`Lc`, :166) and go invalid (:184 - `lane < TILE &&` short-circuits, so the uninitialized
+  `s_cell[16..31]` of the tile loop is never read); the -INFINITY weights they contribute are
+  already what padding cells do (:188-192), the O loop reads only staged rows `c < TILE` (:199),
+  and the smem arithmetic (:90-91) matches `smem_bytes(hpw, tile)` (:486-488). 16+16 online-softmax
+  steps are f32-associativity-only apart from TILE 32, as the report claims.
+- **Defaults keep the old bits**: `n_splits` with tile=32/min_tiles=1 reduces to the pre-L3
+  expression exactly (:56-59); `dev_cfg` tries {2,32} then {1,32} in the old order and only then
+  {1,16} (:527-559), so every device that fit before picks the identical form and never reaches the
+  log at :562-565; both combine launches pass the split kernel's own tile/min_tiles (:645-646,
+  :679 vs :93, :296, :456), so S matches on both sides in all four paths.
+- **any_device (#1342) is a CUDA no-op**: `auto_device` returns true on every CUDA device
+  (:504-513), so `c.on || (any_device && c.hpw > 0)` (:615) decides identically to `c.on` there;
+  the only two callers that pass true are ling's (src/ling/ling_model.cu:2136-2137 and the AMD
+  per-row window :4121-4124, the latter inside `#if defined(MAYA_USE_HIP)` at :4118), matching
+  upstream d0969995a's ling hunks byte for byte (scratch/pr1342-ling.diff).
+- **#1346 port is faithful**: mla_dec_rdna_kernel, rdna_lat_h8, rd::wmma/row_of, the non-gfx11 trap
+  arm and rdna_dec_cfg compared line by line against scratch/pr1346.diff - identical except the five
+  documented `MAYA_`->`SAGUARO_` env/log renames (:585, :594-595, :602; SETTINGS.md table) and the
+  merged `n_splits(n, s_max, kTile, min_tiles)` / combine-tile signatures, which pass kTile where
+  upstream had no tile arg (same value). The only `MAYA_GLMD_MLA_DEC_RDNA` left in the diff is the
+  report's own OQ3 line. Kernel grid/part layout matches mla_dec_kernel's (pb at
+  (b*n_head+h0)*kPart, :425-435 vs :217-222; combine :462/:481 reads the same), s_max clamped to
+  kMaxSplits=64 (:596) against the kMaxSplits-sized part buffer (:625, ling_model.cu:823). All
+  device code sits under `MAYA_USE_HIP`/`__HIP_DEVICE_COMPILE__` (:241-251, :248, :445, :572, :635),
+  so the CUDA build - and every CUDA device's behaviour - is untouched.
+- **Step 1 claim is real, not hoped for**: CMake's saguaro-ling line compiles
+  src/hy4/ds4/ds4_iq_cpu.cpp (CMakeLists.txt:1158), which includes iq_avx1_kern.inc (:956), routes
+  own_rows through avx1::rows (:963) and gates own() on avx1::supported (:1358); the check line is
+  the pre-existing saguaro.py:1434-1453 (`cpu_avx1_rows` / `note_no_avx2`), whose body is unchanged.
+  `ling_avx2_available` is gone with no dangling reader, and the only `LINGF.unsupported` caller in
+  the tree is saguaro.py:10213 (serve/models.py imports ling_fit only for the planner). The
+  CMake arch filter now keeps >= 61 and still drops 60, which is deliberate (DP4A is a 6.1
+  instruction; refusal names 6.1 - tools/ling_fit.py:61-64, :325-328).
+- **Generated file**: the diff touches nothing under serve/ (zero lines), so serve/qfn_engine.py
+  stayed untouched; no generator needed. No secrets, no out-of-repo paths in the diff.
+- **Locks / stdout**: no mutex exists or is nested in glmd_dec.cu (the per-device caches were
+  already lock-free statics); the three new log lines are one single `std::fprintf(stderr, ...)`
+  each (:563, :599, :602), the same mechanism and single-line discipline as the file's existing
+  `launch_ok` stderr line (:37) - no stdout writes, no interleaving.
 
-- `src/ling/ling_mv_heads.hpp:32-33` advances each head with typed pointer arithmetic - `w + h*w_stride`
-  (`const uint8_t*`), `xq + h*xq_stride` (`int8_t*`), `xd + h*xd_stride` and `y + h*y_stride` (both `float*`) - which
-  is byte-for-byte the contract of the kernel it replaces: `b.w/xq += blockIdx.y * *_st` moves bytes,
-  `b.xd/y += blockIdx.y * *_st` moves float elements
-  (`v1.1.84:src/ds4/ds4_iq.cu:1551-1554`, same lines of this tree's `src/hy4/ds4/ds4_iq.cu:1357-1360`). It also
-  matches the tree's hand-built reference, `src/hy4/hy4_model.cu:5545-5556` (`j.y = y + (size_t) h * ldyh` on a
-  `float*`, kept bit-equal to the `mv_heads` call at `:5543`), and all four Ling call sites, which pass `y_stride`
-  as the head's own output in elements: `src/ling/ling_model.cu:2127` (`KL`), `:2142` (`v_head`), `:4108`, `:4130`
-  (window forms, with `ycs = H * KL` / `H * v_head` so the activations stride all heads - mirrored exactly by the
-  test's `k_b window` / `v_b window` shapes).
-- `src/ling/ling_ds4_compat.cu:29-39` chunks only at what `mv()` takes a call (64: `src/ds4/ds4_iq.cu:2572`
-  `if (n > 64) return false`), the way the hand-built form does (`src/hy4/hy4_model.cu:5560`); round 1's
-  `kHeadBatch = 8` duplicate of `kMaxJobs` is gone (nit 3 done), and a whole `MvJob` copy keeps `ld`/`ycs`/`bias`/
-  `alpha` shared exactly as the reference jobs do.
-- The tests are real, not tautologies. `tests/ling_mv_heads_test.cpp` (CPU, new target at `CMakeLists.txt:1226-1228`)
-  holds the offsets to the engine's four call shapes plus two padded ones and to the buffer a call sizes; I re-ran
-  it - `ALL ling_mv_heads_test PASSED`, rc=0 - and independently poisoned the header the sanctioned way (a
-  scratch copy with round 1's byte-form `y` re-inserted, tree untouched): **30,193 failures**, rc=1, matching the
-  report's number exactly (`scratch/r6-mv-heads.log`, `scratch/r6-badtest.log`).
-  `tests/ling_mv_heads_parity_test.cu` (36 cases, poison buffer `0x7fc00001`, bit-compares `mv_heads` against the
-  hand-built jobs, H across `mv()`'s 8-jobs-a-launch and 64-jobs-a-call boundaries) **builds** rc=0 at this HEAD
-  and was **not run** - it needs a card.
+## Findings by severity
 
-## Behaviour with the feature OFF is unchanged - checked, not trusted
+1. (Medium, accepted-deferred) No host test covers the new code paths: TILE 16 never runs
+   numerically anywhere before a P40 (tests/ling_kernels_test.cu still only exercises the wmma
+   kernel and was not touched), `mla_dec_ok(any_device=true)` has no test on any device, and the
+   RDNA kernel does not even *compile* in a CUDA build (MAYA_USE_HIP gate), so its only syntax
+   gate is a future ROCm pass. The report owns all of this (items 1-6 of "What a card test must
+   check"); RDNA is off by default, so the exposure until a card runs it is the P40 decode only.
+   No change requested - just confirm the manager actually runs card items 1-5 before P40/AMD
+   users are pointed at this branch.
+2. (Low, inherited) `rdna_dec_cfg()` writes `c.state/s_max/min_tiles` and prints without
+   synchronisation (glmd_dec.cu:578-606); two threads racing through the first `mla_dec` on one
+   GPU could duplicate the log line or observe a half-written config. This mirrors the pre-existing
+   `dev_cfg` pattern (:514-519) and comes from upstream; the values written are always identical
+   (env + device), so it is benign in practice. Worth one note in the next upstream sync, not a fix.
+3. (Low) tools/test_ling_fit.py:207 asserts the cc-60 refusal contains "Pascal", which every
+   CUDA refusal message now contains (tools/ling_fit.py:326-328) - the assertion would also pass
+   for a 5.2 refusal. Assert on the cc value ("6.0") or "6.1" instead to pin the "6.0 refused by
+   name" claim the step-2 commit message makes.
+4. (Nit) README.md:55 nests a parenthetical inside the Pascal sentence ("...and Ling-3.2-air with
+   its own kernels (Ling takes 6.1 cards: P40 / GTX 10, not the P100) (Qwen on a P40: ...)");
+   cosmetic. The report's own "36 and 54 divided by 1024" log-line follow-up (1d20b8910) is
+   consistent with the code as committed (`%zu B` at glmd_dec.cu:563-565).
+5. (Note) The sm_61 compile itself is unverifiable here (this box only has CUDA 13.1, which dropped
+   Pascal - CMakeLists.txt:1098-1103 says so); likewise `tools/hip_syntax_check.py` cannot run
+   without ROCm and still lacks L2's src/ling flags arm (03bb04ada, sibling branch). Both are
+   listed in the report's card section; nothing to do on this branch.
 
-- `git diff 8ef6252c1..HEAD -- src/ds4 engines` is empty; the only shared source that changed is
-  `src/hy4/ds4/ds4_iq_cpu.cpp` (+53, nothing removed), and its four added blocks are **contiguous, byte-equal
-  slices of `v1.1.84:src/ds4/ds4_iq_cpu.cpp`** at its lines 1828, 1879, 1894 and 1980 - the exact positions the
-  report names (`scratch/r6/blockcheck.txt`; all 53 lines also byte-equal line-for-line, `scratch/r6/added_lines.txt`).
-- `MAYA_LING_SWIGLU` is defined for the four Ling-feature targets only (`CMakeLists.txt:1174` saguaro-ling,
-  `:1196` ling_mixed_gu_test, `:1210` ling_mv_heads_parity_test, `:1745` ling_gu_clamp_test); a scan of
-  `scratch/l0-cfg/build.ninja` finds it in no other target's DEFINES.
-- I ran the report's preprocess check rather than verify it structurally: with each engine's **recorded** command
-  (`ninja -t commands`) over the current file and the base blob, `maya-hy4` and `saguaro-ik2` both preprocess to
-  the **same 136,807 non-blank lines, identical sha256** at base and HEAD; with saguaro-ling's flags the file
-  becomes 136,847 lines, so the define demonstrably adds only the hooks. Those two engines' objects are the same
-  code with the feature off.
-- `ling_gu_clamp_test` compiles the very CPU lane the engine links: the two defines the engine passes besides
-  `MAYA_LING_SWIGLU` (`MAYA_DS4_IQ_ONLY`, `DS4_IQ_MIN_FORMS`) appear nowhere in `src/hy4/ds4/ds4_iq_cpu.cpp` or
-  any header it reaches (only in `src/hy4/ds4/ds4_iq.cu`, the GPU file), so the test's flag set compiles exactly
-  the engine's CPU-lane code. It is green at this HEAD.
+## GPU tests left to the manager (this review ran none)
 
-## Routing, gate, generator, hygiene
-
-- Header routing holds: `src/ling/ling_parity.cpp:4`'s quoted include lands on `src/ling/ds4_gguf_cpu.hpp` (the
-  file's own folder), which is one `#include "../hy4/ds4/ds4_gguf_cpu.hpp"` - the same file
-  `src/hy4/hy4_lane.hpp:15` reaches through its folder - so one TU reads the entities once; `src/hy4/ds4/
-  ds4_gguf_cpu.cpp:2` takes its own. The engine's `-I` puts `src/ling` first (`CMakeLists.txt:1167`) and
-  `src/ds4/ds4_iq.cu` keeps finding its own header by the same rule.
-- The gate: `family_unavailable("ling", …)` verified live at this HEAD - `None`/`None` for None/cuda,
-  `LING_HIP_PENDING` for hip, the NO_ENGINE Metal line for metal (`saguaro.py:8995-8996`); `check_pc`'s arm kept
-  (`saguaro.py:1834-1839`); no stale `LING_PORT_PENDING` in live code (the only hit is the comment recording its
-  removal, `serve/model_pull.py:49`). All five old targets plus the two new tests are in the CUDA `all` - the one
-  remaining `EXCLUDE_FROM_ALL` in the ling block is the comment saying none is excluded (`CMakeLists.txt:1111`).
-  A plain CPU-only configure's `all` holds no ling target because tests are off there; with tests on it holds
-  exactly `ling_gu_clamp_test`, CPU-only and green - the report's step-2 paragraph now says this correctly (nit 1's
-  wrong reason fixed).
-- Generated file: `serve/qfn_engine.py` is absent from the branch diff, and `tools/saguaro/extract_qfn_engine.py`
-  regenerates it byte-identical (153 definitions) with the tree clean afterwards - no hand edit.
-- No new locks, threads or stdout in any added line (scan clean; the only `thread_local` is inside the byte-equal
-  upstream hook copy); no path outside the repo and no secret in the added lines; `FIX-REPORT.md`/`REVIEW-RESULT.md`
-  replacement follows the tree's convention and cites the superseded record by hash.
-
-## Rebuilt and re-run here, one module at a time, nothing on a card (scratch/r6-*)
-
-`ninja` rebuilt `maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `saguaro-ik2`, `saguaro-ling`,
-`ling_mv_heads{,_parity}_test`, `ling_unit_test`, `ling_gu_clamp_test`, `ds4_iq1_rows_test`,
-`ds4_mx_rows_test` rc=0, no `error:` (`scratch/r6-build.log`); `ling_kernels_test` / `ling_mixed_gu_test`
-up to date. CPU tests: `ling_mv_heads_test` ALL PASSED; `ling_unit_test` ALL PASSED; `ling_gu_clamp_test`
-480 cases, 0 differ; `ds4_iq1_rows_test` 36 cases, 0 differ under `DS4_IQ1_PDEP=0` **and** `=1`;
-`ds4_mx_rows_test` 74,392 values, 0 differ. Python: `tools.test_setup_ling` 33 OK (1 skip),
-`tools.test_ling_fit` 12 OK, `tools.test_docs_new_engines` 7 OK. Every number matches the report.
-
-## Owed to a card (built here, not run - the cards serve other work)
-
-`ling_mv_heads_parity_test` (the small run, minutes, no GGUF - it decides the "same bits" question open question 1
-kept asserting), then `ling_kernels_test`, `ling_mixed_gu_test`, and the first end-to-end `saguaro-ling` run
-(open question 5). Note for the manager's ctest picks: like the tree's existing GPU tests
-(`tests/ling_kernels_test.cu`'s `CHECK_CUDA`), the new parity test fails loudly rather than skipping when no device
-exists. The HIP syntax check of `src/ling` is owed exactly as the report's section says; `LING_HIP_PENDING` holds
-the AMD offer until it lands.
-
-## Notes (no action required)
-
-1. OQ2 unchanged by design: the Models page still lists the three Ling sizes on an AMD PC (`serve/model_pull.py`'s
-   `catalog()` has no backend notion); the setup still refuses in step 1 before anything downloads, and the report
-   says plainly why silencing it is a decision rather than a nit-sized edit. The manager's call.
-2. `CMakeLists.txt:1106` says the build "gets through 14 of 15 objects" - the target has 15 sources and the link
-   proves all 15 compile; one word off in a comment.
-3. OQ1 (the adapter's one-launch-per-8-heads vs upstream's heads-kernel family) and OQ3 (HIP path never compiled)
-   stay open as the report records them - both now have a concrete, testable next step rather than an assertion.
+All card-box items of the report, unchanged and endorsed: (1) CUDA 12.x sm_61 build + P40 run,
+expecting exactly one "takes 16-cell tiles (37056 B ...)" line and no "refused shape"; (2) longer
+greedy answer + prefill on the P40; (3) RX 7900 XTX without env must now decode (the #1342
+regression); (4) same card with SAGUARO_GLMD_MLA_DEC_RDNA=1 (log line, correctness, drafting
+acceptance, speed) and the "ignored (not gfx11)" line on gfx1201; (5) ROCm hip_syntax_check of
+src/kernels/cuda/glmd_dec.cu at --arch gfx1100 and gfx1201 (needs L2's src/ling arm); (6) the
+TILE 32 vs TILE 16 max-|difference| comparison nothing else covers.
