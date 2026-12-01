@@ -51,8 +51,10 @@ INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", 
                   "core", "spec", "program", "artifact", "ngram", "plan"}
 INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|kq|kq_tab|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
 
-R_INC = re.compile(r"\binclude/" + INT_OLD + r"(?=[/\s\"'`)\]>;:,]|$)", re.M)
-R_DIR = re.compile(r"(?<![\w.-])(?<!tools/)(?<!docs/)" + INT_OLD +
+# engines/qfn keeps its own include/strata tree (INTERNAL_SKIP_PATHS): a path into it named from OUR tree
+# (engines/qfn/include/strata/program/x.hpp) says where the file really lives - not residue, never rewritten
+R_INC = re.compile(r"(?<!engines/qfn/)\binclude/" + INT_OLD + r"(?=[/\s\"'`)\]>;:,]|$)", re.M)
+R_DIR = re.compile(r"(?<![\w.-])(?<!tools/)(?<!docs/)(?<!qfn/)(?<!qfn/include/)" + INT_OLD +
                    r"/(?=(core|kernels|spec|platform|artifact|prefill|program|plan|ngram|hip_compat)/)")
 R_HDR = re.compile(r"([\"<])" + INT_OLD + r"/")
 R_PYP = re.compile(r"([\"'])include\1 / ([\"'])" + INT_OLD + r"\2")   # Python's "include" / "strata" path pieces
