@@ -69,13 +69,20 @@ __global__ void __launch_bounds__(CH) gdn_chunk_cumsum_kernel(float* __restrict_
 // in f32 (CH x CH per chunk-head; the upper triangle of A and P is never written and never read).  Every
 // decay factor is a decay from a LATER token back to an EARLIER one - <= 1 for a real GDN gate - so nothing
 // here can overflow, and delta stays O(beta v) in the fwd solve (gdn_chunk.hpp derives the form).
+//
+// G14 (P40): the tile's row stride is the template parameter SP, not a fixed S + 1.  SP = S + 1 pads the row
+// so the dot loop's row-strided reads do not all land in one shared bank (S = 128 floats is a whole number
+// of bank rows) and needs 2 * 64 * 129 * 4 = 66048 B of dynamic shared memory - past the 64 KB (65536 B)
+// cudaFuncAttributeMaxDynamicSharedMemorySize ceiling of sm_60/61/62, so the launch was refused
+// "invalid argument" and check()'s exit killed the request at 0 tokens.  SP = S drops the pad (it costs
+// bank conflicts, it costs not one bit of the result) and is exactly 65536 B; the launch site picks the
+// instantiation by gdn_chunk_path_of_cc, which is where "a card it cannot run" is decided.
+template <int SP>
 __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ A, float* __restrict__ P,
                                                             const float* __restrict__ h,
                                                             const float* __restrict__ beta,
                                                             const float* __restrict__ gcum, int nchunks) {
-    // 2 * CH * SP f32: the k and q tiles (opt-in, > 48 KB).  SP pads the row so the dot loop's row-strided
-    // reads do not all land in one shared bank (S = 128 floats is a whole number of bank rows).
-    constexpr int SP = S + 1;
+    // 2 * CH * SP f32 of dynamic shared memory (the launch site opts in per device)
     extern __shared__ float sh[];
     float* ks = sh;
     float* qs = sh + CH * SP;
@@ -509,6 +516,8 @@ int gdn_chunk_cc_of(int dev) {
     return cc[dev];
 }
 
+}  // namespace
+
 int gdn_chunk_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -518,13 +527,19 @@ int gdn_chunk_cc() {
     return gdn_chunk_cc_of(dev);
 }
 
-}  // namespace
-
 bool gdn_chunk_available() {
 #if defined(__HIPCC__) || !defined(SAGUARO_PRE75_BUILD)
     return false;  // the chunked path is compiled and dispatched only in the Volta pre-sm_75 build
 #else
     return gdn_chunk_cc() == 70;
+#endif
+}
+
+int gdn_chunk_path() {
+#if defined(__HIPCC__) || !defined(SAGUARO_PRE75_BUILD)
+    return 0;
+#else
+    return gdn_chunk_path_of_cc(gdn_chunk_cc());
 #endif
 }
 
@@ -549,6 +564,10 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaGetLastError();
         dev = 0;
     }
+    if (dev < 0 || dev >= 64) dev = 0;   // the per-device tables below are indexed by dev
+    // G14: a device no chunked kernel can launch must never reach a launch (the refused "invalid argument"
+    // ended in check()'s exit, a dead request).  The dispatch gate already refuses it; this is the second lock.
+    if (gdn_chunk_path_of_cc(gdn_chunk_cc_of(dev)) == 0) return;
 #if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
 #else
@@ -562,12 +581,21 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     static std::mutex attr_mu;
     static bool attr_done[64] = {};
     static bool wmma_attr[64] = {};
+    // G14: the kkt tile's row stride per device - S + 1 (66048 B) where the 96 KB Volta opt-in affords the
+    // bank pad, S (65536 B, exactly the 64 KB ceiling) on sm_6x.  Set with the opt-in, read by the launch.
+    static int kkt_sp[64] = {};
     {
         std::lock_guard<std::mutex> lk(attr_mu);
         if (dev >= 0 && dev < 64 && !attr_done[dev]) {
-            const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
-                                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                        2 * CH * (S + 1) * (int) sizeof(float));
+            const int sp = gdn_chunk_cc_of(dev) == 70 ? S + 1 : S;
+            kkt_sp[dev] = sp;
+            const cudaError_t ek = sp == S + 1
+                                       ? cudaFuncSetAttribute(gdn_chunk_kkt_kernel<S + 1>,
+                                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                              2 * CH * (S + 1) * (int) sizeof(float))
+                                       : cudaFuncSetAttribute(gdn_chunk_kkt_kernel<S>,
+                                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                              2 * CH * S * (int) sizeof(float));
             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
             cudaGetLastError();
@@ -602,8 +630,12 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("wmma");
+        } else if (kkt_sp[dev] == S + 1) {
+            gdn_chunk_kkt_kernel<S + 1><<<dim3((unsigned) nch, HV), 128, 2 * CH * (S + 1) * sizeof(float), cs>>>(
+                w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            check("kkt");
         } else {
-            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, 2 * CH * (S + 1) * sizeof(float), cs>>>(
+            gdn_chunk_kkt_kernel<S><<<dim3((unsigned) nch, HV), 128, 2 * CH * S * sizeof(float), cs>>>(
                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("kkt");
         }

@@ -49,8 +49,9 @@
 //
 // Kernels are hand-written CUDA, FP32 throughout (the q/k staging through FP16 and the m8n8k4/wmma of the
 // reference's TileLang output are a later step; nothing here depends on TileLang).  Dispatch is a runtime
-// compute-capability check in `gdn_recurrence` - sm_80 and up keep the old recurrence unless SAGUARO_GDN_CHUNK
-// overrides it.
+// compute-capability check in `gdn_recurrence`: the default stays the recurrence everywhere, and the forced
+// SAGUARO_GDN_CHUNK=1/2 switch is gated by `gdn_chunk_path_of_cc` (G14: a forced switch that outran the gate
+// on sm_61 died in a refused launch - the gate refuses it with one line instead).
 #pragma once
 
 #include <cstdint>
@@ -60,6 +61,26 @@ namespace strata::prefill {
 /// Is the chunked recurrence worth dispatching to on this device?  Volta (cc 7.0) only - that is where the
 /// token chain hurts and where this was measured; every other architecture keeps the existing recurrence.
 bool gdn_chunk_available();
+
+/// G14: which chunked path can LAUNCH on a device of this runtime compute capability (major * 10 + minor,
+/// 0 when the query failed)?  0: neither - SAGUARO_GDN_CHUNK=1/2 is refused with one line and the recurrence
+/// runs; 1: the wmma path (cc 70: wmma is sm_70+, and the 84 KB dynamic shared memory needs Volta's 96 KB
+/// opt-in); 2: the FP32 FMA path (cc 70, and sm_6x: the kkt k/q tile packed at stride S is exactly 64 KB -
+/// the Pascal opt-in ceiling - where the SP = S + 1 layout at 66048 B was "invalid argument" on the P40;
+/// cc 72's 32 KB ceiling takes neither layout).  The forced switch must never reach a launch its device
+/// cannot make: check()'s exit after the refused launch killed the request at 0 tokens.
+constexpr int gdn_chunk_path_of_cc(int cc) {
+    if (cc == 70) return 1;
+    if (cc / 10 == 6) return 2;
+    return 0;
+}
+
+/// `gdn_chunk_path_of_cc` on the calling thread's current device; 0 in a build that does not compile the
+/// kernels (HIP, or a CUDA build with no pre-sm_75 architecture).
+int gdn_chunk_path();
+
+/// The current device's runtime compute capability (major * 10 + minor; 0 when the query fails).
+int gdn_chunk_cc();
 
 /// The chunked recurrence over `T` tokens (T a multiple of 64 - the caller keeps `T % 64` for the recurrent
 /// kernel; `gdn_recurrence` does this itself).  Same buffers and conventions as `gdn_recurrence`, minus the

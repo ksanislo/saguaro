@@ -2699,13 +2699,26 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 #endif
 #if defined(SAGUARO_PRE75_BUILD)
     // v100/gdn-chunk: the chunked recurrence (src/prefill/gdn_chunk.cu) on Volta, where the token chain is the
-    // cost.  SAGUARO_GDN_CHUNK=0 forces the recurrence, =1 forces the chunked path (the parity test's A/B switch);
-    // unset: cc == 7.0 only, every other architecture keeps the recurrence bit-for-bit as before.  Read per call
-    // on purpose - cheap next to the work, and the tests flip it between two launches.
+    // cost.  SAGUARO_GDN_CHUNK=0 forces the recurrence, =1 forces the chunked path (the parity test's A/B switch),
+    // =2 the same math without wmma; unset keeps the recurrence bit-for-bit as before.  Read per call on
+    // purpose - cheap next to the work, and the tests flip it between two launches.
     const char* chunk_v = std::getenv("SAGUARO_GDN_CHUNK");
     const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
     static const bool volta = gdn_chunk_available();   // runtime cc == 7.0 (the kernels are compiled for sm_70 only)
-    const bool chunked = !serial && T > 0 && (chunk_env >= 0 ? chunk_env != 0 : false);
+    // G14 (P40): the force used to outrun the arch gate - on sm_61 the kkt tile's 66048 B dynamic smem is past
+    // the 64 KB opt-in ceiling and the wmma kernel needs sm_70 instructions, the refused launch printed
+    // "gdn_chunk kkt: invalid argument", check() exited and the request answered 0 tokens.  A force now asks
+    // which path THIS device can launch (gdn_chunk_path_of_cc); where neither fits, one line says so and the
+    // recurrence runs unchanged.
+    const int chunk_path = gdn_chunk_path();
+    if (chunk_env >= 0 && chunk_env != 0 && chunk_path == 0) {
+        static std::atomic<bool> chunk_gate_shown{false};
+        if (!chunk_gate_shown.exchange(true)) {
+            const int cc = gdn_chunk_cc();
+            std::fprintf(stderr, "SAGUARO_GDN_CHUNK is not available on sm_%d%d: ignored\n", cc / 10, cc % 10);
+        }
+    }
+    const bool chunked = !serial && T > 0 && (chunk_env >= 0 ? chunk_env != 0 && chunk_path != 0 : false);
     // v100/gdn-chunk: the sync-free warp-reduction recurrence (bit-exact vs gdn_rec_cols_pipe) is the
     // measured-fast path on Volta; the chunked recurrence is opt-in (SAGUARO_GDN_CHUNK=1/2) - correct and
     // measured, but slower than this on the V100 (bench/gdn_chunk_bench).  SAGUARO_GDN_REC_WARP=0 restores
