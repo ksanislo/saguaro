@@ -3300,10 +3300,12 @@ class ByteTokenizer:
     special_ids = {"eos": 256 + 1}         # (its <|im_end|>: the engine's own end of a turn, as the packs' eos is theirs)
 
     def encode(self, text, parse_special=False, plain=()):
+        if not parse_special:                     # (no specials to look for: the bytes, one id each - the
+            return list(text.encode("utf-8"))     #  per-char special scan was the test runs' hot spot)
         out, i = [], 0
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):
-                if parse_special and text.startswith(s, i) and not any(a <= i < b for a, b in plain):
+                if text.startswith(s, i) and not any(a <= i < b for a, b in plain):
                     out.append(256 + k)
                     i += len(s)
                     break
