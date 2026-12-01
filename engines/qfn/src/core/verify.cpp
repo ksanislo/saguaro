@@ -4340,6 +4340,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (ok) {
         last_batch_ = true;
         last_t_ = S;
+        // MP4 round-3 review F-2 (+ its last_pos_b_ nit): CUDA's staging fills these two beside last_t_/
+        // last_batch_ (stage_batch); the window path stages nothing, so without this the maps that read them -
+        // commit_slots' keep[] (the one line below the Metal arm of commit_slot_prefixes), note_never_rang and
+        // the watchdog's bwindow_note - would read the arrays' init-zeros and name every row slot 0.  Harmless
+        // while the Metal arm ignores keep; true bookkeeping before anyone leans on it.
+        for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_pos_b_[t] = pos[t]; }
         progress_at("decode");
         progress_beat();
     }
