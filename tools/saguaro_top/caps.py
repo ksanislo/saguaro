@@ -51,7 +51,7 @@ def utf8_output(encoding: str | None = None) -> bool:
         return True
     if enc in ("", "utf", "utf8"):
         loc = (os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or "")
-        return "utf8" in loc.replace("-", "_").lower()
+        return "utf8" in loc.replace("-", "").replace("_", "").lower()   # (en_US.UTF-8, C.utf8)
     return False
 
 

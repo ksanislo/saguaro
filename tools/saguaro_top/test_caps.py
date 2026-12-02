@@ -96,3 +96,13 @@ class Utf8Output(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Utf8Locale(unittest.TestCase):
+    def test_locale_fallback_reads_utf_dash_8(self):
+        from unittest import mock
+        for loc in ("en_US.UTF-8", "C.utf8", "de_DE.utf-8"):
+            with mock.patch.dict(caps.os.environ, {"LC_ALL": "", "LC_CTYPE": "", "LANG": loc}):
+                self.assertTrue(caps.utf8_output(encoding=""), loc)
+        with mock.patch.dict(caps.os.environ, {"LC_ALL": "", "LC_CTYPE": "", "LANG": "C"}):
+            self.assertFalse(caps.utf8_output(encoding=""))

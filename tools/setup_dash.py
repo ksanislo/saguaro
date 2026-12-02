@@ -255,7 +255,7 @@ def spark_braille(values, width: int, color: str | None = None, height: int = 1)
     if width <= 0:
         return Text("")
     v = [None if x is None else float(x) for x in (values or [])]
-    drawn = top_graphs.braille(v, width, height)
+    drawn = top_graphs.braille(v, width, height, area=True)   # (filled to the baseline, as btop draws it)
     win = top_graphs._window(v, 2 * width)                    # the samples that went into the cells (newest right)
     t = Text()
     for r, line in enumerate([drawn] if height == 1 else drawn):
