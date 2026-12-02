@@ -12583,9 +12583,9 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
             err = "a copy from the GPU";
             return false;
         }
-        const int64_t done = x.sp_done[(size_t) l.region];
         std::vector<uint8_t> run((size_t) 64 * rb);
         std::lock_guard<std::mutex> lk(x.sp_mu);
+        const int64_t done = x.sp_done[(size_t) l.region];   // (under the guard, as get_stream writes the marks)
         for (int64_t p = 0; p < valid;) {
             const conv::RowSrc src = conv::row_src(ht[(size_t) (p % l.hres)], p, done);
             if (src == conv::RowSrc::Gone) {
