@@ -5856,8 +5856,6 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             elif not compare:                    # (off: said on the console only - the bench file keeps its old bytes)
                 say("  several at once: skipped (--bench-parallel off)")
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"saguaro-bench{tag}.log")  # noqa
-        cmd, env = bench_start_command(cfg, tok)      # (QFN's batch driver as its server starts it; the rest: SV's)
-        here = start(cfg, cmd, env, "")
         found = S.amd_gpus() if backend == "hip" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
@@ -5867,6 +5865,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
         if not compare:
+            cmd, env = bench_start_command(cfg, tok)  # (QFN's batch driver as its server starts it; the rest: SV's)
+            here = start(cfg, cmd, env, "")
             before = MB.learned_listing(ROOT, cfg)
             run = MB.run_session(here, chats, prompts, warm, "", say,
                                  MB.SMOKE_TOKENS if smoke else MB.DECODE_TOKENS,
@@ -5896,7 +5896,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                     ", ".join(f"{a['produced']} tokens" for a in run["answers"]) + " - not a speed number", lines[-1]]
                 records = []
         else:
-            lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, here, start, chats, prompts, warm,
+            lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, start, chats, prompts, warm,
                                                  base, version, ctx, args, gpu_text, t_quiet, t_all, SV, tok=tok)
         if tokens_file:                          # (--bench-tokens: every request's greedy tokens, for saved answers)
             first = runs["this"][0]["tokens"]
@@ -5953,7 +5953,7 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
     return lines
 
 
-def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
+def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
                   t_quiet, t_all, SV, tok=None):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
     (this, other | other, this | ...: MB.round_order), each round one engine session per build, every session from
