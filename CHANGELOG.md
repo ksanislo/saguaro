@@ -36,6 +36,15 @@ Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
   the setup takes compute capability 6.1 again (6.0 stays refused).
+- **MiniMax-M3.1-Flash takes a real mid-answer pause:** `saguaro-mm3` was the last engine the server's fair slices
+   and priority preemptions had to cut with a plain STOP - its READY now says `stop pause keepread` (`stop pause
+   multi=<n> keepread` beside `--parallel`, where the server tags the lines: `PAUSE <rid> [keep]`), as GLM, Hy4,
+   Inkling 2 and Ling do. The cut lands at the next token boundary with the conversation kept as a STOP already
+   keeps it here - the read stands with the tokens it read and says how far as its DONE's reused (P124j), the
+   answer at the token it wrote, the KV streaming and the saved conversations (`SAGUARO_MM3_SLOT_DIR`) untouched -
+   and where it landed is said on stderr. `PAUSE keep` (a slice's first cut) is the set-the-prompt-aside ask the
+   slot keep already is. Neither keep has a switch on this engine, so the words always ride together and none of
+   them promises a cut that would lose what it read.
 
 ### Saguaro 1.2.6 (2026-12-02)
 

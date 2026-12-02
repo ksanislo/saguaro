@@ -2,12 +2,16 @@
 //
 //   maya-mm3 --pack <model>/maya-mm3 --serve [options]     Maya's engine protocol on stdin / stdout
 //
-// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop keepread`; per request
+// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then
+// `READY <context> stop pause keepread`; per request
 // `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms> <tok/s> <reused>` while the prompt
 // is read, `T <id>` lines, `STAT ...` every 8 tokens and `DONE <generated> <prompt> <prompt ms> <decode ms>
 // <stop|length|cancel> 0 0 <reused> <hits> <lookups>` (the decode's routed experts in VRAM / all); `STOP` ends a
-// request early, `QUIT` the engine.  A prompt that shares a start with the state (the last conversation) reads only
-// the rest.  Keys: temperature, top_p, top_k, min_p, seed, penalty_last_n / _repeat / _freq / _present,
+// request early, `PAUSE` ends it the same way and keeps the conversation's state with what it read or wrote (the
+// server's fair slices; `PAUSE keep` is its first-slice form - the slot keep sets a displaced conversation aside
+// either way - and beside --parallel both take a rid: `PAUSE <rid> [keep]`), `QUIT` the engine.  A prompt that shares
+// a start with the state (the last conversation) reads only the rest.
+// Keys: temperature, top_p, top_k, min_p, seed, penalty_last_n / _repeat / _freq / _present,
 // think_budget + think_end (a reasoning block still open after that many tokens is closed with think_end), and the
 // per-request live Turbo (PLAN-turbo-live): turbo_drop=N (route top-k minus N, renormalised), turbo_skip=ssd|ram
 // (leave out what the SSD / a non-VRAM read would serve) - this request's answer tokens only, absent is exact.
@@ -62,6 +66,7 @@
 #include "mm3_pack.hpp"
 #include "mm3_park.hpp"
 #include "mm3_sample.hpp"
+#include "mm3_serve_wire.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
 #include "maya/platform/fatal_trace.hpp"
@@ -209,7 +214,15 @@ struct Lines {
     bool eof = false;
     std::atomic<bool> stop{false};
     std::atomic<bool> wrap{false};   // (WRAP: the server is stopping - a request still thinking closes it and answers)
+    // PAUSE (the server's fair slices and priority preemptions, as GLM's, hy4_main.cpp:448's, ling_serve_wire.hpp's
+    // and ds4_serve_wire.hpp's): the cut lands where a STOP lands - the read between its chunks, the answer at its
+    // next token - and the state stays with it (what a read read stands in the conversation - P124j - and the answer
+    // stands at the token it wrote), so these flags only say that the pause, not a plain cut, ended the request
+    // (the note after its DONE), and `keep` is GLM's first-slice form: the slot keep (SAGUARO_MM3_SLOT_DIR) setting
+    // a displaced conversation aside whole already is that ask, so nothing else changes (mm3_serve_wire.hpp).
+    std::atomic<bool> pause_req{false}, pause_keep{false}, pause_all{false};
     std::vector<int> stops;          // (--parallel: STOP <rid> - that request alone; under mu)
+    std::vector<int> pauses;         // (--parallel: PAUSE <rid> - its cut said pause; under mu)
     bool stopped(int rid) {          // (the request's STOP <rid> taken, if one came)
         std::lock_guard<std::mutex> lk(mu);
         const auto it = std::find(stops.begin(), stops.end(), rid);
@@ -217,9 +230,15 @@ struct Lines {
         stops.erase(it);
         return true;
     }
+    bool paused(int rid) {           // (the request's cut was armed by a PAUSE: the note says which word ended it)
+        if (pause_all.load()) return true;
+        std::lock_guard<std::mutex> lk(mu);
+        return std::find(pauses.begin(), pauses.end(), rid) != pauses.end();
+    }
     void forget(int rid) {
         std::lock_guard<std::mutex> lk(mu);
         stops.erase(std::remove(stops.begin(), stops.end(), rid), stops.end());
+        pauses.erase(std::remove(pauses.begin(), pauses.end(), rid), pauses.end());
     }
     bool try_next(std::string& out) {   // (a line if one is waiting, without waiting)
         std::lock_guard<std::mutex> lk(mu);
@@ -244,19 +263,38 @@ struct Lines {
                     std::string l = buf.substr(0, nl);
                     buf.erase(0, nl + 1);
                     if (!l.empty() && l.back() == '\r') l.pop_back();
-                    if (l == "STOP") {
-                        stop.store(true);
+                    const mm3::wire::ControlHit hit = mm3::wire::classify_control_line(l);
+                    if (hit.kind == mm3::wire::Control::Stop) {
+                        if (hit.all) {
+                            stop.store(true);
+                        } else {
+                            std::lock_guard<std::mutex> lk(mu);   // (--parallel: one request's)
+                            if (stops.size() >= 256) stops.erase(stops.begin());   // (stale ones: requests already ended)
+                            const int rid = (int) hit.rid;   // (the reader's old rule for a text tail: 0)
+                            if (rid >= 0) stops.push_back(rid);
+                        }
                         continue;
                     }
-                    if (l == "WRAP") {
+                    if (hit.kind == mm3::wire::Control::Wrap) {
                         wrap.store(true);
                         continue;
                     }
-                    if (l.rfind("STOP ", 0) == 0) {   // (--parallel: one request's)
-                        const int rid = std::atoi(l.c_str() + 5);
+                    if (hit.kind == mm3::wire::Control::Pause) {
+                        pause_keep.store(hit.keep);
+                        pause_req.store(true);
                         std::lock_guard<std::mutex> lk(mu);
-                        if (stops.size() >= 256) stops.erase(stops.begin());   // (stale ones: requests already ended)
-                        if (rid >= 0) stops.push_back(rid);
+                        if (hit.all) {
+                            pause_all.store(true);
+                            stop.store(true);   // (the same cut for all: the read's chunk gate and the decode's checks)
+                        } else {
+                            if (pauses.size() >= 256) pauses.erase(pauses.begin());   // (stale, as the stops above)
+                            const int rid = (int) hit.rid;
+                            if (rid >= 0) {
+                                if (stops.size() >= 256) stops.erase(stops.begin());
+                                stops.push_back(rid);   // (the cut lands through the stop flags a STOP arms)
+                                pauses.push_back(rid);  // (... and the note of where it stands says pause)
+                            }
+                        }
                         continue;
                     }
                     std::lock_guard<std::mutex> lk(mu);
@@ -810,9 +848,17 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     //  here, so the word always rides: the tokens it read stand in the state, its cancel DONE reports how far it read
     //  (the DONE's reused), and the next request of the same prompt reads only the rest.  serve/server.py takes
     //  keeps_stopped_read from the word; its engine_kind=mm3 rule is only the fallback for a binary predating the word.)
-    std::printf("READY %d stop keepread\n", m.max_ctx());
+    // (the a2 parity audit's MiniMax gap 1: `pause` too, as GLM's, hy4_main.cpp:996's, ling_main.cu:976's and
+    //  ds4_main.cpp's READY say it - the server's fair slices and priority preemptions then send PAUSE / PAUSE keep
+    //  (PAUSE <rid> beside --parallel) instead of a bare STOP, and the request ends at its next boundary with the
+    //  state kept (the STOP's keep above is the same keep: the read's cancel keeps what it read, the answer's cancel
+    //  clears nothing - the conversation stands with the tokens it wrote).  It rides with `keepread`, which has no
+    //  switch here either.  serve/server.py takes can_pause from the word (its `"pause" in f[2:]`), solo as multi -
+    //  no name list.)
+    std::printf("READY %d stop pause keepread\n", m.max_ctx());
     std::fflush(stdout);
-    std::fprintf(stderr, "saguaro mm3 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, QUIT\n");
+    std::fprintf(stderr,
+                 "saguaro mm3 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, PAUSE, QUIT\n");
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -833,13 +879,16 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE and QUIT)\n",
                         line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
         }
         (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
         in.stop.store(false);
+        in.pause_req.store(false);   // (a new request: what its predecessor's pause said is not its promise)
+        in.pause_keep.store(false);
+        in.pause_all.store(false);
         Req r;
         if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
@@ -979,6 +1028,12 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             continue;
         }
         if (cancel) {
+            // PAUSE on the read side: the cut landed where a STOP lands and the conversation stands with what it
+            // read (as above, P124j) - the note says which word ended it, as hy4_main.cpp:1149's says it
+            if (in.pause_req.load())
+                std::fprintf(stderr,
+                             "saguaro mm3 serve: paused at %zu of %zu prompt tokens: the conversation is kept there\n",
+                             state.size(), r.ids.size());
             // (P124r nit 3: the cancelled read reports its OWN expert counters, as the normal DONE reports the
             //  decode's - what its forwards routed, in VRAM and all; the literal 0 0 hid them)
             const auto& se = m.stats();
@@ -1223,6 +1278,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             state.clear();
             held.clear();
         }
+        // PAUSE on the answer side: the request ended at the next token boundary and the conversation stands with
+        // the tokens it wrote (the state holds them; the next prompt shares up to there), as hy4_main.cpp:1315's
+        // note says it - `fail` set above means the cut was a GPU error's, not a pause's
+        if (std::strcmp(finish, "cancel") == 0 && in.pause_req.load() && fail.empty())
+            std::fprintf(stderr, "saguaro mm3 serve: paused at %lld answer tokens: the state is kept there\n", produced);
         stat_line();
         const double t2 = now() * 1e3;
         const auto& se = m.stats();
@@ -1250,7 +1310,9 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
 // --serve with --parallel N (N > 1): several conversations at once, as the GLM engine runs them (serve/server.py's
 // multi protocol).  READY ... multi=<n>; GEN / GENI lines carry rid=<id> and every line a request causes carries it
 // after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid> ...); STOP <rid> ends one request, STOP
-// alone all of them.  A request takes one of the n sequences (a KV cache each): the idle one whose tokens its prompt
+// alone all of them; PAUSE / PAUSE keep / PAUSE <rid> [keep] cut the same requests through the same stop flags and
+// say the conversation is kept with what it read or wrote (serve/server.py's fair slices, its first-slice `keep`
+// form and its rid tag included).  A request takes one of the n sequences (a KV cache each): the idle one whose tokens its prompt
 // extends the most (only the rest is read), else the least recently used.  A prompt is read in chunks with a decode
 // step of the running requests between two (not a prompt with pictures: the chunks' rows are its pictures'); the
 // running requests decode together, a token each a step (Model::forward_rows; a request alone: the token path) -
@@ -1269,13 +1331,15 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             SlotStore::note("conversations are saved with KV streaming only (SAGUARO_MM3_SLOT_DIR ignored)");
     }
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
-    // (the same word as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
+    // (the same words as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
     //  cancel DONE reports how far, release() hands the sequence back holding them, and the next request of that
-    //  prompt takes the sequence whose tokens it extends the most) - P124j)
-    std::printf("READY %d stop multi=%d keepread\n", m.max_ctx(), N);
+    //  prompt takes the sequence whose tokens it extends the most) - P124j - and `pause` says the server's fair
+    //  slices and priority cuts land through PAUSE <rid> [keep] the same way, the answer standing at the token it
+    //  wrote; serve/server.py tags them with the rid because this line says multi=, and takes can_pause from the word)
+    std::printf("READY %d stop pause multi=%d keepread\n", m.max_ctx(), N);
     std::fflush(stdout);
     std::fprintf(stderr, "saguaro mm3 serve: %d conversations at once (--parallel); GEN <max_new> [keys] rid=<id> <ids>; "
-                         "STOP <rid>, STOP, QUIT\n", N);
+                         "STOP <rid>, PAUSE <rid>, STOP, PAUSE, QUIT\n", N);
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1303,6 +1367,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         bool in_think = false, done = false, use_c = false;
         bool shown = false;        // (tok written, not read yet)
         bool flight = false;       // (tok in the pipeline)
+        bool cut_paused = false;   // a PAUSE, not a plain STOP, ended it (finish()'s note says which)
         int tok = -1;              // the next token: written at the next step, then read
         size_t from = 0;
         double t0 = 0, t1 = 0;
@@ -1349,6 +1414,12 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         //  are its own counters - real, and zero: this path has no drafter, unlike serve()'s DSpark / lookup)
         std::printf("DONE %d %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", g.rid, g.produced, g.r.ids.size(),
                     g.t1 - g.t0 - g.gap_ms, t2 - g.t1, g.finish, g.d_acc, g.d_off, g.from, look - cpu, look);
+        // PAUSE on the answer side: its conversation keeps the written tokens in its sequence - the next prompt that
+        // continues them takes the sequence whose tokens it extends the most, as a finished turn's do (a STOP's
+        // cancel clears nothing either)
+        if (g.cut_paused)
+            std::fprintf(stderr, "saguaro mm3 serve: request %d paused at %lld answer tokens: the state is kept there\n",
+                         g.rid, g.produced);
         std::fprintf(stderr,
                      "saguaro mm3 serve: request %d (sequence %d): prompt %zu tokens = %zu reused + %zu read in %.0f ms, "
                      "%lld generated in %.0f ms (%.2f tok/s, %zu running) - %s\n",
@@ -1376,6 +1447,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
                   run.end());
         if (!run.empty()) return;
         in.stop.store(false);   // (a STOP for all: every request it found has ended)
+        in.pause_all.store(false);   // (... and the same for a bare PAUSE: its note flag says so no longer)
+        in.pause_req.store(false);
+        in.pause_keep.store(false);
         if (!profile_out.empty()) {   // (this PC's routing learned: the next start places its experts by it)
             std::string perr;
             const std::string tmp = profile_out + ".tmp";
@@ -1390,6 +1464,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             if (g.done || g.flight || g.shown) continue;
             if (in.stop.load() || in.stopped(g.rid)) {
                 g.finish = "cancel";
+                g.cut_paused = in.paused(g.rid);   // (the note in finish() says which word armed this cut)
                 finish(g);
                 continue;
             }
@@ -1566,6 +1641,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         if (in.stopped(r.rid)) {   // (stopped while it waited)
             std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
             std::fflush(stdout);
+            in.forget(r.rid);   // (... and its PAUSE <rid>, if the cut said pause: nothing here was kept or lost)
             return;
         }
         std::vector<Pic> pics;
@@ -1606,7 +1682,12 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             return;
         }
         if (stages > 1) drain();   // (the pipeline empty: the prompt's forwards and its pictures use every GPU)
-        if (run.empty()) in.stop.store(false);   // (a STOP for all before this request: nothing it could stop)
+        if (run.empty()) {   // (a STOP for all before this request: nothing it could stop)
+            in.stop.store(false);
+            in.pause_all.store(false);
+            in.pause_req.store(false);
+            in.pause_keep.store(false);
+        }
         Seq& S = seqs[(size_t) best];
         size_t bfrom2 = bfrom;
         if (slots.on && !abl && pics.empty()) {   // (as serve(): the cache it drops set aside, a saved one read back)
@@ -1720,6 +1801,13 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             std::printf("DONE %d 0 %zu %.1f 0.0 cancel 0 0 %zu %lld %lld\n", g.rid, ids.size(),
                         g.t1 - g.t0 - g.gap_ms, bfrom2, look - cpu, look);
             std::fflush(stdout);
+            // PAUSE on the read side: the cut landed where a STOP <rid> lands and the sequence keeps the tokens it
+            // read (P124j, as above) - the note says which word ended it
+            if (in.paused(g.rid))
+                std::fprintf(stderr,
+                             "saguaro mm3 serve: request %d paused at %zu of %zu prompt tokens: the conversation is "
+                             "kept there\n",
+                             g.rid, S.state.size(), ids.size());
             release(best);
             in.forget(g.rid);
             return;
@@ -1752,7 +1840,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
             admit(l);
         } else {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", l.substr(0, l.find(' ')).c_str());
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE and QUIT)\n", l.substr(0, l.find(' ')).c_str());
             std::fflush(stdout);
         }
     };
