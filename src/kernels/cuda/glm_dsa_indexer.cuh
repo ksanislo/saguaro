@@ -444,7 +444,12 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const Args a) {
             }
             if (SELECT && HM == 3) {
                 const unsigned bin = act ? order_key(acc) >> kBinShift : 0xffffffffu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700   // (Pascal has no __match_any_sync: the same mask by shuffles)
+                unsigned peers = 0;
+                for (int j = 0; j < 32; ++j) peers |= (__shfl_sync(0xffffffffu, bin, j) == bin) ? (1u << j) : 0u;
+#else
                 const unsigned peers = __match_any_sync(0xffffffffu, bin);
+#endif
                 if (act && L == __ffs(peers) - 1) atomicAdd(&s_hist[bin], (unsigned) __popc(peers));
             }
             __syncwarp();
