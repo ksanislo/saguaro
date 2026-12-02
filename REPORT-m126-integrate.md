@@ -146,7 +146,8 @@ qfn_engine). CUDA 13.1 dropped Pascal, so the sm_61 row stays a card-box item (L
   one-process run of dev HEAD 3cc532d49 in a scratch worktree fails exactly those four** (1375 tests, same
   errors; the worktree was removed after). Each module passes standalone here: test_load_crash OK, test_starting
   OK, test_stop OK (skipped=1), and the three together in one process OK - it is suite-order/context on this PC.
-  CI (the plan's runner) is the arbiter; listed as an open question.
+  (The same modules pass standalone on the branches too - test_stop 20 OK is in W3's review's run list; this PC's
+  one-process behaviour is the difference, and CI's runner is the arbiter.) Listed as an open question.
 - Standalone runs of the modules the fixes touched: test_loop_guard 12 OK, test_security 33 OK,
   test_new_engines_ui 41 OK, test_priority 101 OK, test_setup_qfn 159 OK (skipped=1), test_settings_doc 5 OK,
   test_models_doc 6 OK, test_setup_amd 35 OK, test_docs_new_engines 7 OK, test_ernie55 8 OK,
