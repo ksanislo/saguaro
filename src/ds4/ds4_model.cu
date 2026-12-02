@@ -1842,6 +1842,7 @@ struct Model::Impl {
     // every conversation's ckv / ik a reservation of its context, backed as it grows (ds4_elastic.hpp); null: allocated whole
     std::unique_ptr<elastic::Pool> el;
     bool el_tried = false;
+    std::mutex el_add_mu;   // (the MLA reservations are made from the per-device load_dense threads; Pool::add is not)
     std::vector<double> el_whole_dev, el_pool_dev;   // [device] every conversation's whole context; the pool made
     // DS4_ELASTIC_CONV: 1 asks for the elastic caches by name, 0 refuses them; said nothing (-1): on where the run
     // can keep a conversation backed past the pool - the layers of a kind the cards can give the pool slots from
@@ -1858,6 +1859,7 @@ struct Model::Impl {
         if (!el_take_env()) return false;
         for (const Layer& l : L) {
             if (l.mtp) continue;   // (the drafter's rings and rows are small and stay whole)
+            if (l.n_exp == 0) continue;   // (no experts to move: a dense layer says nothing about the take)
             if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return false;
         }
         return true;
@@ -4691,7 +4693,10 @@ struct Model::Impl {
                                       "ffn.dense.w3", "attn.indexer.weights_proj"})
                     b += mat_bytes(P + m);
                 b += 2 * mat_bytes(P + "attn.kv_b") + tensor_bytes(P + "ffn.gate.weight_1");
-                if (l.mla)   // (the cache: a BF16 row a position, the indexer's F32 keys)
+                if (l.mla)   // (its by-position caches, FP16 rows: what the whole-context fallback allocates at
+                             //  load - with DS4_ELASTIC_CONV they are reservations of conversation 0's pool and
+                             //  cost the split nothing; the ERNIE path is one-GPU-a-layer, so this estimate never
+                             //  moves a layer to another card anyway)
                     b += (size_t) o.max_context * ((size_t) (g.m_kv_lora + g.m_rope) * 2 + (size_t) g.ix_hd * 4);
             }
             b += (size_t) g.win * win_rb() + (2u << 20);
@@ -5451,6 +5456,8 @@ struct Model::Impl {
                         if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches)) return false;
                         if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches)) return false;
                     }
+                    for (Layer& l : L)   // (ERNIE-5.5's MLA caches were reservations of this pool too: whole now)
+                        if (l.mla && l.dev == (int) di && !mla_cache_alloc(d, l, err, true)) return false;
                     for (size_t si = 0; si < sqs.size(); ++si)
                         for (size_t j = 0; j < srcs.size(); ++j) {
                             if (si == 0) {   // (conversation 0's pointers are the sources' own)
@@ -10880,7 +10887,8 @@ struct Model::Impl {
         if (recent_n > 0) return "DS4_RECENT's slots";
         if (copy_swap) return "DS4_COPY_SWAP";
         for (const Layer& l : L)
-            if (l.dev == (int) di && !l.mtp && (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty()))
+            if (l.dev == (int) di && !l.mtp && l.n_exp > 0 &&
+                (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty()))
                 return "layer " + std::to_string(l.il) + " is not a one-GPU GGUF layer";
         return "";
     }
@@ -12377,7 +12385,9 @@ struct Model::Impl {
     }
     size_t topk_stride() const { return (size_t) std::max(g.ix_topk, 32); }
     size_t cand_stride() const { return (size_t) std::max(g.cand_topk, 32); }
-    size_t bm_stride() const { return (size_t) (o.max_context + 64) / std::max(1, g.cand_blk) + 64; }
+    size_t bm_stride() const {   // (a pack without a candidate source (ERNIE's among them): nothing writes the mask)
+        return g.cand_src >= 0 ? (size_t) (o.max_context + 64) / std::max(1, g.cand_blk) + 64 : 64;
+    }
     static constexpr int kSlots = kWin * kPicks;   // the CPU lane's (token, expert) rows a window can need
 
     // ---- the vision tower (the checkpoint's vision.* / aligner.*) on the first GPU, its weights streamed from the
@@ -24563,6 +24573,29 @@ struct Model::Impl {
         CK(cudaMemcpy(l.m_wuv, uv.data(), uv.size() * 2, cudaMemcpyHostToDevice));
         return true;
     }
+    // an MLA layer's caches by position: with the elastic pool (DS4_ELASTIC_CONV, the same one the compressed
+    // sources' rows live in) they are conversation 0's reservations of the whole context - address space at load,
+    // granules backed as the conversation writes them, expert slots taken for it and given back as for ckv/ik -
+    // and a whole-context buffer without it (HIP has no virtual memory, and where no card's tail can lend the pool
+    // the caches stand whole, as before).  Reservations are conversation 0's own: the ERNIE path runs --parallel 1
+    // (ernie_supported), so there are no others to point the layers' rows at.
+    bool mla_cache_alloc(Dev& d, Layer& l, std::string& err, bool whole = false) {
+        const size_t cap = (size_t) o.max_context + 64;
+        elastic::Pool* pool = whole ? nullptr : el_open();
+        if (pool != nullptr) {
+            const int di = (int) (&d - devs.data());
+            std::lock_guard<std::mutex> lk(el_add_mu);   // (the other devices' threads add their layers' rows too)
+            if ((l.m_cache = (uint16_t*) pool->add(0, di, (size_t) (g.m_kv_lora + g.m_rope) * 2, 1,
+                                                    (int64_t) cap)) == nullptr ||
+                (l.m_ik = (uint16_t*) pool->add(0, di, (size_t) g.ix_hd * 2, 1, (int64_t) cap)) == nullptr) {
+                err = "elastic KV: no address space for the MLA layer " + l.name + "'s caches";
+                return false;
+            }
+            return true;
+        }
+        return dalloc(d, l.m_cache, cap * (size_t) (g.m_kv_lora + g.m_rope), err, &d.caches) &&
+               dalloc(d, l.m_ik, cap * (size_t) g.ix_hd, err, &d.caches);
+    }
     bool load_layer_ernie(Dev& d, Layer& l, std::string& err, size_t* acct) {
         const std::string& P = l.name;
         const std::string A = P + "attn.";
@@ -24598,13 +24631,11 @@ struct Model::Impl {
                 return false;
         } else {
             const std::string I = A + "indexer.";
-            const size_t cap = (size_t) o.max_context + 64;
             if (!mla_kvb(d, A + "kv_b", l, err, acct) || !mat(d, I + "wq_b", l.ix_wq_b, err, acct) ||
                 !mat(d, I + "wk", l.ix_wk, err, acct) || !mat(d, I + "weights_proj", l.ix_wproj, err, acct) ||
                 !f32(d, I + "k_norm.weight", l.ix_kn_w, err, acct, (size_t) g.ix_hd) ||
                 !f32(d, I + "k_norm.bias", l.ix_kn_b, err, acct, (size_t) g.ix_hd) ||
-                !dalloc(d, l.m_cache, cap * (size_t) (g.m_kv_lora + g.m_rope), err, &d.caches) ||
-                !dalloc(d, l.m_ik, cap * (size_t) g.ix_hd, err, &d.caches))
+                !mla_cache_alloc(d, l, err))
                 return false;
         }
         const std::string F = P + "ffn.";

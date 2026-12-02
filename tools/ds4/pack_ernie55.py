@@ -139,6 +139,9 @@ def geometry(c: dict) -> dict:
         "rope_scaling.factor": rs.get("factor", 1.0), "rope_scaling.beta_fast": rs.get("beta_fast", 32),
         "rope_scaling.beta_slow": rs.get("beta_slow", 1),
         "rope_scaling.original_max_position_embeddings": rs.get("original_max_position_embeddings", 0),
+        # the model's own reach, for the dashboard's Context slider (serve/models.py's trained_context_ds4 reads
+        # ds4.txt; a pack whose config does not say writes 0, and the slider keeps its fallback range)
+        "max_position_embeddings": c.get("max_position_embeddings", 0),
         # the chat turn's end (<|ernie:im_end|>): the answer's stop token
         "eos_token_id": 8,
         "routed_scaling_factor": 1.0,     # (each expert's own learned factor instead: ffn.gate.scale)

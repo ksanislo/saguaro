@@ -47,8 +47,14 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   upstream PR #1360): peasantsmith's Maya GGUF quants - Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB), Maya-M IQ3_S
   (127 GB of VRAM + RAM) - set up with `--model ERNIE-5.5-Flash` (the quant asked by this PC's memory), indexed in
   place by `tools/ds4/pack_ernie55.py`, rendered by Baidu's own chat renderer (`serve/ernie55_encoding.py`) with the
-  ernie5 pre-tokenizer; its own think blocks, tool calls, kept conversations.  Text only, one request at a time, up
-  to a 128K context for now.  Measured on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode 17.3-20.4 tokens/s,
+  ernie5 pre-tokenizer; its own think blocks, tool calls, kept conversations.  Text only, one request at a time.
+  **Contexts to 1M on elastic caches, the house rule like every engine:** the six MLA layers' latent rows and the
+  indexer's keys (1408 B a layer a position) and the compressed layers' rows are conversation 0's reservations of the
+  `DS4_ELASTIC_CONV` pool now - a `--max-context 1048576` costs a short chat nothing at the load, and a conversation
+  takes expert slots as it outgrows the pool (`DS4_ELASTIC_TAKE`) and gives them back when it ends; the setup offers
+  256K/512K/1M beside the measured 128K, and says plainly that past the model's trained reach the answer is
+  extrapolation (the compressed layers run the pack's YaRN, the MLA layers plain RoPE - [ERNIE55.md §4](docs/ERNIE55.md)).
+  Measured on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode 17.3-20.4 tokens/s,
   prompts ~280-350; with an AMD card beside the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`:
   an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
   ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](MODELS.md)).

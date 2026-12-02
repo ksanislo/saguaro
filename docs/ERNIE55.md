@@ -39,8 +39,18 @@ Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the
 `<|ernie:im_end|>` or `<|ERNIE_MASK|>` (the card's two end tokens). One GPU, text only, one request at a time; the
 DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are off for this model.
 
-- **128K on a 12 GB card**: the head is held as Q8_0 (`DS4_ERNIE_HEAD_Q8=0`: BF16) and the indexer's keys in FP16,
-  which leaves the chunked prompt path its buffers beside a 128K context's caches (1.1 GB).
+- **Contexts up to 1M on elastic caches**: the caches cost what a conversation writes, not what `--max-context`
+  says (§4, `DS4_ELASTIC_CONV`): a pool a card (`DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
+  rows as it grows and the conversation takes expert slots past it (`DS4_ELASTIC_TAKE`), giving them back when it
+  ends - a `--max-context 1048576` start holds the same VRAM as a 32K one. Upstream measured everything at 128K
+  (§5, §6); past the model's trained reach (its `ds4.txt`, shown by the Models page) the compressed layers
+  extrapolate on the pack's YaRN and the six plain-RoPE MLA layers extrapolate too - unmeasured quality.
+- **128K on a 12 GB card**: the head is held as Q8_0 (`DS4_ERNIE_HEAD_Q8=0`: BF16), which leaves the chunked
+  prompt path its buffers beside a 128K conversation's caches (~1.1 GB).
+- **The elastic rule is a card test**: `python3 tools/mem_vs_ctx.py saguaro-ernie55.json --contexts 32768,1048576`
+  starts the same model at both ceilings and holds when RSS, pinned RAM and GPU used differ by less than
+  max(2%, 256 MiB) and the engine's "a shared pool of Y MB" line says the same Y at both - context not in use
+  costs nothing, measured, not promised (P124n; the manager's card run).
 - **Conversations kept** (`SAGUARO_DS4_SLOT_KEEP`, on by default;
   [SETTINGS.md](SETTINGS.md#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)): a slot holds the
   MLA layers' latent caches and indexer keys beside V4.1's state, so an agent's short side requests (a title, a
@@ -78,7 +88,42 @@ Prompts: chunks of up to `--prefill-chunk` tokens (a token's ten picks as two ro
 picks a row stay as they are); `DS4_ERNIE_CHUNKS=0` reads them in windows of 16 instead. Decode does not wait for the
 GPU at each layer's end (`DS4_ERNIE_SYNC=1` does, as a check).
 
-## 4. Checked against
+## 4. Context, caches and RoPE
+
+What one position costs the caches, as the engine keeps them: every one of the 6 MLA
+layers a latent row (kv_lora 512 + RoPE 64, FP16 = 1152 B) and the indexer's key
+(64 x 128, FP16 = 256 B) - 1408 B a layer, **8448 B across the six for every position** -
+plus each compressed layer's own FP4 source row every 128th position (a few tens of
+bytes a position with the 37 sources together). A 1M conversation is ~8.9 GB of caches; `--max-context`
+is only the ceiling, and the caches take the engine's elastic conversation pool
+(`DS4_ELASTIC_CONV`, the same as DeepSeek's): reservations of the conversation's length
+in address space, VRAM-backed as it writes, expert slots taken for it when it outgrows
+the pool and given back when the conversation ends. (E1 merged the ERNIE path with these
+caches allocated whole at load, sized by `--max-context` - 8.9 GB of VRAM at 1M before
+a word was read; 1.2.6 made them elastic like everything else, which is also what lets
+the setup offer the big contexts at all.)
+
+RoPE, as the code reads it from the pack's GGUF metadata (what `tools/ds4/pack_ernie55.py`
+wrote there from the model's own `config.json`, read at `src/ds4/ds4_model.cu`):
+
+| the GGUF says | the engine does with it |
+| --- | --- |
+| `rope_theta` | the 6 MLA layers and the DSA indexer: **plain RoPE, no YaRN** (`rope_freqs` with factor 1 - what vLLM's ERNIE runs, and `tools/ds4/ref_ernie55.py` checks against) |
+| `compress_rope_theta` | the 37 compressed layers: DeepSeek-V4's `precompute_freqs_cis` - the YaRN ramp |
+| `rope_scaling.factor`, `.beta_fast`, `.beta_slow`, `.original_max_position_embeddings` | the YaRN ramp's width: the model's own extension of its trained length (`rope_scaling.original_max_position_embeddings`) |
+
+Both are computed from a 64-float frequency table at each position (the kernels take the
+position as an argument; no table is sized by any context), so nothing in the engine
+caps a position count - what caps it is what the model was trained for. The compressed
+layers carry the config's own YaRN the way QFN's elastic YaRN does; the MLA layers and
+the indexer run the model's plain RoPE, which upstream measured to 128K (the PR's
+`--max-context 131072`, its needle checks at 16K and 128K). The packer copies the model's
+own `max_position_embeddings` into `ds4.txt` (1.2.6), so the Models page shows the
+trained reach and says plainly which offered sizes sit past it: past the trained reach
+the YaRN-scaled layers extrapolate and the plain-RoPE MLA layers extrapolate harder -
+unmeasured quality, the needle card test is the judge.
+
+## 5. Checked against
 
 `tools/ds4/ref_ernie55.py`, a PyTorch reference that reads the same GGUF (`--sim-kv` rounds its caches as the engine
 does: the window in FP8, the compressed rows in FP4):
@@ -92,7 +137,7 @@ does: the window in FP8, the compressed rows in FP4):
 - greedy answers with and without the AMD card, with and without the per-layer wait, BF16 and Q8_0 head: all on
   topic and well formed.
 
-## 5. Measured
+## 6. Measured
 
 One RTX 5070 (12 GB), an RX 6700 (10 GB), an EPYC 7302 (16 cores) with 128 GB of RAM (4 channels), Linux:
 

@@ -48,8 +48,11 @@ LAST_GOOD = ".saguaro-last-good.json"       # what loaded successfully last: a f
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # the setup's choices (a config's own size is
                                                                    #  offered too; GLM's menu reaches 1M since 1.2.5)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (saguaro.py's DS4_CONTEXTS)
-ERNIE_CONTEXTS = [32768, 65536, 131072]                    # ... ERNIE-5.5-Flash on saguaro-ds4 (its path stops at
-                                                           #  128K for now: saguaro.py's ERNIE_CONTEXTS, docs/ERNIE55.md)
+ERNIE_CONTEXTS = DS4_CONTEXTS                                    # ... ERNIE-5.5-Flash on saguaro-ds4: the elastic
+                                                                 #  conversation caches (1.2.6) reach 1M like
+                                                                 #  DeepSeek's (saguaro.py's ERNIE_CONTEXTS,
+                                                                 #  docs/ERNIE55.md's RoPE section says what
+                                                                 #  is measured and what is extrapolation)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (saguaro.py's MM3_CONTEXTS)
 QFN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... and Qwen3.8-Flash-Next on saguaro-qfn
                                                                   #  (saguaro.py's QFN_CONTEXTS: past 256K the
