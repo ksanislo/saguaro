@@ -17,13 +17,15 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def fixture(root: Path):
-    """a mini repo: one ik2-shaped target in the root CMakeLists.txt, one strata-shaped one under engines/qfn, a
-    guarded / unguarded / nested / #else case per world, and a .cuh reached only through an include."""
+    """a mini repo: one ik2-shaped and one ling-shaped target in the root CMakeLists.txt, one strata-shaped one under
+    engines/qfn, a guarded / unguarded / nested / #else case per world, and a .cuh reached only through an include."""
     (root / "src" / "ik2").mkdir(parents=True)
+    (root / "src" / "ling").mkdir(parents=True)
     (root / "CMakeLists.txt").write_text(
         "add_library(ik2_kernels STATIC src/ik2/kern.cu)\n"
         "add_executable(saguaro-ik2 src/ik2/main.cu)\n"
-        "target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels Threads::Threads)\n")
+        "target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels Threads::Threads)\n"
+        "add_executable(saguaro-ling src/ling/ling_main.cu)\n")
     (root / "src" / "ik2" / "kern.cu").write_text(
         "__device__ void spin() {\n"
         "#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // (the house guard: fine)\n"
@@ -44,6 +46,17 @@ def fixture(root: Path):
     (root / "src" / "ik2" / "helpers.cuh").write_text(
         "#pragma once\n"
         "__device__ void h() { __nanosleep(4); }   // reached through the include: offender\n")
+    (root / "src" / "ling" / "ling_main.cu").write_text(
+        "__global__ void tc() {\n"
+        "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700\n"
+        "    __trap();                            // the hy4 L5 shape: trap branch: fine\n"
+        "#else\n"
+        "    nvcuda::wmma::mma_sync(c, a, b, c);  // the >= 700 branch: fine\n"
+        "#endif\n"
+        "#if defined(MAYA_LING_SWIGLU)\n"
+        "    __nanosleep(1);                      // the ling tier defines it: offender\n"
+        "#endif\n"
+        "}\n")
     qfn = root / "engines" / "qfn"
     (qfn / "src" / "kernels" / "cuda").mkdir(parents=True)
     (qfn / "src" / "program").mkdir(parents=True)
@@ -107,6 +120,7 @@ class CheckPre75(unittest.TestCase):
             self.assertEqual(got, {
                 ("src/ik2/kern.cu", "__nanosleep"),            # the #else of a HIP block, the pre75 #ifndef
                 ("src/ik2/helpers.cuh", "__nanosleep"),        # through the include of a target's source
+                ("src/ling/ling_main.cu", "__nanosleep"),      # the ling world defines MAYA_LING_SWIGLU; the trap
                 ("engines/qfn/src/kernels/cuda/a.cu", "__nanosleep"),   # inside SAGUARO_PRE75_BUILD: strata's sm_61
                 ("engines/qfn/src/kernels/cuda/b.cu", "inline PTX"),    # cp.async
                 ("engines/qfn/src/kernels/cuda/b.cu", "__match_*_sync"),
@@ -125,6 +139,22 @@ class CheckPre75(unittest.TestCase):
                 self.assertIn(("engines/qfn/src/kernels/cuda/b.cu", "__match_*_sync"), got)
             finally:
                 del C.EXCEPTIONS[key]
+
+    def test_the_hy4_wmma_trap_guard_is_load_bearing(self):
+        # (1.2.7 l5: saguaro-ling links src/hy4/hy4_kernels.cu - the 12-02 P40 build died on its ungarded wmma)
+        rel = "src/hy4/hy4_kernels.cu"
+        text = (REPO / rel).read_text(encoding="utf-8")
+        self.assertEqual([name for _, name, _ in C.offenders(rel, text, C.WORLD_LING)], [])
+        unguarded = re.sub(r"#if defined\(__CUDA_ARCH__\) && __CUDA_ARCH__ < 700\n\s*__trap\(\);[^\n]*\n#else\n",
+                           "", text)
+        self.assertNotEqual(unguarded, text, "the L5 trap guard moved: adapt this test to its new form")
+        self.assertIn("wmma", [name for _, name, _ in C.offenders(rel, unguarded, C.WORLD_LING)])
+
+    def test_the_ling_targets_are_read_from_the_cmakelists(self):
+        got = {f for f, worlds in C.cuda_files(REPO).items() if C.WORLD_LING in worlds}
+        self.assertTrue({"src/hy4/hy4_kernels.cu", "src/ling/ling_main.cu", "src/ds4/ds4_iq.cu",
+                         "tests/ling_kernels_test.cu", "tests/ling_mixed_gu_test.cu",
+                         "tests/ling_mv_heads_parity_test.cu"} <= got, sorted(got)[:8])
 
     def test_nested_guards_and_the_neutral_ases_stay_clear(self):
         src = (
