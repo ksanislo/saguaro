@@ -14,6 +14,7 @@
 //  12. the prefix rule's tie and pictures filter again + restore_snapshot_ram_bytes (the byte-budgeted cache)
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
+#include "ling_elastic.hpp"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_restore.hpp"
@@ -976,6 +977,58 @@ static void test_deepest_prefix_snap_rule() {
     std::printf("PASS test_deepest_prefix_snap_rule\n");
 }
 
+static void test_elastic_kv_reservation_covers_drafter() {
+    namespace X = ling::elastic;
+    // The 12-02 T4 smoke (LF1): Ling-3.2-air Maya-S IQ2_XXS, 4x T4, --max-context 131072, --kv fp16,
+    // --drafting auto.  GPU3 carried two MLA layers - fp16 rows 1024 B (lat, kv_lora 512) + 128 B (k_pe,
+    // n_rot 64) at 131072 ctx on 2 MiB granules - so its trunk span ended at exactly 288 MiB, the drafter's
+    // pair began there, and the start backing died on "could not map a context-cache granule at +301989888":
+    // kv_reserve_gpu had sized the address-space reservation for the trunk alone, while the MTP block
+    // registered its regions at the trunk span's end.  The reservation is sized through the drafter's pair
+    // now - the same elastic::mla_pair both sides run.
+    const size_t gran = (size_t) 2 << 20, ctx = 131072, lat = 1024, kpe = 128;
+    uint64_t trunk_va = 0;
+    for (int il = 0; il < 2; ++il) {   // (kv_reserve_gpu's add loop, shape for shape)
+        X::Region r[2];
+        X::mla_pair(trunk_va, ctx, lat, kpe, gran, r, &trunk_va);
+        EXPECT(r[0].cap == (uint64_t) 128 << 20 && r[1].cap == (uint64_t) 16 << 20, "layer %d: 128 MiB lat + 16 MiB k_pe", il);
+        EXPECT((r[0].off % gran) == 0 && (r[1].off % gran) == 0, "layer %d: regions start on granule bounds", il);
+        EXPECT(r[1].off == r[0].off + r[0].cap, "layer %d: k_pe follows lat without a gap", il);
+    }
+    EXPECT(trunk_va == (uint64_t) 288 << 20, "the smoke's GPU3 trunk span is 288 MiB (got %llu MiB)",
+           (unsigned long long) (trunk_va >> 20));
+    // the drafter's pair (the MTP block's regions) sits inside a reservation sized through it
+    X::Region d[2];
+    uint64_t va_end = 0;
+    X::mla_pair(trunk_va, ctx, lat, kpe, gran, d, &va_end);
+    EXPECT(d[0].off == trunk_va, "the drafter begins at the trunk's end (+288 MiB = the failure's +301989888)");
+    EXPECT(va_end == (uint64_t) 432 << 20, "the reservation reaches 432 MiB, not the trunk's 288 (got %llu MiB)",
+           (unsigned long long) (va_end >> 20));
+    EXPECT(va_end - trunk_va == ((uint64_t) 128 << 20) + ((uint64_t) 16 << 20), "the drafter's span is one MLA pair");
+    EXPECT(d[1].off + d[1].cap == va_end, "the last drafter granule ends exactly at the reservation's end");
+    // the failure itself, as an invariant: a granule maps at off only while off + gran fits the reservation
+    const auto fits = [gran](uint64_t res, uint64_t off) { return off + gran <= res; };
+    EXPECT(!fits(trunk_va, d[0].off), "a trunk-sized reservation cannot map the drafter's first granule (LF1)");
+    EXPECT(fits(va_end, d[1].off + d[1].cap - gran), "a drafter-sized reservation maps its last granule too");
+    // a trunk end off the granule grid still puts the drafter's regions on bounds, gap-free
+    X::Region m[2];
+    uint64_t v = 0;
+    X::mla_pair((uint64_t) 1 << 20, 4096, lat, kpe, gran, m, &v);
+    EXPECT(m[0].off == gran && (m[0].cap % gran) == 0 && (m[1].off % gran) == 0 && v % gran == 0,
+           "a non-aligned trunk end rounds the drafter's regions onto the granule grid");
+    EXPECT(m[1].off == m[0].off + m[0].cap && m[1].off + m[1].cap == v, "the pair stays gap-free on a rounded start");
+    // a one-token ctx still costs a granule per region (the h vectors size by cap / gran: never zero)
+    X::Region t[2];
+    uint64_t v2 = 0;
+    X::mla_pair(0, 1, 10, 10, gran, t, &v2);
+    EXPECT(t[0].cap == gran && t[1].cap == gran && v2 == 2 * gran, "a one-token ctx still reserves a granule pair");
+    // the grow loops' backing arithmetic on the drafter's regions: rows * row bytes rounded up, never past the cap
+    const uint64_t back = std::min<uint64_t>(d[0].cap, (uint64_t) X::align_up(ctx / 2 * d[0].row, gran));
+    EXPECT(back == (uint64_t) X::align_up(ctx / 2 * d[0].row, gran) && d[0].off + back <= va_end,
+           "half the ctx of drafter lat rows backs inside the reservation");
+    std::printf("PASS test_elastic_kv_reservation_covers_drafter\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
@@ -990,6 +1043,7 @@ int main() {
     test_kv_reuse_plan();
     test_serve_wire_control_lines();
     test_deepest_prefix_snap_rule();
+    test_elastic_kv_reservation_covers_drafter();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
