@@ -120,6 +120,12 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.8. Draft of what is on dev since t
   copies them on its own stream, and a conversation saved by one layout continues after a start run with the other
   (the cache layout never changes a file's bytes). Refused with a note instead of silence for `--tp` and a DSpark
   drafter loaded ([DIVERGENCE.md](docs/DIVERGENCE.md) item 6).
+- **Ling-3.2-air: `<|role_end|>` no longer prints into the answer:** a 12-02 card run (a 270K-token prompt, past the
+  trained length) ended its answer with the text of the model's own turn-end marker. The engine stops on that token -
+  but it sends it over the wire first, as every engine does, and the server's stop lists had never learned Ling's
+  marker. It joins them now: the id, and the text too (a model past its trained length can spell such a marker out
+  of ordinary pieces, the case GLM's `<|user|>` has) - the answer ends at the marker and finishes `stop`, and a `<|`
+  that is not the marker still reaches the client.
 
 ### Saguaro 1.2.7 (2026-12-02)
 
