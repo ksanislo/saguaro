@@ -346,8 +346,11 @@ private:
         uint64_t kv_base = 0, pool_base = 0;
         size_t kv_va = 0, pool_va = 0, gran = 0;
         size_t kv_lat_row = 0, kv_kpe_row = 0;    // bytes a position of lat / of k_pe
+        int kv_drafter_reg = -1;                  // kv_reg index of the drafter's lat region (kv_reserve_gpu
+                                                  //  registers it inside this GPU's reservation; -1: no drafter here)
         int64_t kv_backed = 0;                    // tokens backed across every kv_reg region
-        std::vector<ElasticRegion> kv_reg;        // 2 regions per MLA layer on this GPU (lat, k_pe), in layer order
+        std::vector<ElasticRegion> kv_reg;        // 2 regions per MLA layer on this GPU (lat, k_pe), in layer order,
+                                                  //  then the drafter's pair when this GPU hosts it
         std::vector<ElasticRegion> pool_reg;      // 1 region per trunk moe layer on this GPU (its VRAM slots)
         k::RopeLevel* d_rope = nullptr;           // device rope level the KV/q rope kernels read (elastic YaRN)
         std::vector<void*> dev_allocs;

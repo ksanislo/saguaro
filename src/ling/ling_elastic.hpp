@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace ling::elastic {
 
@@ -32,6 +33,40 @@ inline void mla_pair(uint64_t va, size_t ctx, size_t lat_row, size_t kpe_row, si
     out[1].cap = align_up(ctx * kpe_row, gran);
     out[1].row = kpe_row;
     *va_end = out[1].off + out[1].cap;
+}
+
+// One GPU's whole kv reservation, laid out once: `n_mla` trunk pairs in layer order and - when this GPU hosts
+// the drafter - its pair appended as regions [drafter, drafter+1].  Every region's [off, off+cap) stands inside
+// [0, va), the size to hand vmm::reserve.  Card rerun 12-02 03:35 (the first LF1 fix's own failure): calling
+// mla_pair a second time, after the reservation had grown, took the GROWN va as the pair's base and parked the
+// drafter one pair past the reserved bytes - its first backing died at +452984832, the reservation's end.  One
+// layout, run once, is what makes that unrepeatable: kv_reserve_gpu registers these regions, and the MTP block
+// only picks them up through `drafter`.
+struct Span {
+    std::vector<Region> regions;  // 2 per MLA layer, then the drafter's 2 when it is here
+    uint64_t va = 0;              // bytes to reserve: every region's end at most this
+    int drafter = -1;             // regions index of the drafter's lat region; -1: no drafter on this GPU
+};
+
+inline Span reserve_span(size_t ctx, size_t lat_row, size_t kpe_row, size_t gran,
+                         int n_mla, bool with_drafter) {
+    Span s;
+    uint64_t va = 0;
+    for (int i = 0; i < n_mla; ++i) {
+        Region r[2];
+        mla_pair(va, ctx, lat_row, kpe_row, gran, r, &va);
+        s.regions.push_back(r[0]);
+        s.regions.push_back(r[1]);
+    }
+    if (with_drafter) {
+        Region r[2];
+        mla_pair(va, ctx, lat_row, kpe_row, gran, r, &va);
+        s.drafter = (int) s.regions.size();
+        s.regions.push_back(r[0]);
+        s.regions.push_back(r[1]);
+    }
+    s.va = va;
+    return s;
 }
 
 }  // namespace ling::elastic
