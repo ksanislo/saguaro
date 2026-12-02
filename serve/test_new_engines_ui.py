@@ -1000,7 +1000,7 @@ class Mm3PauseWords(unittest.TestCase):
         # dir read in both loops, and neither path gained a pause-dependent branch
         self.assertIn('std::printf(" kv_resident=%d", st0.kv_ring);', MM3_SRC)
         self.assertEqual(MM3_SRC.count('::mm3::env("MM3_SLOT_DIR")'), 2)   # (solo's and --parallel's)
-        self.assertIn("conversations are saved with KV streaming and one conversation at a time only", MM3_SRC)
+        self.assertIn("saved conversations (SAGUARO_MM3_SLOT_DIR, every conversation the engine runs", MM3_SRC)   # (M2: streamed or resident, solo or --parallel)
 
     def test_the_ready_words_drive_the_pause_the_slices_send(self):
         eng = self.start_engine("262144 stop pause keepread")
