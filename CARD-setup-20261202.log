@@ -1,0 +1,37 @@
+Saguaro 423fb08c0 (2026-12-02) - GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.8-Flash-Next (saguaro-qfn), Hy4-Flash, Ling-3.2-air, Inkling 2 Mini or ERNIE-5.5-Flash on your own GPU(s).
+
+=== Step 1: checking this PC ===
+    GPU 0 (AMD Radeon RX 9070 XT (gfx1201), 16 GB, gfx1201) - can be used
+    GPU 1 (AMD Radeon (gfx1036), 2 GB, gfx1036) - not supported by Saguaro's HIP build
+  [ok] using GPU 0 (AMD Radeon RX 9070 XT (gfx1201), 16 GB, gfx1201); HIP, one GPU
+  [ok] ROCm: /opt/rocm-7.1.0; CPU: AMD Ryzen 7 9800X3D 8-Core Processor (AVX-512)
+  [ok] RAM: 92 GB, 12 GB available now
+
+=== Step 2: your choices ===
+  [ok] model: Ling-3.2-air · Maya-S (37 GB) - inclusionAI's Ling-3.2-air in Project Maya's GGUF quant (MIT)
+
+  Context length = how much text the model sees at once (the chat, files, tool output). A longer one takes
+  VRAM from the expert cache, so answers get a little slower:
+  1) 8K tokens
+  2) 16K tokens
+  3) 32K tokens   (recommended)
+  4) 64K tokens
+  5) 128K tokens
+  6) 256K tokens
+  [ok] fit (Ling-3.2-air · Maya-S, 32K, F16 cache): 21.1% of experts in VRAM (4320/20480, 6.5 GiB), rest in host RAM (30.6 GiB), F16 KV 0.25 GiB
+  [ok] drafting: off - every token from a full model step
+  [ok] model folder: /storage/llm/models/Ling-3.2-air-Maya-S
+
+=== Step 3: Python packages and llama.cpp's source ===
+  [ok] numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, jsonschema>=4.18,<5 already installed
+  [ok] llama.cpp 3cf03257f2: /storage/llm/sag-cardtest/third_party/llama.cpp
+
+=== Step 4: the engine ===
+  Compiling Saguaro for AMD gfx1201 ...
+  [ok] the engine: 1 s (the compilers' output: /storage/llm/sag-cardtest/build-engine.log)
+  [ok] engine compiled: /storage/llm/sag-cardtest/build/saguaro-ling
+
+  [X]  the engine was not built (/storage/llm/sag-cardtest/build/saguaro-ling)
+       the reason is in the build's messages above (saguaro-ling needs a Pascal 6.1 (Tesla P40 / GTX 10) or newer card, or an AMD RDNA 3 / 3.5 / 4 GPU on Linux)
+
+Setup stopped. Fix the item above and run it again - everything already done is kept and skipped.
