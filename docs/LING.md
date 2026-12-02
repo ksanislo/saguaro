@@ -79,6 +79,14 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
   `auto` until one of them is picked.
 - **The cache format**: FP16 rows by default. `--kv q8` in the config's arguments halves the cache (8-bit rows); the
   engine has no measured choice between the two yet.
+- **Several conversations at once**: `--parallel N` (the setup's flag, kept in the config; the Models page's
+  "Answers at once"). Each conversation gets its own span of the elastic context cache - its MLA rows, its drafter
+  cache, its recurrent state and its CUDA graphs - on one GPU; the reads go in piece by piece between the other
+  conversations' steps, so a long prompt no longer holds every answer. `tools/ling_fit.py`'s `max_parallel` is the
+  number the card backs at the chosen context beside the expert pool: 24 GB class takes 8 conversations at 32K
+  and 3-4 at the full 262K (q8 buys one more), an 8 GB class card usually one. The engine says its line and
+  refuses at its start where the elastic cache is off (`SAGUARO_LING_ELASTIC_KV=0`), with `--tp` or over a layer
+  split; `SAGUARO_LING_READ_PIECE` (tokens, 4096) sets how often the reads hand the card around.
 
 ## 5. Defaults, template, thinking, tools
 
@@ -108,7 +116,10 @@ oldest files go first). The files hold the conversation's tokens in plain form.
 
 ## 8. Not there yet
 
-- One answer at a time: no `--parallel`.
+- `--parallel` answers several conversations at once, but on ONE GPU only (the layer split and `--tp` are refused
+  with it), and its steps are interleaved one conversation at a time rather than decoded in one batched kernel a
+  round, as maya-ds4 batches; conversations share the card's expert pool, so more of them means fewer resident
+  experts and slower tokens for every one.
 - No tensor parallel.
 - AMD on Windows, Mac, and several AMD GPUs at once.
 - Windows: one node's CPU pinning only (a PC with several NUMA nodes runs as one); `--image` on the engine's own

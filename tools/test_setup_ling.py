@@ -201,7 +201,7 @@ class Picker(unittest.TestCase):
             got, _ = self.rows()
             self.assertEqual(got["rows"][got["rows"].index("Ling-3.2-air") + 1], "Inkling 2 Mini")
             for part in ("inclusionAI's Ling-3.2-air", "Ling-3.2-air-Maya-S (37 GB)", "Linux and Windows",
-                         "thinking on or off", "one answer at a time"):
+                         "thinking on or off", "several conversations at once"):
                 self.assertIn(part, got["about"]["Ling-3.2-air"])
             self.assertIn("Ling-3.2-air-Maya-M (46 GB)", got["about"]["Ling-3.2-air"])
             self.assertIn("Ling-3.2-air-Maya-L (59 GB)", got["about"]["Ling-3.2-air"])
@@ -515,7 +515,7 @@ class Steps(unittest.TestCase):
         self.assertIn("--mmproj", ar)
         self.assertIn("--cal-file", ar)
         self.assertNotIn("--gpus", ar)                 # (one GPU: the engine's own)
-        self.assertNotIn("--parallel", ar)             # (saguaro-ling answers one request at a time)
+        self.assertNotIn("--parallel", ar)             # (L9: nothing asked: one conversation, the flag stays off)
         self.assertIn("--restore-dir", ar)             # (conversations kept by default: the folder beside the model)
         self.assertEqual(ar[ar.index("--restore-dir") + 1], str(self.root / "saguaro-ling" / "restore-points"))
         self.assertNotIn("restore_dir", inst)
@@ -687,10 +687,24 @@ class Steps(unittest.TestCase):
         self.assertTrue(maya.reset_ling_calibration(cfg))
         self.assertFalse(cf.exists())
 
-    def test_one_answer_at_a_time(self):
-        with self.assertRaises(SystemExit):
-            maya.check_parallel(args(parallel=2), "ling")
-        self.assertNotIn("ling", maya.PARALLEL_FAMILIES)
+    def test_several_answers_at_once(self):
+        """L9: ling joined PARALLEL_FAMILIES - check_parallel no longer refuses it - and ling_parallel writes the
+        number the card backs on ONE GPU, refusing a split and a number that does not fit; the config carries the
+        flag only when it is above one."""
+        maya.check_parallel(args(parallel=2), "ling")          # (supported now: no raise)
+        self.assertIn("ling", maya.PARALLEL_FAMILIES)
+        # a 24 GB card with the default expert set leaves pool room: several conversations fit at 32K
+        self.assertGreater(maya.ling_parallel(args(parallel=2), [], [24.0], 32768, "f16"), 1)
+        self.assertEqual(maya.ling_parallel(args(), [], [24.0], 32768, "f16"), 1)        # (nothing asked: solo)
+        self.assertEqual(maya.ling_parallel(args(), ["--parallel", "3"], [24.0], 32768, "f16"), 3)
+        with self.assertRaises(SystemExit):                    # (a number the card cannot back beside its experts)
+            maya.ling_parallel(args(parallel=99), [], [24.0], 262144, "f16", None, 80.0)
+        with self.assertRaises(SystemExit):                    # (two GPUs: the engine refuses --parallel on a split)
+            maya.ling_parallel(args(parallel=2), [], [24.0, 24.0], 32768, "f16")
+        _, cfg = self.write(args(parallel=2))                  # (a setup on one card writes the flag)
+        self.assertEqual(cfg["args"][cfg["args"].index("--parallel") + 1], "2")
+        _, solo = self.write(args())                           # (nothing asked: the flag stays off)
+        self.assertNotIn("--parallel", solo["args"])
 
     def test_bench_knows_it(self):
         _, cfg = self.write(args())

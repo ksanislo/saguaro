@@ -1520,7 +1520,7 @@ class LiveRate(unittest.TestCase):
 
 
 class MayaOwnReadFields(unittest.TestCase):
-    """PLAN-s5-maya-new-read (audit parity item 1): GLM, DeepSeek and MiniMax append QFN's
+    """PLAN-s5-maya-new-read (audit parity item 1): GLM, DeepSeek, MiniMax, Inkling (i3) and Ling (L9) append QFN's
     `new_read=<n> read_ms=<ms>` to their PP lines - this request's own tokens read from where its read
     started (never the reused / restored base) over the time that read has actually run.  The driver takes
     those as the request's own progress when a line carries them - and an engine before the fields keeps
@@ -1653,6 +1653,14 @@ class MayaOwnReadFields(unittest.TestCase):
             self.assertEqual(svc._read_counted(stat), 3154)
             self.assertEqual((stat.read_eng_n, stat.read_eng_ms), (3154, 7900.0))   # its own pair
             self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154 / 7.9)
+
+    def test_maya_ling_prints_the_pair_on_every_pp_line(self):
+        """L9 (the parity item, as i3 pinned Inkling): maya-ling appends new_read=/read_ms= to both PP shapes -
+        the two solo lines (progress + the guaranteed final one) and the --parallel loop's rid-tagged line -
+        behind the unchanged positional fields, so an old server reads them exactly as before."""
+        src = (ROOT / "src" / "ling" / "ling_main.cu").read_text(encoding="utf-8")
+        self.assertEqual(src.count('"PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\\n"'), 2)   # (solo)
+        self.assertIn('"PP %lld %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\\n"', src)            # (--parallel)
 
 
 class SharedSettings(unittest.TestCase):
