@@ -36,6 +36,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
       - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      # (the Pascal tier's other half of the same reading: no runner can build CUDA for sm_61, so 1.2.5's unguarded
+      #  __nanosleep in saguaro-ik2 reaches a release - tools/check_pre75.py reads the sources instead)
+      - name: The Pascal-tier engines guard every sm_70+ device intrinsic (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_pre75.py'
       # (the tools discover below picks this up too; the own step so a docs gap names itself in the run log)
       - name: Every setting serve/ and saguaro.py reads is on docs/SETTINGS.md (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/test_settings_doc.py'
