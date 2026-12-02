@@ -105,8 +105,8 @@ class Gate(unittest.TestCase):
                 self.assertEqual(maya.mm3_min_cc(), 70)               # (testing only, opt-in)
                 maya.os.environ.pop(maya.MM3_TEST_CC_ENV)
             with patch.object(maya, "MM3_ALL_PLATFORMS", True):
-                self.assertEqual(maya.mm3_min_cc(), maya.DS4_MIN_CC)   # (DeepSeek's EXL3 reach: V100 on)
-        self.assertEqual(maya.MM3_MIN_CC, maya.DS4_MIN_CC)
+                self.assertEqual(maya.mm3_min_cc(), 70)                      # (MiniMax's own gate: V100 on -
+        self.assertEqual(maya.MM3_MIN_CC, 70)                                #  DeepSeek moved to Pascal 6.1, 1.2.8 P3)
 
     def test_exe_by_platform(self):
         self.assertEqual(maya.exe_for_target("maya-mm3"), maya.MM3_EXE)

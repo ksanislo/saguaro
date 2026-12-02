@@ -7,14 +7,15 @@ it like src/ik2/ik2_off.cu); GitHub's runners cannot build CUDA for sm_61, so th
 
 The scanned set is the CMakeLists.txt targets the Pascal builds compile - saguaro-ik2 (and the ik2_kernels library it
 links) and saguaro-ling with its CUDA tests ling_kernels_test / ling_mixed_gu_test / ling_mv_heads_parity_test (and the
-maya_kernels / maya_kernels_cpu libraries they link) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab
+maya_kernels / maya_kernels_cpu libraries they link) and maya-ds4 / saguaro-ds4 (saguaro.py's DS4_MIN_CC, Pascal
+second class since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab
 (qfn_engine's build targets) from engines/qfn/CMakeLists.txt - each target's .cu sources and the .cu / .cuh files they
 pull in through #include "...".
 
 Each file is read as the CUDA device pass of a Pascal card sees it: #if / #ifdef / #elif chains evaluated with
 __CUDA_ARCH__ = 610 and the build's own macros (SAGUARO_PRE75_BUILD for engines/qfn, SAGUARO_IK2_PASCAL for src/ik2,
-MAYA_DS4_IQ_ONLY / DS4_IQ_MIN_FORMS / MAYA_LING_SWIGLU for the saguaro-ling targets - each is what those builds
-define), the file's own #defines tracked, HIP-only blocks (#ifdef MAYA_USE_HIP) and host-only blocks
+MAYA_DS4_IQ_ONLY / DS4_IQ_MIN_FORMS / MAYA_LING_SWIGLU for the saguaro-ling targets, nothing for maya-ds4 - each is
+what those builds define), the file's own #defines tracked, HIP-only blocks (#ifdef MAYA_USE_HIP) and host-only blocks
 (#ifndef __CUDA_ARCH__) not compiled.  A file two tiers both compile is read under each of their worlds.  An offender is a compiled line that calls __nanosleep,
 a wmma tensor-core function, __reduce_*_sync (sm_80) or __match_*_sync (sm_70), uses cooperative-groups grid sync,
 or holds inline asm whose PTX contains mma.sync / wgmma / ldmatrix / cp.async.  A guard that stops the pre-700
@@ -51,11 +52,14 @@ WORLD_IK2 = {"__CUDA_ARCH__": "610", "SAGUARO_IK2_PASCAL": "1"}   # (saguaro-ik2
 WORLD_QFN = {"__CUDA_ARCH__": "610", "SAGUARO_PRE75_BUILD": "1"}   # (strata's Pascal / Volta tier defines it)
 WORLD_LING = {"__CUDA_ARCH__": "610", "MAYA_DS4_IQ_ONLY": "1", "DS4_IQ_MIN_FORMS": "1",
               "MAYA_LING_SWIGLU": "1"}   # (saguaro-ling and its CUDA tests' target_compile_definitions)
+WORLD_DS4 = {"__CUDA_ARCH__": "610"}   # (maya-ds4's Pascal pass defines nothing on the command line, 1.2.8 P3)
 
 QFN_TARGETS = ("strata", "strata_kq", "strata_kq_tab")   # (qfn_engine's BUILD_COMMAND target list)
 IK2_TARGETS = ("saguaro-ik2",)                            # (pulls ik2_kernels in through its link line)
 # (the engine and the three CUDA tests of its block, sm_61 included: each pulls its linked libraries' sources in too)
 LING_TARGETS = ("saguaro-ling", "ling_kernels_test", "ling_mixed_gu_test", "ling_mv_heads_parity_test")
+DS4_TARGETS = ("maya-ds4",)   # (the target's name; the program is saguaro-ds4: pulls in maya_kernels /
+                              #  maya_kernels_cpu / maya_spec through its link line)
 
 
 # -------------------------------------------------------------------------------------------- CMakeLists.txt
@@ -195,7 +199,7 @@ def cuda_files(root: Path) -> dict:
 
         def bases_root(rel):
             return [str(Path(rel).parent), (root / "include").as_posix(), (root / "src").as_posix(), *subdirs]
-        for targets, world in ((IK2_TARGETS, WORLD_IK2), (LING_TARGETS, WORLD_LING)):
+        for targets, world in ((IK2_TARGETS, WORLD_IK2), (LING_TARGETS, WORLD_LING), (DS4_TARGETS, WORLD_DS4)):
             got = {rel for rel in cmake_target_sources(text, targets) if rel.endswith((".cu", ".cuh"))}
             note((Path(rel).resolve().relative_to(root.resolve()).as_posix()
                   for rel in include_closure({(root / rel).as_posix() for rel in got}, bases_root)), world)
@@ -351,7 +355,8 @@ def main() -> int:
     if not bad:
         files = cuda_files(root)
         print(f"check_pre75: {len(files)} CUDA source(s) of the Pascal-tier engines (saguaro-ik2, saguaro-ling and its "
-              f"CUDA tests, engines/qfn) - every sm_70+ intrinsic sits in a guard the sm_61 pass does not compile")
+              f"CUDA tests, saguaro-ds4, engines/qfn) - every sm_70+ intrinsic sits in a guard the sm_61 pass does "
+              f"not compile")
     return 1 if bad else 0
 
 

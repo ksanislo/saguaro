@@ -156,6 +156,24 @@ class CheckPre75(unittest.TestCase):
                          "tests/ling_kernels_test.cu", "tests/ling_mixed_gu_test.cu",
                          "tests/ling_mv_heads_parity_test.cu"} <= got, sorted(got)[:8])
 
+    def test_the_ds4_targets_are_read_from_the_cmakelists(self):
+        # (1.2.8 p3: saguaro-ds4's Pascal tier - the engine's own CUDA sources and its linked libraries,
+        #  read under a plain 610 pass: the maya-ds4 target defines nothing of its own)
+        got = {f for f, worlds in C.cuda_files(REPO).items() if C.WORLD_DS4 in worlds}
+        self.assertTrue({"src/ds4/ds4_kernels.cu", "src/ds4/ds4_iq.cu", "src/ds4/ds4_gguf.cu",
+                         "src/ds4/ds4_model.cu", "src/ds4/ds4_vision.cu", "src/ds4/ds4_pcie.cuh"} <= got,
+                        sorted(got)[:8])
+
+    def test_the_ds4_wmma_trap_guard_is_load_bearing(self):
+        # (the L5 trap shape in ds4_iq.cu's set_tc_kernel: take it away and the Pascal pass compiles the WMMA body)
+        rel = "src/ds4/ds4_iq.cu"
+        text = (REPO / rel).read_text(encoding="utf-8")
+        self.assertEqual([name for _, name, _ in C.offenders(rel, text, C.WORLD_DS4)], [])
+        unguarded = re.sub(r"#elif defined\(__CUDA_ARCH__\) && __CUDA_ARCH__ < 700\n\s*__trap\(\);[^\n]*\n",
+                           "", text)
+        self.assertNotEqual(unguarded, text, "the P3 trap guard moved: adapt this test to its new form")
+        self.assertIn("wmma", [name for _, name, _ in C.offenders(rel, unguarded, C.WORLD_DS4)])
+
     def test_nested_guards_and_the_neutral_ases_stay_clear(self):
         src = (
             "#if defined(SOME)\n"

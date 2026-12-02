@@ -121,8 +121,9 @@ class Quant35(unittest.TestCase):
                              (e29["files"][n], e29["sha256"][n], e29["sources"][n]))
 
     def test_offered_only_where_exl3_runs(self):
-        """--ds4-quant exl3-3.5, or the menu's row - on NVIDIA compute capability 7.0+ (not a PC whose GPUs are all
-        older) and on AMD, unmarked there (as GLM's EXL3 quants; v1.1.53)."""
+        """--ds4-quant exl3-3.5, or the menu's row - on NVIDIA compute capability 6.1+ (the Pascal second-class
+        tier since 1.2.8 P3; not a PC whose GPUs are all older) and on AMD, unmarked there (as GLM's EXL3 quants;
+        v1.1.53)."""
         self.assertIn("exl3-3.5", maya.DS4_QUANTS)
         def offered(gpus, backend="cuda", tags=None):
             rows = []
@@ -138,7 +139,8 @@ class Quant35(unittest.TestCase):
             return [r[0] for r in ex]
         self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}])), 2)
         self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}])), 2)       # (Volta: since v1.1.20)
-        self.assertEqual(offered([{"arch": 61}, {"arch": 61}]), [])            # (Pascal: the GGUFs only)
+        self.assertEqual(len(offered([{"arch": 61}, {"arch": 61}])), 2)       # (Pascal: second class since 1.2.8 P3)
+        self.assertEqual(offered([{"arch": 60}, {"arch": 60}]), [])           # (6.0: no DP4A, stays refused)
         nv, amd = [], []
         offered([{"arch": 89}], tags=nv)
         self.assertEqual(len(offered([], backend="hip", tags=amd)), 2)          # (AMD: since v1.1.30)
