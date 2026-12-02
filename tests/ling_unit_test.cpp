@@ -7,11 +7,15 @@
 //   6. DirectGgufReader O_DIRECT + buffered + deterministic fallback + /dev/shm tmpfs
 //   7. GGUF fingerprint: same size + same first 64 KiB but different quant bytes / tensor table never collide
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
+//   9. serve control lines STOP / PAUSE / PAUSE keep / WRAP - what the stdin reader sets its flags from
+//     (ling_serve_wire.hpp, the pause the READY words announce)
+//  10. the one deepest-prefix restore rule: reuse and a cut read's keep point alike (ling_restore.hpp)
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_restore.hpp"
+#include "ling_serve_wire.hpp"
 #include "ling_sys.hpp"
 
 #include <algorithm>
@@ -826,6 +830,70 @@ static void test_drafting_values() {
     std::printf("PASS test_drafting_values\n");
 }
 
+static void test_serve_wire_control_lines() {
+    namespace W = ling::wire;
+    // the words serve/server.py sends: stop() writes STOP, pause() writes PAUSE / PAUSE keep (its first slice), WRAP
+    // closes the thinking when the server is stopping; the reader sets the flags classify_control_line names.
+    const W::ControlHit stop0 = W::classify_control_line("STOP");
+    EXPECT(stop0.kind == W::Control::Stop && !stop0.keep, "STOP is a stop");
+    const W::ControlHit stop1 = W::classify_control_line("STOP 7");
+    EXPECT(stop1.kind == W::Control::Stop && !stop1.keep, "STOP <text> still stops (as the reader always did)");
+    const W::ControlHit pause0 = W::classify_control_line("PAUSE");
+    EXPECT(pause0.kind == W::Control::Pause && !pause0.keep, "PAUSE is a pause");
+    const W::ControlHit pause1 = W::classify_control_line("PAUSE keep");
+    EXPECT(pause1.kind == W::Control::Pause && pause1.keep, "PAUSE keep is the first slice's pause");
+    const W::ControlHit wrap0 = W::classify_control_line("WRAP");
+    EXPECT(wrap0.kind == W::Control::Wrap && !wrap0.keep, "WRAP is the wrap");
+    // anything else is an ordinary line: it goes to the request queue, where an unknown word answers ERR.
+    // `PAUSE <rid>` is the multi engines' routing form - Ling's READY says no multi=, so the server never sends it
+    // and it stays an ordinary (rejected) line here, exactly like GLM ignoring a rid-less control line.
+    for (const char* l : {"", "quit", "QUIT", "pause", "Pause", "PAUSE 3", "PAUSE keep ", "PAUSEkeep", "PAUSEX",
+                          "WRAP x", "STOPX", "GEN 8 1,2", "VLEND"}) {
+        const W::ControlHit h = W::classify_control_line(l);
+        EXPECT(h.kind == W::Control::None && !h.keep, "not a control line: '%s'", l);
+    }
+    std::printf("PASS test_serve_wire_control_lines\n");
+}
+
+static void test_deepest_prefix_snap_rule() {
+    namespace R = ling::sys;
+    using Snap = R::RestoreSnapshotData;
+    auto snap = [](std::vector<int> toks, std::vector<std::pair<int64_t, uint64_t>> pics = {}) {
+        Snap s;
+        s.tokens = std::move(toks);
+        s.pics = std::move(pics);
+        return s;
+    };
+    const std::vector<int> ids{1, 2, 3, 4, 5, 6};
+    std::deque<Snap> snaps;
+    EXPECT(R::deepest_prefix_snap(snaps, ids, {}) == -1, "no restore points: nothing to stand at");
+    snaps.push_back(snap({1, 2}));
+    snaps.push_back(snap({1, 2, 3}));
+    snaps.push_back(snap({9, 9, 9}));                      // (a different conversation)
+    EXPECT(R::deepest_prefix_snap(snaps, ids, {}) == 1, "the deepest matching prefix wins");
+    // the whole prompt is not a strict prefix of itself: a kept point must leave something to re-read
+    snaps.push_back(snap(ids));
+    EXPECT(R::deepest_prefix_snap(snaps, ids, {}) == 1, "the whole prompt never wins");
+    // pictures must agree over the kept part; a picture starting at or past the cut is not in it
+    std::deque<Snap> sp;
+    sp.push_back(snap({1, 2}, {{0, 7}}));
+    EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3}, {{0, 7}}) == 0, "same picture over the kept part matches");
+    EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3}, {{0, 8}}) == -1, "a different picture does not");
+    EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3, 4}, {{0, 7}, {3, 5}}) == 0,
+           "a picture starting at or past the cut is no part of the match");
+    sp.push_back(snap({1, 2}, {{2, 6}}));
+    EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3}, {{0, 7}}) == 0, "a snapshot's picture past the cut is no part either");
+    // the tie between two same-depth prefixes goes to the LAST (newest) entry: the fresher state to stand at
+    std::deque<Snap> tie;
+    tie.push_back(snap({1, 2}, {{0, 7}}));
+    tie.push_back(snap({1, 2}, {{0, 7}}));
+    EXPECT(R::deepest_prefix_snap(tie, ids, {{0, 7}}) == 1, "newest wins an equal-length tie");
+    // and the serve loop's own call shape: pics lists filtered exactly as pics_match_prefix agrees them
+    EXPECT(R::pics_match_prefix({{0, 7}, {40, 1}}, {{0, 7}}, 10), "pics_match_prefix ignores pictures past the cut");
+    EXPECT(!R::pics_match_prefix({{0, 7}}, {{0, 7}, {40, 1}}, 50), "pics_match_prefix sees the missing one at 50");
+    std::printf("PASS test_deepest_prefix_snap_rule\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
@@ -836,6 +904,8 @@ int main() {
     test_moe_tiles_bound_rows();
     test_drafting_values();
     test_kv_reuse_plan();
+    test_serve_wire_control_lines();
+    test_deepest_prefix_snap_rule();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
