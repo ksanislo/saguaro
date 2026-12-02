@@ -3324,6 +3324,9 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
+_BYTE_TOKENIZER_RX: dict = {}           # encode()'s special scan, compiled once per SPECIALS list
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -3331,16 +3334,32 @@ class ByteTokenizer:
     special_ids = {"eos": 256 + 1}         # (its <|im_end|>: the engine's own end of a turn, as the packs' eos is theirs)
 
     def encode(self, text, parse_special=False, plain=()):
+        if not parse_special:                     # (no specials to look for: the bytes, one id each - the
+            return list(text.encode("utf-8"))     #  per-char special scan was the test runs' hot spot)
+        rx = _BYTE_TOKENIZER_RX.get(tuple(self.SPECIALS))
+        if rx is None:                            # (one alternation per tokenizer's SPECIALS list)
+            rx = _BYTE_TOKENIZER_RX[tuple(self.SPECIALS)] = re.compile(
+                "|".join(re.escape(s) for s in self.SPECIALS))
         out, i = [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if parse_special and text.startswith(s, i) and not any(a <= i < b for a, b in plain):
-                    out.append(256 + k)
-                    i += len(s)
-                    break
-            else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
+        for m in rx.finditer(text):
+            if plain and any(a <= m.start() < b for a, b in plain):
+                # (a special spelled out inside protected text is bytes, and its tail goes back to walking
+                #  one character at a time - the rare path, plain (carried image pads) is)
+                j = i
+                while j < len(text):
+                    for k, s in enumerate(self.SPECIALS):
+                        if text.startswith(s, j) and not any(a <= j < b for a, b in plain):
+                            out.append(256 + k)
+                            j += len(s)
+                            break
+                    else:
+                        out.extend(text[j].encode("utf-8"))
+                        j += 1
+                return out
+            out.extend(text[i:m.start()].encode("utf-8"))
+            out.append(256 + self.SPECIALS.index(m.group()))
+            i = m.end()
+        out.extend(text[i:].encode("utf-8"))
         return out
 
     def decode(self, ids, errors="replace"):
@@ -9821,7 +9840,9 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
     svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # (poll 0.05, not the 0.5 default: shutdown() waits out the loop's sleep - every test class that starts a
+    #  server per test paid a fixed 0.5 s in tearDown for it, and the loading page's hand-over waits on it too)
+    threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
 
@@ -10287,7 +10308,7 @@ def serve_loading(state: LoadState, host="127.0.0.1", port=8095, allow=()) -> Th
     networks answered (parse_allow) - set before the first connection, kept when the real service takes over."""
     httpd = Server((host, port), make_loading_handler(state))
     httpd.allow = list(allow)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
 

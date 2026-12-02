@@ -122,7 +122,7 @@ class SwitchStart(unittest.TestCase):
     def start(self):
         port = free_port()
         e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(self.cfg), W20_PORT=str(port),
-                 W20_MODE="slow", W20_SLOW="8", SAGUARO_SWITCH="1")
+                 W20_MODE="slow", W20_SLOW="2", SAGUARO_SWITCH="1")
         e.pop("SAGUARO_SUPERVISOR", None)
         p = subprocess.Popen([sys.executable, str(self.wrapper)], env=e, cwd=str(ROOT),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

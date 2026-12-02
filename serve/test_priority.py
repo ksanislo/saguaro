@@ -106,6 +106,7 @@ class ReadEngine(ResumingEngine):
     keeps_stopped_read = True
     CHUNKS = 6
     reports_reused = True           # it says RESUME (the engine's own reused figure) like QFN's solo engine does
+    answer_delay = None             # the answer's own pace per token (None: the read's delay below)
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -143,7 +144,7 @@ class ReadEngine(ResumingEngine):
         for t in script[len(ids) - len(base):][:max_new]:
             if cancel.is_set():
                 return
-            time.sleep(self.delay)
+            time.sleep(self.delay if self.answer_delay is None else self.answer_delay)
             yield t
 
 
@@ -1992,9 +1993,9 @@ class WaitKeepAlive(Env):
         # (finding 1, Ken's decision on the trigger): the padding is for requests that wait for the model. This
         # one answers alone on an idle server, slower than SAGUARO_WAIT_SPACE_S: the gate never opens, so the
         # 200 and headers go with the JSON, not before it, and the wire is the pre-R122 one.
-        self.svc.engine = ResumingEngine(self.tok, {"wait": WaitKeepAlive.WAIT, "block": LONG}, delay_s=0.006)
+        self.svc.engine = ResumingEngine(self.tok, {"wait": WaitKeepAlive.WAIT, "block": LONG}, delay_s=0.002)
         body = {"model": "m", "stream": False, "messages": [{"role": "user", "content": "block one"}]}
-        s, head, out = self.post_h("/v1/chat/completions", body)          # ~2.4 s at this pace: over the 0.3 s
+        s, head, out = self.post_h("/v1/chat/completions", body)          # ~0.8 s at this pace: over the 0.3 s
         self.assertEqual(s, 200)
         self.assertFalse(out.startswith(b" "))         # no padding spaces before the JSON ...
         self.assertIsNone(head.get("Transfer-Encoding"))    # ... and no chunked framing: the plain Content-Length
@@ -2030,6 +2031,7 @@ class WaitKeepAlive(Env):
         # on the three APIs that have an empty event at all.
         class QuickRead(ReadEngine):
             CHUNKS = 3                                 # ~0.45 s of read at this delay, over the 0.3 s gap
+            answer_delay = 0.002                       # the read's pace is the shape tested; the answer's is not
         self.svc.engine = QuickRead(self.tok, {"wait": SHORT}, delay_s=0.15)
         events, comments = self.sse(self.stream("/v1/chat/completions", {
             "model": "m", "stream": True, "messages": [{"role": "user", "content": "wait one"}]}))
@@ -2275,7 +2277,7 @@ class ConversationPriority(Env):
         ask(self.svc, "one row", 64, {})                  # turn 1 ends: the row parks holding its prompt
         cid = self.svc.latest_request.conv.id
         blk = "".join(random.Random(77).choices(string.ascii_lowercase, k=80))     # (no loop)
-        self.svc.engine = MockEngine(self.tok, [blk, LONG], tok_s=60)   # slow: the two turns stay queued
+        self.svc.engine = MockEngine(self.tok, [blk, LONG], tok_s=120)   # slow: the two turns stay queued
         out, log = {}, io.StringIO()
         blocker = threading.Thread(target=ask, args=(self.svc, "other chat", 4096, out, PRIORITY_NORMAL))
         blocker.start()
