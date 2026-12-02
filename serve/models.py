@@ -48,6 +48,8 @@ LAST_GOOD = ".saguaro-last-good.json"       # what loaded successfully last: a f
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # the setup's choices (a config's own size is
                                                                    #  offered too; GLM's menu reaches 1M since 1.2.5)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (saguaro.py's DS4_CONTEXTS)
+ERNIE_CONTEXTS = [32768, 65536, 131072]                    # ... ERNIE-5.5-Flash on saguaro-ds4 (its path stops at
+                                                           #  128K for now: saguaro.py's ERNIE_CONTEXTS, docs/ERNIE55.md)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (saguaro.py's MM3_CONTEXTS)
 QFN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... and Qwen3.8-Flash-Next on saguaro-qfn
                                                                   #  (saguaro.py's QFN_CONTEXTS: past 256K the
@@ -971,6 +973,9 @@ def quant_label(cfg: dict, path: Path) -> str:
     """The files a config runs, as shown after the model's name ("Maya-XS", "UD-Q8_K_XL", "EXL3 3.5 bpw" - the setup's
     names, maya_quants); else its installer key, or the config's own name for one the setup did not write."""
     fam, key = family(cfg), maya_quants.config_key(cfg)
+    ek = maya_quants.ernie_key(cfg)                    # (ERNIE on saguaro-ds4: its tier, the model in the name line)
+    if ek:
+        return str(maya_quants.ERNIE_QUANTS.get(ek, ek))
     what = maya_quants.tier(fam, key) or maya_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
     return str(what or key or config_names.bare(path.stem).removesuffix("-hip"))
 
@@ -1041,9 +1046,10 @@ def describe(path: Path, running: str | None) -> dict:
             "ok": why is None, "missing": why,
             **({"needs": needs(cfg)} if needs(cfg) else {}),
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
-            "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS,
-                         "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS,
-                         "ling": LING_CONTEXTS}.get(family(cfg), CONTEXTS),
+            "contexts": (ERNIE_CONTEXTS if maya_quants.ernie_key(cfg) else
+                         {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS,
+                          "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS,
+                          "ling": LING_CONTEXTS}.get(family(cfg), CONTEXTS)),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": context_range(trained_context_of(cfg), cur.get("context"),
                                            {"deepseek": "ds4", "minimax": "mm3", "hy4": "hy4",

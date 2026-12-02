@@ -3710,6 +3710,9 @@ class Service:
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
                              if getattr(template, "hy4", False) else []) +
+                            # ERNIE-5.5-Flash with <|ernie:im_end|> (and would start the next turn with <|ernie:im_start|>)
+                            (_special_ids("<|ernie:im_end|>") + _special_ids("<|ernie:im_start|>") + _special_ids("<|ERNIE_MASK|>")
+                             if getattr(template, "ernie", False) else []) +
                             # Inkling 2 with <|content_model_end_sampling|>
                             _special_ids("<|content_model_end_sampling|>"))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (SAGUARO_DS4_RESTORE_POINTS)
@@ -3727,6 +3730,7 @@ class Service:
         # (MiniMax-M3.1 closes its reasoning with </mm:think>; its vocabulary may hold a plain "</think>" too)
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
         end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
+            _special_ids("</ernie:think>") if getattr(template, "ernie", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else _special_ids("</think>")
         self.think_end_id = end[0] if end else None
@@ -6822,10 +6826,14 @@ class Service:
                                                  # </think:..> the pack renames to </think>.  A quote of the tag in
                                                  # the thinking - an agent reading this server's code - is text, not
                                                  # its end.  Inkling 2 has no such token: its segment marks end the
-                                                 # reasoning, so it keeps the text search; and the whole rule needs
-                                                 # the token to EXIST (think_end_id): with a tokenizer that has no
-                                                 # end-of-thinking token the engine can never send one, so the text
-                                                 # </think> closes the reasoning after all)
+                                                 # reasoning, so it keeps the text search.  ds4's ERNIE is the known
+                                                 # exception to that rule: its end IS a vocabulary token (the id of
+                                                 # </ernie:think>, :3622), but ErnieRewriter turns the mark into
+                                                 # text and the text search closes the reasoning, so a quote of
+                                                 # the tag ends it too - it stays out of this list as merged; and
+                                                 # the whole rule needs the token to EXIST (think_end_id): with a
+                                                 # tokenizer that has no end-of-thinking token the engine can never
+                                                 # send one, so the text </think> closes the reasoning after all)
                                                  getattr(self, "engine_kind", None) in ("qfn", "glm",
                                                                                          "minimax", "hy4"))
                                                 and self.think_end_id is not None),
@@ -6835,6 +6843,7 @@ class Service:
                                                  # token (glm_dsa is not a Saguaro template))
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
+                                ernie=getattr(self.template, "ernie", False),
                                 strict_tools=responses, single_tool=single_tool, inkling_note=note,
                                 reject_tool_protocol=reject_tool_protocol)
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)

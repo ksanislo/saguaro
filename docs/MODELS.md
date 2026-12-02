@@ -7,7 +7,7 @@ GSQ-RCO IQ3_S and Coder IQ1_M, and Blackfrost-AI's CYBER-FROST fine-tune as a qu
 on one AMD RDNA 3 / 4 GPU of 16 GB or more
 (measured on an RX 9070 XT with 96 GB of RAM - [AMD_SAGUARO.md](AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine))
 and on NVIDIA on one card of 16 GB or more, or up to four equal ones taking the layers in turn; and on Apple Silicon,
-in the two quants that stream their experts from the SSD ([METAL.md](METAL.md)). The measured speeds of every model on
+in the two quants that stream their experts from the SSD ([METAL.md](METAL.md)). Baidu's ERNIE-5.5-Flash-Preview runs on the DeepSeek engine as well: `--model ERNIE-5.5-Flash` ([ERNIE55.md](ERNIE55.md)). The measured speeds of every model on
 every machine are on one screen: [SPEEDS.md](SPEEDS.md).
 Two more models have a page of their own: [Hy4-Flash](HY4-FLASH.md) (four cards) and
 [Inkling 2 Mini](INKLING2-MINI.md) (one or two 16 GB cards).
@@ -22,6 +22,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [Hy4-Flash](#hy4-flash)
 - [Ling-3.2-air](#ling-32-air) (its engine builds for NVIDIA; its AMD build is still owed)
 - [Inkling 2 Mini](#inkling-2-mini)
+- [ERNIE-5.5-Flash](#ernie-55-flash)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
@@ -37,6 +38,7 @@ The setup recommends a quant for your PC; to pick one yourself, give its setup i
 | **[Hy4-Flash](https://huggingface.co/tencent/Hy4-flash)**<br><sub>Tencent · [Tencent Hy License](../LICENSE.hy4-flash) · 220 B · one conversation at a time</sub> | `saguaro-hy4` | **Maya-S** (default; measured size) · Maya-XS · Maya-M · Maya-L - every size beside one shared 63.4 GB n-gram table | 44.8-89.5 GB + the 63.4 GB table | made for four equal 16 GB cards: Maya-S on 4x Tesla T4 ([SPEEDS.md](SPEEDS.md)) | V100 and newer, Linux; four equal 16 GB cards get the layout measured on 4x Tesla T4 | builds and runs there and the setup offers it there, but it stays a choice and not the recommendation on AMD until `HY4_AMD_RECOMMENDED` flips; measured on an RX 9070 XT, Maya-S IQ2_S ([SPEEDS.md](SPEEDS.md)) | yes - measured on 4x T4 (FP16 path) | `hy4-flash-maya-s` / `hy4-flash-maya-xs` / `hy4-flash-maya-m` / `hy4-flash-maya-l` |
 | **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**<br><sub>Thinking Machines · Apache 2.0 · 26 B · reads pictures · one conversation at a time</sub> | `saguaro-ik2` | unsloth's UD-Q4_K_XL · Strata's SQ-20 / SQ-15 / SQ-10 packs | 18.3 GB with its vision tower (unsloth's GGUF); Strata's packs 10.5 / 14.4 / 19.4 GB | one or two 16 GB cards: the measured row is on [SPEEDS.md](SPEEDS.md) | NVIDIA from 8 GB cards (V100 / T4 / RTX 20 and newer; Pascal second class); one or two cards | builds and runs on one AMD RDNA 3 / 4 GPU of 12 GB or more (measured on an RX 9070 XT) | yes | `inkling-2-mini` / `-sq-20` / `-sq-15` / `-sq-10` |
 | **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**<br><sub>Qwen · [Qwen Community License 1.0](../LICENSE.qwen-community-1.0) · 125 B, 10 of 512 experts a token · up to 1M context (262K on a Mac) · reads pictures</sub> | `saguaro-qfn`<br><sub>Strata's engine</sub> | **UD-Q4_K_XL** (default) · Q8_0 · GSQ-RCO IQ3_S · GSQ-RCO Coder IQ1_M · Blackfrost-AI's CYBER-FROST-3.8 Q5_K_M (its fine-tune, a quant of its own); a Mac: GSQ-RCO IQ3_S and UD-Q4_K_XL | 111 / 188 GB (Q4 / Q8_0) · 84 / 58 GB (GSQ-RCO IQ3_S / Coder IQ1_M) · 112.5 GB (CYBER-FROST) | one 16 GB card with ~96 GB of RAM, or up to four equal NVIDIA cards; Linux (not Windows); Apple Silicon over Metal | V100 and newer, Pascal too (measured on a Tesla P40); one card of 16 GB+, or up to four equal ones taking the 48 layers in turn | runs on one RDNA 3 / 4 card of 16 GB+ with ~96 GB of RAM (measured on an RX 9070 XT); not built for Windows; a Mac: [METAL.md](METAL.md) | yes (the tower's reader is built for your cards; no AMD picture run measured yet; not on the Mac yet) | `qwen3.8-flash-next` / `-q8_0` / `-iq3_s` / `-coder-iq1_m` · `cyber-frost` |
+| **[ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)**<br><sub>Baidu · [Apache 2.0](../LICENSE.ernie55) · ~300 B · up to 128K context for now</sub> | `saguaro-ds4`<br><sub>DeepSeek's engine</sub> | Maya-XS IQ1_S · Maya-S IQ2_XXS · Maya-M IQ3_S (no fixed default: the setup recommends by this PC's memory; `--ds4-quant ernie-xs / ernie-s / ernie-m`) | 65 / 81 / 127 GB | about that much VRAM + RAM hold it; the experts that do not fit are read from RAM and the SSD | V100 and newer, Linux; one GPU | the engine compiles for HIP (gfx1201 checked; the ERNIE path itself has not run on an AMD GPU yet); an AMD card beside the NVIDIA one can read the most-routed experts (`DS4_ERNIE_RX`: opt-in, measured on an RX 6700) | no | `ernie-maya-xs` / `-s` / `-m` · `ERNIE-5.5-Flash` |
 
 The setup recommends, with no model set up yet: **Qwen3.8-Flash-Next** on lower-end hardware - every card 24 GB or less,
 one or two NVIDIA cards or one AMD RDNA 3 / 4 GPU (its engine's one-card layout), and enough RAM and VRAM for the quant -
@@ -50,7 +52,7 @@ of its own (`--model cyber-frost`; its old ids resolve to it). Beside Project Ma
 setup offers community-provided ones of most models - **each model's files, drafters, pictures and options:
 [docs/MODELS.md](MODELS.md).**
 
-Disk room each needs (a fast NVMe SSD, not a hard disk): ~100 GB for GLM-5.3 · Maya-S, ~160 GB for GLM-5.3 · Maya-L, ~350 GB for DeepSeek V4.1 · Maya-S, ~470 GB for unsloth's Q8 GGUF of it, ~95 GB for MiniMax M3.1 · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant, 58-188 GB for Qwen3.8-Flash-Next (58.4 GB for GSQ-RCO Coder IQ1_M, 83.6 for GSQ-RCO IQ3_S, 111.3 for UD-Q4_K_XL, 112.5 for CYBER-FROST, 188.2 for Q8_0), 44.8-89.5 GB plus a shared 63.4 GB table for Hy4-Flash, 18.3 GB for Inkling 2 Mini (Strata's packs 10.5-19.4 GB), and the picture encoder (1.1 GB).
+Disk room each needs (a fast NVMe SSD, not a hard disk): ~100 GB for GLM-5.3 · Maya-S, ~160 GB for GLM-5.3 · Maya-L, ~350 GB for DeepSeek V4.1 · Maya-S, ~470 GB for unsloth's Q8 GGUF of it, ~95 GB for MiniMax M3.1 · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant, 58-188 GB for Qwen3.8-Flash-Next (58.4 GB for GSQ-RCO Coder IQ1_M, 83.6 for GSQ-RCO IQ3_S, 111.3 for UD-Q4_K_XL, 112.5 for CYBER-FROST, 188.2 for Q8_0), 44.8-89.5 GB plus a shared 63.4 GB table for Hy4-Flash, 18.3 GB for Inkling 2 Mini (Strata's packs 10.5-19.4 GB), 65-127 GB for ERNIE-5.5-Flash, and the picture encoder (1.1 GB).
 
 ## How the quants are named
 
@@ -345,6 +347,26 @@ read at 524-1,079 tokens/s, a 45 s load. The same PC on Q8_0: answers at 14-15 t
 
 Its settings: [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); the install:
 [SETUP.md](SETUP.md#what-the-first-run-does).
+
+## ERNIE-5.5-Flash
+
+**[ERNIE-5.5-Flash-Preview](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)** (Baidu; ~300 B parameters, 512
+experts a layer, [Apache 2.0](../LICENSE.ernie55)) runs on the DeepSeek engine, `saguaro-ds4`: `./setup.sh --model
+ERNIE-5.5-Flash` asks which of peasantsmith's Maya quants to get, by this PC's VRAM + RAM (or `--model
+ernie-maya-s`, or `--ds4-quant ernie-xs / ernie-s / ernie-m`).  The setup runs `tools/ds4/pack_ernie55.py` over the
+GGUF shards (the weights stay where they are) and writes `saguaro-ernie55.json`; what the engine's ernie path is and
+what it measured is on its own page, [ERNIE55.md](ERNIE55.md).
+
+| Files | VRAM + RAM | Runs on |
+| --- | --- | --- |
+| [ERNIE-5.5-Flash-Preview · Maya-XS](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ1_S) | 65 GB | NVIDIA (CUDA), Linux; one GPU; the engine's HIP build too, as DeepSeek's, though no AMD run of ERNIE is measured yet; the experts that do not fit in VRAM are read from RAM and the SSD |
+| [ERNIE-5.5-Flash-Preview · Maya-S](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ2_XXS, FP8 dense) | 81 GB | the same, and the one measured: an RTX 5070 12 GB with 128 GB of RAM at 128K writes decode ~18-20 tok/s (~20.4-21.5 with an RX 6700 beside it) and prompts ~280-350 tok/s |
+| [ERNIE-5.5-Flash-Preview · Maya-M](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ3_S) | 127 GB | the same; for a PC with about 150 GB of VRAM + RAM |
+
+Text only, one request at a time; thinking on and off, tool calls, conversations kept.  The shards are listed in
+`tools/ds4/download_ernie55.json` once they are pinned; until then the setup takes a folder of them you already have
+(`--model ERNIE-5.5-Flash --model-dir <their folder>`), which is also how the setup runs before those files are
+offered.
 
 ## Community quants of GLM-5.3-Flash
 
