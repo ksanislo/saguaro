@@ -3,12 +3,14 @@ page's settings for a Hy4 config (only flags saguaro-hy4 reads, both directions)
 "needs" line, the download catalog's sizes and its fit notes for one, two and four Tesla T4s, no Turbo for either
 engine, the Hy4 INFO line's kv_bytes_token reaching engine.info and /api/context through the real start loop (S4),
 and - under Node - the Monitor's experts card from each engine's own protocol lines, the thinking levels, the
-names and the page's helpers.  No GPU, no network.
+names and the page's helpers.  And the Ling pause wire (L4): the READY words serve/server.py reads for maya-ling
+and the fatal-handler wiring they stand on.  No GPU, no network.
 
     python -m unittest serve.test_new_engines_ui -v
 """
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -447,6 +449,99 @@ class Hy4KvBytesToken(unittest.TestCase):
             self.assertEqual(eng.info.get("kv_bytes_token"), 28224)      # (the field the Monitor sizes with)
             svc = server.Service(eng, server.ByteTokenizer(), ChatTemplate(ROOT / "serve" / "chat_template.jinja"))
             self.assertEqual(svc.context_limits()["kv_bytes_token"], 28224)   # (/api/context's cost line)
+        finally:
+            eng.close()
+
+
+# maya-ling's start lines as src/ling/ling_main.cu prints them (the INFO main line, then the READY whose words are
+# the pause's contract): `stop pause` and - only where restore points exist - `keepread` (L4: the announced pause is
+# real - the reader arms the cut through the stop flag, a cut read stands at its deepest restore point, a cut answer
+# at the token reached).  The READY line itself is handed in per case, so the driver's reading of each word set is
+# pinned; the stand-in process answers nothing but QUIT.
+LING_ENGINE = r'''
+import os, sys, threading, time
+def out(s):
+    sys.stdout.write(s + "\n"); sys.stdout.flush()
+def reader():
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            os._exit(0)
+threading.Thread(target=reader, daemon=True).start()
+out("INFO engine=ling arch=bailingmoe3 engine_kind=ling model=Ling-3.2-air context=131072 ctx=131072 kv=f16 "
+    "vram_gb=14.00 ram_gb=0.00 ssd_gb=0.00 dspark=0 mtp=1 spec=mtp vision=0 vision_lend=0 experts=0 vram_slots=0 "
+    "ram_slots=0 ssd_slots=0 expert_slots=0 expert_cache_mib=0 cpu_threads=8 pcie_share=0.00")
+out("READY " + os.environ["LING_READY_WORDS"])
+while True:
+    time.sleep(0.05)
+'''
+
+LING_SRC = (ROOT / "src" / "ling" / "ling_main.cu").read_text(encoding="utf-8")
+LING_WIRE = (ROOT / "src" / "ling" / "ling_serve_wire.hpp").read_text(encoding="utf-8")
+
+
+class LingPauseWords(unittest.TestCase):
+    """L4 (parity audit a2's briefs 2 and 5): maya-ling's READY says `stop pause [keepread]`, serve/server.py's start
+    loop turns those words into can_stop / can_pause / keeps_stopped_read, and the engine keeps every one of them:
+    ling_serve_wire.hpp parses PAUSE / PAUSE keep into the flags the read gate and the decode tick watch, a cut read
+    stands at its deepest restore point instead of clearing, and the shared fatal handler is installed at main's
+    start like every other engine's."""
+
+    def start_engine(self, ready_words: str) -> server.StrataEngine:
+        d = Path(tempfile.mkdtemp())
+        try:
+            exe = d / "maya-ling"
+            exe.write_text(f"#!{sys.executable}\n" + LING_ENGINE, encoding="utf-8")
+            exe.chmod(0o755)
+            return server.StrataEngine(str(exe), [], env=dict(os.environ, LING_READY_WORDS=ready_words))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_words_of_the_ready_line_are_the_ones_ling_prints(self):
+        # the READY line: `pause` always, `keepread` only where restore points exist (the words are the truth)
+        self.assertIn('std::printf("READY %d stop pause%s\\n", model.max_ctx(), '
+                      '(max_snaps > 0 || !rdir.empty()) ? " keepread" : "");', LING_SRC)
+        self.assertIn('"saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)\\n"',
+                      LING_SRC)
+        # the reader: PAUSE / PAUSE keep arm the cut through the stop flag (GLM's wire), the parse lives in the
+        # host-testable header the stdin reader calls
+        self.assertIn('#include "ling_serve_wire.hpp"', LING_SRC)
+        self.assertIn('ling::wire::classify_control_line', LING_SRC)
+        self.assertIn('l == "PAUSE" || l == "PAUSE keep"', LING_WIRE)
+        # the cut read keeps its deepest restore point; the cut answer keeps the live conversation (its log says so)
+        self.assertEqual(LING_SRC.count("ling::sys::deepest_prefix_snap"), 2)   # (reuse, and the cut read's keep)
+        self.assertIn("ling pause: read cut; the conversation stands at its %zu-of-%zu restore point\\n", LING_SRC)
+        self.assertIn("ling pause: answer cut at %d written tokens; the conversation stands at %zu\\n", LING_SRC)
+        # the shared fatal handler (include/maya/platform/fatal_trace.hpp): installed at main's start, as the
+        # pattern at src/ds4/ds4_main.cpp:4575 - before the model loads, the serve loop's own SIGINT/SIGTERM stay
+        self.assertIn('#include "maya/platform/fatal_trace.hpp"', LING_SRC)
+        body = LING_SRC.split("int main(int argc, char** argv) {", 1)[1]
+        self.assertLess(body.index("maya::platform::install_fatal_trace();"), body.index("for (int i = 1"))
+
+    def test_the_ready_words_drive_the_pause_the_slices_send(self):
+        eng = self.start_engine("131072 stop pause keepread")
+        try:
+            self.assertEqual(eng.info.get("engine_kind"), "ling")
+            self.assertEqual(eng.max_context, 131072)
+            self.assertTrue(eng.can_stop)
+            self.assertTrue(eng.can_pause)              # (server.py: `"pause" in f[2:]`) - the slices send PAUSE
+            self.assertTrue(eng.keeps_stopped_read)     # (the `keepread` word: a cut read re-reads only the rest)
+            self.assertEqual(eng.multi, 0)              # (solo: the driver writes bare PAUSE / PAUSE keep)
+        finally:
+            eng.close()
+        # an engine that stops announcing the pause (the plan's other choice): no word, no reliance
+        eng = self.start_engine("131072 stop")
+        try:
+            self.assertTrue(eng.can_stop)
+            self.assertFalse(eng.can_pause)
+            self.assertFalse(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+        # `pause` without `keepread` (no restore points at all): can_pause from the word; keeps_stopped_read stays
+        # the server's own solo fallback for now (serve/server.py:1691) - the words are what a re-read is promised on
+        eng = self.start_engine("131072 stop pause")
+        try:
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)     # (the fallback's doing, not Ling's word: said honestly)
         finally:
             eng.close()
 

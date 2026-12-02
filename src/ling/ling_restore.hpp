@@ -1,12 +1,14 @@
-// src/ling/ling_restore.hpp - Validated, model-keyed, size-capped disk restore points (".lingrp" v2).
-// Pure C++20 header (zero CUDA dependency) so every validation, model-key, and cap-eviction path is unit-tested
-// directly without a GPU or GGUF model file.
+// src/ling/ling_restore.hpp - Validated, model-keyed, size-capped disk restore points (".lingrp" v2), and the one
+// deepest-prefix rule the serve loop uses for its restore points (reuse and a cut read's keep point alike).
+// Pure C++20 header (zero CUDA dependency) so every validation, model-key, cap-eviction and prefix-match path is
+// unit-tested directly without a GPU or GGUF model file.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -686,6 +688,35 @@ inline size_t load_restore_dir(const std::string& dir, const RestoreExpect& ex, 
         }
     }
     return loaded;
+}
+
+// Whether two conversations' picture lists agree over their first `prefix_len` tokens: a picture starting at or
+// after the cut is not in the kept part, so it neither matches against nor breaks the match.
+inline bool pics_match_prefix(const std::vector<std::pair<int64_t, uint64_t>>& a,
+                              const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) {
+    std::vector<std::pair<int64_t, uint64_t>> fa, fb;
+    for (const auto& p : a) if ((size_t) p.first < prefix_len) fa.push_back(p);
+    for (const auto& p : b) if ((size_t) p.first < prefix_len) fb.push_back(p);
+    return fa == fb;
+}
+
+// The index of the deepest restore point that is a strict prefix of `ids` (pictures matching too), or -1: the
+// normal reuse rule and a cut read's keep point alike.  Equal-length matches resolve to the LAST (newest) entry:
+// a later push of the same prefix is the fresher state to stand at (deepest wins, newest wins the tie).
+inline int deepest_prefix_snap(const std::deque<RestoreSnapshotData>& snaps, const std::vector<int>& ids,
+                               const std::vector<std::pair<int64_t, uint64_t>>& pics) {
+    int best = -1;
+    size_t best_len = 0;
+    for (int si = 0; si < (int) snaps.size(); ++si) {
+        const auto& sp = snaps[(size_t) si];
+        if (sp.tokens.size() < best_len || sp.tokens.size() >= ids.size()) continue;
+        if (std::equal(sp.tokens.begin(), sp.tokens.end(), ids.begin()) &&
+            pics_match_prefix(sp.pics, pics, sp.tokens.size())) {
+            best_len = sp.tokens.size();
+            best = si;
+        }
+    }
+    return best;
 }
 
 }  // namespace ling::sys

@@ -13,8 +13,12 @@
 #include "ling_drafting.hpp"
 #include "ling_model.hpp"
 #include "ling_parity.hpp"
+#include "ling_restore.hpp"
+#include "ling_serve_wire.hpp"
 #include "ling_sys.hpp"
 #include "ds4_watchdog.hpp"
+
+#include "maya/platform/fatal_trace.hpp"
 
 #include "hy4_kernels.cuh"
 
@@ -598,6 +602,14 @@ struct ServeLines {
     std::deque<std::string> q;
     std::atomic<bool> stop{false};
     std::atomic<bool> wrap{false};
+    // PAUSE (the server's fair slices and priority preemptions, GLM's wire at src/program/generate.cpp:1320): the cut
+    // of an in-flight request whose state STAYS - the answer side keeps the live conversation at the token reached
+    // (the decode has fed every token it wrote), the read side stands at its deepest restore point, and the same
+    // prompt next re-reads only the rest.  The cut itself arms through `stop`, which is what the prefill stop-flag
+    // and the decode tick already watch; `pause` is the word that says the state stays instead of going back clean,
+    // and `pause_keep` is `PAUSE keep`'s set-the-prompt-aside ask (ling::wire::classify_control_line).
+    std::atomic<bool> pause{false};
+    std::atomic<bool> pause_keep{false};
     bool eof = false;
 
     void start() {
@@ -612,11 +624,18 @@ struct ServeLines {
                     std::string l = buf.substr(0, nl);
                     buf.erase(0, nl + 1);
                     if (!l.empty() && l.back() == '\r') l.pop_back();
-                    if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
+                    const ling::wire::ControlHit hit = ling::wire::classify_control_line(l);
+                    if (hit.kind == ling::wire::Control::Stop) {
                         stop.store(true);
                         continue;
                     }
-                    if (l == "WRAP") {
+                    if (hit.kind == ling::wire::Control::Pause) {
+                        pause_keep.store(hit.keep);
+                        pause.store(true);
+                        stop.store(true);   // the cut lands as a STOP; `pause` says the state is kept with it
+                        continue;
+                    }
+                    if (hit.kind == ling::wire::Control::Wrap) {
                         wrap.store(true);
                         continue;
                     }
@@ -921,19 +940,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     vg->image_token, vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels,
                     vg->min_pixels, model.vision_room(), model.vision_room_bytes() >> 20);
     }
-    std::printf("READY %d stop pause\n", model.max_ctx());
-    std::fflush(stdout);
-    std::fprintf(stderr, "saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/WRAP/QUIT)\n");
-
-    ServeLines& in = *new ServeLines;
-    in.start();
-
-    auto now_ms = []() -> double {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    };
-    auto is_eos = [&](int tok) -> bool { return c.is_stop_id(tok); };
-
-    // Restore points: in-memory rolling cache + optional disk persistence across restarts
+    // Restore points: in-memory rolling cache + optional disk persistence across restarts.
+    // Measured before READY: the READY line's words name what the cut lines below really keep.
     const size_t snap_bytes = model.kda_snapshot_bytes();
     const uint64_t avail_after = hy4::ram_available();
     const uint64_t total_ram = hy4::ram_total();
@@ -948,6 +956,27 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     }
     std::deque<ling::Model::KdaSnapshot> snaps;
     const std::string& rdir = model.opts().restore_dir;
+
+    // READY: the words serve/server.py reads (serve/server.py:1684-1704), and this engine keeps each one.
+    // `stop` ends the request in flight at its next step; `pause` (and `PAUSE keep`) ends it the same way and keeps
+    // the conversation's state with what it wrote - a cut answer stands at the token reached (the decode has fed
+    // every written token), a cut read stands at the deepest restore point prefix-matching it - so a fair slice or
+    // a priority preemption continues where it left off; `keepread` says the same for a STOPped prompt read (the
+    // DS4 word), and it is said only where restore points exist at all (memory slots or the disk folder): without
+    // them a cut read starts over, so the word would lie.  `PAUSE keep`'s set-the-prompt-aside ask is what the
+    // snapshot at every full read's end already is, so it needs no extra state here.
+    std::printf("READY %d stop pause%s\n", model.max_ctx(), (max_snaps > 0 || !rdir.empty()) ? " keepread" : "");
+    std::fflush(stdout);
+    std::fprintf(stderr, "saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)\n");
+
+    ServeLines& in = *new ServeLines;
+    in.start();   // before the disk load: a first GEN must not wait for it (the reader only sets flags meanwhile)
+
+    auto now_ms = []() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    auto is_eos = [&](int tok) -> bool { return c.is_stop_id(tok); };
+
     if (!rdir.empty()) {
         std::vector<ling::Model::KdaSnapshot> disk_snaps;
         std::vector<std::string> skipped;
@@ -959,14 +988,6 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
-
-    auto pics_match_prefix = [](const std::vector<std::pair<int64_t, uint64_t>>& a,
-                                const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) -> bool {
-        std::vector<std::pair<int64_t, uint64_t>> fa, fb;
-        for (const auto& p : a) if ((size_t) p.first < prefix_len) fa.push_back(p);
-        for (const auto& p : b) if ((size_t) p.first < prefix_len) fb.push_back(p);
-        return fa == fb;
-    };
 
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
@@ -1015,6 +1036,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         in.stop.store(false);
         in.wrap.store(false);
+        in.pause.store(false);
+        in.pause_keep.store(false);
         g_wd_busy.store(true);
         beat("parse");
 
@@ -1070,25 +1093,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         const bool can_reuse_live =
             !live_tokens.empty() && live_tokens.size() < r.ids.size() &&
             std::equal(live_tokens.begin(), live_tokens.end(), r.ids.begin()) &&
-            pics_match_prefix(live_pics, req_pic_sig, live_tokens.size());
+            ling::sys::pics_match_prefix(live_pics, req_pic_sig, live_tokens.size());
         if (can_reuse_live) {
             reused = live_tokens.size();
         } else {
-            int best_snap = -1;
-            size_t best_len = 0;
-            for (int si = 0; si < (int) snaps.size(); ++si) {
-                const auto& sp = snaps[(size_t) si];
-                if (sp.tokens.size() < r.ids.size() && sp.tokens.size() > best_len &&
-                    std::equal(sp.tokens.begin(), sp.tokens.end(), r.ids.begin()) &&
-                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size())) {
-                    best_len = sp.tokens.size();
-                    best_snap = si;
-                }
-            }
+            const int best_snap = ling::sys::deepest_prefix_snap(snaps, r.ids, req_pic_sig);
             if (best_snap >= 0) {
                 beat("restore");
                 model.restore_kda_snapshot(snaps[(size_t) best_snap]);
-                reused = best_len;
+                reused = snaps[(size_t) best_snap].tokens.size();
             } else {
                 model.reset();
                 reused = 0;
@@ -1208,9 +1221,39 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         if (cancelled || logits == nullptr) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), prompt_ms, reused);
             std::fflush(stdout);
-            live_tokens.clear();
-            live_pics.clear();
-            model.reset();
+            // keepread / PAUSE (serve/server.py keeps a cut read on an engine saying these words): the read is cut
+            // where it stands and the conversation stays at the deepest restore point prefix-matching this prompt
+            // - the snapshots pushed at this read's cut marks (shared start / last user turn / every 16K) or an
+            // earlier turn's - so the same prompt next re-reads only the rest.  A read cut before its first restore
+            // point has nothing to stand on: as before, the live conversation and the model go back clean.
+            const int keep_si = ling::sys::deepest_prefix_snap(snaps, r.ids, req_pic_sig);
+            bool kept = false;
+            if (keep_si >= 0) {
+                try {
+                    const ling::Model::KdaSnapshot& sp = snaps[(size_t) keep_si];
+                    beat("restore");
+                    model.restore_kda_snapshot(sp);
+                    live_tokens = sp.tokens;
+                    live_pics = sp.pics;
+                    kept = true;
+                } catch (const std::exception& e) {
+                    // (the same request-only rule as the prefill's catch: a snapshot that will not restore says so
+                    // and the read goes back clean - the serve loop stands, as it did before the keep existed)
+                    std::fprintf(stderr, "ling pause: the restore point at %zu tokens did not restore (%s); "
+                                         "the read goes back\n", snaps[(size_t) keep_si].tokens.size(), e.what());
+                }
+            }
+            if (!kept) {
+                live_tokens.clear();
+                live_pics.clear();
+                model.reset();
+            }
+            if (in.pause.load() && kept) {
+                std::fprintf(stderr, "ling pause: read cut; the conversation stands at its %zu-of-%zu restore point\n",
+                             live_tokens.size(), r.ids.size());
+            } else if (in.pause.load() && keep_si < 0) {
+                std::fprintf(stderr, "ling pause: read cut before its first restore point; the read goes back\n");
+            }
             g_wd_busy.store(false);
             continue;
         }
@@ -1483,6 +1526,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", produced, r.ids.size(), prompt_ms, decode_ms,
                     finish, d_acc, d_off, reused, dh, dp);
         std::fflush(stdout);
+        // PAUSE on the answer side: the request ended where the cut landed and the conversation stands with what it
+        // wrote - the model holds the state, live_tokens names it (the prompt plus every token the decode fed; the
+        // push_snap above also kept a restore point there, where restore points exist) - as a plain STOP cut did
+        if (in.pause.load() && std::strcmp(finish, "cancel") == 0)
+            std::fprintf(stderr, "ling pause: answer cut at %d written tokens; the conversation stands at %zu\n",
+                         produced, live_tokens.size());
         g_wd_busy.store(false);
     }
     return 0;
@@ -1504,6 +1553,10 @@ static void print_usage(FILE* f) {
 }
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action: the shared handler every other
+    // engine installs (include/maya/platform/fatal_trace.hpp), at main's start like src/ds4/ds4_main.cpp:4575,
+    // before the model loads; the serve loop's SIGINT/SIGTERM handler and the stall watchdog stay as they were
+    maya::platform::install_fatal_trace();
     std::string gguf, ids_file, prompt, tok_bin = "llama-tokenize";
     ling::Options opt;
     int n_predict = 0;
