@@ -1770,7 +1770,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     if mkl:
         ok(f"oneMKL: {mkl} (prompts are read through it)")
     jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
-    say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
+    say(f"  Compiling Saguaro ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
         "the kernels happens once more at the first start, about a minute)")
     build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
