@@ -42,6 +42,12 @@ Based on 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + o
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
   the setup takes compute capability 6.1 again (6.0 stays refused).
+- **MiniMax-M3.1 saves conversations everywhere the other engines do:** `SAGUARO_MM3_SLOT_DIR` was honoured only
+  with KV streaming and one conversation at a time; now the resident layout (no streaming, and every `--parallel`
+  conversation) saves and restores the same files - the rows go over the bus chunk by chunk, the background park
+  copies them on its own stream, and a conversation saved by one layout continues after a start run with the other
+  (the cache layout never changes a file's bytes). Refused with a note instead of silence for `--tp` and a DSpark
+  drafter loaded ([DIVERGENCE.md](docs/DIVERGENCE.md) item 6).
 
 ### Saguaro 1.2.7 (2026-12-02)
 
