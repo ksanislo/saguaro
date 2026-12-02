@@ -662,7 +662,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             cs_par_.freq_base = base;   // the file's own base, exactly the table this window built before MP5
         if (sc.type != strata::kernels::RopeScalingType::None)
             std::fprintf(stderr, "strata metal: the rotation table follows the config's rope scaling: %s, "
-                                 "factor %.6g (freq_scale %.6g, mscale %.6g, base %.6g) - every position of "
+                                 "factor %.6g (freq_scale %.6g, mscale %.6f, base %.6g) - every position of "
                                  "every conversation rotates there (a Mac has no per-conversation YaRN switch: "
                                  "SAGUARO_YARN_ELASTIC stays off)\n",
                          sc.type == strata::kernels::RopeScalingType::YaRN ? "yarn" : "linear", sc.factor,
