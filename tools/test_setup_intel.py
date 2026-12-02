@@ -83,8 +83,9 @@ UHD = {"index": 0, "name": "Intel(R) UHD Graphics 770", "vram_gb": 0.0, "device"
 
 
 class Backend(unittest.TestCase):
-    """saguaro.py's --backend intel: found by itself on a PC whose only usable GPU is a discrete Arc card, Inkling-2-Mini
-    only, an integrated GPU refused in words; NVIDIA and AMD PCs keep their backend."""
+    """saguaro.py's --backend intel (X1): refused in one plain line until the SYCL port of saguaro-ik2 lands -
+    the recognition side stays and keeps working (found by itself on a PC whose only usable GPU is a discrete Arc
+    card, check_intel_pc's plain words); NVIDIA and AMD PCs keep their backend."""
 
     @classmethod
     def setUpClass(cls):
@@ -118,27 +119,47 @@ class Backend(unittest.TestCase):
             m.select_build_backend("cuda")
         self.assertEqual(m.BUILD.name, "build")
 
-    def test_other_models_refused(self):
-        from types import SimpleNamespace
+    def refused(self, fn, *args):
         from unittest.mock import patch
         m = self.maya
-        a = SimpleNamespace(backend="intel", gpu=None, gpus=None, model=m.DS4)
-        with patch.object(m, "fail", side_effect=RuntimeError) as fail, patch.object(m, "step"):
+        with patch.object(m, "fail", side_effect=RuntimeError) as fail, patch.object(m, "step"), \
+                patch.object(m, "say"):
             with self.assertRaises(RuntimeError):
-                m.check_pc(a, "deepseek")
-        self.assertIn("Intel backend runs", fail.call_args.args[0])
-        self.assertIn("only for now", fail.call_args.args[0])
+                fn(*args)
+        return fail.call_args.args[0]
+
+    def test_backend_refused(self):
+        """X1: every --backend intel setup stops in one plain line, before anything is checked, built or
+        downloaded - whatever the model; check_pc says it for all of them."""
+        from types import SimpleNamespace
+        m = self.maya
+        for model, family in ((m.IK2, "ik2"), (m.DS4, "deepseek"), (m.QFN_SHOWN, "qfn")):
+            a = SimpleNamespace(backend="intel", gpu=None, gpus=None, model=model)
+            why = self.refused(lambda: m.check_pc(a, family))
+            self.assertIn("Intel Arc is not supported", why)
+            self.assertIn("SYCL port", why)
+            self.assertIn("not in this build", why)
+
+    def test_setup_refused(self):
+        """The setup itself stops there too - before the model is picked or asked (a --backend intel with any
+        other --model gets the same line, not the preview's Inkling-only one)."""
+        from types import SimpleNamespace
+        m = self.maya
+        a = SimpleNamespace(backend="intel", model=None, model_dir=None, gguf_dir=None, draft=None)
+        why = self.refused(lambda: m.set_up(a, {}))
+        self.assertIn("Intel Arc is not supported", why)
+        self.assertIn("not in this build", why)
 
     def test_integrated_refused(self):
+        """check_intel_pc stays in place for the port (X1 keeps the recognition side): a processor's own GPU is
+        still refused in words where it is called."""
         from types import SimpleNamespace
-        from unittest.mock import patch
         m = self.maya
         a = SimpleNamespace(backend="intel", gpu=None, gpus=None, model=m.IK2)
-        with patch.object(m, "fail", side_effect=RuntimeError) as fail, patch.object(m, "step"), \
-                patch.object(m, "say"), patch.object(m.S, "intel_gpus", return_value=[UHD]):
-            with self.assertRaises(RuntimeError):
-                m.check_pc(a, "ik2")
-        self.assertIn("integrated GPU: not supported", fail.call_args.args[0])
+        from unittest.mock import patch
+        with patch.object(m.S, "intel_gpus", return_value=[UHD]):
+            why = self.refused(lambda: m.check_intel_pc(a))
+        self.assertIn("integrated GPU: not supported", why)
 
     def test_two_gpus_refused(self):
         import ik2_fit as F
