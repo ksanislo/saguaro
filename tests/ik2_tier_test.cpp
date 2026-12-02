@@ -213,6 +213,16 @@ int main() {
         CHECK(lane_estimate(0.5, 8, 30.0f, 147.5f, 364.4f, 17.2f).lane);
     }
 
+    // (the keep factor: the recent experts' and the lent rows' part of the misses - mode A fetches that much less,
+    //  its time down; a lane decided by the old figures can be mode A after all by this PC's measured share)
+    {
+        CHECK(std::fabs(lane_estimate(0.9, 8, 30.0f, 147.5f, 364.4f, 17.2f, 0.5f).t_a -
+                        (0.8 * 0.5f * 364.4f + 0.5 * 8 * 17.2f)) < 0.5);
+        CHECK(lane_estimate(0.972, 8, 30.0f, 147.5f, 364.4f, 17.2f).lane);
+        CHECK(!lane_estimate(0.972, 8, 30.0f, 147.5f, 364.4f, 17.2f, 0.66f).lane);
+        CHECK(lane_estimate(0.972, 8, 30.0f, 147.5f, 364.4f, 17.2f, 1.0f).lane);
+    }
+
     std::printf("ik2_tier_test: ok\n");
     return 0;
 }

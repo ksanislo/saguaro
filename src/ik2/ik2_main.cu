@@ -2998,6 +2998,18 @@ bool g_lane = false;   // SAGUARO_IK2_LANE: the offload path's lane-parity mode 
 // (this tree fills every tier by picks: the order stays empty, the sorts below pass)
 std::vector<int> g_tier_rank;
 double g_tier_h_picks = -1;
+// The bus-fetch mode's misses as the decode mode's estimate counts them: the share of the picks outside the tier
+// that a token really fetches once the recent experts and the lent rows hold their part (1: none of them).  Measured
+// by this PC's own bus-fetch runs and kept beside the calibration (its file + ".keep", a line a calibration key);
+// before a PC has one, kKeepPrior - so a PC whose CPU lane is only a little faster by the old figures decodes in the
+// bus-fetch mode once, measures, and the next start decides by its own figure.
+// Upstream v1.1.89 (95f7398b1) has this on by default with its recent experts; here both are opt-in:
+// SAGUARO_IK2_KEEP_EST=1 asks for it, and it takes effect only where the kept slots are on (SAGUARO_IK2_RECENT=1) -
+// without them the prior and the measured figure would both be wrong for this tree.
+float g_keep_f = 1.0f;
+std::string g_keep_key;
+float g_keep_wrote = -1.0f;
+constexpr float kKeepPrior = 0.66f;   // (measured: Mini at 10 GiB, one V100)
 // Drafting on the offload path (upstream v1.1.85's mode A window): set aside here - this tree runs drafting on the
 // offload layout through its dynamic cache (B4), which reads the tier with the resident kernels as the decode does.
 bool g_off_draft = false;
@@ -6599,6 +6611,34 @@ std::string lane_calib_other_path() {
     return home ? std::string(home) + "/.maya/ik2-offload-calib.txt" : "";
 }
 bool lane_iq(int t) { return t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M; }
+// (SAGUARO_IK2_KEEP_EST: the keep factor beside the lane calibration: the file + ".keep", a line a key)
+bool keep_read(const std::string& key, float& f) {
+    std::ifstream in(lane_calib_path() + ".keep");
+    std::string k, line;
+    bool ok = false;
+    while (std::getline(in, line)) {
+        const size_t tab = line.rfind('\t');
+        if (tab == std::string::npos || line.compare(0, tab, key)) continue;
+        const float v = (float) std::atof(line.c_str() + tab + 1);
+        if (v > 0.0f && v <= 2.0f) f = v, ok = true;
+    }
+    return ok;
+}
+void keep_write(const std::string& key, float f) {
+    const std::string path = lane_calib_path() + ".keep";
+    std::vector<std::string> keepl;
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            const size_t tab = line.rfind('\t');
+            if (tab != std::string::npos && line.compare(0, tab, key)) keepl.push_back(line);
+        }
+    }
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& l : keepl) out << l << "\n";
+    out << key << "\t" << f << "\n";
+}
 // the lane's NUMA placement (ik2::lane::place): every model whose experts the lane has rows for
 // (SAGUARO_IK2_LANE_NUMA=0: none).  It runs only where the PC has two or more nodes with CPUs; NVFP4's rows are bound
 // by the RAM there once the experts sit on one node (Mini at 10 / 8 GiB on two sockets: a lane job ~1.4x faster with
@@ -13615,6 +13655,19 @@ int main(int argc, char** argv) {
             if (!g_lane) std::printf("lane parity: off - an expert format the exact lane does not have\n");
         }
         g_split_lane_auto = g_two.want && g_lane && lw == "auto";   // (the split: decided by its own timings, below)
+#if !defined(MAYA_USE_HIP) && !defined(_WIN32)
+        // (upstream has the keep estimate on wherever its recent experts switch on by themselves; here: asked for and
+        //  only where the kept slots are on - upstream also steps aside when IK2_RECENT is set by hand, but in this
+        //  tree RECENT is set by hand to switch it on, so the kept slots themselves are the condition)
+        const char* ke = getenv("SAGUARO_IK2_KEEP_EST");
+        if (ke && *ke && std::atoi(ke) && g_offs.keep && !g_two.want && !g_kv_streaming && !g_off_draft) {
+            g_keep_key = lane_calib_key(M, getenv("SAGUARO_IK2_LANE_THREADS") ? std::atoi(getenv("SAGUARO_IK2_LANE_THREADS")) : -1);
+            g_keep_f = kKeepPrior;
+            const bool had = keep_read(g_keep_key, g_keep_f);
+            std::printf("keep estimate: %.2f%s for this PC's next starts (SAGUARO_IK2_KEEP_EST=0: the estimate as it was)\n",
+                        g_keep_f, had ? " read from the last runs" : " (prior: this PC has not measured one yet)");
+        }
+#endif
         auto one_gpu_mode = [&]() {
             // a visit's expected misses from the tier's share of the profile's picks (all picks' share of the bytes
             // when there is no profile), then mode A's time (copies, then the experts; the resident kernels taken
@@ -13625,8 +13678,9 @@ int main(int argc, char** argv) {
                 all += v, hit += EC.loc[(size_t) i] >= 0 ? v : 0.0;
             }
             const double h = all > 0 ? hit / all : 0.0, nm = c.K * (1.0 - h);
+            g_tier_h_picks = h;   // (the bus-fetch run's measurement below compares its counts with this)
             const k::LaneCost& cs = g_offs.cost_h;
-            const double t_a = nm * cs.fetch[0] + 0.5 * c.K * cs.gpu[0];
+            const double t_a = (g_keep_f == 1.0f ? nm : nm * g_keep_f) * cs.fetch[0] + 0.5 * c.K * cs.gpu[0];
             double t_b = 1e30;
             for (int n = 0; n <= (int) std::ceil(nm); ++n) {
                 const double nn = std::min<double>(n, nm);
@@ -14592,6 +14646,19 @@ int main(int argc, char** argv) {
         }).detach();
         auto next_line = [&](std::string& l) {
             std::unique_lock<std::mutex> lk(in_m);
+            if (!g_keep_key.empty() && !g_lane && g_offs.keep && g_tier_h_picks >= 0 && g_tier_h_picks < 1) {
+                // (the bus-fetch mode with its kept experts: what a token really fetched of the estimate's misses,
+                //  once 256 tokens' picks are counted - kept for the next start's choice)
+                k::OffCount oc{};
+                CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
+                CU(cudaStreamSynchronize(g_s));
+                if (oc.picks >= (unsigned long long) 256 * c.K * M.V.size()) {
+                    const float f = (float) std::min(2.0, std::max(0.01, (double) oc.fetched / (double) oc.picks /
+                                                                             (1.0 - g_tier_h_picks)));
+                    if (g_keep_wrote < 0 || std::fabs(f - g_keep_wrote) > 0.05f * g_keep_wrote)
+                        keep_write(g_keep_key, f), g_keep_wrote = f;
+                }
+            }
             if (g_hot.on && g_par == 1) {   // (SAGUARO_IK2_HOT: the last line's picks counted, swaps until the next one comes)
                 if (g_hot.t_line > 0) g_hot.last_req_s = now() - g_hot.t_line, g_hot.fresh = true;
                 if (!in_eof) {   // (a line waiting already: the minimum's swaps, then that line)
