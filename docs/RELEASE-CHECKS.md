@@ -12,6 +12,7 @@ A fourth (section 4) keeps a load from holding memory that no context is using.
 | `tools/maya_nightly.py` | per machine and model, every night: answers and speed against the previous release | yes |
 | `tools/mem_vs_ctx.py <config>` | does the model hold the same memory at load whatever `--max-context` says | yes (two loads) |
 | `tools/refresh_prices.py` | before cutting the release: refill the shipped Saved-line price fallback `data/api-prices.json` from OpenRouter's public model list (the file's `match`, `api`, `peak` and ids stay as written; docs/SETTINGS.md) | no |
+| `tools/check_pre75.py` | do the CUDA sources the Pascal builds compile (saguaro-ik2, engines/qfn) keep every sm_70+ device intrinsic (`__nanosleep`, wmma, mma.sync / cp.async PTX, ...) inside a guard that excludes `__CUDA_ARCH__ < 700` - run it in CI (every push, `tests.yml`), and build QFN and ik2 for sm_61 on the P40 box before cutting a release: GitHub's runners cannot build CUDA for sm_61, and 1.2.5 shipped an unguarded `__nanosleep` in saguaro-ik2 that way | no |
 
 The first three sit on `./saguaro.sh --bench` (the speed-test standard: quiet machine, GPU lock, warm-up, 3 answers of
 256 tokens, the 2K / 8K prompts, greedy, thinking off, and after them 1 / 2 / 4 different 2K prompts sent together
