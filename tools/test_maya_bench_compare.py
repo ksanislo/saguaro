@@ -53,12 +53,14 @@ class KeptConversations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "r"
             c = MB.throwaway_conversations({"args": ["--pack", "/m/p", "--session-dir", "/m/p/var/sessions",
-                                                     "--batch", "2"],
+                                                     "--batch", "2", "--session-dir", "/m/p/var/sessions-2"],
                                             "user_args": ["--session-dir", "/other/sessions"]}, f, "qfn")
             a = c["args"]
             self.assertEqual(a[a.index("--session-dir") + 1], str(f))     # (the config's own folder, replaced)
             self.assertEqual(a[a.index("--batch") + 1], "2")              # (... the rest of it, left alone)
             self.assertEqual(c["user_args"], ["--session-dir", str(f)])   # (user_args win at the real start)
+            # and every occurrence, not only the first: the engine keeps the LAST --session-dir it parses
+            self.assertEqual([a[i + 1] for i, x in enumerate(a) if x == "--session-dir"], [str(f), str(f)])
 
     def test_original_config_untouched(self):
         cfg = {"args": ["--session-dir", "/m/s"], "env": {"SAGUARO_DS4_SLOT_DIR": "/m/slots"}}

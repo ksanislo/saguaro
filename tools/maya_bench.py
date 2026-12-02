@@ -1195,8 +1195,11 @@ def throwaway_conversations(cfg: dict, folder: Path, family: str = "") -> dict:
         a = c.get(key)
         if isinstance(a, list) and SESSION_DIR_FLAG in [str(x) for x in a]:
             a = [str(x) for x in a]
-            i = a.index(SESSION_DIR_FLAG)
-            a[i + 1:i + 2] = [str(folder)]
+            # every occurrence, not just the first: the engine re-reads the flag per occurrence and keeps the
+            # LAST one (engines/qfn/src/program/generate.cpp, o.session_dir), so a second one would win
+            for i, x in enumerate(a):
+                if x == SESSION_DIR_FLAG:
+                    a[i + 1:i + 2] = [str(folder)]
             c[key] = a
     return c
 
