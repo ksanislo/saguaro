@@ -759,14 +759,16 @@ struct Held {
     uint64_t hash;
 };
 
-// ---- saved conversations (HY4_SLOT_DIR; Model::state_ok): the conversation in the caches is written to the folder
-// when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and when the engine
-// ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier point of it its
-// ring rows still reach) further than the caches do reads it back instead of reading those tokens again - between
-// chats, across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and .meta (this model's
-// identity, the tokens), written under temporary names first; a newer save of a conversation removes its older,
-// shorter ones.  The folder's .bin files are kept under HY4_SLOT_GB (64), least recently used first out; older than
-// HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.  (maya-mm3's SlotStore.)
+// ---- saved conversations (HY4_SLOT_DIR; the conv2 file of hy4_conv.hpp): the conversation in the caches is written
+// to the folder when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and
+// when the engine ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier
+// point of it its ring rows still reach) further than the caches do reads it back instead of reading those tokens
+// again - between chats, across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and
+// .meta (this model's identity, the tokens), written under temporary names first; a newer save of a conversation
+// removes its older, shorter ones.  The folder's .bin files are kept under HY4_SLOT_GB (64), least recently used
+// first out; older than HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
+// KV streaming, KV spill and a loaded drafter save too (H5): the file holds the rows by position and the drafter's
+// mark; a start of either layout reads the other's file.  (maya-mm3's SlotStore.)
 struct SlotStore {
     struct Slot {
         std::string bin;
@@ -978,10 +980,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 break;
             }
     SlotStore slots;
-    if (const char* sd = std::getenv("HY4_SLOT_DIR"); sd != nullptr && *sd) {
-        if (m.state_ok()) slots.open(sd, m.state_id() + " pack=" + pack);
-        else SlotStore::note("conversations are not saved with KV streaming or a drafter loaded (HY4_SLOT_DIR ignored)");
-    }
+    // (H5: the file is the conversation's positions, not the start's layout - KV streaming, KV spill and the
+    //  drafter's rows ride it, so nothing left in the caches is a reason to leave a conversation unsaved)
+    if (const char* sd = std::getenv("HY4_SLOT_DIR"); sd != nullptr && *sd) slots.open(sd, m.state_id() + " pack=" + pack);
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);

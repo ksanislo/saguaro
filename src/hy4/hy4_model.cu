@@ -29,6 +29,7 @@
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/granule_arena.hpp"   // (G3: the streamed host rows' granule arena, the GLM P125g pattern)
 #include "hy4_elastic.hpp"               // (G3: the elastic K/V's byte spans and backing regions)
+#include "hy4_conv.hpp"                  // (H5: the saved conversations' file arithmetic, no GPU)
 
 #include <atomic>
 #include <limits>
@@ -12463,30 +12464,54 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
 }
 
 // ---------------------------------------------------------------- a conversation's caches to a file and back
+//
+// conv2 (src/hy4/hy4_conv.hpp, whose pure helpers do the arithmetic): the file is the conversation's
+// positions, not the writing start's layout.  An indexed layer's latent rows stand in position order
+// [0, n) whether they lived in VRAM (no streaming), in the pinned rows with the VRAM ring's newest copies
+// beside them (KV streaming), or in the spill tier's tagged slots with the older rows on the drive (KV
+// spill); the load scatters them into whatever layout the loading start runs, backing / pinning the
+// elastic ranges first exactly as a forward would (G3, G4).  The rings' rows - the sliding-window layers'
+// latent rows, the indexer's value | gate rows and the head ring the MTP block reads - are [lo, n) with
+// lo = conv::save_lo: what the rings still held at the save.  With a drafter loaded the MTP block rides
+// the file too, between the trunk and the head ring: its rows, valid [0, md) with md its mark and zeros
+// past (behind the mark the block's rows were never written), and the mark is put back with them - the
+// resumed conversation's drafts go on from the very row the save stopped at.  A file without the block
+// leaves mtp_done 0 and the block's first draft step re-derives the rows it lacks from the head ring,
+// which the file carries; a start without a drafter skips the block.  A DFly2 drafter keeps no rows of
+// its own: its picks of the last window are dropped (snap_p0 -1) and the next forward takes them again.
+// (The 1.2.5 elastic rows were the first thing this file had to grow to; KV streaming, the spill tier and
+// the drafter's cache are the rest of what the caches can hold.  A conv1 file stops matching the .meta
+// identity - state_id says conv2 - and goes as a stale entry.)
 namespace {
-constexpr char kStateMagic[8] = {'H', 'Y', '4', 'C', 'O', 'N', 'V', '1'};
 constexpr size_t kStateChunk = (size_t) 32 << 20;
 }  // namespace
-
-bool Model::state_ok() const { return m->kv_res() == 0 && !has_mtp() && !has_dfly2(); }
 
 std::string Model::state_id() const {
     const Impl& x = *m;
     char b[200];
-    std::snprintf(b, sizeof b, "hy4 conv1 layers=%d ring=%d row=%zu pool=%zu kpool=%d ixdim=%d embd=%d", x.g.n_layer,
+    std::snprintf(b, sizeof b, "hy4 conv2 layers=%d ring=%d row=%zu pool=%zu kpool=%d ixdim=%d embd=%d", x.g.n_layer,
                   x.ring, x.kv_rb(), x.pool_b(), x.g.ix_kpool, x.g.ix_dim, x.g.n_embd);
     return b;
 }
 
 bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
     Impl& x = *m;
-    if (!state_ok() || n <= 0 || n != x.end) {
+    if (n <= 0 || n != x.end) {
         err = "the caches hold no conversation of that length to save";
         return false;
     }
-    const int64_t lo = std::max<int64_t>(x.ring_lo, std::max<int64_t>(0, n - x.ring));
-    const int64_t hd[3] = {n, lo, x.g.n_layer};
-    if (std::fwrite(kStateMagic, 1, 8, f) != 8 || std::fwrite(hd, sizeof hd, 1, f) != 1) {
+    x.mtp_settle();   // (a queued MTP pass may still be writing the block's rows)
+    for (Gpu& gp : x.G) {
+        if (cudaSetDevice(gp.dev) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "GPU " + std::to_string(gp.dev);
+            return false;
+        }
+    }
+    const int64_t lo = conv::save_lo(x.ring_lo, n, x.ring);
+    const int64_t md = x.M.mtp ? conv::mtp_valid(x.mtp_done, n) : 0;
+    const int64_t hd[conv::kHeaderWords] = {n, lo, (int64_t) x.g.n_layer, x.M.mtp ? conv::kFlagMtp : 0, md};
+    if (std::fwrite(conv::kMagic, 1, 8, f) != 8 || std::fwrite(hd, sizeof hd, 1, f) != 1) {
         err = "the file";
         return false;
     }
@@ -12500,6 +12525,16 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
                 return false;
             }
             if (std::fwrite(buf.data(), 1, c, f) != c) {
+                err = "the file";
+                return false;
+            }
+        }
+        return true;
+    };
+    auto put_host = [&](const void* src, size_t bytes) -> bool {   // (the pinned rows: the host's own memory)
+        for (size_t a = 0; a < bytes; a += kStateChunk) {
+            const size_t c = std::min(kStateChunk, bytes - a);
+            if (std::fwrite((const uint8_t*) src + a, 1, c, f) != c) {
                 err = "the file";
                 return false;
             }
@@ -12528,41 +12563,92 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
         }
         return true;
     };
+    // (H5) an indexed layer's latent rows [0, n) gathered by position: without streaming they stand in VRAM;
+    // with it they stand in the pinned rows (the VRAM ring's newest ones are copies of those) and with spill
+    // the tier's tagged slots and the drive divide the positions - runs within a block of 64, which wrap
+    // neither the tier (hres is a multiple of 64, sp_plan's rounding) nor a run of consecutive file offsets.
+    // The MTP block's rows past its mark were never stored: zeros, as unread as without spill (slot_save).
+    auto put_stream = [&](const Layer& l) -> bool {
+        const int64_t valid = l.mtp ? md : n;
+        if (!l.hidx)
+            return (valid == 0 || put_host(l.hrows, (size_t) valid * rb)) &&
+                   (valid >= n || put_zeros((size_t) (n - valid) * rb));
+        std::vector<int> ht((size_t) l.hres);
+        if (cudaMemcpy(ht.data(), l.htag, sizeof(int) * (size_t) l.hres, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "a copy from the GPU";
+            return false;
+        }
+        const int64_t done = x.sp_done[(size_t) l.region];
+        std::vector<uint8_t> run((size_t) 64 * rb);
+        std::lock_guard<std::mutex> lk(x.sp_mu);
+        for (int64_t p = 0; p < valid;) {
+            const conv::RowSrc src = conv::row_src(ht[(size_t) (p % l.hres)], p, done);
+            if (src == conv::RowSrc::Gone) {
+                err = "KV spill: a row neither in RAM nor on the drive (a bug)";
+                return false;
+            }
+            int64_t k = 1;
+            while (p + k < valid && (p + k) % 64 != 0 &&
+                   conv::row_src(ht[(size_t) ((p + k) % l.hres)], p + k, done) == src)
+                ++k;
+            if (src == conv::RowSrc::Ram) {
+                if (!put_host((const uint8_t*) l.hrows + (size_t) (p % l.hres) * rb, (size_t) k * rb)) return false;
+            } else if (!x.sp_file.read(run.data(), (size_t) k * rb, x.sp_off(l.region, p)) ||
+                       std::fwrite(run.data(), 1, (size_t) k * rb, f) != (size_t) k * rb) {
+                err = "a read from the spill drive";
+                return false;
+            }
+            p += k;
+        }
+        return valid >= n || put_zeros((size_t) (n - valid) * rb);
+    };
+    // one layer's blocks: latent rows [0, n), the pooled keys of the groups below n, the value | gate ring
+    // rows [lo, n).  (G4) a layer whose pooled keys live in an elastic reservation but never wrote one (no
+    // indexer) has nothing to read: its file's zeros are written without naming those bytes
+    auto save_layer = [&](const Layer& l) -> bool {
+        if (l.swa) return put_ring(l.kv, rb, x.ring);
+        if (l.res > 0) { if (!put_stream(l)) return false; }
+        else if (l.mtp) {
+            if (!put(l.kv, (size_t) md * rb) || !put_zeros((size_t) (n - md) * rb)) return false;
+        } else if (!put(l.kv, (size_t) n * rb)) return false;
+        if (!((l.ix || l.poolv == nullptr) ? put(l.pooled, pool_n) : put_zeros(pool_n))) return false;
+        return put_ring(l.ivg, 2 * D * pb, x.ring);
+    };
     const std::vector<Layer>& Ls = x.tp > 1 ? x.TL[0] : x.L;
     for (int il = 0; il < x.g.n_layer; ++il) {
         const Layer& l = Ls[(size_t) il];
         Gpu& gp = x.G[(size_t) l.gpu];
-        if (cudaSetDevice(gp.dev) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        if (cudaSetDevice(gp.dev) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "GPU " + std::to_string(gp.dev);
             return false;
         }
-        if (l.swa) {
-            if (!put_ring(l.kv, rb, x.ring)) return false;
-        } else if (!put(l.kv, (size_t) n * rb) ||
-                   !((l.ix || l.poolv == nullptr) ? put(l.pooled, pool_n) : put_zeros(pool_n)) ||
-                   // (G4) a layer whose pooled keys live in an elastic reservation but never wrote one (no
-                   // indexer) has nothing to read: its file's zeros are written without naming those bytes
-                   !put_ring(l.ivg, 2 * D * pb, x.ring)) {
-            return false;
-        }
+        if (!save_layer(l)) return false;
+    }
+    if (x.M.mtp) {   // (the drafter's own rows, between the trunk's layers and the head ring)
+        cudaSetDevice(x.G[(size_t) x.M.gpu].dev);
+        if (!save_layer(x.M)) return false;
     }
     cudaSetDevice(x.G[(size_t) x.head_gpu].dev);
-    return true;
+    return !x.hring || put_ring(x.hring, (size_t) x.g.n_embd * 4, x.ring);   // (the trunk's states the MTP block reads)
 }
 
 bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file, const int* ids) {
     Impl& x = *m;
     char mg[8];
-    int64_t hd[3] = {0, 0, 0};
-    if (!state_ok() || std::fread(mg, 1, 8, f) != 8 || std::memcmp(mg, kStateMagic, 8) != 0 ||
-        std::fread(hd, sizeof hd, 1, f) != 1 || hd[2] != x.g.n_layer || hd[0] != n_file || n <= 0 || n > hd[0] ||
-        n > x.o.max_ctx || hd[1] < 0 || hd[1] > hd[0]) {
+    int64_t hd[conv::kHeaderWords] = {0, 0, 0, 0, 0};
+    if (std::fread(mg, 1, 8, f) != 8 || std::memcmp(mg, conv::kMagic, 8) != 0 || std::fread(hd, sizeof hd, 1, f) != 1) {
         err = "not a conversation of this model and length";
         return false;
     }
-    const int64_t N = hd[0], lo = hd[1], back = (int64_t) std::max(x.g.n_swa, x.g.ix_kpool) - 1;
-    if (N - lo > x.ring || std::max<int64_t>(0, n - back) < lo) {
+    const int64_t N = hd[0], lo = hd[1], flags = hd[3], md = hd[4];
+    const int64_t back = (int64_t) std::max(x.g.n_swa, x.g.ix_kpool) - 1;
+    if (!conv::load_ok(n, n_file, lo, hd[2], md, flags, x.g.n_layer, x.o.max_ctx, x.ring)) {
+        err = "not a conversation of this model and length";
+        return false;
+    }
+    if (!conv::resume_ok(n, lo, back)) {
         err = "its sliding-window rows do not reach back to that position";
         return false;
     }
@@ -12579,15 +12665,24 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
             err = "GPU " + std::to_string(gp.dev);
             return false;
         }
+    const size_t rb = x.kv_rb(), D = (size_t) x.g.ix_dim, pb = x.pool_b();
+    const int64_t KP = x.g.ix_kpool;
+    const bool f_mtp = (flags & conv::kFlagMtp) != 0;
     // (G3) the elastic whole-context rows back the range the file lands in before any copy names it; (G4) the
     // indexer's pooled keys the same way, on their group scale - a layer with no indexer reads nothing into its
-    // pools (their file section is skipped below), so its reservation needs nothing backed
+    // pools (their file section is skipped below), so its reservation needs nothing backed; and (H5) the
+    // streamed layers' pinned rows pin [0, n) before the scattered rows land in them.  The MTP block's rows
+    // and pools grow too - when the file carries the block and this start runs the block.
+    auto grow = [&](Layer& l) -> bool {
+        if (l.swa) return true;
+        if (!x.kv_grow_rows(l, n, err)) return false;
+        if (l.ix && !x.kv_grow_pool(l, n, err)) return false;
+        return l.res <= 0 || x.kv_host_grow(l, n, err);
+    };
     for (int j = 0; j < copies; ++j)
-        for (int il = 0; il < x.g.n_layer; ++il) {
-            Layer& l = x.tp > 1 ? x.TL[(size_t) j][(size_t) il] : x.L[(size_t) il];
-            if (!l.swa && !x.kv_grow_rows(l, n, err)) return false;
-            if (!l.swa && l.ix && !x.kv_grow_pool(l, n, err)) return false;
-        }
+        for (int il = 0; il < x.g.n_layer; ++il)
+            if (!grow(x.tp > 1 ? x.TL[(size_t) j][(size_t) il] : x.L[(size_t) il])) return false;
+    if (f_mtp && x.M.mtp && !grow(x.M)) return false;
     // `bytes` of the file into every copy's rows at off (dst(j): copy j's base), then `skip` bytes passed over
     auto get = [&](const std::function<uint8_t*(int)>& dst, size_t off, size_t bytes, int il) -> bool {
         for (size_t a = 0; a < bytes; a += kStateChunk) {
@@ -12627,8 +12722,117 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
         }
         return skip((size_t) (N - std::max(n, lo)) * rb);
     };
-    const size_t rb = x.kv_rb(), D = (size_t) x.g.ix_dim, pb = x.pool_b();
-    const int64_t KP = x.g.ix_kpool;
+    // one destination, one copy (the MTP block stands on the head's GPU alone, whatever --tp did)
+    auto get1 = [&](uint8_t* dst, int gpu, size_t off, size_t bytes) -> bool {
+        for (size_t a = 0; a < bytes; a += kStateChunk) {
+            const size_t c = std::min(kStateChunk, bytes - a);
+            if (std::fread(buf.data(), 1, c, f) != c) {
+                err = "the file is cut short";
+                return false;
+            }
+            if (cudaSetDevice(x.G[(size_t) gpu].dev) != cudaSuccess ||
+                cudaMemcpy(dst + off + a, buf.data(), c, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "a copy to the GPU";
+                return false;
+            }
+        }
+        return true;
+    };
+    auto get_ring1 = [&](uint8_t* dst, int gpu, size_t rb, int64_t rows) -> bool {
+        for (int64_t p = lo; p < n;) {
+            const int64_t r0 = p % rows, run = std::min<int64_t>(n - p, rows - r0);
+            if (!get1(dst, gpu, (size_t) r0 * rb, (size_t) run * rb)) return false;
+            p += run;
+        }
+        return skip((size_t) (N - std::max(n, lo)) * rb);
+    };
+    // (H5) an indexed layer's latent rows [0, n) scattered back into a streamed start: every copy's VRAM ring
+    // takes the newest rows with their tags, the layer's shared pinned rows take every position (without
+    // spill) or the ones host_tier_start leaves to the tier (with it, its slots and tags set and the older
+    // rows written onto the drive - the region's mark stands at t0 once the whole write is through, the way
+    // spill_flush trusts it).  hi moves past n and the read slots empty with the host-index map, so a read of
+    // a position the ring no longer holds goes to the host rows and from there to the drive (stream_rows'
+    // shape in the slot loader above, at the file's own pace).  The members share the layer's pinned rows:
+    // they are written once, whatever copies the ring needs.
+    auto get_stream = [&](Layer& l0, const std::vector<Layer*>& cp) -> bool {
+        const bool sp = l0.hidx != nullptr;
+        const int64_t H = sp ? (int64_t) l0.hres : 0, t0 = sp ? conv::host_tier_start(n, H) : n;
+        const int64_t v0 = conv::vram_ring_start(n, l0.res);
+        std::vector<int> ht, hx, tg;
+        if (sp) {
+            ht.assign((size_t) H, -1);
+            hx.assign((size_t) x.o.max_ctx, -1);
+            for (int64_t p = t0; p < n; ++p) { ht[(size_t) (p % H)] = (int) p; hx[(size_t) p] = (int) (p % H); }
+        }
+        tg.assign((size_t) l0.res, -1);
+        for (int64_t p = v0; p < n; ++p) tg[(size_t) (p % l0.res)] = (int) p;
+        const int64_t krows = std::max<int64_t>(64, std::min<int64_t>(4096, (int64_t) (kStateChunk / rb)));
+        std::lock_guard<std::mutex> lk(x.sp_mu);
+        if (sp) x.sp_done[(size_t) l0.region] = 0;   // (nothing of the region's file trusted while it is written)
+        for (int64_t a = 0; a < n; a += krows) {
+            const int64_t T = std::min(krows, n - a);
+            if (std::fread(buf.data(), 1, (size_t) T * rb, f) != (size_t) T * rb) {
+                err = "the file is cut short";
+                return false;
+            }
+            uint8_t* base = (uint8_t*) l0.hrows;
+            if (!sp) {
+                std::memcpy(base + (size_t) a * rb, buf.data(), (size_t) T * rb);
+            } else {
+                for (int64_t d = 0; d < T;) {
+                    const int64_t p = a + d;
+                    if (p < t0) {   // (the drive: consecutive inside a block of 64 positions - sp_off's own shape)
+                        const int64_t k = std::min(T - d, 64 - p % 64);
+                        if (!x.sp_file.write(buf.data() + (size_t) d * rb, (size_t) k * rb, x.sp_off(l0.region, p))) {
+                            err = "KV spill: a write to the drive failed (the drive full?)";
+                            return false;
+                        }
+                        d += k;
+                    } else {   // (the newest tier's slots p % H)
+                        const int64_t s = p % H, k = std::min(T - d, H - s);
+                        std::memcpy(base + (size_t) s * rb, buf.data() + (size_t) d * rb, (size_t) k * rb);
+                        d += k;
+                    }
+                }
+            }
+            const int64_t c0 = std::max(a, v0);
+            for (Layer* lj : cp) {   // (the chunk's rows into every copy's ring: runs split at its wrap)
+                if (cudaSetDevice(x.G[(size_t) lj->gpu].dev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "a GPU";
+                    return false;
+                }
+                for (int64_t p = c0; p < a + T;) {
+                    const int64_t s = p % l0.res, k = std::min(a + T - p, (int64_t) l0.res - s);
+                    if (cudaMemcpy((uint8_t*) lj->kv + (size_t) s * rb, buf.data() + (size_t) (p - a) * rb,
+                                   (size_t) k * rb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        err = "a copy to the GPU";
+                        return false;
+                    }
+                    p += k;
+                }
+            }
+        }
+        if (sp) x.sp_done[(size_t) l0.region] = t0;   // (the rows below it stand on the drive now)
+        if (!skip((size_t) (N - n) * rb)) return false;
+        for (Layer* lj : cp) {   // (the copies' marks: tagged rings to n, host-index, empty read slots, hi past n)
+            if (cudaSetDevice(x.G[(size_t) lj->gpu].dev) != cudaSuccess ||
+                cudaMemcpy(lj->tag, tg.data(), sizeof(int) * (size_t) l0.res, cudaMemcpyHostToDevice) != cudaSuccess ||
+                (sp && (cudaMemcpy(lj->htag, ht.data(), sizeof(int) * (size_t) H, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(lj->hidx, hx.data(), sizeof(int) * (size_t) x.o.max_ctx,
+                                   cudaMemcpyHostToDevice) != cudaSuccess))) {
+                (void) cudaGetLastError();
+                err = "a copy to the GPU";
+                return false;
+            }
+            std::fill(lj->fpos.begin(), lj->fpos.end(), -1);
+            lj->fcur = 0;
+            lj->hi = n;
+        }
+        return true;
+    };
     for (int il = 0; il < x.g.n_layer; ++il) {
         auto lay = [&](int j) -> const Layer& { return x.tp > 1 ? x.TL[(size_t) j][(size_t) il] : x.L[(size_t) il]; };
         auto kv = [&](int j) { return (uint8_t*) lay(j).kv; };
@@ -12636,17 +12840,56 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
         auto ivg = [&](int j) { return (uint8_t*) lay(j).ivg; };
         if (lay(0).swa) {
             if (!get_ring(kv, rb, x.ring, il)) return false;
-        } else if (!get(kv, 0, (size_t) n * rb, il) || !skip((size_t) (N - n) * rb) ||
-                   !((lay(0).ix || lay(0).poolv == nullptr) ? get(pooled, 0, (size_t) (n / KP) * D * pb, il)
-                                                             : skip((size_t) (n / KP) * D * pb)) ||
-                   // (G4) an indexer-less layer's elastic pools hold zeros in an eager alloc; the reservation is
-                   // never named: the file's zeros are passed over, the conversation reads the same bits
-                   !skip((size_t) (N / KP - n / KP) * D * pb) ||
-                   !get_ring(ivg, 2 * D * pb, x.ring, il)) {
-            return false;
+        } else {
+            if (lay(0).res > 0) {
+                std::vector<Layer*> cp;
+                for (int j = 0; j < copies; ++j) cp.push_back(x.tp > 1 ? &x.TL[(size_t) j][(size_t) il] : &x.L[(size_t) il]);
+                if (!get_stream(x.tp > 1 ? x.TL[(size_t) 0][(size_t) il] : x.L[(size_t) il], cp)) return false;
+            } else if (!get(kv, 0, (size_t) n * rb, il) || !skip((size_t) (N - n) * rb)) {
+                return false;
+            }
+            if (!((lay(0).ix || lay(0).poolv == nullptr) ? get(pooled, 0, (size_t) (n / KP) * D * pb, il)
+                                                         : skip((size_t) (n / KP) * D * pb)) ||
+                // (G4) an indexer-less layer's elastic pools hold zeros in an eager alloc; the reservation is
+                // never named: the file's zeros are passed over, the conversation reads the same bits
+                !skip((size_t) (N / KP - n / KP) * D * pb) ||
+                !get_ring(ivg, 2 * D * pb, x.ring, il)) {
+                return false;
+            }
         }
     }
+    // (the drafter's block, between the trunk's layers and the head ring - a layer of one copy)
+    if (f_mtp) {
+        if (!x.M.mtp) {   // (a drafter was saved that this start does not run: its rows passed over)
+            const size_t b = x.M.swa ? (size_t) (N - lo) * rb
+                                     : (size_t) N * rb + (size_t) (N / KP) * D * pb + (size_t) (N - lo) * 2 * D * pb;
+            if (!skip(b)) return false;
+        } else if (x.M.swa) {
+            if (!get_ring1((uint8_t*) x.M.kv, x.M.gpu, rb, x.ring)) return false;
+        } else {
+            if (x.M.res > 0) {
+                const std::vector<Layer*> one{&x.M};
+                if (!get_stream(x.M, one)) return false;
+            } else if (!get1((uint8_t*) x.M.kv, x.M.gpu, 0, (size_t) n * rb) || !skip((size_t) (N - n) * rb)) {
+                return false;
+            }
+            if (!((x.M.ix || x.M.poolv == nullptr) ? get1((uint8_t*) x.M.pooled, x.M.gpu, 0, (size_t) (n / KP) * D * pb)
+                                                   : skip((size_t) (n / KP) * D * pb)) ||
+                !skip((size_t) (N / KP - n / KP) * D * pb) ||
+                !get_ring1((uint8_t*) x.M.ivg, x.M.gpu, 2 * D * pb, x.ring)) {
+                return false;
+            }
+        }
+    }
+    x.mtp_done = f_mtp ? md : 0;   // (the drafter's state comes back with its rows; a file without them leaves
+                                    //  0 and the block's first draft step re-derives the rows it lacks from the
+                                    //  head ring the file carries too)
+    x.mtp_apos = -1;               // (no MTP anchor across a restore)
+    x.mtp_atok = -1;
     cudaSetDevice(x.G[(size_t) x.head_gpu].dev);
+    if (x.hring && !get_ring1((uint8_t*) x.hring, x.head_gpu, (size_t) x.g.n_embd * 4, x.ring)) return false;
+    x.df.snap_p0 = -1;   // (the DFly2 drafter keeps no rows of its own: the next forward re-takes its picks)
+    x.df.snap_T = 0;
     x.end = n;
     x.ring_lo = lo;
     x.tokens.assign(ids, ids + n);
