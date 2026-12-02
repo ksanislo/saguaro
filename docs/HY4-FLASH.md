@@ -170,7 +170,13 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   management - the rows and pools stay one whole-context allocation, the plan charges the context (so the experts
   do move with the ceiling there), and the engine says which of the two it is exactly once at the load:
   `NOTE elastic KV rows off: this ROCm has no hipMemCreate / hipMemMap - ...` or
-  `NOTE elastic KV rows off: HIP0: no virtual memory management - ...`.
+  `NOTE elastic KV rows off: HIP0: no virtual memory management - ...`. **G15:** the 12-01 sweep's RX 9070 XT
+  refused a grow under 1 MiB ("cannot back 0 MiB more of layer 0's cache at position 6144") - the card reports a
+  4 KiB minimum granularity and RDNA 4's driver wants the 2 MiB steps every proven AMD user asks in (QFN's chunks,
+  ik2's units), so a grow's allocations now round to 2 MiB at least (a whole number of the reported minimum) and a
+  refused grow quotes the driver's answer and the card's free memory instead of guessing "the VRAM is full". The
+  rows stay off by default on AMD (`HY4_KV_VRAM_ELASTIC=1` opts in) until the card check of the 2K + 8K reads
+  passes with the fix; then the default goes back to on.
 - **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
   the members' wire in 16 bits, and past 65536 pools it does not fit): the same picks and the same answers, a
   little more work per prompt chunk.
