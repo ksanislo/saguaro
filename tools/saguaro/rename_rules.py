@@ -268,6 +268,11 @@ EXC_TEXT = [
     # MAYA_DS4_IQ_ONLY build-macro comments in ds4_iq.cu, ds4_pdl.cuh, hy4/ds4/ds4_iq.cu and glm_batch.cu -
     # comments naming defines that are and stay MAYA_.  Kept, reported by --check
     ("tools/test_ds4_w4a8_switch.py", re.compile(BRAND_OLD.upper() + r"_[A-Z0-9_]+")),
+    # L5: the Pascal guard check names the build macros a guard may test (MAYA_DS4_IQ_ONLY, MAYA_LING_SWIGLU ...)
+    # as string literals - the same trap as above (the names read as settings and the rename pass rewrote the
+    # macro comments in ds4_iq.cu, ds4_pdl.cuh, ling's sources).  Kept, reported by --check
+    ("tools/check_pre75.py", re.compile(BRAND_OLD.upper() + r"_[A-Z0-9_]+")),
+    ("tools/test_check_pre75.py", re.compile(BRAND_OLD.upper() + r"_[A-Z0-9_]+")),
 ]
 
 
