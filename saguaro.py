@@ -1627,6 +1627,15 @@ def check_hip_pc(a, installed=False, text_only=True, family: str = "glm", gguf: 
 
 INTEL_MODELS_ONLY = (f"Saguaro's Intel backend runs {IK2_SHOWN} only for now (a discrete Arc card, one GPU, text only): "
                      f"set it up with --model {IK2_MODEL_NAME}")
+# X1: the v1.1.90 preview came in with its setup side only - the SYCL port of this tree's saguaro-ik2 did not (see the
+# CHANGELOG's Not taken). Until that port lands, --backend intel stops in one plain line before anything is checked,
+# built or downloaded, the way family_unavailable() / NO_ENGINE stop the other backend+model pairs; the recognition
+# side (check_intel_pc, first_run_backend, the Intel build and the preview's own refusals) stays in place, and the
+# port takes the two fails below out to flip it on.
+INTEL_NO_ENGINE = ("Intel Arc is not supported by this version's engines yet (the SYCL port of Inkling 2 Mini's "
+                   "engine is not in this build)")
+INTEL_STOPPED = ("Setup stopped: the Intel engine is not in this build - nothing was checked, built or downloaded. "
+                 "Saguaro's engines run on NVIDIA GPUs, AMD GPUs and Apple silicon Macs.")
 INTEL_ONEAPI_LINE = "2026.2"   # (the oneAPI line Saguaro's Intel engine is tested with: compiler 2026.2.1, oneMKL 2026.2.0)
 INTEL_ONEAPI_PAGE = "https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html"
 INTEL_ONEMKL_APT = f"intel-oneapi-mkl-sycl-devel-{INTEL_ONEAPI_LINE}"
@@ -2061,7 +2070,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             fail(why, "the setup can set up another model on this PC; on an NVIDIA GPU the Ling setup runs (the AMD "
                       "check owed is tools/hip_syntax_check.py for src/ling)",
                  end=NOT_HERE)
-    if a.backend == "intel":   # (upstream v1.1.90's preview intake: Inkling 2 Mini only, one discrete Arc card)
+    if a.backend == "intel":   # (X1: the Arc engine is not in this build - one plain line, said before anything
+                               #  is checked, built or downloaded; take this fail out when the SYCL port lands,
+                               #  and the v1.1.90 preview below runs again: Inkling 2 Mini only, one Arc card)
+        fail(INTEL_NO_ENGINE, "an NVIDIA GPU (--backend cuda), an AMD GPU (--backend hip) or a Mac "
+             "(--backend metal) runs Saguaro's engines on this PC", end=INTEL_STOPPED)
         if family != "ik2" or ik2_small(a):
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         return check_intel_pc(a)
@@ -6409,6 +6422,10 @@ def set_up(a, prev: dict) -> Path | None:
     config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
     Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
     intel = getattr(a, "backend", None) == "intel"
+    if intel:   # (X1: the Arc engine is not in this build - the setup stops here, before a model is picked or
+                #  asked, with the one line check_pc says too; the preview below is for the port that flips it on)
+        fail(INTEL_NO_ENGINE, "an NVIDIA GPU (--backend cuda), an AMD GPU (--backend hip) or a Mac "
+             "(--backend metal) runs Saguaro's engines on this PC", end=INTEL_STOPPED)
     if intel and not a.model and not (a.model_dir or a.gguf_dir or a.draft):
         a.model = IK2                                  # (the Intel backend's one model for now: no question)
     family = choose_family(a, prev)
@@ -11251,9 +11268,10 @@ def main() -> int:
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
-                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: "
-                         "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
-                         "card, Inkling 2 Mini only)")
+                     help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: "
+                          "Apple Silicon Macs, text only; the default on a Mac; Intel: a discrete Arc card, "
+                          "Inkling 2 Mini only - its SYCL engine is not in this build yet, so the setup stops "
+                          "with that reason)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--no-start", action="store_true", help="set up, but do not start the dashboard")
