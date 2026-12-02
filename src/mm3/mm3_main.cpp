@@ -269,7 +269,7 @@ struct Lines {
                             stop.store(true);
                         } else {
                             std::lock_guard<std::mutex> lk(mu);   // (--parallel: one request's)
-                            if (stops.size() >= 256) stops.erase(stops.begin());   // (stale ones: requests already ended)
+                            if (stops.size() >= 256) stops.erase(stops.begin());   // (stale: requests already ended)
                             const int rid = (int) hit.rid;   // (the reader's old rule for a text tail: 0)
                             if (rid >= 0) stops.push_back(rid);
                         }
@@ -857,8 +857,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     //  no name list.)
     std::printf("READY %d stop pause keepread\n", m.max_ctx());
     std::fflush(stdout);
-    std::fprintf(stderr,
-                 "saguaro mm3 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, PAUSE, QUIT\n");
+    std::fprintf(stderr, "saguaro mm3 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; "
+                         "STOP, PAUSE, QUIT\n");
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1282,7 +1282,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         // the tokens it wrote (the state holds them; the next prompt shares up to there), as hy4_main.cpp:1315's
         // note says it - `fail` set above means the cut was a GPU error's, not a pause's
         if (std::strcmp(finish, "cancel") == 0 && in.pause_req.load() && fail.empty())
-            std::fprintf(stderr, "saguaro mm3 serve: paused at %lld answer tokens: the state is kept there\n", produced);
+            std::fprintf(stderr, "saguaro mm3 serve: paused at %lld answer tokens: the state is kept there\n",
+                         produced);
         stat_line();
         const double t2 = now() * 1e3;
         const auto& se = m.stats();
@@ -1312,12 +1313,12 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
 // after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid> ...); STOP <rid> ends one request, STOP
 // alone all of them; PAUSE / PAUSE keep / PAUSE <rid> [keep] cut the same requests through the same stop flags and
 // say the conversation is kept with what it read or wrote (serve/server.py's fair slices, its first-slice `keep`
-// form and its rid tag included).  A request takes one of the n sequences (a KV cache each): the idle one whose tokens its prompt
-// extends the most (only the rest is read), else the least recently used.  A prompt is read in chunks with a decode
-// step of the running requests between two (not a prompt with pictures: the chunks' rows are its pictures'); the
-// running requests decode together, a token each a step (Model::forward_rows; a request alone: the token path) -
-// greedy, each request's tokens are its tokens alone (the CPU lane's experts aside: their last bits differ from the
-// GPU's, and which experts the CPU lane takes depends on what runs beside).  No DSpark drafting.
+// form and its rid tag included).  A request takes one of the n sequences (a KV cache each): the idle one whose
+// tokens its prompt extends the most (only the rest is read), else the least recently used.  A prompt is read in
+// chunks with a decode step of the running requests between two (not a prompt with pictures: the chunks' rows are
+// its pictures'); the running requests decode together, a token each a step (Model::forward_rows; a request alone:
+// the token path) - greedy, each request's tokens are its tokens alone (the CPU lane's experts aside: their last
+// bits differ from the GPU's, and which experts the CPU lane takes depends on what runs beside).  No DSpark drafting.
 int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std::string& kv_fmt,
                 const std::string& profile_out, const std::string& pack = "") {
     const int N = m.seqs();
@@ -1418,8 +1419,8 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         // continues them takes the sequence whose tokens it extends the most, as a finished turn's do (a STOP's
         // cancel clears nothing either)
         if (g.cut_paused)
-            std::fprintf(stderr, "saguaro mm3 serve: request %d paused at %lld answer tokens: the state is kept there\n",
-                         g.rid, g.produced);
+            std::fprintf(stderr, "saguaro mm3 serve: request %d paused at %lld answer tokens: the state is kept "
+                                 "there\n", g.rid, g.produced);
         std::fprintf(stderr,
                      "saguaro mm3 serve: request %d (sequence %d): prompt %zu tokens = %zu reused + %zu read in %.0f ms, "
                      "%lld generated in %.0f ms (%.2f tok/s, %zu running) - %s\n",
@@ -1840,7 +1841,8 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
             admit(l);
         } else {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE and QUIT)\n", l.substr(0, l.find(' ')).c_str());
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE and QUIT)\n",
+                        l.substr(0, l.find(' ')).c_str());
             std::fflush(stdout);
         }
     };
