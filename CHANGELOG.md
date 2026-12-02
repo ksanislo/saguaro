@@ -56,8 +56,18 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   extrapolation (the compressed layers run the pack's YaRN, the MLA layers plain RoPE - [ERNIE55.md §4](docs/ERNIE55.md)).
   Measured on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode 17.3-20.4 tokens/s,
   prompts ~280-350; with an AMD card beside the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`:
-  an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
-  ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
+   an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
+   ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
+- **Ling-3.2-air elastic K/V + drafter: the drafter's context cache now stands inside the reservation** (the 12-02
+  T4 smoke's load failure, the 1.2.6 blocker): the elastic K/V reserves the context's whole address space once at
+  the load and backs it granule by granule as the conversation grows, but the MTP drafter's own lat/k_pe regions
+  were registered at the trunk span's end - at/after the reserved bytes - so the driver refused the first granule
+  (`ling elastic: CUDA3 could not map a context-cache granule at +301989888`) and Ling would not start with
+  `--drafting auto` on the elastic caches (`SAGUARO_LING_ELASTIC_KV`, on by default where the driver has VMM).
+  The card that hosts the drafter now reserves through the drafter's pair as well - the same granule-rounded
+  arithmetic on both sides (`src/ling/ling_elastic.hpp`), pinned by a CPU test; the extra span is address space,
+  physical backing still follows the conversation, so nothing costs more until its rows are written. The 4x Tesla
+  T4 smoke (Ling-3.2-air Maya-S IQ2_XXS, 131072 ctx) reruns on the manager's cards.
 
 ### Saguaro 1.2.5 (2026-12-01)
 
