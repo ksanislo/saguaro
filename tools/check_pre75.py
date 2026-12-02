@@ -314,19 +314,19 @@ def offenders(rel: str, text: str, world: dict) -> list:
 
 
 def check(root: Path) -> list:
-    """[(file, line, what)] an sm_61 CUDA compile of the Pascal-tier engines would not get through."""
+    """[(file, line, name, what)] an sm_61 CUDA compile of the Pascal-tier engines would not get through."""
     bad = []
     for rel, world in sorted(cuda_files(root).items()):
         for no, name, what in offenders(rel, (root / rel).read_text(encoding="utf-8", errors="replace"), world):
             if (rel, name) not in EXCEPTIONS:
-                bad.append((rel, no, what))
+                bad.append((rel, no, name, what))
     return bad
 
 
 def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
     bad = check(root)
-    for rel, no, what in bad:
+    for rel, no, _name, what in bad:
         print(f"{rel}:{no}: {what} in what an sm_61 (Pascal) CUDA pass compiles - guard it with "
               f"#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700, as src/ik2/ik2_off.cu does")
     if not bad:
