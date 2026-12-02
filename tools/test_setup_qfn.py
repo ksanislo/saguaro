@@ -2191,18 +2191,18 @@ class LongContextC18(SetupFlow):
 
 
 class MacContextG13(unittest.TestCase):
-    """G13 (A1 parity item 7): the Mac menu reaches 1M only when the Mac config writer writes the YaRN args the
-    CUDA / HIP writer passes past the trained 262144 AND the engine can act on them. The QFN Metal window cannot
-    act on them today: it rotates with its own plain cos/sin table (engines/qfn/metal/src/engine/window.cpp:563-570,
-    bound to every rope kernel at window.cpp:851/1902/2419 and prompt_chain.inc:236; the kernels read the host
-    table, engines/qfn/metal/kernels/qsa.metal:20), the shared host code's table hand-over is a no-op there
-    (engines/qfn/metal/src/engine/setup_host.cpp:151) and the elastic SAGUARO_YARN_ELASTIC re-rotation entry
-    points are missing() stubs that stop the engine with exit 86 (engines/qfn/metal/src/engine/stubs_saguaro.cpp:66-78
-    and its :8 "the Mac config must not set it"; engines/qfn/metal/src/engine/missing.cpp). The K/V IS lazily
-    backed (window.cpp:579-588, alloc_lazy per max_cells), so the ceiling is the rotation alone - and these two
-    tests are the gate: QFN_METAL_CONTEXTS (saguaro.py) grows past 262144 exactly when the writer starts
-    passing --rope-scaling yarn / --rope-scale / --yarn-orig-ctx above it (REPORT-g13-metal-qfn-1m.md sizes the
-    engine work). No Mac, no build, no downloads: the flow's steps 3-6 are stepped around like SetupFlow's."""
+    """G13 (A1 parity item 7): the Mac menu was to reach 1M only when the Mac config writer wrote the YaRN args the
+    CUDA / HIP writer passes past the trained 262144 AND the engine could act on them. MP5 opened that gate: the
+    Metal window now fills cs_ from the resolved rope_scaling() through rope_table_rows.hpp (window.cpp, the same
+    angles and mscale as CUDA's build_rope_table_range; the kernels read the host table,
+    engines/qfn/metal/kernels/qsa.metal:20), and the Mac writer passes --rope-scaling yarn / --rope-scale /
+    --yarn-orig-ctx past 262144. What stays NVIDIA / AMD is the ELASTIC switch: the re-rotation entry points are
+    missing() stubs that stop the engine with exit 86 (engines/qfn/metal/src/engine/stubs_saguaro.cpp:66-78 and its
+    :8 "the Mac config must not set it"; engines/qfn/metal/src/engine/missing.cpp), so the writer never sets
+    SAGUARO_YARN_ELASTIC and the config rotates one level per process. The K/V IS lazily backed (window.cpp:579-588,
+    alloc_lazy per max_cells), so the ceiling is the rotation alone - and these two tests stay the gate, in the
+    opened state: QFN_METAL_CONTEXTS (saguaro.py) reaches QF.CONTEXT_MAX, and a past-262144 config carries the
+    triple. No Mac, no build, no downloads: the flow's steps 3-6 are stepped around like SetupFlow's."""
 
     def setup(self, t: Path, **kw):
         mem = kw.pop("_mem", (32.0, 28.0))                  # (the M4 Mac mini 32 GB the mp1 audit measured)
@@ -2236,7 +2236,7 @@ class MacContextG13(unittest.TestCase):
                                                                             "vram_gb": mem[0]}]})
         return json.loads(p.read_text())
 
-    def test_the_menu_stops_at_the_trained_context_while_the_window_rotates_plain(self):
+    def test_the_menu_grew_once_the_window_read_the_yarn_config(self):
         seen = []
 
         def pick(q, intro, opts, idx, yes, *x):
@@ -2247,7 +2247,8 @@ class MacContextG13(unittest.TestCase):
                 cfg = self.setup(Path(t))
         self.assertEqual([o[0] for o in seen],
                          [f"{maya.context_label(c)} tokens" for c in maya.QFN_METAL_CONTEXTS])   # (the menu IS the
-        self.assertEqual(max(maya.QFN_METAL_CONTEXTS), maya.QF.YARN_ORIG_CTX)   #  list: 16K ... 256K, no YaRN sizes)
+        self.assertEqual(max(maya.QFN_METAL_CONTEXTS), maya.QF.CONTEXT_MAX)   #  list, MP5's gate open: 16K ... 1M)
+        self.assertIn(maya.QF.YARN_ORIG_CTX, maya.QFN_METAL_CONTEXTS)         # (the trained context still stands)
         self.assertEqual(seen[maya.QFN_METAL_CONTEXTS.index(32768)][1], "recommended")  # (a 32 GB Mac: where it
         self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "32768")   #  is today, and stays)
 
@@ -2262,8 +2263,8 @@ class MacContextG13(unittest.TestCase):
                              ["--rope-scaling", "yarn", "--rope-scale", maya.QF.yarn_scale_text(ctx),   #  max,
                               "--yarn-orig-ctx", str(maya.QF.YARN_ORIG_CTX)])              #  as the CUDA writer)
         else:
-            self.assertNotIn("--rope-scaling", a)    # (today: within the trained context - plain rotation, all
-        self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])   #  the Metal window reads; the re-rotation exits 86)
+            self.assertNotIn("--rope-scaling", a)    # (at or below the trained context: the plain table, what all
+        self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])   #  pre-MP5 Mac configs read; the re-rotation exits 86)
 
 
 class AnswersAtOnceC18(SetupFlow):
