@@ -147,6 +147,9 @@ public:
     cudaStream_t output_stream() const { return o_.tp ? gpus_[0].s : gpus_.back().s; }
     bool has_mtp() const { return mtp_loaded_; }
     bool kv_q8() const { return o_.kv_q8; }
+    bool elastic_kv() const { return elastic_kv_; }   // growable ctx-wide K/V reservations (ling_vmm.hpp)
+    bool yarn_elastic() const { return yarn_elastic_; }   // elastic YaRN past the trained context
+    int rope_level() const { return rope_level_; }    // 0: plain (bit-exact), 1: YaRN level since crossing it
     const float* last_h_nextn() const { return gpus_.back().hn; }
     double last_warm_s() const { return last_warm_s_; }
     int cpu_threads_used() const { return lane_ ? lane_->threads() + 1 : 0; }
@@ -263,6 +266,10 @@ private:
         const float* kv_a_norm = nullptr;
         void* lat = nullptr;
         uint16_t* k_pe = nullptr;
+        // elastic KV (ling_vmm.hpp): this layer's lat region in its GPU's kv_reg (k_pe is the next one), -1: static
+        int el_kv = -1;
+        // elastic expert pool: this layer's slot region in its GPU's pool_reg, -1: static pool
+        int el_pool = -1;
         // Dense or Shared FFN
         Mat fg, fu, fd;
         // MoE
@@ -326,6 +333,23 @@ private:
         cudaEvent_t ev_comp[2] = {nullptr, nullptr};
         uint8_t* vram_pool = nullptr;
         size_t vram_pool_bytes = 0;
+        // elastic state (src/ling/ling_vmm.hpp, CUDA only): one VA reservation for this GPU's MLA lat/k_pe caches
+        // (backed token-by-token as conversations grow) and one for the expert pool (granules given back as the
+        // context grows).  Region handles index by granule: 0 = not backed.  All zero with elastic off.
+        struct ElasticRegion {
+            uint64_t off = 0;          // byte offset of the region inside the reservation (granule-aligned)
+            uint64_t cap = 0;          // bytes the region may take
+            uint64_t mapped = 0;       // bytes backed so far (a granule multiple; the pool shrinks from its top)
+            uint64_t row = 0;          // bytes a position (KV regions; 0 for expert-pool regions)
+            std::vector<uint64_t> h;   // granule i -> physical handle (0: not backed)
+        };
+        uint64_t kv_base = 0, pool_base = 0;
+        size_t kv_va = 0, pool_va = 0, gran = 0;
+        size_t kv_lat_row = 0, kv_kpe_row = 0;    // bytes a position of lat / of k_pe
+        int64_t kv_backed = 0;                    // tokens backed across every kv_reg region
+        std::vector<ElasticRegion> kv_reg;        // 2 regions per MLA layer on this GPU (lat, k_pe), in layer order
+        std::vector<ElasticRegion> pool_reg;      // 1 region per trunk moe layer on this GPU (its VRAM slots)
+        k::RopeLevel* d_rope = nullptr;           // device rope level the KV/q rope kernels read (elastic YaRN)
         std::vector<void*> dev_allocs;
         std::vector<void*> host_allocs;
         float* tp_dev_part = nullptr;
@@ -502,6 +526,12 @@ private:
     std::vector<Image> images_;
     int rope_delta_ = 0;
     bool vlent_ = false;
+    bool elastic_kv_ = false;    // elastic K/V reservations and pool on every GPU (env/availability gate at load)
+    bool yarn_elastic_ = false;  // elastic YaRN is armed (only with ctx past ctx_train; SAGUARO_LING_YARN_ELASTIC=0 off)
+    double yarn_factor_ = 1.0;   // the factor ctx / ctx_train the YaRN level rotates by
+    int rope_level_ = 0;         // the conversation's rope level: 0 plain, 1 YaRN (raised at ctx_train, once)
+    int conv_hi_ = 0;            // rows written by the current conversation (the re-rotation range on crossing)
+    bool conv_mrope_ = false;    // the conversation used M-RoPE rows (their rope positions are not their index)
     std::vector<VlendSaved> vlend_saved_;
     std::thread warmup_thread_;
     std::atomic<bool> warmup_done_{true};
@@ -511,6 +541,16 @@ private:
     void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
     void kv_reuse_release();
     void* host_alloc(Gpu& g, size_t bytes);
+    // ---- elastic state (growable K/V, give-way expert pool, elastic YaRN) ----
+    void kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b);  // VA for the whole ctx, backed from 0
+    bool kv_back_gpu(Gpu& gp, int64_t tok_end);  // back tokens [0, tok_end); the expert pool gives way if asked
+    void kv_unback_gpu(Gpu& gp, int64_t tok_end);  // hand the backing above tok_end back (a refused grow's roll-back)
+    void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
+    size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
+    bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
+    void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
+    void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
+    void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere
     void set_dev(int dev);
     void check_token_id(int tok, const char* where) const;
     void check_route_and_fault(const char* stage);

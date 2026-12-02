@@ -8,6 +8,7 @@
 #include "ling_moe_plan.hpp"
 #include "ling_parity.hpp"
 #include "ling_sys.hpp"
+#include "ling_vmm.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
 #include "maya/kernels/glm_batch.hpp"
@@ -311,6 +312,316 @@ void* Model::host_alloc(Gpu& g, size_t bytes) {
     return p;
 }
 
+// ------------------------------ elastic state (growable K/V, give-way expert pool, elastic YaRN) ------------------------------
+
+static inline size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
+
+static bool ling_env_on(const char* name, bool dflt) {
+    const char* e = std::getenv(name);
+    return e == nullptr ? dflt : (e[0] != '0');
+}
+
+// Lay out (and VA-reserve, costing nothing) the ctx-wide lat/k_pe regions of every MLA layer this GPU owns, plus
+// the MTP block's own when it will load.  load_layer_weights finds l.lat / l.k_pe here instead of cudaMalloc-ing
+// them per layer; backing follows the conversation (kv_back_gpu), so a context that is not in use costs nothing.
+void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b) {
+    const size_t gran = gp.gran;
+    gp.kv_lat_row = lat_row_b;
+    gp.kv_kpe_row = kpe_row_b;
+    size_t va = 0;
+    auto add = [&](Layer& l) {
+        const uint64_t o1 = align_up(va, gran);
+        va = (size_t) o1 + align_up((size_t) o_.ctx * lat_row_b, gran);
+        const uint64_t o2 = align_up(va, gran);
+        va = (size_t) o2 + align_up((size_t) o_.ctx * kpe_row_b, gran);
+        Gpu::ElasticRegion r1;
+        r1.off = o1;
+        r1.cap = o2 - o1;
+        r1.row = lat_row_b;
+        r1.h.assign(r1.cap / gran, 0);
+        Gpu::ElasticRegion r2;
+        r2.off = o2;
+        r2.cap = va - o2;
+        r2.row = kpe_row_b;
+        r2.h.assign(r2.cap / gran, 0);
+        l.el_kv = (int) gp.kv_reg.size();
+        gp.kv_reg.push_back(std::move(r1));
+        gp.kv_reg.push_back(std::move(r2));
+    };
+    for (int il = gp.l0; il < gp.l1; ++il)
+        if (!c_.kda[il]) add(layers_[(size_t) il]);   // (c_.kda, not l.kda: the layer threads set that after this)
+    if (!vmm::reserve(&gp.kv_base, va, gran))
+        throw std::runtime_error("saguaro ling: CUDA" + std::to_string(gp.dev) +
+                                 ": could not reserve the context's address space for the elastic K/V");
+    gp.kv_va = va;
+    gp.kv_backed = 0;
+}
+
+// Back tokens [cur, tok_end) in every KV region of this GPU: every chunk is taken from the driver and HELD before
+// any of it is mapped (strata's vmm_grow.hpp order), and the first refusal asks the expert pool for the whole
+// shortfall once before giving up.  false: the room never arrived (the caller fails only its request).
+bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
+    if (!elastic_kv_ || gp.kv_reg.empty()) return true;
+    const int64_t cap = o_.ctx;
+    if (tok_end > cap) tok_end = cap;
+    if (gp.kv_backed >= tok_end) return true;
+    set_dev(gp.dev);
+    const size_t gran = gp.gran;
+    const int64_t cur = gp.kv_backed;
+    int64_t target = std::max(tok_end, std::min(cap, std::max<int64_t>(cur * 2, cur + 1024)));
+    target = std::min(cap, (target + 127) / 128 * 128);   // (tile-rounded: the MLA kernels read whole tiles of rows)
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        struct Chunk { size_t reg; uint64_t off; };
+        std::vector<Chunk> need;
+        size_t bytes = 0;
+        for (size_t r = 0; r < gp.kv_reg.size(); ++r) {
+            const Gpu::ElasticRegion& rg = gp.kv_reg[r];
+            const uint64_t end_b = std::min<uint64_t>(rg.cap, align_up((uint64_t) target * rg.row, gran));
+            for (uint64_t o = rg.mapped; o < end_b; o += gran) need.push_back({r, o});
+            bytes += (size_t) (end_b - rg.mapped);
+        }
+        std::vector<uint64_t> got(need.size(), 0);
+        size_t made = 0;
+        for (size_t i = 0; i < need.size(); ++i) {
+            uint64_t h = 0;
+            if (!vmm::make(gp.dev, gran, &h)) break;
+            got[i] = h;
+            ++made;
+        }
+        if (made == need.size()) {
+            for (size_t i = 0; i < need.size(); ++i) {
+                Gpu::ElasticRegion& rg = gp.kv_reg[need[i].reg];
+                // (need[i].off counts from 0 inside the region: it maps at rg.off + off, as the layer pointers
+                //  (kv_base + rg.off), the pool path and the destructor's unback do; rg.h stays region-indexed)
+                if (!vmm::back(gp.dev, gp.kv_base, rg.off + need[i].off, gran, got[i])) {
+                    std::fprintf(stderr, "ling elastic: CUDA%d could not map a context-cache granule at +%llu\n",
+                                 gp.dev, (unsigned long long) (rg.off + need[i].off));
+                    vmm::release(got[i]);   // (the chunk that would not map: held, never mapped - release it)
+                    // the granules THIS call already mapped go back the way they came (unback + release, and the
+                    // region's bookkeeping with them): releasing handles that rg.h/rg.mapped still record as
+                    // backed would hand the destructor a double release and the next grow a stale rg.mapped
+                    for (size_t j = 0; j < i; ++j) {
+                        Gpu::ElasticRegion& bj = gp.kv_reg[need[j].reg];
+                        const uint64_t k = need[j].off / gran;
+                        vmm::unback(gp.kv_base, bj.off + need[j].off, gran);
+                        vmm::release(bj.h[k]);
+                        bj.h[k] = 0;
+                        bj.mapped = std::min(bj.mapped, need[j].off);
+                    }
+                    return false;
+                }
+                rg.h[need[i].off / gran] = got[i];
+                rg.mapped = need[i].off + gran;
+            }
+            gp.kv_backed = target;
+            return true;
+        }
+        for (size_t j = 0; j < got.size(); ++j) vmm::release(got[j]);   // (a granule the driver will not give:
+        const size_t gave = pool_give_gpu(gp, bytes);                    //  the pool's coldest slots give way first)
+        if (gave == 0) return false;   // (the pool is at its floor and the driver still says no)
+    }
+    return false;
+}
+
+// Hand the backing above `tok_end` back in every KV region of this GPU (kv_conv_advance / restore roll the cards
+// that already grew back when a later card refused, so refused requests do not ratchet physical backing up).
+// Granules wholly above `tok_end`'s row boundary unmap; every row the conversation can still read (its own span
+// never exceeds what a successful advance backed) keeps its granule, and no kernel of an earlier call can be
+// writing rows above the line the roll-back restores - those rows were not backed when its work was launched.
+void Model::kv_unback_gpu(Gpu& gp, int64_t tok_end) {
+    if (!elastic_kv_ || gp.kv_reg.empty() || gp.kv_backed <= tok_end) return;
+    set_dev(gp.dev);
+    const size_t gran = gp.gran;
+    for (auto& rg : gp.kv_reg) {
+        const uint64_t end_b =
+            std::min<uint64_t>(rg.mapped, align_up((uint64_t) std::max<int64_t>(tok_end, 0) * rg.row, gran));
+        while (rg.mapped > end_b) {
+            const uint64_t i = rg.mapped / gran - 1;
+            if (rg.h[i] != 0) {
+                vmm::unback(gp.kv_base, rg.off + (size_t) i * gran, gran);
+                vmm::release(rg.h[i]);
+                rg.h[i] = 0;
+            }
+            rg.mapped -= gran;
+        }
+    }
+    gp.kv_backed = tok_end;
+}
+
+// Give `need_b` of the expert pool back to the driver: the layer with the most giveable slots loses its top ones
+// (never below a route's experts + 2 spares, and only layers whose experts have a host-RAM or SSD copy the runtime
+// cache refills a miss from).  The slot tables follow, the CUDA graphs die (n_res is baked into their launches),
+// and the granules unmap - their bytes answer the context cache's next kv_back_gpu.
+size_t Model::pool_give_gpu(Gpu& gp, size_t need_b) {
+    if (gp.pool_reg.empty() || need_b == 0) return 0;
+    set_dev(gp.dev);
+    for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        if (l.promo_pending_e >= 0) {   // (complete the in-flight promotions before the tables move, as prefill does)
+            CK(cudaEventSynchronize(l.ev_promo));
+            const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
+            if (psl < l.n_res) {
+                l.h_slot[(size_t) pe] = psl;
+                l.h_owner[(size_t) psl] = pe;
+                CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            }
+            l.promo_pending_e = -1;
+            l.promo_pending_v = -1;
+            l.promo_pending_sl = -1;
+            ++cpu_admitted_;
+        }
+    }
+    CK(cudaStreamSynchronize(gp.s));
+    CK(cudaStreamSynchronize(gp.s_copy));
+    graphs_off(gp);
+    const int floor_slots = std::min(std::max(1, c_.n_used + 2), c_.n_expert);
+    size_t got = 0;
+    while (got < need_b) {
+        int best = -1, room = 0;
+        for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
+            const Layer& l = layers_[(size_t) il];
+            if (l.el_pool < 0 || l.n_res <= floor_slots) continue;
+            if (l.host_blobs == nullptr && !l.ssd_backed) continue;   // (no copy to refill a given slot from)
+            const int r = l.n_res - floor_slots;
+            if (r > room) { room = r; best = il; }
+        }
+        if (best < 0) break;
+        Layer& l = layers_[(size_t) best];
+        const size_t want_slots = (need_b - got + l.blob - 1) / l.blob;
+        const int keep = std::max(floor_slots, l.n_res - std::max(1, (int) std::min<size_t>(want_slots, (size_t) room)));
+        if (keep >= l.n_res) break;
+        const int gave_slots = l.n_res - keep;
+        Gpu::ElasticRegion& rg = gp.pool_reg[(size_t) l.el_pool];
+        const uint64_t end_g = std::min<uint64_t>(rg.mapped, align_up((uint64_t) keep * l.blob, gp.gran));
+        size_t freed = 0;
+        while (rg.mapped > end_g) {
+            const uint64_t i = rg.mapped / gp.gran - 1;
+            vmm::unback(gp.pool_base, rg.off + (size_t) i * gp.gran, gp.gran);
+            vmm::release(rg.h[i]);
+            rg.h[i] = 0;
+            rg.mapped -= gp.gran;
+            freed += gp.gran;
+        }
+        for (int sl = keep; sl < l.n_res && sl < (int) l.h_owner.size(); ++sl) {
+            const int e = l.h_owner[(size_t) sl];
+            if (e >= 0 && e < c_.n_expert && l.h_slot[(size_t) e] == sl) l.h_slot[(size_t) e] = -1;
+        }
+        l.n_res = keep;
+        l.fl.n_res = keep;
+        l.h_owner.resize(std::max<size_t>(1, (size_t) keep), -1);
+        l.cpu_cache_ready = false;
+        CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        if (keep > 0)
+            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) keep * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        gp.vram_pool_bytes = freed < gp.vram_pool_bytes ? gp.vram_pool_bytes - freed : 0;
+        got += freed;
+        std::fprintf(stderr, "ling elastic: CUDA%d layer %d gives %d expert slots (%.0f MB) to the context cache: %d left\n",
+                     gp.dev, best, gave_slots, (double) freed / 1048576.0, keep);
+    }
+    return got;
+}
+
+// Back the pool regions pool layout handed out; where the driver has nothing left, that layer's top slots never
+// load (its n_res shrinks to what got backed - the slot tables are built after this, from the shrunk n_res).
+bool Model::pool_back_gpu(Gpu& gp) {
+    set_dev(gp.dev);
+    const size_t gran = gp.gran;
+    for (size_t r = 0; r < gp.pool_reg.size(); ++r) {
+        Gpu::ElasticRegion& rg = gp.pool_reg[r];
+        int il = -1;
+        for (int l = gp.l0; l < gp.l1; ++l)
+            if (layers_[(size_t) l].el_pool == (int) r) il = l;
+        size_t i = 0;
+        while (i < rg.h.size()) {
+            uint64_t h = 0;
+            if (!vmm::make(gp.dev, gran, &h)) break;
+            if (!vmm::back(gp.dev, gp.pool_base, rg.off + i * gran, gran, h)) { vmm::release(h); break; }
+            rg.h[i] = h;
+            rg.mapped += gran;
+            ++i;
+        }
+        if (i < rg.h.size() && il >= 0) {
+            Layer& l = layers_[(size_t) il];
+            const int nr = (int) std::min<long long>((long long) rg.mapped / (long long) l.blob, (long long) l.n_res);
+            if (nr < l.n_res) {
+                std::fprintf(stderr, "ling elastic: CUDA%d layer %d's pool fits %d/%d slots (%.2f GiB) - the rest stay on RAM/SSD\n",
+                             gp.dev, il, nr, l.n_res, (double) rg.mapped / (double) (1ULL << 30));
+                l.n_res = nr;
+                rg.cap = align_up((uint64_t) nr * l.blob, gran);
+                rg.h.resize(rg.cap / gran, 0);
+            }
+        }
+    }
+    return true;
+}
+
+void Model::graphs_off(Gpu& gp) {
+    set_dev(gp.dev);
+    if (gp.graph_exec != nullptr) { cudaGraphExecDestroy(gp.graph_exec); gp.graph_exec = nullptr; }
+    if (gp.graph != nullptr) { cudaGraphDestroy(gp.graph); gp.graph = nullptr; }
+    gp.graph_ready = false;
+    for (int wi = 0; wi < kMaxWin; ++wi) {
+        if (gp.wgraph_exec[wi] != nullptr) { cudaGraphExecDestroy(gp.wgraph_exec[wi]); gp.wgraph_exec[wi] = nullptr; }
+        if (gp.wgraph[wi] != nullptr) { cudaGraphDestroy(gp.wgraph[wi]); gp.wgraph[wi] = nullptr; }
+        gp.wgraph_ready[wi] = false;
+    }
+}
+
+void Model::rope_apply_level(Gpu& gp, cudaStream_t s) {
+    if (gp.d_rope == nullptr) return;
+    (void) s;
+    const k::RopeLevel lv{rope_level_, rope_level_ ? 1.0 / yarn_factor_ : 1.0, 1.0};
+    set_dev(gp.dev);
+    CK(cudaMemcpy(gp.d_rope, &lv, sizeof lv, cudaMemcpyHostToDevice));   // (rare: crossover, restore, reset)
+}
+
+// The conversation crossed the trained context: every MLA layer's stored k_pe rows move to the YaRN level in one
+// re-rotation pass (the lat rows are not rotated; the KDA states carry no position), and from here on the rope
+// kernels rotate through the level - the SAGUARO_YARN_ELASTIC step QFN runs with yarn_step.hpp.
+void Model::rope_raise() {
+    const double fs = 1.0 / yarn_factor_, ms = 1.0;
+    const int R = c_.n_rot;
+    std::fprintf(stderr,
+                 "ling yarn: the conversation crosses the trained %d positions: %d stored k_pe rows a layer "
+                 "re-rotate to the YaRN level (factor %g) - below the crossing every bit stays as it was\n",
+                 c_.ctx_train, conv_hi_, yarn_factor_);
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        if (conv_hi_ > 0) {
+            for (int il = gp.l0; il < gp.l1; ++il) {
+                Layer& l = layers_[(size_t) il];
+                if (!l.kda) k::kv_rerotate_yarn(l.k_pe, conv_hi_, R, c_.rope_base, fs, ms, gp.s);
+            }
+            if (mtp_loaded_ && &gp == &gpus_.back())
+                k::kv_rerotate_yarn(mtp_.layer.k_pe, conv_hi_, R, c_.rope_base, fs, ms, gp.s);
+        }
+        CK(cudaStreamSynchronize(gp.s));   // (the level flips only after the rows it describes are moved over)
+        rope_level_ = 1;
+        rope_apply_level(gp, gp.s);
+    }
+    rope_level_ = 1;
+}
+
+// Every entry point that writes cache rows runs through here first: back the room for the positions this call
+// writes (the expert pool gives way if the driver says no), then the rope crossover for the same span.
+void Model::kv_conv_advance(int64_t tok_end) {
+    if (elastic_kv_) {
+        std::vector<int64_t> was(gpus_.size());   // (what each card backed before this call: the roll-back line)
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            was[gi] = gp.kv_backed;
+            if (kv_back_gpu(gp, tok_end)) continue;
+            for (size_t rj = 0; rj <= gi; ++rj) kv_unback_gpu(gpus_[rj], was[rj]);
+            throw RouteError("ling: out of VRAM growing the context cache past " + std::to_string(tok_end) +
+                             " positions (the expert pool is at its floor) - a shorter prompt, a larger "
+                             "--expert-vram-gib headroom of the other cards, or --kv q8 helps");
+        }
+    }
+    if (yarn_elastic_ && rope_level_ == 0 && !conv_mrope_ && tok_end > c_.ctx_train && conv_hi_ <= c_.ctx_train)
+        rope_raise();
+    if (tok_end > conv_hi_) conv_hi_ = (int) std::min<int64_t>(tok_end, o_.ctx);
+}
+
 // One line, the first time a full-precision matrix is turned into Q8_0 (not one for each of the layers' matrices).
 static void note_dense_converted(const maya::TensorInfo& t) {
     static std::atomic<bool> said{false};
@@ -515,8 +826,17 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             l.wom = dev_mat_slice(t, H * c.v_head, E, h0 * c.v_head, hc * c.v_head, 0, E);
         }
         const size_t lat_row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
-        l.lat = dev_alloc(g, (size_t) o_.ctx * lat_row_bytes);
-        l.k_pe = (uint16_t*) dev_alloc(g, (size_t) o_.ctx * (size_t) R * sizeof(uint16_t));
+        if (l.el_kv >= 0) {
+            // elastic KV: the pointers land in the GPU's ctx-wide reservation (kv_reserve_gpu); physical backing
+            // follows the conversation (kv_back_gpu), so a context that is not in use costs nothing
+            const Gpu::ElasticRegion& r_lat = g.kv_reg[(size_t) l.el_kv];
+            const Gpu::ElasticRegion& r_kpe = g.kv_reg[(size_t) l.el_kv + 1];
+            l.lat = (void*) (uintptr_t) (g.kv_base + r_lat.off);
+            l.k_pe = (uint16_t*) (uintptr_t) (g.kv_base + r_kpe.off);
+        } else {
+            l.lat = dev_alloc(g, (size_t) o_.ctx * lat_row_bytes);
+            l.k_pe = (uint16_t*) dev_alloc(g, (size_t) o_.ctx * (size_t) R * sizeof(uint16_t));
+        }
     }
 
     if (il < c.n_dense_lead) {
@@ -857,6 +1177,55 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                      cpu_topo_.summary.c_str());
     }
 
+    // Elastic gate (SAGUARO_LING_ELASTIC_KV, default on where it works): the driver's VMM on every card, none of
+    // them an APU (whose "VRAM" is the RAM the experts and the page cache use, as kv_reuse reasons at :3435).
+    // SAGUARO_LING_YARN_ELASTIC (also default on) arms the elastic YaRN level for a --ctx past the trained length.
+    {
+        bool ekv = ling_env_on("SAGUARO_LING_ELASTIC_KV", true);
+        const char* why = ekv ? nullptr : "SAGUARO_LING_ELASTIC_KV=0";
+        if (ekv) {
+            for (auto& gp : gpus_) {
+                cudaDeviceProp pr{};
+                if (cudaGetDeviceProperties(&pr, gp.dev) != cudaSuccess) {
+                    cudaGetLastError();
+                    ekv = false;
+                    why = "device properties failed";
+                    break;
+                }
+                gp.gran = vmm::available(gp.dev) ? vmm::granule(gp.dev) : 0;
+                if (pr.integrated || gp.gran == 0) {
+                    ekv = false;
+                    why = pr.integrated ? "an APU's VRAM is RAM" : "no CUDA virtual memory management";
+                    break;
+                }
+            }
+        }
+        elastic_kv_ = ekv;
+        yarn_elastic_ = ling_env_on("SAGUARO_LING_YARN_ELASTIC", true) && c_.ctx_train > 0 && o_.ctx > c_.ctx_train;
+        if (yarn_elastic_) yarn_factor_ = (double) o_.ctx / (double) c_.ctx_train;
+        if (elastic_kv_ || yarn_elastic_) {   // (both off: the startup says nothing it did not say before this
+                                              //  feature existed - stdout of a plain start is unchanged)
+            const std::string kv_why =
+                elastic_kv_ ? "" : (why != nullptr ? std::string(" (") + why + ")" : std::string());
+            const std::string yarn_why =
+                yarn_elastic_ ? "" : (o_.ctx > c_.ctx_train ? std::string(" (SAGUARO_LING_YARN_ELASTIC=0)")
+                                                            : std::string());
+            std::fprintf(stderr, "ling elastic: kv=%s%s yarn=%s%s\n", elastic_kv_ ? "on" : "off", kv_why.c_str(),
+                         yarn_elastic_ ? "on" : "off", yarn_why.c_str());
+        }
+        if (elastic_kv_) {
+            for (auto& gp : gpus_) {
+                if (gp.gran == 0) gp.gran = vmm::granule(gp.dev);
+            }
+        }
+        if (yarn_elastic_) {
+            for (auto& gp : gpus_) {
+                gp.d_rope = (k::RopeLevel*) dev_alloc(gp, sizeof(k::RopeLevel));
+                CK(cudaMemset(gp.d_rope, 0, sizeof(k::RopeLevel)));   // (level 0 = plain: a prefill before the
+            }                                                          //  first reset/raise must not read garbage)
+        }
+    }
+
     // Startup bit-for-bit self-check of fused kernels (refuses start on any mismatch)
     {
         set_dev(gpus_[0].dev);
@@ -918,6 +1287,25 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         for (int gi = 0; gi < ngpu; ++gi) gpus_[(size_t) gi].tp_layers.resize((size_t) c.n_layers);
     } else {
         layers_.resize((size_t) c.n_layers);
+    }
+    if (elastic_kv_) {
+        // Assign the elastic regions before the (threaded) layer load reads l.el_kv, and back a start span so the
+        // first prefill's cudaMemGetInfo-based plans see the VRAM it really costs.
+        const size_t lat_row_b = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
+        const size_t kpe_row_b = (size_t) R * sizeof(uint16_t);
+        for (auto& gp : gpus_) {
+            set_dev(gp.dev);
+            kv_reserve_gpu(gp, lat_row_b, kpe_row_b);
+            int64_t t0 = std::min<int64_t>(o_.ctx, 4096);
+            for (;;) {
+                if (kv_back_gpu(gp, t0)) break;
+                if (t0 <= 128)
+                    throw std::runtime_error("saguaro ling: CUDA" + std::to_string(gp.dev) +
+                                             ": the elastic context cache could not back even 128 positions "
+                                             "(free the card or start with SAGUARO_LING_ELASTIC_KV=0 for the static caches)");
+                t0 /= 2;
+            }
+        }
     }
     if (ngpu > 1) {
         std::vector<std::thread> lthreads;
@@ -1240,13 +1628,57 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             l.n_res = nr;
             tp_placed_so_far[(size_t) il] += nr;
             budget -= (double) nr * (double) l.blob;
+            total_experts += (size_t) c.n_expert;
+            if (elastic_kv_) continue;   // (the pool regions are laid out granule-aligned just below)
             l.vram_pool_off = gpu_vram_used[(size_t) gi];
             gpu_vram_used[(size_t) gi] += (size_t) nr * l.blob;
             total_vram_experts += (size_t) nr;
         }
-        gp.vram_pool_bytes = gpu_vram_used[(size_t) gi];
-        if (gp.vram_pool_bytes > 0) {
-            gp.vram_pool = (uint8_t*) dev_alloc(gp, gp.vram_pool_bytes);
+        if (elastic_kv_) {
+            // The expert pool as one VMM reservation (GLM's ElPool in src/core/glm_multi.cu): a layer's slots on a
+            // granule-aligned run, every granule its own handle, so a growing context can take a layer's top slots
+            // back a granule at a time (pool_give_gpu).  The budget above already saw the start-backed K/V as used.
+            size_t pva = 0, gpu_added = 0;
+            for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
+                Layer& l = layers_[(size_t) il];
+                if (l.n_res <= 0) continue;
+                Gpu::ElasticRegion rg;
+                rg.off = align_up(pva, gp.gran);
+                rg.cap = align_up((uint64_t) l.n_res * l.blob, gp.gran);
+                rg.h.assign(rg.cap / gp.gran, 0);
+                l.el_pool = (int) gp.pool_reg.size();
+                l.vram_pool_off = rg.off;
+                gp.pool_reg.push_back(std::move(rg));
+                pva = (size_t) l.vram_pool_off + gp.pool_reg.back().cap;
+                gpu_added += (size_t) l.n_res;
+            }
+            if (pva > 0) {
+                if (!vmm::reserve(&gp.pool_base, pva, gp.gran))
+                    throw std::runtime_error("saguaro ling: CUDA" + std::to_string(gp.dev) +
+                                             ": could not reserve the expert pool's address space");
+                gp.pool_va = pva;
+                gp.vram_pool = (uint8_t*) (uintptr_t) gp.pool_base;
+                gp.vram_pool_bytes = pva;
+                pool_back_gpu(gp);   // (shrinks a layer's n_res where the driver had nothing left)
+                size_t mapped = 0, slots = 0;
+                for (const auto& rg : gp.pool_reg) mapped += rg.mapped;
+                for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il)
+                    slots += layers_[(size_t) il].n_res;
+                gp.vram_pool_bytes = mapped;
+                total_vram_experts += slots;   // (pool_back_gpu may have shrunk n_res: count what stands now)
+                (void) gpu_added;
+            }
+            size_t kb = 0;
+            for (const auto& rg : gp.kv_reg) kb += rg.mapped;
+            std::fprintf(stderr,
+                         "ling elastic: CUDA%d state/KV reserved as address space (%.2f GiB at %d ctx), %.2f GiB "
+                         "backed now and grown with the conversations; the expert pool gives way as they do\n",
+                         gp.dev, kv_gib, o_.ctx, (double) kb / (double) (1ULL << 30));
+        } else {
+            gp.vram_pool_bytes = gpu_vram_used[(size_t) gi];
+            if (gp.vram_pool_bytes > 0) {
+                gp.vram_pool = (uint8_t*) dev_alloc(gp, gp.vram_pool_bytes);
+            }
         }
     }
     total_kv_gb_ = total_kv_b / (double) (1ULL << 30);
@@ -1288,6 +1720,30 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         mtp_.layer.dev_idx = (o_.tp && ngpu > 1) ? 0 : (ngpu - 1);
         mtp_.layer.kda = false;
+        if (elastic_kv_) {   // (the drafter's own cache joins the last GPU's reservation: the same grow hooks cover it)
+            const uint64_t o1 = align_up(glast.kv_va, glast.gran);
+            const uint64_t c1 = align_up((uint64_t) o_.ctx * glast.kv_lat_row, glast.gran);
+            const uint64_t o2 = o1 + c1;   // (already granule-aligned: o1 and c1 both are)
+            const uint64_t c2 = align_up((uint64_t) o_.ctx * glast.kv_kpe_row, glast.gran);
+            Gpu::ElasticRegion r1;
+            r1.off = o1;
+            r1.cap = c1;
+            r1.row = glast.kv_lat_row;
+            r1.h.assign(c1 / glast.gran, 0);
+            Gpu::ElasticRegion r2;
+            r2.off = o2;
+            r2.cap = c2;
+            r2.row = glast.kv_kpe_row;
+            r2.h.assign(c2 / glast.gran, 0);
+            mtp_.layer.el_kv = (int) glast.kv_reg.size();
+            glast.kv_reg.push_back(std::move(r1));
+            glast.kv_reg.push_back(std::move(r2));
+            glast.kv_va = (size_t) (o2 + c2);
+            const int64_t had = glast.kv_backed;   // (back the drafter's two regions to the span the others hold)
+            glast.kv_backed = 0;
+            if (!kv_back_gpu(glast, had < 128 ? 128 : had))
+                throw std::runtime_error("saguaro ling: could not back the drafter's context-cache start span");
+        }
         load_layer_weights(mtp_.layer, c.n_layers, glast, gf, mtp_want);
         const maya::TensorInfo& tg = at(mtp_prefix + "ffn_gate_exps.weight");
         const maya::TensorInfo& tu = at(mtp_prefix + "ffn_up_exps.weight");
@@ -1932,6 +2388,18 @@ Model::~Model() {
     for (auto& gp : gpus_) {
         set_dev(gp.dev);
         if (gp.d_mrope_pos != nullptr) cudaFree(gp.d_mrope_pos);
+        for (auto* regs : {&gp.kv_reg, &gp.pool_reg}) {
+            const uint64_t base = regs == &gp.kv_reg ? gp.kv_base : gp.pool_base;
+            for (auto& rg : *regs) {
+                for (size_t i = 0; i < rg.h.size(); ++i) {
+                    if (rg.h[i] == 0) continue;
+                    vmm::unback(base, rg.off + i * gp.gran, gp.gran);
+                    vmm::release(rg.h[i]);
+                }
+            }
+        }
+        if (gp.kv_base != 0) vmm::addr_free(gp.kv_base, gp.kv_va);
+        if (gp.pool_base != 0) vmm::addr_free(gp.pool_base, gp.pool_va);
         for (void* p : gp.dev_allocs) cudaFree(p);
         for (void* p : gp.host_allocs) cudaFreeHost(p);
         for (int b = 0; b < 2; ++b) {
@@ -1970,8 +2438,13 @@ void Model::reset() {
     mtp_tokens_.clear();
     rope_delta_ = 0;
     images_.clear();
+    conv_hi_ = 0;
+    conv_mrope_ = false;
+    rope_level_ = 0;   // (the new conversation starts on the trained rotation again; rows above the rewrite point
+                      //  are never read until written, so nothing re-rotates back)
     for (auto& gp : gpus_) {
         set_dev(gp.dev);
+        rope_apply_level(gp, gp.s);
         CK(cudaStreamSynchronize(gp.s));
     }
 }
@@ -2422,12 +2895,14 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     j[2] = mk(l.wgate, gp.gate);
     if (!iq::mv(j, 3, s)) throw std::runtime_error("mla: type not supported");
 
-    k::mla_q_prep(gp.qm, 1, H, c.qk_head, c.qk_nope, R, gp.d_step + 1, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3);
+    k::mla_q_prep(gp.qm, 1, H, c.qk_head, c.qk_nope, R, gp.d_step + 1, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s,
+                    gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
     iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, 1, gp.q8n, gp.d8n, gp.q_abs, (size_t) KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) c.qk_nope, (size_t) (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3);
+    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
+                      s, gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
 
     if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                          gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
@@ -2818,6 +3293,7 @@ void Model::decode_segment(int gi, bool capture_safe) {
 const float* Model::step(int token, int pos) {
     wait_warmup();
     check_token_id(token, "step");
+    kv_conv_advance((int64_t) pos + 1);
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
     promo_rr_ = c_.n_dense_lead + ((pos * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
@@ -3112,7 +3588,8 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         gemm_mat(gp, l.wkva, gp.pf_x16, T, pf_kvall);
         gemm_mat(gp, l.wgate, gp.pf_x16, T, pf_gate);
 
-        k::mla_q_prep(pf_qm, T, H, c.qk_head, QN, R, nullptr, pos0, c.rope_base, nullptr, nullptr, pf_qm16, s, nullptr, mrope_pos, mhw, mrope_stride);
+        k::mla_q_prep(pf_qm, T, H, c.qk_head, QN, R, nullptr, pos0, c.rope_base, nullptr, nullptr, pf_qm16, s, nullptr,
+                        mrope_pos, mhw, mrope_stride, gp.d_rope);
 
         if (!iq::f16_rows(l.wkb.type, l.wkb.p, QN, KL * H, gp.pf_w16, QN, s))
             throw std::runtime_error("mla prefill: k_b f16_rows failed");
@@ -3123,7 +3600,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
         k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
-                          s, nullptr, mrope_pos, mhw, mrope_stride);
+                          s, nullptr, mrope_pos, mhw, mrope_stride, gp.d_rope);
 
         glmd::MlaPrompt mp;
         mp.q_abs = pf_qabs;
@@ -3199,8 +3676,10 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     gemm_mat(gp, l.wkva, gp.pf_x16, T, pf_kvall);
     gemm_mat(gp, l.wgate, gp.pf_x16, T, pf_gate);
 
-    k::mla_q_split_rope_f16(pf_qm, T, H, c.qk_head, QN, R, pos0, c.rope_base, q_nope16, q_pe16, s, mrope_pos, mhw, mrope_stride);
-    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride);
+    k::mla_q_split_rope_f16(pf_qm, T, H, c.qk_head, QN, R, pos0, c.rope_base, q_nope16, q_pe16, s, mrope_pos, mhw,
+                               mrope_stride, gp.d_rope);
+    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s,
+                      nullptr, mrope_pos, mhw, mrope_stride, gp.d_rope);
 
     if (!iq::f16_rows(l.wkb.type, l.wkb.p, QN, KL * H, wkb16, QN, s))
         throw std::runtime_error("mla prefill: k_b f16_rows failed");
@@ -3958,6 +4437,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     wait_warmup();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
+    kv_conv_advance((int64_t) pos0 + n);
     for (auto& l : layers_) {
         if (l.promo_pending_e >= 0) {
             Gpu& gp = gpus_[(size_t) l.dev_idx];
@@ -4022,6 +4502,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     bool use_mrope = false;
     if (!images_.empty() || rope_delta_ != 0) {
         use_mrope = true;
+        conv_mrope_ = true;   // (a conversation with M-RoPE rows never re-rotates: its rows' positions are not indices)
         std::vector<int> h_mrope((size_t) 3 * (size_t) n, 0);
         int st_idx = pos0 + rope_delta_;
         const int merge_f = vision_ ? vision_->geo().factor() : 32;
@@ -4099,7 +4580,9 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     size_t borrow_bytes = 0;
     bool has_pipe_x = false;
     std::vector<bool> layer_borrowed((size_t) c.n_layers, false);
-    if (!o_.repeatable && !o_.lane_parity && (any_offloaded || ngpu >= 2) && n > P && prefill_block_ > P) {
+    // (elastic pools have give-able granules between their layers, so there is no contiguous pool tail to borrow:
+    //  the macro block stays at the resident prefill buffers instead)
+    if (!elastic_kv_ && !o_.repeatable && !o_.lane_parity && (any_offloaded || ngpu >= 2) && n > P && prefill_block_ > P) {
         int want_cap = std::min(std::min(prefill_block_, gpus_[0].h_pf_cap), ((n + P - 1) / P) * P);
         if (ngpu >= 2 && !o_.ep_prefill && all_logits_host == nullptr) {
             // Keep at least 2 blocks per stage-pipeline depth so multi-GPU stages overlap cleanly
@@ -4802,12 +5285,14 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     };
     if (!iq::mv(j, 3, s)) throw std::runtime_error("mla_win: type not supported");
 
-    k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3);
+    k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s,
+                    gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
     iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, gp.q8n, gp.d8n, gp.q_abs, (size_t) H * KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) W * c.qk_nope, (size_t) W * (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla_win: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3);
+    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
+                      s, gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
 
     if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                          gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
@@ -5136,6 +5621,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     if (W <= 1) return step(tokens[0], pos0);
     if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
+    kv_conv_advance((int64_t) pos0 + W);
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
     promo_rr_ = c_.n_dense_lead + ((pos0 * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
@@ -5369,6 +5855,7 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
         mtp_done_ = pos0 + std::max(0, n - 1);
         return;
     }
+    kv_conv_advance((int64_t) pos0 + n);
     const Config& c = c_;
     const int E = c.n_embd, KL = c.kv_lora, R = c.n_rot;
     Gpu& g0 = gpus_[0];
@@ -5404,7 +5891,7 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
         hy::to_f16(gl.pf_cur, (size_t) E, T, E, gl.pf_x16, (size_t) E, gl.s);
         gemm_mat(gl, mtp_.layer.wkva, gl.pf_x16, T, gl.pf_tmp);
         k::kv_store_split(gl.pf_tmp, T, KL, R, mtp_.layer.kv_a_norm, c.eps, nullptr, pos0 + off + 1, c.rope_base,
-                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s);
+                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, gl.d_rope);
     }
     CK(cudaStreamSynchronize(gl.s));
     cudaFree(tmp_eh);
@@ -5475,6 +5962,7 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
 const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
     if (!mtp_loaded_) throw std::runtime_error("mtp_step called without --mtp");
     check_token_id(next_token, "mtp_step");
+    kv_conv_advance((int64_t) pos + 1);
     const Config& c = c_;
     const int E = c.n_embd;
     Gpu& g0 = gpus_[0];
@@ -5559,6 +6047,7 @@ std::string Model::detokenize(const std::vector<int>& ids) const {
 const char* Model::vision_room() const {
     if (!vision_ || !vision_->loaded()) return "none";
     const Gpu& g0 = gpus_[0];
+    if (elastic_kv_) return "free";   // (an elastic pool's tail is not a contiguous lent run: use cudaMalloc room)
     if (g0.vram_pool != nullptr && g0.vram_pool_bytes >= vision_->max_room_bytes()) return "tail";
     return "free";
 }
@@ -5588,7 +6077,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
     };
     std::vector<RestoreLayer> to_restore;
 
-    if (g0.vram_pool != nullptr && g0.vram_pool_bytes >= need) {
+    if (!elastic_kv_ && g0.vram_pool != nullptr && g0.vram_pool_bytes >= need) {
         cut = g0.vram_pool_bytes - need;
         bool can_lend = true;
         for (int il = std::max(g0.l0, c_.n_dense_lead); il < g0.l1; ++il) {
@@ -5662,7 +6151,7 @@ bool Model::vlend(size_t& lent_mib, std::string& err) {
     CK(cudaStreamSynchronize(g0.s_copy));
     const size_t need = vision_->max_room_bytes();
     vlend_saved_.clear();
-    if (g0.vram_pool != nullptr && g0.vram_pool_bytes >= need) {
+    if (!elastic_kv_ && g0.vram_pool != nullptr && g0.vram_pool_bytes >= need) {
         const size_t cut = g0.vram_pool_bytes - need;
         for (int il = std::max(g0.l0, c_.n_dense_lead); il < g0.l1; ++il) {
             Layer& l = layer_at(0, il);
@@ -5785,6 +6274,25 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
             if (snap.mla_lat[i].size() > max_lat_bytes || snap.mla_kpe[i].size() > max_kpe_elems)
                 throw std::runtime_error("restore_kda_snapshot: MLA buffer exceeds GPU KV allocation");
         }
+        // (a restore point that runs past the trained context holds its k_pe rows on the YaRN level: loading it
+        //  into a start without elastic YaRN would read them through the wrong rotation - refuse, fail the request)
+        if (c_.ctx_train > 0 && (int64_t) snap.tokens.size() > c_.ctx_train && !yarn_elastic_)
+            throw std::runtime_error(
+                "restore_kda_snapshot: this restore point runs past the trained " + std::to_string(c_.ctx_train) +
+                " positions and its keys sit on the elastic-YaRN level, which this start does not have");
+    }
+    // elastic KV: back the span the restore writes before writing it
+    if (elastic_kv_) {
+        const int64_t n_snap = std::min<int64_t>((int64_t) snap.tokens.size(), (int64_t) o_.ctx);
+        std::vector<int64_t> was(gpus_.size());
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            was[gi] = gp.kv_backed;
+            if (kv_back_gpu(gp, n_snap)) continue;
+            for (size_t rj = 0; rj <= gi; ++rj) kv_unback_gpu(gpus_[rj], was[rj]);
+            throw RouteError("ling: out of VRAM backing the context for a restore point of " +
+                             std::to_string(n_snap) + " positions");
+        }
     }
     size_t ki = 0, mi = 0;
     for (int il = 0; il < c.n_layers; ++il) {
@@ -5810,6 +6318,17 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     images_.clear();
     mtp_done_ = 0;
     mtp_tokens_ = snap.tokens;
+    // the conversation's rope level comes back with the rows: past the trained length they were stored on the
+    // YaRN level (save-time level == token count > ctx_train, and a level never lowers inside one conversation) -
+    // except an M-RoPE conversation's: rope_raise never runs for one, so its rows are plain however long the
+    // snapshot is, and it must come back on the plain level (queries plain against keys plain)
+    conv_hi_ = (int) std::min<int64_t>((int64_t) snap.tokens.size(), (int64_t) o_.ctx);
+    conv_mrope_ = !snap.pics.empty() || snap.rope_delta != 0;
+    rope_level_ = (yarn_elastic_ && !snap.mla_lat.empty() && !conv_mrope_ && c_.ctx_train > 0 &&
+                   (int64_t) snap.tokens.size() > c_.ctx_train)
+                      ? 1
+                      : 0;
+    for (auto& gp : gpus_) rope_apply_level(gp, gp.s);
 }
 
 bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const {

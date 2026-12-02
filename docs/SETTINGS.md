@@ -2437,6 +2437,16 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
+## Ling-3.2-air (saguaro-ling)
+
+Engine `saguaro-ling` (`src/ling`), run and set up per [LING.md](LING.md). The elastic knobs go in the config's
+`"env"` block; `1` turns a switch on, `0` off, unset the default. The family of the GLM elastic rows above.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_LING_ELASTIC_KV` | on where it works (CUDA, the driver's virtual-memory management on every card of the split, none of them an APU) | the MLA layers' latent caches are one address-space reservation a card the size of the whole `--ctx`, and physical pages follow the conversation: a context not in use costs no VRAM (until this, every MLA layer paid its whole `--ctx` cache at the load, ~1.15 GB a layer at 1M). When the cache reaches into the expert pool's room the pool gives way (the layer with the most giveable slots, never below the route's experts plus two spares, only layers whose experts have a RAM/SSD copy to refill from); a span the cards still cannot back fails the request (ERR, the engine stays up) and rolls the cards that grew back. Off (`0`, or silently where the gate does not hold): the static per-layer caches as before - the same answers either way |
+| `SAGUARO_LING_YARN_ELASTIC` | on when the context passes the trained length (`--ctx` > 262144) | the Ling rope has no trained extension; past 262144 the engine runs elastic YaRN (QFN's scheme): below the trained length every bit is the plain rotation, a conversation that crosses it re-rotates its stored k_pe rows to the YaRN level once (factor `--ctx` / 262144) and walks on - the continuation answers like the same conversation on a yarn-off start up to the crossing. Restore points that run past the trained length need it: loading one into a start without it is refused (ERR, the request alone) rather than read through the wrong rotation. `0`: past the trained length the context simply fills |
+
 ## Live API prices (`live_prices`, `SAGUARO_LIVE_PRICES`) - off by default
 
 The web page's Saved line counts what the same tokens would have cost on each model's own API. **Off by default, and

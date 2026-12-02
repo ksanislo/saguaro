@@ -1134,7 +1134,26 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             const int best_snap = ling::sys::deepest_prefix_snap(snaps, r.ids, req_pic_sig);
             if (best_snap >= 0) {
                 beat("restore");
-                model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                // the restore's refusals (a > ctx_train snapshot on a yarn-less start, a span the elastic
+                // reservation cannot back) end the request here, not the serve loop: same ERR + DONE cancel
+                // and recovery the prefill's catch below gives, or the engine would die on a refused snapshot
+                try {
+                    model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                } catch (const ling::GpuFaultError& e) {
+                    std::printf("ERR %s\nDONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", e.what(), r.ids.size());
+                    std::fflush(stdout);
+                    g_wd_busy.store(false);
+                    return 3;
+                } catch (const std::exception& e) {
+                    std::printf("ERR restore failed: %s\nDONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", e.what(),
+                                r.ids.size());
+                    std::fflush(stdout);
+                    live_tokens.clear();
+                    live_pics.clear();
+                    model.reset();
+                    g_wd_busy.store(false);
+                    continue;
+                }
                 reused = snaps[(size_t) best_snap].tokens.size();
             } else {
                 model.reset();
