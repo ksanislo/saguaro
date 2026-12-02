@@ -9,6 +9,14 @@
 #   CFG=... ./tools/card_tests/p40_sweep.sh --dry-run                # the plan (switches, runs, wall estimate) only
 #   ./tools/card_tests/p40_sweep.sh --check-only                     # just the llama-swap gate: is the P40 free?
 #   CFG=... ./tools/card_tests/p40_sweep.sh --report-only            # the table from a finished or lost run's runs.jsonl
+#                                                                    # (name its folder: --out <that folder>)
+#   CFG=... ./tools/card_tests/p40_sweep.sh --out DIR                # the run's folder; the default is OUTSIDE the
+#                                                                    # tree the script runs from, under
+#                                                                    # ${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/<time>
+#                                                                    # (a sweep run from an install wrote 189 GB into
+#                                                                    # it on 12-02); an --out inside a tree that has a
+#                                                                    # saguaro-*.json next to saguaro.py is refused
+#                                                                    # unless --out-inside
 #   CFG=... ./tools/card_tests/p40_sweep.sh --warm                   # a throwaway FULL pass of the arm's own config
 #                                                                    # immediately before EVERY measured run: night 2
 #                                                                    # showed a run's speed state comes from what the
@@ -91,7 +99,10 @@
 # mapping at all, and bench the two together - they overlap.
 #
 # What it touches: a TEST COPY of the given config (its own session dir, its own engine log and server log, no
-# api_key, port 8091) under --out (default scratch/p40-sweep).  The live box's config, log and sessions are only read.
+# api_key, port 8091) under --out (default ${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/<time>, OUTSIDE the tree -
+# an --out inside an install, a tree with a saguaro-*.json next to saguaro.py, is refused unless --out-inside: the
+# 12-02 run from Paul's install left 189 GB of session folders inside it).  The live box's config, log and sessions
+# are only read.
 # The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
 # so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
 # call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
@@ -119,7 +130,11 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$ROOT_DIR" || exit 1
 . "$(dirname "${BASH_SOURCE[0]}")/health.sh"   # readiness: ready / loading / failed
 
-OUT=scratch/p40-sweep
+# the run's folder lives OUTSIDE the tree the script runs from: a sweep run from an install wrote 189 GB of
+# session folders into engines/qfn/p40-sweep and took the box to 99% (12-02).  --out moves it, --out-inside
+# allows an --out inside an install anyway; resume and --report-only then name the folder the plan printed.
+OUT=${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/$(date -u +%Y%m%d-%H%M%S)
+OUT_INSIDE=${OUT_INSIDE:-0}
 PAIRS=${PAIRS:-5}
 PORT=${PORT:-8091}
 PYTHON=${PYTHON:-/opt/llm/saguaro/.venv/bin/python}
@@ -144,6 +159,7 @@ ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=${2:?--out wants a folder}; shift 2 ;;
+        --out-inside) OUT_INSIDE=1; shift ;;
         --only) ONLY=${2:?--only wants NAME[=value](,NAME[=value]...)}; shift 2 ;;
         --pairs) PAIRS=${2:?--pairs wants a number}; shift 2 ;;
         --dry-run) DRY=1; shift ;;
@@ -155,6 +171,33 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$OUT" in ""|.|..) echo "--out wants a dedicated folder, not '$OUT'"; exit 1 ;; esac
+
+is_install_tree() {   # saguaro.py with a saguaro-*.json beside it: that is an install - the tree Paul's box
+                      # runs production from, and the one the 12-02 sweep filled with 189 GB of session folders
+    local d=$1
+    [ -f "$d/saguaro.py" ] || return 1
+    ls "$d"/saguaro-*.json >/dev/null 2>&1
+}
+out_in_install() {   # out_in_install <path>: the path itself or any parent an install?  prints that tree.
+                     # The path may not exist yet, so this walks the NAME, never the filesystem below it
+    local p=$1 d
+    case "$p" in /*) : ;; *) p=$ROOT_DIR/$p ;; esac
+    p=${p%/}
+    d=$p
+    while :; do
+        is_install_tree "$d" && { printf '%s\n' "$d"; return 0; }
+        [ "$d" = "/" ] && break
+        d=${d%/*}
+        [ -n "$d" ] || d=/
+    done
+    return 1
+}
+if [ "$OUT_INSIDE" != 1 ] && INSTALL=$(out_in_install "$OUT"); then
+    echo "--out $OUT is inside the install $INSTALL (saguaro.py with a saguaro-*.json beside it): the 12-02"
+    echo "sweep filled an install like that with 189 GB. Point --out outside the tree, or --out-inside if you"
+    echo "really mean to write there" >&2
+    exit 1
+fi
 
 DEFAULT_SWITCHES="SAGUARO_ADAPT_NOWAIT=1
 SAGUARO_ADAPT_LAG=2
