@@ -601,6 +601,45 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   if(WIN32 AND MAYA_ENABLE_CUDA)
     target_link_libraries(maya_engine PRIVATE dxgi)
   endif()
+  if(MAYA_ENABLE_HIP)   # (G20, PLAN-g20-glm-amd-elastic: the elastic state and the elastic expert pool (src/core/
+                        #  glm_multi.cu) grow on hipMemAddressReserve / hipMemCreate / hipMemMap when this ROCm
+                        #  ships them, as saguaro-hy4's and saguaro-ik2's growing K / V do; where a piece is
+                        #  missing GLM keeps the static carve it has always kept on AMD and says so at the load)
+    set(_glm_hip_vmm OFF)
+    if(TARGET hip::host)
+      include(CheckCXXSourceCompiles)
+      get_target_property(_glm_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+      if(NOT _glm_hip_inc OR _glm_hip_inc MATCHES "NOTFOUND")
+        set(_glm_hip_inc)
+      endif()
+      set(_glm_req_inc "${CMAKE_REQUIRED_INCLUDES}")
+      set(_glm_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+      set(CMAKE_REQUIRED_INCLUDES "${_glm_hip_inc}")
+      set(CMAKE_REQUIRED_LIBRARIES hip::host)
+      check_cxx_source_compiles("
+#include <hip/hip_runtime.h>
+int main() {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned; p.location.type = hipMemLocationTypeDevice; p.location.id = 0;
+    size_t g = 0; hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended);
+    hipDeviceptr_t d = 0; hipMemGenericAllocationHandle_t h = 0; int vm = 0;
+    hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, 0);
+    hipMemAddressReserve(&d, g, 0, 0, 0); hipMemCreate(&h, g, &p, 0); hipMemMap(d, g, 0, h, 0);
+    hipMemAccessDesc a{}; a.location.type = hipMemLocationTypeDevice; a.location.id = 0;
+    a.flags = hipMemAccessFlagsProtReadWrite; hipMemSetAccess(d, g, &a, 1);
+    hipMemUnmap(d, g); hipMemRelease(h); hipMemAddressFree(d, g); return vm;
+}" GLM_HIP_HAS_VMM)
+      set(CMAKE_REQUIRED_INCLUDES "${_glm_req_inc}")
+      set(CMAKE_REQUIRED_LIBRARIES "${_glm_req_libs}")
+      set(_glm_hip_vmm ${GLM_HIP_HAS_VMM})
+    endif()
+    if(_glm_hip_vmm)
+      target_compile_definitions(maya_engine PRIVATE SAGUARO_GLM_HIP_VMM=1)
+      message(STATUS "Saguaro: saguaro-glm grows its state on HIP virtual memory")
+    else()
+      message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-glm keeps its state one carve")
+    endif()
+  endif()
   if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
     # the DFlash2 drafter against a CPU float forward of the same GGUF (glm_dflash_test <draft.gguf>; needs a GPU)
     add_executable(glm_dflash_test tests/glm_dflash_test.cu)

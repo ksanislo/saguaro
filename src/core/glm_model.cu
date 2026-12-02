@@ -1835,9 +1835,11 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
     // is backed at load; the other sequences and every context-sized cache come out of the budget per card - with the
     // elastic pool a fixed amount, without it one whole context's (per DSA layer)
     double el_card = 0.0;
-    // (load_pack lays the state out elastically unless SAGUARO_GLM_ELASTIC says off - CUDA only; on HIP the static
-    //  layout above is what loads whatever the environment says, so the split must price it)
-#if defined(MAYA_USE_HIP)
+    // (load_pack lays the state out elastically unless SAGUARO_GLM_ELASTIC says off - CUDA's virtual memory, and
+    //  since G20 ROCm's too where this build has hipMemCreate / hipMemMap (SAGUARO_GLM_HIP_VMM, src/core/
+    //  glm_multi.cu); on a HIP build without them the static layout above is what loads whatever the environment
+    //  says, so the split must price it)
+#if defined(MAYA_USE_HIP) && !defined(SAGUARO_GLM_HIP_VMM)
     const bool el_plan = false;
 #else
     const bool el_plan = glmfast::glm_env_default_on(getenv("SAGUARO_GLM_ELASTIC"));   // (the same words as load_pack)
@@ -3875,13 +3877,16 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // SAGUARO_GLM_ELASTIC (on by default since 1.2.5; an explicit off - 0 / false / off / no, any case, "" too -
     // turns it off; "on"/"yes"/"true" keep it on, as every other house switch: atoi's read turned `=on` into OFF):
     // the state reserves the whole context and backs its context-sized caches as they fill (src/core/glm_multi.cu)
-    // - the layout above is replaced by the elastic one.  CUDA only: HIP keeps the static state (el_create says so
-    // there), and an unset environment asks for nothing, so HIP stays quiet about it unless SAGUARO_GLM_ELASTIC
-    // names it explicitly (the words: glmfast::glm_env_explicit_on, checked in tests/glm_memory_test.cpp)
+    // - the layout above is replaced by the elastic one.  CUDA's virtual memory, and since G20 ROCm's too where
+    // this HIP build has hipMemCreate / hipMemMap (SAGUARO_GLM_HIP_VMM, checked at configure): the same default
+    // there, and el_create names why - reserve / granule / driver answer - when the card or the runtime refuses
+    // and the static state loads instead.  A HIP build without that API keeps the old reading: an unset
+    // environment asks for nothing, so it stays quiet unless SAGUARO_GLM_ELASTIC names it explicitly
+    // (the words: glmfast::glm_env_explicit_on, checked in tests/glm_memory_test.cpp)
     const char* el_env = getenv("SAGUARO_GLM_ELASTIC");
     SeqCtx ec;
     std::string el_err;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) && !defined(SAGUARO_GLM_HIP_VMM)
     const bool el_want = fast_mode_ && glmfast::glm_env_explicit_on(el_env);
 #else
     const bool el_want = fast_mode_ && glmfast::glm_env_default_on(el_env);

@@ -84,6 +84,16 @@ Based on Project Maya v1.1.88. 1.2.6 with one fix.
   time its read has actually run - under `--parallel` the pass clock leaves out the waits between passes and the
   other conversations' steps. serve/server.py's `_pp_read_fields` took these for GLM, DeepSeek and MiniMax; an old
   server reads the positional fields exactly as before.
+- **GLM-5.3-Flash's elastic contexts on AMD:** the elastic state and the elastic expert pool (SAGUARO_GLM_ELASTIC,
+  src/core/glm_multi.cu) were CUDA's virtual memory only, so the AMD configs wrote `SAGUARO_GLM_ELASTIC=0` and a
+  big context was carved whole at the load there - against the house rule that a context not in use costs nothing.
+  They now grow on ROCm's virtual memory too, in the shape the RX 9070 XT accepted for Hy4-Flash's K / V in 1.2.6
+  (whole 2 MiB granule steps, a reservation taken at alignment 0, the access grant from the reservation's base over
+  its whole backed prefix where a grow extends that prefix and the grow's own span where it does not, give-backs
+  one allocation an unmap, and a refused grow naming the HIP call and its code), behind a configure check like
+  hy4's and ik2's (`SAGUARO_GLM_HIP_VMM`); where a ROCm has no `hipMemCreate` / `hipMemMap` the static carve stays.
+  The setup stops writing `SAGUARO_GLM_ELASTIC=0` into AMD configs (`tools/test_maya_hip.py` pins the new env);
+  the card runs are owed (an AMD elastic-context start, grows across a long read, the give-back freeing VRAM).
 
 ### Saguaro 1.2.6 (2026-12-02)
 
