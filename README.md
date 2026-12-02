@@ -53,21 +53,10 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
 <details>
 <summary><b>See it run</b> - <code>./saguaro.sh monitor</code> on the 4x T4</summary>
 
-```text
-Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16
+<img src="docs/media/monitor-4xT4.svg" width="860" alt="./saguaro.sh monitor on 4x Tesla T4: four agent chats writing at 96.6 tokens/s in total">
 
-DECODE · TOK/S                                              PREFILL · TOK/S
- 49.6                                                       0.0
- 2 chats · peak   107 · all chats   32.6                    last   70.8 · peak  134k
+<sub>A real moment, not staged: four coding agents working on Saguaro itself, Qwen3.8-Flash-Next UD-Q4_K_XL on 4x Tesla T4 (PCIe Gen3), 12-02.</sub>
 
- GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s
- GPU 0  0-10   ████████████████ 15.7/16.0  40% 70.9/70    58°C         2
- GPU 1  11-23  ████████████████ 15.7/16.0  42% 50.4/70    63°C         2
- GPU 2  24-35  ████████████████ 15.7/16.0  36% 44.6/70    55°C         1
- GPU 3  36-47  ████████████████ 15.7/16.0  61% 66.9/70    61°C       288
-
- EXPERTS  67.9% VRAM ████████████████████████████████████████   61.2 tok/s ·  12.1 ms/tok RAM ·   0.0 tok/s SSD
-```
 </details>
 
 ---
