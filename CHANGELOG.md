@@ -56,8 +56,8 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   extrapolation (the compressed layers run the pack's YaRN, the MLA layers plain RoPE - [ERNIE55.md §4](docs/ERNIE55.md)).
   Measured on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode 17.3-20.4 tokens/s,
   prompts ~280-350; with an AMD card beside the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`:
-   an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
-   ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
+  an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
+  ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
 - **Ling-3.2-air elastic K/V + drafter: the drafter's context cache now stands inside the reservation** (the 12-02
   T4 smoke's load failure, the 1.2.6 blocker): the elastic K/V reserves the context's whole address space once at
   the load and backs it granule by granule as the conversation grows, but the MTP drafter's own lat/k_pe regions
