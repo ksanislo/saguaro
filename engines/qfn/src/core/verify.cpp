@@ -4468,16 +4468,22 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         // entry). This site's own cudaStreamSynchronize below - inside the hold even on the ordinary path -
         // is outside it now too.
         cudaError_t le = cudaSuccess;
+        const auto ckey = bkey(last_rows_, S, row_base_);
         for (int attempt = 0;; ++attempt) {
-            if (host_epoch_stale()) {
-                drop_host_graphs();
-                if (!capture_commit_batch(last_rows_, S, row_base_, err)) return false;
-            }
+            if (host_epoch_stale()) drop_host_graphs();
+            const auto have = commit_bm_.find(ckey);   // (as commit_deferred: a drop by another window leaves it gone)
+            if ((have == commit_bm_.end() || have->second == nullptr) && !capture_commit_batch(last_rows_, S, row_base_, err))
+                return false;
             const HostGateSet gates = host_gates_rows(last_rows_, S);
             HostGateSet::Guard gate_guard(gates);
             if (!host_epoch_stale()) {
-                le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
-                break;
+                const auto ce = commit_bm_.find(ckey);
+                if (ce != commit_bm_.end() && ce->second != nullptr) {
+                    le = cudaGraphLaunch(ce->second, cs_);
+                    break;
+                }
+                if (attempt >= 2) { err = "verify: the batch commit lost its commit graph"; return false; }
+                continue;
             }
             if (attempt >= 2) { err = "verify: the batch commit found the host copies re-registered since capture"; return false; }
         }
@@ -4689,17 +4695,22 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
     }
     cudaError_t le = cudaSuccess;
     for (int attempt = 0;; ++attempt) {
-        if (host_epoch_stale()) {
-            drop_host_graphs();
-            if (!capture_commit_batch(w.rows, w.S, hbase, err)) return false;
-        }
+        if (host_epoch_stale()) drop_host_graphs();
+        // (another window's host grow drops every graph and re-stamps the epoch before this commit runs: the epoch
+        //  then reads fresh but this window's commit graph is gone - capture it again whenever it is missing)
+        const auto have = commit_bm_.find(w.key);
+        if ((have == commit_bm_.end() || have->second == nullptr) && !capture_commit_batch(w.rows, w.S, hbase, err))
+            return false;
         const HostGateSet gates = host_gates_rows(w.rows, w.S);
         HostGateSet::Guard gate_guard(gates);
         if (!host_epoch_stale()) {
             const auto ce = commit_bm_.find(w.key);
-            if (ce == commit_bm_.end() || ce->second == nullptr) { err = "verify: a deferred window lost its commit graph"; return false; }
-            le = cudaGraphLaunch(ce->second, cs_);
-            break;
+            if (ce != commit_bm_.end() && ce->second != nullptr) {
+                le = cudaGraphLaunch(ce->second, cs_);
+                break;
+            }
+            if (attempt >= 2) { err = "verify: a deferred window lost its commit graph"; return false; }
+            continue;
         }
         if (attempt >= 2) { err = "verify: the deferred batch commit found the host copies re-registered since capture"; return false; }
     }
