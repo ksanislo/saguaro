@@ -93,6 +93,24 @@ inline uint64_t vram_reserve_bytes(uint64_t row_bytes_total, uint64_t gran) {
     return round_up(row_bytes_total, gran == 0 ? kPage : std::max<uint64_t>(gran, kPage));
 }
 
+// (G15) the allocation step a HIP grow asks the driver for, from the granularity the driver reports as its
+// MINIMUM: at least 2 MiB, rounded up to a whole number of the minimum.  This is QFN's proven AMD shape
+// (engines/qfn/src/core/vmm.cpp: "gfx1201 reports a 4 KiB minimum granularity; the elastic range works in
+// 2 MiB chunks like CUDA's (any multiple of the minimum)"), and the fix for the 12-01 sweep: gfx1201's
+// recommended granularity is not one the nit-5 guard can take, so hy4's vmm_granule fell to the 4 KiB minimum
+// and the small-scale grows - the indexer's pooled keys, a few hundred bytes a row - asked the driver for
+// tens-of-KiB allocations at KiB lines.  The card refused one ("cannot back 0 MiB more of layer 0's cache at
+// position 6144": a `len >> 20` of 0 is a grow under 1 MiB, whole numbers of a 4 KiB granule), and the only
+// AMD code that ever runs this API asks in 2 MiB steps or coarser (QFN's chunks, ik2's units rounded to the
+// recommended granule).  The RDNA 4 driver's backing pages are coarser than the minimum it reports; nothing
+// below this step is on the proven list.  A step of at least 1 MiB also keeps the message honest: a grow's
+// bytes are whole granules, so with this step a grow that maps anything maps at least 1 MiB - never "0 MiB".
+inline uint64_t hip_alloc_step(uint64_t min_gran) {
+    constexpr uint64_t kStep = 2ull << 20;   // (2 MiB: the coarsest thing both sibling engines never go under)
+    if (min_gran == 0) return kStep;         // (no reported minimum: the step itself; the support test is elsewhere)
+    return min_gran >= kStep ? min_gran : round_up(kStep, min_gran);
+}
+
 // A grow asked for `need` bytes of a reservation of `cap` (a whole number of granules): what the region holds after.
 // Already backed: nothing to do. Nothing backed: back the ask, rounded to a granule and at least one granule.
 // Already backing something: at least double it (O(log) map calls a conversation crossing the context pays, QFN's

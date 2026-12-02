@@ -404,9 +404,11 @@ size_t vmm_granule(int dev) {
 // check saguaro-ik2's growing K / V asks - CMakeLists.txt's HIP branch and src/ik2/ik2_vmm.hpp).  0: this GPU cannot
 // do it (the driver refuses the attribute or the granule), so the rows stay one whole-context allocation; else the
 // granule the reservation and each grow's bytes round to - ik2's granule_rounding (src/ik2/ik2_vmm.hpp:358-380):
-// the MINIMUM is the support test and the fallback, the RECOMMENDED one joins only when it is a power of two and
-// not below the minimum, since a recommended under the minimum would pass here and then refuse every grow's
-// hipMemCreate / hipMemMap instead of starting eager.
+// the MINIMUM is the support test, the RECOMMENDED one joins only when it is a power of two and not below the
+// minimum, since a recommended under the minimum would pass here and then refuse every grow's hipMemCreate /
+// hipMemMap instead of starting eager.  Since G15 every answer is floored at el::hip_alloc_step (2 MiB at least,
+// a whole number of the minimum): QFN's proven AMD chunk - the card that reported a 4 KiB minimum refused the
+// sub-megabyte grows that minimum produced.
 size_t vmm_granule(int dev) {
     int vm = 0;
     if (hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || vm == 0) {
@@ -422,12 +424,18 @@ size_t vmm_granule(int dev) {
         hipGetLastError();
         return 0;
     }
+    // (G15) the step is floored at QFN's proven 2 MiB AMD chunk (el::hip_alloc_step): gfx1201 reports a 4 KiB
+    // minimum and no recommended this guard can take, and grows rounded to that minimum - tens of KiB for the
+    // indexer's pooled keys at a position line - are what the 12-01 sweep's card refused at position 6144
+    // ("cannot back 0 MiB more of layer 0's cache"; the same run's MiB-scale rows grew at position 4096).
+    // A usable RECOMMENDED above the floor still wins, as the sibling engines' rounding rule keeps it.
+    const size_t step = el::hip_alloc_step(min);
     size_t rec = 0;
     if (hipMemGetAllocationGranularity(&rec, &p, hipMemAllocationGranularityRecommended) == hipSuccess && rec >= min &&
         (rec & (rec - 1)) == 0)
-        return rec;
+        return rec > step ? rec : step;
     hipGetLastError();
-    return min;
+    return step;
 }
 #endif  // MAYA_USE_HIP && SAGUARO_HY4_HIP_VMM
 
@@ -4488,18 +4496,33 @@ struct Model::Impl {
         std::mutex mu;
     };
     std::vector<std::unique_ptr<KvVmm>> kv_vmms;
+    // (G15) what the driver's last answer was, in its own words - ik2's card-row rule (src/ik2/ik2_vmm.hpp: the
+    // driver codes ride every err): the 12-01 sweep's "cannot back 0 MiB" said nothing a log could name, since
+    // a VMM-API refusal leaves the runtime's last error clean and the grown message was all the engine said.
+    // why names the call, hipGetErrorString names the answer (ik2's err_str does the same cast).
+    static void hip_why(std::string& why, const char* what, int rc, uint64_t bytes, uint64_t off) {
+        char wb[200];
+        std::snprintf(wb, sizeof wb, "%s refused: hip %d (%s), %llu KiB at %llu.%03llu MiB", what, rc,
+                      hipGetErrorString((hipError_t) rc), (unsigned long long) (bytes >> 10),
+                      (unsigned long long) (off >> 20), (unsigned long long) ((off % (1ull << 20)) / 1024));
+        why = wb;
+    }
     // back [off, off + bytes) of the reservation (a whole number of granules) with one new allocation
-    static bool kv_vmm_back(KvVmm& r, uint64_t off, uint64_t bytes) {
+    static bool kv_vmm_back(KvVmm& r, uint64_t off, uint64_t bytes, std::string& why) {
         hipMemAllocationProp p{};
         p.type = hipMemAllocationTypePinned;
         p.location.type = hipMemLocationTypeDevice;
         p.location.id = r.dev;
         hipMemGenericAllocationHandle_t h = 0;
-        if (hipMemCreate(&h, (size_t) bytes, &p, 0) != hipSuccess) {
+        int rc = hipMemCreate(&h, (size_t) bytes, &p, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemCreate", rc, bytes, off);
             hipGetLastError();
             return false;
         }
-        if (hipMemMap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, 0, h, 0) != hipSuccess) {
+        rc = hipMemMap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, 0, h, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemMap", rc, bytes, off);
             hipGetLastError();
             if (hipMemRelease(h) != hipSuccess) hipGetLastError();
             return false;
@@ -4509,7 +4532,9 @@ struct Model::Impl {
         a.location.type = hipMemLocationTypeDevice;
         a.location.id = r.dev;
         a.flags = hipMemAccessFlagsProtReadWrite;
-        if (hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1) != hipSuccess) {
+        rc = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemSetAccess", rc, bytes, off);
             hipGetLastError();
             if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
             return false;
@@ -4522,7 +4547,9 @@ struct Model::Impl {
         // before them - the wait is what guarantees the span is zero when a kernel first names it, and it costs
         // one wait per grow (O(log) over a conversation).
         if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
-        if (cudaMemset((char*) r.base + off, 0, (size_t) bytes) != cudaSuccess) {
+        const cudaError_t ms = cudaMemset((char*) r.base + off, 0, (size_t) bytes);
+        if (ms != cudaSuccess) {
+            hip_why(why, "cudaMemset after the map", (int) ms, bytes, off);   // (a runtime code: the string still names it)
             cudaGetLastError();
             if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
             return false;
@@ -4608,12 +4635,23 @@ struct Model::Impl {
         const uint64_t to = el::vram_backed(r.backed.load(), need, r.cap, r.gran);
         const uint64_t off = r.backed.load(), len = el::vram_map_bytes(off, to);
         if (len == 0) return true;
-        if (!kv_vmm_back(r, off, len)) {
-            char eb[256];
-            std::snprintf(eb, sizeof eb, "elastic KV rows: GPU %d cannot back %llu MiB more of layer %d's cache at "
-                          "position %lld (the VRAM is full: HY4_KV_VRAM_ELASTIC=0 pins it whole at the load instead)",
-                          r.dev, (unsigned long long) (len >> 20), l.il, (long long) end_pos);
+        std::string why;
+        if (!kv_vmm_back(r, off, len, why)) {
+            // (G15) the driver's answer and the card's free figure ride the line: "the VRAM is full" was a guess -
+            // the 12-01 sweep's refusal was a grow under 1 MiB (its len >> 20 said 0), and whether the next one is
+            // the driver refusing a shape or the memory really gone is exactly what the code and this reading say
+            size_t fr = 0, tot = 0;
+            if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); fr = tot = 0; }
+            char eb[512];
+            std::snprintf(eb, sizeof eb, "elastic KV rows: GPU %d cannot back %llu KiB more of layer %d's cache at "
+                          "position %lld (%s; the card has %.2f GB free of %.2f GB - if the driver refused the "
+                          "shape rather than the free memory, HY4_KV_VRAM_ELASTIC=0 pins it whole at the load)",
+                          r.dev, (unsigned long long) (len >> 10), l.il, (long long) end_pos,
+                          why.empty() ? "no driver answer" : why.c_str(), (double) fr / 1e9, (double) tot / 1e9);
             err = eb;
+            std::fprintf(stderr, "saguaro hy4: %s\n", eb);
+            std::fflush(stderr);
             return false;
         }
         r.backed.store(to, std::memory_order_relaxed);
