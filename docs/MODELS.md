@@ -257,7 +257,7 @@ The GGUF is read in place (`--gguf`, the file or its first shard) - no pack. Its
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| **Ling-3.2-air · Maya-S** (`ling-3.2-air-maya-s`): the experts in ~2 bits (IQ2_XXS) | 36.9 GB | NVIDIA sm_61+ (Pascal second class - the Tesla P40 / GTX 10 take the engine's FP32 / DP4A kernels; V100 / RTX 20 and newer, the Tesla T4 among them, the tensor-core ones), Linux and Windows; one AMD RDNA 3 / 3.5 / 4 GPU (Radeon RX 7000 / 9000, a Ryzen AI Max APU) under Linux once its HIP build is checked (the note above); about 48 GB of VRAM + RAM at its full 262K context |
+| **Ling-3.2-air · Maya-S** (`ling-3.2-air-maya-s`): the experts in ~2 bits (IQ2_XXS) | 36.9 GB | NVIDIA V100 / RTX 20 / Tesla T4 and newer (sm_70+; Pascal not yet - the engine does not build for it), Linux and Windows; one AMD RDNA 3 / 3.5 / 4 GPU (Radeon RX 7000 / 9000, a Ryzen AI Max APU) under Linux once its HIP build is checked (the note above); about 48 GB of VRAM + RAM at its full 262K context |
 | Ling-3.2-air · Maya-M (`ling-3.2-air-maya-m`): IQ2_S | 46.0 GB | the same engine; ~56 GB of memory at 262K |
 | Ling-3.2-air · Maya-L (`ling-3.2-air-maya-l`): IQ3_S, two shards | 59.2 GB | the same engine; ~68 GB of memory at 262K |
 
