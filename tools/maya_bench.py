@@ -256,8 +256,9 @@ def fingerprint_pair(a: dict, b: dict) -> tuple:
         said = lambda v: v if v is not None else "not said"     # noqa: E731
         if key == "expert_slots" and x is not None and y is not None and \
                 abs(x - y) <= max(EXPERT_SLOT_TOL_SLOTS, EXPERT_SLOT_TOL_PCT * max(x, y)):
-            note = (f"expert_slots {x} vs {y} ({y - x:+d}): allowed within the 1 % / {EXPERT_SLOT_TOL_SLOTS}-slot "
-                    "tolerance - the builds size their expert caches slightly differently")
+            note = (f"expert_slots {x} vs {y} ({y - x:+d}): allowed within the {EXPERT_SLOT_TOL_PCT * 100:g} % / "
+                    f"{EXPERT_SLOT_TOL_SLOTS}-slot tolerance - the builds size their expert caches slightly "
+                    "differently")
         else:
             bad.append(f"{key}={said(x)} vs {said(y)}")
     return bad, note
