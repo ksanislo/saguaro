@@ -49,9 +49,9 @@ def fixture(root: Path):
     (qfn / "src" / "program").mkdir(parents=True)
     (qfn / "CMakeLists.txt").write_text(
         "set(_k_srcs src/kernels/cuda/a.cu)\n"
-        "add_library(strata_kernels STATIC ${_k_srcs} src/kernels/cuda/b.cu)\n"
+        "add_library(qfn_kernels STATIC ${_k_srcs} src/kernels/cuda/b.cu)\n"
         "add_executable(strata src/program/generate.cpp)\n"
-        "target_link_libraries(strata PRIVATE strata_kernels)\n")
+        "target_link_libraries(strata PRIVATE qfn_kernels)\n")
     (qfn / "src" / "kernels" / "cuda" / "a.cu").write_text(
         "#include \"more.cuh\"\n"
         "__global__ void tc() {\n"
