@@ -7,8 +7,8 @@
 //   6. DirectGgufReader O_DIRECT + buffered + deterministic fallback + /dev/shm tmpfs
 //   7. GGUF fingerprint: same size + same first 64 KiB but different quant bytes / tensor table never collide
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
-//   9. serve control lines STOP / PAUSE / PAUSE keep / WRAP - what the stdin reader sets its flags from
-//     (ling_serve_wire.hpp, the pause the READY words announce)
+//   9. serve control lines STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP - what the stdin
+//     reader sets its flags from (ling_serve_wire.hpp, the pause and the multi routing the READY words announce)
 //  10. the one deepest-prefix restore rule: reuse and a cut read's keep point alike (ling_restore.hpp)
 //  11. default_restore_dir: the folder a serve run keeps its points in when nothing named --restore-dir
 //  12. the prefix rule's tie and pictures filter again + restore_snapshot_ram_bytes (the byte-budgeted cache)
@@ -918,22 +918,29 @@ static void test_serve_wire_control_lines() {
     // the words serve/server.py sends: stop() writes STOP, pause() writes PAUSE / PAUSE keep (its first slice), WRAP
     // closes the thinking when the server is stopping; the reader sets the flags classify_control_line names.
     const W::ControlHit stop0 = W::classify_control_line("STOP");
-    EXPECT(stop0.kind == W::Control::Stop && !stop0.keep, "STOP is a stop");
+    EXPECT(stop0.kind == W::Control::Stop && !stop0.keep && stop0.rid == 0, "STOP is a stop of every request");
     const W::ControlHit stop1 = W::classify_control_line("STOP 7");
-    EXPECT(stop1.kind == W::Control::Stop && !stop1.keep, "STOP <text> still stops (as the reader always did)");
+    EXPECT(stop1.kind == W::Control::Stop && !stop1.keep && stop1.rid == 7, "STOP <rid> stops that request alone");
+    const W::ControlHit stop2 = W::classify_control_line("STOP x");
+    EXPECT(stop2.kind == W::Control::Stop && stop2.rid == 0, "STOP <other text> still stops every one (the old form)");
     const W::ControlHit pause0 = W::classify_control_line("PAUSE");
-    EXPECT(pause0.kind == W::Control::Pause && !pause0.keep, "PAUSE is a pause");
+    EXPECT(pause0.kind == W::Control::Pause && !pause0.keep && pause0.rid == 0, "PAUSE is a pause");
     const W::ControlHit pause1 = W::classify_control_line("PAUSE keep");
-    EXPECT(pause1.kind == W::Control::Pause && pause1.keep, "PAUSE keep is the first slice's pause");
+    EXPECT(pause1.kind == W::Control::Pause && pause1.keep && pause1.rid == 0, "PAUSE keep is the first slice's pause");
     const W::ControlHit wrap0 = W::classify_control_line("WRAP");
     EXPECT(wrap0.kind == W::Control::Wrap && !wrap0.keep, "WRAP is the wrap");
+    // --parallel (L9, the multi wire serve/server.py routes per request, :2628 / :2744): `PAUSE <rid>` and
+    // `PAUSE <rid> keep` pause that one request; rid 0 never arrives (the server numbers requests from 1), and
+    // where it appears (a bare form) it means every request, as solo means the one in flight.
+    const W::ControlHit pause2 = W::classify_control_line("PAUSE 3");
+    EXPECT(pause2.kind == W::Control::Pause && !pause2.keep && pause2.rid == 3, "PAUSE <rid> pauses that request");
+    const W::ControlHit pause3 = W::classify_control_line("PAUSE 3 keep");
+    EXPECT(pause3.kind == W::Control::Pause && pause3.keep && pause3.rid == 3, "PAUSE <rid> keep is its first slice");
     // anything else is an ordinary line: it goes to the request queue, where an unknown word answers ERR.
-    // `PAUSE <rid>` is the multi engines' routing form - Ling's READY says no multi=, so the server never sends it
-    // and it stays an ordinary (rejected) line here, exactly like GLM ignoring a rid-less control line.
-    for (const char* l : {"", "quit", "QUIT", "pause", "Pause", "PAUSE 3", "PAUSE keep ", "PAUSEkeep", "PAUSEX",
-                          "WRAP x", "STOPX", "GEN 8 1,2", "VLEND"}) {
+    for (const char* l : {"", "quit", "QUIT", "pause", "Pause", "PAUSE keep ", "PAUSE 3 keep ", "PAUSE x",
+                          "PAUSE 3 keep x", "PAUSEkeep", "PAUSEX", "WRAP x", "STOPX", "GEN 8 1,2", "VLEND"}) {
         const W::ControlHit h = W::classify_control_line(l);
-        EXPECT(h.kind == W::Control::None && !h.keep, "not a control line: '%s'", l);
+        EXPECT(h.kind == W::Control::None && !h.keep && h.rid == 0, "not a control line: '%s'", l);
     }
     std::printf("PASS test_serve_wire_control_lines\n");
 }
@@ -1049,6 +1056,56 @@ static void test_elastic_kv_reservation_covers_drafter() {
     std::printf("PASS test_elastic_kv_reservation_covers_drafter\n");
 }
 
+static void test_elastic_kv_reservation_per_conversation() {
+    namespace X = ling::elastic;
+    // L9 (--parallel): one span a conversation inside one reservation - its two ctx-row regions a MLA layer and
+    // its OWN drafter pair (two drafting conversations must never share rows).  Same figures as the T4 test:
+    // 131072 ctx, fp16 rows 1024 + 128 B, 2 MiB granules, 2 MLA layers a GPU, the drafter on GPU3.
+    const size_t gran = (size_t) 2 << 20, ctx = 131072, lat = 1024, kpe = 128;
+    const X::Span one = X::reserve_span(ctx, lat, kpe, gran, 2, true);
+    const X::MultiSpan m1 = X::reserve_span_multi(ctx, lat, kpe, gran, 2, true, 1);
+    EXPECT(m1.regions == one.regions && m1.va == one.va, "one conversation: exactly the single-span layout");
+    EXPECT(m1.drafter_of(0) == one.drafter, "one conversation: the drafter keeps its region index");
+
+    const int nc = 3;
+    const X::MultiSpan m = X::reserve_span_multi(ctx, lat, kpe, gran, 2, true, nc);
+    EXPECT(m.regions_per_conv == 6 && m.regions.size() == (size_t) nc * 6,
+           "three conversations: six regions each (two MLA pairs + the drafter's pair)");
+    EXPECT(m.va == one.va * (uint64_t) nc, "the reservation is three single-span reservations concatenated");
+    for (int c = 0; c < nc; ++c) {
+        const X::Span s = X::reserve_span(ctx, lat, kpe, gran, 2, true);
+        EXPECT(m.drafter_of(c) == (int) (m.base(c) + 4), "conv %d: its own drafter pair at its span's end", c);
+        for (size_t r = 0; r < m.regions_per_conv; ++r) {
+            const X::Region& got = m.regions[m.base((size_t) c) + r];
+            const X::Region& want = s.regions[r];
+            EXPECT(got.cap == want.cap && got.row == want.row, "conv %d region %zu: the single span's sizes", c, r);
+            EXPECT(got.off % gran == 0 && got.cap % gran == 0, "conv %d region %zu: granule-bounded", c, r);
+            EXPECT(got.off + got.cap <= m.va, "conv %d region %zu: inside the reservation", c, r);
+            const size_t gi = m.base(c) + r;
+            EXPECT(gi == 0 || m.regions[gi].off == m.regions[gi - 1].off + m.regions[gi - 1].cap,
+                   "conv %d region %zu: no gap behind its neighbour", c, r);
+        }
+        // the per-conversation backing: rows [0, n) of conv c's lat region i stand inside its region
+        const X::Region& l0 = m.regions[m.lat_of(c, 0)];
+        const uint64_t back = std::min<uint64_t>(l0.cap, (uint64_t) X::align_up(ctx / 4 * l0.row, gran));
+        EXPECT(l0.off + back <= l0.off + l0.cap && l0.off + back <= m.va,
+               "conv %d: a quarter-ctx of lat rows backs inside its own region", c);
+    }
+    // the conversations' spans do not overlap: conv c+1 begins where conv c ends, the drafter's pair between
+    for (int c = 1; c < nc; ++c)
+        EXPECT(m.regions[m.base(c)].off == m.regions[m.base(c) - 1].off + m.regions[m.base(c) - 1].cap,
+               "conv %d begins where conv %d ends (no overlap)", c, c - 1);
+    // no drafter on this GPU: -1 a conversation and the spans are the trunk pairs alone
+    const X::MultiSpan nd = X::reserve_span_multi(ctx, lat, kpe, gran, 2, false, 2);
+    EXPECT(nd.drafter_of(0) < 0 && nd.drafter_of(1) < 0, "no drafter here: no conversation has one");
+    EXPECT(nd.regions.size() == 8 && nd.regions_per_conv == 4 && nd.va == 2 * (one.va - 144ull * (1 << 20)),
+           "no drafter here: two MLA pairs a conversation (four regions), each span a trunk span");
+    // a one-token ctx still costs a granule per region, times every conversation (h vectors never size to zero)
+    const X::MultiSpan t = X::reserve_span_multi(1, 10, 10, gran, 1, true, 2);
+    EXPECT(t.regions.size() == 8 && t.va == 8 * gran, "a one-token ctx: a granule per region per conversation");
+    std::printf("PASS test_elastic_kv_reservation_per_conversation\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
@@ -1064,6 +1121,7 @@ int main() {
     test_serve_wire_control_lines();
     test_deepest_prefix_snap_rule();
     test_elastic_kv_reservation_covers_drafter();
+    test_elastic_kv_reservation_per_conversation();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
