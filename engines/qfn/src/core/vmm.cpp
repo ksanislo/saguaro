@@ -1,7 +1,7 @@
 #include "strata/core/vmm.hpp"
 #include "strata/core/vmm_exit.hpp"   // P124e round 9 (manager card): do not call a torn-down runtime at exit
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906) && !defined(SAGUARO_GPU_METAL)
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -246,7 +246,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 // HIP (ROCm 6+): the same elastic range through hipMemAddressReserve / hipMemCreate / hipMemMap / hipMemSetAccess.  Available
 // only where the device reports virtual memory management support (SAGUARO_HIP_VMM=0 turns it off): --kv-grow stays off
 // otherwise, as before.  Everything else (Metal, gfx906, ROCm older than 6): no virtual memory, the elastic K/V stays off.
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
 
@@ -255,7 +255,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <mutex>
 #endif
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
+#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
 namespace strata::core {
 namespace {
 struct Api {

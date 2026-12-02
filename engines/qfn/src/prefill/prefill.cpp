@@ -2,12 +2,13 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
 #include "strata/prefill/warm_policy.hpp"
 #include "strata/prefill/kv_prefix_keep.hpp"
 #include "strata/core/read_backing.hpp"
+#include "strata/program/layer_pause.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -71,7 +72,7 @@
 #include <utility>
 #include <vector>
 
-#ifndef STRATA_PREFILL_MMQ
+#ifndef SAGUARO_PREFILL_MMQ
 // A build without the llama.cpp sources (no SAGUARO_NATIVE_EXPERTS): no MMQ, the FP16 expert path everywhere.
 namespace strata::prefill::mmq {
 bool built() { return false; }
@@ -102,7 +103,7 @@ size_t direct_slot_guard() { return 0; }
 void prep_group(const GuardTab&, size_t, void*, void*, size_t, void*) {}
 }  // namespace strata::prefill::mmq
 #endif
-#ifndef STRATA_PREFILL_FUSED
+#ifndef SAGUARO_PREFILL_FUSED
 // #136: the fused int8 experts are CUDA-only (HIP and builds without MMQ keep the MMQ / FP16 paths)
 namespace strata::prefill::fused {
 bool built() { return false; }
@@ -121,7 +122,7 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
 }  // namespace strata::prefill::fused
 #endif
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 // The Metal backend reads a prompt through its decode window (metal/src/engine/window.cpp): init keeps the chunk, run
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {
@@ -321,7 +322,7 @@ inline int ring_budget_slots() {
 }
 inline int ring_slots(size_t T) {
     const char* v = std::getenv("SAGUARO_PREFILL_RING");
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; SAGUARO_HIP_WMMA=1 or auto elsewhere / forced, on a card that
     // has it) a 96-slot ring: measured with it, 9070 XT 4K prompts 718 -> 1,211 tok/s (16K 1,949 -> 2,032), R9700 4K 2,426 -> 2,483 (16K the same)
     static const bool wmma = strata::kernels::qsa_prompt_attn_matrix_cores_requested();
@@ -1185,6 +1186,7 @@ void Prefill::reset() {
     release();
     impl_.reset(new Impl);
     stats_ = PrefillStats{};
+    pause_ = SavedPause{};   // P125j: the buffers it rows would go back into are gone
 }
 
 void Prefill::release() {
@@ -1467,7 +1469,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
 void warm_gemm_libraries(int device) {
     static const bool off = [] { const char* e = std::getenv("SAGUARO_PREFILL_WARM"); return e != nullptr && e[0] == '0'; }();
     if (off) return;
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     // #3204: not when the process sees cards of more than one architecture (gfx1151 + gfx1201: prompts -25%); see
     // warm_policy.hpp.  SAGUARO_PREFILL_WARM=1 asks for it anyway.
     static const bool arch_ok = [] {
@@ -1532,7 +1534,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, bool borrow_spill) {
     Impl& m = *impl_;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
     (void) borrow_bytes;
     m.T = chunk > 0 ? chunk : 1;
@@ -1942,6 +1944,38 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 }
 
 int64_t Prefill::chunk() const { return impl_->T; }
+
+bool Prefill::layer_pause_wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_LAYER_PAUSE");
+        return v == nullptr || std::atoi(v) != 0;   // default on; 0 = the plain between-chunk stop
+    }();
+    return on;
+}
+
+int64_t Prefill::paused_chunk() const { return pause_.tokens > 0 ? pause_.pos0 : -1; }
+int64_t Prefill::paused_layer() const { return pause_.tokens > 0 ? pause_.layer : -1; }
+int64_t Prefill::paused_tokens() const { return pause_.tokens; }
+int64_t Prefill::paused_chunk_index() const { return pause_.tokens > 0 ? pause_.chunk : -1; }
+
+void Prefill::take_pause_rows(std::vector<float>& rows) {
+    rows = std::move(pause_.rows);
+    pause_ = SavedPause{};   // with the rows gone the record means nothing: keep the two in step
+}
+
+size_t Prefill::pause_rows_bytes() const { return pause_.rows.size() * sizeof(float); }
+
+bool Prefill::give_pause(int64_t pos0, int64_t layer, int64_t tokens, std::vector<float>&& rows) {
+    pause_ = SavedPause{};
+    if (tokens <= 0 || rows.empty()) return false;
+    pause_.pos0 = pos0;
+    pause_.layer = layer;
+    pause_.tokens = tokens;
+    pause_.rows = std::move(rows);
+    return true;
+}
+
+void Prefill::clear_pause() { pause_ = SavedPause{}; }
 int64_t Prefill::stage_cells() const { return impl_->stage_cells; }
 void Prefill::set_backed_limit(bool on) { if (impl_ != nullptr) impl_->check_backed = on; }
 bool Prefill::kv_keep_wanted() { return kv_keep_env(); }
@@ -1981,7 +2015,7 @@ core::SessionState& Prefill::session() const { return *impl_->ss; }
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) m; (void) mtp; (void) R_rows; (void) next_tokens; (void) n; (void) cell0; (void) err;
     if (why) *why = "the Metal window feeds the draft layer itself";
     return false;
@@ -2138,11 +2172,17 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
+        // P125z2: the drafter's prompt rows [c0, c0+nb) write the elastic host copy too: same gate, same
+        // bound - suppressed (with a ring event) when the registration does not cover them.
+        strata::core::HostGateGuard dhost_gate(st.host_gate);
+        const bool dhost_covers = qsa_host_write_covers(st, c0 + nb + s.page_size);   // (inside the gate: review #12 F2)
         if (st.kv_q4) {
-            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
+            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs,
+                                          dhost_covers ? &st.host : nullptr);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                      dhost_covers ? &st.host : nullptr);
         }
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -2741,7 +2781,7 @@ std::string Prefill::enable_peer_handoff() {
 }
 void Prefill::set_share_default_max(int64_t tokens) { g_share_default_max = std::max<int64_t>(kStreamAllMinDefault, tokens); }
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
         g_share_default = true;
         std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks below %lld tokens (the idle CPU "
@@ -2951,6 +2991,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const auto& stop_cb = job ? job->should_stop : should_stop;
     const auto& layer_cb = job ? job->on_layer_pass : on_layer_pass;   // U5 read heartbeat (output only)
     const float* const* const embd_rows = job ? job->embd_rows : this->embd_rows;
+    // P125j: a STOP taken between a chunk's LAYER passes, not only before the chunk.  Only a path that owns
+    // its own rows can pause this way: a queued job, a batched chunk or a stage reading handed-off rows ends
+    // its run in ways (hand-offs, per-segment callbacks) the saved rows do not cover, and picture rows
+    // upload per chunk.  A layer split's HEAD qualifies (P125m, the card's --layer-split box): the pause is
+    // taken INSIDE a chunk whose rows have not left this stage - returning ends the run before the chunk's
+    // hand-off and before any later chunk launches, and the chunks already handed on (one per later stage)
+    // go on reading: a stage run never consults should_stop (only the head's is wired), and Prefill::run
+    // drains them (drain_pipeline) before the caller keeps the read.  So every chunk before the paused one
+    // ends fully written through every layer, the paused chunk holds the layers below the saved one, and
+    // the resume feeds its rows back HERE at that layer - the chunk goes down the pipe on its chunk end,
+    // which the later stages are seeing for the first time.  With SAGUARO_LAYER_PAUSE=0 (or no callback
+    // set) this is false for every run and nothing below runs.
+    const bool lp_on = !job && hand_in_ == nullptr && !bat && embd_rows == nullptr &&
+                       stop_between_layers != nullptr && layer_pause_wanted();
     for (size_t i = 0; i < std::max<size_t>(1, bsegs.size()); ++i) {
         const core::SessionState& x = bsegs.empty() ? ss : *bsegs[i].ss;
         if (job && &x != m.ss && m.ss->ple.ready() && !x.ple.ready() && stage_lb_ <= 1 && 1 < stage_le_) {
@@ -3045,9 +3099,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool fp_ok = false;
         if (ident && rec.staged_blocks > 0 && rec.fp_valid && m.keep_hash != nullptr && m.kv_copy != nullptr) {
             const uint64_t stored = m.keep_hash[(size_t) li];
-            strata::kernels::kv_host_block_match(pools_of(m.keep_reg[(size_t) li], m.ident_table), st.host, fmt,
-                                                 rec.staged_blocks - 1, stored, s, &m.keep_ok[(size_t) li],
-                                                 m.kv_copy);
+            {   // P125z2 review #11 F1: this fingerprint kernel READS the elastic host copy (on the side
+                // stream) - the same hazard the gate was built for, since a give-back's device sync drains
+                // only what it queued BEFORE it, so the enqueue crosses the pool's gate for the ENQUEUE and
+                // the guard closes before the sync below (a guard never spans a synchronize, FIX-FIRST 6).
+                strata::core::HostGateGuard host_gate(st.host_gate);
+                strata::kernels::kv_host_block_match(pools_of(m.keep_reg[(size_t) li], m.ident_table), st.host, fmt,
+                                                     rec.staged_blocks - 1, stored, s, &m.keep_ok[(size_t) li],
+                                                     m.kv_copy);
+            }
             fp_ok = cudaStreamSynchronize(m.kv_copy) == cudaSuccess && m.keep_ok[(size_t) li] != 0;
         }
         return strata::prefill::kv_keep_view(ident, fp_ok, rec.staged_blocks, m.keep_pages, p0, chunk,
@@ -3113,7 +3173,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     };
     if (hand_in_ == nullptr) stopped_at_ = -1;
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
     std::vector<int> tap_slot;
     if (!tap_layers_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
         if (tap_dev_ == nullptr &&
@@ -3146,7 +3206,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (std::getenv("SAGUARO_TRACE")) { std::fprintf(stderr, "saguaro trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
         const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
@@ -3188,8 +3248,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         }
+        // P125j: is this the chunk a run paused between two layers (or the one a park handed back)?  Its
+        // saved residual rows go up into m.R in place of the embeddings, and the layer loop below starts at
+        // the saved layer: the layers below it have already written this chunk's K/V cells, GDN/conv state
+        // and indexer tails into the session, so only the rows carry across the pause.  The PLE rows rebuild
+        // from the tokens as usual, and `normed` stays false, so the first half recomputes its norms from
+        // these rows.  A pause that does not match this run's shape is never wrong, only unapplied: the
+        // chunk is then read again whole, which rewrites the same cells (the PLE advance idempotent).  The
+        // decision sits at the chunk's top because the embeddings below are skipped on a resume, and the
+        // copy goes up on the compute stream and waits for it: a previous chunk's layer kernels (if any are
+        // still queued on m.cs) finish before the rows overwrite the buffer they read.
+        bool lp_resume = false;
+        int64_t l_from = LB;
+        if (lp_on && pause_.tokens > 0 && pause_.pos0 == pos0 + c0 && pause_.layer > LB && pause_.layer < LE &&
+            strata::program::layer_pause::resumes({pause_.chunk, pause_.layer, pause_.tokens}, c0, n, C) &&
+            pause_.rows.size() == (size_t) T * D &&
+            cudaMemcpyAsync(m.R, pause_.rows.data(), pause_.rows.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, m.cs) == cudaSuccess &&
+            cudaStreamSynchronize(m.cs) == cudaSuccess) {
+            lp_resume = true;
+            l_from = pause_.layer;
+            pause_ = SavedPause{};   // consumed: this chunk and every later one read in full from here on
+        }
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
+        if (!lp_resume) {   // P125j: a resumed chunk has its rows in m.R already - no embeddings for it
         bool batched = hand_in_ == nullptr && m.tok_dev != nullptr;
         const core::NativeEmbed* nemb = core::native_embed();
         const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
@@ -3248,16 +3331,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ++t;
             }
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
+        }   // (!lp_resume: the chunk's embeddings, or the rows a layer pause saved, are in m.R now)
+        if (!lp_resume && hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
-        // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
-        if (ple_on && !ple_next.valid())
+        // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt).
+        // P125j: a chunk that RESUMES above layer 1 runs no PLE block at all (m.ple_emb's only readers are the
+        // l == max(LB,1) blocks, which l_from skips), so its rows are neither gathered (~84 MB of SSD) nor landed
+        // (~84 MB of H2D) - and the next chunk's gather restarts at its own top, as it does after the first chunk.
+        const bool ple_reads = l_from <= std::max<int64_t>(LB, 1);   // ple_on means LB <= 1: this is l_from <= 1
+        if (ple_on && ple_reads && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
                 return ple_gather(c0, b, ple_next_err);
             });
-        bool ple_pending = ple_on;
+        bool ple_pending = ple_on && ple_reads;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
@@ -3303,9 +3391,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 int64_t lim = m.stage_cells;
                 if (m.check_backed) lim = std::min(lim, strata::core::session_backed_cells(*sg.ss));
                 if (sg.p0 + sg.n > lim) {
-                    err = "prefill: the K/V staging and the backed context hold " + std::to_string(lim) +
-                          " cells, the chunk reaches " + std::to_string(sg.p0 + sg.n) +
-                          " (its loan was laid out for a shorter read)";
+                    err = std::string("prefill: ") + std::string(strata::core::kRefusalStagingHold) + " " +
+                          std::to_string(lim) + " cells, the chunk reaches " + std::to_string(sg.p0 + sg.n) +
+                          " (" + std::string(strata::core::kRefusalLoanShort) + ")";
                     return false;
                 }
             }
@@ -3318,8 +3406,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
 
+        // P125x (card c3): seed the state ordinals at the first layer this chunk RUNS, not at the stage's
+        // first.  A chunk that resumes at layer l_from runs from there: counting its passes from zero would
+        // drive `qsa_states[qsa_index]` / `gdn_state + gdn_index` from an ordinal short by every QSA/GDN
+        // layer the resume skipped - each running layer would read the chunk's reused prefix from, and
+        // write its K/V cells into, ANOTHER layer's state (the layers below the pause hold this chunk's
+        // cells from the read's first pass, addressed by their own ordinals).  l_from == LB whenever the
+        // chunk is not a resume, and then this is exactly the seed the loop below already had.
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        strata::program::layer_pause::ordinals(l_from, [&](int64_t l) { return core::is_qsa_layer(g, l); },
+                                               qsa_index, gdn_index);
         int64_t kv_pending = -1, kv_pending_from = 0;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
             if (!kv_prefetch || p0 <= 0) return true;
@@ -3345,12 +3441,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     stg = &m.keep_reg[(size_t) li];
                     from_block = kv_keep_decide(state, &ss, li, p0, T).from_block;
                 }
-                strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), state.host,
-                    core::qsa_kv_format(state), from_block, (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
-                if (cudaPeekAtLastError() != cudaSuccess ||
-                    cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
-                    err = "prefill: enqueueing KV prefetch";
-                    return false;
+                {   // P125z2 review #11 F1: the prefetch stages the [0, p0) prefix FROM the elastic host copy
+                    // on the side stream - a host-range READ like the append it feeds, so the enqueue crosses
+                    // the state's pool gate (the event record is stream-ordered, not a synchronize).
+                    strata::core::HostGateGuard host_gate(state.host_gate);
+                    strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), state.host,
+                        core::qsa_kv_format(state), from_block, (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
+                    if (cudaPeekAtLastError() != cudaSuccess ||
+                        cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
+                        err = "prefill: enqueueing KV prefetch";
+                        return false;
+                    }
                 }
                 kv_pending = ordinal;
                 kv_pending_from = from_block;
@@ -3359,7 +3460,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             return true;
         };
-        if (!kv_prefetch_after(LB, qsa_index)) return false;
+        if (!kv_prefetch_after(l_from, qsa_index)) return false;   // P125x: from the first layer the chunk RUNS (l_from == LB unless resumed)
         // step 3: this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -3417,6 +3518,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t l = LB; l < LE; ++l) {
                 seq_start[(size_t) l] = seq.size();
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
+                // P125x (card c3): the layers BELOW a resumed chunk's start stream NOTHING.  Entries for
+                // them would take ring slots and stager jobs this chunk's walk (which starts at
+                // seq_start[l_from]) never gives back: the threaded issuer is throttled to
+                // a_consumed + ring and a_consumed stays 0 across the skipped entries, so once
+                // seq_start[l_from] stands past the ring the consumer waits for copies the issuer may
+                // never issue and the issuer waits for a consumption that never comes - the card's read
+                // froze at "layer 13 of the prompt chunk from token 42240" (engine 00:22) until the
+                // 60 s stall watchdog stopped it.  Their blobs are not needed either: those layers'
+                // experts were computed in the read's first pass of this chunk.
+                if (l < l_from) continue;
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
@@ -3562,7 +3673,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "saguaro pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
                              (long long) p0, (long long) layer, what, ms, cudaGetErrorString(a), cudaGetErrorString(b));
         };
-        for (int64_t l = LB; l < LE; ++l) {
+        for (int64_t l = l_from; l < LE; ++l) {   // P125j: a resumed chunk starts at its saved layer
             bool pass_staged = false;   // U5 read heartbeat: this layer pass copied the K/V prefix from RAM
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
@@ -3824,9 +3935,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     from_block = kv_view.from_block;
                                     kv_pass_keep = true;
                                 }
-                                strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), st.host,
-                                                                    core::qsa_kv_format(st), from_block, p_blocks,
-                                                                    s, m.cs);
+                                {   // P125z2 review #11 F1: the per-chunk prefix stage - the largest host
+                                    // READ in the engine (a split memcpy over every array's [from_block,
+                                    // p_blocks)) - enqueues against the elastic host copy, so it crosses the
+                                    // pool's gate for the enqueue; the append below takes its own guard.
+                                    strata::core::HostGateGuard host_gate(st.host_gate);
+                                    strata::kernels::kv_stage_blocks_from_host(pools_of(*stg, m.ident_table), st.host,
+                                                                        core::qsa_kv_format(st), from_block, p_blocks,
+                                                                        s, m.cs);
+                                }
                             }
                             if (kv_ev >= 0) cudaEventRecord(m.kv_ev1[kv_ev], cs);
                             if (kv_ev >= 0) ++m.kv_pairs_run;
@@ -3846,13 +3963,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // - no kernel writes host memory over PCIe.  The bytes every reader sees are the same (the staged
                         // first block is complete; past the chunk's last cell nothing is read until a later append writes
                         // it).  CUDA: never.
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
                         static const bool kv_host_dma = [] { const char* e = std::getenv("SAGUARO_KV_HOST_DMA"); return e && e[0] == '1'; }();
 #else
                         constexpr bool kv_host_dma = false;
 #endif
                         const bool host_by_dma = staged && kv_host_dma;
-                        const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                        // P125z2 Part 2: the append writes host rows [p0, p0+T): suppressed if the elastic
+                        // registration does not cover them (ring event), and enqueued under the pool gate.
+                        {   // P125z2 FIX-FIRST 6: the guard spans the host-writing ENQUEUE only (the append, the DMA
+                            // and the keep/fingerprint below). It closes before the debug SAGUARO_SEL_OVERLAP /
+                            // SAGUARO_IDX_FP16_CHECK / SAGUARO_QSA_DUMP blocks, whose cudaStreamSynchronise, file I/O
+                            // and dump mutex would otherwise be held against a give-back waiting to drain this reader.
+                        strata::core::HostGateGuard host_gate(st.host_gate);
+                        // review #12 F2: the bound is read INSIDE the gate, so no trim can shrink it before the enqueue
+                        const bool host_covers = qsa_host_write_covers(st, p0 + T + s.page_size);
+                        const strata::kernels::KvHostPools* host_w =
+                            (host_by_dma || !host_covers) ? nullptr : &st.host;
                         if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(Vc, T * 2, m.cs);
@@ -3860,7 +3987,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                hv = strata::kernels::kv_hybrid_v_half(st.host),
                                                                sk = strata::kernels::kv_hybrid_k_half(*stg),
                                                                sv = strata::kernels::kv_hybrid_v_half(*stg);
-                            const bool mirror = st.host.present();
+                            const bool mirror = st.host.present() && host_covers;   // P125z2: covered only
                             kv_append(Kc, Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                                       st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, mirror ? &hk : nullptr,
                                       staged ? &sk : nullptr);
@@ -3878,7 +4005,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 kv_append(Kc, Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                           host_w, staged ? stg : nullptr);
-                            if (host_by_dma)
+                            if (host_by_dma && host_covers)   // (review #12: the DMA writes host rows too - same bound)
                                 strata::kernels::kv_unstage_to_host(pools_of(*stg, m.ident_table), st.host,
                                                                     core::qsa_kv_format(st), p0 / s.page_size,
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
@@ -3895,6 +4022,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::kernels::kv_pool_block_hash(pools_of(*stg, m.ident_table), st.host,
                                     core::qsa_kv_format(st), wm, s, &m.keep_hash[(size_t) keep_li], m.cs);
                         }
+                        }   // P125z2 FIX-FIRST 6: host_gate guard released here (the append/DMA enqueue is queued)
                         if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                         split_q(Qf, q, T, m.cs);
                         rms_rows(q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
@@ -4053,7 +4181,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // ~100 queries a batch in the same scratch; any refusal or launch failure runs the loop below
                         if (old_attn || !strata::kernels::qsa_prompt_attn_batch(q, pools, sel_ids, steps_dev, m.cap, s,
                                                                                 attn, T, m.cs))
-#if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
+#if !defined(SAGUARO_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                             if (!(strata::kernels::pattn_mode() != 0 &&
                                   strata::kernels::qsa_pattn_batch(q, pools, sel_ids, steps_dev, m.cap, s, m.attn_scratch,
                                                                    (uint64_t) m.attn_batch *
@@ -5444,7 +5572,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_layers_.size() * N, N,
                                                    (int) HC, (int) tap_rows, m.cs);
@@ -5460,8 +5588,52 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (sg.job->on_layer_pass)
                         sg.job->on_layer_pass(l - LB, LE - LB, pass_staged, LB, job->pos0 + sg.off, sg.n);
             } else if (layer_cb) layer_cb(l - LB, LE - LB, pass_staged, LB, p0, T);
+            // P125j: a STOP that arrived inside the chunk is taken here, at a layer pass's end: the layers
+            // up through l have read this chunk (their K/V cells, GDN/conv state and indexer tails hold
+            // its tokens) and layer l + 1 has not.  Finish the layer (its work is done at the heartbeat
+            // point but still queued on the stream), save the chunk's residual rows, and end the run as a
+            // cut read at layer l + 1 - the caller keeps it with the conversation, and the next run of the
+            // same tokens goes on here instead of at the chunk's end (the request waiting for this read
+            // stops waiting after one layer pass, not after the chunk).
+            if (lp_on) {
+                const strata::program::layer_pause::Point lp =
+                    strata::program::layer_pause::pause_point(c0, l, LB, LE, n, C);
+                if (lp.chunk >= 0 && stop_between_layers()) {
+                    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                        err = "prefill: syncing the compute stream for a layer pause";
+                        return false;
+                    }
+                    pause_ = SavedPause{};
+                    pause_.pos0 = pos0 + c0;
+                    pause_.layer = lp.layer;
+                    pause_.tokens = lp.tokens;
+                    pause_.chunk = c0 / std::max<int64_t>(C, 1);   // the run's own chunk size: C, not m.T
+                    pause_.rows.resize((size_t) lp.tokens * D);
+                    const bool landed = cudaMemcpy(pause_.rows.data(), m.R, pause_.rows.size() * sizeof(float),
+                                                   cudaMemcpyDeviceToHost) == cudaSuccess;
+                    if (!landed) {
+                        pause_ = SavedPause{};
+                        err = "prefill: downloading the paused chunk's rows";
+                        return false;
+                    }
+                    std::fprintf(stderr, "saguaro prefill: the read paused at chunk %lld (the chunk from token "
+                                         "%lld), layer %lld of %lld: %llu MiB of chunk rows kept with it\n",
+                                 (long long) (c0 / std::max<int64_t>(C, 1)), (long long) (pos0 + c0),
+                                 (long long) lp.layer, (long long) LE,
+                                 (unsigned long long) (strata::program::layer_pause::state_bytes(lp.tokens, D) >> 20));
+                    std::fflush(stderr);
+                    err = "layer paused";
+                    return false;
+                }
+            }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+        if (ple_on && !ple_reads && ple_next.valid()) {   // P125j: a chunk before a resumed one read its rows ahead:
+            if (!ple_next.get()) {                        // waited out, landed nowhere - and no stale gather left
+                err = ple_next_err;                       // in ple_next for the NEXT chunk's top to mistake for its own
+                return false;
+            }
+        }
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;
@@ -5579,7 +5751,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fclose(f);
             }
         }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
         if (tap_rows > 0 && on_taps) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
             if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
@@ -6088,7 +6260,7 @@ void Prefill::drain_jobs() {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
         const bool ok = strata::metal_engine::prompt_run(tokens, n, pos0, embd_rows, on_chunk, err);
@@ -6108,6 +6280,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         err = drain_err;
         return false;
     }
+    // P125j: a run that read past a saved pause's chunk WITHOUT going on inside it (its chunk grid did not
+    // match, so the chunk was read again whole) leaves those rows with nothing to go on - the chunk is
+    // complete in the session now.  A run that ended short of it (stop_at_chunk) keeps the pause armed.
+    if (pause_.pos0 >= 0 && pause_.pos0 < pos0 + (stopped_at() >= 0 ? stopped_at() : n)) pause_ = SavedPause{};
     // SAGUARO_MMQ_DIRECT=1 with SAGUARO_MMQ_DIRECT_LOG=1 (a check, not a default): each stage's totals so far - how many
     // resident experts its prompt MMQ read in their slots, of all its resident and streamed ones
     if (mmq::direct_mode() == 1) {

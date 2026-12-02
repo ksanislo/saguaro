@@ -1,8 +1,11 @@
 """tools/test_setup_dash.py - Saguaro's dashboard on its screen (setup_dash.py): the Monitor's numbers from a GET /metrics
 like the server's, the screen's switch from the setup to the dashboard and its log, and ./saguaro.sh's start on the screen
-(the real engine's server, no setup steps).  No GPU, no network; needs Textual (skipped without it)."""
+(the real engine's server, no setup steps).  Its sections mirror the web Monitor's (serve/web/monitor.js): tested against
+its own snapshot of the running model, serve/fixtures/metrics-mangonel.json, and attached to a fake /metrics server.
+No GPU, no real network; needs Textual (skipped without it)."""
 from pathlib import Path
 import io
+import json
 import os
 import sys
 import tempfile
@@ -64,10 +67,24 @@ class Boxes(unittest.TestCase):
 
     def test_throughput(self):
         out = text(D.speed(METRICS, 56))
-        for want in ("tok/s", "writing now", "prefill 410", "Answering", "312 tokens", "35.1 ms", "91.2%",
-                     "2.4k / 32K", "Requests"):
+        for want in ("tok/s", "chats · peak     –", "prefill   383", "Time/token", "35.1", "91.2%", "Drafts kept",
+                     "Requests"):
             self.assertIn(want, out)
         self.assertEqual(len(D.big("28.5")), 4)          # (the speed in font8x8, as the logo)
+        self.assertNotIn("writing now", out)             # (m1: the state's wording lives in Now)
+
+    def test_now_counters_and_rows(self):
+        """m2: the counters, and one row per running request with its priority, progress and elapsed."""
+        m = dict(METRICS, live=dict(METRICS["live"], active=1, writing=1,
+                                    chats=[{"state": "thinking", "conv": 3, "priority": "high", "tok_s": 28.5,
+                                            "generated": 312, "max_tokens": 600, "elapsed_s": 11.0}],
+                                    conversations=[{"id": 3, "words": '"fix the build"'}]))
+        out = text(D.now(m, 76))
+        for want in ("Writing", "Thinking", "H", "#3", "28.5", "312/600", "0:11", "fix the build"):
+            self.assertIn(want, out)
+        out = text(D.now(METRICS, 76))                   # (nothing running: the last answer, same box)
+        self.assertIn("Nothing running", out)
+        self.assertIn("234 tokens", out)
 
     def test_where_the_experts_live(self):
         out = text(D.tiers(METRICS, 56))
@@ -108,17 +125,34 @@ class Boxes(unittest.TestCase):
 
     def test_gpus_hardware_requests_and_banners(self):
         gpus = text(D.gpus(METRICS))
-        for want in ("RTX 5060 Ti", "RTX 3090", "41%", "14.0 / 16 GB", "88 / 180 W", "Gen5 x8", "3,100 MB/s"):
+        for want in ("RTX 5060 Ti", "RTX 3090", "41%", "14.0 /    16 GB", "88 /    180 W", "Gen5 x8", "3,100 MB/s",
+                     "All"):
             self.assertIn(want, gpus)
         hw = text(D.hardware(METRICS, 116))
         for want in ("GPU load", "41%", "28.0 / 32 GB", "5,248 experts cached", "CPU", "88 cores", "RAM",
                      "92.8 GB pinned", "6.1 GB/s"):
             self.assertIn(want, hw)
         reqs = text(D.requests(METRICS, 116))
-        for want in ("Done", "OpenAI", "1,533", "234", "18.5", "92.0%", "17.2 s", "Since"):
+        for want in ("Done", "OpenAI", "1,533", "234", "18.5", "92.0%", "0:17", "Since", "Read 1.53k", "Reused 0"):
             self.assertIn(want, reqs)
         self.assertIn("GPU 1 is at 88 °C", D.banners(METRICS, 0).plain)
         self.assertIn("does not answer", D.banners(METRICS, 3).plain)
+
+    def test_context_card(self):
+        """m5: the engine's context over its ceiling, the K/V split, the parked conversations."""
+        out = text(D.ctx(METRICS, 56))
+        for want in ("2.36k / 32K tokens", "7.2%", "the request answered"):
+            self.assertIn(want, out)                     # (no engine context lines: the newest-request fallback)
+        m = dict(METRICS, context={"capacity": {"tokens": 8388608, "kind": "positional", "slots": 8,
+                                                "max_context": 1048576},
+                                   "used": {"tokens": 1615791, "vram_tokens": 300169, "ram_tokens": 1315622,
+                                            "vram_bytes": 3803741568, "ram_bytes": 16671561984},
+                                   "parked": {"tokens": 2215558, "bytes": 28075559464, "conversations": 9},
+                                   "free": 4557259})
+        out = text(D.ctx(m, 56))
+        for want in ("1.62M / 8.39M tokens", "19.3%", "In VRAM", "Streamed in RAM", "Parked in RAM", "9 chats",
+                     "Free", "3.5 GB", "26.1 GB"):
+            self.assertIn(want, out)
 
     def test_an_empty_server_is_no_error(self):            # (before the first request, or a server just started)
         empty = {"engine": {}, "live": {"state": "idle"}, "hardware": {}, "history": {}}
@@ -131,8 +165,21 @@ class Boxes(unittest.TestCase):
         m = dict(METRICS, hardware=hw, hardware_static={"gpu_name": "NVIDIA GeForce RTX 3090"},
                  requests=[dict(METRICS["requests"][0], prefill_tok_s=None, prompt_ms=4000.0)])
         self.assertIn("RTX 3090", text(D.gpus(m)))
-        self.assertIn("28.0 / 32 GB", text(D.gpus(m)))
+        self.assertIn("28.0 /    32 GB", text(D.gpus(m)))
         self.assertIn("383", text(D.requests(m, 116)))          # 1,533 tokens read in 4 s
+
+    def test_the_conversations_priority_is_spelled_out(self):   # (a terminal has no tooltip for the web's H / N / L)
+        """m3: the priority column says High / Normal / Low in a fixed slot, "set here" keeps its dot, and a row
+        that carries no priority keeps its dash."""
+        convs = [{"id": i, "words": f'"w{i}"', "turns": 1, "priority": p, "priority_set": s}
+                 for i, (p, s) in enumerate((("high", True), ("normal", False), ("low", True), (None, False)), 1)]
+        lines = text(D.convs({"live": {"conversations": convs}}, 112)).splitlines()
+        self.assertEqual(lines[0].index("PRIORITY"), lines[1].index("High"))     # (the word starts the header's slot)
+        self.assertIn("High•", lines[1])                     # (the dot: the level was set on this conversation)
+        self.assertIn("Normal ", lines[2])
+        self.assertIn("Low•", lines[3])
+        self.assertIn("Idle", lines[4])
+        self.assertEqual({l.index("#") for l in lines[:5]}, {lines[0].index("#ID")})   # (the column never moves)
 
     def test_a_boxes_shape_is_what_decides_its_layout(self):   # (put: laid out again only when it changes)
         a, b = D.speed(METRICS, 50), D.speed(dict(METRICS, live=dict(METRICS["live"], tok_s=31.0)), 50)
@@ -148,6 +195,200 @@ class Boxes(unittest.TestCase):
         m = dict(METRICS, engine=dict(METRICS["engine"], ram_gb="107.8", vram_gb="12.3"))
         self.assertIn("107.8 GB pinned", text(D.hardware(m, 116)))
         self.assertIn("107.8 GB pinned for …", text(D.hardware(m, 96)))         # (a card too narrow: cut, marked)
+
+
+@unittest.skipIf(D is None, "Textual is not installed (./saguaro.sh --setup installs it)")
+class FixedColumns(unittest.TestCase):
+    """S13: the tables never shift as the numbers change.  Rendered with every state word, every priority and
+    the shortest and longest value each column can ever hold, at 80 / 120 / 200 columns: every row is as wide as
+    its header, every column starts and ends where the header's word does (styles stripped), and the cells between
+    them are separated by the one space the width table promises - so no value can lean on its neighbour."""
+
+    WIDTHS = (80, 120, 200)
+
+    @staticmethod
+    def grid(cells):
+        """(the space between every pair of cells, and the line's width) for cells joined by one space with a
+        leading one: the same layout both the header and the rows are built from."""
+        seps, x = [0], 1
+        for w in cells:
+            x += w
+            seps.append(x)
+            x += 1
+        return seps[:-1], x - 1
+
+    def conversations(self):
+        """One conversation per state word and priority, each once with the tiny values and once with the
+        longest each column can ever hold (plus Paused, Idle and On disk rows)."""
+        def conv(tiny, st=None, paused=False, p="high", s=True, disk=False):
+            c = {"id": 3 if tiny else 99999, "words": '"go"' if tiny else '"' + "w" * 90 + '"',
+                 "turns": 1 if tiny else 99999999, "priority": p, "priority_set": s,
+                 "context_used": 5 if tiny else 10 ** 7,
+                 "cache_vram_bytes": 2 ** 30 if tiny else 999 * 2 ** 30,
+                 "cache_ram_bytes": 0 if tiny else 999 * 2 ** 30, "idle_s": 59 if tiny else 10 ** 7}
+            if disk:
+                c["state"] = "on_disk"
+            elif st is None:
+                c["out_last"] = 7 if tiny else 999999999
+            else:
+                c["turn"] = {"state": st, "paused_for_priority": paused, "elapsed_s": 5 if tiny else 99 * 3600 + 59,
+                             "generated": 7 if tiny else 999999999, "tok_s": 0.1 if tiny else 12345.6,
+                             "prefill_tok_s": 0.1 if tiny else 12345.6}
+            return c
+        cases = [conv(t, st) for st in ("queued", "waiting", "reading", "thinking", "writing", "tool")
+                 for t in (True, False)]
+        cases += [conv(t, p=p, s=s) for p, s in (("high", True), ("normal", False), ("low", True), (None, False))
+                  for t in (True, False)]
+        cases += [conv(t, st="writing", paused=True) for t in (True, False)]
+        cases += [conv(t, disk=True) for t in (True, False)]
+        return cases
+
+    def check(self, lines, cells):
+        """every line as wide as the widest, and a space at every separating cell the width table names"""
+        seps, w = self.grid(cells)
+        self.assertEqual({len(l) for l in lines}, {w}, lines)
+        for l in lines:
+            for x in seps:
+                self.assertEqual(l[x], " ", (l, x))
+
+    def test_the_conversations_columns_never_move(self):
+        cw = D.CW
+        for width in self.WIDTHS:
+            vw = max(width - 5 - D.CW_FIXED - 1, 1)                 # (the same fill the box itself computes)
+            cells = (cw["state"], cw["prio"], cw["id"], vw, cw["turns"], cw["ctx"], cw["cache"], cw["out"],
+                     cw["rate"], cw["time"])
+            convs = self.conversations()
+            for i in range(0, len(convs), 5):                       # (five rows at most: the fold, as live)
+                lines = text(D.convs({"live": {"conversations": convs[i:i + 5]}}, width - 5),
+                             width).rstrip().splitlines()
+                self.check(lines, cells)                            # (rows and header the same grid)
+                head = lines[0]
+                self.assertEqual(head.index("STATE"), 1)
+                self.assertEqual(head.index("PRIORITY"), 1 + cw["state"] + 1)
+                self.assertEqual(head.index("#ID"), 1 + cw["state"] + 1 + cw["prio"] + 1)
+                wc_at = 1 + cw["state"] + 1 + cw["prio"] + 1 + cw["id"] + 1
+                if vw >= 12:
+                    self.assertEqual(head.index("CONVERSATION"), wc_at)
+                elif vw >= 4:
+                    self.assertEqual(head.index("CONV"), wc_at)     # (narrower: the word gives cells, never a slot)
+                end = wc_at + vw
+                for word, k in (("TURNS", "turns"), ("CTX", "ctx"), ("CACHE GB", "cache"), ("OUT", "out"),
+                                ("TOK/S", "rate"), ("TIME", "time")):
+                    end += 1 + cw[k]
+                    self.assertEqual(head.index(word) + len(word), end)   # (right-aligned headers end where the
+                    # (width table says, whatever value rides in the column below them)
+
+    def test_the_now_rows_never_move(self):
+        cw = D.CW
+        for width in self.WIDTHS:
+            vw = max(width - 61, 1)                                 # (the same fill the rows themselves use)
+            cells = (cw["state"], 2, cw["id"], vw, cw["rate"], 10, 12, cw["time"])
+            for short in (True, False):
+                chats = [{"state": st, "conv": 3 if short else 99999, "priority": p,
+                          "tok_s": 0.1 if short else 12345.6, "prefill_tok_s": 0.1 if short else 12345.6,
+                          "generated": 7 if short else 99999999, "max_tokens": 600 if short else 999999999,
+                          "prompt_tokens": 5 if short else 99999999, "prompt_total": 100 if short else 99999999,
+                          "prompt_read": 1 if short else 99999999, "read_new": None if short else 9999999,
+                          "read_done": 0 if short else 9999999, "read_stage": "stage",
+                          "elapsed_s": 5 if short else 99 * 3600 + 59, "paused_for_priority": paused}
+                         for st, p, paused in (("writing", "high", False), ("tool", "normal", False),
+                                               ("reading", "low", False), ("queued", None, False),
+                                               ("thinking", None, True))]
+                m = {"live": {"state": "generating", "writing": 1 if short else 99, "reading_n": 0, "queued": 0,
+                              "active": 5, "chats": chats,
+                              "conversations": [{"id": c["conv"], "words": '"go"' if short else '"' + "w" * 90 + '"'}
+                                                for c in chats]}}
+                lines = text(D.now(m, width), width).rstrip().splitlines()[1:]   # (the counters line: not a row)
+                self.check(lines, cells)
+
+    def test_the_card_lines_hold_their_length(self):
+        """Ken's follow-up: numbers changing must not alter a line's length either - the Throughput card's
+        DECODE / PREFILL lines and its four KPIs with the smallest and the largest value each holds."""
+        def m(rate, peak, prefill, hit, requests_, chats):
+            return {"engine": {}, "live": {"state": "generating", "active": chats, "writing": chats,
+                                           "tok_s": rate, "prefill_tok_s": prefill, "reading_n": 0},
+                    "history": {"tok_s": [rate], "prefill_tok_s": [prefill]},
+                    "totals": {"requests": requests_,
+                               "peak_decode": ({"tok_s": peak} if peak else None),
+                               "peak_prefill": ({"tok_s": peak} if peak else None)},
+                    "tiers": {"now": {"time": time.time(), "ms_tok": 1000 / rate if rate else None,
+                                      "vram_hit": hit, "draft_acc": 1, "draft_off": 2}},
+                    "requests": [{"decode_tok_s": rate, "prefill_tok_s": prefill, "output_tokens": 234,
+                                  "hit_rate": hit}]}
+        small, big = m(0.1, None, 0.05, 0.0, 0, 1), m(1234.5, 1234567.0, 9876543.0, 1.0, 123456789, 12)
+        a, b = text(D.speed(small, 56)).splitlines(), text(D.speed(big, 56)).splitlines()
+        self.assertEqual(len(a), len(b))
+        self.assertEqual([len(x) for x in a], [len(x) for x in b])    # every line: the same line, the same width
+        # (S13 review: past 999.9 the big digits take the k suffix the plan orders - twelve chats of a fast small
+        # model really do read 1,200 - and never a "999.9" that lies by hundreds; the five glyphs keep their room)
+        self.assertIn("k", D.DIGITS)                                  # (font8x8's k, added for it)
+        self.assertEqual(len(D.big("1.2k")), 4)
+        for rate in (1000.0, 1500.0, 9876543.0):
+            k = text(D.speed(m(rate, None, None, 0.5, 10, 12), 56)).splitlines()
+            self.assertEqual([len(x) for x in k[:4]], [len(x) for x in a[:4]])
+
+    def test_the_clamps_read_their_top(self):
+        """S13 review: a duration past the field's top reads the top - "99:00:47" for 101 h would look like a real
+        clock - and a NOW counter past its 2 cells reads "99+" rather than a count that is not the count."""
+        self.assertEqual(D.dur(101 * 3600 + 47), "99:59:59")
+        self.assertEqual(D.dur(99 * 3600 + 59), "99:00:59")          # (the last honest reading under the top)
+        self.assertEqual(D.dur(3661), "1:01:01")
+        self.assertEqual(D.ago_s(1000 * 3600), "999h 59m")
+        self.assertEqual(D.ago_s(3725), "1h 2m")
+        m = {"live": {"state": "generating", "writing": 123, "reading_n": 5, "queued": 4, "chats": [],
+                      "conversations": []}}
+        out = text(D.now(m, 76)).splitlines()[0]
+        self.assertIn("Writing 99+", out)                              # (the honest cap; the line stays fixed)
+        self.assertIn("Reading  5", out)
+
+    def test_the_request_and_gpu_columns_never_move(self):
+        """The two Rich tables: the same rows with the smallest and the largest values render with their columns
+        at the same places (the lines match in length, reading by reading)."""
+        one = dict(METRICS["requests"][0])
+        small = dict(one, prompt_tokens=5, reused=0, output_tokens=1, decode_tok_s=0.1, hit_rate=0.0,
+                     duration_s=0.4, prefill_tok_s=0.05)
+        huge = dict(one, prompt_tokens=123456789, reused=123456789, output_tokens=99999999,
+                    decode_tok_s=123456.7, hit_rate=1.0, duration_s=99 * 3600 + 59, prefill_tok_s=123456789.0)
+        r1 = text(D.requests({"requests": [small, huge], "totals": {"requests": 1}}, 116), 116).splitlines()
+        r2 = text(D.requests({"requests": [huge, small], "totals": {"requests": 1}}, 116), 116).splitlines()
+        self.assertEqual([len(l) for l in r1], [len(l) for l in r2])
+        g1 = {"hardware": dict(METRICS["hardware"], gpus=[dict(GPU, util=0, temp=0, power=0.0, mem_used=0,
+                                                               pcie_rx_mb=0.04)])}
+        g2 = {"hardware": dict(METRICS["hardware"], gpus=[dict(GPU, util=100, temp=99, power=1999.0,
+                                                               mem_used=1024 * 2 ** 30, pcie_rx_mb=99999.0)])}
+        t1, t2 = text(D.gpus(g1)).splitlines(), text(D.gpus(g2)).splitlines()
+        self.assertEqual([len(l) for l in t1], [len(l) for l in t2])
+
+    def test_the_rich_tables_never_ellipsize_their_own_numbers(self):
+        """S13 review: the fixed cells only draw whole when the box can hold them - at every width a real monitor
+        gives these boxes (80 / 90 / 100 / 116 columns) no number and no header word shows as "…"; what does not
+        fit is a whole column given up (API and Prefill, the Load bar), never a digit."""
+        one = dict(METRICS["requests"][0])
+        small = dict(one, prompt_tokens=5, reused=0, output_tokens=1, decode_tok_s=0.1, hit_rate=0.0,
+                     duration_s=0.4, prefill_tok_s=0.05)
+        huge = dict(one, prompt_tokens=123456789, reused=123456789, output_tokens=99999999,
+                    decode_tok_s=123456.7, hit_rate=1.0, duration_s=99 * 3600 + 59, prefill_tok_s=123456789.0)
+        g_small = {"hardware": dict(METRICS["hardware"], gpus=[dict(GPU, util=0, temp=0, power=0.0, mem_used=0,
+                                                                    pcie_rx_mb=0.04)])}
+        g_huge = {"hardware": dict(METRICS["hardware"], gpus=[dict(GPU, util=100, temp=99, power=1999.0,
+                                                                   mem_used=1024 * 2 ** 30, pcie_rx_mb=99999.0)])}
+        for width in (80, 90, 100, 116):
+            for order in ([small, huge], [huge, small]):
+                out = text(D.requests({"requests": order, "totals": {"requests": 1}}, width), width)
+                self.assertNotIn("…", out)               # (no cell of its own truncated at this box)
+            head = text(D.requests({"requests": [small, huge], "totals": {}}, width), width).splitlines()[0]
+            for word in ("Prompt", "Reused", "Output", "Decode", "Took"):     # (the whole columns stay everywhere)
+                self.assertIn(word, head)
+            api = "API" in head                          # (the set the box cannot hold is given up whole)
+            self.assertEqual(api, width >= D.req_fit(D.REQ_LAYOUTS[0]), (width, head))
+            outs = [text(D.gpus(g, width), width) for g in (g_small, g_huge)]
+            for out in outs:
+                self.assertNotIn("…", out)
+            self.assertEqual([len(l) for l in outs[0].splitlines()],
+                             [len(l) for l in outs[1].splitlines()])          # (the grid: same rows, same places)
+            head = outs[0].splitlines()[0]
+            self.assertTrue(head.startswith("GPU "), head)                    # (no cut header word)
+            self.assertEqual("Load" in head, width >= D.gpu_fit(D.GPU_LAYOUTS[0]), (width, head))
 
 
 @unittest.skipIf(T is None, "Textual is not installed (./saguaro.sh --setup installs it)")
@@ -421,6 +662,153 @@ class Start(unittest.IsolatedAsyncioTestCase):
         finally:
             S.UI = None
             bridge.log.close()
+
+
+FIXTURE = Path(__file__).resolve().parents[1] / "serve" / "fixtures" / "metrics-mangonel.json"
+GOLDEN = Path(__file__).resolve().parent / "goldens" / "dashboard-mangonel.txt"
+
+
+@unittest.skipIf(D is None, "Textual is not installed (./saguaro.sh --setup installs it)")
+class Mangonel(unittest.TestCase):
+    """The dashboard against the reference rig's real /metrics (the web Monitor's own fixture): the wording and
+    figures the page shows, mirrored line for line."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+    def test_the_numbers_card(self):                     # (m1)
+        out = text(D.speed(self.m, 56))
+        for want in (" 2 chats · peak  71.7 · all chats 106.8", "prefill   200 tok/s · last   200 · peak 1,578",
+                     "Time/token", "16.3", "VRAM hit", "95.9%", "Drafts kept", "54%", "Requests", "743"):
+            self.assertIn(want, out)
+
+    def test_now_per_request_with_priority(self):        # (m2)
+        out = text(D.now(self.m, 76))
+        for want in ("Writing", "Reading", "Queued", "Thinking", "#11", "#10", "21.7", "27.9", "136/32.0k",
+                     "0:11", "0:06", "Read ./PLAN-"):
+            self.assertIn(want, out)
+
+    def test_the_conversations_table(self):              # (m3)
+        out = text(D.convs(self.m, 116))
+        for want in ("STATE", "PRIORITY", "TURNS", "CTX", "CACHE GB", "OUT", "TOK/S", "TIME",
+                     "Thinking  Normal   #11", "Idle", "338", "328k", "3.9 GB", "448 out", "2m", "30m", "47m",
+                     "5 more idle"):
+            self.assertIn(want, out)
+        self.assertNotIn("#1 ", out)                     # (active rows first, and five rows at most)
+        self.assertNotIn(" N  #", out)                   # (the badge letter in a word's place: not on this screen)
+
+    def test_the_requests_table(self):                   # (m3: reused %, took m:ss, the totals strip)
+        out = text(D.requests(self.m, 116))
+        for want in ("N", "0:57", "99.2%", "1,497", "29.2", "95.9%", "Done", "OpenAI"):
+            self.assertIn(want, out)
+        foot = D.totals_strip(self.m).plain
+        for want in ("Since", "Read 798k at 241 tok/s", "Reused 115M", "Written 441k at 51.0 tok/s",
+                     "Loop guard 1 repeated tool call"):
+            self.assertIn(want, foot)
+
+    def test_context_and_experts(self):                  # (m4's GPU rows and m5's cards)
+        ctx = text(D.ctx(self.m, 56))
+        for want in ("1.62M / 8.39M tokens", "19.3%", "limit 8 × 1024K positions", "In VRAM", "Streamed in RAM",
+                     "Parked in RAM", "9 chats", "Free"):
+            self.assertIn(want, ctx)
+        exp = text(D.tiers(self.m, 56))
+        for want in ("VRAM", "16,677", "Pinned RAM", "7,899", "Promoted", "From RAM", "12.08", "From SSD"):
+            self.assertIn(want, exp)
+        gpus = text(D.gpus(self.m))
+        for want in ("Tesla T4", "All", "62.9 /    64 GB", "233 /    280 W", "293 MB/s"):
+            self.assertIn(want, gpus)
+
+    def test_it_folds_to_80_columns(self):               # (fixed widths to the end: no wrapping rows)
+        for width in (80, 95, 115):
+            for box in (D.speed(self.m, (width - 1) // 2 - 4), D.now(self.m, (width - 1) // 2 - 4),
+                        D.convs(self.m, width - 5), D.ctx(self.m, (width - 1) // 2 - 4)):
+                lines = text(box, width).splitlines()
+                self.assertTrue(lines and all(len(line) <= width for line in lines), (width, lines[:2]))
+
+
+@unittest.skipIf(D is None, "Textual is not installed (./saguaro.sh --setup installs it)")
+class Snapshot(unittest.TestCase):
+    """A snapshot of the rendered text of the whole screen's worth of boxes against the fixture: pin it with
+    SAGUARO_SNAPSHOT=1 tools/... python tools/test_setup_dash.py, compare otherwise."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+    def plain_all(self, width: int = 96) -> str:
+        secs = (("throughput", D.speed(self.m, width // 2)), ("now", D.now(self.m, width // 2)),
+                ("conversations", D.convs(self.m, width - 4)), ("context", D.ctx(self.m, width // 2)),
+                ("experts", D.tiers(self.m, width // 2)), ("gpus", D.gpus(self.m, width)))   # (96: the full set fits)
+        return "".join(f"== {name} ==\n{text(box, width)}" for name, box in secs)
+
+    def test_the_rendered_text_is_the_pinned_one(self):
+        out = self.plain_all()
+        if os.environ.get("SAGUARO_SNAPSHOT"):
+            GOLDEN.parent.mkdir(exist_ok=True)
+            GOLDEN.write_text(out, encoding="utf-8")
+            return
+        if not GOLDEN.exists():
+            self.fail(f"no snapshot pinned: run with SAGUARO_SNAPSHOT=1 once to write {GOLDEN}")
+        self.assertEqual(out.splitlines(), GOLDEN.read_text(encoding="utf-8").splitlines())
+
+
+@unittest.skipIf(T is None, "Textual is not installed (./saguaro.sh --setup installs it)")
+class Attach(unittest.IsolatedAsyncioTestCase):
+    """`./saguaro.sh monitor` as the dashboard attached to a running server (S10): it polls GET /metrics once a
+    second, shows the numbers when the server answers and the loading box while it does not, and q quits."""
+
+    def server(self):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = FIXTURE.read_bytes() if self.path == "/metrics" else b'{"status": "ready"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    async def test_the_dashboard_attaches_and_q_quits(self):
+        httpd = self.server()
+        app = D.MonitorApp(f"http://127.0.0.1:{httpd.server_port}", "K", 0.2)
+        try:
+            async with app.run_test(size=(120, 40)) as pilot:
+                self.assertEqual(app.serving["state"], "Loading the model")   # (until the first reading)
+                t0 = time.time()
+                while app.query_one(D.Dashboard).drawn is None:
+                    self.assertLess(time.time() - t0, 20, "the dashboard never got a reading")
+                    await pilot.pause(0.1)
+                await pilot.pause(0.4)
+                self.assertEqual(app.serving["state"], "ready")
+                self.assertFalse(app.query_one("#dash-load").display)
+                self.assertTrue(app.query_one("#dash-gpus").display)
+                self.assertIn("Tesla T4", text(app.query_one("#dash-gpus").content))
+                self.assertIn("http://127.0.0.1:", app.query_one("#dash-card").plain)   # (the URL stays on it)
+                # (the card names the model as the web Monitor's header does - model_name_pretty, the quant as the
+                # server named it, and the context in the web's words: 1M, not 1024K)
+                self.assertIn("Model: Qwen3.8 Flash Next · UD-Q4_K_XL · 1M context",
+                              app.query_one("#dash-card").plain)
+                await pilot.press("q")
+        finally:
+            httpd.shutdown()
+
+    async def test_a_server_still_loading_shows_the_loading_box(self):
+        app = D.MonitorApp("http://127.0.0.1:1", "", 0.2)     # (a closed port: nothing answers)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(1.3)                                      # (the screen draws once a second)
+            self.assertTrue(app.query_one("#dash-load").display)
+            self.assertFalse(app.query_one("#dash-row").display)
+            self.assertIn("aiting for the server", text(app.query_one("#dash-load").content))
+            await pilot.press("q")
 
 
 if __name__ == "__main__":

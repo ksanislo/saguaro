@@ -70,7 +70,7 @@ __device__ __forceinline__ float pow2_ceil(float x) {
 // 32-bit loads)
 template <class T>
 __device__ __forceinline__ T ld_fresh(const T* p) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     T v;
     const volatile uint32_t* s = (const volatile uint32_t*) p;
     uint32_t* d = (uint32_t*) &v;
@@ -1046,7 +1046,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
             const int n = min(kStage, nt - s0);
             stage(t0, s0, n);
             __syncthreads();
-#if !defined(STRATA_USE_HIP)   // (HIP leaves a loop with shuffles and a remainder rolled anyway)
+#if !defined(SAGUARO_USE_HIP)   // (HIP leaves a loop with shuffles and a remainder rolled anyway)
 #pragma unroll 2
 #endif
             for (int r = wr; r < n; r += W) {   // (two rows' chains at once)
@@ -1285,7 +1285,7 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
         *tok = bi;
     }
     __syncthreads();
-#if defined(STRATA_USE_HIP)   // (E is fixed once loaded: a plain load is as fresh)
+#if defined(SAGUARO_USE_HIP)   // (E is fixed once loaded: a plain load is as fresh)
     for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = E[(size_t) pick * R + i];
 #else
     for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
@@ -2069,7 +2069,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (few && scr != nullptr && scr->rows != nullptr && T <= scr->max_t && sel_stride <= scr->cap) {
         unpack_sel_kernel<<<dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s>>>((const uint8_t*) ckv, sel, sel_stride, a,
                                                                                scr->cap, scr->rows);
-#if !defined(STRATA_USE_HIP)
+#if !defined(SAGUARO_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             sparse_attn_kernel<true, 8><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr, scr->cap, a, sink,
                                                                              heads, d, scale, out);

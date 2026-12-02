@@ -9,7 +9,7 @@ Recipe: `tools/maya_quant/recipes/maya-s-v2.json`, from v1's calibration statist
 ## Distribution match on held-out text
 
 The same yardstick as v1 ([MAYA-S-V1.md](MAYA-S-V1.md)): the FP8 model's top-64 log-probabilities on 8 held-out
-sequences (7,672 positions), Maya-S through the engine's one-token decode path (`tools/maya_quant/kl_eval.py`).
+sequences (7,672 positions), Maya-S through the engine's one-token decode path (Maya's scoring tools).
 
 | Seq | Text | KL v1 | KL v2 | Same top token v1 | v2 |
 | --- | --- | ---: | ---: | ---: | ---: |

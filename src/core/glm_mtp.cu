@@ -365,6 +365,8 @@ bool Glm5Model::mtp_cache_rows(int64_t p0, int n, const float* h, const int32_t*
     }
     if (kv_ != nullptr && !kv_pin(kv_, p0 + n, err)) return false;   // P125g: the entries' host pages registered
     cudaStream_t s = F->cs;
+    // the entries write the bound conversation's pooled indexer keys up to p0 + n - 1 (static side arena)
+    if (!pool_reserve((p0 + n + std::max(1, g.idx_kpool) - 1) / std::max(1, g.idx_kpool), err, s)) return false;
     const int64_t E = g.n_embd;
     const auto& Ly = F->L[(size_t) mtp_il_];
     const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) pack_emb_type_);
@@ -428,7 +430,7 @@ bool Glm5Model::mtp_cache_rows(int64_t p0, int n, const float* h, const int32_t*
         d.ig_raw = C.ig_raw + (size_t) i * g.idx_key;
         d.ig_cache = state_ + dsa_ig_[(size_t) mtp_il_];
         d.ape = Ly.ape;
-        d.pooled = state_ + dsa_pool_[(size_t) mtp_il_];
+        d.pooled = pool_base() + dsa_pool_[(size_t) mtp_il_];
         d.idx_key = g.idx_key;
         d.kpool = g.idx_kpool;
         d.ring = ik_ring_;

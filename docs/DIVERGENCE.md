@@ -99,7 +99,7 @@ Biggest first.
 13. **Several conversations at once with elastic contexts, reads beside a decode, and checkpoints across chats.**
     Where: `Glm5Model::seq_alloc_arenas` (`src/core/glm_multi.cu`), the elastic budget in `src/program/generate.cpp`,
     `prefill_begin()` in `src/core/glm_prefill.cu`. Switch and default: `--parallel N` sets
-    `SAGUARO_GLM_SEQS` (+ `SAGUARO_GLM_SEQ_CTX`), `SAGUARO_GLM_ELASTIC=1`,
+    `SAGUARO_GLM_SEQS` (+ `SAGUARO_GLM_SEQ_CTX`), `SAGUARO_GLM_ELASTIC` (Saguaro 1.2.5: on by default, `0` off),
     `SAGUARO_GLM_PREFILL_BESIDE=1024`, `SAGUARO_GLM_MULTI_CKPTS=1`; elastic and beside are off under
     `--kv-streaming` (ref/live-stack-notes.md:73-84). Gain: 8 conversations of up to 262K on four T4s, a prompt read
     beside running chats; the A/B numbers are in the upstream-intake ledgers, not measured as one change here.
@@ -152,9 +152,10 @@ write the bare form. Biggest first.
    74-83 s (ref/PERF-LEDGER.md:556-562). Exact with no concurrency; reads are not bit-repeatable even alone (KV hash).
 3. **Elastic conversations, and idle conversation memory taken back by the experts on demand.**
    Where: `alloc_seqs()` and the elastic block in `src/ds4/ds4_model.cu` (`el_take_env()` at :10384, `el_take()` at
-   :10630), `src/ds4/ds4_elastic.hpp`. Switch and default: `DS4_ELASTIC_CONV=1` (off; the pool sizes to
-   `DS4_ELASTIC_CONV_TOKENS`, 1048576 positions), `DS4_ELASTIC_TAKE` on unless `=0` (`DS4_ELASTIC_BUDGET_MB`, 256 a
-   card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
+    :10630), `src/ds4/ds4_elastic.hpp`. Switch and default: `DS4_ELASTIC_CONV` (off before 1.2.5, on by default since:
+    every conversation on a layout whose cards can back it past the pool; `=1` forces, `=0` off; the pool sizes by
+    `DS4_ELASTIC_BUDGET_MB`, `DS4_ELASTIC_CONV_TOKENS` (1048576 positions) or `_MB` overruling it), `DS4_ELASTIC_TAKE`
+    on unless `=0` (256 MiB a card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
    +10.9 % vs pre-elastic, reads +0.4 %, experts 4.30 -> 4.93 GB (ref/PERF-LEDGER.md:45). Exact (a memory-layout
    change).
 4. **NUMA staging: every card's pinned hand-off and staging buffers on its own NUMA node.**
@@ -209,8 +210,9 @@ write the bare form. Biggest first.
     ref/ROLLBACK.md:14-18, 48). Gain: not measured as a speed number (an edited message re-reads from a point instead
     of the whole conversation). Exact.
 13. **Conversations kept across requests and across runs.** Where: the slot store read in
-    `src/ds4/ds4_main.cpp:836`. Switch and default: `SAGUARO_DS4_SLOT_KEEP=1` with `SAGUARO_DS4_SLOT_GB` (live 64)
-    and `SAGUARO_DS4_SLOT_DIR` (ref/ROLLBACK.md:19). Gain: not measured (a behaviour change: a slot each per
+     `src/ds4/ds4_main.cpp:836`. Switch and default: `SAGUARO_DS4_SLOT_KEEP` (off before 1.2.5, on by default since;
+     `=0` off) with `SAGUARO_DS4_SLOT_GB` (live 64)
+     and `SAGUARO_DS4_SLOT_DIR` (ref/ROLLBACK.md:19). Gain: not measured (a behaviour change: a slot each per
     conversation instead of one). Exact.
 14. **The DSpark drafter loaded always, with a VRAM cap and a cost knob.** Where: `vram_cap()` in
     `src/ds4/ds4_model.cu`, the load-time defaults in `src/ds4/ds4_main.cpp:2010`. Switch and default:
@@ -261,15 +263,28 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    query read its kept host blocks over PCIe, so a 4096-chunk went 7.7 s at 33K to 23.3 s at 57K.
    Where: `kv_gather_mode()` and the gather in `src/mm3/mm3_model.cu`, given back in `Model::read_end`
    (`src/mm3/mm3_model.cu:681`). Switch and default: `SAGUARO_MM3_KV_GATHER` = 1, on by default with
-   `SAGUARO_MM3_ELASTIC` (`SAGUARO_MM3_KV_GATHER_CHECK` compares). Gain: attention flat 8.0-8.3 s to 72K (was climbing
+   `SAGUARO_MM3_ELASTIC` (`SAGUARO_MM3_KV_GATHER_CHECK` compares) - and since item 3 made the elastic keys the
+   default the gather runs by default too, so the default config exercises both (the load says so). Gain:
+   attention flat 8.0-8.3 s to 72K (was climbing
    to 23.3 s). Bit-identical (ref/PERF-LEDGER.md:178-187).
-3. **Elastic index keys: each conversation's index cache is a virtual-memory range grown in 2 MB granules, taking the
-   coldest resident experts when VRAM is short.** Where: the `SAGUARO_MM3_ELASTIC` block in `src/mm3/mm3_model.cu`
-   (`ctx_take()`, `ic_rows()`). Switch and default: `SAGUARO_MM3_ELASTIC=32768` (off by default; without it the planner
-   sizes the index for the whole context and 1468 experts stay in VRAM instead of 1929),
+3. **Elastic context: index keys and the streamed host K/V grow, they are not carved for --max-context.**
+   Index keys: each conversation's index cache is a virtual-memory range grown in 2 MB granules, taking the
+   coldest resident experts when VRAM is short. Where: the `SAGUARO_MM3_ELASTIC` block in `src/mm3/mm3_model.cu`
+   (`ctx_take()`, `ic_rows()`). Switch and default: on by default from 32768 positions where it fits (the
+   virtual-memory API, no tiered index cache, no `--tp`, a context longer than the start - G7, the house rule of
+   elastic context everywhere; `SAGUARO_MM3_ELASTIC=<positions>` asks for another start, `=0` carves the whole
+   context's index rows at the load as before, which takes 1468 resident experts instead of 1929),
    `SAGUARO_MM3_ELASTIC_MIN_FREE_MB` (256 MB always free). Gain: solo 7.5 -> 7.9 tok/s (+5 %), two at once +10 %
    (ref/PERF-LEDGER.md:159-168). Exact (the kernels are unchanged); a taken expert has no pinned copy, so long
    conversations read it from the SSD mapping.
+   Host K/V: the streaming cache is one `MAP_NORESERVE` address range for the whole context whose pages are
+   pinned per conversation as its forwards reach them (one 32768-position step at the start, doubling, whole
+   steps back at a trim - QFN's `kv_host_growth.hpp` rule, the arithmetic unit-tested in
+   `mm3_kv_host_growth.hpp`), so a 1M context costs its first step of RAM, not its GB, and the RAM no longer
+   caps --max-context at the load. Where: the elastic block and `kvh_ensure()` / `kvh_trim()` in
+   `src/mm3/mm3_model.cu`. Switch and default: `SAGUARO_MM3_KV_HOST_ELASTIC` on (Linux, `=0` pins the whole
+   cache at the load as before), `SAGUARO_MM3_KV_HOST_STEP` 32768 positions. Exact (the kernels see the same
+   rows at the same addresses; registration only decides when a page exists).
 4. **The read helper on the partner card, and staging overlap on the copy stream.** Why: a prompt pass copied,
    computed, then waited on the host. Where: `experts()` in `src/mm3/mm3_model.cu` (`SAGUARO_MM3_READ_HELP`,
    `SAGUARO_MM3_STAGE_OVERLAP`). Switch and default: both =1 in the live config (off in the engine), `--chunk 4096`.
@@ -287,6 +302,11 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584` (`Model::state_ok` in `mm3_model.hpp`).
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
    `_MIN` / `_DAYS`; off when unset, and ignored without KV streaming or with several conversations.
+   Since S7 the set-aside runs off the serve thread (parity item 11): the state is copied into a block of a pool
+   sized once and its `.bin` / `.meta` written behind, while the loop keeps decoding - `SAGUARO_MM3_PARK_MB` sizes
+   that pool (a quarter of the pinned host K/V by default, clamped to [512 MiB, 4 GiB]; `0`: the inline write, and
+   a conversation bigger than the free pool is written inline too). The same files, the same bytes, the same
+   answers after a restore.
    Gain: 9.8K tokens saved 0.5 s, read back 0.3 s (vs ~60 s of reading); 25.7K saved 1.2 s / 2.0 GB
    (ref/PERF-LEDGER.md:123-128). Greedy answer after a restore identical to the cold read.
 7. **The learned expert profile (this box's routing).** Where: `--expert-profile <file>`, written after each request,
@@ -362,9 +382,29 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
    Switch and default: `HY4_HOT_SEED` names the file; without one for this PC the engine learns its own.
    Taken from upstream (1823471fb engine part, the seed files via up75-setup,
    ref/reports/REPORT-upstream-v1.1.75.md:81-82) - kept here because it is a per-PC file we ship. Exact.
-6. **Not on AMD, not on Pascal, and one gap the Monitor shows.** `saguaro.py:772` keeps Hy4 out of the AMD picker
-   ("its engine has not run on an AMD GPU yet"); it compiles for gfx1201 and would need the same card check DS4 and
-   MM3 got, plus the two memory traps MiniMax hit (ref/reports/REPORT-amd-ds4-mm3.md:196-210). On Pascal it needs a
+7. **Elastic K/V: host and VRAM rows grow with what a conversation writes (G3).** Host: the KV-streaming rows live
+   in a granule arena per indexed layer (`kv_host_rows()` / `kv_host_grow()` / `kv_host_give_back()` in
+   `src/hy4/hy4_model.cu`, `include/maya/core/granule_arena.hpp` - GLM's P125g arena), a granule registered when a
+   conversation's rows first land in it; the step is QFN's host-growth rule (`src/hy4/hy4_elastic.hpp`,
+   `HY4_KV_HOST_STEP` cells). The gate is `maya::core::lazy_wanted` since P125w: the CUDA promise
+   (`CanUseHostPointerForRegisteredMem`) or a probe proving a registered page keeps its host address - which is how
+   HIP opens it, ROCm refusing the attribute while its flat VA keeps the address (G12, GLM's P125w precedent). VRAM:
+   the off-streaming branch of `caches()` reserves each indexed layer's whole-context rows as a virtual range -
+   CUDA's `cuMem*` or, since G12, ROCm's `hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` (checked at the
+   configure as `SAGUARO_HY4_HIP_VMM`, the shape saguaro-ik2's growing K/V proved on AMD: one allocation a grow
+   mapped whole at its own offset, freshly mapped spans zeroed) - and maps a doubling region under it as the
+   conversation reaches those positions (`kv_reserve_rows()` / `kv_grow_rows()`; the reservation stays charged to the
+   plan, so the layout, the VRAM lines and the room report do not move). Switch and default: both on (`=0` pins /
+   allocates the whole context as before; a device that cannot register granules, or has no virtual memory
+   management - a ROCm without `hipMemCreate`, or a GPU refusing it - falls back by itself and says so once).
+   `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
+   `tools/mem_vs_ctx.py <config> --contexts 32768,131072`). Exact - the same rows and the same kernels; only where
+   and when the memory is pinned and mapped moves.
+8. **On AMD since G11, not on Pascal, and one gap the Monitor shows.** The setup offers saguaro-hy4 for HIP since G11
+   and mortar batch 16 ran it on an RX 9070 XT; the four-equal-cards *recommendation* waits on one flag,
+   `HY4_AMD_RECOMMENDED` in `saguaro.py` (G12), on that card's memory re-run; the model list's line and
+   docs/AMD_SAGUARO.md's row now say it ran (Maya-S IQ2_S on the RX 9070 XT, 17.3 tok/s writing, 445 reading).
+   On Pascal it needs a
    `__nanosleep` guard and WMMA guards in `src/hy4/ds4/ds4_iq.cu` before it builds at all, and the model is 117 GB on
    four cards (ref/reports/REPORT-p40.md:76). Hy4 (and Inkling) never report `kv_bytes_token`, so the Monitor's
    Context bar has no K/V figure for them - true on main too (ref/reports/REPORT-upstream-v1.1.75.md:31-32).
@@ -518,6 +558,11 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     Gain: reads +4.9 % (10.5K) / +1.9 % (33.9K) with DENSE_F32 on a P40 (ref/reports/REPORT-p40-batch.md:45-46).
     Bit-exact: `gemm_f32_parity` 5,201 sizes all bitwise against that cuBLAS 12.0
     (ref/reports/REPORT-p40-batch.md:34) - re-run it if CUDA changes.
+    The P40 (sm_61) has no defaults table of its own yet: `nv_default_env()` has the empty `mj == 6 && mn == 1` entry
+    (its off switch `SAGUARO_SM61_DEFAULTS=0`) and `tools/card_tests/p40_sweep.sh` is the sweep that fills it; the
+    bit-exact Turing-side switches that work on Pascal got sm_61 twins behind their own opt-ins
+    (`SAGUARO_ATTN_V3` on cc 6.x, `SAGUARO_ARGMAX_ROWS_SM61`, `SAGUARO_SM61_Q8ROWS1` - see the Pascal rows of
+    `docs/SETTINGS.md`), all off by default until that sweep says otherwise.
  15. **Turbo: drop and skip, per request.** Why: the request-level Turbo (the chat's bolt, Settings > Turbo, live)
      is a GLM feature; the QFN engine applies both since its s1 skip. Where: `turbo_drop_apply`
      (`src/core/verify.cpp`) for drop; for skip the wire value is translated to the kernel bar once in
@@ -607,9 +652,10 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `saguaro/amd-ds4mm3` lineage, together with the CONTRIBUTING change that makes AMD a supported platform. Reverting
    the 11-22 fixes, the syntax check reported exactly those 12 errors plus MiniMax's `'+f'` asm constraint, which the
    name scan missed (ref/reports/REPORT-amd-ds4-mm3.md:30).
-4. **QFN built inside the top project.** Where: `CMakeLists.txt:1787-1808` - `-DSAGUARO_QFN=ON` builds `engines/qfn`
-   with this configure's generator, compilers and CPU ISA floor (`-DSTRATA_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
-   and takes the pre-Turing path (`STRATA_EXPERIMENTAL_SM60`) only when every arch is < 75 - so a mixed `--gpus` list
+4. **QFN built inside the top project.** Where: the `qfn_engine` section of `CMakeLists.txt` (the `SAGUARO_QFN`
+   block) - `-DSAGUARO_QFN=ON` builds `engines/qfn`
+   with this configure's generator, compilers and CPU ISA floor (`-DSAGUARO_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
+   and names the pre-Turing archs (their sub-list) only when every arch is < 75 - so a mixed `--gpus` list
    warns instead of building a binary with no kernel image for the old card, and the sub-build inherits the setup's
    ninja (`CMAKE_MAKE_PROGRAM`), which a PC without ninja on PATH needs. Helpers: `tools/qfn/build.sh`,
    `tools/qfn/build_hip.sh`, the `qfn-hip-compile` CI job (`.github/workflows/tests.yml:53`), `tools/qfn/kl.py` (the
@@ -622,8 +668,9 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `SAGUARO_MTP_Q8_SM60=1`, and `SAGUARO_DENSE_F32=1` only for GSQ IQ3_S (measured exact there). It refuses only what
    cannot run, says so with numbers, and warns then scales down (drafting off, `--kv-resident`, 32K) behind a confirm
    that `--yes` skips. Gain: the RAM tier is decode +32 % / 8K read +20 % (ref/PERF-LEDGER.md:866-867).
-6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:771`: Hy4 not on AMD, Metal
-   GLM-only, and saguaro-qfn on NVIDIA since T2 - one card, or the layers split across up to four - so the old
+6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:789`: Metal
+   GLM-only - Hy4 joined HIP at G11 so the hip list is empty now, and saguaro-qfn on NVIDIA since T2 - one card, or
+   the layers split across up to four - so the old
    "set up by hand there" note is out of date); `tools/ik2_fit.py:pascal()` (`:364`) with `layout()` (`:373`) leaving
    `--chunk` out on Pascal where one card holds every expert (the engine's `auto` then applies; the Models page reads
    `--chunk` as a number, so a literal `auto` would be dropped at the next save); and `serve/model_pull.py`'s measured
@@ -697,12 +744,27 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   `maya_llamacpp` everywhere, and our copies of a92df34f6 / 7f8804760 test `MAYA_USE_HIP` (upstream's own test still
   tests `STRATA_USE_HIP` after its rename, which turns GLM decode graphs on by default in its HIP builds).
   ref/reports/REPORT-upstream-v1.1.75.md:34-68.
+- **engines/qfn's CMake options (1.2.5)**: every `STRATA_X` build option, cache variable and the compile-time
+  defines derived from them in Strata's own project became `SAGUARO_X` (`-DSAGUARO_ENABLE_CUDA`, `-DSAGUARO_GGML_DIR`,
+  ...), and - unlike the top project's v1.1.75 step - with no alias: a configure passed an old `-DSTRATA_X`, or an
+  old build folder whose cache still holds one, fails with one line per name naming its `SAGUARO_X` replacement
+  (`engines/qfn/cmake/saguaro_old_names.cmake`). Target and output names (`strata` -> `saguaro-qfn`, the
+  `libstrata_kq*` ABI), the `strata_*` target names, the engine's version string and its `STRATA_VERSION` define,
+  and the C++'s internal macros are unchanged. The same release dropped upstream's
+  `-DSTRATA_EXPERIMENTAL_SM60` opt-in gate for GPUs below compute capability 7.5: for Saguaro the P40 (sm_61) is a
+  supported, tested tier and the V100 (sm_70) is kept, so naming sm_60/61/70 in `CMAKE_CUDA_ARCHITECTURES` builds
+  them with no flag and what the gate switched on (the pre-Turing code paths, the MSVC shared-CUDA-runtime line)
+  follows the arch list instead (`SAGUARO_PRE75_BUILD`, from `_strata_pre75`).
 - **Left with the old names on purpose**: `engines/qfn`, `tools/qfn` and the generated `serve/qfn_engine.py` (QFN is
-  Strata's own CMake project, so its `SAGUARO_QFN` sub-build keeps its `-DSTRATA_*` arguments); the Strata pack format
+  Strata's own CMake project: its targets keep upstream's names; its build options moved to `SAGUARO_*` with 1.2.5,
+  see the item above); the Strata pack format
   (`src/strata_fmt`), `tools/strata/` and the Python module names; the quant names; the browser's `maya.*` keys; and
   `tools/maya_bench.py`, whose filename is kept to ease merges. ref/reports/REPORT-upstream-v1.1.75.md:50-57, 86.
-- **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5),
-  `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` / `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
+- **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5), and
+  the same for what v1.1.85/v1.1.86 brought into `docs/INKLING2.md` - its multi-card, PFX, split-fetch, pin-piece
+  and Turing paragraphs arrived with the bare `IK2_*` names (the rename tool only rewrites `MAYA_`/`STRATA_`, so it
+  could not catch them; `saguaro-ik2` reads `SAGUARO_IK2_*` only), `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` /
+  `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
   hot-flag variables -> `SAGUARO_*` (`tools/maya_bench.py:34`), and the `MAYA_*` names the rename left behind in
   comments (e58d740a3). ref/reports/REPORT-upstream-v1.1.75.md:111-118.
 - **Bare per-engine families stay bare, with the prefix accepted**: the DS4 engine reads each switch as `SAGUARO_DS4_*`

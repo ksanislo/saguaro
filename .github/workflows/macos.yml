@@ -1,6 +1,9 @@
-# Every push and pull request: the experimental Metal engine (maya-metal, Apple Silicon) built on GitHub's macOS runner
-# and its small tests on the repository's synthetic GLM fixture - no model files. The runner is a virtual Mac: the first
-# step says whether Metal is usable there; without a Metal GPU the GPU tests are skipped (the CPU ones still run).
+# Every push and pull request: the experimental Metal engines (Apple Silicon) built on GitHub's macOS runner and their
+# small tests - no model files. The `metal` job is maya-metal with its tests on the repository's synthetic GLM fixture.
+# The `qfn-metal` job configures and builds the QFN Metal engine (engines/qfn/metal, the Mac install's) with the same
+# CMake options setup_mac.py uses and runs its no-GPU tests: the hosted runner's GPU is not ours to rely on, so that
+# job builds and links only. For maya-metal the runner is a virtual Mac: the first step says whether Metal is usable
+# there; without a Metal GPU the GPU tests are skipped (the CPU ones still run).
 name: macos
 
 on:
@@ -114,3 +117,64 @@ jobs:
       - name: GPU tests skipped
         if: steps.metal.outputs.gpu != 'yes'
         run: echo "::notice::GPU tests skipped - this runner has no usable Metal device (see the first step)"
+
+  # The QFN Metal engine (engines/qfn/metal, the one setup_mac.py builds on a Mac) built on every push: in 1.2.5 it
+  # broke silently more than once (7aee4a31d, d2ac2bcae, f7f654685) because no CI ever compiled it. This job mirrors
+  # the real Mac build - the metal-cpp download, the SHA check and the unpack of setup_mac.py:83-98 / saguaro.py:2795-2812,
+  # and the CMake options of setup_mac.py's build_engine (setup_mac.py:153-154, saguaro.py:2826-2827) - but runs no
+  # Metal kernel (the hosted runner's GPU is not ours to rely on): build, link, and the CPU-only test
+  # tests/arena_budget_test.cpp ("No GPU: plain arithmetic", its exit code is the result).
+  qfn-metal:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # llama.cpp at the commit the installer pins (setup.py:28 LLAMA_CPP_COMMIT), as in the maya job above: its ggml
+      # is what CMakeLists wants for SAGUARO_GGML_DIR (engines/qfn/metal/CMakeLists.txt:79-81, 90)
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+          path: third_party/llama.cpp
+      # Apple's metal-cpp headers, the URL and SHA-256 setup_mac.py:44-45 pins; the unpacked folder is cached (it only
+      # changes when that pin does), exactly like metal_cpp() returns it when third_party/metal-cpp/Metal/Metal.hpp exists
+      - name: Cache metal-cpp
+        id: mcpp
+        uses: actions/cache@v4
+        with:
+          path: third_party/metal-cpp
+          key: metal-cpp_26-4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+      - name: metal-cpp (Apple's Metal headers, pinned by SHA-256)
+        if: steps.mcpp.outputs.cache-hit != 'true'
+        env:
+          URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+          SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/metal-cpp_26.zip" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/metal-cpp_26.zip" | shasum -a 256 -c -
+          mkdir -p third_party "$RUNNER_TEMP/metal-cpp.tmp"
+          unzip -q "$RUNNER_TEMP/metal-cpp_26.zip" -d "$RUNNER_TEMP/metal-cpp.tmp"
+          mv "$RUNNER_TEMP/metal-cpp.tmp/metal-cpp" third_party/metal-cpp
+      # the documented way (engines/qfn/metal/CMakeLists.txt:11) with setup_mac.py's options; no -G Ninja: the runner's
+      # default generator plus `cmake --build` does the same jobs with nothing to install
+      - name: Configure qfn-metal
+        run: >-
+          cmake -S engines/qfn/metal -B build-qfn-metal -DCMAKE_BUILD_TYPE=Release
+          -DMETAL_CPP_DIR="$GITHUB_WORKSPACE/third_party/metal-cpp"
+          -DSAGUARO_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+      # everything the project defines (the strata engine -> saguaro-qfn, runtime_hello, and the tests/*.cpp that CMake
+      # glob-builds, engines/qfn/metal/CMakeLists.txt:43-49): compiling the parity/bench programs too is the point -
+      # a test that no longer compiles is exactly the silent breakage this job is for. setup_mac.py builds only
+      # `strata` (its installer's speed); CI has the time and the breakage history.
+      - name: Build the engine and its tests
+        run: cmake --build build-qfn-metal -j "$(sysctl -n hw.ncpu)"
+      # the binary linked and is launchable; --help exits in the argument parser (generate.cpp:2963), before any
+      # device init, so this touches no GPU
+      - name: The engine starts
+        run: ./build-qfn-metal/saguaro-qfn --help
+      # the engine's no-GPU unit test (tests/*.cpp with no ctest registration; exit 0 = every check passed). The other
+      # programs in that folder run MSL through mtl_rt and are contributor-Mac territory, as is runtime_hello (ctest's
+      # only entry, engines/qfn/metal/CMakeLists.txt:67-70).
+      - name: CPU tests
+        timeout-minutes: 5
+        run: ./build-qfn-metal/arena_budget_test

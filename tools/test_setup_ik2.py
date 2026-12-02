@@ -73,12 +73,15 @@ class Names(unittest.TestCase):
         self.assertEqual(maya.choose_family(a, {}), "ik2")
 
     def test_defaults(self):
-        """The setup's config: the model's own sampling, its template's default level by name; a config written by
-        hand keeps the engine family's."""
+        """The setup's config: the model's own sampling, its template's default level by name.  Since u85 a config
+        written by hand gets that level too: is_ik2_mini reads its GGUF name and takes the "ik2-mini" row (upstream
+        v1.1.86's model_key rule) - the template's own 0.9, named; the family's "ik2" row is Inkling-2-Small's now,
+        whose template defaults the same way, and "auto" there would hand the deferred Small a level its template
+        names none of (serve/models.py's switch writes these values into a hand config as the setup wrote them)."""
         mini = {"exe": "/b/saguaro-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
         self.assertEqual(Q.model_defaults(mini), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         by_hand = {"exe": "build/saguaro-ik2", "args": ["--model", "Inkling-2-Mini-UD-Q4_K_XL.gguf"]}
-        self.assertEqual(Q.model_defaults(by_hand)[1], "auto")
+        self.assertEqual(Q.model_defaults(by_hand), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual(Q.config_label(mini), "Inkling 2 Mini · unsloth UD-Q4_K_XL")
         self.assertEqual(Q.config_key(mini), Q.IK2_QUANT)
 
@@ -179,8 +182,8 @@ class Fit(unittest.TestCase):
     def test_a_24_gb_card_holds_it_alone(self):
         lay = F.layout([t4(0), t4(1, 24.0, "86", "NVIDIA GeForce RTX 3090")])
         self.assertEqual(([g["index"] for g in lay["gpus"]], lay["resident"], lay["measured"]), ([1], True, False))
-        self.assertEqual(lay["context"], 131072)                # (18.3 GiB + 4 GiB of F16 cache in 23.5)
-        self.assertEqual(F.big_context(24.0, "fp8"), 262144)
+        self.assertEqual(lay["context"], 262144)                # (elastic start: 18.3 + the committed 1 GiB of F16
+        self.assertEqual(F.big_context(24.0, "fp8"), 262144)    #  cache in 23.5; the ceiling costs ~0 until used)
         self.assertEqual(F.speeds(lay), "")                     # (nothing claimed for a card not measured)
         self.assertNotIn("SAGUARO_IK2_ROOM_MB", lay["env"])
 
@@ -198,12 +201,14 @@ class Fit(unittest.TestCase):
 
     def test_upstream_figures(self):
         """Upstream's figures (an RTX 3090, the FP8 cache): 262,144 with every expert in VRAM; the trained million
-        keeps the cache on the card (the experts leave first) - on AMD too."""
+        plans resident too since the elastic start step (P125e a1): the experts stay and the cache is laid out for
+        the committed 32768 - on AMD too."""
         self.assertEqual(F.recommended_context(24.0, "fp8"), 262144)
         self.assertTrue(F.plan(24.0, 262144, "fp8")["resident"])
         p = F.plan(24.0, 1048576, "fp8")
-        self.assertEqual((p["layout"], p["kv_streamed"]), ("offload", False))
-        self.assertEqual(F.plan(24.0, 1048576, "fp8", hip=True)["layout"], "offload")
+        self.assertEqual((p["layout"], p["kv_streamed"]), ("resident", False))
+        self.assertEqual(p["kv_committed"], 32768)              # (the ceiling above the commit arrives with step 2)
+        self.assertEqual(F.plan(24.0, 1048576, "fp8", hip=True)["layout"], "resident")
         self.assertEqual(F.plan(0, 262144)["resident"], True)          # (VRAM not read: the engine measures)
 
     def test_plan_two(self):

@@ -7,6 +7,8 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#include "maya/platform/env_switch.hpp"
+
 
 namespace maya::core::glmfast {
 
@@ -73,6 +75,17 @@ inline std::pair<size_t, bool> pool_reserve(size_t device_free, size_t reserve, 
                                             size_t small) {
     if (given || fixed || device_free >= reserve + floor || device_free < floor + small) return {reserve, false};
     return {device_free - floor, true};
+}
+
+// What the "no room for the expert pool" error says about a reserve set by hand (#899): a smaller one is named only
+// where it can make the room - the pool's budget measured more than 0 and what is short fits in the reserve.  A budget
+// of 0 means the free VRAM read was no more than the reserve: something else holds the VRAM, and a smaller reserve
+// only moves that figure.  A default reserve is not named (the start already lowers it where that helps).
+enum class ReserveHint { none, smaller, budget_zero, short_beyond };
+inline ReserveHint reserve_hint(bool given, size_t budget, size_t short_bytes, size_t reserve) {
+    if (!given) return ReserveHint::none;
+    if (budget == 0) return ReserveHint::budget_zero;
+    return short_bytes <= reserve ? ReserveHint::smaller : ReserveHint::short_beyond;
 }
 
 // The check of a written budget: the bytes it gives back once `have` of the `asked` bytes were allocated and touched
@@ -212,6 +225,129 @@ inline bool ram_class_plan(uint64_t budget, const std::vector<size_t>& stride,
     return true;
 }
 
+// The room a RAM tier keeps pinnable above it under a pinning cap (Windows).  `cap`: the bytes pinned under the cap
+// plus what more pinned when it was measured (before that: what the tier holds so far).  512 MB by default - the
+// driver's own buffers for a pageable copy (#105); on NVIDIA more held experts back that the disk then served (#129).
+// A discrete AMD card under Windows (HIP) failed its start with the tier 512 MB under the cap ("the warmed expert
+// tables did not upload (unspecified launch failure)") and started with it a few GB under, lower for a model with
+// larger experts (#924): there the room is a tenth of the cap, so it follows the cap measured with this model's own
+// buffers in place.  `room_mb` >= 0 (SAGUARO_GLM_PIN_ROOM_MB) sets it.  Rounded up to whole 256 MB (pin_room's probes).
+inline int64_t pin_cap_room(bool discrete_amd_windows, int64_t cap, int64_t room_mb) {
+    static constexpr int64_t kStep = int64_t{256} << 20, kRoom = int64_t{512} << 20;
+    const auto up = [](int64_t b) { return (b + kStep - 1) & ~(kStep - 1); };
+    if (room_mb >= 0) return up(std::min<int64_t>(room_mb, int64_t{1} << 30) << 20);
+    if (!discrete_amd_windows) return kRoom;
+    return std::max(kRoom, up(std::max<int64_t>(0, cap) / 10));
+}
+
+// Whether the pinning cap is measured before the expert pool (#924, #1035).  On Windows with a discrete Radeon (HIP),
+// pinning host memory up to Windows' refusal while the card's VRAM is nearly full leaves the device unusable for the
+// rest of the process - the next upload fails ("unspecified launch failure") even once everything is freed - while
+// the same search with VRAM to spare is harmless (measured on an RX 7900 XT 20 GB with 64 GB of RAM).  So there the
+// cap is measured before the pool fills the card, the RAM tier is sized under it, and nothing pinned after the pool
+// goes up to a refusal.  Not on an APU (HIP does not refuse there: apu_shared_room sizes its tier), nor in a split
+// (its parts load at once: a later part's search would run with another card's pool in place).  `force`
+// (SAGUARO_GLM_PIN_MEASURE_FIRST): "0" off, "1" on for every one-GPU host (tests, with SAGUARO_GLM_PIN_CAP_MB).
+inline bool pin_cap_before_pool(bool windows_hip, bool integrated, int n_parts, const char* force) {
+    if (n_parts != 1) return false;
+    if (force != nullptr && force[0] != '\0') return std::atoi(force) != 0;
+    return windows_hip && !integrated;
+}
+
+// What more pins now under a cap measured earlier: what more pinned then, less what was pinned since (never below 0)
+inline int64_t pin_left_since(int64_t measured_more, int64_t pinned_since) {
+    return std::max<int64_t>(0, measured_more - std::max<int64_t>(0, pinned_since));
+}
+
+// Windows with an NVIDIA card: what a pinning probe may ask for, `limit` bounded by the process's WDDM system-memory
+// budget left (DXGI NON_LOCAL: Budget less CurrentUsage, which counts every pinned byte - an RTX 3050 under Windows 11
+// pinned 46.75 GB in 1 GB / 256 MB pieces and was refused the next 256 MB with 0.15 GB of it left).  So a probe stops
+// under the cap instead of at a refusal: on an RTX 3090 under Windows 10 the first refusal left the device unusable for
+// the rest of the process - the VRAM then read 0 of 0 GB and every later pin was refused (#1366).  No budget read
+// (`have` false, or a budget of 0): `limit` as before.
+inline int64_t pin_probe_limit(int64_t limit, bool have, uint64_t budget, uint64_t usage) {
+    if (!have || budget == 0) return limit;
+    const uint64_t left = budget > usage ? budget - usage : 0;
+    return left < (uint64_t) std::max<int64_t>(0, limit) ? (int64_t) left : limit;
+}
+
+// ... and whether a RAM tier's plan (`need`: its bytes and the room kept above it) passes that budget: the cap is then
+// measured under the budget before the tier's first pin, not by a refused pin (#1366).  No budget read: false.
+inline bool pin_plan_over_budget(int64_t need, bool have, uint64_t budget, uint64_t usage) {
+    return pin_probe_limit(need, have, budget, usage) < need;
+}
+
+// A RAM tier class's slots under a pinning cap: `left` more pins, `keep` stays pinnable above the tier, `planned` the
+// bytes this class and the classes after it planned, `n` this class's planned slots.  Taken class by class (each one's
+// bytes off `left` before the next), the classes together never pass left - keep.
+inline int64_t pin_cap_share(int64_t left, int64_t keep, int64_t planned, int64_t n) {
+    const double f = (double) std::max<int64_t>(0, left - keep) / (double) std::max<int64_t>(1, planned);
+    return (int64_t) (f * (double) n);
+}
+
+// The shared GPU memory a Windows APU's RAM tier leaves free above it and what is pinned after it (glm_fast_path's
+// apu_shared_room): an eighth of Windows' shared GPU memory limit, 1 to 4 GB, in whole 256 MB.  With the prompt
+// path's buffers in place (a GLM-5.3 quant the batched prompt path now covers) a Radeon 8065S (15.84 GB limit) failed
+// its start with the tier 0.96 GB under the limit - the same "warmed expert tables did not upload (unspecified launch
+// failure)" as #924's discrete card - and started with it 1.71 GB under; 1 GB was enough while those buffers were not
+// there.  That limit keeps 2 GB; the buffers do not grow with the limit, hence the 4 GB ceiling.
+inline int64_t apu_shared_margin(int64_t limit) {
+    static constexpr int64_t kStep = int64_t{256} << 20, kMin = int64_t{1} << 30, kMax = int64_t{4} << 30;
+    return std::min(kMax, std::max(kMin, (std::max<int64_t>(0, limit) / 8 + kStep - 1) & ~(kStep - 1)));
+}
+
+// An expert demoted at the last boundary (fast_boundary step 3) has no table entry until its copy to the RAM tier
+// lands, so a route that uses it reaches the host as a disk miss (glm_fast_path's fast_service).  drain_of: the demotion
+// of RAM slot (rclass, rslot) for that expert's key - its index in the drains, -1 none.
+template <class Drain>
+inline int drain_of(const std::vector<Drain>& drains, int rclass, int rslot, int key) {
+    for (size_t i = 0; i < drains.size(); ++i)
+        if (drains[i].rclass == rclass && drains[i].rslot == rslot && drains[i].key == key) return (int) i;
+    return -1;
+}
+// drain_reads_vram: such a miss reads the bytes from the VRAM slot the copy reads them from while that slot is still
+// draining (nothing writes it before the boundary that lands the copy frees it) - the same bytes, with no wait on the
+// copy stream.  A route's service that waited for that copy instead stalled a two-GPU drafting decode on Windows (#860:
+// RTX PRO 5000 + RTX 4090): the copy did not run while the device spun on that very route's answer, the device gave
+// the wait up after ~30 s and went on with the previous answer's sources ("invalid expert ID or non-finite score").
+// False (the slot is no longer the expert's, or another layer's): the RAM slot once the copy landed, as before.
+inline bool drain_reads_vram(int drain_layer, int route_layer, char vslot_state, char draining_state) {
+    return drain_layer == route_layer && vslot_state == draining_state;
+}
+
+// The deepest main-slot keep the prompt path may lend the pool's tail down to (P125w, PLAN-p125w-glm-hip-lazy).  The
+// lend keeps `keep` slots a layer (pool_keep: a route's experts, the spares and the 2 for the token that lands as the
+// loan is handed back) - but a pool that lands exactly ON that keep has no slot to lend at all, and the card that
+// meets it loses the whole batched prompt path: mortar's RX 9070 XT at ctx 262144, 14 slots a layer against
+// pool_keep's 14, read a 20K prompt 12.43x the ctx 32768 one (89.2 ms a token token by token where its 768-token
+// chunks ran 11.2).  A prompt runs alone, so what it needs beside one route's experts and the spares is nothing: at
+// per == keep those 2 slots are lent too, down to `floor_slots`.  A pool with a slot to spare keeps `keep` - this
+// never deepens a lend that was already possible, it only answers "the pool can lend zero slots".
+inline int lend_keep_floor(int per, int keep, int floor_slots) {
+    return per - keep <= 0 && keep > floor_slots ? floor_slots : keep;
+}
+
+// A chunk shorter than this re-stages nearly the whole routing set for too few tokens (P125w, the card test batch 3:
+// the SAME card at ctx 262144 ran 768-token chunks at 8.29 ms a token and at ctx 32768 1536-token chunks at 5.86 -
+// every chunk stages about the same number of experts (~7000: 768 tokens x 11 routes a layer already covers the
+// layer's routing), so halving the chunk near-doubles its PCIe bytes a token: 101 against 55 MB).  1536 is the grid
+// size where the staging amortizes on that card; a bigger chunk amortizes it better still.
+inline constexpr int kPromptAmortChunk = 1536;
+
+// prompt_lend_keep: lend_keep_floor's rule, widened by one case (P125w review, card test batch 3).  A pool ONE slot
+// over its keep can lend a single slot column a layer and runs tiny chunks - and tiny chunks cost: at per = keep + 1
+// the keep alone leaves a card the 256-token chunks that stage the same experts per token twice over, which is the
+// same cliff as lend_keep_floor's, only one notch up.  So: the prompt's keep drops to the floor whenever the chunk
+// the keep affords is under kPromptAmortChunk tokens (`chunk_tokens`: the batched path's current chunk, -1 unknown)
+// or the pool is at/under the keep (lend_keep_floor's case).  A prompt runs alone (fast_setup's comment): its main
+// slots need one route's experts and the spares, and the pool's own sizing holds the floor regardless - fast_setup's
+// `need`/`fl` give every layer n_exp_used + kSpares + the tail, whatever the keep says.  A pool whose keep affords a
+// kPromptAmortChunk-or-bigger chunk keeps `keep`: untouched, as before.
+inline int prompt_lend_keep(int per, int keep, int floor_slots, int chunk_tokens) {
+    const bool starved = per - keep <= 0 || (chunk_tokens >= 0 && chunk_tokens < kPromptAmortChunk);
+    return starved && keep > floor_slots ? floor_slots : keep;
+}
+
 // The decode's indexer score rows - sc_score in the scratch arena (src/core/glm_model.cu) and the rows' ascore
 // (src/core/glm_rows.cu) - hold one score per COMPLETED pool: a sequence at position p wants (p + 1) / kpool floats,
 // so the need grows with the context actually decoded, not with --max-context (the GLM memory report, rows H and J).
@@ -226,6 +362,47 @@ inline int64_t glm_score_rows_start(int64_t max_pools, int kpool) {
 inline int64_t glm_score_rows_grow(int64_t cap, int64_t pools, int64_t max_pools) {
     if (pools <= cap) return cap;
     return std::max(pools, std::min(max_pools, std::max<int64_t>(1, cap) * 2));
+}
+
+// The prompt path prices its chunk the same way (src/core/glm_prefill.cu): one DSA layer's staged latent rows
+// (--kv-streaming) and one sub-batch's indexer score rows are laid out for kPrefillPricePositions positions at the
+// load, not for --max-context's whole.  The ceiling is not memory the conversation wrote: at 1048576 a whole layer's
+// staging is about 1 GB and a sub-batch's scores about 268 MB, so a card whose expert pool can lend a bit over that
+// priced no chunk at all and read every prompt - even a 20K one - token by token at 12x the cost (the mortar card,
+// 2026-11-29).  A read whose end passes the price grows the layout with its own end (prefill_carve), the way the
+// score rows above double with the positions decoded; past what the pool's tail can hold, the read takes the token
+// path (prefill_begin's "no prompt path for this read") instead of a failed request.  32768 keeps every context up
+// to the common default priced as it always was.
+constexpr int64_t kPrefillPricePositions = 32768;
+
+// The static state's DSA pool cache - one pooled indexer key per COMPLETED pool a layer (src/core/glm_model.cu,
+// dsa_pool_) - follows what the conversation writes on the static path too: the load carves its side arena
+// kPoolCachePositions' pools (the state arena holds no pool rows at all, so the ceiling never costs the expert pool
+// its slots), and a conversation past them doubles the arena toward max_pools, as the score rows above do.  The
+// elastic layout (src/core/glm_multi.cu) needs neither: it reserves the pool rows and backs them as written.  The
+// ceiling's whole was the rest of the 1M card's cost after the chunk pricing: at 1048576 the cache is about 130 MB a
+// DSA layer, ~1.4 GB on a Maya-L - taken off the expert pool at the load, which lent a smaller prompt tail and cut
+// the chunk 1536 -> 1024 tokens: 16 expert-streaming passes a 20K read instead of 11, 1.46x (the mortar card batch
+// 8, 2026-11-29).  32768 keeps every context up to the common default the same size it always was.
+constexpr int64_t kPoolCachePositions = 32768;
+inline int64_t glm_pool_rows_start(int64_t max_pools, int kpool) {
+    return std::min(max_pools, kPoolCachePositions / std::max(1, kpool));
+}
+inline int64_t glm_pool_rows_grow(int64_t cap, int64_t pools, int64_t max_pools) {
+    if (pools <= cap) return cap;
+    return std::max(pools, std::min(max_pools, std::max<int64_t>(1, cap) * 2));
+}
+
+// The SAGUARO_GLM_ELASTIC reading (src/core/glm_model.cu's two gates): an explicit off - "", "0...", "false", "off"
+// or "no" (any case) - turns the elastic state off; anything else, "on"/"yes"/"true" included, asks for it, and on
+// the flipped default an unset environment asks for it too.  atoi's reading turned `=on` into OFF (the review, Low
+// 2): a user enabling the feature got the static state silently.  Header-only and side-effect-free, so
+// tests/glm_memory_test.cpp checks the words without a card.
+inline bool glm_env_explicit_on(const char* v) {
+    return v != nullptr && v[0] != '0' && maya::platform::env_switch_value(v);
+}
+inline bool glm_env_default_on(const char* v) {
+    return v == nullptr || glm_env_explicit_on(v);
 }
 
 }  // namespace maya::core::glmfast

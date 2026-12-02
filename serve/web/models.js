@@ -4,11 +4,11 @@
 // and deleting one (POST /api/models/delete: off the list, and with its downloaded files if asked; the running one after a
 // switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {api, ctxfmt, esc, fmt, headers, isPhone, modelLabel, relTime} from "./lib.js";
+import {api, ctxfmt, esc, fmt, isPhone, modelLabel, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {ctxHint, ctxStopsIn, ctxYarn, kvBytesToken, loadCtxInfo, unloaded} from "./server.js";
+import {ctxHint, ctxStopsIn, ctxYarn, kvBytesToken, loadCtxInfo, loadSwapModels, unloaded} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count)
@@ -378,38 +378,6 @@ export function fieldsOf(m, d) {
 // (m.choices.draft: "none" alone on Pascal, two GPUs, AMD's offload path, a streamed cache, no room, --tp); answers at once on one GPU that
 // holds every expert (elsewhere the engine answers one at a time and says so)
 const IK2_KV = [{id: "f16", label: "FP16"}, {id: "fp8", label: "FP8"}];
-function ik2Fields(m, d, ch, gpus) {
-  const kvb = engineKvBytes(m, ch, "kv");
-  return [
-    {label: "Model", rows: [
-      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["kv"]),
-      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
-        hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
-          : "This model was set up without its image encoder."}>
-        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
-        hint=${m.choices.draft.length < 2 ? "Not on this GPU or layout: Pascal cards, two GPUs, an AMD card that keeps experts in RAM, a cache partly in RAM and tensor parallel decode without drafting."
-          : "The prompt lookup" + (m.choices.draft.includes("dspark") ? " and the model's own drafter (DSpark)" : "") + " draft tokens the model checks: faster where drafts are kept (on a Tesla T4 with experts in RAM the window rounds slightly differently, so an answer may differ at a near-tie). Auto measures once on this PC which is fastest."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(m.choices.draft.includes("auto") ? [{id: "auto", label: "Auto"}] : []), ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all. Only where one GPU holds every expert; elsewhere one at a time. Drafting is off while it is above 1.">
-        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
-    {label: "GPUs and memory", rows: [gpus]},
-    {label: "Prompts and cache", rows: [
-      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")} hint="The prompt tokens one pass reads at most. Empty: the engine picks."
-        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="SAGUARO_IK2_KV" changed=${ch("kv")}
-        hint="The attention cache's format: FP16 is the engine's own, FP8 half the bytes (it changes some tokens).">
-        <${Seg} label="KV cache" value=${d.kv} options=${IK2_KV.map((f) => ({id: f.id, label: f.label}))}
-          onChange=${(v) => setDraft({kv: v})}/><//>`]},
-    {label: "Speed", rows: [
-      html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
-  ];
-}
 
 // Hy4-Flash's (saguaro-hy4: it stops at a flag it does not know, so only its own are offered; one answer at a time).
 // Its latent cache a context token, on each GPU of a tensor-parallel group: 13 layers keep every position - 16.6 KB in
@@ -570,6 +538,49 @@ function qfnFields(m, d, s, ch, gpus) {
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
 }
+
+
+// Our field set for Inkling 2 (the shared GPU row above: one or two GPUs with --gpus, the Prompt chunk,
+// the CPU threads, SAGUARO_IK2_KV); its cache's bytes a position come from the running engine's INFO, never a
+// table here.  Upstream's Small-aware variant (m.ik2_size/ik2_verdict/ik2_max_gpus, its own one-GPU picker)
+// comes back with the deferred Inkling-2-Small setup entry, 1.2.6 (serve/models.py has no such fields).
+function ik2Fields(m, d, ch, gpus) {
+  const kvb = engineKvBytes(m, ch, "kv");
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["kv"]),
+      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
+          : "This model was set up without its image encoder."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
+        hint=${m.choices.draft.length < 2 ? "Not on this GPU or layout: Pascal cards, two GPUs, an AMD card that keeps experts in RAM, a cache partly in RAM and tensor parallel decode without drafting."
+          : "The prompt lookup" + (m.choices.draft.includes("dspark") ? " and the model's own drafter (DSpark)" : "") + " draft tokens the model checks: faster where drafts are kept (on a Tesla T4 with experts in RAM the window rounds slightly differently, so an answer may differ at a near-tie). Auto measures once on this PC which is fastest."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(m.choices.draft.includes("auto") ? [{id: "auto", label: "Auto"}] : []), ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all. Only where one GPU holds every expert; elsewhere one at a time. Drafting is off while it is above 1.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus]},
+    {label: "Prompts and cache", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")} hint="The prompt tokens one pass reads at most. Empty: the engine picks."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="KV cache" flag="SAGUARO_IK2_KV" changed=${ch("kv")}
+        hint="The attention cache's format: FP16 is the engine's own, FP8 half the bytes (it changes some tokens).">
+        <${Seg} label="KV cache" value=${d.kv} options=${IK2_KV.map((f) => ({id: f.id, label: f.label}))}
+          onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
+// Ling-3.2-air's field set (its own LING_KEYS, tools/ling_fit.py's figures, its On/Off drafting) is not here:
+// the Ling wiring stays deferred with the 1.2.6 list (REPORT-u85-merge.md), and fieldsOf has no ling
+// dispatch - upstream's lingFields/lingFitNote/lingDraftOptions came in with the merge as dead code and went
+// out with it; 1.2.6 brings the three back beside the dispatch that calls them.
 
 // the command as "--flag value" pairs, one a line; the pairs the saved command does not have are the changes
 function pairs(args) {
@@ -946,25 +957,35 @@ function Card({m}) {
 }
 
 // ------------------------------------------------------------------ the page
-// under a supervisor (llama-swap): its model list - each model's own page loads it (llama-swap swaps it in)
+// under a supervisor (llama-swap): its model list, read from llama-swap's own GET <root>running (it loads nothing).
+// Opening another model's page loads it there - the click, not this page, is what starts the model; listing never wakes
+// one.  (W1: this used to fetch <root>v1/models, a /v1/* path a proxy routes to a model - which woke an unloaded model
+// when the page opened or reloaded on this view, and showed an error when the supervisor refused it.)
 function SupervisedModels() {
-  const [list, setList] = useState(null), [err, setErr] = useState(null);
-  const sup = S.health.supervisor, here = S.health.model;
-  // (this page is llama-swap's /upstream/<model>/: its own /v1/models two levels up)
-  const root = location.pathname.replace(/\/upstream\/[^/]+\/.*$/, "/");
+  const [box, setBox] = useState(undefined);            // (undefined: not asked yet; null: no gate or a blip; else a list)
+  const [err, setErr] = useState(null);
+  const sup = S.health.supervisor;
   useEffect(() => {
-    fetch(`${root}v1/models`, {headers: headers()}).then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
-      .then((j) => setList((j.data || []).map((m) => m.id).sort())).catch((e) => setErr(e.message));
+    loadSwapModels().then((r) => {
+      if (r && r.error) { setErr(r.error); setBox(null); return; }
+      setBox(r || null);
+    });
   }, []);
+  const models = box && box.models, root = (box && box.root) || location.pathname.replace(/\/upstream\/[^/]+\/.*$/, "/");
+  const here = box && box.id;
+  const run = (m) => m.state === "ready" ? "running" : m.state === "off" ? "not running" : "loading";
   return html`<section class="card" aria-label="Models">
     <div class="card__head"><span class="card__title">Models (${sup})</span>
       <span class="card__sub">${sup} starts, stops and switches the models; one runs at a time on the GPUs</span></div>
     <p class="set-note">Opening another model's page loads it there (${sup} unloads this one first, a minute or two). Apps
       pick a model by its id - nothing to switch here.</p>
-    ${err ? html`<p class="set-note">The model list did not load (${err}).</p>` : !list ? html`<p class="set-note">Loading…</p>`
-      : html`<div class="table-wrap"><table class="table"><tbody>${list.map((id) => html`<tr>
-          <td class="l"><${ModelLogo} model=${id} size=${24}/> <b>${id}</b>${id === here ? html` <span class="pill pill--ok">this page</span>` : null}</td>
-          <td>${id === here ? "running" : html`<a href=${`${root}upstream/${encodeURIComponent(id)}/`}>open</a>`}</td></tr>`)}</tbody></table></div>`}
+    ${err ? html`<p class="set-note">The model list did not load (${err}).</p>`
+      : box === undefined ? html`<p class="set-note">Loading…</p>`
+      : !models ? html`<p class="set-note">Model not loaded - it starts when you send a message. ${sup} lists its models
+          once one is on the card; open a model's page or send a message to start one.</p>`
+      : html`<div class="table-wrap"><table class="table"><tbody>${models.map((m) => html`<tr>
+          <td class="l"><${ModelLogo} model=${m.model} size=${24}/> <b>${m.model}</b>${m.model === here ? html` <span class="pill pill--ok">this page</span>` : null}</td>
+          <td>${m.model === here ? run(m) : html`<a href=${`${root}upstream/${encodeURIComponent(m.model)}/`}>open</a>`}</td></tr>`)}</tbody></table></div>`}
   </section>`;
 }
 

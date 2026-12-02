@@ -2,7 +2,7 @@
 """Saguaro - set up and start GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.8-Flash-Next
 (CYBER-FROST is a quant of it), Hy4-Flash or Inkling 2 Mini on your own GPU(s).  Qwen3.8-Flash-Next runs on its own
 engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal ones, Linux; pictures too.
-Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA on Linux.  Inkling 2 Mini (--model inkling-2-mini; one or two
+Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux.  Inkling 2 Mini (--model inkling-2-mini; one or two
 16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
@@ -18,6 +18,9 @@ deepseek-maya-xs, minimax-maya-xs ... (tools/maya_quants.py); every name used be
     ./saguaro.sh --setup         set up again (other GPUs, another context length, another model folder)
     ./saguaro.sh --check         only check this PC
     ./saguaro.sh --backend hip --gpu 0 --check    check an RX 7900 XT / XTX with system ROCm 7
+    ./saguaro.sh monitor     the live Monitor in the terminal: the dashboard's Monitor figures
+                             without a browser, read from the engine's own port (docs/MONITOR.md);
+                             `stats` is an alias of it
 
 On Windows START-SAGUARO.bat takes the same options.  Both make the private Python environment (.venv) and run this
 file.  Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
@@ -128,7 +131,12 @@ HIP_ARCHS_WAVE64 = ("gfx908", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), V
                                                    # CDNA 4 (MI350X / MI355X): wave64, run through the hip_compat
                                                    # layer's logical-32-lane half-wavefront warp mapping
 PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in formats other than JPEG/PNG/BMP/GIF)
-CONTEXTS = [8192, 32768, 65536, 131072]
+# GLM-5.3-Flash reaches 1M positions as its own model card says and its benchmark rows ran (README.md); since 1.2.5
+# the engine keeps a context's caches elastic by default (SAGUARO_GLM_ELASTIC=0 off), so positions the chat does not
+# use cost no VRAM and the menu stops at memory alone.  The Mac engine (maya-metal, ggml) is measured to 128K: its
+# menu keeps the sizes before
+CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
+GLM_METAL_CONTEXTS = [8192, 32768, 65536, 131072]
 DEFAULT_CONTEXT = 32768
 # KV streaming, on in every config (--kv-streaming on): the attention layers' latent cache lives in RAM and 32768
 # positions of each layer in VRAM (--kv-resident N, beside it, sets another window) - from a context above that (a
@@ -779,7 +787,9 @@ FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": 
 # The models a backend has no engine for in this version (family_unavailable): the model list marks them, the setup
 # stops on them. Take one out when its engine builds and runs there - and update docs/AMD_SAGUARO.md's table with it.
 NO_ENGINE = {
-    "hip": {"hy4": "Hy4-Flash runs on NVIDIA GPUs only for now (its engine has not run on an AMD GPU yet)"},
+    # (no model is HIP-less since G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines, and it has
+    #  run on one since: Maya-S IQ2_S on the RX 9070 XT, 17.3 tok/s writing / 445 reading - the model list's line
+    #  says so; nothing here stops it; the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED)
     # (saguaro-qfn runs on NVIDIA too since T2: one card, or the layers split across up to four - qfn_fit; the
     #  live 4x Tesla T4 server's hand-made configs remain the reference for what the setup writes)
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
@@ -1802,7 +1812,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if why:
             fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
-                       "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer)"), end=NOT_HERE)
+                       # (review finding 2: on Windows this refusal is where the engine is not there at all, and
+                       #  plain "--backend hip" there only meets the same Linux-only refusal - so Linux is said)
+                       "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer) or AMD GPUs on Linux "
+                       "(--backend hip)"),
+                 end=NOT_HERE)
     if a.backend == "hip":
         if ds4 and not gguf:   # (v1.2.1-D: no experimental label - what is measured and what is not, plainly;
                                #  the GGUFs go on to check_hip_pc with no line of theirs, as GLM's and MiniMax's)
@@ -1880,8 +1894,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "P40: Inkling 2 Mini reads 8K prompts at about 384-458 tok/s and saguaro-qfn answers at ~4-20 tok/s "
              "by quant (the GSQ IQ3_S at ~15-16 tok/s with drafting); the engines not named here are not measured "
              "on a Pascal card yet - tell us how it goes in an issue")
-    # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule (1787-1808) takes engines/qfn's experimental
-    #  pre-Turing path only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
+    # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
+    #  arch list only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
     #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
     #  is off-limits to this branch, so check_pc says it plainly; a refusal would strand a PC that runs fine on
     #  either class alone, so this is a warning with the way out)
@@ -2200,9 +2214,12 @@ def setup_family(cfg: dict) -> str:
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qfn")
 
 
-def check_parallel(a, family: str) -> None:
+def check_parallel(a, family: str, cfg: dict | None = None) -> None:
+    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2's size from the
+    installed config when there is one, else from the setup's options)."""
     if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
-        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": IK2_SHOWN, "qfn": QFN_SHOWN}.get(
+        ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
+        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN}.get(
             family, Q.SHOWN.get(family, family))
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
@@ -2372,6 +2389,19 @@ def cached_generator():
     return m.group(1).strip() if m else None
 
 
+QFN_OLD_CACHE = re.compile(r"^STRATA_[A-Z0-9_]+:", re.M)   # (engines/qfn's option names of before 1.2.5)
+
+
+def fresh_qfn_build(bdir: Path) -> None:
+    """engines/qfn's build options were renamed STRATA_* -> SAGUARO_* in 1.2.5, with no aliases: its CMake now
+    refuses a configure that is passed an old name or whose build folder's cache still holds one.  A build folder
+    with such a cache cannot re-configure: drop it, so the next start configures it fresh with the new names."""
+    cache = bdir / "CMakeCache.txt"
+    if cache.exists() and QFN_OLD_CACHE.search(cache.read_text(errors="replace")):
+        say(f"  {bdir.name}: engines/qfn's build options were renamed SAGUARO_*, re-configuring it from scratch ...")
+        shutil.rmtree(bdir, ignore_errors=True)
+
+
 def arch_setting(archs) -> str:
     """CMAKE_CUDA_ARCHITECTURES for these GPUs: the compute capabilities of the cards choose_gpus() took, by name -
     never "native", which also builds for every other card in the PC (a Quadro P400 display card beside V100s: sm_61,
@@ -2451,6 +2481,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+    fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
     build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
     stopped = cmake_steps(conf, build, env, "build-saguaro.bat", nvcc=nvcc)
@@ -2732,6 +2763,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
+    fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
     say("  Compiling Saguaro for AMD " + ", ".join(pc["archs"]) + " ...")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)], env,
@@ -2796,7 +2828,8 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     out = BUILD / "qfn"
     conf = [cmake] + (["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else [])
     conf += ["-S", str(ROOT / "engines" / "qfn" / "metal"), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release",
-             f"-DMETAL_CPP_DIR={mcpp}", f"-DSTRATA_GGML_DIR={llama}"]
+             f"-DMETAL_CPP_DIR={mcpp}", f"-DSAGUARO_GGML_DIR={llama}"]
+    fresh_qfn_build(out)                  # (a cache of before the SAGUARO_* rename cannot re-configure)
     say(f"  Compiling {QFN_SHOWN}'s engine for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps(conf, [cmake, "--build", str(out), "--target", "strata", "-j", str(os.cpu_count() or 4)],
                    dict(os.environ), ""):
@@ -4151,6 +4184,9 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         # the available prompt-memory budget; forcing 256 here severely slows HIP.
         gpus = pc["gpus"]
         hip_env = {"SAGUARO_GLM_RESERVE_MB": str(gpu_reserve_mib(gpus)), "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
+                   # elastic contexts/K-V (1.2.5) default ON and are CUDA-only (src/core/glm_multi.cu): an AMD config
+                   # says off explicitly, so the engine's static state is the config's choice rather than a fallback
+                   "SAGUARO_GLM_ELASTIC": "0",
                    VRAM_RESERVE_SETUP: str(gpu_reserve_mib(gpus))}   # (the reserve is the setup's own: #1156)
         if "SAGUARO_GLM_RESERVE_MB" not in env and getattr(a, "vram_reserve_mib", None) is None:
             ok(f"VRAM kept free on each GPU: {hip_env['SAGUARO_GLM_RESERVE_MB']} MiB ({gpu_reserve_why(gpus)}; "
@@ -4794,7 +4830,7 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         args = cfg.get("args") or []
         if "--drafting" in args[:-1] and args[args.index("--drafting") + 1] == "auto":
             ik2_draft_forget()
-            ok(f"{IK2_SHOWN}: its drafting is measured again at the next start (the engine times no drafting, the "
+            ok(f"{ik2_cfg_shown(cfg)}: its drafting is measured again at the next start (the engine times no drafting, the "
                "prompt lookup and the drafter once, before its first answer)")
             return True
         warn(f"no speed calibration for {IK2_SHOWN}: drafting is on or off, not measured (--drafting on|off; on by "
@@ -5148,7 +5184,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
     cfg = read_json(cfg_path)
-    check_parallel(a, config_family(cfg))
+    check_parallel(a, config_family(cfg), cfg)
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs)
     old_env = migrate_env_names(cfg)                   # (a config of the old setting names: rewritten to SAGUARO_*)
@@ -5173,9 +5209,11 @@ def server_command(cfg_path: Path, a) -> tuple:
             fail(f"{cfg_path.name}: its pack and MTP drafter are still the other engine's: saguaro-qfn reads a pack of "
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
-    if getattr(a, "parallel", None):                   # --parallel given at a start: kept in the config
-        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
+    if getattr(a, "parallel", None) and cfg.get("backend") != "metal":   # --parallel given at a start: kept in the
+        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)     #  config (Metal: one conversation, MP2)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    elif getattr(a, "parallel", None):                 # (MP2 / audit B8: the Mac build has no batch slots yet - the
+        warn("--parallel is not in the Mac build yet: the engine answers one at a time (not kept in the config)")
     select_build_backend(cfg.get("backend", "cuda"))
     args = cfg.get("args") or []
     ds4 = config_family(cfg) == "deepseek"
@@ -5246,8 +5284,11 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd += ["--api-key", a.api_key]
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
-    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-        cmd.append("--open")                           # a desktop: the browser opens when the model is ready
+    # a desktop: the browser opens when the model is ready - unless the config says "open_browser": false or
+    # SAGUARO_NO_BROWSER=1 is set (a server restarted often, or one only reached through its API)
+    no_browser = cfg.get("open_browser") is False or os.environ.get("SAGUARO_NO_BROWSER", "") not in ("", "0")
+    if not no_browser and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        cmd.append("--open")
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
@@ -5638,6 +5679,16 @@ def bench_exe(cfg: dict) -> Path:
     return exe_for_target(family_target(config_family(cfg)))
 
 
+def bench_build_dir(cfg: dict) -> Path | None:
+    """--bench --compare: this build's CMake build folder for the other checkout - None (the exe's own folder) for
+    every family whose engine is built straight into the build folder; for QFN the folder above the exe: the top
+    project builds engines/qfn as its qfn_engine external project into <build>/qfn (CMakeLists' saguaro-qfn
+    target), so the CMakeCache.txt whose settings the other checkout gets and the saguaro-qfn target itself live
+    one level above <build>/qfn/saguaro-qfn - configuring the top project into <build>/qfn itself leaves the other
+    checkout with no qfn target (the 11-30 mortar failure: "building <ref> failed")."""
+    return Path(cfg["exe"]).parent.parent if config_family(cfg) == "qfn" else None
+
+
 def bench_start_command(cfg: dict, tok=None) -> tuple:
     """--bench's engine command and environment: QFN's batch driver started the way its server starts it
     (serve/server.py's start_qfn -> serve/qfn_engine.py: its engine_args - the config's args, the layer split,
@@ -5840,7 +5891,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 records = []
         else:
             lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, here, start, chats, prompts, warm,
-                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV)
+                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV, tok=tok)
         if tokens_file:                          # (--bench-tokens: every request's greedy tokens, for saved answers)
             first = runs["this"][0]["tokens"]
             for k, v in MB.choice_files(ROOT, cfg).items():   # (a first start's measurements: part of the state too)
@@ -5897,10 +5948,12 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
 
 
 def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
-                  t_quiet, t_all, SV):
+                  t_quiet, t_all, SV, tok=None):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
-    (this, other, this, other ...), each round one engine session; exactness first, then the medians."""
-    other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)))
+    (this, other | other, this | ...: MB.round_order), each round one engine session per build;
+    exactness first, then the medians."""
+    other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)),
+                          build_dir=bench_build_dir(cfg))
     ocfg = MB.map_cfg(cfg, ROOT, other)
     if not Path(ocfg["exe"]).exists():
         fail(f"--compare {spec}: its engine is not built ({ocfg['exe']})", "build it there first")
@@ -5908,11 +5961,11 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     work.mkdir(exist_ok=True)
     ocfg_file = work / "other-config.json"
     ocfg_file.write_text(json.dumps(ocfg, indent=1), encoding="utf-8")
-    try:
-        cmd, env = MB.start_command(other, ocfg, ocfg_file)
-    except RuntimeError as e:                     # (an older build without this start code: this build's command)
-        warn(f"{e} - starting its engine with this build's command")
-        cmd, env = bench_start_command(ocfg)
+    # both sides from THIS build's one command builder, the other config's mapped paths and all: its own start code
+    # can lag this one's settings away (11-30 mortar batch 19b: this side ran --batch 2 from "parallel": 2 while
+    # the other build's MB.start_command started it without - the A/B read -25.9 % decode for the harness's own
+    # difference).  The engine INFO check below is the net if a pair still loads shaped differently.
+    cmd, env = bench_start_command(ocfg, tok)
     there = start(ocfg, cmd, env, "-other")
     learned = MB.LearnedState(ROOT, cfg, work / "learned-snapshot")
     runs = {"this": [], "other": []}
@@ -5931,7 +5984,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                 say(f"  the other build's CPU-lane timing set to this build's ({n} line(s))")
                 learned.prime_keep(other)
         for r in range(rounds):
-            for side in ("this", "other"):
+            for side in MB.round_order(r):      # (the build that opens a round alternates: the opener runs slower)
                 learned.restore(other if side == "other" else None)
                 say(f"  round {r + 1} of {rounds}: {side} build")
                 runs[side].append(MB.run_session(here if side == "this" else there, chats, prompts, warm,
@@ -5940,6 +5993,14 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
     finally:
         learned.finish()
+    # what each side's engine said about its own shape at load: a pair that starts with a different expert arena
+    # or batch window measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.
+    fp = {side: MB.engine_start_fingerprint(runs[side][0]["engine_lines"]) for side in ("this", "other")}
+    if fp["this"] != fp["other"]:
+        fail(f"--compare {spec}: the two sides did not start the same engine: this side's INFO said "
+             f"{fp['this'] or 'nothing about slots'}, the other's {fp['other'] or 'nothing about slots'}",
+             "the A/B would measure that difference, not the builds - make both sides start the same command "
+             "(the config, its \"parallel\" and this version's bench_start_command), then run it again")
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
     verdict, exact = MB.exact_verdict([r["tokens"] for r in runs["this"]], [r["tokens"] for r in runs["other"]])
     again = {k: MB.exactness(v[0]["tokens"], v[-1]["tokens"]) for k, v in runs.items() if len(v) > 1}
@@ -6037,7 +6098,9 @@ def set_up(a, prev: dict) -> Path | None:
         ok(f"model: {Q.shown('glm', choice[1])}, in {download_dir(models, choice[1])}")
     else:
         ok(f"model: {choice[1]} (yours)")
-    ctx = choose_context(a, prev_ctx, recommended=recommended_context(choice, pc))
+    # the sizes on offer: GLM's own reach to 1M on CUDA / HIP, the Mac engine's measured 128K (GLM_METAL_CONTEXTS)
+    ctx = choose_context(a, prev_ctx, GLM_METAL_CONTEXTS if metal else CONTEXTS,
+                         recommended=recommended_context(choice, pc))
     ok(f"context: {ctx} tokens")
     draft = choose_draft(a, pc, inst)
     ok("drafting: " + draft_note(a, pc, draft))
@@ -6998,6 +7061,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if hip:
             rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    # AMD on Linux: the experts VRAM and RAM cannot both hold kept in the RAM store, read past the page cache
+    # (--ssd-cache auto; the engine turns it off where every expert fits in RAM) - RX 9070 XT + 91 GB, GSQ-RCO IQ2_XS:
+    # decode 4.4 -> 11.1 tok/s, the same prompt speed
+    if hip and not WIN and quant not in DS4_EXL3 and "--ssd-cache" not in args[:-1]:
+        args += ["--ssd-cache", "auto"]
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
@@ -7011,6 +7079,16 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
+    # (SAGUARO_DS4_SLOT_KEEP=0 turns that off).  The folder is the model's var/slots, like the QFN configs'
+    # --session-dir, so a repack does not drop what earlier runs kept; a folder the config before names wins.
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+        env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
+        ok(f"kept conversations: {slots} (SAGUARO_DS4_SLOT_DIR; SAGUARO_DS4_SLOT_KEEP=0 turns keeping off)")
+    except OSError as e:
+        warn(f"{slots}: {e} - the kept conversations go to the engine's own folder (<pack>/slots)")
     if env:
         cfg["env"] = env
     if a.host:
@@ -7778,12 +7856,12 @@ def qfn_mtp_entry() -> dict:
 def qfn_about() -> str:
     m = qfn_entry()
     return (f"Qwen's Qwen3.8-Flash-Next itself (125B, 10 of 512 experts a token) in unsloth's GGUFs (UD-Q4_K_XL "
-            f"{m['download_gb']:.0f} GB, Q8_0 177 GB) on its own engine, saguaro-qfn (from Strata); one GPU with "
+            f"{m['download_gb']:.0f} GB, Q8_0 188 GB) on its own engine, saguaro-qfn (from Strata); one GPU with "
             "about 96 GB of RAM is the layout it was measured on (16 GB cards; smaller cards and less RAM run it "
             "too, slowly, and only a PC that cannot hold the model at all is refused): on AMD one RDNA "
             "3 / 4 card (measured on an RX 9070 XT), on NVIDIA one card, or the layers split across up to four equal "
             "ones (the live server: 4x Tesla T4) - the experts the cards do not hold in RAM, the rest read from the "
-            "SSD; MTP drafting, tool calls, up to a 256K context; pictures with its vision tower (the reader starts "
+            "SSD; MTP drafting, tool calls, up to a 1M context (past 256K by YaRN, per conversation); pictures with its vision tower (the reader starts "
             "when the first one arrives). Not CYBER-FROST: the model as Qwen released it (CYBER-FROST-3.8-PS is "
             "offered as a quant of its own, in the quant list).")
 
@@ -8065,6 +8143,7 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
     cmake = pick_cmake()
     if cmake is None:
         return False
+    fresh_qfn_build(QFN_VBUILD)           # (a cache of before the SAGUARO_* rename cannot re-configure)
     hip = pc.get("backend") == "hip"
     gen = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$",
                     (QFN_VBUILD / "CMakeCache.txt").read_text(errors="replace"), re.M) \
@@ -8075,10 +8154,10 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
     archs = meta.get("archs") or pc.get("archs") or []
     conf += ["-S", str(ROOT / "engines" / "qfn" / "tools" / "vision"), "-B", str(QFN_VBUILD),
-             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSTRATA_PORTABLE=OFF"]
+             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
     env = vcvars = bindir = None
     if hip:
-        conf += ["-DSTRATA_VISION_HIP=ON", "-DSTRATA_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+        conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
         if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
                                                        #  as the engine and vision-glm)
             root, clang, bindir, env = hip_toolchain(pc)
@@ -8090,7 +8169,7 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     else:
-        conf += ["-DSTRATA_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+        conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
                  f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
                  *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
                  *host_compiler_defs(meta.get("host_compiler"))]   # (the engine's host g++ too: CUDA 12.0 on a P40
@@ -8710,6 +8789,14 @@ QFN_METAL_OVERHEAD_GB = 12.0 * 1.073741824         # prompt buffers, K/V, the hy
 QFN_METAL_SHARE = 0.75                             # Metal's recommendedMaxWorkingSetSize, conservatively
 QFN_METAL_MTP_FROM_GB = 96
 QFN_METAL_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+# G13 (A1 parity item 7): why this menu stops at the trained 262144 while the CUDA / HIP one reaches 1M. The Metal
+# window rotates with its OWN plain cos/sin table (engines/qfn/metal/src/engine/window.cpp:563-570, bound to every
+# rope kernel at window.cpp:851/1902/2419 and prompt_chain.inc:236) and never reads the resolved rope config
+# (setup_host.cpp:151's rope_table_set is a no-op there), and the elastic SAGUARO_YARN_ELASTIC re-rotation entry
+# points are missing() stubs that stop the engine (stubs_saguaro.cpp:8 and :66-78, missing.cpp). 524288 / 1048576
+# join this list with the Mac writer passing the YaRN triple above 262144 AND the Metal window applying it - the
+# engine work is sized in REPORT-g13-metal-qfn-1m.md; tools/test_setup_qfn.py's MacContextG13 is the gate. (The K/V
+# is already lazily backed - window.cpp:579-588 - so a bigger ceiling will cost no memory at load on a 32 GB Mac.)
 # A streaming Mac's expert arena, set by the setup: the engine's own sizing reads macOS's free memory at the start, which
 # on a 32 GB M2 Max with apps closed gave 3.8 GB (IQ3_S: 7.7 tok/s) where 12 GB ran at 15 and 15 GB at 13-19 tok/s with
 # no swapping while it answered.  Metal's share of the memory, less what the process holds beside the arena (measured
@@ -8885,6 +8972,13 @@ def platform_mac_major() -> int | None:
 
 
 # ------------------------------------------------------------------------------------------------ Hy4-Flash, Inkling 2 Mini
+# G12's one flag: whether four equal small AMD cards get the Hy4-Flash recommendation the measured four-T4 layout
+# gets. The engine has run there (mortar batch 16: a 9070 XT loads Maya-S and answers a 20K and a 78K-token read),
+# and its K/V is elastic on HIP since G12 - flip this to True when the manager's card result says the start's memory
+# no longer moves with --max-context on that card. Until then four equal AMD cards keep the GLM line below.
+HY4_AMD_RECOMMENDED = False
+
+
 def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     """The model the setup recommends for a PC's cards when no model was set up before: P124o - on lower-end
     hardware (all cards 24 GB or less: the line GLM's own Maya-S24 note uses) Qwen3.8-Flash-Next first, its largest
@@ -8892,9 +8986,10 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     IQ1_M) - on NVIDIA one or two cards, on AMD its one GPU, and only where the QFN engine exists for the backend;
     Inkling 2 Mini (still offered) only where no QFN quant runs, on one or two small cards (under 24 GB each) - each
     only where the backend has its engine (family_unavailable). Hy4-Flash where four equal 16 GB cards and the memory
-    for its Maya-S are there (the layout measured); on AMD otherwise GLM-5.3-Flash where its smallest quant fits in
-    VRAM + RAM; None elsewhere - the model question keeps its usual default (GLM, DS4 and MM3 for the bigger PCs as
-    before)."""
+    for its Maya-S are there (the layout measured on four Tesla T4s; AMD has run the engine since mortar batch 16 and
+    waits on one flag - HY4_AMD_RECOMMENDED - for the same recommendation); on AMD otherwise GLM-5.3-Flash where its
+    smallest quant fits in VRAM + RAM; None elsewhere - the model question keeps its usual default (GLM, DS4 and MM3
+    for the bigger PCs as before)."""
     if not cards:
         return None
     small = all(float(g.get("vram_gb") or 0) < 24 for g in cards)
@@ -8908,8 +9003,12 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
             IK2F.amd_unsupported(cards[:1]) is None and len(cards) == 1 if backend == "hip"
             else len(cards) <= 2 and IK2F.usable(cards)):
         return "ik2"
-    if (not family_unavailable("hy4", backend) and small and len(cards) >= 4 and HY4F.equal_group(cards)
-            and vram + ram_gb >= 68):
+    if (not family_unavailable("hy4", backend) and (backend != "hip" or HY4_AMD_RECOMMENDED) and small
+            and len(cards) >= 4 and HY4F.equal_group(cards) and vram + ram_gb >= 68):
+        # (the recommendation is the measured T4 layout. On AMD the engine has run - mortar batch 16 loaded Maya-S on
+        #  a 9070 XT and answered - so this is no longer a "has it ever run there" question; four equal AMD cards get
+        #  it with one flip of HY4_AMD_RECOMMENDED, on the manager's card result for G12's elastic memory. Until the
+        #  flip they keep the GLM line below.)
         return "hy4"
     if backend == "hip" and vram + ram_gb >= min(m["download_gb"] for m in MODELS.values()):
         return "glm"
@@ -8934,10 +9033,11 @@ def hy4_about(here: str = "") -> str:
     """The setup's model row for Hy4-Flash."""
     return ("Tencent's Hy4-Flash (a 512-expert MoE with an n-gram table, 16 experts a token) on its own engine, in "
             "Project Maya's GGUF quants (Hy4-Flash-Maya-XS to -Maya-L; Maya-S: 117 GB of files, about 68 GB of VRAM "
-            f"and RAM together{here}); NVIDIA, Linux. Made for four cards: on 4x Tesla T4 Maya-S writes about 32 "
-            "tok/s and reads prompts at about 590 tok/s (GPU clocks locked). Fewer cards run it with most experts on "
-            "the CPU - not measured; tool calls, thinking on or off, one conversation at a time. Tencent Hy License "
-            "(LICENSE.hy4-flash).")
+            f"and RAM together{here}); Linux, on NVIDIA and on AMD (HIP) - on an RX 9070 XT one card runs Maya-S "
+            "with most experts in RAM at 17.3 tok/s writing, 445 reading. Made for four cards: on 4x Tesla T4 Maya-S "
+            "writes about 32 tok/s and reads prompts at about 590 tok/s (GPU clocks locked); fewer NVIDIA cards run "
+            "it with most experts on the CPU, not measured there; tool calls, thinking on or off, one conversation "
+            "at a time. Tencent Hy License (LICENSE.hy4-flash).")
 
 
 def ik2_about() -> str:
@@ -9223,7 +9323,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def set_up_hy4(a, prev: dict) -> Path | None:
-    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA, Linux), the layout for its cards and the context, the engine
+    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA or AMD, Linux), the layout for its cards and the context, the engine
     (build/saguaro-hy4), the files (pinned, resumable, sha256-checked), the pack, the config."""
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
@@ -9385,14 +9485,36 @@ def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
     return order[pick]
 
 
-def ik2_vision_model() -> dict | None:
+IK2_SMALL_SHOWN = Q.IK2_SMALL_SHOWN                # (Inkling 2's other size: its name on screen (tools/maya_quants.py))
+
+
+def ik2_small(a) -> bool:
+    """Whether this setup is Inkling-2-Small's (its file set named by --model or picked).  The setup does not
+    offer it yet (its files are in tools/ik2/download.json's "small", not asked for: deferred, REPORT)."""
+    return Q.ik2_small_key(getattr(a, "ik2_quant", None))
+
+
+def ik2_cfg_shown(cfg: dict) -> str:
+    """The model's name on screen for an Inkling 2 config."""
+    return IK2_SHOWN if Q.is_ik2_mini(cfg) else IK2_SMALL_SHOWN
+
+
+def ik2_man(small: bool = False) -> dict:
+    """tools/ik2/download.json's table of one size: Inkling-2-Mini's (its top) or Inkling-2-Small's ("small")."""
+    man = read_json(IK2_MANIFEST)
+    return (man.get("small") or {}) if small else man
+
+
+def ik2_vision_model(small: bool = False) -> dict | None:
     """The model's vision tower as offer_download reads it (the manifest's "vision": the mmproj of the model's tower
-    from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest names none."""
-    man = read_json(IK2_MANIFEST).get("vision") or {}
-    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+    from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest names none - or, for
+    Inkling-2-Small, until its "ready" says the image encoder reads its tower (its repo and files are the small
+    table's own: the top one is Mini's BF16 tower, a different file of a different repo)."""
+    man = ik2_man(small).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision") or not man.get("ready", True):
         return None
-    return {"about": f"{IK2_SHOWN}'s vision tower (it lets the model read pictures): the mmproj of the model's "
-                     "own tower (BF16)", "format": "mmproj",
+    return {"about": f"{IK2_SMALL_SHOWN if small else IK2_SHOWN}'s vision tower (it lets the model read pictures): "
+                     f"the mmproj of the model's own tower ({'F16' if small else 'BF16'})", "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
@@ -9489,11 +9611,16 @@ def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | Non
     if a.no_vision:
         ok("skipped (--no-vision): the model reads text only")
         return None
-    m = ik2_vision_model()
+    small = ik2_small(a)
+    m = ik2_vision_model(small)
+    if m is None and small and (ik2_man(True).get("vision") or {}).get("files"):
+        ok(f"pictures: off - {IK2_MANIFEST.name} holds {IK2_SMALL_SHOWN}'s vision tower back (\"ready\": false); the "
+           "model reads text")
+        return None
     if m is None:
         warn(f"{IK2_MANIFEST} names no vision tower: the model reads text only")
         return None
-    legacy = (read_json(IK2_MANIFEST).get("vision") or {}).get("legacy_names") or []
+    legacy = (ik2_man(small).get("vision") or {}).get("legacy_names") or []
     files, fetch = [], []                              # (the files used; the ones to fetch, by their names here)
     for n in m["files"]:
         f = d / n
@@ -10006,7 +10133,43 @@ def cyber_pack_pending(cfg: dict):
     return pack
 
 
+MONITOR_WORDS = ("monitor", "stats")        # (`monitor`, alias `stats`; `top` went before any release)
+
+
+def monitor_view(argv: list) -> int:
+    """`./saguaro.sh monitor` / `START-SAGUARO.bat monitor` / `saguaro.py --monitor` (CLI3; the
+    alias is `stats` / `--stats`): Saguaro's dashboard screen attached to the running model
+    (tools/setup_dash.py; docs/MONITOR.md) - the same look as the foreground screen, the same
+    sections as the web Monitor, refreshing from its GET /metrics once a second; q quits.
+    It reads the server's own GET /health and GET /metrics, so it never wakes an unloaded
+    model, and it starts nothing, so this runs before everything else in main().  --once,
+    --plain and --vt100 (and where Textual is not installed) keep the stdlib-only plain
+    frames (tools/saguaro_top).  Its options: --config (the run config: its port and key),
+    --url, --host, --port, --key, --interval; on a llama-swap host, --url wants the engine's
+    own port, not the swap's.  Keys: q (the plain frames also take c, g, p and ?)."""
+    from tools.saguaro_top import main as top_main     # (the module: its main(argv) runs it)
+    args = list(argv)
+    if args and args[0] in MONITOR_WORDS:
+        del args[0]
+    for flag in ("--monitor", "--stats"):
+        while flag in args:
+            args.remove(flag)
+    return top_main.main(args)
+
+
+def monitor_requested(argv: list) -> bool:
+    return bool(argv) and (argv[0] in MONITOR_WORDS or any(f in argv for f in ("--monitor", "--stats")))
+
+
 def main() -> int:
+    argv = sys.argv[1:]
+    if monitor_requested(argv):
+        return monitor_view(argv)          # (the terminal Monitor: set up nothing, start nothing)
+    if (argv and argv[0] == "top") or "--top" in argv:
+        # (`top` never shipped in a release: it went, no alias - point at the new name in one line)
+        print("saguaro.py: `top` is now `monitor` (alias `stats`): ./saguaro.sh monitor "
+              "(docs/MONITOR.md)", file=sys.stderr)
+        return 2
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal"],
@@ -10334,7 +10497,9 @@ def main() -> int:
                     else f"--gpu {pc['gpus'][0]['index']}")
             say("Models with an engine for AMD here: " +
                 ", ".join(FAMILY_SHOWN[f] for f in FAMILIES if not family_unavailable(f, "hip")) +
-                "; not yet: " + ", ".join(FAMILY_SHOWN[f] for f in FAMILIES if family_unavailable(f, "hip")) +
+                # (hy4 was the last NO_ENGINE["hip"] entry: with nothing left not yet offered, no clause - review finding 1)
+                ("; not yet: " + ", ".join(FAMILY_SHOWN[f] for f in FAMILIES if family_unavailable(f, "hip"))
+                 if any(family_unavailable(f, "hip") for f in FAMILIES) else "") +
                 " (docs/AMD_SAGUARO.md).")
             say(f"HIP prerequisites found. Run {ME} --backend hip {pick} to set Saguaro up on AMD.")
         else:

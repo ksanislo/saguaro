@@ -23,6 +23,25 @@ export function ago(s) {
 export const timeStr = (t) => new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
 export const rate = (mb) => (mb == null ? "–" : mb >= 1000 ? `${fmt(mb / 1024, 1)} GB/s` : `${fmt(mb, mb < 10 ? 1 : 0)} MB/s`);
 
+// ---- stable-width formatters (the Monitor's fixed slots, PLAN-m1-monitor-numbers): one unit and one precision per
+// helper, so a value never changes the width of the string. The old ones above stay for the other pages.
+// a large count at three significant digits ("334k", "1.62M"); tables keep the exact numbers in fixed columns
+export const compact = (n) => (n == null || Number.isNaN(+n) ? "–"
+  : Math.abs(n) >= 1e6 ? `${fmt(n / 1e6, Math.abs(n) >= 1e8 ? 0 : Math.abs(n) >= 1e7 ? 1 : 2)}M`
+  : Math.abs(n) >= 1e3 ? `${fmt(n / 1e3, Math.abs(n) >= 1e5 ? 0 : Math.abs(n) >= 1e4 ? 1 : 2)}k` : fmt(n));
+// a duration the clock way: 66 -> "1:06", 5125 -> "1:25:25"
+export const clock = (s) => (s == null || Number.isNaN(+s) ? "–" : (() => {
+  const t = Math.max(0, Math.round(s)), h = Math.floor(t / 3600);
+  const m = String(Math.floor(t / 60) % 60).padStart(h ? 2 : 1, "0"), sec = String(t % 60).padStart(2, "0");
+  return h ? `${h}:${m}:${sec}` : `${m}:${sec}`;
+})());
+// an age at its shortest, one shape a magnitude ("42s", "47m", "1h 34m")
+export const agoShort = (s) => (s == null || Number.isNaN(+s) ? "–"
+  : s < 60 ? `${fmt(Math.floor(s))}s` : s < 3600 ? `${fmt(Math.floor(s / 60))}m`
+    : `${fmt(Math.floor(s / 3600))}h ${fmt(Math.floor(s / 60) % 60)}m`);
+// a transfer rate's number, always MB/s with 0 decimals and thousands separators (the unit sits in the slot's .u)
+export const mbps = (mb) => (mb == null || Number.isNaN(+mb) ? "–" : fmt(+mb));
+
 // settings in localStorage ("maya.<key>", JSON); the names of releases before Saguaro ("strata.<key>") are still read
 export const store = {
   get(k, d) {

@@ -24,7 +24,7 @@
 | :-- | :-- |
 | The setup measures your GPUs, RAM and SSD and picks the model, quant and layout. NVIDIA and AMD are equals, with kernels tuned for each. | Experts live in VRAM, then RAM, then NVMe, and move as you chat. Context you don't use costs nothing - up to 1M tokens. |
 | **Serves many at once** | **Works with your tools** |
-| Built for multi-user serving: several conversations decode together, each with its own priority (your chat goes first, background agents yield), and every one is saved and resumed where it left off. One model, a whole team or a fleet of agents, as many at once as your memory holds. | Web chat, a live Monitor in the browser, and OpenAI- and Anthropic-compatible APIs with tool calls, so the clients and agents you already use connect as they are. |
+| Built for multi-user serving: several conversations decode together, each with its own priority (your chat goes first, background agents yield), and every one is saved and resumed where it left off. One model, a whole team or a fleet of agents, as many at once as your memory holds. | Web chat, a live Monitor in the browser and the terminal, and OpenAI- and Anthropic-compatible APIs with tool calls, so the clients and agents you already use connect as they are. |
 
 ## Quick start
 
@@ -42,10 +42,31 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓ |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | |
 | GLM-5.3-Flash | ✓ | self-tests | | |
-| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Hy4-Flash | ✓ | | | |
+| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash | ✓ | ✓ | | |
+| Hy4-Flash | ✓ | ✓ | | |
 
 <sub>Our test machines, run before every release - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
+
+<details>
+<summary><b>See it run</b> - <code>./saguaro.sh monitor</code> on the 4x T4</summary>
+
+```text
+Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16
+
+DECODE · TOK/S                                              PREFILL · TOK/S
+ 49.6                                                       0.0
+ 2 chats · peak   107 · all chats   32.6                    last   70.8 · peak  134k
+
+ GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s
+ GPU 0  0-10   ████████████████ 15.7/16.0  40% 70.9/70    58°C         2
+ GPU 1  11-23  ████████████████ 15.7/16.0  42% 50.4/70    63°C         2
+ GPU 2  24-35  ████████████████ 15.7/16.0  36% 44.6/70    55°C         1
+ GPU 3  36-47  ████████████████ 15.7/16.0  61% 66.9/70    61°C       288
+
+ EXPERTS  67.9% VRAM ████████████████████████████████████████   61.2 tok/s ·  12.1 ms/tok RAM ·   0.0 tok/s SSD
+```
+</details>
 
 ---
 

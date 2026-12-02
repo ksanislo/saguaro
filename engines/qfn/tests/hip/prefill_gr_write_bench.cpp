@@ -1,6 +1,6 @@
 // tests/hip/prefill_gr_write_bench.cpp - the hyper-connection write-back (gr_write_norm_rs: R += bo * 2 sigmoid(inj / 4), then the next
 // half's norm row scale and BF16 image) timed at the prompt path's shapes, with the bytes it moves, and a checksum of its
-// outputs so a variant can be compared bit for bit (run twice with STRATA_GRW_V=0 / 1).
+// outputs so a variant can be compared bit for bit (run twice with SAGUARO_GRW_V=0 / 1).
 //   gr_write_bench [T=16384] [reps=20]
 #include "strata/prefill/kernels.hpp"
 

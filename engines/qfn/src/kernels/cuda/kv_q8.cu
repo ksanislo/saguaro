@@ -107,12 +107,12 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
 }
 
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
 // One thread = 8 consecutive values of one cell and head: an 8-byte `uint2` load of codes and a 16-byte `uint4`
 // store of the dequantized fp16.  The 8 values share one 64-value group, so one scale is loaded per thread and
 // the arithmetic stays `(float) code * scale -> f16_from_f32`, i.e. bitwise the same as the previous 4-wide
 // version (whose char4 loads became these uint2 loads).  `load8_q8` in qsa_decode_attn.cu reads 8 int8 the
-// same way; this is the gather's other half.  Only in the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON):
+// same way; this is the gather's other half.  Only in a pre-sm_75 build (SAGUARO_PRE75_BUILD):
 // the ready-made engine keeps exactly the 4-wide kernel above, so its gather is bit for bit the release engine's.
 __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
@@ -175,7 +175,7 @@ bool pre75_q8_gather() {
     }
     return cc[dev] < 75;
 }
-#endif  // SAGUARO_EXPERIMENTAL_SM60
+#endif  // SAGUARO_PRE75_BUILD
 
 }  // namespace
 
@@ -207,7 +207,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
                        const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream) {
     validate(s, "kv_gather_q8");
     if (max_ids <= 0) return;
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     if (pre75_q8_gather()) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
         const unsigned blocks = (unsigned) ((total + 255) / 256);

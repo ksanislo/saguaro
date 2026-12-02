@@ -567,7 +567,7 @@ private:
     int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
     std::vector<float> logit_bias_host_;
@@ -672,6 +672,58 @@ private:
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
     cudaGraphExec_t commit_exec_[2] = {};   // [level]
+
+    // ---- P125z2 (the host K/V race): the elastic pools' epoch the captured graphs are stamped at ----
+    // Every window/commit/batch graph bakes the streamed states' host-copy bases; when qsa_host_grow /
+    // qsa_host_trim moves one, the pool bumps its epoch and these entries fail host_epoch_stale(): the
+    // graphs are freed and captured again at the current bases rather than replayed onto a dead mapping
+    // (host_gate.hpp). Launches that can write host rows cross the pools' reader gates for the enqueue.
+    uint64_t host_epoch_ = 0;
+    /// Review #11 nit 9: host_epoch_now's fold target - a reused buffer (clear per call, capacity survives),
+    /// so the stale checks repeated across a window cost no malloc; OFF (no elastic state) it never grows.
+    /// Review #12 nit 5: ONE thread at a time per Verifier. The chained helper (run() -> next_->prelaunch) uses
+    /// next_'s buffer while the owner thread uses its own and touches next_'s epoch path only before the spawn
+    /// and after the join; a new caller of next_ between those two points needs its own buffer.
+    mutable std::vector<const QsaState*> host_sts_;
+    uint64_t host_epoch_now() const;      ///< the fold over this Verifier's solo and slot states' pool epochs
+    void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }   ///< a capture takes its host bases now
+    // The comparison IS the header's host_graph_stale (review #11 nit 8: production used to hand-roll the
+    // `!=` here, so the mechanism host_gate.hpp described was not the one that ran).
+    bool host_epoch_stale() const { return host_graph_stale(host_epoch_, host_epoch_now()); }   // (0: dropped, never stale)
+    void drop_host_graphs();              ///< sync the stream, free every captured graph, re-stamp
+    /// Review #12 F1: how often a gated launch re-captures (outside the gates) when a give-back lands between
+    /// its capture and its gate entry - a race that needs a fresh give-back per try, never a routine bump.
+    static constexpr int kHostRecaptureTries = 3;
+    // P125z2 nit: the set sizes itself from the states the launch actually touches (a fixed array that silently
+    // dropped states past its cap left a rows x states window epoch-checked but NOT gated on the dropped states -
+    // the very silent mistake host_gate.hpp warns about). The vector never drops; enter()/leave() gate every
+    // state. Guard is RAII so an emplace/string throw between the pair cannot leak a reader count.
+    struct HostGateSet {
+        std::vector<const QsaState*> sts;
+        void add(const QsaState* st) { if (st != nullptr && st->host_gate != nullptr) sts.push_back(st); }
+        void enter() const { for (const QsaState* s : sts) strata::core::host_gate_enter(*s->host_gate); }
+        void leave() const { for (const QsaState* s : sts) strata::core::host_gate_leave(*s->host_gate); }
+        // P125z2 FIX-FIRST 3: enter() runs first, so the caller reads the epoch and launches INSIDE the hold -
+        // no give-back can slip between the stale check and the launch. RAII so a throw between enter and leave
+        // cannot leak a reader count.
+        struct Guard {
+            const HostGateSet* set;
+            explicit Guard(const HostGateSet& s) : set(&s) { set->enter(); }
+            ~Guard() { set->leave(); }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+        };
+    };
+    HostGateSet host_gates_solo() const;
+    template <class Launch>   // (defined in verify.cpp, its only user; a template: no allocation per launch)
+    bool solo_gated_launch(int T, Launch&& launch, const char* what, std::string& err);
+    HostGateSet host_gates_rows(const int* rows, int S) const;
+
+    /// Part 2: the backed extent of every state one window writes must cover the window's rows; grow first
+    /// (qsa_host_grow re-checks its own target cheaply), and false means a copy still is not covered - the
+    /// event is in the ring and the window is refused rather than faulting the context past the registration.
+    bool host_grow_solo(int64_t end_cell, std::string& err);
+    bool host_grow_rows(const int* rows, int S, const int64_t* pos, std::string& err);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

@@ -6,8 +6,8 @@
 #include "ds4_gguf_cpu.hpp"
 // Strata port: the low-bit (IQ) experts have no CPU lane here (they need Maya's native_expert split-base rows); the stub
 // branch below answers for them.  MXFP4, the source format, has its own CPU rows (ds4_gguf_cpu.cpp).
-#undef STRATA_NATIVE_EXPERTS
-#if defined(STRATA_NATIVE_EXPERTS)
+#undef SAGUARO_NATIVE_EXPERTS
+#if defined(SAGUARO_NATIVE_EXPERTS)
 #include "strata/kernels/cpu/native_expert.hpp"  // (only with SAGUARO_NATIVE_EXPERTS)
 
 #define GGML_COMMON_DECL_CPP
@@ -45,7 +45,7 @@
 
 namespace strata::ds4::gguf {
 
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(SAGUARO_NATIVE_EXPERTS)
 namespace kc = strata::dsv41k::cpu;
 namespace {
 kc::NativeFmt native(const IqCpu& f) {   // (the fields the rows read; no lookups)

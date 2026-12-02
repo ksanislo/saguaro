@@ -452,7 +452,7 @@ __device__ __align__(4) int8_t iq4nl_values[16] = {
 };
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
     // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
@@ -1274,8 +1274,22 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 //   sm_86 (RTX A4000): every n_out >= 2048 (+1-4% at 2-4 columns, 6144->2560 at 6 columns 70% -> 76%).
 // Other cards keep two rows until measured (SAGUARO_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
 // Turing: sm_86's rule with SAGUARO_SM75_Q8ROWS1=1 (opt-in until q8_gemv_bench / an A/B on a T4 says so).
+// Pascal: the same rule with SAGUARO_SM61_Q8ROWS1=1, on any sm_6x (the audit's item 7: the row mapping is SIMT, not tensor
+// cores).  It OVERLAPS the already-on packed kernel: the setup writes SAGUARO_Q8_SM60=1 on all-sm_6x PCs, and with it every
+// eligible Q8_0 matrix gets packed planes and runs q8sm60::kernel, which never reaches this mapping - so the switch bites
+// only where the GGUF-layout exact kernels run (SAGUARO_Q8_SM60=0, or a shape the packed path declines), and the two must be
+// benched together (q8_gemv_bench, or the sweep with SAGUARO_Q8_SM60=0/1 x SAGUARO_SM61_Q8ROWS1=0/1).
 bool sm75_q8rows1_env() { const char* v = std::getenv("SAGUARO_SM75_Q8ROWS1"); return v != nullptr && v[0] == '1'; }
-int dev_class() {   // 1 = gfx12, 2 = sm_86 (or sm_75 with SAGUARO_SM75_Q8ROWS1=1), 0 = the rest; per device
+bool sm61_q8rows1_env() {   // named once (as "saguaro q8 sm60:"), so a sweep can see the switch took effect on this card
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_SM61_Q8ROWS1");
+        const bool yes = v != nullptr && v[0] == '1';
+        if (yes) std::fprintf(stderr, "saguaro q8rows1 sm61: dense Q8_0 GEMVs one row per block (SAGUARO_SM61_Q8ROWS1=1)\n");
+        return yes;
+    }();
+    return on;
+}
+int dev_class() {   // 1 = gfx12, 2 = sm_86 (or sm_75 / sm_6x with their Q8ROWS1 opt-in), 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -1288,7 +1302,8 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86 (or sm_75 with SAGUARO_SM75_Q8ROWS1=
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-            ((major == 8 && minor == 6) || (strata::is_sm75(major, minor) && sm75_q8rows1_env())))
+            ((major == 8 && minor == 6) || (strata::is_sm75(major, minor) && sm75_q8rows1_env()) ||
+             (major == 6 && sm61_q8rows1_env())))   // Pascal (P40 / P100) with SAGUARO_SM61_Q8ROWS1=1
             c = 2;
 #endif
         (void) cudaGetLastError();
@@ -1819,7 +1834,7 @@ void launch_check() {
 }
 
 
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
 // ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts per block, the row's blocks strided over the
 // 64 lanes exactly as the CUDA kernels stride them over a block (kbx = lane / T, stride 64 / T), and a 64-lane
 // butterfly instead of the LDS partials and __syncthreads of the one-block-per-row layout: on gfx906 a block per

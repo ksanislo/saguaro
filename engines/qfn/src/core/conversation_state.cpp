@@ -24,13 +24,15 @@ bool fail(std::string& error, const char* message) {
     return false;
 }
 
+// (the park/restore split: what the thread blocks on - output only)
+struct SyncRec {
+    std::chrono::steady_clock::time_point t0;
+    ~SyncRec() { conversation_detail::snapshot_split().sync_ms +=
+                      conversation_detail::split_ms(t0, std::chrono::steady_clock::now()); }
+};
+
 bool sync(std::string& error) {
-    // (the park/restore split: what the thread blocks on - output only)
-    struct SyncRec {
-        std::chrono::steady_clock::time_point t0;
-        ~SyncRec() { conversation_detail::snapshot_split().sync_ms +=
-                          conversation_detail::split_ms(t0, std::chrono::steady_clock::now()); }
-    } sync_rec{std::chrono::steady_clock::now()};
+    const SyncRec sync_rec{std::chrono::steady_clock::now()};
     if (strata::core::device_sync_override()) {   // (the narrowed sync: this thread's queued copies are not in it)
         cudaStream_t s = nullptr;
         if (conversation_detail::private_stream(s) == cudaSuccess && cudaStreamSynchronize(s) != cudaSuccess)
@@ -40,6 +42,19 @@ bool sync(std::string& error) {
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot synchronize: ") + cudaGetErrorString(status);
     return false;
+}
+
+bool copy_done(std::string& error) {
+    // PLAN-p125k: the POST-copy wait of a restore, narrowed to its own bytes. Every copy above a restore
+    // runs on this thread's private copy stream and lands before its copy call returns
+    // (`copy` -> `copy_nonblocking`), and the residency refresh kernels a restore queues ride that stream
+    // too (conversation_snapshot.cpp), so the copy stream is all there is still to wait for. The
+    // whole-device sync this site used is what cost a 281-token restore 1066 ms with a 1 ms split
+    // (ref/REPORT-p124a2 §1): it waited for every other conversation's queued work, not for a byte.
+    // The guarantee is unchanged: when this returns, this restore's bytes are on the device.
+    const SyncRec rec{std::chrono::steady_clock::now()};
+    if (conversation_detail::copy_stream_done() == cudaSuccess) return true;
+    return fail(error, "the restore copy stream failed");
 }
 
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
@@ -152,10 +167,26 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     return true;
 }
 
+#if defined(SAGUARO_GPU_METAL)
+}  // namespace strata::core
+namespace strata::metal_engine {
+// the Metal decode window's own payload layout (window.cpp): no per-layer block positions, and its own row sizes
+bool window_checkpoint_check(const strata::core::ConversationCheckpoint& c, std::string& error);
+// the byte counts that checkpoint's arrays have: gdn, ple, tails, dead, block_pos (false: the window is not up)
+bool window_checkpoint_sizes(std::array<uint64_t, 5>& sizes);
+}  // namespace strata::metal_engine
+namespace strata::core {
+#endif
+
 bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const SessionState& ss,
                                       const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+#if defined(SAGUARO_GPU_METAL)
+    // the running state is the window's (conversation_checkpoint_save below), not the session buffers' layout
+    if (!image_keys(c.imgs, c.ids.size())) return fail(error, "invalid checkpoint running-state payload");
+    return strata::metal_engine::window_checkpoint_check(c, error);
+#endif
     const size_t layers = owned_qsa(ss);
     if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
@@ -164,7 +195,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     return true;
 }
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 }  // namespace strata::core
 namespace strata::metal_engine {
 // the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers
@@ -176,7 +207,7 @@ namespace strata::core {
 
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
                                   const ModelGeometry& g, std::string& error) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) ss; (void) g;
     return strata::metal_engine::window_checkpoint_save(c, error);
 #endif
@@ -212,7 +243,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
 
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) g;
     if (!strata::metal_engine::window_checkpoint_restore(c, error)) return false;
     ss.ple_prev[0] = c.ids.size() >= 2 ? c.ids[c.ids.size() - 2] : -1;
@@ -239,7 +270,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
-    return sync(error);
+    return copy_done(error);   // (PLAN-p125k: only its own copies wait here - see `copy_done`)
 }
 
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
@@ -512,6 +543,10 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.geometry = geometry_key(g);
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
     l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
+#if defined(SAGUARO_GPU_METAL)
+    // a Metal checkpoint is the decode window's running state (conversation_checkpoint_save), not the session's
+    if (std::array<uint64_t, 5> w{}; strata::metal_engine::window_checkpoint_sizes(w)) l.max_state_bytes = w;
+#endif
     l.max_kv_bytes.assign(layers + (draft ? 1 : 0), {});
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
@@ -571,8 +606,9 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 }
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& ss,
                                 const ModelGeometry& g, const QsaState& draft, std::string& error,
-                                ConversationKvReuse reuse, size_t* reused_bytes) {
-    return conversation_snapshot_save(image, view, ss, g, &draft, error, std::move(reuse), reused_bytes);
+                                ConversationKvReuse reuse, size_t* reused_bytes,
+                                const ConversationCheckpoint* live_from) {
+    return conversation_snapshot_save(image, view, ss, g, &draft, error, std::move(reuse), reused_bytes, live_from);
 }
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss, const ModelGeometry& g,
                                     const QsaState& draft, std::string& error) {

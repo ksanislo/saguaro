@@ -16,6 +16,7 @@
 
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/env_report.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
@@ -2055,6 +2056,18 @@ static int glm_pack_generate(const Options& o) {
             std::fprintf(stderr, "glm slots: nothing kept continues this %zu-token prompt; the closest (%zu tokens) shares "
                          "its first %zu\n", prompt.size(), lcp_of, lcp);
         ckpt_drop_past(reuse);   // this prompt writes the state from `reuse` on (all of it after a reset)
+        // ... and so does the snapshot past `reuse`: a snapshot (like a checkpoint) restores the running state only,
+        // the positional cells below it are this code's to guarantee.  A read that ends before it saves its own - a
+        // cancel in the token path, which reads a fresh prompt shorter than the prompt path's minimum (8 tokens on one
+        // GPU, 32 on a split) - left the previous conversation's snap_tokens standing over cells this prompt had
+        // overwritten, and that conversation's next request restored a stale snapshot over this prompt's tokens: it
+        // read the cancelled prompt as its own start (another client's words in its context).  The conversation itself
+        // was set aside above (slot_put; upstream #1335 also names its engine_put / prompt cache, which we do not
+        // carry) when that is on and comes back from there; without it it is read again, as after any other conversation.
+        if (snap_tokens.size() > reuse) {
+            snap_tokens.clear();
+            snap_in_slot = false;
+        }
         // THE TURN'S START: a prompt that goes on from the snapshot and opens its last turn (<|user|> / <|observation|>)
         // within 512 tokens of it gets no checkpoint there from ckpt_marks - so an edit of that turn's message read the
         // whole conversation again (13.5K tokens: 20.8 s).  The snapshot itself (the previous prompt but its last
@@ -2109,8 +2122,11 @@ static int glm_pack_generate(const Options& o) {
             i += chunk;
             if (o.serve) {
                 const double ms = read_ms_since(t0);   // (the read's own time: decode gaps taken inside it are out)
-                std::printf("PP %s%zu %zu %.1f %.1f %zu\n", tag.c_str(), i, prompt.size(), ms,
-                            (double) (i - reuse) / (ms / 1000.0 + 1e-9), reuse);
+                // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (the reused base
+                //  never counts) and read_ms= the time it has actually run - appended key=value, an old server reads
+                //  the positional fields exactly as before)
+                std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), i, prompt.size(),
+                            ms, (double) (i - reuse) / (ms / 1000.0 + 1e-9), reuse, i - reuse, ms);
             }
             if (read_stopped()) {
                 finish = "cancel";
@@ -2167,8 +2183,9 @@ static int glm_pack_generate(const Options& o) {
                 if (!o.serve) return;
                 std::lock_guard<std::mutex> lk(pp_mu);
                 const double ms = read_ms_since(t0);   // (the read's own time: no decode gaps in it)
-                std::printf("PP %s%zu %zu %.1f %.1f %zu\n", tag.c_str(), reuse + done, prompt.size(), ms,
-                            (double) done / (ms / 1000.0 + 1e-9), reuse);
+                // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), reuse + done,
+                            prompt.size(), ms, (double) done / (ms / 1000.0 + 1e-9), reuse, done, ms);
                 std::fflush(stdout);
             };
             // the first user turn's marker: the end of the system prompt (ckpt_marks' `first`)
@@ -3529,8 +3546,11 @@ static int glm_pack_generate(const Options& o) {
             (void) total;
             if (o.serve) {
                 const double ms = read_ms_since(rt0);   // (the read's own time: the gaps this read took are not in it)
-                std::printf("PP %s%zu %zu %.1f %.1f %zu\n", rtag.c_str(), rfrom + (size_t) done, rtotal, ms,
-                            (double) (rfrom - rreuse + (size_t) done) / (ms / 1000.0 + 1e-9), rreuse);
+                // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                const size_t reread = rfrom + (size_t) done - rreuse;
+                std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", rtag.c_str(),
+                            rfrom + (size_t) done, rtotal, ms, (double) reread / (ms / 1000.0 + 1e-9), rreuse,
+                            reread, ms);
                 std::fflush(stdout);
             }
             return !stop_req.load() && !admit_stop.load();
@@ -3612,8 +3632,10 @@ static int glm_pack_generate(const Options& o) {
                 from = g.sa;
                 if (o.serve) {
                     const double ms = read_ms_since(g.t0);   // (the read's own time: its gaps are not in it)
-                    std::printf("PP %s%zu %zu %.1f %.1f %zu\n", tag.c_str(), g.sa, g.prompt.size(), ms,
-                                (double) (g.sa - g.reuse) / (ms / 1000.0 + 1e-9), g.reuse);
+                    // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+                    std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), g.sa,
+                                g.prompt.size(), ms, (double) (g.sa - g.reuse) / (ms / 1000.0 + 1e-9), g.reuse,
+                                g.sa - g.reuse, ms);
                 }
             }
             if (rc == 0) rc = prep_tail(g.prompt, from, g.reuse, g.finish, g.t0, g.sa);
@@ -5098,8 +5120,7 @@ static int glm_pack_generate(const Options& o) {
             }
         } busy_scope;
         // LOGP <n_ctx> <id,id,...>: the summed log-probability of the tokens from n_ctx on given those before
-        // ("LP <sum> <n> <1 if every one was the most likely>") - the multiple-choice scoring of the zero-shot suite
-        // (tools/maya_quant/zs_tasks.py).  A context identical to the previous request's is restored, not read again
+        // ("LP <sum> <n> <1 if every one was the most likely>") - the multiple-choice scoring of the zero-shot suite.  A context identical to the previous request's is restored, not read again
         // (the choices of one question share it).
         // VLEND / VRECLAIM (between requests): the on-demand vision encoder is about to start on the first GPU - the
         // expert pool's tail is emptied and freed for it ("VLENT <bytes>") - and has ended ("VRECLAIMED"; an ERR while
@@ -5421,6 +5442,8 @@ static int glm_pack_generate(const Options& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     {
         // the GLM tuning settings taken from the environment, said once at start (#6), with the value used where the
         // engine clamps one (the same ranges as where each is read)

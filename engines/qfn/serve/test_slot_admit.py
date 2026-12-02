@@ -29,7 +29,7 @@ def reader():
         lines.put(l.strip())
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
-print(f"INFO engine=0.1.45 batch_slots={slots} slot_cache=1 batch_groups={slots} slot_admit=1", flush=True)
+print(f"INFO engine=0.1.45 batch_slots={slots} slot_cache=1 batch_groups={slots} slot_admit=1 slot_keepread=1", flush=True)
 print("READY 8192 stop", flush=True)
 log = open(args[args.index("--log") + 1], "a")
 def note(s):
@@ -40,7 +40,8 @@ def reply(ids):            # the rest of the reply after what the prompt already
     R = list(b"ok, " + b"la " * 15 + b"done." if long_one else b"ok, done.") + [257]
     return R[max(k for k in range(len(R)) if k == 0 or ids[-k:] == R[:k]):]
 active = {}      # slot -> [tokens left, max_new, produced]
-reads = []       # admissions read beside the slots, one at a time: [slot, ids, max_new, done, rows at start]
+reads = []       # admissions read beside the slots, one at a time: [slot, ids, max_new, done, rows at start, reused]
+kept_reads = {}  # G10: slot -> (ids, kept) of a read cancelled part-way: what its slot still holds (BRA 0 kept=<n>)
 rows = 0
 stopped = set()  # BSTOPped slots: they end "cancel"
 def window():
@@ -67,8 +68,8 @@ def read_step():
     print(f"BRP {slot} {r[3]} {len(ids)} 10 100.0", flush=True)
     if r[3] >= len(ids) - 1:
         reads.pop(0)
-        note(f"READ {slot} rows {rows - r[4]}")
-        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=5.0 wait_ms=1.0", flush=True)
+        note(f"READ {slot} rows {rows - r[4]} reused {r[5]}")
+        print(f"BRA {slot} 1 prompt={len(ids)} reused={r[5]} read_ms=5.0 wait_ms=1.0", flush=True)
         active[slot] = [reply(ids), max_new, 0]
         if reads:
             reads[0][4] = rows
@@ -89,8 +90,14 @@ while True:
         for r in list(reads):
             if r[0] == b:
                 reads.remove(r)
-                note(f"CANCEL {b}")
-                print(f"BRA {b} 0 cancel", flush=True)
+                kept = max(r[3], r[5])   # G10: what the read committed (never less than the part it resumed from)
+                if kept > 0:
+                    kept_reads[b] = (r[1], kept)   # the slot keeps its part; the same prompt's next BGEN goes on there
+                    note(f"CANCEL {b} kept {kept}")
+                    print(f"BRA {b} 0 cancel kept={kept}", flush=True)
+                else:
+                    note(f"CANCEL {b} kept 0")
+                    print(f"BRA {b} 0 cancel", flush=True)
         continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
@@ -149,7 +156,11 @@ while True:
             if b"REFUSEME" in pb:
                 print(f"BRE {slot} the prompt and max_new exceed the context", flush=True)
                 continue
-            reads.append([slot, ids, max_new, 0, rows])
+            start, reused = 0, 0
+            kr = kept_reads.pop(slot, None)   # G10: the slot still holds the part a cancelled read kept (its BRA 0
+            if kr and kr[1] > 0 and kr[0][:kr[1]] == ids[:kr[1]]:   #  said kept=<n>): this prompt continues there
+                start = reused = kr[1]
+            reads.append([slot, ids, max_new, start, rows, reused])
             continue
         toks = reply(ids)                     # the old way: the first token on the control lines, then the slot
         print(f"T {toks[0]}", flush=True)
@@ -208,6 +219,7 @@ class SlotAdmit(unittest.TestCase):
     def test_engine_says_so(self):
         self.start()
         self.assertTrue(self.engine.slot_admit)
+        self.assertTrue(self.engine.slot_keepread)   # G10: a stopped read keeps its part (BRA 0 cancel kept=<n>)
 
     def test_reads_beside_the_slots_and_the_next_bgen_is_not_held_back(self):
         """A decodes; B's long prompt is read beside it (BQ 1); C's BGEN reaches the engine while B is still being
@@ -291,6 +303,43 @@ class SlotAdmit(unittest.TestCase):
         self.wait_free()
         self.assertEqual(self.chat("after"), "ok, done.")
 
+    def test_a_cancelled_batch_read_keeps_its_part_and_continues_there(self):
+        """G10 (audit A1 "QFN: S", "a read that failed keeps none"): a read cancelled part-way keeps what it read -
+        `BRA 0 cancel kept=<n>` - the driver books the slot as holding that part, and the same prompt's next BGEN
+        goes back to that slot and reads on from there (its BRA 1 says reused=<kept>) instead of reading from 0."""
+        self.start()
+        e = self.engine
+        bg = threading.Thread(target=lambda: self.chat("LONGREPLY background"))    # keep the slots busy: reads go direct
+        bg.start()
+        time.sleep(0.15)
+        prompt = list(b"long " * 1300)                    # (the kept part must reach the 512-token held-prefix pick
+        cancel = threading.Event()                        #  of --batch-groups: read at least that before the stop)
+        th = threading.Thread(target=lambda: list(e.generate_batched(prompt, 64, {}, cancel)))
+        th.start()
+        deadline = time.time() + 5
+        while not any(x.startswith("BGEN ") and "direct=1" in x for x in self.lines()) and time.time() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.4)                                   # a few read steps ran: the read committed ~640 tokens
+        cancel.set()
+        th.join(10)
+        self.assertFalse(th.is_alive())
+        cancelled = [x for x in self.lines() if x.startswith("CANCEL ") and " kept " in x]
+        self.assertTrue(cancelled, self.lines())
+        slot, kept = int(cancelled[-1].split()[1]), int(cancelled[-1].split()[-1])
+        self.assertGreater(kept, 0, self.lines())         # the read had read something: the slot keeps it
+        deadline = time.time() + 10                       # (only OUR slot: the background keeps its slot busy, so
+        while e.slot_busy[slot] and time.time() < deadline:   #  the next pass of this prompt goes back to it as a
+            time.sleep(0.01)                              #  BGEN instead of the solo path)
+        self.assertFalse(e.slot_busy[slot], self.lines())
+        self.assertEqual(e.slot_held[slot], prompt[:kept],          # the driver booked the kept part: pick_slot
+                         self.lines())                              #  sends the next BGEN of this prompt back
+        out = [t for t in e.generate_batched(prompt, 64, {}, threading.Event()) if t is not None]
+        bg.join(30)
+        reads = [x.split() for x in self.lines() if x.startswith(f"READ {slot} ")]
+        self.assertEqual(len(reads), 1, self.lines())               # the read went on (a cancelled one never logs)
+        self.assertEqual(int(reads[0][5]), kept, self.lines())      #  from the kept part: its BRA 1 said reused=kept
+        self.assertEqual(bytes(out[:-1]), b"ok, done.", out)        # the whole reply, once (257 = its end token)
+
     def test_a_refused_admission_is_an_error_and_frees_its_slot(self):
         self.start()
         bg = threading.Thread(target=lambda: self.chat("LONGREPLY background"))
@@ -312,7 +361,7 @@ class SlotAdmit(unittest.TestCase):
             e.lines.put(line)
         toks = []
         list(e._control(threading.Event(), toks.append))
-        self.assertEqual((toks, e._ctl_result), ([5], ("badm", True)))
+        self.assertEqual((toks, e._ctl_result[:2]), ([5], ("badm", True)))   # (its third field: BADM's own "ram")
         e.lines.put("BQ 1 1")
         list(e._control(threading.Event(), toks.append))
         self.assertEqual(e._ctl_result, ("queued", True))

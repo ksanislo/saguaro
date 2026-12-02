@@ -17,16 +17,18 @@ uint64_t mix(uint64_t x) {
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
-    size_t cap = 1;
-    while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
-    table_.assign(cap, Slot{});
-    mask_ = cap - 1;
-    hist_.reserve(capacity_tokens);
+    cap_ = 1;
+    while (cap_ < capacity_tokens * 2) cap_ <<= 1;        // load factor <= 0.5 at the nominal capacity
+    const size_t start = std::min<size_t>(cap_, 1u << 16);  // (2 MB, not the ceiling's 67: an idle context costs nothing)
+    table_.assign(start, Slot{});
+    mask_ = start - 1;
+    filled_ = 0;
 }
 
 void SuffixDrafter::reset() {
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
+    filled_ = 0;
     last_match_ = 0;
 }
 
@@ -35,17 +37,40 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
     return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
 }
 
-SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
+SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert, bool* fresh) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = table_[i];
-        if (s.key == key) return &s;
+        if (s.key == key) {
+            if (fresh) *fresh = false;
+            return &s;
+        }
         if (s.key == 0) {
             if (!insert) return nullptr;
             s.key = key;
+            if (fresh) *fresh = true;
             return &s;
         }
     }
     return nullptr;                                         // table full: the history outgrew its capacity
+}
+
+// the table doubles (to the constructor's cap), and the whole history is laid into it again: replayed in order,
+// every key ends holding its WAYS most recent positions - the same contents the table of that size always had
+void SuffixDrafter::grow() {
+    const size_t cap = std::min(cap_, table_.size() * 2);
+    if (cap <= table_.size()) return;                       // (already at the ceiling)
+    std::vector<Slot>(cap).swap(table_);
+    mask_ = cap - 1;
+    filled_ = 0;
+    for (size_t end = 2; end < hist_.size(); ++end) {
+        bool fresh = false;
+        Slot* s = find_slot(key_at(end), true, &fresh);
+        if (s == nullptr) continue;                         // (only past the ceiling's load factor, as the old table)
+        if (fresh) ++filled_;
+        for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+        s->pos[0] = (uint32_t) end;
+        if (s->n < WAYS) ++s->n;
+    }
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
@@ -53,11 +78,15 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
-        Slot* s = find_slot(key_at(end), true);
-        if (s == nullptr) continue;
-        for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-        s->pos[0] = (uint32_t) end;
-        if (s->n < WAYS) ++s->n;
+        bool fresh = false;
+        Slot* s = find_slot(key_at(end), true, &fresh);
+        if (s != nullptr) {
+            if (fresh) ++filled_;
+            for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+            s->pos[0] = (uint32_t) end;
+            if (s->n < WAYS) ++s->n;
+        }
+        if (filled_ * 2 >= table_.size() && table_.size() < cap_) grow();   // (past half full: double toward the cap)
     }
 }
 

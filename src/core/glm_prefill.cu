@@ -99,6 +99,17 @@ struct Carve {
     }
 };
 
+// The device layout prefill_carve binds before the optional prestage ring.
+size_t prefill_layout_bytes(size_t arena, size_t w16, size_t w32, size_t ws, size_t gbuf) {
+    Carve c;
+    c.take<uint8_t>(arena);
+    c.take<uint16_t>(w16);
+    c.take<float>(w32);
+    c.take<uint8_t>(ws);
+    c.take<uint8_t>(gbuf);
+    return c.off;
+}
+
 constexpr int kSub = 256;   // the sub-batch the mixers, the dense FFN and the shared expert start from
 constexpr int kMinPrefillChunk = 256;   // the smallest chunk the prompt path is read in (the layout's floor)
 constexpr int kShSub = 2048;   // the shared expert's on CUDA (shexp_sub)
@@ -107,7 +118,7 @@ constexpr int kShSub = 2048;   // the shared expert's on CUDA (shexp_sub)
 constexpr size_t kMmqSlab = (size_t) 16 << 20;
 // prestaging (PrefillState::pbuf): the buffer's slots on one GPU, the chunk from which it is carved, and the fewest
 // predicted rows an expert is prestaged for (below that it may not be routed at all)
-constexpr int kPreSlots = 160, kPreMinT = 1024, kPreMinRows = 4;
+constexpr int kPreSlots = 160, kPreMinRows = 4;
 // resident experts routed by at most kLightRows rows of a chunk take the light kernels (gf::rows_experts) instead of
 // MMQ (SAGUARO_GLM_PREFILL_LIGHT overrides, 0 = MMQ only); their {slot, r0, nr} ride the bounds array from kLightOff
 constexpr int kLightRows = 32, kLightOff = 6144, kLightMax = (8192 - kLightOff) / 3;
@@ -230,7 +241,9 @@ struct DsaBufs {
     int *cells, *n_sel;
     int score_ld;
 };
-DsaBufs carve_dsa(Carve& c, size_t T, const Glm5Geometry& g, int max_pools) {
+// score_pools: the completed pools the scores of these rows can name (the read's own end, not the context's ceiling -
+// kPrefillPricePositions while the load prices a chunk, glm_memory.hpp)
+DsaBufs carve_dsa(Carve& c, size_t T, const Glm5Geometry& g, int score_pools) {
     DsaBufs b{};
     b.qr_raw = c.take<float>(T * g.q_lora);
     b.qr = c.take<float>(T * g.q_lora);
@@ -243,7 +256,7 @@ DsaBufs carve_dsa(Carve& c, size_t T, const Glm5Geometry& g, int max_pools) {
     b.iq = c.take<float>(T * (size_t) g.idx_heads * g.idx_key);
     b.cells = c.take<int>(T * (size_t) g.n_sel_max());
     b.n_sel = c.take<int>(T);
-    b.score_ld = std::max(1, max_pools);
+    b.score_ld = std::max(1, score_pools);
     b.score = c.take<float>(T * (size_t) b.score_ld);
     b.q_abs = c.take<float>(T * (size_t) g.n_head * g.kv_lora);
     b.ctx = c.take<float>(T * (size_t) g.n_head * g.kv_lora);
@@ -353,10 +366,10 @@ int shexp_sub(int sub_env) {
 // stay within what the chunk's MoE buffers take of the union anyway - no extra memory, fewer and larger GEMMs, and
 // each projection dequantized to FP16 once a sub-batch instead of once every 256 tokens (a 14.8K chunk: 58 -> 4).
 // sub_env (SAGUARO_GLM_PREFILL_SUB, 16-8192) sets every sub-batch instead; HIP keeps kSub without it.
-int mixer_sub(size_t T, const Glm5Geometry& g, bool kda, bool dsa, bool dense, bool moe, int max_pools, int sub_env) {
+int mixer_sub(size_t T, const Glm5Geometry& g, bool kda, bool dsa, bool dense, bool moe, int score_pools, int sub_env) {
     if (sub_env > 0) return sub_env;
 #if defined(MAYA_USE_HIP)
-    (void) T; (void) g; (void) kda; (void) dsa; (void) dense; (void) moe; (void) max_pools;
+    (void) T; (void) g; (void) kda; (void) dsa; (void) dense; (void) moe; (void) score_pools;
     return kSub;
 #else
     size_t room = 0;
@@ -365,7 +378,7 @@ int mixer_sub(size_t T, const Glm5Geometry& g, bool kda, bool dsa, bool dense, b
     for (int t2 = 2 * kSub; t2 <= 4096 && (size_t) t2 <= T; t2 *= 2) {
         size_t need = 0;
         if (kda) { Carve k; carve_kda(k, (size_t) t2, g); need = std::max(need, k.off); }
-        if (dsa) { Carve d; carve_dsa(d, (size_t) t2, g, max_pools); need = std::max(need, d.off); }
+        if (dsa) { Carve d; carve_dsa(d, (size_t) t2, g, score_pools); need = std::max(need, d.off); }
         if (dense) { Carve d; carve_dense(d, (size_t) t2, g); need = std::max(need, d.off); }
         if (need > room) break;
         ts = t2;
@@ -565,6 +578,7 @@ struct Glm5Model::PrefillState {
     struct View {
         int seq = -1;
         float* state = nullptr;
+        float* pool = nullptr;   // the pooled indexer keys' base (the sequence's side arena; state when inlined)
         int64_t pos = 0, max_ctx = 0;
         int ik_ring = 0;
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool, img_pos;
@@ -578,13 +592,23 @@ struct Glm5Model::PrefillState {
     cudaStream_t cs = nullptr;
     // --prefill: the chunk and its prestage slots for a lend cap (% of the pool's slots), the cap it was sized with,
     // whether the measured pinned share may still lower it (prefill_settle), and how it reads in the log
-    std::function<std::pair<int64_t, int>(int64_t)> choose;
+    std::function<PrefillPoolFit(int64_t)> choose;
+    int measured_per = -1;           // the final pool's slots/layer once the first choice needed resizing
     int64_t lend_pct = 90;
     bool lend_pct_fixed = false;
+    // P125w (review, card test batch 3): the main-slot keep this chunk was picked against - pool_keep's number, or
+    // the pool's floor when the keep could not afford a chunk worth its staging (glmfast::prompt_lend_keep; the
+    // choose lambda reads this at call time, and fast_setup's lend keeps it as its own keep)
+    int64_t keep_slots = 0;
     std::string mode;
     int sub_env = 0;                 // SAGUARO_GLM_PREFILL_SUB: every sub-batch (0: mixer_sub, the shared expert kSub)
     int sh_sub() const { return shexp_sub(sub_env); }   // the shared expert's sub-batch
     int max_pools = 0;
+    // the score rows' capacity: the load prices kPrefillPricePositions' pools (price_pools), a request's carve
+    // sizes them by its own end (score_pools), and stage_bytes is the same read's KV staging (prefill_carve)
+    int price_pools = 0;
+    int score_pools = 0;
+    uint64_t stage_bytes = 0;
     cublasHandle_t blas = nullptr;
     void* ws = nullptr;
 #if defined(MAYA_USE_HIP)
@@ -593,7 +617,6 @@ struct Glm5Model::PrefillState {
 #endif
     std::unique_ptr<mmq::Context> mq;
     uint8_t* arena = nullptr;
-    size_t arena_bytes = 0;
     // every device buffer lives in the pool's lendable tail (prefill_bind): valid only while lent
     size_t borrow_bytes = 0, ws_bytes = 0, gbuf_bytes = 0;
     bool lent = false;
@@ -990,6 +1013,7 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
 }
 
 int Glm5Model::prefill_chunk() const { return pf_ ? pf_->T : 0; }
+int Glm5Model::prefill_keep_slots() const { return pf_ ? (int) pf_->keep_slots : 0; }
 
 // --prefill as the engine reads it: SAGUARO_GLM_PREFILL (generate sets it from the config's args), unset = auto;
 // SAGUARO_GLM_PREFILL_CHUNK=N (the older knob) is --prefill N
@@ -1035,15 +1059,16 @@ void Glm5Model::prefill_settle(double pinned_share) {
     const auto pick = S->choose(S->lend_pct);
     std::fprintf(stderr, "glm prefill: CUDA%d %.0f%% of the experts' bytes are held pinned: the pool lends at most 85%% "
                          "of its slots\n", dev_, 100.0 * pinned_share);
-    if (pick.first == 0) {
+    if (pick.chunk == 0) {
         std::fprintf(stderr, "glm prefill: CUDA%d the expert pool can lend no prompt chunk - token by token\n", dev_);
         prefill_destroy();
         return;
     }
-    if (pick.first >= S->T) return;
-    S->NP = std::min(S->NP, pick.second);
+    if (S->measured_per < 0 && pick.chunk >= S->T) return;
+    S->NP = std::min(S->NP, pick.prestage);
     S->pbuf_bytes = (size_t) S->NP * S->gstride;
-    prefill_cap((int) pick.first, "--prefill auto at 85%");
+    if (S->measured_per >= 0) S->borrow_bytes = pick.bytes;
+    prefill_cap(pick.chunk, "--prefill auto at 85%");
 }
 
 // the weight scratch the prompt path keeps beside a chunk's rows: {BF16 elements, F32 elements}
@@ -1158,6 +1183,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
     S->has_dense = has_dense;
     S->has_moe = has_moe;
     S->max_pools = (int) std::max<int64_t>(1, max_ctx_ / g.idx_kpool);
+    S->price_pools = S->score_pools = std::max(1, (int) (std::min<int64_t>(max_ctx_, glmfast::kPrefillPricePositions) /
+                                                        std::max(1, g.idx_kpool)));
     if (const char* v = getenv("SAGUARO_GLM_PREFILL_SUB"))
         S->sub_env = std::clamp(std::atoi(v), 16, 8192);
     S->prof = getenv("SAGUARO_GLM_PREFILL_PROF") != nullptr;
@@ -1210,6 +1237,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     while (per > 0 && (size_t) per * stride_sum > avail) --per;
     const char* pct_env = getenv("SAGUARO_PREFILL_LEND_PCT");
     const char* mb_env = getenv("SAGUARO_GLM_PREFILL_MB");
+    const size_t fixed_bytes = mb_env ? (size_t) (std::atof(mb_env) * 1048576.0) : SIZE_MAX;   // (#1254)
     const size_t gbuf = has_moe ? (size_t) PrefillState::NG * PrefillState::GE * gstride : 0;
     // the prestage buffer (the ring): one GPU (a split's parts hold most of their experts); SAGUARO_GLM_PRESTAGE=<slots>
     int ring_max = has_moe && n_parts_ == 1 ? kPreSlots : 0;
@@ -1239,29 +1267,30 @@ bool Glm5Model::prefill_setup(std::string& err) {
             ring_max = 0;
         }
     }
-    // the chunk and its prestage slots for a lend cap of `pct`% of the pool's slots ({0, 0}: no chunk fits)
-    S->choose = [=, this](int64_t pct) -> std::pair<int64_t, int> {
+    // the chunk and its prestage slots for a lend cap of `pct`% of the pool's slots (chunk 0: none fits)
+    S->keep_slots = keep;   // (the choose lambda reads it at call time; the starved-chunk deepening below moves it)
+    S->choose = [=, this](int64_t pct) -> PrefillPoolFit {
+        const auto nonring = [&](int64_t T) {
+            const auto pu = prefill_bytes_for((size_t) T);
+            return prefill_layout_bytes(pu.first + pu.second, w16_elems, w32_elems, ws_bytes, gbuf);
+        };
+        if (S->measured_per >= 0) {
+            // (against S->keep_slots, not the pool's own keep: a prompt whose chunk needed the deeper lend reprices
+            // against the same keep - P125w's rule through #1254's measured-pool fit)
+            const size_t loan =
+                prefill_pool_loan(S->measured_per, S->keep_slots, stride_sum, is_auto ? pct : 100, fixed_bytes);
+            return prefill_pool_fit(S->T, S->NP, gstride, loan, is_auto, nonring);
+        }
         size_t lendable = 0;   // the bytes the pool can lend the prompt path
         if (mb_env != nullptr) {
-            lendable = (size_t) (std::atof(mb_env) * 1048576.0);
+            lendable = fixed_bytes;
         } else if (stride_sum == 0) {
             lendable = avail;
         } else {
-            int64_t k = std::max<int64_t>(0, per - keep);
+            int64_t k = std::max<int64_t>(0, per - S->keep_slots);
             if (is_auto) k = std::min<int64_t>(k, pct * per / 100);
             lendable = (size_t) k * stride_sum;
         }
-        const auto nonring = [&](int64_t T) -> size_t {
-            const auto pu = prefill_bytes_for((size_t) T);
-            Carve c;
-            c.take<uint8_t>(pu.first + pu.second);
-            c.take<uint16_t>((size_t) w16_elems);
-            c.take<float>((size_t) w32_elems);
-            c.take<uint8_t>(ws_bytes);
-            c.take<uint8_t>(gbuf);
-            return c.off;
-        };
-        constexpr int kRingMin = 16;   // a prestage buffer below this is none (prefill_trim_prestage)
         // the prestage slots chunk T leaves beside its buffers (at most ring_max), -1 when T does not fit at all
         const auto room = [&](int64_t T) -> int64_t {
             const size_t nr = nonring(T);
@@ -1275,22 +1304,13 @@ bool Glm5Model::prefill_setup(std::string& err) {
         // beside a 1024-token chunk got 768-token chunks with no ring at all instead of the largest chunk with a part
         // of it (#673: a 20 GB card, Maya-S24 at 256K: 768 where 10240 fit, half the prompt speed)
         const auto biggest = [&](int64_t floor) -> int64_t {
-            int64_t lo = floor > 0 && gstride > 0 ? kPreMinT / 256 : 1, hi = ceiling / 256, best = 0;
-            while (lo <= hi) {
-                const int64_t mid = lo + (hi - lo) / 2;
-                if (room(mid * 256) >= floor) {
-                    best = mid * 256;
-                    lo = mid + 1;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            return best;
+            return prefill_grid_chunk(floor > 0 && gstride > 0 ? kPreMinT : 256, ceiling,
+                                      [&](int64_t t) { return room(t) >= floor; });
         };
         int64_t T = 0;
         if (is_auto) {
             T = biggest(ring_max);
-            if (T == 0 && ring_max > kRingMin) T = biggest(kRingMin);
+            if (T == 0 && ring_max > kPreMinSlots) T = biggest(kPreMinSlots);
             if (T == 0) T = biggest(0);
             // below the 256-token grid before token by token (a short prompt already runs as one 64-token-padded chunk)
             for (int64_t c = 192; T == 0 && c >= 64; c -= 64)
@@ -1303,14 +1323,33 @@ bool Glm5Model::prefill_setup(std::string& err) {
                 }
             if (T == 0 && ceiling > 0 && ceiling < 256 && room(ceiling) >= 0) T = ceiling;
         }
-        const int64_t r = T > 0 ? room(T) : 0;
-        return {T, T >= kPreMinT && r >= kRingMin ? (int) r : 0};
+        if (T == 0) return {};
+        const int64_t r = room(T);
+        const int np = T >= kPreMinT && r >= kPreMinSlots ? (int) r : 0;
+        Carve c{nullptr, nonring(T)};
+        c.take<uint8_t>((size_t) np * gstride);
+        return {(int) T, np, c.off, lendable};
     };
     S->lend_pct = pct_env != nullptr ? (int64_t) std::atoi(pct_env) : 90;
     S->lend_pct_fixed = pct_env != nullptr || mb_env != nullptr || !is_auto;
     S->mode = is_auto ? "auto, up to " + std::to_string(auto_max) : mode;
-    const auto pick = S->choose(S->lend_pct);
-    const int64_t T = pick.first;
+    auto pick = S->choose(S->lend_pct);
+    // P125w (review, card test batch 3): a chunk under kPromptAmortChunk stages nearly the whole routing set per
+    // token all over again (mortar c3: 768-token chunks 8.29 ms a token, 1536-token chunks 5.86, the same card) -
+    // when the pool's keep affords no chunk worth that, the prompt's keep drops to the pool's floor, the same rule
+    // fast_setup's lend applies (glmfast::prompt_lend_keep).  A prompt runs alone, and fast_setup's `need` holds the
+    // floor in the main slots whatever this says.
+    const int64_t keep_floor = (int64_t) g.n_exp_used + gf::kSpares;
+    if (is_auto && (pick.chunk == 0 || pick.chunk < glmfast::kPromptAmortChunk) && keep > keep_floor) {
+        std::fprintf(stderr, "glm prefill: CUDA%d the prompt keeps %lld slots a layer, not %lld: at the keep the pool "
+                             "lends no chunk of %d tokens, what a chunk needs to amortize the experts it stages (a "
+                             "prompt runs alone; %lld is the pool's floor, SAGUARO_GLM_PREFILL_KEEP's clamp)\n",
+                     dev_, (long long) keep_floor, (long long) keep, glmfast::kPromptAmortChunk,
+                     (long long) keep_floor);
+        S->keep_slots = keep_floor;
+        pick = S->choose(S->lend_pct);
+    }
+    const int64_t T = pick.chunk;
     if (T == 0) {
         std::fprintf(stderr, "glm prefill: CUDA%d the expert pool (%lld slots a layer) can lend no prompt chunk "
                              "(--prefill %s) - token by token (a smaller SAGUARO_GLM_RESERVE_MB leaves it more)\n",
@@ -1323,23 +1362,14 @@ bool Glm5Model::prefill_setup(std::string& err) {
                              "pool\n", dev_, (long long) ceiling, (long long) T);
     S->T = (int) T;
     const auto pu = prefill_bytes_for((size_t) T);
-    S->arena_bytes = pu.first + pu.second;
+    const size_t arena_bytes = pu.first + pu.second;
     S->w16_elems = w16_elems;
     S->w32_elems = w32_elems;
     S->ws_bytes = ws_bytes;
     S->gbuf_bytes = gbuf;
-    S->NP = pick.second;
-    S->pbuf_bytes = (size_t) pick.second * gstride;
-    {
-        Carve c;
-        c.take<uint8_t>(S->arena_bytes);
-        c.take<uint16_t>((size_t) w16_elems);
-        c.take<float>((size_t) w32_elems);
-        c.take<uint8_t>(ws_bytes);
-        c.take<uint8_t>(S->gbuf_bytes);
-        c.take<uint8_t>(S->pbuf_bytes);
-        S->borrow_bytes = c.off;
-    }
+    S->NP = pick.prestage;
+    S->pbuf_bytes = (size_t) S->NP * gstride;
+    S->borrow_bytes = pick.bytes;
     if (cudaHostAlloc((void**) &S->emb_h, (size_t) T * E * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &S->h_counts, 4096 * sizeof(int), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &S->h_base, 4096 * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
@@ -1482,61 +1512,58 @@ bool Glm5Model::prefill_setup(std::string& err) {
     if (prompt_cpu_devs() != nullptr)
         std::fprintf(stderr, "glm prefill: CUDA%d prompt CPU lane %s (SAGUARO_GLM_PREFILL_CPU_DEVS=%s)\n", dev_,
                      prompt_cpu_dev_ok(dev_) ? "allowed" : "excluded", prompt_cpu_devs());
+    // the context-sized caches this load prices per chunk: one DSA layer's staged rows (--kv-streaming) and one
+    // sub-batch's score rows follow kPrefillPricePositions, not the ceiling - a longer read grows the layout to its
+    // own end (prefill_carve).  The line names the price, so a card log shows a ceiling-sized price the moment one
+    // comes back.
+    const int log_ts = mixer_sub((size_t) S->T, g, has_kda, has_dsa, has_dense, has_moe, S->price_pools, S->sub_env);
+    const double log_stage = (double) std::min<uint64_t>(
+        kv_stage_bytes_, (uint64_t) glmfast::kPrefillPricePositions * (kv_ != nullptr ? (uint64_t) kv_->row_bytes : 0)) /
+                           1048576.0;
     std::fprintf(stderr, "glm prefill: CUDA%d chunks of %d tokens (--prefill %s; mixer sub-batches of %d), borrowing "
                          "%.0f MB of the expert pool while a prompt runs (activations %.0f, weight scratch %.0f, expert "
-                         "staging %.0f, prestage %.0f: %d experts); disk landing ring %d experts (%.0f MB pinned)\n",
-                 dev_, S->T, S->mode.c_str(),
-                 mixer_sub((size_t) S->T, g, has_kda, has_dsa, has_dense, has_moe, S->max_pools, S->sub_env),
-                 (double) S->borrow_bytes / 1048576.0, (double) S->arena_bytes / 1048576.0,
+                         "staging %.0f, prestage %.0f: %d experts); disk landing ring %d experts (%.0f MB pinned); "
+                         "read caches priced to %d positions: one layer stages %.0f MB, a sub-batch scores %.0f MB "
+                         "of up to %d of %d pools\n",
+                 dev_, S->T, S->mode.c_str(), log_ts,
+                 (double) S->borrow_bytes / 1048576.0, (double) arena_bytes / 1048576.0,
                  (double) (w16_elems * 2 + w32_elems * 4) / 1048576.0, (double) S->gbuf_bytes / 1048576.0,
-                 (double) S->pbuf_bytes / 1048576.0, S->NP, S->nland, (double) S->nland * (double) gstride / 1048576.0);
+                 (double) S->pbuf_bytes / 1048576.0, S->NP, S->nland, (double) S->nland * (double) gstride / 1048576.0,
+                 (int) std::min<int64_t>(max_ctx_, glmfast::kPrefillPricePositions), log_stage,
+                 (double) log_ts * S->price_pools * 4.0 / 1048576.0, S->price_pools, S->max_pools);
     return true;
 }
 
 size_t Glm5Model::prefill_borrow_bytes() const { return pf_ ? pf_->borrow_bytes : 0; }
 
-// a pool that cannot lend the whole borrow: the prestage buffer shrinks to what it can (none below 16 slots)
-size_t Glm5Model::prefill_trim_prestage(size_t max_borrow) {
+// The real pool is sized after pinned staging and cuBLAS warm-up. Reprice the chunk before its device buffers bind.
+// `lend_keep` (P125w's deepened prompt keep, -1: keep what prefill_setup picked) is what the reprice lends against:
+// a pool landing on the keep or a chunk that cannot amortize its staging is allowed down to the pool's floor.
+size_t Glm5Model::prefill_fit_pool(int per, int lend_keep) {
     PrefillState* S = pf_;
-    if (S == nullptr) return 0;
-    if (S->borrow_bytes <= max_borrow || S->pbuf_bytes == 0) return S->borrow_bytes;
-    const size_t base = S->borrow_bytes - ((S->pbuf_bytes + 255u) & ~(size_t) 255u);
-    int np = base < max_borrow ? (int) ((max_borrow - base) / std::max<size_t>(1, S->gstride)) : 0;
-    if (np < 16) np = 0;
-    std::fprintf(stderr, "glm prefill: CUDA%d prestage buffer %d -> %d experts (what the pool can lend)\n", dev_, S->NP, np);
-    S->NP = np;
-    S->pbuf_bytes = (size_t) np * S->gstride;
-    S->borrow_bytes = base + ((S->pbuf_bytes + 255u) & ~(size_t) 255u);
-    return S->borrow_bytes;
-}
-
-// ... and when even no prestage buffer leaves the loan small enough (the pool came out smaller than prefill_setup sized
-// the chunk for: a late reserve, VRAM taken meanwhile): a smaller chunk, down to 64 tokens, before token by token
-size_t Glm5Model::prefill_trim_chunk(size_t max_borrow) {
-    PrefillState* S = pf_;
-    if (S == nullptr || S->borrow_bytes <= max_borrow) return S ? S->borrow_bytes : 0;
-    const auto borrow = [&](int64_t T) {
-        const auto pu = prefill_bytes_for((size_t) T);
-        Carve c;
-        c.take<uint8_t>(pu.first + pu.second);
-        c.take<uint16_t>((size_t) S->w16_elems);
-        c.take<float>((size_t) S->w32_elems);
-        c.take<uint8_t>(S->ws_bytes);
-        c.take<uint8_t>(S->gbuf_bytes);
-        return c.off;
-    };
-    int64_t T = 0;
-    const int64_t from = S->T > 256 ? (S->T - 1) / 256 * 256 : (S->T - 1) / 64 * 64;
-    for (int64_t c = from; T == 0 && c >= 64; c -= c > 256 ? 256 : 64)
-        if (borrow(c) <= max_borrow) T = c;
-    if (T == 0) return S->borrow_bytes;
-    S->NP = 0;
-    S->pbuf_bytes = 0;
-    const auto pu = prefill_bytes_for((size_t) T);
-    S->arena_bytes = pu.first + pu.second;
-    S->borrow_bytes = borrow(T);
-    prefill_cap((int) T, "what the pool can lend");
-    return pf_ != nullptr ? pf_->borrow_bytes : 0;
+    S->measured_per = per;   // prefill_settle's 85% cap must use this same pool
+    if (lend_keep >= 0 && lend_keep < S->keep_slots) S->keep_slots = lend_keep;
+    const auto fit = S->choose(S->lend_pct);
+    if (fit.chunk == 0) {
+        std::fprintf(stderr, "glm prefill: CUDA%d the pool (%d slots/layer) can lend %zu MiB, --prefill %s needs "
+                             "at least %zu MiB - token by token\n", dev_, per, fit.loan >> 20,
+                     S->mode.c_str(), fit.bytes >> 20);
+        prefill_destroy();
+        return 0;
+    }
+    if (fit.chunk < S->T) {
+        const std::string why = "--prefill auto, " + std::to_string(S->T) + " exceeded the measured pool loan, " +
+                                std::to_string(fit.bytes >> 20) + " of " + std::to_string(fit.loan >> 20) + " MiB";
+        prefill_cap(fit.chunk, why.c_str());   // resize the pinned embedding and inter-part staging too
+        if (pf_ == nullptr) return 0;          // pinning failed: prefill_cap already destroyed the prompt path
+    }
+    if (fit.prestage != S->NP)
+        std::fprintf(stderr, "glm prefill: CUDA%d prestage buffer %d -> %d experts (what the pool can lend)\n",
+                     dev_, S->NP, fit.prestage);
+    S->NP = fit.prestage;
+    S->pbuf_bytes = (size_t) S->NP * S->gstride;
+    S->borrow_bytes = fit.bytes;
+    return fit.bytes;
 }
 
 bool Glm5Model::prefill_bind(uint8_t* region, size_t bytes, std::string& err) {
@@ -1560,7 +1587,7 @@ bool Glm5Model::prefill_bind(uint8_t* region, size_t bytes, std::string& err) {
 // a chunk of T tokens' device buffers: {the rows kept across a layer (and KV streaming's staging copy, kv_stage bytes),
 // the largest of the mixers' / FFN's / NextN cache fill's scratch} - the layout prefill_carve lays out
 static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bool has_kda, bool has_dsa,
-                                             bool has_dense, bool has_moe, int max_pools, int sub_env, bool mtp,
+                                             bool has_dense, bool has_moe, int score_pools, int sub_env, bool mtp,
                                              size_t kv_stage) {
     const size_t E = (size_t) g.n_embd;
     Carve a;
@@ -1577,9 +1604,9 @@ static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bo
     a.take<int>(T * (size_t) g.n_exp_used + mmq::IDS_PAD);   // iota (MMQ reads whole tiles of ids past its last row)
     a.take<uint8_t>(kv_stage);
     size_t uni = 0;
-    const size_t ts = std::min<size_t>(T, mixer_sub(T, g, has_kda, has_dsa, has_dense, has_moe, max_pools, sub_env));
+    const size_t ts = std::min<size_t>(T, mixer_sub(T, g, has_kda, has_dsa, has_dense, has_moe, score_pools, sub_env));
     if (has_kda) { Carve k; carve_kda(k, ts, g); uni = std::max(uni, k.off); }
-    if (has_dsa) { Carve d; carve_dsa(d, ts, g, max_pools); uni = std::max(uni, d.off); }
+    if (has_dsa) { Carve d; carve_dsa(d, ts, g, score_pools); uni = std::max(uni, d.off); }
     if (has_dense) { Carve d; carve_dense(d, ts, g); uni = std::max(uni, d.off); }
     if (has_moe) { Carve m; carve_moe(m, T, (size_t) shexp_sub(sub_env), g); uni = std::max(uni, m.off); }
     // the NextN block's cache fill (the last half) carves 4 n_embd + 1.5 n_embd rows of its own
@@ -1597,12 +1624,18 @@ Glm5Model::PinnedPrompt Glm5Model::prefill_pinned() const {
     return p;
 }
 
-std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage) const {
+std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage, int64_t score_pools) const {
     const PrefillState* S = pf_;
-    // (the whole stage: the first sequence's, the longest context, fixed at load - what the chunk is sized with)
-    if (kv_stage == SIZE_MAX) kv_stage = (size_t) kv_stage_bytes_;
-    return chunk_bytes(g_, T, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env, mtp_il_ >= 0,
-                       kv_stage);
+    // (the stage a chunk is priced with: the first sequence's, the longest context's one-layer copy capped at
+    // kPrefillPricePositions positions - the ceiling's whole (1 GB a layer at 1M) is what a conversation that long
+    // writes, not what every read pays; prefill_carve grows it to the read's end, glm_memory.hpp)
+    if (kv_stage == SIZE_MAX)
+        kv_stage = (size_t) std::min<uint64_t>(kv_stage_bytes_,
+                                               (uint64_t) glmfast::kPrefillPricePositions *
+                                                   (kv_ != nullptr ? (uint64_t) kv_->row_bytes : 0));
+    if (score_pools < 1) score_pools = S->price_pools;
+    return chunk_bytes(g_, T, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, (int) score_pools, S->sub_env,
+                       mtp_il_ >= 0, kv_stage);
 }
 
 
@@ -1610,10 +1643,19 @@ std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage
 // search's startability gate: prefill_setup's layout without a PrefillState)
 size_t glm_prefill_lend_bytes(const Glm5Geometry& g, size_t T, bool has_kda, bool has_dsa, bool has_dense,
                               bool has_moe, bool mtp, int64_t max_ctx, size_t gstride, size_t kv_stage) {
-    const int max_pools = (int) std::max<int64_t>(1, max_ctx / g.idx_kpool);
+    // (priced like prefill_setup: kPrefillPricePositions positions' staging and score rows, not the ceiling's whole -
+    // the same reads the split search starts on load grow them to their own end later, prefill_carve)
+    const int64_t price = std::min<int64_t>(max_ctx, glmfast::kPrefillPricePositions);
+    const int score_pools = std::max(1, (int) (price / std::max<int64_t>(1, g.idx_kpool)));
+    // a staged row is FP16, or an INT8 record when the latent cache is quantized (load_pack's lat_q8 test) - the
+    // cap prices the rows the stream actually has, not always the FP16 ones
+    const bool lat_q8 = g.kv_lora % 32 == 0 && getenv("SAGUARO_GLM_KV_INT8") != nullptr &&
+                        std::atoi(getenv("SAGUARO_GLM_KV_INT8")) != 0;
+    const size_t lat_row = lat_q8 ? (size_t) maya::kernels::glmf::lat8_rec_bytes(g.kv_lora) : (size_t) g.kv_lora * 2;
+    kv_stage = std::min(kv_stage, (size_t) price * std::max<size_t>(1, lat_row));
     int sub_env = 0;
     if (const char* v = getenv("SAGUARO_GLM_PREFILL_SUB")) sub_env = std::clamp(std::atoi(v), 16, 8192);
-    const auto pu = chunk_bytes(g, T, has_kda, has_dsa, has_dense, has_moe, max_pools, sub_env, mtp, kv_stage);
+    const auto pu = chunk_bytes(g, T, has_kda, has_dsa, has_dense, has_moe, score_pools, sub_env, mtp, kv_stage);
     const auto ws = weight_scratch(g, has_dsa);
     Carve c;
     c.take<uint8_t>(pu.first + pu.second);
@@ -1631,15 +1673,25 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     PrefillState* S = pf_;
     const Glm5Geometry& g = g_;
     const size_t T = (size_t) Tn, E = (size_t) g.n_embd;
-    S->sub = mixer_sub(T, g, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env);
     // KV streaming: the stage holds the positions up to the prompt's end (whole pages), not the whole context - at 1M
-    // positions the whole one is 1 GB a part, which every prompt would take from the expert pool
+    // positions the whole one is 1 GB a part, which every prompt would take from the expert pool.  A layout priced
+    // before any read (end < 0: the load's bind) prices the kPrefillPricePositions the chunk was chosen with.
     size_t stage = (size_t) kv_stage_bytes_;
-    if (stage > 0 && end >= 0 && kv_ != nullptr) {
-        const int64_t pg = kv_->page, rows = std::min<int64_t>((int64_t) kv_->n_blocks * pg, (end + pg - 1) / pg * pg);
+    if (stage > 0 && kv_ != nullptr) {
+        const int64_t pg = kv_->page, all = (int64_t) kv_->n_blocks * pg;
+        const int64_t rows = end >= 0 ? std::min(all, (end + pg - 1) / pg * pg)
+                                      : std::min(all, glmfast::kPrefillPricePositions);
         stage = std::min(stage, (size_t) rows * (size_t) kv_->row_bytes);
     }
-    const auto [pers, uni] = prefill_bytes_for(T, stage);
+    S->stage_bytes = stage;
+    // the indexer's score rows: one per completed pool, the read's own end's pools (dsa_score names no pool past
+    // (pt + tn) / kpool) - the ceiling's whole is the 268 MB sub-batch grid a 1M context priced per chunk before
+    size_t score_pools = S->price_pools;
+    if (end >= 0)
+        score_pools = std::min<int64_t>(S->max_pools, (end + g.idx_kpool - 1) / std::max(1, g.idx_kpool));
+    S->score_pools = std::max(1, (int) score_pools);
+    S->sub = mixer_sub(T, g, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->score_pools, S->sub_env);
+    const auto [pers, uni] = prefill_bytes_for(T, stage, S->score_pools);
     Carve c{S->region};
     S->arena = c.take<uint8_t>(pers + uni);
     S->w16 = c.take<uint16_t>((size_t) S->w16_elems);
@@ -2709,7 +2761,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (!skip_output) hgemm_q(Ly.out, E, DI, B.out16, DI, mixer, E, tn, 0.0f);
             } else {
                 Carve c{S->uni};
-                DsaBufs B = carve_dsa(c, (size_t) tn, g, S->max_pools);
+                DsaBufs B = carve_dsa(c, (size_t) tn, g, S->score_pools);
                 const int pt = (int) (p0 + t0);
                 const float prescale = 1.0f / std::sqrt((float) (g.idx_key * g.idx_heads));
                 hgemm_q(Ly.q_a, g.q_lora, E, x16, E, B.qr_raw, g.q_lora, tn, 0.0f);
@@ -2751,7 +2803,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int pool_lo = (pt + kp) / kp - 1, pool_hi = (pt + tn) / kp - 1;
                 if (pool_hi >= pool_lo)
                     gb::dsa_pool(V.state + V.dsa_ik[(size_t) il], V.state + V.dsa_ig[(size_t) il], Ly.ape,
-                                 V.state + V.dsa_pool[(size_t) il], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
+                                 V.pool + V.dsa_pool[(size_t) il], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
                                  V.ik_ring);
                 hgemm_q(Ly.q_b, g.n_head * g.qk_nope, g.q_lora, B.qr16, g.q_lora, B.q, g.n_head * g.qk_nope, tn, 0.0f);
                 if (Ly.idx_q_b_x.q != nullptr)   // an EXL3 pack quantizes it
@@ -2762,11 +2814,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                g.idx_heads * g.idx_key, tn, 1.0f);
                 S->mark("dsa_proj", s);
                 const int max_vis = (pt + tn) / kp;
-                if (max_vis > g.top_pools_max())
-                    gb::dsa_score(B.iq, V.state + V.dsa_pool[(size_t) il], B.iw, g.idx_key, g.idx_heads, pt, kp, tn,
-                                  max_vis, B.score, B.score_ld, s);
-                gb::dsa_select(B.score, B.score_ld, pt, kp, g.top_pools_max(), g.idx_select_tail, tn, g.n_sel_max(),
-                               B.cells, B.n_sel, s);
+                // dsa_score + dsa_select in one pass where it runs (SAGUARO_GLM_PROMPT_DSA): the same cells
+                if (!gb::dsa_indexer(B.iq, V.pool + V.dsa_pool[(size_t) il], B.iw, g.idx_key, g.idx_heads, pt, kp, tn,
+                                     max_vis, B.score, B.score_ld, g.top_pools_max(), g.idx_select_tail, g.n_sel_max(),
+                                     B.cells, B.n_sel, s)) {
+                    if (max_vis > g.top_pools_max())
+                        gb::dsa_score(B.iq, V.pool + V.dsa_pool[(size_t) il], B.iw, g.idx_key, g.idx_heads, pt, kp, tn,
+                                      max_vis, B.score, B.score_ld, s);
+                    gb::dsa_select(B.score, B.score_ld, pt, kp, g.top_pools_max(), g.idx_select_tail, tn,
+                                   g.n_sel_max(), B.cells, B.n_sel, s);
+                }
                 S->mark("dsa_index", s);
                 // q_abs[t][h] = wk_b[h] (kv_lora x qk_nope) . q[t][h]
 #if defined(MAYA_USE_HIP)
@@ -4205,7 +4262,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int pool_lo = (int) ((p0 + t0 + kp) / kp - 1), pool_hi = (int) ((p0 + t0 + tn) / kp - 1);
                 if (pool_hi >= pool_lo)
                     gb::dsa_pool(V.state + V.dsa_ik[(size_t) mtp_il_], V.state + V.dsa_ig[(size_t) mtp_il_], Ly.ape,
-                                 V.state + V.dsa_pool[(size_t) mtp_il_], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
+                                 V.pool + V.dsa_pool[(size_t) mtp_il_], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
                                  V.ik_ring);
             }
             S->mark("mtp_cache", s);
@@ -4291,14 +4348,17 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                       "(%.1f GB/s), ring wait %.0f, gaps %.0f, mixer windows %.0f | lead %.0f, tail %.0f | pcie %.2f GB "
                       "(ram %.2f, disk %.2f) + %.2f GB vram | experts: staged %llu, resident %llu (%llu rows), "
                       "prestaged %llu, cpu %llu (%llu rows, %.0f ms) | plan %.0f ms host, disk wait %.0f ms, hop in "
-                      "%.0f ms | layer lane %.1f/%.1f ms max/min%s\n",
+                      "%.0f ms | read cache: stage %.1f MB, scores %d of %d pools, pinned %.2f GB "
+                      "| layer lane %.1f/%.1f ms max/min%s\n",
                       dev_, S->chunk_i, S->chunk_n, T, wall, lane, busy,
                       busy > 1.0 ? moved / (busy / 1000.0) : 0.0, wait, inner, windows, lead, tail, moved,
                       (double) S->ct_ram / gb, (double) S->ct_disk / gb, (double) S->ct_vram / gb,
                       (unsigned long long) S->ct_staged, (unsigned long long) S->ct_res,
                       (unsigned long long) S->ct_res_r, (unsigned long long) S->ct_pre,
                       (unsigned long long) S->ct_cpu_e, (unsigned long long) S->ct_cpu_r, S->ct_cpu_ms, S->ct_plan,
-                      S->ct_disk_ms, S->ct_hop_in, lmax, lmin < 1e30 ? lmin : 0.0,
+                      S->ct_disk_ms, S->ct_hop_in, (double) S->stage_bytes / 1048576.0, S->score_pools, S->max_pools,
+                      kv_ != nullptr ? (double) kv_->pinned_now() / 1e9 : 0.0,
+                      lmax, lmin < 1e30 ? lmin : 0.0,
                       S->sev_layer.empty() ? " (no staged groups)" : "");
         std::fprintf(stderr, "%s", line);
         S->pr_wall += std::max(0.0, wall);
@@ -4435,8 +4495,16 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
                                                                prefill_floor(n, prefill_min_chunks));
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         PrefillState::View& v = m->pf_->v;
+        // the read writes this part's pooled indexer keys up to pos_ + n: the static side arena gets room for them
+        // before the View takes its base (the elastic seq_grow and the KV pin below make the same promise for theirs)
+        if (!m->pool_reserve((m->pos_ + n + std::max(1, m->g_.idx_kpool) - 1) / std::max(1, m->g_.idx_kpool), err,
+                             m->fast_ != nullptr ? m->fast_->cs : nullptr)) {
+            for (Glm5Model* k = this; k != nullptr; k = k->split_next_.get()) k->pf_->v = PrefillState::View{};
+            return false;
+        }
         v.seq = m->seq_.empty() ? -1 : m->cur_seq_;
         v.state = m->state_;
+        v.pool = m->pool_base();
         v.pos = m->pos_;
         v.max_ctx = m->max_ctx_;
         v.ik_ring = m->ik_ring_;
@@ -4464,18 +4532,31 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
     progress_at("the prompt: lending the expert pool's tail");   // (the serve watchdog's stages, issue #40)
     // The layout of the chunk: it must fit the lendable region.  A chunk whose layout does not fit is read again
     // with a smaller one (nothing has been computed yet, so this is safe) - and a chunk that does not fit at 256
-    // tokens is the end of the prompt path's memory: the request ends with an error, the engine lives.
+    // tokens is a read the prompt path cannot stage: the read's own end sizes its KV staging and score rows
+    // (prefill_carve), and past what the pool's tail holds for them there is no chunk left to shrink.  That is
+    // "no prompt path for this read" - false with no error, the token path takes it as it takes a card with no
+    // MMQ kernels - and the line names the bytes the read asked for, so a card log shows what the ceiling cost.
     int Trun = Trun_max;
+    bool no_path_for_read = false;
     for (;;) {
         bool laid_out = true;
+        Glm5Model* missed = nullptr;   // the first part whose layout did not fit (the line below names its bytes)
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
             cudaSetDevice(m->dev_);
-            if (!m->prefill_carve(Trun, pos_ + n)) laid_out = false;
+            if (!m->prefill_carve(Trun, pos_ + n)) {
+                laid_out = false;
+                if (missed == nullptr) missed = m;
+            }
         }
         if (laid_out) break;
         if (Trun <= kMinPrefillChunk) {
-            err = "glm prefill: the layout of a chunk of " + std::to_string(Trun) +
-                  " tokens does not fit the lendable region";
+            no_path_for_read = true;
+            const Glm5Model* bad = missed != nullptr ? missed : this;   // (the part that ran out, not the head's)
+            std::fprintf(stderr, "glm prefill: CUDA%d this %lld-position read stages %.2f GB and scores %d pools - "
+                         "no chunk of %d tokens fits the %.2f GB the pool lends: the token path reads it "
+                         "(shorter reads keep the prompt path)\n", bad->dev_, (long long) n,
+                         (double) bad->pf_->stage_bytes / 1e9, bad->pf_->score_pools, Trun,
+                         (double) bad->pf_->region_bytes / 1e9);
             ok = false;
             break;
         }
@@ -4500,7 +4581,9 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
     if (!ok) {
         std::string end_err;
         prefill_finish(end_err);
-        if (err.empty()) err = "glm prefill: the tail did not lend";
+        // (no_path_for_read leaves err empty on purpose: the caller's token path takes the read, as it does when
+        // there is no prompt path at all - an error there would fail a conversation the engine can still serve)
+        if (err.empty() && !no_path_for_read) err = "glm prefill: the tail did not lend";
         return false;
     }
     // a DFlash drafter reads only the prompt's last positions (its window): the captures start there

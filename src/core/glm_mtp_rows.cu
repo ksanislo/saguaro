@@ -826,6 +826,7 @@ void Glm5Model::mtpw_bind(int sq, RowSeq& r) const {
         r.dsa_pool = &c.dsa_pool;
         r.kv = c.kv;
     }
+    r.pool = pool_rows_base(sq);   // (the pooled indexer keys' base: side arena on the static fast path)
     r.res = r.Rc = r.state;
     r.Ro = r.state + (int64_t) g_.hc * g_.n_embd;
 }
@@ -845,6 +846,10 @@ bool Glm5Model::mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float
     if (rb.kv != nullptr && !kv_pin(rb.kv, p0 + n, err)) return false;   // P125g: the entries' host pages registered
                                                                           //  (after the refusal: no pin to hold)
     cudaStream_t s = F->cs;
+    // the entries write the conversation's pooled indexer keys up to p0 + n - 1: room first, base after (the
+    // binding's rb.pool may predate a growth, pool_rows_base does not)
+    if (!pool_reserve_seq(rb.seq, (p0 + n + std::max(1, g.idx_kpool) - 1) / std::max(1, g.idx_kpool), err, s))
+        return false;
     const int64_t E = g.n_embd;
     const int il = mtp_il_;
     const auto& Ly = F->L[(size_t) il];
@@ -909,7 +914,7 @@ bool Glm5Model::mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float
         d.ig_raw = C.ig_raw + (size_t) i * g.idx_key;
         d.ig_cache = rb.state + (*rb.dsa_ig)[(size_t) il];
         d.ape = Ly.ape;
-        d.pooled = rb.state + (*rb.dsa_pool)[(size_t) il];
+        d.pooled = pool_rows_base(rb.seq) + (*rb.dsa_pool)[(size_t) il];
         d.idx_key = g.idx_key;
         d.kpool = g.idx_kpool;
         d.ring = rb.ring;
@@ -1013,6 +1018,11 @@ bool Glm5Model::mtpw_draft_queue(const int* seqs, const int* keep, int n, const 
         const int sq = seqs[c];
         const int k = keep[c];
         const int64_t p0 = M->p0[(size_t) sq];   // (the window's start; the commit set the position to p0 + k)
+        // the cache rows at p0 .. p0 + k - 2 and the draft chain up to p0 + k - 1 + W - 1 write this
+        // conversation's pooled indexer keys: the side arena gets room for them before the binding reads its base
+        if (!L->pool_reserve_seq(sq, (p0 + k + M->W + std::max(1, g_.idx_kpool) - 1) / std::max(1, g_.idx_kpool),
+                                 err, s))
+            return false;
         if (draft_rows) {
             L->mtpw_bind(sq, base[c]);
             if (k > 1 && !L->mtpw_cache_rows(base[c], p0, k - 1, M->hx[(size_t) sq], written + at,

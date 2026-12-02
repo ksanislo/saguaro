@@ -28,13 +28,13 @@
 #include <atomic>
 #include <cstring>
 
-// STRATA_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
+// SAGUARO_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
 // from compiler macros: measured on this toolchain the HOST pass of a HIP compile does not define
 // __gfx1100__ but does define __HIP_DEVICE_COMPILE__, so a compiler-macro guard here silently selected the
 // "return false" stub at the bottom of this file for the very symbol the engine links - the WMMA path then
 // never ran, while the same file compiled with hipcc (as the probes do) took the real branch.  One
 // build-defined macro is uniform across the host and device passes.
-#if defined(STRATA_WMMA_GFX11)
+#if defined(SAGUARO_WMMA_GFX11)
 
 using v8fp32 = float __attribute__((ext_vector_type(8)));
 
@@ -271,7 +271,7 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
     if (!X || !W || !Y) return false;
     if (T <= 0 || N <= 0 || K <= 0) return false;
     // Runtime gate (review): run only on gfx11 devices, whatever this build compiled for.  The build-time
-    // STRATA_WMMA_GFX11 macro controls whether the intrinsics compile; this check controls whether they run.
+    // SAGUARO_WMMA_GFX11 macro controls whether the intrinsics compile; this check controls whether they run.
     if (!strata_wmma_gfx11_device()) return false;
     if (K % 16 != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;

@@ -107,9 +107,109 @@ static void check_score_rows() {
     }
 }
 
+// The static state's DSA pool cache (the pooled indexer keys): the side arena starts at one price grid of pools,
+// growth doubles toward max_pools, and no conversation of any length is left short of rows - the shape the decode's
+// score rows already have, extended to the cache --max-context used to size (card batch 8: those rows at 1M cost
+// the expert pool the prompt tail, and the chunk with it).
+static void check_pool_rows() {
+    using namespace maya::core::glmfast;
+    assert(kPoolCachePositions == 32768);   // the ceiling up to which every layout is the old one
+    assert(kPrefillPricePositions == 32768);
+    // GLM-5.3-Flash geometry: kpool 4 -> 8192 pools
+    assert(glm_pool_rows_start(262144, 4) == 8192);   // 1048576 ctx: 4 MB a layer, not the 134 MB of the ceiling
+    assert(glm_pool_rows_start(8192, 4) == 8192);     // 32768 ctx: the whole context == the start
+    assert(glm_pool_rows_start(1000, 4) == 1000);     // a shorter context: its own max_pools, never more
+    assert(glm_pool_rows_start(0, 4) == 0);
+    assert(glm_pool_rows_start(9000, 1) == 9000 && glm_pool_rows_start(20000, 2) == 16384);
+    assert(glm_pool_rows_grow(8192, 8192, 262144) == 8192);   // a step that still fits: no growth
+    assert(glm_pool_rows_grow(8192, 8193, 262144) == 16384);  // the start passes: double
+    assert(glm_pool_rows_grow(8192, 40000, 262144) == 40000); // a slot read far ahead: jump to its need
+    assert(glm_pool_rows_grow(200000, 262144, 262144) == 262144);   // capped at the context's max_pools
+    // doubling from the start reaches any context, never short, never past max_pools
+    for (const int64_t mp : {8192LL, 65536LL, 262144LL}) {
+        int64_t cap = glm_pool_rows_start(mp, 4);
+        for (int64_t pools = 1; pools <= mp; pools += mp / 8 + 1) {
+            const int64_t next = glm_pool_rows_grow(cap, pools, mp);
+            assert(next >= std::max(pools, cap) && next <= mp);
+            cap = next;
+        }
+        assert(cap >= mp);
+    }
+}
+
+// SAGUARO_GLM_ELASTIC's words (src/core/glm_model.cu's two gates): an explicit off turns it off, every other
+// value - "on" included - keeps it on, and only the off-reading is what an explicit request on HIP looks like.
+// (atoi's reading made "=on" mean off - the review's Low 2: the user enabling the feature got the static state.)
+static void check_elastic_words() {
+    using namespace maya::core::glmfast;
+    assert(!glm_env_explicit_on(nullptr));           // HIP: unset asks for nothing
+    assert(!glm_env_explicit_on("0"));
+    assert(!glm_env_explicit_on("00"));
+    assert(!glm_env_explicit_on("0.5"));             // any leading zero reads as off, as atoi's did
+    assert(!glm_env_explicit_on(""));
+    assert(!glm_env_explicit_on("false"));
+    assert(!glm_env_explicit_on("OFF"));
+    assert(!glm_env_explicit_on("No"));
+    assert(glm_env_explicit_on("1"));
+    assert(glm_env_explicit_on("on"));               // the fixed reading: =on means ON
+    assert(glm_env_explicit_on("Yes"));
+    assert(glm_env_explicit_on("true"));
+    assert(glm_env_default_on(nullptr));             // CUDA: the flipped default - unset means ON
+    assert(glm_env_default_on("on"));
+    assert(glm_env_default_on("1"));
+    assert(!glm_env_default_on("0"));
+    assert(!glm_env_default_on("off"));
+    assert(!glm_env_default_on("false"));
+    assert(!glm_env_default_on(""));
+}
+
+// P125w: how deep the prompt path may lend the pool's tail (glmfast::lend_keep_floor, src/core/glm_memory.hpp)
+static void check_lend_keep_floor() {
+    using maya::core::glmfast::lend_keep_floor;
+    // mortar's card test at ctx 262144: 14 slots a layer, pool_keep 14 (a route's 9 + 3 spares + the 2 a loan's
+    // landing token needs) over a floor of 12 - a pool ON the keep has nothing to lend, so the 2 go too
+    assert(lend_keep_floor(14, 14, 12) == 12);
+    assert(lend_keep_floor(13, 14, 12) == 12);   // (a pool even short of the keep: the floor is what it may lend to)
+    // a pool with a slot to spare keeps its keep: the deeper lend never answers a question that was not asked
+    assert(lend_keep_floor(15, 14, 12) == 14);
+    assert(lend_keep_floor(288, 14, 12) == 14);   // (a complete pool lends its tail and holds everything else)
+    // nothing below the floor to lend, and a keep already at the floor (SAGUARO_GLM_PREFILL_KEEP) stays as it is
+    assert(lend_keep_floor(14, 12, 12) == 12);
+    assert(lend_keep_floor(12, 12, 12) == 12);
+    assert(lend_keep_floor(14, 11, 12) == 11);   // (a keep under the floor is not deepened past it)
+}
+
+// P125w (review, card test batch 3): the keep's floor also answers "the keep affords only chunks that re-stage the
+// experts per token" (glmfast::prompt_lend_keep): 768-token chunks cost that card 8.29 ms a token against 1536's
+// 5.86, and a pool one slot over its keep would otherwise land between the two with 256..512-token chunks.
+static void check_prompt_lend_keep() {
+    using maya::core::glmfast::prompt_lend_keep;
+    using maya::core::glmfast::kPromptAmortChunk;
+    assert(kPromptAmortChunk == 1536);
+    // the zero-lend case keeps lend_keep_floor's answer exactly
+    assert(prompt_lend_keep(14, 14, 12, -1) == 12);
+    assert(prompt_lend_keep(13, 14, 12, 2048) == 12);
+    assert(prompt_lend_keep(15, 14, 12, -1) == 14);   // (no chunk given: only the zero case deepens)
+    // card-test-batch-3's pool, one slot over its keep: the keep affords 1 slot a layer - a chunk of 256..768
+    // tokens - so the floor (a route's experts and the spares) is what the prompt may leave
+    assert(prompt_lend_keep(16, 15, 13, 768) == 13);
+    assert(prompt_lend_keep(16, 15, 13, 512) == 13);
+    assert(prompt_lend_keep(16, 15, 13, 0) == 13);    // (no chunk at all is the most starved case)
+    // a keep that affords the amortizing chunk keeps everything above the floor it was given
+    assert(prompt_lend_keep(16, 15, 13, 1536) == 15);
+    assert(prompt_lend_keep(288, 14, 12, 32768) == 14);
+    // a keep already at (or under) the floor is never deepened past it, whatever the chunk
+    assert(prompt_lend_keep(15, 13, 13, 768) == 13);
+    assert(prompt_lend_keep(14, 11, 12, 256) == 11);
+}
+
 int main() {
     check_ram_plan();
     check_score_rows();
+    check_pool_rows();
+    check_elastic_words();
+    check_lend_keep_floor();
+    check_prompt_lend_keep();
     using maya::core::glmfast::expert_pool_budget;
     using maya::core::glmfast::minimal_ram_tier;
     using maya::core::glmfast::full_unified_pool;
@@ -252,5 +352,88 @@ int main() {
     // the page file that keeps 33 GiB more on the GPU, with 128 GiB of RAM and a 32 GiB page file now: 65 GiB
     assert(pagefile_hint_gib(160 * G, 128 * G, 33 * G) == 65);
     assert(pagefile_hint_gib(160 * G, 128 * G, 33 * G - 1) == 65 && pagefile_hint_gib(128 * G, 128 * G, 1) == 1);
+    {
+        // #924: the room kept above the RAM tier at a pinning cap.  NVIDIA (or any non-AMD-Windows host): 512 MB
+        // whatever the cap; a discrete AMD card under Windows: a tenth of the cap, rounded up to 256 MB - a 25.5 GB
+        // cap (the report's 7900 XT) keeps 2.75 GB, so the tier lands ~2.2 GB lower than before, and a larger cap
+        // keeps more; never under 512 MB; the setting wins on every host (rounded up, 0 = no room).
+        using maya::core::glmfast::pin_cap_room;
+        const int64_t M = int64_t{1} << 20, GB = int64_t{1} << 30;
+        assert(pin_cap_room(false, 25 * GB, -1) == 512 * M && pin_cap_room(false, 0, -1) == 512 * M);
+        assert(pin_cap_room(false, 200 * GB, -1) == 512 * M);
+        const int64_t cap = 25 * GB + 512 * M;
+        const int64_t room = pin_cap_room(true, cap, -1);
+        assert(room == 2816 * M && room >= cap / 10 && room % (256 * M) == 0);
+        assert(pin_cap_room(true, 60 * GB, -1) == 6144 * M && pin_cap_room(true, 2 * GB, -1) == 512 * M);
+        assert(pin_cap_room(true, -1, -1) == 512 * M);
+        assert(pin_cap_room(true, 25 * GB, 4096) == 4 * GB && pin_cap_room(false, 25 * GB, 3000) == 3072 * M);
+        assert(pin_cap_room(true, 25 * GB, 0) == 0 && pin_cap_room(false, 25 * GB, 512) == 512 * M);
+        // the tier the old and the new room give under the report's cap (17.5 GB more pin over 7.97 pinned)
+        const int64_t held = 7970 * M, more = 17920 * M;
+        assert(more - pin_cap_room(false, held + more, -1) > more - pin_cap_room(true, held + more, -1) + 2 * GB);
+        // a Windows APU's shared-memory margin: an eighth of the limit, 1 to 4 GB, whole 256 MB (15.84 GB -> 2 GB,
+        // above the 1.71 GB under the limit its start needed)
+        using maya::core::glmfast::apu_shared_margin;
+        assert(apu_shared_margin(16220 * M) == 2 * GB && apu_shared_margin(16220 * M) > 1751 * M);
+        assert(apu_shared_margin(4 * GB) == GB && apu_shared_margin(0) == GB && apu_shared_margin(-1) == GB);
+        assert(apu_shared_margin(25 * GB) == 3 * GB + 256 * M && apu_shared_margin(64 * GB) == 4 * GB);
+    }
+    {
+        // #924 / #1035: the cap measured before the expert pool - Windows + a discrete Radeon, one GPU only; never
+        // on NVIDIA, Linux, an APU or a split; the setting wins on one GPU (an empty one counts as unset), never in a
+        // split
+        using maya::core::glmfast::pin_cap_before_pool;
+        assert(pin_cap_before_pool(true, false, 1, nullptr) && pin_cap_before_pool(true, false, 1, ""));
+        assert(!pin_cap_before_pool(false, false, 1, nullptr) && !pin_cap_before_pool(true, true, 1, nullptr));
+        assert(!pin_cap_before_pool(true, false, 2, nullptr) && !pin_cap_before_pool(false, true, 3, nullptr));
+        assert(!pin_cap_before_pool(true, false, 1, "0") && pin_cap_before_pool(false, false, 1, "1"));
+        assert(pin_cap_before_pool(false, true, 1, "1") && !pin_cap_before_pool(false, true, 2, "1"));
+        using maya::core::glmfast::pin_left_since;
+        const int64_t M = int64_t{1} << 20, GB = int64_t{1} << 30;
+        assert(pin_left_since(29 * GB, 300 * M) == 29 * GB - 300 * M && pin_left_since(GB, 2 * GB) == 0);
+        assert(pin_left_since(GB, -5) == GB && pin_left_since(0, 0) == 0);
+        // #1366: a probe no further than Windows' pinning budget left (an RTX 3050, Windows 11: budget 46.97 GB, 0.07
+        // in use, 46.75 GB pinned in 1 GB / 256 MB pieces before a refusal) - pin_room's pieces then stop at 46.75
+        // without one; no budget read, or a budget of 0: the limit as before
+        using maya::core::glmfast::pin_probe_limit;
+        using maya::core::glmfast::pin_plan_over_budget;
+        const uint64_t ub = 48094 * (uint64_t) M, uu = 72 * (uint64_t) M;   // (46.97 GB, 0.07 GB)
+        assert(pin_probe_limit(100 * GB, true, ub, uu) == (int64_t) (ub - uu));
+        {
+            int64_t got = 0;   // (pin_room's pieces under that limit)
+            const int64_t lim = pin_probe_limit(100 * GB, true, ub, uu);
+            for (const int64_t piece : {GB, 256 * M})
+                while (got + piece <= lim) got += piece;
+            assert(got == 46 * GB + 768 * M);
+        }
+        assert(pin_probe_limit(8 * GB, true, ub, uu) == 8 * GB && pin_probe_limit(100 * GB, false, ub, uu) == 100 * GB);
+        assert(pin_probe_limit(100 * GB, true, 0, 0) == 100 * GB && pin_probe_limit(GB, true, ub, ub + 1) == 0);
+        assert(pin_probe_limit(0, true, ub, uu) == 0 && pin_probe_limit(-1, true, ub, uu) == -1);
+        // a class and its room past the budget left: measured first; under it, or no budget read: pinned as before
+        assert(pin_plan_over_budget(55 * GB, true, ub, uu) && !pin_plan_over_budget(40 * GB, true, ub, uu));
+        assert(!pin_plan_over_budget(55 * GB, false, ub, uu) && !pin_plan_over_budget(55 * GB, true, 0, 0));
+        assert(pin_plan_over_budget(GB, true, ub, ub) && !pin_plan_over_budget(0, true, ub, ub));
+        // the classes sized one after another under a measured cap never pass it less the room kept above them,
+        // and with room to spare each keeps its planned slots (the caller's min with the plan)
+        using maya::core::glmfast::pin_cap_share;
+        using maya::core::glmfast::pin_cap_room;
+        const int64_t stride[] = {6 * M + 3 * 4096, 9 * M + 512, 2 * M + 7};
+        const int64_t plan[] = {3000, 1500, 900};   // ~35 GB planned: more than the cap below
+        for (const int64_t left0 : {29 * GB + 768 * M, 12 * GB, 40 * GB, 600 * M}) {
+            const int64_t keep = pin_cap_room(true, left0, -1);
+            int64_t left = left0, pinned = 0;
+            for (int c = 0; c < 3; ++c) {
+                int64_t planned = 0;
+                for (int k = c; k < 3; ++k) planned += plan[k] * stride[k];
+                const int64_t n = std::min(plan[c], pin_cap_share(left, keep, planned, plan[c]));
+                assert(n >= 0);
+                left -= n * stride[c];
+                pinned += n * stride[c];
+            }
+            assert(pinned + keep <= left0 || (left0 <= keep && pinned == 0));
+            if (left0 == 40 * GB) assert(pinned == plan[0] * stride[0] + plan[1] * stride[1] + plan[2] * stride[2]);
+            if (left0 == 29 * GB + 768 * M) assert(pinned > left0 - keep - 3 * 9 * M);   // (no more than a slot a class lost)
+        }
+    }
     std::puts("GLM memory policy checks passed (CPU only)");
 }

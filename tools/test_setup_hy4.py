@@ -151,6 +151,19 @@ class Fit(unittest.TestCase):
         other = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-m")
         self.assertEqual((other["args"], other["measured"], F.speeds(other, "maya-m")), (lay["args"], False, ""))
 
+    def test_amd_cards_are_offered_plain(self):
+        # (G11: the HIP build is offered on AMD - gfx arch cards (no CC number to compare with MIN_CC) take the
+        #  engine's own choices at a 32K context, no T4 env; the measured layout and its speeds stay the T4s' own)
+        gfx = [{"index": i, "name": "AMD Radeon RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201", "vendor": "amd"}
+               for i in range(4)]
+        lay = F.layout(gfx, self.PLAN, "maya-s")
+        self.assertEqual((lay["args"], lay["env"], lay["context"], lay["measured"], F.speeds(lay, "maya-s")),
+                         ([], {}, 32768, False, ""))
+        self.assertTrue(lay["fits"])
+        self.assertTrue(F.is_amd(gfx[0]) and not F.is_amd(t4(0)))
+        one = F.layout(gfx[:1], self.PLAN, "maya-s")   # (one 16 GB card: its own split too - it fits, it is just slow)
+        self.assertEqual((one["args"], one["context"], one["fits"]), ([], 32768, True))
+
     def test_it_matches_the_measured_config(self):
         cfg = json.loads((ROOT / "configs" / "Hy4-Flash-Maya-S-IQ2_S.json").read_text(encoding="utf-8"))
         lay = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-s")
@@ -176,8 +189,24 @@ class Fit(unittest.TestCase):
     def test_need_grows_with_the_context(self):
         self.assertAlmostEqual(F.need_gib(self.PLAN, 8192), 9.11)
         self.assertAlmostEqual(F.need_gib(self.PLAN, 16384), 9.11 + 8192 * 16640 / 2**30)
-        self.assertGreater(F.need_gib(self.PLAN, 131072), 11.0)
+        # (G4) past the elastic start step the context costs nothing at the load: the same need at 131K and 1M,
+        # so a larger ceiling changes no fit decision and no expert placement
+        self.assertAlmostEqual(F.need_gib(self.PLAN, 32768), 9.97)
+        self.assertEqual(F.need_gib(self.PLAN, 131072), F.need_gib(self.PLAN, 1048576))
+        self.assertAlmostEqual(F.need_gib(self.PLAN, 131072), 9.97)
         self.assertEqual(F.need_gib({}, 32768), 0.0)
+
+    def test_the_contexts_reach_the_models_own_1m(self):
+        # (G4: the GGUF's context_length is 1048576; the setup's menu and the page's slider follow hy4_fit)
+        self.assertEqual(F.CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        import serve.models as M
+        self.assertEqual(M.HY4_CONTEXTS, F.CONTEXTS)
+        self.assertEqual(F.START_STEP, 32768)      # (the elastic start step: src/hy4/hy4_elastic.hpp's host step)
+        # the measured layout still recommends 131K, and its need stops at the step (9.97, not 11.5)
+        lay = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-s")
+        self.assertEqual(lay["context"], 131072)
+        self.assertAlmostEqual(lay["need_gib"], 9.97)
+        self.assertTrue(lay["fits"])
 
     def test_the_flags_are_the_engines_own(self):
         src = (ROOT / "src" / "hy4" / "hy4_main.cpp").read_text(encoding="utf-8")
@@ -218,10 +247,11 @@ class Picker(unittest.TestCase):
             self.assertIn(part, about)
 
     def test_check_pc_refuses_first(self):
+        # (G11: on AMD there is no early refusal - saguaro-hy4 builds for HIP and check_pc("hy4") runs on to the
+        #  HIP PC check (tools/test_setup_amd.py covers that path); Windows still stops before any GPU is read)
         with patch.object(maya.S, "gpus", side_effect=AssertionError("no GPU read before the refusal")), \
-                patch.object(maya, "WIN", False):
-            self.assertIn("NVIDIA GPUs only", refusal(lambda: maya.check_pc(args(backend="hip"), "hy4")))
-        with patch.object(maya, "WIN", True):
+                patch.object(maya, "WIN", True):
+            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(backend="hip"), "hy4")))
             self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(), "hy4")))
 
 

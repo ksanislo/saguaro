@@ -326,6 +326,8 @@ public:
     /// window's tokens, nullptr for a lone pick; n0: the drafts before row 0, a pipelined window's token).  So a draft
     /// stands only where it is the penalized pick: drafting counts exactly the history plain decode counts.  Without
     /// penalties it is exactly the sample_tokens call the sites made before.
+    /// SAGUARO_GLM_DUMP_LOGITS (a test): the rows a pick is about to read, appended to the dump
+    void dump_logits(const float* logits, int T, cudaStream_t s);
     void pick_tokens(const float* logits, int T, const maya::kernels::SamplerParams& sp, const int32_t* win, int n0,
                      int* out, cudaStream_t s);
     /// Zeroes R, every KDA state and every DSA cache: the next `forward` starts a fresh sequence.
@@ -396,8 +398,25 @@ private:
     std::vector<int32_t> follow_;                 // set_follow: the continuation; follow_at_ its next token
     size_t follow_at_ = 0, follow_differ_ = 0;
 
-    // per-layer state offsets, in floats into state_ (-1: the layer has no such state)
+    // per-layer state offsets, in floats into state_ (-1: the layer has no such state).  On the static fast path the
+    // DSA pool cache lives in its own side arena (pool_x_) and dsa_pool_ indexes that; every consumer takes its base
+    // from pool_base().  The elastic layout and the reference path keep the cache inside state_ (pool_x_ null).
     std::vector<int64_t> kda_S_, kda_conv_, dsa_lat_, dsa_ik_, dsa_ig_, dsa_pool_;
+    float* pool_x_ = nullptr;                     // the static state's pooled indexer keys (null: in state_)
+    int64_t pool_xcap_ = 0;                       // its pools per DSA layer
+    uint64_t pool_xbytes_ = 0;                    // ... and its bytes (the state/KV report follows the growth)
+    float* pool_base() const { return pool_x_ != nullptr ? pool_x_ : state_; }
+    // the bound sequence's pool cache holds `pools` completed pools (no-op without a side arena; false with err
+    // when a growth did not allocate - the old arena and its stride stay in place)
+    bool pool_reserve(int64_t pools, std::string& err, cudaStream_t stream = nullptr);
+    // ... and sequence s's (rows run several conversations' steps at once; s < 0 or the bound one: the member's)
+    bool pool_reserve_seq(int s, int64_t pools, std::string& err, cudaStream_t stream = nullptr);
+    // one arena's growth (src/core/glm_model.cu): double toward max_pools, copy every DSA layer's rows, re-stride
+    bool pool_grow_arena(float*& arena, int64_t& cap, std::vector<int64_t>& offs, int64_t pools, int64_t max_pools,
+                         std::string& err, cudaStream_t stream);
+    // the pooled indexer keys' base of one sequence (src/core/glm_rows.cu): its side arena on the static fast
+    // path, its state arena's rows otherwise - read after any growth
+    float* pool_rows_base(int sq) const;
 
 public:
     // ---- per-weight serving slots (maya::core::WSlot below): F32 pointers for the
@@ -907,6 +926,9 @@ public:
         uint64_t bytes = 0;
         int ik_ring = 0;
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
+        // the static fast path's pooled indexer keys: this sequence's own side arena (null: the cache is in `state`)
+        float* pool = nullptr;
+        int64_t pool_cap = 0;
         float *snap = nullptr, *snap_pool = nullptr, *kda_bak = nullptr;
         int last_tok = -1;
         std::vector<int64_t> img_pos;
@@ -921,7 +943,8 @@ public:
         KvStream* kv = nullptr;   // KV streaming: its latent caches' host copy and maps (null: not streamed, or bound)
     };
     std::vector<SeqCtx> seq_;                              // empty: one sequence (the classic engine)
-    // ---- ELASTIC CONTEXTS (src/core/glm_multi.cu, SAGUARO_GLM_ELASTIC=1; CUDA virtual memory): every sequence's state
+    // ---- ELASTIC CONTEXTS (src/core/glm_multi.cu, SAGUARO_GLM_ELASTIC - on by default since 1.2.5, `0` off; CUDA
+    // virtual memory, none on HIP): every sequence's state
     // reserves address space for the whole context, its fixed part (KDA states, index rings) backed at once and its
     // context-sized DSA caches as positions are written, SAGUARO_GLM_ELASTIC_STEP tokens at a time, out of a budget per
     // card that every sequence shares (SAGUARO_GLM_ELASTIC_KV_GB; default: one whole context's).  Every sequence can
@@ -1160,8 +1183,9 @@ public:
     bool prefill_calc(const CalcJob& job, std::string& err);
     bool prefill_setup(std::string& err);                  // in fast_setup: sizes, host buffers (no device memory)
     size_t prefill_borrow_bytes() const;                   // device bytes the prompt path borrows from the pool's tail
-    size_t prefill_trim_prestage(size_t max_borrow);       // ... at most this many: a smaller prestage buffer (the new bytes)
-    size_t prefill_trim_chunk(size_t max_borrow);          // ... and then a smaller chunk (down to 64 tokens)
+    // fit prestage and Auto's chunk to the measured slots/layer, against the prompt's own keep - or the deeper
+    // prompt_lend_keep the caller passes (P125w; -1: keep what prefill_setup picked)
+    size_t prefill_fit_pool(int per, int lend_keep = -1);
     bool prefill_bind(uint8_t* region, size_t bytes, std::string& err);   // its buffers inside the borrowed region
     // ... laid out for chunks of T (the bytes it uses); end: the prompt's last position + 1, which the KV streaming stage
     // must hold (-1: the whole context)
@@ -1174,9 +1198,10 @@ public:
     void prefill_cap(int T, const char* why);              // its pinned staging for chunks of at most T
     float* slot_bounce();                                  // AMD: slot_save / slot_load's pinned bounce (nullptr: none)
     void prefill_settle(double pinned_share);              // --prefill auto's lend cap from the pinned share (85/90%)
-    // a chunk's device buffers {kept rows, scratch}; kv_stage: the KV streaming stage's bytes (SIZE_MAX: the whole
-    // context's, kv_stage_bytes_)
-    std::pair<size_t, size_t> prefill_bytes_for(size_t T, size_t kv_stage = SIZE_MAX) const;
+    // a chunk's device buffers {kept rows, scratch}; kv_stage: the KV streaming stage's bytes (SIZE_MAX: what the load
+    // prices - one layer's rows up to kPrefillPricePositions positions, not the ceiling's whole kv_stage_bytes_),
+    // score_pools: the score rows' pool capacity (< 1: the same price, S->price_pools)
+    std::pair<size_t, size_t> prefill_bytes_for(size_t T, size_t kv_stage = SIZE_MAX, int64_t score_pools = -1) const;
     // the pinned host bytes a part's prompt path takes at its start (the token rows and the disk landing ring) and the
     // residual rows a part that hands on adds - this part's sizes
     struct PinnedPrompt {
@@ -1240,6 +1265,10 @@ public:
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
     bool prefill_finish(std::string& err);
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)
+    int prefill_keep_slots() const;                        // the main-slot keep that chunk was picked against -
+                                                           // pool_keep's number, or the pool's floor when a chunk
+                                                           // under glmfast::kPromptAmortChunk called for the deeper
+                                                           // lend (P125w, prompt_lend_keep; 0: no prompt path)
     /// Called (from any thread) when a chunk has gone through every layer: (positions done, total); false cancels
     /// the prompt (prefill then returns false with err "cancelled" and the sequence must be reset).
     std::function<bool(int64_t, int64_t)> prefill_progress;

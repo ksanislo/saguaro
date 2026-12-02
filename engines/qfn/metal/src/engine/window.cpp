@@ -1,5 +1,5 @@
 // metal/src/engine/window.cpp - the decode window on Metal: Verifier::init/run/commit's Metal side (the one backend
-// hook, src/core/verify.cpp under STRATA_GPU_METAL).  Everything above it - the decode loop, MTP control, the serve
+// hook, src/core/verify.cpp under SAGUARO_GPU_METAL).  Everything above it - the decode loop, MTP control, the serve
 // protocol, the PLE table reads, the file tier - is the shared host code.
 //
 // The window is mac-kern's chain (metal/kernels, tests/token_chain.cpp) on the model GGUF itself: shard 1 is mmapped
@@ -131,6 +131,26 @@ public:
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
     bool checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err);
+    bool checkpoint_check(const strata::core::ConversationCheckpoint& c, std::string& err) const;
+    std::array<uint64_t, 5> checkpoint_sizes() const;   // the checkpoint arrays' byte counts (checkpoint_save)
+    // the Monitor's "What fills the GPU" parts the host code cannot see on Metal: the window's weights (the dense
+    // tensors when the experts stream, else the mapped model), its K/V, the expert arena and the prompt's own buffers
+    void vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt) const {
+        weights = W_.bytes + Q8_.bytes;
+        kv = 0;
+        for (const auto* v : {&kq_, &vq_, &ksc_, &vsc_, &tail_, &dead_, &pooled_})
+            for (const mtl::Buffer& b : *v) kv += b.bytes;
+        pool = st_ ? st_->arena_used_bytes() : 0;
+        prompt = st_ ? st_->prompt_bytes() : 0;
+    }
+    // the K/V of the session's QSA state `st` (its ordinal in ss_->qsa_states): [kq, vq, ksc, vsc, pooled]
+    bool kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& p) const {
+        if (ss_ == nullptr || ss_->qsa_states == nullptr || st == nullptr) return false;
+        const std::ptrdiff_t j = st - ss_->qsa_states;
+        if (j < 0 || (size_t) j >= kq_.size()) return false;
+        p = {kq_[(size_t) j].ptr, vq_[(size_t) j].ptr, ksc_[(size_t) j].ptr, vsc_[(size_t) j].ptr, pooled_[(size_t) j].ptr};
+        return true;
+    }
     void reset();   // a new sequence (session_zero): the running state zeroed
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
@@ -494,7 +514,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     lgdn_ = cx_->compile({"gdn.metal"}, "#define NO_GGML_COMMON 1\n");
     lqsa_ = cx_->compile({"qsa.metal", "qsa2.metal"}, "#define NO_GGML_COMMON 1\n");
     lsmp_ = cx_->compile({"sample.metal"}, "#define NO_GGML_COMMON 1\n");
-    lple_ = cx_->compile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/ple.metal"}, "#define NO_GGML_COMMON 1\n");
+    lple_ = cx_->compile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/ple.metal"}, "#define NO_GGML_COMMON 1\n");
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
     max_cells_ = MAXC;
@@ -556,13 +576,16 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             ghist_[0].push_back(A(4 * 10240 * 3));
             ghist_[1].push_back(A(4 * 10240 * 3));
         } else {
-            kq_.push_back(A((size_t) MAXC * 2 * 256));
-            vq_.push_back(A((size_t) MAXC * 2 * 256));
-            ksc_.push_back(A(2 * (size_t) MAXC * 2 * 4));
-            vsc_.push_back(A(2 * (size_t) MAXC * 2 * 4));
+            // the context-sized K/V, scales and pooled index rows: lazily backed (alloc_lazy), so a conversation's
+            // memory follows its length rather than --max-context - every cell is written (qsa_prep) before the
+            // attention or the indexer reads it, and a restore writes the cells it brings back
+            kq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256));
+            vq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256));
+            ksc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4));
+            vsc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4));
             tail_.push_back(A(4 * 4 * 128));
             dead_.push_back(A(4 * 128));
-            pooled_.push_back(A(4 * (size_t) MB * 128));
+            pooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128));
         }
     }
     // ---- the HC read in Q8_0 (the owner's default on Metal, as SAGUARO_HC_Q8 on gfx12): the BF16 down / up / inject
@@ -1302,7 +1325,7 @@ bool Window::stream_arena(std::string& err) {
     }
     std::string prof;
     if (const char* e = std::getenv("SAGUARO_METAL_EXPERT_PROFILE")) prof = e;
-    else prof = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT) + "/expert-profile.bin";
+    else prof = strata_metal::resource(nullptr, "data", SAGUARO_METAL_DATA_DEFAULT) + "/expert-profile.bin";
     std::fprintf(stderr, "strata metal stream: %.2f GB allocated before the arena (the process holds %.2f GB, %.2f GB resident); "
                          "RAM %.1f GB (%.1f GB available, %.1f GB kept for macOS), GPU working set %.1f GB\n", used / gb,
                  pm0.footprint / gb, pm0.rss / gb, phys / gb, avail / gb, keep / gb, cx_->recommended_working_set() / gb);
@@ -1545,13 +1568,24 @@ void Window::reset() {
     }
 }
 
-bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
+std::array<uint64_t, 5> Window::checkpoint_sizes() const {
     const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
-    if (c.gdn.size() != gst_.size() * (gs + hs) || c.ple.size() != (size_t) 4 * 9 * 10240 ||
-        c.tails.size() != tail_.size() * ts || c.dead.size() != dead_.size() * dsz) {
+    return {gst_.size() * (gs + hs), (uint64_t) 4 * 9 * 10240, tail_.size() * ts, dead_.size() * dsz, 0};
+}
+
+bool Window::checkpoint_check(const strata::core::ConversationCheckpoint& c, std::string& err) const {
+    const std::array<uint64_t, 5> z = checkpoint_sizes();
+    if (c.gdn.size() != z[0] || c.ple.size() != z[1] || c.tails.size() != z[2] || c.dead.size() != z[3] ||
+        c.block_pos.size() != z[4]) {
         err = "metal window: the checkpoint is not this engine's (sizes differ)";
         return false;
     }
+    return true;
+}
+
+bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
+    const size_t gs = 4 * 128 * 48 * 128, hs = 4 * 10240 * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    if (!checkpoint_check(c, err)) return false;
     pend_fold_ = 0;   // the restored state replaces whatever was pending
     last_T_ = 0;
     for (size_t i = 0; i < gst_.size(); ++i) {
@@ -1630,7 +1664,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         float* dst = (float*) (mnorm_.as<uint8_t>() + kv.second);
         for (uint64_t i = 0; i < x.bytes / 4; ++i) dst[i] = src[i] + 1.0f;
     }
-    lmtp_ = cx_->compile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp.metal"}, "#define NO_GGML_COMMON 1\n");
+    lmtp_ = cx_->compile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp.metal"}, "#define NO_GGML_COMMON 1\n");
     {
         const char* e = std::getenv("SAGUARO_METAL_MTP_Q8");
         if (!(e && std::string(e) == "0")) {
@@ -1673,8 +1707,8 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     minj_[0] = A(4 * MAXT * HC); minj_[1] = A(4 * MAXT * HC); mqids_ = A(4 * MAXT * 2051); mlm_ = A(4 * (size_t) n_vocab_);
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     XEn_ = act(N); XHn_ = act(N);
-    mkq_.push_back(A((size_t) MAXC * 2 * 256)); mvq_.push_back(A((size_t) MAXC * 2 * 256));
-    mksc_.push_back(A(2 * (size_t) MAXC * 2 * 4)); mvsc_.push_back(A(2 * (size_t) MAXC * 2 * 4));
+    mkq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256)); mvq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256));
+    mksc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4)); mvsc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4));
     mtail_.push_back(A(4 * 4 * 128)); mdead_.push_back(A(4 * 128)); mpooled_.push_back(A(4 * (size_t) MB * 128));
     {
         std::string vp;
@@ -1683,7 +1717,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         const std::string beside = gguf_path.substr(0, gguf_path.find_last_of('/') + 1) + "rt/draft_vocab.bin";
         if (const char* e = std::getenv("SAGUARO_METAL_DRAFT_VOCAB")) vp = e;
         else if (FILE* t = std::fopen(beside.c_str(), "rb")) { std::fclose(t); vp = beside; }
-        else vp = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT) + "/draft_vocab.bin";
+        else vp = strata_metal::resource(nullptr, "data", SAGUARO_METAL_DATA_DEFAULT) + "/draft_vocab.bin";
         FILE* f = vp == "full" ? nullptr : std::fopen(vp.c_str(), "rb");
         if (f) {
             int32_t id;
@@ -1709,7 +1743,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         const char* e = std::getenv("SAGUARO_METAL_MTP_CHAIN");
         chain_ = !(e && std::string(e) == "0") && std::find(std::begin(ok_types), std::end(ok_types), ty) != std::end(ok_types);
         if (chain_) {
-            lchain_ = cx_->compile({"quant.metal", "units.metal", strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp_chain.metal"});
+            lchain_ = cx_->compile({"quant.metal", "units.metal", strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp_chain.metal"});
             dout_ = A(4 * MAXT); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
             for (int i = 0; i < N; ++i) posv_.as<float>()[i] = (float) i;
             dmap_ = A(4 * std::max<size_t>(1, dvocab_.size()));
@@ -2635,6 +2669,24 @@ bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     return g_the_window->checkpoint_save(c, err);
 }
+bool window_kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& p) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    return g_the_window->kv_pools(st, p);
+}
+bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    g_the_window->vram_parts(weights, kv, pool, prompt);
+    return true;
+}
+bool window_checkpoint_sizes(std::array<uint64_t, 5>& sizes) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    sizes = g_the_window->checkpoint_sizes();
+    return true;
+}
+bool window_checkpoint_check(const strata::core::ConversationCheckpoint& c, std::string& err) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    return g_the_window->checkpoint_check(c, err);
+}
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     return g_the_window->checkpoint_restore(c, err);
@@ -2647,7 +2699,7 @@ bool window_commit(void* w, int n_keep, std::string& err) {
 }
 bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
 
-// the MTP hook (src/core/mtp.cpp under STRATA_GPU_METAL): the drafter lives beside the decode window it reads
+// the MTP hook (src/core/mtp.cpp under SAGUARO_GPU_METAL): the drafter lives beside the decode window it reads
 namespace {
 Window* g_window = nullptr;
 }

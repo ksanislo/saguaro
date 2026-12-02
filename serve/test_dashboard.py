@@ -520,6 +520,11 @@ QFN_INFO = ("INFO logit_bias=1 context=1048576 kv=q8_0 kv_resident=65536 kv_byte
 QFN_KIND = "INFO engine_kind=qfn experts=13824 vram_slots=16384 vram_gb=50.8 ram_slots=0 ram_gb=63.4"
 QFN_STAT = ("STAT tok_s=21.40 ms_tok=46.73 vram_hit=0.9512 ram_fetch=0.487 disk=0.000 promo=0.031 vram_used=4096 "
             "vram_slots=5120 ram_used=9728 ram_gb=71.2 vram_gb=2.4 disk_gb=0.0 draft_acc=37 draft_off=58 active=1")
+# P125s: the same line from a --resident-budget-gib rig: the RAM tier is the complement's experts and bytes,
+# disk= counts this window's file-tier reads per token and disk_gb the experts only the SSD holds
+QFN_STAT_SSD = ("STAT tok_s=14.20 ms_tok=70.42 vram_hit=0.6112 ram_fetch=1.204 disk=1.876 promo=0.002 "
+                "vram_used=4096 vram_slots=5120 ram_used=2048 ram_gb=11.0 vram_gb=2.4 disk_gb=70.2 "
+                "draft_acc=12 draft_off=36 active=1")
 QFN_HMEM = "HMEM 3221225472 6442450944 2 1073741824 2147483648"
 QFN_KMEM = "KMEM 1 0 4294967296 1073741824 536870912"
 QFN_SESS = ('INFO sess_json={"files":2,"bytes":73400320,"max_bytes":1073741824,"max_files":16,"max_age_days":14,'
@@ -556,7 +561,12 @@ class QfnStatsToMonitor(unittest.TestCase):
         """The fixtures above are the formats generate.cpp prints (T6a's mtp= and promo= included) and the driver
         still passes its special lines through into engine.info / the session folder's state."""
         self.assertIn("mtp_max=%d mtp=%d lookup=%d vram_free_mib=%lld", QFN_CPP)
-        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=0.000 promo=%.3f "', QFN_CPP)
+        # P125s: disk= and disk_gb= are read fields now (a --resident-budget-gib rig's file tier), never the old
+        # constants - the printf prints them from its computed tiers
+        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=%.3f "', QFN_CPP)
+        self.assertIn("vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f ", QFN_CPP)
+        self.assertNotIn("disk=0.000 promo=%.3f", QFN_CPP)
+        self.assertNotIn("disk_gb=0.0 \"", QFN_CPP)
         self.assertIn('"INFO engine_kind=qfn experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f\\n"',
                       QFN_CPP)
         for src in (QFN_DRIVER, QFN_GEN):
@@ -937,7 +947,7 @@ PAGE_STUBS = """
 const noop = () => {};
 const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
   : k === "classList" ? (t[k] = {add: noop, remove: noop, toggle: noop}) : noop)});
-globalThis.navigator = {platform: "linux", userAgent: "node"};   // (lib.js' MOD: platform or user agent)
+Object.defineProperty(globalThis, "navigator", {value: {platform: "linux", userAgent: "node"}, configurable: true, writable: true});   // (lib.js' MOD: platform or user agent)
 globalThis.matchMedia = () => ({matches: false, addEventListener: noop, addListener: noop});
 globalThis.localStorage = {getItem: () => null, setItem: noop, removeItem: noop};
 const docL = {};                                                   // (the document's listeners: a test can fire them)
@@ -1075,6 +1085,20 @@ console.log(JSON.stringify({glm: sv.tierShares(n, {experts: 2000}), none: sv.tie
         self.assertEqual((got["ds4"]["total"], got["ds4"]["disk"], got["ds4"]["diskGb"]), (440, 300, 75.5))
         self.assertIsNone(got["none"]["diskGb"])                                   # (an engine that reports no bytes: the count alone)
         self.assertEqual((got["full"]["disk"], got["full"]["diskGb"]), (0, 0))
+
+    def test_a_qfn_stat_line_with_disk_draws_a_nonzero_ssd_share(self):
+        # P125s: a --resident-budget-gib rig's STAT line (the complement's ram_used/ram_gb, the file tier's disk
+        # and disk_gb) through the QFN driver and into tierShares: the bar shows an SSD share, not RAM-everything
+        drv = QfnStatsToMonitor("test_the_lines_are_the_formats_the_engine_prints")
+        n = drv.driver([QFN_KIND, QFN_STAT_SSD]).stat
+        self.assertEqual((n["disk"], n["ram_used"], n["ram_gb"], n["disk_gb"]), (1.876, 2048.0, 11.0, 70.2))
+        fields = json.dumps({k: n[k] for k in ("vram_used", "ram_used", "vram_gb", "ram_gb", "disk_gb")})
+        eng = json.dumps({"engine_kind": "qfn", "engine": "0.1.49.2", "experts": 13824})   # (QFN_KIND's experts)
+        got = self.node(f"console.log(JSON.stringify(sv.tierShares({fields}, {eng})));\n")
+        self.assertEqual((got["vu"], got["ru"], got["total"]), (4096, 2048, 13824))
+        self.assertEqual(got["disk"], 13824 - 4096 - 2048)                        # (the experts only the SSD holds)
+        self.assertGreater(got["disk"], 0)
+        self.assertEqual((got["vramGb"], got["ramGb"], got["diskGb"]), (2.4, 11.0, 70.2))
 
     def test_context_slider_reaches_each_models_own_top(self):
         # the Models page's Context size: Settings > Model's stops over each model's range (its trained context, up to
@@ -1287,6 +1311,49 @@ console.log(JSON.stringify({off, log: log.slice(), turbo: {supported: st.S.turbo
         self.assertEqual(got["log"], ["/running", "/running", "health", "metrics", "api/turbo"])
         self.assertTrue(got["turbo"]["supported"])                  # (the state is here as soon as it may be asked)
         self.assertFalse(got["turbo"]["unavailable"])
+
+    def test_the_models_page_lists_from_running_and_never_asks_v1_models(self):
+        # W1 (mangonel 11-30): reloading the Models page woke an unloaded model.  The page's SupervisedModels
+        # fetched <root>v1/models - a /v1/* path, which llama-swap routes to a model and starts it for, so the
+        # open-or-reload loaded it and it served only the listing ("came up ready, served no request"); the page's
+        # gate never caught it, because the ask is at the origin root, not under /upstream/.  The list now comes
+        # from llama-swap's own GET <root>running (which loads nothing); opening a model is a click that starts it.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const log = [];
+globalThis.fetch = async (u) => { log.push(String(u));
+  return {ok: true, status: 200, json: async () => ({running:
+    [{model: "glm-5.3-flash", state: "ready"}, {model: "deepseek-v4.1-flash", state: "starting"}]})}; };
+const r = await sv.loadSwapModels();
+console.log(JSON.stringify({log, id: r.id, root: r.root, models: r.models}));""")
+        self.assertEqual(got["log"], ["/running"])                  # (llama-swap's own, loads nothing - no /v1/* ask)
+        self.assertEqual((got["id"], got["root"]), ("glm-5.3-flash", "/"))
+        self.assertEqual([(m["model"], m["state"]) for m in got["models"]],
+                         [("deepseek-v4.1-flash", "starting"), ("glm-5.3-flash", "ready")])
+        # and the page itself never sends a model-routed /v1/* request on the Models view: the only v1/* left in the
+        # page are a chat send and a stream (user actions), and the Models page reads llama-swap's /running instead.
+        for name in ("models.js", "server.js"):
+            src = (ROOT / "serve" / "web" / name).read_text(encoding="utf-8")
+            self.assertNotIn("fetch(`${root}v1/models`", src, name)  # (the W1 warm-up that woke the model is gone)
+            self.assertNotIn("v1/models`", src, name)                # (nothing in the page fetches the model list)
+
+    def test_the_models_page_shows_not_loaded_when_running_refuses(self):
+        # W1: the old ask was a /v1/models that a refusing supervisor answered with an error line ("The model list did
+        # not load (...)"), after loading the model to answer it.  Read from /running, a 404 there means "no gate
+        # here": loadSwapModels returns null (the page then says the model is not loaded and starts when you send a
+        # message) and it sent no model-routed request on the way.
+        got = self.node("""
+location.pathname = "/upstream/glm-5.3-flash/";
+st.S.health.model = "glm-5.3-flash"; st.S.health.supervisor = "llama-swap";
+const log = [];
+globalThis.fetch = async (u) => { log.push(String(u)); return {ok: false, status: 404, json: async () => ({})}; };
+const r = await sv.loadSwapModels();
+console.log(JSON.stringify({log, r}));""")
+        self.assertEqual(got["log"], ["/running"])                  # (the loads-nothing probe; never a /v1/* ask)
+        self.assertIsNone(got["r"])                                 # (no gate / refused: the page's unloaded branch)
+        page = (ROOT / "serve" / "web" / "models.js").read_text(encoding="utf-8")
+        self.assertIn("Model not loaded - it starts when you send a message", page)   # (the sentence, not an error)
 
     def test_a_resumed_answer_waits_out_the_closed_gate(self):
         # P125n: an answer cut off by a reload - or one whose stream died when llama-swap unloaded the model - took
@@ -1570,7 +1637,8 @@ const strs = (v, out = []) => {
 };"""
 
     def test_opening_settings_while_unloaded_asks_only_running(self):
-        # (the P2 review's L3: Settings' six asks - settings, mcp, api/context, api/port, api/thinking-budget,
+        # (the P2 review's L3: Settings' seven asks - settings, mcp, api/context, api/port, api/network,
+        # api/thinking-budget,
         # api/update - are upstream requests behind llama-swap too, and the dialog's open effect fired them all:
         # a click that wanted the dialog, not the model. Every loader now refuses while the gate is closed, the
         # server-backed rows say "unloaded - the next message loads it" (the browser's own settings show all
@@ -1591,6 +1659,7 @@ globalThis.fetch = async (u) => { log.push(u);
     : u === "mcp" ? {servers: [{status: "ready", name: "x", transport: "stdio", tools: [{tool: "t"}]}], tools: 1}
     : u === "api/context" ? {context: 32768, min: 4096, max: 262144}
     : u === "api/port" ? {port: 8080, restarts: false, saved: true}
+    : u === "api/network" ? {allow: ["192.168.40.0/22"], idle_s: 5, saved: true}
     : u === "api/thinking-budget" ? {budget: 0, supported: true, saved: true}
     : u === "api/update" ? {enabled: false, current: "9.9.9"}
     : u === "health" ? {model: "glm-5.3-flash", supervisor: "llama-swap"} : {model: "glm-5.3-flash", live: {state: "idle"}}}; };
@@ -1604,12 +1673,12 @@ await sv.poll();                                                // (back on the 
 await new Promise((ok) => setTimeout(ok, 100)); sv.stopPoll();
 console.log(JSON.stringify({unloaded,
   asked: log.filter((u) => !u.endsWith("/running") && u !== "health" && u !== "metrics"),
-  loaded: st.S.ctxInfo !== null && st.S.portInfo !== null && st.S.thinkBudget !== null && st.S.update !== null
-          && (st.S.mcp.servers || []).length === 1}));""")
+  loaded: st.S.ctxInfo !== null && st.S.portInfo !== null && st.S.netInfo !== null && st.S.thinkBudget !== null
+          && st.S.update !== null && (st.S.mcp.servers || []).length === 1}));""")
         self.assertEqual(got["unloaded"]["log"], ["/running"])   # (the open dialog asked nothing of the model)
         self.assertTrue(got["unloaded"]["note"])                 # (Tools says what stands in for the servers)
-        self.assertEqual(sorted(got["asked"]), sorted(["settings", "mcp", "api/context", "api/port",
-                                                       "api/thinking-budget", "api/update"]))   # (ready: all six once)
+        self.assertEqual(sorted(got["asked"]), sorted(["settings", "mcp", "api/context", "api/port", "api/network",
+                                                       "api/thinking-budget", "api/update"]))   # (ready: all seven once)
         self.assertTrue(got["loaded"])
 
     def test_the_meter_re_estimates_when_the_chat_changes_while_unloaded(self):
@@ -1795,6 +1864,520 @@ console.log(JSON.stringify({about: strs(aboutTree), head: strs(headTree), report
         self.assertIn("on this machine", " ".join(got["head"]))
         self.assertNotIn("9.9.9", got["report"])                       # (Copy report: the engine's INFO pairs are out)
         self.assertIn("Engine: arena_mib=70000 engine_kind=qfn experts=13824", got["report"])  # (... its facts stay)
+
+    def test_network_shows_the_allow_list_and_the_idle_grace(self):
+        # (S1: Settings > Network - the server's live allow list and the low-priority idle grace in the page's own
+        # words, a run without a config said instead of offered, and a supervised server pointing at its supervisor.
+        # The entry check is parse_allow's, told here: a bad entry names itself, good ones pass.)
+        got = self.node(self.WALK + """
+const se = await import(web + "/settings.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const shoot = async (f) => { let t; const c = () => { t = f(); return null; };
+                             render(html`<${c}/>`, el); await new Promise((ok) => setTimeout(ok, 50)); return strs(t); };
+st.S.netInfo = {allow: ["192.168.40.0/22", "10.0.0.5/32"], idle_s: 7.5, saved: true};
+const shown = await shoot(se.Network);
+st.S.netInfo = {allow: [], idle_s: 5, saved: false};
+const unsaved = await shoot(se.Network);
+st.S.netInfo = {allow: [], idle_s: 5, saved: true}; st.S.health.supervisor = "llama-swap";
+const under = await shoot(se.Network);
+const checks = {bad: sv.allowError("192.168.400.0/22"), mixed: sv.allowError("192.168.40.0/22, 10.0.0.5 ::1"),
+                scoped: sv.allowError("fe80::1%eth0"), pfxBig: sv.allowError("fe80::1/200"),
+                grace0: sv.idleError("0"), graceBig: sv.idleError("3601"),
+                list: sv.allowList("192.168.40.0/22, 10.0.0.5\\nfe80::1")};
+console.log(JSON.stringify({shown, unsaved, under, checks}));""")
+        shown = " ".join(got["shown"])
+        self.assertIn("Answer only these networks", shown)
+        self.assertIn("192.168.40.0/22, 10.0.0.5/32", shown)     # (the applied list, as the server holds it)
+        self.assertIn("Low-priority idle grace", shown)
+        self.assertIn("7.5", shown)                              # (the grace it reads now, not the default)
+        self.assertIn("no restart", shown)                       # (said: the change is followed at once)
+        unsaved = " ".join(got["unsaved"])
+        self.assertIn("Every client the listening address reaches", unsaved)
+        self.assertIn("without a config", unsaved)               # (nothing offered that could not be saved)
+        self.assertNotIn("Save", unsaved)
+        under = " ".join(got["under"])
+        self.assertIn("This server runs under", under)           # (llama-swap owns it: the row points there)
+        self.assertIn("llama-swap", under)
+        self.assertIn("192.168.400.0/22 is not a network", got["checks"]["bad"])   # (parse_allow's check, in words)
+        self.assertEqual(got["checks"]["mixed"], "")
+        self.assertEqual(got["checks"]["scoped"], "")            # (a scoped IPv6, as parse_allow takes it in)
+        self.assertIn("not a network", got["checks"]["pfxBig"])  # (the shape passes, parse_allow refuses the 200)
+        self.assertEqual(got["checks"]["grace0"], "")
+        self.assertIn("3600", got["checks"]["graceBig"])
+        self.assertEqual(got["checks"]["list"], ["192.168.40.0/22", "10.0.0.5", "fe80::1"])
+
+    def test_the_conversation_and_request_tables_are_fixed(self):
+        # PLAN-m3-monitor-tables (PROPOSAL change 4, ADDENDUM 1/3/5): Conversations and Requests as fixed
+        # tables over the real mangonel payload - a colgroup, the priority badge, the flags column, the
+        # "On disk" conversation state, five rows with the idle rest behind "Show N more idle"; a status dot
+        # with no pill for a finished answer, Reused as a percentage, Took m:ss; and totalsStrip's footer
+        # strip with the loop guard's story in its tooltip.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+const fold = mo.convFold(m.live.conversations);
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+        // synthetic: two running turns (one Turbo, one stepped aside; one at its conversation's set-here
+        // level), an On disk row with a level set here, three idle rows to fold,
+        // a Done request with flags and priority, an Error without - and totals whose loop guard did things
+const sm = {live: {conversations: [
+  {id: 3, api: "web", words: "run the tests", turns: 2, context_used: 5000, priority: "normal",
+   turn: {state: "writing", tok_s: 30.0, generated: 10, max_tokens: 200, elapsed_s: 4, turbo: {drop: 1}}},
+  {id: 4, api: "openai", words: "paused chat", turns: 1, context_used: 3000,
+   turn: {state: "writing", paused_for_priority: true, generated: 5, elapsed_s: 9}},
+  {id: 5, api: "web", turns: 3, state: "on_disk", context_used: 2200, priority: "high", priority_set: true},
+  {id: 6, api: "web", turns: 1, state: "idle", idle_s: 125, out_last: 40, context_used: 900},
+  {id: 7, api: "web", turns: 1, state: "idle", idle_s: 7000, out_last: 20, context_used: 800},
+  {id: 8, api: "web", turns: 1, state: "idle", idle_s: 30, out_last: 5, context_used: 100}], chats: []},
+ requests: [
+  {time: 1795913942.99, finish: "stop", api: "openai", prompt_tokens: 1000, reused: 950, prefill_tok_s: 180,
+   output_tokens: 42, decode_tok_s: 29.2, hit_rate: 0.95, duration_s: 12.4, priority: "high",
+   loop_guard: "a tool call repeated", spec_off: true, turbo: {drop: 1, skip: "ssd"}},
+  {time: 1795913900.0, finish: "error", api: "web", prompt_tokens: 900, reused: null, output_tokens: 0,
+   decode_tok_s: null, hit_rate: null, duration_s: 375.2, priority: "low"}],
+ requests_kept: 2,
+ totals: {since: 1795905112.18, requests: 3, prompt_tokens: 1900, reused: 950, output_tokens: 42,
+          prompt_ms: 8000, decode_ms: 20000, read_s: 4, decode_s: 10},
+ loop_guard: {detected: 2, penalised: 1, stopped: 1, tool_repeats: 3, on: true},
+ engine: {}, hardware: {gpus: []}, hardware_static: {},
+ context: {capacity: {tokens: 8388608, slots: 8, kind: "positional", max_context: 1048576}}};
+let page = "", mg = "";
+const cap = () => { st.S.conn = "ok"; st.S.metrics = sm; page = renderAll(mo.MonitorPage());
+                    st.S.metrics = m; mg = renderAll(mo.MonitorPage()); return null; };   // (hooks run inside)
+render(html`<${cap}/>`, el);
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+console.log(JSON.stringify({
+  foldShown: fold.shown.map((c) => c.id), foldMore: fold.more.map((c) => c.id),
+  disk: mo.convState({state: "on_disk"}), paused: mo.convState({turn: {paused_for_priority: true, state: "writing"}}),
+  reading: mo.convState({turn: {state: "reading"}}), idle: mo.convState({state: "idle"}),
+  tags: [mo.priorityTag("high"), mo.priorityTag("normal"), mo.priorityTag("low"), mo.priorityTag(undefined)],
+  flags: mo.flagList({turbo: {drop: 2}, images: 2, tools: 3, loop_guard: ["x"], spec_off: true, thinking: "low"})
+          .map((f) => [f.icon, f.n || null, f.tip]),
+  strip: mo.totalsStrip(sm.totals, sm.loop_guard).map((i) => [i.parts.map((p) => p[0]).join(""), i.title || null]),
+  stripOff: mo.totalsStrip({since: 1, requests: 1, prompt_tokens: 10, reused: 5, output_tokens: 1,
+                            prompt_ms: 10, decode_ms: 10}, {on: false}).map((i) => i.parts.map((p) => p[0]).join("")),
+  stripNone: mo.totalsStrip(null, {}),
+   synth: has(page, 'aria-label="Conversations"', 'class="t t-conv num"', ">On disk<", ">Paused<", "Show 1 more idle",
+              'class="t t-req num"', 'class="dot d-ok"></span>Done', 'class="badge badge--danger">Error', ">95.0<",
+              ">0:12<", ">6:15<", 'class="prio prio--high"', 'class="prio prio--low"', ">Loop guard <",
+              "Read <b>950</b> at <b>238</b> tok/s", "Written <b>42</b>", ">Writing<", "i-layers", "i-bolt", "i-warning",
+              'class="pctl"', 'class="prio prio--normal"', 'class="prio__set"', 'class="prio prio--high is-on"'),
+  mg: has(mg, "Show 5 more idle", ">334k<", ">0:11<", ">Thinking<", ">2m<", 'class="dot d-ok"></span>Done',
+          ">99.2<", ">0:57<", 'class="prio prio--normal"', "Read <b>798k</b> at <b>241</b> tok/s",
+          "Reused <b>115M</b>", "Written <b>441k</b> at <b>51.0</b> tok/s", "Loop guard <b>1</b> repeated tool call")}));""")
+        # the fold over the real payload: five rows, active first, the five idle ones behind the button
+        self.assertEqual(got["foldShown"], [11, 10, 5, 4, 9])
+        self.assertEqual(got["foldMore"], [8, 3, 7, 6, 1])
+        self.assertEqual(got["disk"][:2], ["warn", "On disk"])             # (ADDENDUM 5: visible, not gone)
+        self.assertTrue(got["disk"][2].startswith("written out to disk"))
+        self.assertEqual(got["paused"][:2], ["warn", "Paused"])            # (ADDENDUM 2)
+        self.assertEqual(got["reading"], ["info", "Reading"])
+        self.assertEqual(got["idle"], ["muted", "Idle", None])
+        self.assertEqual([t[1] for t in got["tags"][:3]], ["H", "N", "L"])  # (ADDENDUM 1: the letters)
+        self.assertIsNone(got["tags"][3])                                  # (… and nothing else is a priority)
+        self.assertEqual([f[0] for f in got["flags"]], ["bolt", "image", "tool"])   # (ADDENDUM 3: three at most)
+        self.assertEqual(got["flags"][2][1], "3")                          # (tool calls show their count)
+        self.assertEqual([s[0] for s in got["strip"]][1:4],
+                         ["Read 950 at 238 tok/s", "Reused 950", "Written 42 at 4.2 tok/s"])
+        self.assertEqual(got["strip"][4][0], "Loop guard 2 loops seen")    # (the strip, not the one long sentence)
+        self.assertIn("3 repeated tool calls noted", got["strip"][4][1])   # (... the full story in its tooltip)
+        self.assertEqual(got["stripOff"][-1], "Loop guard off")
+        self.assertEqual(got["stripNone"], [])                             # (a server with no history: no strip)
+        self.assertEqual(got["synth"], [True] * len(got["synth"]), [x for x in got["synth"] if not x])
+        self.assertEqual(got["mg"], [True] * len(got["mg"]), [x for x in got["mg"] if not x])
+
+    def test_the_conversation_priority_control_is_three_way_and_set_here(self):
+        # task f1 (ADDENDUM 4): the Conversations P column is a control - the fixed badge, and beside it the
+        # H / N / L choices (in the DOM whatever their CSS state: hover/focus/tap shows them), the row's level
+        # aria-pressed, a "set here" dot only on an override, "–" where the row carries no level at all.  The
+        # POST itself is the server's endpoint (serve.test_priority drives it over real HTTP); this pins the
+        # page half: the control's shape, its pure model, and one control open at a time.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const cell = (c) => renderAll(mo.PrioCell({c}));
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const setRow = {id: 12, api: "web", turns: 3, priority: "low", priority_set: true,
+                turn: {state: "writing", tok_s: 21.0, generated: 40, elapsed_s: 12}};
+const liveRow = {id: 13, api: "web", turns: 1, priority: "normal", turn: {state: "writing", generated: 2}};
+const idleRow = {id: 14, api: "web", turns: 1, state: "idle", idle_s: 300};
+console.log(JSON.stringify({
+  set: has(cell(setRow), 'class="pctl"', 'class="pctl__b"', 'aria-haspopup="true"', 'aria-expanded="false"',
+             'class="prio prio--low"', 'class="prio__set"', 'aria-label="set the priority of this conversation"',
+             ">H</button>", ">N</button>", ">L</button>", 'class="prio prio--low is-on"', 'aria-pressed="true"',
+             "high priority: it steps longer answers aside and runs first"),
+  noDot: has(cell(liveRow), 'class="prio prio--normal"', '>N</button>', 'class="prio prio--normal is-on"'),
+  bare: has(cell(idleRow), 'class="muted">–</span>', 'aria-pressed="false"'),
+  bareNoDot: !cell(idleRow).includes("prio__set"),
+  liveNoDot: !cell(liveRow).includes("prio__set"),
+  pure: [mo.convPrio(setRow), mo.convPrio(liveRow), mo.convPrio(idleRow), mo.convPrio(null)],
+  one: (() => { const a = cell(setRow), b = cell(liveRow);   // (click-free render: nothing is "is-open" -
+    return !a.includes("is-open") && !b.includes("is-open"); })()}));""")
+        self.assertEqual(got["set"], [True] * len(got["set"]), [x for x in got["set"] if not x])
+        self.assertEqual(got["noDot"], [True] * len(got["noDot"]), [x for x in got["noDot"] if not x])
+        self.assertEqual(got["bare"], [True] * len(got["bare"]), [x for x in got["bare"] if not x])
+        self.assertTrue(got["bareNoDot"])               # (no override: no dot, whatever the row's state)
+        self.assertTrue(got["liveNoDot"])               #  (a live turn's own level is not "set here")
+        self.assertEqual(got["pure"], [{"p": "low", "set": True}, {"p": "normal", "set": False},
+                                       {"p": None, "set": False}, {"p": None, "set": False}])
+        self.assertTrue(got["one"])
+
+    def test_the_gpu_table_and_the_system_strip_are_fixed(self):
+        # PLAN-m4-monitor-gpus (PROPOSAL changes 5 and 8, ADDENDUM 8): the GPU table over the real mangonel
+        # payload - a header row of labels, fixed rows of numbers with mini meters, the "All" row, the card
+        # model said once in the sub, the split age in the row's tooltip - over a page whose cards report less:
+        # Apple's unified memory without PCIe, power or temperature, a Pascal card without PCIe. The readings
+        # they do not have are a "–" in the same slot and the rows keep their geometry. The System strip: six
+        # tiles, no VRAM and no GPU-temperature tile; the header's static model line; the pool-lending note on
+        # the hatched segment; the restart advice as a Banner.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+// ADDENDUM 8: three different cards - Apple's unified memory reports no power, temperature or PCIe; the AMD
+// one everything (sysfs); the Pascal one no PCIe - and no gpu_* aggregate either, only the per-card rows
+const gc = (i, name, mem) => ({index: i, dev: i, name, total: mem, free: Math.round(mem * 0.4),
+  parts: {weights: Math.round(mem * 0.3), kv: Math.round(mem * 0.1), rest: Math.round(mem * 0.05)}, slots: 0, split_age: 4});
+const odd = {live: {chats: [], conversations: []}, requests: [],
+  engine: {engine_kind: "qfn", model_name_pretty: "Qwen3.8 Flash Next", model_quant: "Q4_K_M",
+           saguaro_version: "1.2.5", experts: 27, vram_slots: 27},
+  hardware_static: {gpu_name: "Apple M4 + AMD Radeon RX 9070 XT + NVIDIA Tesla P4", gpu_count: 3,
+                    cpu_name: "Apple M4", cores: 10, threads: 10, psutil: true},
+  hardware: {cpu: 12.4, ram_used: 16106127360, ram_total: 34359738368, disk_read_mb: 3.2, gpus: [
+    {index: 0, util: 33, mem_used: 10737418240, mem_total: 25769803776,
+     temp: null, power: null, power_limit: null, pcie_rx_mb: null},
+    {index: 1, util: 77, mem_used: 5368709120, mem_total: 17179869184, temp: 66, power: 141.4, power_limit: 315,
+     pcie_rx_mb: 120.5, pcie_gen: 4, pcie_gen_max: 4, pcie_width: 16},
+    {index: 2, util: 5, mem_used: 1073741824, mem_total: 8589934592, temp: 83, power: 38.1, power_limit: 75,
+     pcie_rx_mb: null}]},
+  gpu_map: [gc(0, "Apple M4", 25769803776), gc(1, "AMD Radeon RX 9070 XT", 17179869184),
+            gc(2, "NVIDIA Tesla P4", 8589934592)]};
+// the same three cards with a prompt being read: GPU 1's pool lends its tail (the hatched segment)
+const lend = JSON.parse(JSON.stringify(odd));
+lend.live = {state: "reading", chats: [], conversations: []};
+lend.gpu_map[1].parts.pool = 10737418240; lend.gpu_map[1].slots = 2000; lend.gpu_map[1].borrow = 1073741824;
+// one card with 2 GB held by other programs: the restart advice is a Banner now, not a note under the rows
+const held = {live: {}, requests: [], engine: {}, hardware: {gpus: []}, hardware_static: {},
+  gpu_map: [{index: 0, dev: 0, name: "Tesla T4", total: 25769803776, free: 536870912,
+             parts: {pool: 17179869184, other: 2147483648}, slots: 1000}]};
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+let pg = "", od = "", ld = "", hd = "";
+const cap = () => { st.S.conn = "ok";
+  st.S.metrics = m; pg = renderAll(mo.MonitorPage());
+  st.S.metrics = odd; od = renderAll(mo.MonitorPage());
+  st.S.metrics = lend; ld = renderAll(mo.MonitorPage());
+  st.S.metrics = held; hd = renderAll(mo.MonitorPage()); return null; };   // (hooks run inside)
+render(html`<${cap}/>`, el);
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const n = (s, sub) => s.split(sub).length - 1;
+console.log(JSON.stringify({
+  models: [mo.gpuModelsLine(m), mo.gpuModelsLine(odd), mo.gpuModelsLine({}),
+           mo.monitorModelLine(m), mo.monitorModelLine(null)],
+  advice: [mo.gpuAdvice(m.engine, m.gpu_map), mo.gpuAdvice({}, held.gpu_map), mo.gpuAdvice({}, null),
+           mo.gpuAdvice({experts: 10, expert_slots: 40}, held.gpu_map)],
+  mg: has(pg, "<b>Qwen3.8 Flash Next</b> · UD-Q4_K_XL · 4 × Tesla T4 · Saguaro 1.2.4-pre",
+          'aria-label="GPUs"', 'class="card__sub">4 × Tesla T4 · PCIe Gen3 x16',
+          'class="ghead"', ">Used GB<", ">PCIe in<", '>GPU 0</b><span class="dim">L 0–10<',
+          '>15.7</b><span class="dim"> / 16', "split as of 11 s ago", "71 W of a 70 W limit",
+          '>58<span class="u">°C', '<span>2</span><span class="u">MB/s',
+          ">All</b>", '>62.9</b><span class="dim"> / 64', '<span>45</span><span class="u">%',
+          '<span>233</span><span class="u"> / 280 W', "hottest card",
+          '<span>293</span><span class="u">MB/s'),
+  mgCount: [n(pg, 'class="mini"'), n(pg, ">Tesla T4<"), n(pg, "The model, its experts"), n(pg, "Hardware</h2>")],
+  sys: has(pg, ">System<", ">GPU load<", ">GPU power<", ">PCIe to GPUs<", ">CPU<", ">RAM<", ">Disk read<",
+           "mean of 4 cards", "all 4 cards", "PCIe Gen3 x16 on every card",
+           "Xeon E5-2660 v2 · 20 cores · 40 threads", "71.7 GB pinned for experts", "write 0.5 MB/s"),
+  sysNone: [pg.includes('<span class="lbl">VRAM</span>'), pg.includes(">GPU temp<"), pg.includes("GPU active")],
+  odd: has(od, "Apple M4 + RX 9070 XT + Tesla P4", ">Apple M4</span>", ">Tesla P4</span>",
+           'class="is-warm"', " / 390 W", "mean of 3 cards"),
+  oddCount: [n(od, '<span class="muted">–</span>'), n(od, 'class="mini"'),
+             n(od, 'class="grow" aria-expanded'), n(od, 'class="grow grow--tot"'), n(od, "PCIe Gen")],
+  lend: has(ld, "Reading a prompt: the pool lends it up to 1.0 GB (hatched)",
+            'class="gbar__lent" style="width:10%'),
+  held: has(hd, "callout callout--info", "Other programs hold 2.0 GB on this GPU", "about 125 more experts")}));""")
+        # the card model, once, for the sub and the header line (and nothing when nothing is known)
+        self.assertEqual(got["models"][0], "4 × Tesla T4")
+        self.assertEqual(got["models"][1], "Apple M4 + RX 9070 XT + Tesla P4")
+        self.assertEqual(got["models"][2], "")
+        self.assertEqual(got["models"][3], {"name": "Qwen3.8 Flash Next",
+                                            "parts": ["UD-Q4_K_XL", "4 × Tesla T4", "Saguaro 1.2.4-pre"]})
+        self.assertEqual(got["models"][4], {"name": "", "parts": []})   # (no metrics yet: an empty, reserved line)
+        # the advice: only for what is really held back, and it is a Banner now
+        self.assertEqual(got["advice"][0], "")
+        self.assertEqual(got["advice"][1], "Other programs hold 2.0 GB on this GPU: with them closed, "
+                                           "a restart gives the expert pool about 125 more experts.")
+        self.assertEqual(got["advice"][2], "")                          # (no engine split: no advice)
+        self.assertEqual(got["advice"][3], "")                          # (a complete pool: nothing to gain)
+        self.assertEqual(got["mg"], [True] * len(got["mg"]), [x for x in got["mg"] if not x])
+        self.assertEqual(got["mgCount"], [8, 0, 0, 0])   # 4 rows x 2 mini meters; no per-row card name,
+                                                         # no old subtitle, no "Hardware" heading left
+        self.assertEqual(got["sys"], [True] * len(got["sys"]), [x for x in got["sys"] if not x])
+        self.assertEqual(got["sysNone"], [False, False, False])         # (VRAM and temperature live in the GPU table)
+        self.assertEqual(got["odd"], [True] * len(got["odd"]), [x for x in got["odd"] if not x])
+        self.assertEqual(got["oddCount"], [3, 6, 3, 1, 1])              # (the 3 readings Apple and Pascal do not
+                                                                        # report are "–" IN their slots: 3 rows
+                                                                        # x 2 meters, 3 openable rows, one totals
+                                                                        # row, the link named once - the geometry)
+        self.assertEqual(got["lend"], [True, True])                     # (the note on the hatched segment)
+        self.assertEqual(got["held"], [True, True, True])               # (the advice, in the Banners slot)
+
+    def test_memory_pressure_gets_a_banner(self):
+        # ADDENDUM 7: the memory-pressure line. The real mangonel page has 93 GB free (over the 16 GB park
+        # floor) and parked chats at a third of their budget: no line. A synthetic page under the park floor
+        # and over the parked budget brings both lines, in the existing Banner style. Round-2 finding 3: the
+        # engine prints its park floor with the 16 GiB default whatever --conversation-cache-mib is, so the
+        # same page with the budget at 0 (parking off: budget_bytes is its budget_live()) must say nothing -
+        # close-your-programs advice for a mechanism that cannot park is worse than silence.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+const GB = 1073741824;
+const pm = {engine: {park_free_mib: 16384},
+            hardware: {gpus: [], ram_total: 64 * GB, ram_used: 56 * GB},
+            context: {parked: {bytes: 20 * GB, budget_bytes: 16 * GB, conversations: 4}},
+            live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+            totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                     prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+            loop_guard: {on: false}, hardware_static: {}};
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+let page = "";
+const cap = () => { st.S.conn = "ok"; st.S.metrics = pm; page = renderAll(mo.MonitorPage()); return null; };
+render(html`<${cap}/>`, el);
+const cm = JSON.parse(JSON.stringify(pm));   // (the same page with --conversation-cache-mib 0: the floor is
+cm.context.parked.budget_bytes = 0;          //  still printed by the engine, the live budget reads 0)
+let page2 = "";
+const cap2 = () => { st.S.conn = "ok"; st.S.metrics = cm; page2 = renderAll(mo.MonitorPage()); return null; };
+render(html`<${cap2}/>`, el);
+console.log(JSON.stringify({
+  none: mo.memoryPressure(m),
+  low: mo.memoryPressure(pm),
+  off: mo.memoryPressure(cm),
+  banners: [page.includes("RAM is nearly full: 8.0 GB free"),
+            page.includes("over their budget: 20.0 of 16.0 GB")],
+  offBanners: [page2.includes("RAM is nearly full"), page2.includes("over their budget")],
+}));""")
+        self.assertEqual(got["none"], [])                               # (the real page: pressure-free, no line)
+        self.assertEqual([tone for tone, _ in got["low"]], ["warn", "warn"])
+        self.assertIn("Close other programs", got["low"][0][1])         # (the low-RAM line says what to do)
+        self.assertIn("drops first", got["low"][1][1])                   # (and the parks one what the engine does)
+        self.assertEqual(got["banners"], [True, True])                  # (both land on Banners, not on a card)
+        self.assertEqual(got["off"], [])                                # (parking off: the floor still prints, and
+                                                                        #  the page keeps quiet about it)
+        self.assertEqual(got["offBanners"], [False, False])             # (nothing on Banners either)
+
+    def test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit(self):
+        # round-2 finding 4: the e-ram tooltip had spelled the same binary figure GB and GiB in one sentence;
+        # it now says GiB throughout, as the engine's give-back line and ADDENDUM 6 spell it (and it names the
+        # sum whenever it is above zero - round-1 finding 4 - even where the cell shows a plain GB).
+        # Round-3 finding 1 rides along: the cell shows "current / full" only on QFN, whose INFO and STAT
+        # ram_gb are the same tier before and after a give-back. Inkling 2's INFO figure (server.py) is the
+        # whole pinned expert set and its STAT's that minus the VRAM expert cache - a structural gap no
+        # give-back explains, so the offload page's cell must stay one figure with no "Full size" sentence.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const now = Date.now() / 1000;
+const qfn = {engine_kind: "qfn", ram_gb: 96.0};
+const qs = (ram) => ({time: now, vram_used: 16677, ram_used: 7899, ram_gb: ram});   // (the mangonel STAT's shape)
+const pages = {shrunk: [qfn, qs(71.2), 4.25], extended: [qfn, qs(96.0), 4.25], none: [qfn, qs(71.7), 0],
+  ik2: [{engine_kind: "ik2", experts: 640, expert_slots: 480, cache_gb: 10.0, ram_gb: 14.7},     // (its INFO)
+        {time: now, vram_used: 480, ram_used: 160, vram_gb: 10.0, ram_gb: 4.7}, 0]};              // (and its STAT)
+const pgs = {};
+for (const [k, [eng, stNow, gave]] of Object.entries(pages)) {
+  st.S.conn = "ok";
+  st.S.metrics = {engine: eng, tiers: {now: stNow, history: {}, ram_gaveback_gb: gave},
+                  live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+                  totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                           prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+                  loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
+  const cap = () => { pgs[k] = renderAll(mo.MonitorPage()); return null; };   // (Tiers is not exported: the card via the page)
+  render(html`<${cap}/>`, el);
+}
+const cell = (s) => { const m = s.match(/<div class="lcell" title="([^"]*)"><span class="lbl"><i class="sw e-ram"><\/i>[^<]*<\/span><b class="num">([^<]*)<\/b><span class="dim">([^<]*)<\/span>/);
+  return m ? [m[1], m[2], m[3]] : null; };   // (tooltip, expert count, GB text of the RAM legend cell)
+console.log(JSON.stringify({shrunk: cell(pgs.shrunk), extended: cell(pgs.extended), none: cell(pgs.none),
+                            ik2: cell(pgs.ik2), ik2Pair: pgs.ik2.includes("4.7 / 14.7")}));""")
+        self.assertIn("Full size 96.0 GiB at the start; 4.25 GiB given back to keep RAM free", got["shrunk"][0])
+        self.assertIn("4.25 GiB given back", got["extended"][0])           # (the sum is named even without "current / full")
+        self.assertNotIn("Full size", got["extended"][0])                  # (but the contrast only while the cell shows it)
+        self.assertNotIn("given back", got["none"][0])                     # (and only when there is one to name)
+        for v in (got["shrunk"], got["extended"], got["none"]):
+            self.assertNotIn("GB", v[0])                                   # (the sentence's own unit, not both spellings)
+        self.assertEqual(got["shrunk"][2], "71.2 / 96.0 GB")               # (QFN: the shrunk tier against its full size)
+        self.assertEqual(got["ik2"][1:], ["160", "4.7 GB"])                # (Inkling 2: one figure - INFO 14.7 and
+        self.assertNotIn("Full size", got["ik2"][0])                       #  STAT 4.7 are different quantities, and
+        self.assertFalse(got["ik2Pair"])                                   #  no give-back sentence may claim the gap)
+
+    def test_tier_advice_never_prints_without_the_experts_card(self):
+        # review finding 6: an Inkling 2 STAT carrying only the drafts' figures renders no Experts card at all
+        # (no vram_used, no ram_used), yet Banners printed its tier advice anyway. Banners now gates tierAdvice
+        # on the card's own rule (hasExpertTiers): no card means no advice, and one expert-tier figure on the
+        # STAT brings both back. Round-2 finding 1 rides along: the Hy4-Flash page before its first STAT carries
+        # tiers: null on purpose (:498 lets it through to show its placement from the start), and the card's
+        # tiers-check read t.now unguarded - that page must render its card, not throw.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const stat = {time: Date.now() / 1000, tok_s: 20.0, ram_fetch: 5.0, vram_hit: 0.4};   // (the drafts' figures alone)
+const pages = {};
+for (const [k, now] of [["drafts", stat], ["tiers", {...stat, vram_used: 1000, ram_used: 2000}]]) {
+  st.S.metrics = {engine: {engine_kind: "ik2"}, tiers: {now, history: {}},
+                  live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+                  totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                           prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+                  loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
+  st.S.conn = "ok";
+  const cap = () => { pages[k] = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+}
+st.S.metrics = {engine: {engine_kind: "hy4", experts: 128, vram_slots: 96}, tiers: null,
+                live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+                totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+                         prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+                loop_guard: {on: false}, hardware: {gpus: []}, hardware_static: {}};
+const capHy4 = () => { pages.hy4 = renderAll(mo.MonitorPage()); return null; };   // (throws before the guard fix)
+render(html`<${capHy4}/>`, el);
+console.log(JSON.stringify({
+  advice: mo.tierAdvice(stat, {engine_kind: "ik2"}),
+  drafts: [pages.drafts.includes("Most misses come from RAM over PCIe"), pages.drafts.includes('aria-label="Experts"')],
+  tiers: [pages.tiers.includes("Most misses come from RAM over PCIe"), pages.tiers.includes('aria-label="Experts"')],
+  hy4: [pages.hy4.includes('aria-label="Experts"'), pages.hy4.includes("Most experts run on the CPU")],
+}));""")
+        self.assertIn("Most misses come from RAM", got["advice"])       # (the readings do advise something)
+        self.assertEqual(got["drafts"], [False, False])                 # (no expert tiers: no card, no advice)
+        self.assertEqual(got["tiers"], [True, True])                    # (tiers reported: the card and its advice return)
+        self.assertEqual(got["hy4"], [True, False])                     # (Hy4 before its first STAT: its card from
+                                                                        #  the INFO placement, and no advice without
+                                                                        #  a STAT to advise from - pre-fix this
+                                                                        #  render threw instead)
+
+    def test_the_context_card_is_a_headline_a_bar_a_legend_and_a_disclosure(self):
+        # review finding 2: the rewritten ContextCard only ran crash-free inside the full-page renders. This pins
+        # its page logic over the real mangonel payload: the used / capacity headline with its share, the one
+        # bar's four widths, the four fixed legend cells with the swatch classes the CSS colours (finding 1), the
+        # K/V facts behind a closed details with the nine turn saves - and the no-VRAM-lines fallback (no
+        # m.context): the same shape on the newest answer, the VRAM window a marker on the bar, the engine's
+        # facts without the save table.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const card = (mm) => { st.S.conn = "ok"; st.S.metrics = mm; let page = "";
+  const cap = () => { page = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+  const a = page.indexOf('aria-label="Context"');
+  return page.slice(page.lastIndexOf("<", a), page.indexOf("</section>", a)); };
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const n = (s, sub) => s.split(sub).length - 1;
+const full = card(m), fb = card({...m, context: null});
+console.log(JSON.stringify({
+  full: has(full, '<span class="card__sub">limit 8 × 1M positions</span>',
+             '>1.62M<span class="u">/ 8.39M tokens</span>', '<span class="big__p">19.3%</span>',
+             'aria-label="1,615,791 of 8,388,608 tokens in use on the engine, in vram 300,169 (3.5 GB), '
+             + 'streamed in ram 1,315,622 (15.5 GB), parked in ram 2,215,558 (26.1 GB), free 4,557,259"',
+             '<i class="c-vram" style="width:3.5782933235168457%">', '<i class="c-ram" style="width:15.683436393737793%">',
+             '<i class="c-parked" style="width:26.41150951385498%">', '<i class="c-free" style="width:54.32676076889038%">',
+             '<i class="sw c-vram"></i>In VRAM</span><b class="num">300k</b><span class="dim">3.5 GB</span>',
+             '<i class="sw c-ram"></i>Streamed in RAM</span><b class="num">1.32M</b><span class="dim">15.5 GB</span>',
+             '<i class="sw c-parked"></i>Parked in RAM</span><b class="num">2.22M</b><span class="dim">26.1 GB · 9 chats</span>',
+             '<i class="sw c-free"></i>Free</span><b class="num">4.56M</b>',
+             '<details><summary>K/V memory and turn saves</summary>',
+             '<dt>RAM pinned for the K/V host copies</dt>', '<dt>Context memory budgeted on the cards</dt>'),
+  fullN: [n(full, 'class="lcell"'), n(full, '<td class="l">slot'), n(full, ">main<"), n(full, "<details>")],
+  fb: has(fb, '<span class="card__sub">the newest of 2 answers being written</span>',
+          '>106k<span class="u">/ 1.05M tokens</span>', '<span class="big__p">10.1%</span>',
+          'class="ctx__track ctx__track--win"', '<span>VRAM window · 32K</span>', 'style="left:3.125%"',
+          '<i class="c-fresh" style="width:10.056018829345703%">',
+          '<i class="c-written" style="width:0.01735687255859375%">',
+          '<i class="sw c-fresh"></i>Prompt</span><b class="num">105k</b><span class="dim">1.2 GB</span>',
+          '<details><summary>K/V memory and turn saves</summary>'),
+  fbN: [n(fb, 'class="lcell"'), n(fb, "c-vram"), n(fb, "Last save")],
+}));""")
+        self.assertEqual(got["full"], [True] * len(got["full"]), [i for i, x in enumerate(got["full"]) if not x])
+        self.assertEqual(got["fullN"], [4, 8, 1, 1])        # (four fixed legend cells; the nine saves, newest
+                                                            # first, main among them; one closed disclosure)
+        self.assertEqual(got["fb"], [True] * len(got["fb"]), [i for i, x in enumerate(got["fb"]) if not x])
+        self.assertEqual(got["fbN"], [3, 0, 0])             # (fallback: three cells, no VRAM segment anywhere,
+                                                            # the engine facts without the save table)
 
 
 if __name__ == "__main__":

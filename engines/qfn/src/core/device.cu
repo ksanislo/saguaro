@@ -19,16 +19,16 @@ void check(cudaError_t e, const char* what) {
 // A NaN pattern, not zero.  Zeros read from uninitialised memory are indistinguishable from real zeros in a
 // dequantized weight or a masked attention score, which is exactly the kind of wrong-but-plausible value the
 // Phase 1 harnesses kept catching.
-#if !defined(STRATA_GPU_METAL)
+#if !defined(SAGUARO_GPU_METAL)
 __global__ void poison_kernel(float* p, uint64_t n_floats) {
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
 }
 #endif
 
-#if defined(STRATA_USE_HIP)
-#if !defined(STRATA_HIP_ARCHS)
-#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
+#if defined(SAGUARO_USE_HIP)
+#if !defined(SAGUARO_HIP_ARCHS)
+#error "SAGUARO_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
 #endif
 // "gfx1201:sramecc-:xnack-" -> "gfx1201"
 std::string base_arch(const char* gcn_arch_name) {
@@ -39,7 +39,7 @@ std::string base_arch(const char* gcn_arch_name) {
 }
 
 bool compiled_for(const std::string& arch) {
-    const std::string list = STRATA_HIP_ARCHS;
+    const std::string list = SAGUARO_HIP_ARCHS;
     size_t a = 0;
     while (a <= list.size()) {
         size_t b = list.find(',', a);
@@ -54,7 +54,7 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
     const std::string arch = base_arch(p.gcnArchName);
     const std::string card = "GPU " + std::to_string(ordinal) + " (" + p.name + ", " + arch + ")";
     if (!compiled_for(arch)) {
-        return card + " is not an architecture this Strata engine was compiled for (" + STRATA_HIP_ARCHS +
+        return card + " is not an architecture this Strata engine was compiled for (" + SAGUARO_HIP_ARCHS +
                "); compile it for this card (./setup.sh --backend hip, or -DCMAKE_HIP_ARCHITECTURES=" + arch +
                ", docs/AMD_HIP.md) or choose another GPU with HIP_VISIBLE_DEVICES";
     }
@@ -68,8 +68,8 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 }  // namespace
 
 const char* compiled_gpu_archs() {
-#if defined(STRATA_USE_HIP)
-    return STRATA_HIP_ARCHS;
+#if defined(SAGUARO_USE_HIP)
+    return SAGUARO_HIP_ARCHS;
 #else
     return "";
 #endif
@@ -98,7 +98,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
         return false;
     }
     char buf[160];
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", base_arch(p.gcnArchName).c_str(),
                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
 #else
@@ -112,7 +112,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 
 }  // namespace strata::core
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(SAGUARO_USE_HIP) && defined(_WIN32)
 // The free VRAM figure on Windows HIP (include/strata/hip_compat/cuda_runtime.h maps cudaMemGetInfo here).
 //
 // hipMemGetInfo (ROCclr's PAL backend, Device::globalFreeMemory) is the card's size minus this process's own
@@ -222,7 +222,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
 namespace strata::core {
 
 std::string gpu_arch_problem(int ordinal) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || ordinal < 0 || ordinal >= count) {
         cudaGetLastError();
@@ -241,8 +241,8 @@ std::string gpu_arch_problem(int ordinal) {
 }
 
 std::string device_code_error() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return "";   // gpu_arch_problem() checks the HIP architectures against STRATA_HIP_ARCHS, before this point
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906) || defined(SAGUARO_GPU_METAL)
+    return "";   // gpu_arch_problem() checks the HIP architectures against SAGUARO_HIP_ARCHS, before this point
 #else
     // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
     cudaFuncAttributes a{};
@@ -257,8 +257,8 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
-#if defined(STRATA_USE_HIP)
-        throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
+#if defined(SAGUARO_USE_HIP)
+        throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + SAGUARO_HIP_ARCHS, -1);
 #else
         throw CudaError("no CUDA device is present; Saguaro needs an NVIDIA GPU (RTX 20 series or newer)", -1);
 #endif
@@ -292,8 +292,8 @@ DeviceInfo device_info(int ordinal) {
     // supported arch is enforced by CMake; RUNNING on an older card is caught here, because a binary can be carried
     // to a machine with an older card and would otherwise silently take whatever path the driver chose.  The HIP
     // backend checks the card against the architectures the binary was compiled for (and wave32).
-#if defined(STRATA_HIP_GFX906)
-    // AMD gfx906 (the STRATA_HIP_GFX906 compat build, not STRATA_USE_HIP): the build targets one gfx arch
+#if defined(SAGUARO_HIP_GFX906)
+    // AMD gfx906 (the SAGUARO_HIP_GFX906 compat build, not SAGUARO_USE_HIP): the build targets one gfx arch
     // (CMAKE_HIP_ARCHITECTURES, wave64); a card of another arch fails at the first kernel launch with
     // hipErrorInvalidDeviceFunction.  gcnArchName says which it is.
     {
@@ -302,15 +302,15 @@ DeviceInfo device_info(int ordinal) {
         d.arch = arch;
     }
     if (p.gcnArchName[0] != 0) d.name += std::string(" (") + p.gcnArchName + ")";
-#elif defined(STRATA_USE_HIP)
+#elif defined(SAGUARO_USE_HIP)
     d.arch = base_arch(p.gcnArchName);
     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
 #else
-    // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
+    // #236: a pre-sm_75 build (SAGUARO_PRE75_BUILD: Pascal sm_60/61, Volta sm_70) runs on the cards it
     // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(SAGUARO_PRE75_BUILD)
     constexpr int kMinCc = 60;
-    const char* const kNeed = "6.0 or newer (this is the experimental Pascal / Volta build)";
+    const char* const kNeed = "6.0 or newer (this build was made for Pascal / Volta)";
 #else
     constexpr int kMinCc = 75;
     const char* const kNeed = "7.5 or newer (RTX 20 / 30 / 40 / 50 series)";
@@ -331,7 +331,7 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
     // happens once, here, before anything depends on it.
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
-#if defined(STRATA_GPU_METAL)   // unified memory: the CPU writes the pattern through the allocation's CPU view
+#if defined(SAGUARO_GPU_METAL)   // unified memory: the CPU writes the pattern through the allocation's CPU view
     if (poison_) {
         uint32_t* h = (uint32_t*) strata::gpu::host_view(base_);
         for (uint64_t i = 0; i < bytes / sizeof(float); ++i) h[i] = 0x7fc00000u;

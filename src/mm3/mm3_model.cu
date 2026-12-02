@@ -30,6 +30,7 @@
 #include <tuple>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -45,6 +46,7 @@
 #include "mm3_gguf.cuh"
 #include "mm3_gguf_host.hpp"
 #include "mm3_kernels.cuh"
+#include "mm3_kv_host_growth.hpp"
 #include "mm3_lane_plan.hpp"
 #include "mm3_link.cuh"
 #include "mm3_os.hpp"
@@ -156,6 +158,9 @@ struct Dev {
     // the promotions (Options::promote): a slot being filled on the copy stream (pending: its key, its event) is no
     // one's until the copy is done
     cudaStream_t cs = nullptr;
+    // S7 (a conversation parked off the serve thread): the park's stream and its two events live on the PARK JOB, not
+    // here - park_begin (serve thread) records a job's gate on d.s and park_capture / park_end (a worker) wait and
+    // copy on the job's own stream and events, so no CUDA object is ever used from two threads at once (review M1).
     std::vector<cudaEvent_t> slot_ev;
     std::vector<long long> slot_pend;    // the key a pending slot will hold (-1: none)
     std::vector<long long> slot_iss;     // the forward at whose end its copy began
@@ -167,6 +172,7 @@ struct Dev {
     };
     std::vector<Promo> promo_q;          // the promotions a forward chose, copied at its end (its own copies done)
     uint8_t* pin = nullptr;              // a pinned blob for the copies
+    std::vector<uint8_t*> fring;         // (file_readers: pinned blobs a prompt pass's file experts are read into, side by side)
     unsigned long long* plan_h = nullptr;   // pinned: the token's plan (8 pointers, then 8 weights)
     unsigned long long* plan_d = nullptr;
     unsigned char* turbo_h = nullptr;   // PLAN-turbo-live: pinned, then on the device: a byte per conversation
@@ -431,6 +437,42 @@ static void numa_unmap(uint8_t* p, size_t bytes) {
     (void) p, (void) bytes;
 #endif
 }
+// The pinned pool as anonymous memory registered with the GPU (cudaHostRegister), not cudaHostAlloc's: on AMD,
+// hipHostMalloc's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps them out -
+// a 69 GB pool on a 91 GB PC swapped in and out at 100-400 MB/s and read a 1K prompt at 3.5 tok/s; registered memory
+// stays out of that accounting (the GLM engine's RAM tier, the same way; not VmPin-pinned on this ROCm either - the
+// win is measured with SAGUARO_MM3_FILE_EVICT keeping the page cache off the pool).  SAGUARO_MM3_POOL_REGISTER=1/0;
+// AMD Linux's default 1, NVIDIA's and Windows HIP's 0 (cudaHostAlloc as before - reg_map is Linux-only).
+static bool pool_register() {
+    static const bool on = [] {
+#if !defined(__linux__)
+        return false;   // (reg_map is Linux-only: the pool stays cudaHostAlloc's, on Windows HIP as before)
+#else
+        const char* v = ::mm3::env("MM3_POOL_REGISTER");
+#if defined(MAYA_USE_HIP)
+        return v == nullptr || std::atoi(v) != 0;
+#else
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+#endif
+    }();
+    return on;
+}
+static uint8_t* reg_map(size_t bytes) {
+#if defined(__linux__)
+    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
+        cudaGetLastError();
+        ::munmap(m, bytes);
+        return nullptr;
+    }
+    return (uint8_t*) m;
+#else
+    (void) bytes;
+    return nullptr;
+#endif
+}
 
 struct Model::Impl {
     Options o;
@@ -476,12 +518,147 @@ struct Model::Impl {
     }
     std::vector<std::string> info;
     std::vector<std::string> vram;   // the Monitor's VRAM lines (serve/gpu_map.py), measured at the load's end
+    // ---- S7: a conversation's state copied off the serve thread (SlotStore's park pool, src/mm3/mm3_park.hpp).
+    // park_begin() plans a job on the serve thread (the layers' source rows, the gate events recorded - no device
+    // wait), park_capture() is the worker's one wait and every copy, park_write() puts the image in a file.  The
+    // image is exactly what state_save() writes, in the same order, so a file is the same bytes either way.
+    static constexpr int kParkJobs = 4;   // (a park in flight per conversation at most; more queue behind)
+    struct ParkPlan {   // one layer's rows and where the image holds them
+        const uint8_t *kc = nullptr, *ks = nullptr, *vc = nullptr, *vs = nullptr;   // (the host streaming copy)
+        const uint16_t* ic_dev = nullptr;   // (the index-key rows still in VRAM: the first `rv)
+        const uint16_t* ic_host = nullptr;  // ... and the tier's rows past it (null: none)
+        uint8_t* dst = nullptr;
+        size_t rows = 0, kcb = 0, ksb = 0, vcb = 0, vsb = 0, icb = 0;   // (icb: all n rows, 2 bytes a value)
+        int rv = 0x7fffffff;   // (the index-key rows in VRAM: min(n, icr.rv))
+        int dev = 0;
+    };
+    struct ParkJob {
+        // the slot's in-use flag, and the only word two threads touch about a job: park_begin (the serve thread)
+        // claims it LAST, once the job is planned, and park_end (a park worker) clears it LAST, once every field
+        // is torn down - so park_begin's scan never takes a slot whose last job is still being emptied beside it
+        // (the write lambda's park_end runs while the serve loop keeps decoding, request N+1's park_begin beside it)
+        std::atomic<bool> live{false};
+        int n = 0;
+        uint8_t* dst = nullptr;
+        size_t bytes = 0;
+        std::vector<ParkPlan> plans;   // (the layers' plans, capacity L.size() from the first park: reused every one)
+        // one entry per GPU (the D order): this slot's own copy stream and its two events, made at its first park
+        // and kept for the next - `gate` is recorded on d.s by park_begin, `done` ends the job's own copies.  A job's
+        // CUDA objects are touched by the serve thread only through d.s (its own queue) and by one worker otherwise,
+        // so two parks in flight never share an event handle or fill a stream another thread is synchronizing
+        std::vector<cudaStream_t> park_s;
+        std::vector<cudaEvent_t> gate, done;
+        ParkJob() = default;
+        ParkJob(const ParkJob&) = delete;
+        ParkJob& operator=(const ParkJob&) = delete;
+        ParkJob(ParkJob&& o) noexcept   // (only the vector's first sizing needs it; the slots never move after)
+            : live(o.live.load(std::memory_order_relaxed)), n(o.n), dst(o.dst), bytes(o.bytes),
+              plans(std::move(o.plans)), park_s(std::move(o.park_s)), gate(std::move(o.gate)), done(std::move(o.done)) {}
+    };
+    std::vector<ParkJob> park_jobs;   // (sized at the first park, then never reallocated: no allocation per park)
+    std::vector<uint16_t> ic_scratch;   // (state_save / state_load's index-key rows: grown, not allocated per call)
+    std::vector<int> tag_scratch;       // ... and the ring's tags
+    // one layer's K / V array bytes a row (the formats in use, every head) and its index keys - the file's row
+    size_t kv_row_all() const {
+        const size_t H = (size_t) g.n_kv;
+        return (k::kv_code_bytes(o.kv_k) + k::kv_scale_bytes(o.kv_k) + k::kv_code_bytes(o.kv_v) +
+                k::kv_scale_bytes(o.kv_v)) *
+               H + (size_t) g.ix_dim * 2;
+    }
     // dalloc's bytes by what they hold, a device id's (the dense weights: upload_mat's / upload_f32's tally)
     enum { kAW, kAKV, kAAct, kAPool, kADraft, kAN };
     int acat = kAAct;
     std::map<int, std::array<size_t, kAN>> acct;
     std::map<int, size_t> acct_kvh;
     uint8_t* kv_host = nullptr;      // KV streaming: every layer's whole K / V cache (pinned, mapped)
+    // ---- elastic host K/V (SAGUARO_MM3_KV_HOST_ELASTIC, on by default; =0: pinned whole at the load as before):
+    // the streaming cache is ONE address range for the whole context (mmap, MAP_NORESERVE: no RAM until a page
+    // is pinned) and each conversation's rows are pinned with cudaHostRegister as it grows through them, the
+    // way QFN's streamed host copies do (kv_host_growth.hpp; the same grow / trim rule in mm3_kv_host_growth.hpp).
+    // A registration never moves an address and never re-registers a live one, so the kernels' host pointers -
+    // the whole cache's rows at position * row bytes, read over PCIe where the VRAM ring no longer holds a key -
+    // stay as carved.  cudaHostUnregister only takes a base, so each grow registers ONE run [backed, target) and
+    // a trim can only give whole runs back at the starts they were registered at (kvh_runs, kvh_trim_bound) -
+    // the run a trim falls inside stays pinned whole.  Linux only (mmap / madvise); the pinned-whole allocation
+    // below stays every other case.
+    bool kvh_elastic = false;
+    size_t kv_host_span = 0;         // (elastic) the reserved range's bytes (munmap at the end)
+    int kvh_step = 32768;            // positions a grow pins at once (SAGUARO_MM3_KV_HOST_STEP, a multiple of 4096)
+    struct KvSlab {                  // one (layer, conversation)'s host arrays, its bytes inside kv_host
+        int seq = 0;
+        uint8_t* a[4] = {};          // K's codes, K's scales, V's codes, V's scales (null: an array that format lacks)
+        size_t bpp[4] = {};          // bytes a position of each costs (Hkv rows of that array's row bytes)
+    };
+    std::vector<KvSlab> kv_slabs;
+    std::vector<int> kvh_backed;     // each conversation's pinned positions so far
+    std::vector<std::vector<int>> kvh_runs;   // each conversation's registration STARTS (the grow-time `kvh_backed`
+                                     // values, ascending, first 0): cudaHostUnregister only takes a base (a run's
+                                     // end is the next start, the last run's the conversation's `kvh_backed`), so
+                                     // grows append their start and trims / teardown can only give whole runs back
+    mutable int kvh_probe_ = -1;     // (kvh_probe_ok: -1 undecided, 0 refused, 1 a registered page keeps its address)
+    bool kvh_host_wanted(int max_ctx) const {   // (env + the page-alignment + the address proof, once per load)
+        if (const char* v = ::mm3::env("MM3_KV_HOST_ELASTIC"); v != nullptr && std::atoi(v) == 0) return false;
+#if !defined(__linux__)
+        return false;
+#else
+        return max_ctx % 4096 == 0 && kvh_probe_ok();   // (a ragged context, or no card to prove it, pins whole)
+#endif
+    }
+    // The kernels read the host rows through the host address itself (as they already read the whole-cache
+    // mapping today), so elastic steps need a registered page's device address to BE its host address - QFN's
+    // probe, the attribute's proof: one real page decides it (NVIDIA answers yes, so does HIP's flat VA).
+    static bool kvh_probe_same_addr() {
+#if defined(__linux__)
+        void* m = ::mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        uint8_t* a = (uint8_t*) (((uintptr_t) m + 4095) / 4096 * 4096);
+        bool ok = false;
+        if (cudaHostRegister(a, 4096, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+            void* d = nullptr;
+            ok = cudaHostGetDevicePointer(&d, a, 0) == cudaSuccess && d == (void*) a;
+            (void) cudaHostUnregister(a);
+        }
+        (void) cudaGetLastError();
+        (void) ::munmap(m, 8192);
+        return ok;
+#else
+        return false;
+#endif
+    }
+    bool kvh_probe_ok() const {   // (every GPU this model runs on must answer with its own address, like QFN:
+                                  //  a step on the card that answers differently would fault every grow)
+        if (kvh_probe_ < 0) {
+            kvh_probe_ = 0;
+#if defined(__linux__)
+            if (!D.empty()) {
+                int cur = 0;
+                if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                bool ok = true;
+                for (const Dev& d : D) {
+                    cudaSetDevice(d.id);
+                    if (!kvh_probe_same_addr()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                cudaSetDevice(cur);
+                kvh_probe_ = ok ? 1 : 0;
+            }
+#endif
+        }
+        return kvh_probe_ == 1;
+    }
+    static int kvh_host_step() {   // SAGUARO_MM3_KV_HOST_STEP positions at a grow (QFN's: one VRAM resident's worth)
+        static const int s = [] {
+            const char* v = ::mm3::env("MM3_KV_HOST_STEP");
+            const int n = v != nullptr ? std::atoi(v) : 0;
+            return std::max(4096, (n > 0 ? n : 32768) / 4096 * 4096);   // (whole 4 KB pages of every array)
+        }();
+        return s;
+    }
     uint8_t* ic_host = nullptr;      // (SAGUARO_MM3_IC_STREAM) the index cache's host tier
     // the index cache's VRAM rows a layer: all (o.max_ctx) unless SAGUARO_MM3_IC_STREAM=<positions> tiers it
     int ic_rows() const {
@@ -504,8 +681,10 @@ struct Model::Impl {
         return (int) std::min<size_t>((size_t) o.max_ctx, m / ic_row_bytes());
     }
     // sequence s's index keys mapped for positions 0 .. n - 1 (can_take: the GPUs idle between calls - experts may
-    // give their slots)
+    // give their slots).  Elastic host K/V first: its rows follow the same "positions 0 .. n - 1 are live" promise
+    // the forwards make here (a token's store writes both caches at its position).
     bool ctx_ensure(int s, int n, bool can_take, std::string& err) {
+        if (!kvh_ensure(s, n, err)) return false;
         if (el_pos <= 0 || L.empty() || s < 0 || s >= (int) L[0].sk.size()) return true;
         const size_t want = (size_t) std::min(n, o.max_ctx) * ic_row_bytes();
         for (Dev& d : D) {
@@ -547,6 +726,7 @@ struct Model::Impl {
     }
     // sequence s's index keys past position n (at least el_pos) unmapped: its rows there are not read again
     void ctx_trim(int s, int n) {
+        kvh_trim(s, n);
         if (el_pos <= 0 || L.empty() || s < 0 || s >= (int) L[0].sk.size()) return;
         const size_t keep = (size_t) std::max(n, el_pos) * ic_row_bytes();
         for (Dev& d : D) {
@@ -769,6 +949,95 @@ struct Model::Impl {
         }
         return more;
     }
+    // ---- the elastic host K/V's steps (mm3_kv_host_growth.hpp's rule): pin positions [from, to) of one slab's
+    // arrays as ONE registration at `from` (fresh pages only - a live registration is never touched, so no
+    // device wait and no pointer moves), and give a WHOLE registration back: unregister at the base it was
+    // made at, then release its pages (the device must be quiet: only ctx_trim, which syncs, runs a give-back
+    // between the requests).  p is ALWAYS a run's base - cudaHostUnregister unmaps "the memory range whose base
+    // address is specified by ptr", an interior pointer is InvalidValue, and pages must never be madvised away
+    // under a live registration; bytes is that run's size, what the madvise after a SUCCESSFUL unregister frees
+    static bool kvh_register(uint8_t* p, size_t bytes, std::string& err) {
+        if (bytes == 0) return true;
+        if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            cudaGetLastError();
+            err = "KV streaming: " + std::to_string(bytes >> 20) + " MB of pinned host memory not registered (RAM?)";
+            return false;
+        }
+        return true;
+    }
+    static bool kvh_unregister(uint8_t* p, size_t bytes) {
+        if (bytes == 0) return true;
+        if (cudaHostUnregister(p) != cudaSuccess) { cudaGetLastError(); return false; }   // (still pinned: keep the pages)
+#if defined(__linux__)
+        (void) ::madvise(p, bytes, MADV_DONTNEED);
+#endif
+        return true;
+    }
+    // conversation s's host rows for positions 0 .. n - 1 pinned, in whole steps: a conversation with nothing
+    // pinned takes ONE step (the start --max-context must not buy), a deeper one doubles what it holds
+    bool kvh_ensure(int s, int n, std::string& err) {
+        if (!kvh_elastic || s < 0 || s >= (int) kvh_backed.size()) return true;
+        const int want = std::min(n, o.max_ctx);
+        const int have = kvh_backed[(size_t) s];
+        if (want <= have) return true;
+        const int target = kvh_grow_pos(have, want, o.max_ctx, kvh_step);
+        std::vector<std::pair<uint8_t*, size_t>> made;   // what THIS grow registered: the exact rollback,
+        size_t pinned = 0;                               // each run at the base it was made at
+        for (KvSlab& sl : kv_slabs) {
+            if (sl.seq != s) continue;
+            for (int i = 0; i < 4; ++i) {
+                if (sl.a[i] == nullptr) continue;
+                const size_t bytes = (size_t) (target - have) * sl.bpp[i];
+                if (kvh_register(sl.a[i] + (size_t) have * sl.bpp[i], bytes, err)) {
+                    made.push_back({sl.a[i] + (size_t) have * sl.bpp[i], bytes});
+                    pinned += bytes;
+                    continue;
+                }
+                while (!made.empty()) {   // all or nothing: hand back exactly this step's pages, nothing more
+                    kvh_unregister(made.back().first, made.back().second);
+                    made.pop_back();
+                }
+                return false;
+            }
+        }
+        kvh_backed[(size_t) s] = target;
+        kvh_runs[(size_t) s].push_back(have);   // (the run's base: where its unregister must go)
+        if (pinned > 0)
+            std::fprintf(stderr, "saguaro mm3: KV streaming: conversation %d pinned %zu MB more host K / V "
+                                 "(%d positions of %d)\n", s, pinned >> 20, target, o.max_ctx);
+        return true;
+    }
+    // conversation s shortened to n positions: the whole REGISTRATIONS past that unregistered at their own
+    // bases and released, the run the boundary falls inside kept (ctx_fit's pause, the device quiet like
+    // ctx_trim's)
+    void kvh_trim(int s, int n) {
+        if (!kvh_elastic || s < 0 || s >= (int) kvh_backed.size()) return;
+        const int keep = kvh_trim_pos(kvh_backed[(size_t) s], std::min(n, o.max_ctx), kvh_step);
+        if (keep >= kvh_backed[(size_t) s]) return;
+        // only whole registrations go back: the boundary snaps to the first run start past `keep`
+        // (kvh_trim_bound), so every unregister lands on a base and the run `keep` falls inside stays whole
+        std::vector<int>& runs = kvh_runs[(size_t) s];
+        const int cut = kvh_trim_bound(kvh_backed[(size_t) s], keep, runs);
+        if (cut >= kvh_backed[(size_t) s]) return;   // (no whole run past `keep`: nothing can be given back)
+        for (const Dev& d : D) {
+            cudaSetDevice(d.id);
+            cudaDeviceSynchronize();
+        }
+        size_t j = runs.size();
+        while (j > 0 && runs[j - 1] >= cut) {   // the topmost runs first, each unregistered at its own base
+            --j;
+            const size_t from = (size_t) runs[j], to = j + 1 < runs.size() ? (size_t) runs[j + 1]
+                                                                           : (size_t) kvh_backed[(size_t) s];
+            for (KvSlab& sl : kv_slabs) {
+                if (sl.seq != s) continue;
+                for (int i = 0; i < 4; ++i)
+                    if (sl.a[i] != nullptr)
+                        kvh_unregister(sl.a[i] + from * sl.bpp[i], (to - from) * sl.bpp[i]);
+            }
+        }
+        runs.resize(j);
+        kvh_backed[(size_t) s] = cut;
+    }
     // (PLAN-vram-live) the Monitor's lines as the books stand now: the elastic index keys and a prompt's gather slots
     // hold what they have mapped (ctx_ensure / kvg_ensure keep `acct`'s KV term live), and ctx_take gives a resident
     // region's tail while ctx_give maps it back.  The same fields and format as the load's lines; the device is
@@ -840,6 +1109,7 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
+    size_t pool_reg = 0;             // (pool_register(): its bytes, mapped + registered; 0: cudaHostAlloc's)
     std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
@@ -1021,16 +1291,51 @@ struct Model::Impl {
         for (auto& kv : ov_events)
             for (cudaEvent_t e : kv.second) cudaEventDestroy(e);
         for (auto& kv : help_ev) cudaEventDestroy(kv.second);
-        if (pool && node_pools.empty()) cudaFreeHost(pool);
+        if (pool && node_pools.empty()) {
+            if (pool_reg) {
+                cudaHostUnregister(pool);
+                numa_unmap(pool, pool_reg);
+            } else {
+                cudaFreeHost(pool);
+            }
+        }
         for (auto& np : node_pools) {
             cudaHostUnregister(np.first);
             numa_unmap(np.first, np.second);
         }
-        if (kv_host) cudaFreeHost(kv_host);
+        if (kvh_elastic) {   // (elastic: unregister every run at its own base, then give the address range back)
+            for (const KvSlab& sl : kv_slabs) {
+                if (sl.seq < 0 || sl.seq >= (int) kvh_runs.size()) continue;
+                const std::vector<int>& runs = kvh_runs[(size_t) sl.seq];
+                const int b = sl.seq < (int) kvh_backed.size() ? kvh_backed[(size_t) sl.seq] : 0;
+                for (size_t j = 0; j < runs.size(); ++j) {   // (a single unregister at the base would free only
+                    const size_t from = (size_t) runs[j];    //  the first run and leak the rest of the steps)
+                    const size_t to = j + 1 < runs.size() ? (size_t) runs[j + 1] : (size_t) b;
+                    for (int i = 0; i < 4; ++i)
+                        if (sl.a[i] != nullptr)
+                            kvh_unregister(sl.a[i] + from * sl.bpp[i], (to - from) * sl.bpp[i]);
+                }
+            }
+#if defined(__linux__)
+            if (kv_host) ::munmap(kv_host, kv_host_span);
+#endif
+        } else if (kv_host) cudaFreeHost(kv_host);
         if (ic_host) cudaFreeHost(ic_host);
-        for (auto& d : D) {
+        for (size_t di = 0; di < D.size(); ++di) {
+            Dev& d = D[di];
             cudaSetDevice(d.id);
             if (d.cs) cudaStreamSynchronize(d.cs);
+            // (S7: every park slot's own stream and events - a park's copies are waited for before its host
+            //  buffer goes, so nothing is freed under one, and SlotStore::finish() drained every park first)
+            for (ParkJob& pj : park_jobs) {
+                if (di < pj.park_s.size() && pj.park_s[di] != nullptr) {
+                    cudaStreamSynchronize(pj.park_s[di]);
+                    cudaStreamDestroy(pj.park_s[di]);
+                    pj.park_s[di] = nullptr;
+                }
+                if (di < pj.gate.size() && pj.gate[di] != nullptr) { cudaEventDestroy(pj.gate[di]); pj.gate[di] = nullptr; }
+                if (di < pj.done.size() && pj.done[di] != nullptr) { cudaEventDestroy(pj.done[di]); pj.done[di] = nullptr; }
+            }
             for (cudaEvent_t e : d.slot_ev) cudaEventDestroy(e);
             if (d.cs) cudaStreamDestroy(d.cs);
             if (d.plan_h) cudaFreeHost(d.plan_h);
@@ -1043,6 +1348,7 @@ struct Model::Impl {
             if (d.win_plan_h) cudaFreeHost(d.win_plan_h);
             if (d.win_cpu) cudaFreeHost(d.win_cpu);
             if (d.pin) cudaFreeHost(d.pin);
+            for (uint8_t* b : d.fring) cudaFreeHost(b);
             if (d.blas) cublasDestroy(d.blas);
             if (d.hop) cudaEventDestroy(d.hop);
             if (d.fev) cudaEventDestroy(d.fev);
@@ -1182,6 +1488,215 @@ struct Model::Impl {
 
     // expert e's pieces dropped from the mapped files' pages once copied (MM3_LOAD_DROP_PAGES=0: kept - a restart then
     // starts warm and a pack that fits in RAM loads a few seconds faster without the calls)
+    // the experts the pinned pool leaves to the model's files: their pages evicted once read (a staging copy assembled,
+    // the CPU lane's sums done), so the page cache never grows past them.  Kept, a pool that holds most of the RAM plus
+    // the files' pages over-commit it, and the kernel swaps the pool itself (91 GB RX 9070 XT PC, Maya-S: 27 GB swapped
+    // in and out for a 1K prompt and 64 tokens, 0.39 tok/s); each such expert is read from the SSD at each use instead.
+    // SAGUARO_MM3_FILE_EVICT=1/0; AMD's default 1, NVIDIA's 0 (as before).  Nothing to do when the pool holds them all.
+    static bool file_evict() {
+        static const bool on = [] {
+            const char* v = ::mm3::env("MM3_FILE_EVICT");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        return on;
+    }
+    // ---- the experts the pool leaves to the files, read unbuffered (O_DIRECT, as GLM's fast path) into pinned staging or
+    // the CPU lane's own blobs: through the page cache (a page fault at a time, the cache reclaimed beside a pool that
+    // holds most of the RAM) they came in at ~0.3 GB/s from an SSD that reads 10 GB/s.  SAGUARO_MM3_DIRECT=1/0; AMD's
+    // default 1, NVIDIA's 0 (the mapping, as before); a file the OS will not open unbuffered keeps the mapping.
+    struct DFile {
+        const uint8_t* base = nullptr;
+        size_t bytes = 0;
+        int fd = -1;
+    };
+    std::vector<DFile> dfiles;
+    std::once_flag dfiles_once;
+    static bool direct_wanted() {
+        static const bool on = [] {
+            const char* v = ::mm3::env("MM3_DIRECT");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        return on;
+    }
+    bool direct() {
+#if defined(__linux__) && defined(O_DIRECT)
+        if (!direct_wanted()) return false;
+        std::call_once(dfiles_once, [&] {
+            for (size_t i = 0; i < pk.files.size(); ++i) {
+                const int fd = ::open((pk.model_dir + "/" + pk.files[i]).c_str(), O_RDONLY | O_DIRECT);
+                if (fd < 0) continue;   // (a file the OS will not open unbuffered keeps its mapping: dread has no
+                                        //  handle for it, its experts are read through the mapping and evicted after)
+                DFile f;
+                f.base = pk.map[i];
+                f.bytes = pk.map_bytes[i];
+                f.fd = fd;
+                dfiles.push_back(f);
+            }
+        });
+        return !dfiles.empty();
+#else
+        return false;
+#endif
+    }
+    // (an expert's pieces all have an unbuffered handle: its read will not touch the page cache)
+    bool direct_covers(const Src& s) const {
+#if defined(__linux__) && defined(O_DIRECT)
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) {
+                const DFile* f = nullptr;
+                for (const DFile& x : dfiles)
+                    if (s.p[i] >= x.base && s.p[i] + s.n[i] <= x.base + x.bytes) f = &x;
+                if (f == nullptr) return false;
+            }
+        return true;
+#else
+        (void) s;
+        return false;
+#endif
+    }
+    // [p, p + n) of a mapped file into dst: the 4 KB-aligned span around it read unbuffered into this thread's bounce
+    // buffer, the bytes copied out (false: no unbuffered handle for that file - the caller reads the mapping)
+    bool dread(const uint8_t* p, size_t n, uint8_t* dst) {
+#if defined(__linux__) && defined(O_DIRECT)
+        const DFile* f = nullptr;
+        for (const DFile& x : dfiles)
+            if (p >= x.base && p + n <= x.base + x.bytes) f = &x;
+        if (f == nullptr || f->fd < 0) return false;
+        const uint64_t off = (uint64_t) (p - f->base), a = off & ~(uint64_t) 4095;
+        const size_t len = (size_t) (((off + n + 4095) & ~(uint64_t) 4095) - a);
+        struct Bounce {   // (freed with its thread: the readers are short-lived threads)
+            uint8_t* p = nullptr;
+            size_t cap = 0;
+            ~Bounce() { std::free(p); }
+        };
+        thread_local Bounce bb;
+        if (bb.cap < len) {
+            std::free(bb.p);
+            bb.p = nullptr;
+            bb.cap = 0;
+            if (posix_memalign((void**) &bb.p, 4096, len) != 0) return false;
+            bb.cap = len;
+        }
+        uint8_t* const buf = bb.p;
+        size_t got = 0;
+        while (got < (size_t) (off - a) + n) {
+            const ssize_t r = ::pread(f->fd, buf + got, len - got, (off_t) (a + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            got += (size_t) r;
+        }
+        std::memcpy(dst, buf + (off - a), n);
+        return true;
+#else
+        (void) p, (void) n, (void) dst;
+        return false;
+#endif
+    }
+    // expert e's blob assembled from the files unbuffered (false: read it through the mapping)
+    bool assemble_direct(const Layer& l, int e, uint8_t* dst) {
+        if (!direct()) return false;
+        const Src& s = l.src[(size_t) e];
+        const size_t* at[3] = {l.lay.trellis, l.lay.suh, l.lay.svh};
+        for (int r = 0; r < 3; ++r)
+            for (int k = 0; k < 3; ++k)
+                if (s.n[r * 3 + k] > 0 && !dread(s.p[r * 3 + k], s.n[r * 3 + k], dst + at[k][r])) return false;
+        return true;
+    }
+    // the CPU lane's file experts of one call read side by side into lane_blobs (unbuffered), their CpuExperts pointed
+    // there; the answer says which were (ok[i]: read unbuffered - the rest stay on the mapping, and the caller evicts
+    // their pages after the lane's sums).  At most file_readers() threads at a time, as stage_files is capped.
+    std::vector<std::vector<uint8_t>> lane_blobs;
+    std::vector<char> lane_direct(const Layer& l, const std::vector<int>& es, std::vector<CpuExpert>& cpu,
+                                  const std::vector<int>& slot) {
+        std::vector<char> ok(es.size(), 0);
+        if (es.empty() || !gguf || !direct()) return ok;
+        if (lane_blobs.size() < es.size()) lane_blobs.resize(es.size());
+        const size_t K = (size_t) std::max(1, file_readers());
+        for (size_t w0 = 0; w0 < es.size(); w0 += K) {
+            std::vector<std::thread> th;
+            for (size_t i = w0; i < std::min(es.size(), w0 + K); ++i) {
+                if (lane_blobs[i].size() < l.blob) lane_blobs[i].resize(l.blob);
+                th.emplace_back([&, i] { ok[i] = assemble_direct(l, es[i], lane_blobs[i].data()); });
+            }
+            for (auto& t : th) t.join();
+        }
+        for (size_t i = 0; i < es.size(); ++i)
+            if (ok[i]) {
+                CpuExpert& c = cpu[(size_t) slot[i]];
+                for (int r = 0; r < 3; ++r) c.gg[r] = lane_blobs[i].data() + l.lay.trellis[r];
+            }
+        return ok;
+    }
+    // (file_evict: an expert about to be read from the files asked for at once - MADV_WILLNEED starts the reads of its
+    //  pieces, so the few a token or a prompt pass needs come in side by side instead of one page fault after another)
+    void willneed_src(const Layer& l, int e) const {
+#if defined(__linux__)
+        const Src& s = l.src[(size_t) e];
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) {
+                const uintptr_t a = (uintptr_t) s.p[i] & ~(uintptr_t) 4095;
+                (void) ::madvise((void*) a, (size_t) ((uintptr_t) s.p[i] + s.n[i] - a), MADV_WILLNEED);
+            }
+#else
+        (void) l, (void) e;
+#endif
+    }
+    // (file_evict: a prompt pass's experts from the files read by this many threads side by side into pinned blobs, then
+    //  copied - one at a time through d.pin, each copy waited for, the SSD sat mostly idle: ~0.4 GB/s.
+    //  SAGUARO_MM3_FILE_READERS=N, 0: one at a time as before; default 8)
+    static int file_readers() {
+        static const int n = [] {
+            const char* v = ::mm3::env("MM3_FILE_READERS");
+            return std::max(0, std::min(32, v ? std::atoi(v) : 8));
+        }();
+        return file_evict() ? n : 0;
+    }
+    // a staged pass's experts the files serve (slot, expert), read by file_readers() threads at a time into d.fring and
+    // copied into their slots on cs; their slots then belong to them (the pass's loop finds them staged).  An expert
+    // whose unbuffered read fails is assembled through the mapping and evicted (per file, as the CPU lane's does).
+    bool stage_files(const Layer& l, Dev& d, int lid, const std::vector<std::pair<int, int>>& fx, cudaStream_t cs,
+                     std::string& err) {
+        const size_t K = (size_t) file_readers();
+        while (d.fring.size() < K) {
+            uint8_t* b = nullptr;
+            CK(cudaMallocHost(&b, d.slot_bytes));
+            d.fring.push_back(b);
+        }
+        for (size_t w0 = 0; w0 < fx.size(); w0 += K) {
+            const size_t n = std::min(K, fx.size() - w0);
+            CK(cudaStreamSynchronize(cs));   // (the ring's last copies done)
+            std::vector<std::thread> th;
+            for (size_t i = 0; i < n; ++i)
+                th.emplace_back([&, i] {
+                    if (!assemble_direct(l, fx[w0 + i].second, d.fring[i])) {
+                        assemble(l, fx[w0 + i].second, d.fring[i]);
+                        evict_src(l, fx[w0 + i].second);
+                    }
+                });
+            for (auto& t : th) t.join();
+            for (size_t i = 0; i < n; ++i) {
+                const int s = fx[w0 + i].first;
+                CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, d.fring[i], l.blob, cudaMemcpyHostToDevice, cs));
+                d.slot_owner[(size_t) s] = lid * 1024 + fx[w0 + i].second;
+                ++st.staged;
+            }
+        }
+        return true;
+    }
+    void evict_src(const Layer& l, int e) const {
+        const Src& s = l.src[(size_t) e];
+        for (int i = 0; i < 9; ++i)
+            if (s.n[i] > 0) os::drop_mapped(s.p[i], s.n[i]);
+    }
+
     void drop_src(const Layer& l, int e) const {
         static const bool on = [] {
             const char* v = ::mm3::env("MM3_LOAD_DROP_PAGES");
@@ -1359,11 +1874,19 @@ struct Model::Impl {
                                  "VRAM is staged this session - restart when the PC is quiet, or MM3_LANE_SPLIT=0\n");
     }
 
-    // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
-    // 4 to 16 GB (8 when the RAM is not known)
+    // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads):
+    // the RAM left to the OS beside the pinned pool and KV streaming's host cache: SAGUARO_MM3_RAM_HEADROOM_GB, else a
+    // tenth of the RAM (4-16 GB); on AMD 16 GB - ROCm's pinned host memory is TTM pages the kernel swaps out under
+    // pressure (a 9 GB headroom on 91 GB with a third of the experts read from the files: swap-ins at ~400 MB/s, a 1K
+    // prompt not read in 4 minutes), and the experts read from the files need the page cache
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB")) return std::max(0.0, std::atof(h)) * (1u << 30);
+#if defined(MAYA_USE_HIP)
+        return 16.0 * (1u << 30);
+#else
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
+#endif
     }
 
     // a layer's dense tensors' bytes in VRAM (the EXL3 matrices as stored, the F32 / BF16 vectors and matrices as F32),
@@ -1611,12 +2134,19 @@ struct Model::Impl {
                   "): more GPUs, or a smaller --chunk";
             return false;
         }
-        // KV streaming's host cache: every position of every layer, pinned
+        // KV streaming's host cache: every position of every layer pinned - or, elastic (the default), one address
+        // range whose RAM follows each conversation's use: no context cap from the RAM then, just a NOTE with the
+        // full-context figure the steps grow toward
         if (ring > 0) {
             const double per = (double) g.n_layers * (double) (kvpos + (::mm3::env("MM3_IC_STREAM") ? idxpos : 0)) *
                                (double) std::max(1, o.seqs);
             const double avail = (double) os::ram_avail() - ram_headroom();
-            if (os::ram_avail() > 0 && (double) ctx * per > avail) {
+            if (kvh_host_wanted(ctx)) {
+                info.push_back("KV streaming elastic: the host cache pins as a conversation grows (" +
+                               std::to_string(kvh_host_step()) + "-position steps, " +
+                               std::to_string((int) ((double) ctx * per / GB + 0.5)) + " GB at the full " +
+                               std::to_string(ctx) + "); SAGUARO_MM3_KV_HOST_ELASTIC=0 pins it whole at the load");
+            } else if (os::ram_avail() > 0 && (double) ctx * per > avail) {
                 int c2 = (int) std::max(0.0, std::floor(avail / per / 4096.0) * 4096.0);
                 if (c2 < 8192) {
                     err = "KV streaming: " + std::to_string((int) ((double) ctx * per / GB + 0.5)) + " GB of pinned RAM "
@@ -1728,18 +2258,30 @@ struct Model::Impl {
             d.free0 = fr;
             D.push_back(std::move(d));
         }
-        if (const char* ev = ::mm3::env("MM3_ELASTIC"); ev != nullptr && std::atoi(ev) > 0) {
-            const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
-            const int step = gr > 0 && gr % rb == 0 ? (int) (gr / rb) : 0;
-            if (step == 0 || ::mm3::env("MM3_IC_STREAM") || o.tp > 0) {
-                info.push_back("NOTE: SAGUARO_MM3_ELASTIC: off (no virtual memory API, SAGUARO_MM3_IC_STREAM or --tp)");
-            } else {
-                el_pos = (std::atoi(ev) + step - 1) / step * step;
-                if (const char* mv = ::mm3::env("MM3_ELASTIC_MIN_FREE_MB")) el_min = (size_t) std::max(0, std::atoi(mv)) << 20;
-                if (el_pos >= o.max_ctx) el_pos = 0;
-                else
-                    info.push_back("elastic context: index keys for " + std::to_string(el_pos) + " positions a "
-                                   "conversation at the load, more taken from the coldest resident experts as one grows");
+        // (G7) elastic index keys on by default: a conversation starts with 32768 positions' index rows mapped and
+        // takes the rest from the coldest resident experts as it grows - context not in use costs no VRAM.
+        // SAGUARO_MM3_ELASTIC=<positions> asks for another start, =0 keeps the whole context's index rows carved
+        // at the load.  "Where it fits": it needs the virtual-memory API, no tiered index cache, no --tp, and a
+        // context longer than the start step (a silent no on those, a NOTE when the switch itself was asked for)
+        {
+            const char* ev = ::mm3::env("MM3_ELASTIC");
+            const bool ask = ev != nullptr && std::atoi(ev) > 0;
+            const bool off = ev != nullptr && std::atoi(ev) <= 0;
+            const int want = ask ? std::atoi(ev) : 32768;
+            if (!off) {
+                const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
+                const int step = gr > 0 && gr % rb == 0 ? (int) (gr / rb) : 0;
+                if (step == 0 || ::mm3::env("MM3_IC_STREAM") || o.tp > 0) {
+                    if (ask)
+                        info.push_back("NOTE: SAGUARO_MM3_ELASTIC: off (no virtual memory API, SAGUARO_MM3_IC_STREAM or --tp)");
+                } else {
+                    el_pos = (want + step - 1) / step * step;
+                    if (const char* mv = ::mm3::env("MM3_ELASTIC_MIN_FREE_MB")) el_min = (size_t) std::max(0, std::atoi(mv)) << 20;
+                    if (el_pos >= o.max_ctx) el_pos = 0;
+                    else
+                        info.push_back("elastic context: index keys for " + std::to_string(el_pos) + " positions a "
+                                       "conversation at the load, more taken from the coldest resident experts as one grows");
+                }
             }
         }
         // the layers over the GPUs by what each needs against each GPU's free memory: a layer's dense weights, its routed
@@ -1985,15 +2527,39 @@ struct Model::Impl {
             if (!A(d.win_h, (size_t) kWin * 8 * g.ff) || !A(d.win_part, (size_t) kWin * 8 * g.dim)) return false;
             if (attn_splits > 1 && !A(d.attp, k::attn_part_floats(kWin, g.n_kv, attn_splits))) return false;
         }
-        // KV streaming: every layer's whole cache in host memory (one pinned, mapped allocation, carved), written as the
-        // VRAM ring is and read where the ring no longer holds a key
+        // KV streaming: every layer's whole cache in host memory (one mapped allocation, carved), written as the
+        // VRAM ring is and read where the ring no longer holds a key.  Elastic (the default, SAGUARO_MM3_KV_HOST_
+        // ELASTIC): the allocation is an address range for the whole context whose pages are pinned, per
+        // conversation, as its forwards reach them - a 1M context costs its first step, not its GB, at the load
         if (kv_ring > 0) {
             const size_t rows = (size_t) o.max_ctx * g.n_kv;
             const size_t nb = k::kv_bytes(o.kv_k, o.kv_v, rows);
             size_t total = 0;
             for (const Layer& l : L) total += l.kvh.ring > 0 ? nb * l.sk.size() : 0;
             CK(cudaSetDevice(D[0].id));
-            if (cudaHostAlloc((void**) &kv_host, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+#if defined(__linux__)
+            if (kvh_host_wanted(o.max_ctx)) {
+                // every carve offset is rows * (some row bytes) and every step a whole multiple of 4096
+                // positions, so all of them land on page borders whenever max_ctx does - what the switch checked
+                // (kvh_host_wanted already proved the registered address on every card of this model)
+                const int seqs_n = (int) (L.empty() ? 1 : L[0].sk.size());
+                const size_t span = (total + 4095) / 4096 * 4096;
+                void* m = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (m != MAP_FAILED) {
+                    kv_host = (uint8_t*) m;
+                    kv_host_span = span;
+                    kvh_elastic = true;
+                    kvh_step = kvh_host_step();
+                    kvh_backed.assign((size_t) seqs_n, 0);
+                    kvh_runs.assign((size_t) seqs_n, {});   // (the registrations, per conversation)
+                } else
+                    info.push_back("NOTE: SAGUARO_MM3_KV_HOST_ELASTIC: the " + std::to_string(total >> 20) +
+                                   " MB address range is not there: the host K / V is pinned whole at the load");
+            }
+#endif
+            if (!kvh_elastic &&
+                cudaHostAlloc((void**) &kv_host, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 kv_host = nullptr;
                 err = "KV streaming: " + std::to_string(total >> 20) + " MB of pinned host memory not allocated";
                 return false;
@@ -2003,6 +2569,27 @@ struct Model::Impl {
                 if (l.kvh.ring <= 0) continue;
                 for (Layer::SeqKv& c : l.sk) {
                     k::kv_carve(kv_host + off, rows, o.kv_k, o.kv_v, o.kv_rot ? 3 : 0, c.kvh.kc, c.kvh.vc, c.kvh.q);
+                    if (kvh_elastic) {   // (the same arrays, as grow / trim / teardown register and release their steps)
+                        const size_t cbK = k::kv_code_bytes(o.kv_k), sbK = k::kv_scale_bytes(o.kv_k);
+                        const size_t cbV = k::kv_code_bytes(o.kv_v), sbV = k::kv_scale_bytes(o.kv_v);
+                        KvSlab sl;
+                        sl.seq = (int) (&c - l.sk.data());
+                        const int f[2] = {o.kv_k, o.kv_v};
+                        uint8_t* b = kv_host + off;
+                        for (int r = 0; r < 2; ++r) {
+                            if (f[r] == k::kKvBf16) {
+                                sl.a[r * 2] = b;
+                                sl.bpp[r * 2] = (size_t) k::kv_code_bytes(f[r]) * (size_t) g.n_kv;
+                            } else {
+                                sl.a[r * 2] = b;
+                                sl.bpp[r * 2] = (size_t) k::kv_code_bytes(f[r]) * (size_t) g.n_kv;
+                                sl.a[r * 2 + 1] = b + rows * k::kv_code_bytes(f[r]);
+                                sl.bpp[r * 2 + 1] = (size_t) k::kv_scale_bytes(f[r]) * (size_t) g.n_kv;
+                            }
+                            b += rows * k::kv_row_bytes(f[r]);
+                        }
+                        kv_slabs.push_back(sl);
+                    }
                     off += nb;
                     acct_kvh[D[(size_t) l.dev].id] += nb;
                 }
@@ -2019,7 +2606,8 @@ struct Model::Impl {
                     if (!dalloc(d.id, d.kg_map, d.nblk, err) || !dalloc(d.id, d.kg_cnt, 1, err)) return false;
                 }
             st.kv_host_gb = (double) total / (1u << 30);
-            st.kv_host_bytes = (long long) total;   // (the INFO's kv_ram_bytes: pinned now, this load)
+            st.kv_host_bytes = (long long) total;   // (the INFO's kv_ram_bytes: pinned now, this load - elastic: the
+                                                    //  reserved range, what the steps grow toward: the budget either way)
         }
         if (ic_rows() < o.max_ctx) {   // the index cache's host tier: every position (rows below rv unused), pinned, mapped
             const size_t per = (size_t) o.max_ctx * g.ix_dim * 2;
@@ -2368,7 +2956,9 @@ struct Model::Impl {
                 }
             }
             if (!node_pools.empty()) pool = node_pools[0].first;   // (the pool is there: its experts below, by node)
-            while (want > 0 && node_pools.empty() && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
+            while (want > 0 && node_pools.empty() &&
+                   (pool_register() ? (pool = reg_map(want)) == nullptr
+                                    : cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess)) {
                 pool = nullptr;
                 cudaGetLastError();
                 const size_t next = want / 4 * 3;
@@ -2378,6 +2968,7 @@ struct Model::Impl {
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
             }
+            if (pool != nullptr && node_pools.empty() && pool_register()) pool_reg = want;
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
                 if (total > 0)
@@ -2518,10 +3109,19 @@ struct Model::Impl {
             if (o.seqs > 1)
                 kv += ", " + std::to_string(o.seqs) + " conversations at once (--parallel): a cache of " +
                       std::to_string(o.max_ctx) + " positions each";
-            if (st.kv_ring > 0)
+            if (st.kv_ring > 0) {
                 kv += ", streamed: " + std::to_string(st.kv_ring) + " positions a layer in VRAM, all " +
-                      std::to_string(o.max_ctx) + " in host memory (" + std::to_string((int) (st.kv_host_gb + 0.5)) +
-                      " GB pinned)";
+                      std::to_string(o.max_ctx) + " in host memory (" +
+                      (kvh_elastic ? std::to_string(kvh_step) + "-position steps up to " +
+                                       std::to_string((int) (st.kv_host_gb + 0.5)) + " GB, pinned with use"
+                                    : std::to_string((int) (st.kv_host_gb + 0.5)) + " GB pinned") +
+                      ")";
+                // (G7: the elastic keys are on by default now, so the prompt K / V gather that keys off el_pos
+                //  runs by default too - name the coupling, SAGUARO_MM3_KV_GATHER=0 keeps reading the host rows)
+                if (el_pos > 0 && kv_gather_mode() > 0 && o.kv_k == k::kKvI8 && o.kv_v == k::kKvI8)
+                    kv += ", with the elastic keys the prompt's host blocks past the ring gather into VRAM "
+                          "(SAGUARO_MM3_KV_GATHER=1 by default, =0 reads the host rows)";
+            }
             info.push_back(kv);
         }
         // the Monitor's map of each GPU: the dense weights, the KV caches, the scratch, the DSpark draft, the routed
@@ -2601,7 +3201,10 @@ struct Model::Impl {
         const uint8_t* src = l.host_blob.empty() ? nullptr : l.host_blob[(size_t) e];
         if (src == nullptr) {
             CK(cudaStreamSynchronize(cs));
-            assemble(l, e, d.pin);
+            if (!assemble_direct(l, e, d.pin)) {
+                assemble(l, e, d.pin);
+                if (file_evict()) evict_src(l, e);
+            }
             src = d.pin;
         }
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, src, l.blob, cudaMemcpyHostToDevice, cs));
@@ -2613,7 +3216,10 @@ struct Model::Impl {
         const uint8_t* src = l.host_blob.empty() ? nullptr : l.host_blob[(size_t) e];
         if (src == nullptr) {
             CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
-            assemble(l, e, d.pin);
+            if (!assemble_direct(l, e, d.pin)) {
+                assemble(l, e, d.pin);
+                if (file_evict()) evict_src(l, e);
+            }
             src = d.pin;
         }
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, src, l.blob, cudaMemcpyHostToDevice, d.s));
@@ -2857,6 +3463,7 @@ struct Model::Impl {
         int* ng = ge + kWin * 8;
         std::vector<char> busy((size_t) d.n_slots, 0);
         std::vector<CpuExpert> cpu;
+        std::vector<int> from_files, from_slot;   // (file_evict: the CPU lane's experts from the files, their cpu index)
         std::vector<std::vector<std::pair<int, float>>> users;
         std::vector<std::pair<int, int>> order;   // the CPU entries (expert, its user) token by token, slot by slot
         std::vector<int> cpu_of((size_t) g.n_exp, -1);
@@ -2901,6 +3508,11 @@ struct Model::Impl {
                     if (cpu_of[(size_t) x] < 0) consider_promotion(l, d, x);
                     if (cpu_of[(size_t) x] < 0) {
                         cpu_of[(size_t) x] = (int) cpu.size();
+                        if (!pooled(l, x) && file_evict()) {
+                            from_files.push_back(x);
+                            from_slot.push_back((int) cpu.size());
+                            if (!direct() || !direct_covers(l.src[(size_t) x])) willneed_src(l, x);
+                        }
                         cpu.push_back(cpu_expert(l, x, 1.0f));
                         users.emplace_back();
                     }
@@ -2946,7 +3558,10 @@ struct Model::Impl {
         }
         if (with_cpu) {   // the CPU lane's parts while the device runs the others; then the word it waits on
             const double tl = now();
+            const std::vector<char> lane_ok = lane_direct(l, from_files, cpu, from_slot);
             lane_run_multi(cpu, users, rx, T, cpu_rows, &order);
+            for (size_t i = 0; i < from_files.size(); ++i)   // (the ones the mapping served: evict; the unbuffered
+                if (!lane_ok[i]) evict_src(l, from_files[i]);  //  reads never entered the page cache, nothing to evict)
             for (int t = 0; t < T; ++t) cpu_flags[t] = 0;
             for (const auto& u : users)
                 for (const auto& tu : u) cpu_flags[tu.first] = 1;
@@ -3260,6 +3875,7 @@ struct Model::Impl {
         unsigned long long* ph = d.plan_h;
         float* pw = (float*) (d.plan_h + 8);
         std::vector<CpuExpert> cpu;
+        std::vector<int> from_files, from_slot;   // (file_evict: the CPU lane's experts from the files, their cpu index)
         // (of the experts the CPU lane would take, lane_split's - ones in the pinned pool - to staging slots instead)
         int to_stage = 0, to_help = 0;
         // SAGUARO_MM3_DECODE_HELP=1: the card beside d (its NUMA node) stages and computes some of them over its own link
@@ -3308,6 +3924,11 @@ struct Model::Impl {
                 ++cpu_seen[li * g.n_exp + top[i]];
                 consider_promotion(l, d, top[i]);
                 ph[i] = 0;
+                if (!pooled(l, top[i]) && file_evict()) {
+                    from_files.push_back(top[i]);
+                    from_slot.push_back((int) cpu.size());
+                    if (!direct() || !direct_covers(l.src[(size_t) top[i]])) willneed_src(l, top[i]);
+                }
                 cpu.push_back(cpu_expert(l, top[i], pw[i]));
                 continue;
             }
@@ -3360,7 +3981,10 @@ struct Model::Impl {
             int flag = 0;
             if (!cpu.empty()) {
                 const double tl = now();
+                const std::vector<char> lane_ok = lane_direct(l, from_files, cpu, from_slot);
                 lane_run(cpu, d.xh_h, part);
+                for (size_t i = 0; i < from_files.size(); ++i)   // (mapping-served: evict; unbuffered: nothing to evict)
+                    if (!lane_ok[i]) evict_src(l, from_files[i]);
                 const double dt = now() - tl;
                 st.t_lane += dt;
                 flag = 1;
@@ -3549,6 +4173,14 @@ struct Model::Impl {
             if (&c != &d) CK(cudaSetDevice(c.id));
             if (p.staged) {
                 if (ov) CK(cudaStreamWaitEvent(c.cs, ov_ev(c, 2 + p.half), 0));   // (its half's last pass computed)
+                if (file_readers() > 0) {   // (the pass's experts the files serve: read side by side, then copied)
+                    std::vector<std::pair<int, int>> fx;
+                    for (int s = 0; s < c.n_slots; ++s) {
+                        const int e = p.slot_expert[(size_t) s];
+                        if (e >= 0 && c.slot_owner[(size_t) s] != lid * 1024 + e && !pooled(l, e)) fx.push_back({s, e});
+                    }
+                    if (!fx.empty() && !stage_files(l, c, lid, fx, ov ? c.cs : c.s, err)) return false;
+                }
                 for (int s = 0; s < c.n_slots; ++s) {
                     const int e = p.slot_expert[(size_t) s];
                     if (e < 0) continue;
@@ -4372,7 +5004,9 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
         cudaDeviceSynchronize();
     }
     const int H = I.g.n_kv;
-    std::vector<uint16_t> ic((size_t) n * I.g.ix_dim);
+    I.ic_scratch.resize((size_t) n * I.g.ix_dim);   // (grown once and kept: a park does not allocate it afresh)
+    uint16_t* ic = I.ic_scratch.data();
+    const size_t icn = I.ic_scratch.size();
     for (auto& l : I.L) {
         const auto& q = l.kvh.q;
         const size_t kcb = k::kv_code_bytes(I.o.kv_k) * H, ksb = k::kv_scale_bytes(I.o.kv_k) * H;
@@ -4386,9 +5020,9 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
         }
         cudaSetDevice(I.D[(size_t) l.dev].id);
         const size_t nv = (size_t) std::min(n, l.icr.rv) * I.g.ix_dim;   // (tiered: the rest from the host tier)
-        if (nv < ic.size()) std::memcpy(ic.data() + nv, l.icr.h + nv, (ic.size() - nv) * 2);
-        if (cudaMemcpy(ic.data(), l.ic, nv * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
-            std::fwrite(ic.data(), 2, ic.size(), f) != ic.size()) {
+        if (nv < icn) std::memcpy(ic + nv, l.icr.h + nv, (icn - nv) * 2);
+        if (cudaMemcpy(ic, l.ic, nv * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            std::fwrite(ic, 2, icn, f) != icn) {
             err = "saved conversations: the index keys not written";
             return false;
         }
@@ -4409,7 +5043,9 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         cudaDeviceSynchronize();
     }
     const int H = I.g.n_kv;
-    std::vector<uint16_t> ic((size_t) n * I.g.ix_dim);
+    I.ic_scratch.resize((size_t) n * I.g.ix_dim);   // (the same grown-once scratch the park path uses)
+    uint16_t* ic = I.ic_scratch.data();
+    const size_t icn = I.ic_scratch.size();
     for (auto& l : I.L) {
         auto& q = l.kvh.q;
         const size_t kcb = k::kv_code_bytes(I.o.kv_k) * H, ksb = k::kv_scale_bytes(I.o.kv_k) * H;
@@ -4418,7 +5054,7 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.kvh.vc : q.vc;
         if (!rows_io(f, kc, (size_t) n, kcb, false, sk) || (ksb && !rows_io(f, q.ks, (size_t) n, ksb, false, sk)) ||
             !rows_io(f, vc, (size_t) n, vcb, false, sk) || (vsb && !rows_io(f, q.vs, (size_t) n, vsb, false, sk)) ||
-            std::fread(ic.data(), 2, ic.size(), f) != ic.size() ||
+            std::fread(ic, 2, icn, f) != icn ||
             (sk && fseeko(f, (off_t) (sk * (size_t) I.g.ix_dim * 2), SEEK_CUR) != 0)) {
             err = "saved conversations: a read failed";
             return false;
@@ -4426,8 +5062,8 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         Dev& d = I.D[(size_t) l.dev];
         cudaSetDevice(d.id);
         const size_t nv = (size_t) std::min(n, l.icr.rv) * I.g.ix_dim;
-        if (nv < ic.size()) std::memcpy(l.icr.h + nv, ic.data() + nv, (ic.size() - nv) * 2);
-        if (cudaMemcpy(l.ic, ic.data(), nv * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (nv < icn) std::memcpy(l.icr.h + nv, ic + nv, (icn - nv) * 2);
+        if (cudaMemcpy(l.ic, ic, nv * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "saved conversations: the index keys not uploaded";
             return false;
         }
@@ -4435,7 +5071,8 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         cudaStreamSynchronize(d.s);
         // the VRAM ring: the last positions' rows, every other row's tag none
         const int R = l.kvh.ring;
-        std::vector<int> tag((size_t) R, -1);
+        I.tag_scratch.assign((size_t) R, -1);   // (grown once and kept, like the index keys' scratch)
+        int* tag = I.tag_scratch.data();
         const int p0 = std::max(0, n - R);
         uint8_t* vk = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kc : l.kvq.kc;
         uint8_t* vv = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.vc : l.kvq.vc;
@@ -4452,12 +5089,218 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
             for (int i = 0; i < m; ++i) tag[(size_t) (r + i)] = a + i;
             a += m;
         }
-        if (cudaMemcpy(l.kvh.tag, tag.data(), tag.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(l.kvh.tag, tag, (size_t) R * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "saved conversations: the ring's tags not set";
             return false;
         }
     }
     return true;
+}
+
+// ---- S7: a conversation parked off the serve thread (the pool in src/mm3/mm3_park.hpp, the worker in mm3_main.cpp).
+// The same bytes state_save writes, in the same order: staged in the caller's buffer first (park_capture, on the
+// worker), then written to the file (park_write) - so the copy and the write both run while the serve loop keeps
+// decoding the other conversations.  A park is three calls: park_begin on the serve thread (plan the rows, gate each
+// GPU's queue: no device wait), park_capture and park_write on the worker, park_end when the buffer is no longer
+// needed - park_end waits for every copy it queued, so a pooled buffer is never freed or handed to the next park
+// while a queued copy may still write it (the host-memory rule P125z's QFN fault taught).
+size_t Model::park_bytes(int n) const {
+    if (tpe || p->L.empty() || n <= 0) return 0;
+    return p->kv_row_all() * (size_t) n * p->L.size();
+}
+int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
+    if (!state_ok() || n <= 0 || n > p->o.max_ctx) {
+        err = "saved conversations: not with this model's settings";
+        return -1;
+    }
+    auto& I = *p;
+    const size_t want = park_bytes(n);
+    if (want == 0 || bytes < want) {
+        err = "saved conversations: the park buffer is smaller than the conversation";
+        return -1;
+    }
+    if (I.park_jobs.empty()) {
+        I.park_jobs.resize(Impl::kParkJobs);
+        for (auto& j : I.park_jobs) j.plans.reserve(I.L.size());   // (the one allocation these jobs ever make)
+    }
+    int id = -1;
+    for (size_t i = 0; i < I.park_jobs.size(); ++i)
+        if (!I.park_jobs[i].live.load(std::memory_order_acquire)) { id = (int) i; break; }
+    if (id < 0) {
+        err = "saved conversations: no park buffer free";
+        return -1;
+    }
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    j.n = n;
+    j.dst = dst;
+    j.bytes = want;
+    j.plans.clear();
+    const size_t H = (size_t) I.g.n_kv;
+    uint8_t* at = dst;
+    for (const Layer& l : I.L) {   // (the bound conversation's caches: bind() ran before this)
+        Impl::ParkPlan pl;
+        pl.rows = (size_t) n;
+        pl.dev = l.dev;
+        pl.kcb = k::kv_code_bytes(I.o.kv_k) * H;
+        pl.ksb = k::kv_scale_bytes(I.o.kv_k) * H;
+        pl.vcb = k::kv_code_bytes(I.o.kv_v) * H;
+        pl.vsb = k::kv_scale_bytes(I.o.kv_v) * H;
+        pl.icb = (size_t) n * (size_t) I.g.ix_dim * 2;
+        pl.kc = I.o.kv_k == k::kKvBf16 ? (const uint8_t*) l.kvh.kc : l.kvh.q.kc;
+        pl.ks = l.kvh.q.ks;
+        pl.vc = I.o.kv_v == k::kKvBf16 ? (const uint8_t*) l.kvh.vc : l.kvh.q.vc;
+        pl.vs = l.kvh.q.vs;
+        pl.ic_dev = l.ic;
+        pl.ic_host = l.icr.h;
+        pl.rv = std::min(n, l.icr.rv);   // (tiered index keys: the rows below rv are the GPU's, the rest host)
+        pl.dst = at;
+        at += pl.rows * (pl.kcb + pl.ksb + pl.vcb + pl.vsb) + pl.icb;
+        j.plans.push_back(pl);
+    }
+    // the gate: what the parked caches could still be written by is in each GPU's queue at this point - the park
+    // waits for that alone (a cudaDeviceSynchronize would wait for the conversations still decoding beside it)
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prev = I.D.empty() ? 0 : I.D.front().id;
+    }
+    const auto bail = [&](const std::string& why) {
+        cudaSetDevice(prev);
+        j.plans.clear();   // (live was never set: the slot is still nobody's)
+        err = why;
+        return -1;
+    };
+    if (j.park_s.empty()) {   // (the slot's CUDA objects, once: no stream or event is made per park)
+        j.park_s.assign(I.D.size(), nullptr);
+        j.gate.assign(I.D.size(), nullptr);
+        j.done.assign(I.D.size(), nullptr);
+    }
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        Dev& d = I.D[di];
+        if (cudaSetDevice(d.id) != cudaSuccess) return bail("park: CUDA" + std::to_string(d.id) + ": no device");
+        if (j.park_s[di] == nullptr && cudaStreamCreateWithFlags(&j.park_s[di], cudaStreamNonBlocking) != cudaSuccess)
+            return bail("park: a copy stream did not start");
+        if (j.gate[di] == nullptr && cudaEventCreateWithFlags(&j.gate[di], cudaEventDisableTiming) != cudaSuccess)
+            return bail("park: a gate event did not start");
+        if (j.done[di] == nullptr && cudaEventCreateWithFlags(&j.done[di], cudaEventDisableTiming) != cudaSuccess)
+            return bail("park: a copy event did not start");
+        if (cudaEventRecord(j.gate[di], d.s) != cudaSuccess) return bail("park: the gate did not record");
+    }
+    cudaSetDevice(prev);
+    j.live.store(true, std::memory_order_release);   // (claimed last: a worker that gets this id sees a whole job)
+    return id;
+}
+bool Model::park_capture(int id, std::string& err) {
+    if (tpe) return false;
+    auto& I = *p;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
+        err = "park: no such job";
+        return false;
+    }
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prev = I.D.empty() ? 0 : I.D.front().id;
+    }
+    bool ok = true;
+    // (1) the one wait: the parked conversation's own last forwards are done before a row is read - and nothing
+    // the other conversations queue meanwhile, so their decode does not stop for this
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        cudaSetDevice(I.D[di].id);
+        if (di >= j.gate.size() || j.gate[di] == nullptr || cudaEventSynchronize(j.gate[di]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: waiting for the parked conversation's forwards failed";
+            ok = false;
+            break;
+        }
+    }
+    // (2) every row: the K / V arrays out of the host streaming copy, the index keys' VRAM rows on the park's stream
+    for (size_t li = 0; ok && li < j.plans.size(); ++li) {
+        const Impl::ParkPlan& pl = j.plans[li];
+        Dev& d = I.D[(size_t) pl.dev];
+        if (cudaSetDevice(d.id) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: CUDA" + std::to_string(pl.dev) + ": no device";
+            ok = false;
+            break;
+        }
+        uint8_t* at = pl.dst;
+        std::memcpy(at, pl.kc, pl.rows * pl.kcb);
+        at += pl.rows * pl.kcb;
+        if (pl.ksb != 0) {
+            std::memcpy(at, pl.ks, pl.rows * pl.ksb);
+            at += pl.rows * pl.ksb;
+        }
+        std::memcpy(at, pl.vc, pl.rows * pl.vcb);
+        at += pl.rows * pl.vcb;
+        if (pl.vsb != 0) {
+            std::memcpy(at, pl.vs, pl.rows * pl.vsb);
+            at += pl.rows * pl.vsb;
+        }
+        uint16_t* ic = (uint16_t*) at;
+        const size_t ixn = (size_t) I.g.ix_dim, nv = (size_t) pl.rv * ixn, all = pl.rows * ixn;
+        if (nv < all && pl.ic_host != nullptr) std::memcpy(ic + nv, pl.ic_host + nv, (all - nv) * 2);
+        const size_t di = (size_t) pl.dev;
+        if (di >= j.park_s.size() || j.park_s[di] == nullptr ||
+            cudaStreamWaitEvent(j.park_s[di], j.gate[di], 0) != cudaSuccess ||
+            cudaMemcpyAsync(ic, pl.ic_dev, nv * 2, cudaMemcpyDeviceToHost, j.park_s[di]) != cudaSuccess ||
+            cudaEventRecord(j.done[di], j.park_s[di]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: the index keys did not copy";
+            ok = false;
+            break;
+        }
+    }
+    // (3) the copies are waited for here: when this returns, no queued copy reads the rows it copied (the serve loop
+    // may write over that conversation again) and none writes the buffer (so it can be written out, freed, reused)
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        cudaSetDevice(I.D[di].id);
+        if (di >= j.done.size() || j.done[di] == nullptr) continue;
+        if (cudaEventSynchronize(j.done[di]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: a copy did not land";
+            ok = false;
+        }
+    }
+    cudaSetDevice(prev);
+    return ok;
+}
+bool Model::park_write(int id, std::FILE* f, std::string& err) {
+    if (tpe) return false;
+    auto& I = *p;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
+        err = "park: no such job";
+        return false;
+    }
+    const Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    if (std::fwrite(j.dst, 1, j.bytes, f) != j.bytes) {
+        err = "saved conversations: a write failed";
+        return false;
+    }
+    return true;
+}
+void Model::park_end(int id) {
+    if (tpe || p->D.empty()) return;
+    auto& I = *p;
+    if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) return;
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prev = I.D.front().id;
+    }
+    Impl::ParkJob& j = I.park_jobs[(size_t) id];
+    for (size_t di = 0; di < I.D.size(); ++di) {
+        cudaSetDevice(I.D[di].id);
+        if (di < j.park_s.size() && j.park_s[di] != nullptr) cudaStreamSynchronize(j.park_s[di]);
+    }
+    cudaSetDevice(prev);
+    j.n = 0;
+    j.dst = nullptr;
+    j.bytes = 0;
+    j.plans.clear();
+    j.live.store(false, std::memory_order_release);   // (last: the slot reads free only once it is wholly empty, so
+                                                      //  a park_begin beside this worker cannot take a half-torn job)
 }
 
 int Model::chunk() const { return tpe ? 0 : p->run_chunk(); }

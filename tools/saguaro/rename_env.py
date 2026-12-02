@@ -20,8 +20,11 @@ suffix are NOT a collision: the old alias code made them one setting; they merge
 Excluded: the shared skip list (rename_rules.skipped(): third_party/, .git, build trees, node_modules, ref-configs/
 (migrate_configs.py reports those instead), the results/records dirs, *.log/*.jsonl/*.patch, the history files and
 PLAN/REPORT/NEXT-*.md, ref/ and scratch/, this tool's own folder (it must spell the old prefixes to find them) and
-its test module, whose fixtures are no longer collisions of themselves).  Deterministic and idempotent: re-run after
-merges.  `--check` exits 1 while a renameable use is left.  See REPORT-env-rename.md.
+its test module, whose fixtures are no longer collisions of themselves).  And the shared exception list
+(rename_rules.EXC_TEXT) says its piece here too: a file's listed old-name strings are neither PROOF that the name
+is a setting nor renameable - they stay as words (kept_words prints them), the same mask rename_upstream.py's
+internal family wraps its run in.  Deterministic and idempotent: re-run after merges.  `--check` exits 1 while a
+renameable use is left.  See REPORT-env-rename.md.
 """
 from __future__ import annotations
 
@@ -285,15 +288,26 @@ BARE_NAME = re.compile(r"([\x27\x22])([A-Z][A-Z0-9_]{2,})\1")
 ENV_DIRECT = re.compile(r"(?i)(?:\w*env\w*|environ\.get|environ|getenv\w*|setenv|putenv_s|--env|ENVIRONMENT)[\s]*[\(\[]?\s*$")
 
 
+def exc_spans(rel, text):
+    """one file's spans that the shared exception list keeps (rename_rules.EXC_TEXT): neither proof nor renameable"""
+    return [m.span() for exc_rel, rx in T.EXC_TEXT if exc_rel == rel for m in rx.finditer(text)]
+
+
+def in_spans(spans, s, e):
+    return any(a <= s and e <= b for a, b in spans)
+
+
 def plan(files: dict):
     """the whole decision pass over {rel: (path, family, text, bom)} (collect()'s shape, or a caller's own
     in-memory texts): returns (renames, collisions, allow_hits, kept_words, names, merged, both).  Shared with
     tools/saguaro/rename_upstream.py, which feeds it the tree after the internal rename."""
     strong, existing, regs = set(), {}, {}
+    exc = {}
     for rel, (p, fam, text, bom) in files.items():
         reg = regs[rel] = regs_for(fam, text)
+        spans = exc[rel] = exc_spans(rel, text)
         for m in NAME.finditer(text):
-            if strong_use(text, fam, m, reg):
+            if not in_spans(spans, m.start(), m.end()) and strong_use(text, fam, m, reg):
                 strong.add(m.group(0))
         for m in HAS_SAGUARO.finditer(text):
             existing.setdefault(m.group(1), set()).add(rel)
@@ -313,6 +327,9 @@ def plan(files: dict):
     renames, kept_words, allow_hits, collisions = {}, {}, {}, {}
     for rel, oc in occ.items():
         for (s, e, old, suf, ok, where) in oc:
+            if ok and in_spans(exc[rel], s, e):
+                kept_words.setdefault(old, set()).add("exception list")
+                continue
             if ok and suf in existing:
                 collisions.setdefault(old, set()).add(rel)
                 continue

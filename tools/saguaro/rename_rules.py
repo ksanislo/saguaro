@@ -35,7 +35,10 @@ HAS_SAGUARO = re.compile(r"\b" + "SAGUARO" + r"_([A-Z0-9_]+)\b")
 # not settings, and not recognised as words automatically because a script or a config spells them anyway (a usage
 # example's placeholder for the metal engine's binary, and the hip build scripts' CMake variable / C++ macro names)
 ALLOW = {"MA" + "YA_METAL", "MAYA_USE_HIP", "STRATA_USE_HIP", "STRATA_HIP_ARCHS", "MAYA_HIP_ARCHS",
-         "STRATA_VISION_HIP_ARCHS", "MAYA_VISION_HIP_ARCHS"}
+         "STRATA_VISION_HIP_ARCHS", "MAYA_VISION_HIP_ARCHS",
+         # the CMake option of engines/qfn (its project keeps STRATA_ names): gone since the Pascal / Volta
+         # tier landed (S11) - tools/test_setup_qfn.py quotes it to say so and to pin its absence from the build
+         "STRATA_EXPERIMENTAL_SM60"}
 
 # ---- the internal family (tools/saguaro/rename_internal_maya.py) ------------------------------------------------
 
@@ -51,8 +54,10 @@ INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", 
                   "core", "spec", "program", "artifact", "ngram", "plan"}
 INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|kq|kq_tab|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
 
-R_INC = re.compile(r"\binclude/" + INT_OLD + r"(?=[/\s\"'`)\]>;:,]|$)", re.M)
-R_DIR = re.compile(r"(?<![\w.-])(?<!tools/)(?<!docs/)" + INT_OLD +
+# engines/qfn keeps its own include/strata tree (INTERNAL_SKIP_PATHS): a path into it named from OUR tree
+# (engines/qfn/include/strata/program/x.hpp) says where the file really lives - not residue, never rewritten
+R_INC = re.compile(r"(?<!engines/qfn/)\binclude/" + INT_OLD + r"(?=[/\s\"'`)\]>;:,]|$)", re.M)
+R_DIR = re.compile(r"(?<![\w.-])(?<!tools/)(?<!docs/)(?<!qfn/)(?<!qfn/include/)" + INT_OLD +
                    r"/(?=(core|kernels|spec|platform|artifact|prefill|program|plan|ngram|hip_compat)/)")
 R_HDR = re.compile(r"([\"<])" + INT_OLD + r"/")
 R_PYP = re.compile(r"([\"'])include\1 / ([\"'])" + INT_OLD + r"\2")   # Python's "include" / "strata" path pieces
@@ -134,6 +139,11 @@ LOG_RULES = [
     (re.compile(r'(["\'])(' + LOG_NAME + r')( ' + _P + r')(?=: )'), r"\1" + LOG_NEW + r"\3"),                  # "strata part: x"
     (re.compile(r'(["\'])(' + LOG_NAME + r')( ' + _P + r')(?= \()'), r"\1" + LOG_NEW + r"\3"),                 # "strata part (x"
     (re.compile(r'(["\'])(' + LOG_NAME + r')-([a-z0-9]+)(?=(?:: | [A-Za-z(]))'), r"\1" + LOG_NEW + r" \3"),    # "maya-ds4: x"
+    # ... the same with the line's level in front of the name, which is how the ik2 engine prints its notes
+    # ("NOTE maya-ik2: the VRAM left beside the model holds ..." v1.1.86): the quote alone is not in front of it there,
+    # so the rule above walks past the line and the gate says nothing about the name the user reads.
+    (re.compile(r'(["\'])((?:NOTE|WARN|WARNING|ERROR|FATAL|END|INFO|DBG|TRACE) )(' + LOG_NAME + r')-([a-z0-9]+)'
+                r'(?=(?:: | [A-Za-z(]))'), r"\1\2" + LOG_NEW + r" \4"),                                        # "NOTE maya-ik2: x"
     (re.compile(r'(["\'])(ds4)(?=[: ])'), r"\1" + LOG_NEW + r" ds4"),                                   # "ds4: x", "ds4 x"
     (re.compile(r'(["\'])(' + LOG_NAME + r') (batch GPU stages|decode GPU stages|KV prefetch|DMA|DBG|Q2_0)'),
      r"\1" + LOG_NEW + r" \3"),                                                                           # "strata GPU/DBG ... :"

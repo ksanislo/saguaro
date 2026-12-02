@@ -187,9 +187,9 @@ bool cpu_sse42_ok() {
 }
 
 const char* isa_floor_build() {
-#if defined(STRATA_ISA_FLOOR_AVX)
+#if defined(SAGUARO_ISA_FLOOR_AVX)
     return "avx";
-#elif defined(STRATA_ISA_FLOOR_NONE)
+#elif defined(SAGUARO_ISA_FLOOR_NONE)
     return "sse4.2";
 #else
     return "";
@@ -374,7 +374,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
     else act_quant_q8_1_avx1(x, n, a);   // issue #1699
 }
 
-#if !defined(STRATA_NATIVE_EXPERTS)
+#if !defined(SAGUARO_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
@@ -396,7 +396,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         g_layout = L;
         return true;
     }
-#if !defined(STRATA_NATIVE_EXPERTS)
+#if !defined(SAGUARO_NATIVE_EXPERTS)
     err = "this pack has native (IQ) experts but the engine was built without SAGUARO_NATIVE_EXPERTS";
     return false;
 #else

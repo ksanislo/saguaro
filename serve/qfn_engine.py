@@ -925,6 +925,10 @@ class StrataEngine:
         # SAGUARO_SLOT_ADMIT (INFO slot_admit=1): an admission's prompt is read into its slot beside the decoding slots;
         # the engine answers BGEN with `BQ <slot> 1` and the rest comes on the slot's own lines (see generate_batched)
         self.slot_admit = bool(self.batch) and str(self.info.get("slot_admit") or "") == "1"
+        # INFO slot_keepread=1 (G10): a batch read a priority cut stops keeps its part in its slot and its BRA 0
+        # cancel carries kept=<n> - the driver books it, the same prompt's next BGEN continues there, and the shared
+        # server may therefore let its read preemption cut batch reads too (QfnEngine.keeps_stopped_batch_read)
+        self.slot_keepread = bool(self.batch) and str(self.info.get("slot_keepread") or "") == "1"
         # INFO slot_keep=1 (SAGUARO_PIPED_MTP: a window holds live slots only): an idle slot keeps its conversation, so
         # pick_slot chooses by what the slots hold, as without pipelined groups
         self.slot_keep = bool(self.batch) and str(self.info.get("slot_keep") or "") == "1"
@@ -1280,7 +1284,8 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            if eq and key in ("chunk", "experts_streamed",
+                              "paused_layer", "paused_chunk", "paused_at"):   # P125j: where a layer pause cut it
                 try:
                     self.last[key] = int(value)
                 except ValueError:
@@ -1595,6 +1600,17 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("RESUME "):          # P125x: the reused tokens of the read on these lines (the
+                #  same figure the solo generator parses at its RESUME branch, and the one the engine's DONE
+                #  carries): the engine prints it before its first PP line, so when the shared server's cut read
+                #  comes back and logs "the <prio> prompt read continued: N of M tokens reused" (serve/server.py,
+                #  P124b) the first item this generator yields already carries the engine's REAL figure -
+                #  without this branch the batch driver left self.reused at the per-request 0 and the line said
+                #  0 reused for a read that reused 42,240 (mortar lost_read.sh, 2026-11-28)
+                try:
+                    self.reused = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
             elif line.startswith("RHB "):                # U5 read heartbeat: the pump kept read_live current; a
                 yield None                               #  per-second heartbeat for whoever watches the read
             elif line.startswith("RDONE "):               # the read on the control lines ended (per-request stats)
@@ -1685,7 +1701,9 @@ class StrataEngine:
     def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, sync_s: float = 0.0):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
-        come before BDONE, all but the last are what the slot holds then (the next turn of its conversation).
+        come before BDONE, all but the last are what the slot holds then (the next turn of its conversation).  A read
+        that stopped part-way answers `BRA <slot> 0 cancel kept=<n>` instead (G10): the slot holds stream[:kept] - the
+        part it read - and the next BGEN of that prompt is routed back to it and continues the read there.
         `sync_s` > 0: wait up to that long here and return the tokens that came after `stream` (None: not done in time,
         the wait goes on in the background)."""
         if slot >= len(self.slot_q):                    # the engine restarted with fewer slots: this one is gone
@@ -1699,6 +1717,7 @@ class StrataEngine:
         releasing.add(slot)
 
         tail = list(stream or [])
+        kept_read = [0]                             # G10: a stopped read's kept=<n>: the tokens its slot still holds
         end = time.monotonic() + 600.0
 
         def wait(until=None):
@@ -1722,11 +1741,19 @@ class StrataEngine:
                     break
                 if line.startswith("BRE ") or (line.startswith("BRA ") and line.split()[2:3] == ["0"]):
                     tail = []                       # SAGUARO_SLOT_ADMIT: an admission that never started
+                    if line.startswith("BRA "):     # G10: `BRA <slot> 0 cancel kept=<n>`: the read stopped part-way and
+                        for x in line.split()[4:]:  #  kept its part in the slot - that part is what it holds now, and
+                            if x.startswith("kept="):    #  pick_slot routes the same prompt's next BGEN back to it
+                                try:
+                                    kept_read[0] = max(0, int(x[5:]))
+                                except ValueError:
+                                    pass
                     break
             else:
                 if until is not None:
                     return False                    # not done in time: the background wait goes on
-            held[slot] = tail[:-1] if stream and tail else []
+            held[slot] = list(stream[:kept_read[0]]) if kept_read[0] and stream \
+                else (tail[:-1] if stream and tail else [])
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -2098,6 +2125,9 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    held_start = self._held_prefix(slot, prompt)   # G10: a read the last pass kept in this slot
+                    if held_start:                                 #  (BRA 0 cancel kept=<n>): the engine reads on from
+                        self.reused = held_start                   #  there - the RESUME figure the continue line wants
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2166,8 +2196,16 @@ class StrataEngine:
                         direct = True
                         if cont:
                             self.last = adm["figures"]
+                            # G10: the engine's own figure wins over the booked kept= (a slot taken over in the
+                            #  meantime or a prompt read again from 0 must not leave the continue line of
+                            #  Service._sliced logging the stale booking as "reused")
+                            self.reused = int(adm["figures"].get("reused") or 0)
                         elif adm.get("why") == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        elif adm.get("kept"):
+                            # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
+                            # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
+                            self.slot_held[slot] = list(prompt[:adm["kept"]])
                         break
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
@@ -2334,11 +2372,20 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                 elif phase in ("slot", "queued"):
                     self.slot_held[slot] = []
+                    # G10's queued-phase stream/wait ride on slot_keepread: an older engine's kept read does not
+                    #  exist, and there the consumer that left mid-read must return at once as before (no 2 s
+                    #  BRA 0 wait, no spill figure for a keep that never happens).
                     stream = (list(prompt) + out[gen0:] if phase == "slot" and gen0 is not None and len(out) > gen0
-                              else None)
+                              else list(prompt) if phase == "queued" and self.slot_keepread else None)
+                    # G10: a read the priority preemption cut (or a client that left mid-read): wait briefly for its
+                    #  BRA 0 kept=<n> here - the cut request re-queues behind the one it stepped aside for and comes
+                    #  back through pick_slot, which must find the slot free AND booked with what the read kept.
                     t_wait = time.monotonic()
-                    after = self._release_slot_when_done(slot, stream, sync_s=10.0 if spill is not None and stream
-                                                         else 0.0)   # freed at its BDONE (or, queued: at its BRA 0)
+                    after = self._release_slot_when_done(
+                        slot, stream,
+                        sync_s=10.0 if spill is not None and stream
+                        else 2.0 if self.slot_keepread and phase == "queued" and cancel.is_set() else 0.0)
+                    #  freed at its BDONE (or, queued: at its BRA 0)
                     if spill is not None and stream:
                         print(f"[saguaro] wrap spill: waited {(time.monotonic() - t_wait) * 1000:.0f} ms for slot {slot}'s "
                               f"BDONE ({'none: background wait' if after is None else f'{len(after)} tokens'})", flush=True)
@@ -2358,7 +2405,8 @@ class StrataEngine:
         """SAGUARO_SLOT_ADMIT: an admission the engine queued (`BQ <slot> 1`), up to its start, yielding None heartbeats.
         Returns {"start": True, "figures": ...} at `BRA <slot> 1`, {"start": False, "why": ...} at `BRA <slot> 0 <why>`;
         `BRE <slot> <why>` (refused) raises ValueError.  A cancel sends BSTOP once (the engine drops a queued admission
-        or stops its read at the next chunk, and answers BRA 0)."""
+        or stops its read at the next chunk, and answers BRA 0 - G10: a read that had read something keeps its part in
+        its slot and says `kept=<n>` on that line, and the returned dict carries it as "kept")."""
         q = self.slot_q[slot]
         beat = time.monotonic()
         stopped = False
@@ -2384,7 +2432,14 @@ class StrataEngine:
                     yield None
             elif line.startswith("BRA "):                    # BRA <slot> 1 prompt=N reused=R read_ms=M wait_ms=W
                 if f[2:3] != ["1"]:
-                    return {"start": False, "why": f[3] if len(f) > 3 else ""}
+                    out = {"start": False, "why": f[3] if len(f) > 3 else ""}
+                    for x in f[4:]:               # G10: `BRA <slot> 0 cancel kept=<n>`: the stopped read kept its part
+                        if x.startswith("kept="):  #  in the slot: the driver books it, the next BGEN continues there
+                            try:
+                                out["kept"] = max(0, int(x[5:]))
+                            except ValueError:
+                                pass
+                    return out
                 kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
 
                 def num(k, default=0.0):

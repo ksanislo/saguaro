@@ -11,6 +11,7 @@ import random
 import string
 import sys
 import io
+import tempfile
 import threading
 import time
 import unittest
@@ -22,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, EngineDied, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
+from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, EngineDied, IM_END, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
@@ -868,6 +869,51 @@ class PrometheusMetrics(unittest.TestCase):
             httpd.server_close()
 
 
+class ExpertRamGiveback(unittest.TestCase):
+    """ADDENDUM 6: the Monitor's Experts RAM cell reads the tier's current size against the full one its INFO
+    line claimed, and "gave back N GiB" - summed from the engine log's "the expert RAM tier gave X GiB back"
+    lines (engines/qfn/src/core/layer.cpp), read once each from where the engine's current start began - under a
+    lock, so two /metrics readers cannot both add the same window, and the sum restarts from the log's content if
+    the log is emptied mid-run rather than counting the lines that survive a second time."""
+
+    LINE = ("saguaro: KV streaming: the host copy grows by 2.00 GiB with 1.50 GiB of RAM available: "
+            "the expert RAM tier gave {} GiB back (2.50 asked)\n")
+
+    def test_summed_once_per_line_since_this_start(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "</think>\n\nok", max_context=CTX)
+        eng.stat = {"tok_s": 21.5, "vram_hit": 0.95, "ram_gb": 58.0, "time": 1.0}
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])     # (no log at all: no figure, not a zero)
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text(self.LINE.format("3.00"), encoding="utf-8")   # a line from an EARLIER start
+            eng.log_start = log.stat().st_size
+            eng.log_path = str(log)
+            self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])   # (what precedes the start is not this run's)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("saguaro: KV streaming: the host copy is pinned with cudaHostRegister\n")
+                f.write(self.LINE.format("1.25"))
+                f.write(self.LINE.format("1.75"))
+                f.write("half a line, read whole next time")             # (not a line end yet: not read)
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.0)
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.0)   # (each line read once)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(" ... and here it ends\n")                        # the half line completes: 1.25 + 1.75
+                f.write(self.LINE.format("0.50"))
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 3.5)
+            log.write_text(self.LINE.format("10.50"), encoding="utf-8")   # the log emptied mid-run: the counted lines
+            self.assertAlmostEqual(svc.metrics()["tiers"]["ram_gaveback_gb"], 10.5)  # are gone; what remains is read
+            #                                                                          again, but not counted twice
+            eng.log_start = log.stat().st_size                            # another start: its sum starts empty
+            self.assertNotIn("ram_gaveback_gb", svc.metrics()["tiers"])
+
+    def test_the_line_is_the_one_the_engine_prints(self):
+        """The line fed above is the format of the one the engine writes (engines/qfn/src/core/layer.cpp)."""
+        src = (ROOT / "engines/qfn" / "src" / "core" / "layer.cpp").read_text(encoding="utf-8")
+        self.assertIn('"expert RAM tier gave %.2f GiB back (%.2f asked)\\n"', src)
+
+
 class ReplyOpening(unittest.TestCase):
     """GEN gt=<n>: the prompt's last n tokens open the reply (the generation prompt) - the engine keeps the
     conversation's state before them, so the next request continues it even when this answer is dropped."""
@@ -976,7 +1022,8 @@ class NonFiniteEngine(MockEngine):
 
 class NonFiniteRetry(unittest.TestCase):
     """A NaN in the engine's numbers: nothing sent yet - the request runs once more (the engine has dropped that
-    conversation's state); an answer under way ends there as "length"; a second failure is an error."""
+    conversation's state); an answer under way ends there as an error (#827: what was sent stands); a second
+    failure is an error too."""
 
     def answer(self, fail):
         tok = ByteTokenizer()
@@ -989,7 +1036,7 @@ class NonFiniteRetry(unittest.TestCase):
                     out += v.text
                 elif kind == "done":
                     done = v
-        except ValueError as e:
+        except (ValueError, EngineDied) as e:
             err = str(e)
         return out, done, err, eng.calls
 
@@ -997,9 +1044,12 @@ class NonFiniteRetry(unittest.TestCase):
         out, done, err, calls = self.answer([0])
         self.assertEqual((out, done["finish"], err, calls), ("all good, and then some", "stop", None, 2))
 
-    def test_answer_under_way_ends_as_length(self):
+    def test_answer_under_way_ends_as_an_error(self):
+        # (#827: it used to end as "length", which a client reads as max_tokens reached; what was sent stands)
         out, done, err, calls = self.answer([8])
-        self.assertEqual((out, done["finish"], err, calls), ("all good", "length", None, 1))
+        self.assertEqual((out, done, calls), ("all good", None, 1))
+        self.assertIn("non-finite", err)
+        self.assertIn("cut there", err)
 
     def test_twice_is_an_error(self):
         out, done, err, calls = self.answer([0, 0])
@@ -1111,10 +1161,15 @@ class EngineDeath(unittest.TestCase):
             self.assertIn("stopped unexpectedly", text)
             self.assertTrue(text.rstrip().endswith("data: [DONE]"))
             self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
-            code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
+            import contextlib
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
             self.assertEqual(eng.restarts, 1)
             self.assertEqual(json.loads(text)["usage"]["completion_tokens"], 50)
+            self.assertIn("the engine had stopped (exit code not reported yet: it is still ending)", out.getvalue())
+            self.assertNotIn("exit code None", out.getvalue())
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1462,6 +1517,142 @@ class LiveRate(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class MayaOwnReadFields(unittest.TestCase):
+    """PLAN-s5-maya-new-read (audit parity item 1): GLM, DeepSeek and MiniMax append QFN's
+    `new_read=<n> read_ms=<ms>` to their PP lines - this request's own tokens read from where its read
+    started (never the reused / restored base) over the time that read has actually run.  The driver takes
+    those as the request's own progress when a line carries them - and an engine before the fields keeps
+    the pos - reuse fallback, untouched."""
+
+    @staticmethod
+    def harness(lines, multi=False):
+        """The real StrataEngine driver behind a fake engine and canned stdout lines (multi: already routed
+        to rid 7's queue, as _route would deliver them); `got` collects every on_read call the driver makes,
+        the way the Service's hook (run()) would see it."""
+        import io
+        import queue as queue_mod
+        from types import SimpleNamespace
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+        eng.can_stop = False
+        eng.max_context = 262144
+        eng.last = {}
+        eng._tls = threading.local()
+        got = []
+        eng._tls.on_read = lambda n, ts=None, ex=False, prov=False, rms=None: got.append((n, ts, ex, prov, rms))
+        if multi:
+            eng.multi = 2
+            eng._rids = iter([7])
+            eng._routes_lock = threading.Lock()
+            eng._sent = {}
+
+            class _Routes(dict):
+                # _generate_multi registers its rid's queue here: deliver the canned lines into it the moment
+                # it exists (the pump thread would normally bring them from the engine's stdout)
+                def __setitem__(self, rid, q):
+                    super().__setitem__(rid, q)
+                    for ln in lines:
+                        q.put(ln)
+
+            eng._routes = _Routes()
+        else:
+            eng.multi = 0
+            eng.lines = queue_mod.Queue()
+            for ln in lines:
+                eng.lines.put(ln)
+        return eng, got
+
+    def run_gen(self, eng, n=1):
+        return [t for t in eng.generate(list(range(n)), 1, {}, threading.Event()) if t is not None]
+
+    def test_glm_solo_takes_the_fields_and_their_clock(self):
+        # a GLM solo read of a continued conversation: 4,000 tokens read in 1,900 ms of running time while
+        # its chunk's wall mean says 4,000/s - the row's own rate is the engine's new_read over its read_ms
+        eng, got = self.harness([
+            "PP 12000 20000 2000.0 4000.0 8000 new_read=4000 read_ms=1900.0",
+            "PP 20000 20000 3200.0 3750.0 8000 new_read=12000 read_ms=3000.0",
+            "T 99",
+            "DONE 1 20000 3200.0 5.0 stop 0 0 8000 12 20"])
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [4000, 12000])              # the engine's own counts
+        self.assertEqual([g[4] for g in got], [1900.0, 3000.0])           # ... each with its own running time
+        self.assertAlmostEqual(got[0][1], 4000 / 1.9)                     # its rate: new_read over read_ms
+        self.assertAlmostEqual(eng._tls.own_pp[1], 12000 / 3.0)           # the last step's pair is the live one
+
+    def test_ds4_solo_new_read_beats_a_wrong_reuse_field(self):
+        # a DS4 restored conversation whose read reports its own figures: a restored 200,520-token chat, 3,154
+        # tokens read - pos minus a reuse field of 0 (what the old path had to work with) would count the whole
+        # restored prefix as a read; the fields say 100 / 3,154 and the driver takes exactly those
+        eng, got = self.harness([
+            "PP 200620 203675 3000.0 450.0 0 new_read=100 read_ms=2900.0",
+            "PP 203674 203675 8000.0 480.0 0 new_read=3154 read_ms=7900.0",
+            "T 99",
+            "DONE 1 203675 8100.0 5.0 stop 0 0 200520 12 20"])
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [100, 3154])                # the engine's own counts, step by step
+        self.assertEqual(got[1][4], 7900.0)                               # its read's own running time
+        self.assertAlmostEqual(got[1][1], 3154 / 7.9)
+
+    def test_ds4_solo_engine_before_the_fields_falls_back(self):
+        # an engine before the fields: no new_read anywhere, so the pos - reuse fallback keeps working as before
+        eng, got = self.harness([
+            "PP 3000 6000 1000.0 1000.0 2000",
+            "PP 6000 6000 2500.0 2400.0 2000",
+            "T 99",
+            "DONE 1 6000 2600.0 5.0 stop 0 0 2000 12 20"])
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [1000, 4000])               # counted from the reuse base, as before
+        self.assertIsNone(got[0][4])                                      # (no engine clock on this path)
+        self.assertEqual(got[0][1], 1000.0)                               # (the line's own tok/s mean)
+
+    def test_mm3_multi_takes_the_fields_on_the_rid_tagged_line(self):
+        # MiniMax --parallel: the PP carries its rid first; the same fields after the reuse base
+        eng, got = self.harness([
+            "PP 7 200620 203675 3000.0 450.0 200520 new_read=100 read_ms=2900.0",
+            "PP 7 203674 203675 8000.0 480.0 200520 new_read=3154 read_ms=7900.0",
+            "T 7 99",
+            "DONE 7 1 203675 8100.0 5.0 stop 0 0 200520 12 20"], multi=True)
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [100, 3154])
+        self.assertEqual([g[4] for g in got], [2900.0, 7900.0])
+        self.assertAlmostEqual(got[1][1], 3154 / 7.9)
+
+    def test_mm3_multi_engine_before_the_fields_falls_back(self):
+        eng, got = self.harness([
+            "PP 7 3000 6000 1000.0 1000.0 2000",
+            "PP 7 6000 6000 2500.0 2400.0 2000",
+            "T 7 99",
+            "DONE 7 1 6000 2600.0 5.0 stop 0 0 2000 12 20"], multi=True)
+        self.assertEqual(self.run_gen(eng), [99])
+        self.assertEqual([g[0] for g in got], [1000, 4000])
+        self.assertIsNone(got[0][4])
+
+    def test_the_service_records_the_engine_pair(self):
+        # the copy of the QFN case at the Service level: the monitor's request row takes the read's own pair -
+        # no wall clock of the turn, no subtraction (GLM's solo shape; no RDONE line, so the steps' pair stands)
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        eng, _ = self.harness([
+            "PP 200620 203675 3000.0 450.0 0 new_read=100 read_ms=2900.0",
+            "PP 203674 203675 8000.0 480.0 0 new_read=3154 read_ms=7900.0",
+            "T 99",
+            "DONE 1 203675 8100.0 5.0 stop 0 0 200520 12 20"])
+        t = [1000.0]
+        with unittest.mock.patch("serve.server.time.time", lambda: t[0]):
+            stat = RequestStat()
+            stat.started, stat.at_engine = 1.0, True
+            svc.running.add(stat)
+            svc.status.update(busy=True)
+            svc._read_start(stat)
+            eng._tls.on_read = lambda n, ts=None, ex=False, prov=False, rms=None: svc._note_read(
+                stat, n, ts, ex, prov, rms)
+            self.run_gen(eng)
+            self.assertEqual(stat.read_pos, 3154)                         # only the read's own tokens
+            self.assertEqual(svc._read_counted(stat), 3154)
+            self.assertEqual((stat.read_eng_n, stat.read_eng_ms), (3154, 7900.0))   # its own pair
+            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154 / 7.9)
 
 
 class SharedSettings(unittest.TestCase):
@@ -2256,6 +2447,181 @@ class RequestBodies(unittest.TestCase):
 
     def test_the_listen_backlog(self):
         self.assertGreaterEqual(self.httpd.request_queue_size, 256)
+
+
+class KeyPriority(unittest.TestCase):
+    """1.2.5 (S9): a per-API-key priority.  An "api_key" entry may be an object that gives that key a default queue
+    priority, a ceiling ("max_priority") its requests cannot pass, and a name the logs and the Monitor call it (never
+    the key).  A plain string key - "k1", "k1,k2", or one in a list - keeps meaning no priority, no ceiling and no
+    name, exactly as before.  The level a request runs at comes from: body "priority" > the X-Saguaro-Priority header
+    > the key's default > the config's default > normal; then the key's max_priority caps whatever that came to."""
+
+    def _svc(self):
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
+                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def test_key_objects_parsed(self):
+        from serve.server import key_entries, PRIORITY_HIGH, PRIORITY_LOW
+        e = key_entries([{"key": "ag", "priority": "low", "max_priority": "low", "name": "agents"},
+                         {"key": "dev", "priority": "high", "name": "me"}])
+        self.assertEqual(e[0], {"key": "ag", "priority": PRIORITY_LOW, "max_priority": PRIORITY_LOW, "name": "agents"})
+        self.assertEqual(e[1], {"key": "dev", "priority": PRIORITY_HIGH, "max_priority": None, "name": "me"})
+        one = key_entries([{"key": "x", "name": "solo"}])[0]        # only a name: no priority, no ceiling
+        self.assertEqual((one["priority"], one["max_priority"], one["name"]), (None, None, "solo"))
+        self.assertEqual(key_entries([{"key": "cap", "max_priority": "low"}])[0]["max_priority"], PRIORITY_LOW)
+        self.assertEqual(key_entries(None), [])                     # no key at all: no entries
+
+    def test_strings_keep_working_unchanged(self):
+        from serve.server import key_entries, key_list
+        self.assertEqual(key_list("k1, k2"), ["k1", "k2"])          # llama.cpp's comma form
+        self.assertEqual(key_list(["a,b"]), ["a,b"])                # a list in the config: a key with a comma in it
+        self.assertEqual(key_list(""), [])
+        self.assertEqual(key_entries("k1,k2"),                      # a plain key: no priority, no ceiling, no name
+                         [{"key": "k1", "priority": None, "max_priority": None, "name": None},
+                          {"key": "k2", "priority": None, "max_priority": None, "name": None}])
+        # an object entry contributes just its key to the plain key list
+        self.assertEqual(key_list([{"key": "ag", "priority": "low", "name": "agents"}, "plain"]), ["ag", "plain"])
+
+    def test_a_bad_priority_is_a_clear_startup_error(self):
+        from serve.server import key_entries
+        for bad in ("urgent", "background", "idle", 5, True, {"p": 1}):    # any value that is not the three names
+            with self.assertRaises(ValueError, msg=repr(bad)) as cm:
+                key_entries([{"key": "agents", "priority": bad}])
+            self.assertIn("agents", str(cm.exception))                      # names the key ...
+            self.assertIn('priority: "high", "normal" or "low"', str(cm.exception))   # ... and the allowed names
+        with self.assertRaises(ValueError) as cm:                           # max_priority is checked the same way
+            key_entries([{"key": "agents", "max_priority": "urgent"}])
+        self.assertIn("agents", str(cm.exception))
+
+    def test_each_step_of_the_order(self):
+        from serve.server import PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL
+        svc = self._svc()
+        req = {"messages": [], "priority": "normal", "_priority_header": "low", "_key_priority": PRIORITY_HIGH}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_NORMAL)         # the body wins the header
+        req = {"messages": [], "_priority_header": "high", "_key_priority": PRIORITY_LOW}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)           # the header wins the key's default
+        req = {"messages": [], "_key_priority": PRIORITY_LOW}       # the key's default ...
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        svc.priority_default = PRIORITY_HIGH                        # ... beats the config's default ...
+        req = {"messages": [], "_key_priority": PRIORITY_LOW}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        req = {"messages": []}                                      # ... which beats normal when the key has none
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)
+        svc.priority_default = None
+        req = {"messages": []}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_NORMAL)         # nothing said anywhere: normal
+
+    def test_the_ceiling_caps_a_body_high_and_logs_once_per_key(self):
+        import contextlib
+        from serve.server import PRIORITY_HIGH, PRIORITY_LOW
+        svc = self._svc()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+            svc.check_request(req)
+            self.assertEqual(req["_priority"], PRIORITY_LOW)        # a body "high" is held to the key's ceiling
+            req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+            svc.check_request(req)                                  # again on the same key: still low ...
+            self.assertEqual(req["_priority"], PRIORITY_LOW)
+        log = out.getvalue()
+        self.assertIn("key 'agents': priority high asked, low allowed", log)   # named by the key's name
+        self.assertEqual(log.count("priority high asked"), 1)       # ... but the line is written once per key
+        req = {"messages": [], "priority": "low", "_key_max_priority": PRIORITY_HIGH}
+        svc.check_request(req)                                      # a ceiling never lifts a lower ask
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        # a key with no name is logged by a short hash of it, never the key itself
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            svc.check_request({"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW,
+                               "_key_label": "a1b2c3"})
+        self.assertIn("key 'a1b2c3': priority high asked, low allowed", out2.getvalue())
+
+
+class KeyPriorityHTTP(unittest.TestCase):
+    """The same through the real handler: the key that authenticated a request gives it its default priority, its
+    ceiling caps a body "high", and the Monitor's request line shows the key's NAME - never the key itself."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.svc = Service(RecordingEngine(cls.tok, "</think>\n\nhello", max_context=CTX), cls.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, body, headers=None):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def last_row(self):
+        hist = list(self.svc.history)
+        return hist[-1] if hist else None
+
+    def test_the_key_default_runs_the_request_and_its_name_is_in_the_request_line(self):
+        self.svc.api_key = [{"key": "secret-ag-key", "priority": "low", "name": "agents"}]
+        try:
+            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                             {"Authorization": "Bearer secret-ag-key"})
+            self.assertEqual(s, 200)
+            row = self.last_row()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["key"], "agents")                  # the Monitor shows the key's name ...
+            self.assertEqual(row["priority"], "low")                # ... and the key's default level
+            self.assertNotIn("secret-ag-key", json.dumps(row))      # ... and never the key itself
+            reqs = json.dumps(self.svc.metrics()["requests"])
+            self.assertIn("agents", reqs)
+            self.assertNotIn("secret-ag-key", reqs)
+        finally:
+            self.svc.api_key = ""
+
+    def test_the_ceiling_caps_a_body_high_through_the_handler(self):
+        import contextlib
+        self.svc.api_key = [{"key": "capkey", "max_priority": "low", "name": "agents"}]
+        self.svc._cap_said = set()                                  # (this server ran other tests: a fresh slate)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):                   # the once-per-key cap line is the server's print
+                s, _ = self.post({"model": "m", "stream": False, "priority": "high",
+                                  "messages": [{"role": "user", "content": "hi"}]},
+                                 {"Authorization": "Bearer capkey"})
+            self.assertEqual(s, 200)
+            self.assertEqual(self.last_row()["priority"], "low")    # the body's "high" held to the ceiling
+            self.assertIn("key 'agents': priority high asked, low allowed", out.getvalue())
+        finally:
+            self.svc.api_key = ""
+
+    def test_a_plain_key_request_is_unaffected(self):
+        self.svc.api_key = "plainkey"
+        try:
+            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                             {"Authorization": "Bearer plainkey"})
+            self.assertEqual(s, 200)
+            row = self.last_row()
+            self.assertIsNone(row["key"])                           # a string key names nothing
+            self.assertEqual(row["priority"], "normal")             # and asks for no level
+            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                             {"Authorization": "Bearer wrong"})
+            self.assertEqual(s, 401)                                # a wrong key still refused
+        finally:
+            self.svc.api_key = ""
+
 
 class TestCarryEmbeddings(unittest.TestCase):
     def test_the_job_thread_sees_the_request_threads_image_file(self):
@@ -3284,7 +3650,9 @@ class EngineEndTests(unittest.TestCase):
 
 
 class Inkling2Lines(unittest.TestCase):
-    """saguaro-ik2 reads temperature, top_p, top_k, seed and spec on a GEN line, and no PAUSE / WRAP: nothing else goes."""
+    """saguaro-ik2 reads temperature, top_p, top_k, seed and spec on a GEN line, and no WRAP: nothing else goes
+    there.  (G9: it says `pause` with its READY, so the fair slices cut its requests with PAUSE like GLM's -
+    that line rides beside the protocol, never on the GEN.)"""
     EVERY = {"temperature": 0.7, "top_p": 0.9, "top_k": 20, "min_p": 0.05, "seed": 7, "repetition_penalty": 1.1,
              "presence_penalty": 0.5, "_think_budget": 512, "_think_end": 9, "_think_soft": 400, "_think_stops": ",1,2",
              "turbo": {"drop": 2, "skip": "ram"}, "_gen_tail": 3, "logprobs": True, "top_logprobs": 3,
@@ -3561,5 +3929,325 @@ class QfnBoundedShutdown(unittest.TestCase):
         self.assertIsNone(engine.proc)
 
 
+class GlmQuotedReasoning(unittest.TestCase):
+    def test_chat_completion_preserves_reasoning_boundary(self):
+        tok = LiteralSpecials.GlmTok()
+        template = ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")
+        answer = "Final answer shows `<think>` as syntax."
+        for reasoning in ('Refer to `</think>` and "</think>" in the explanation.',
+                          'The user said "show a literal tag."'):
+            with self.subTest(reasoning=reasoning):
+                engine = MockEngine(tok, reasoning + "</think>" + answer, max_context=CTX)
+                httpd = serve(Service(engine, tok, template), port=0)
+                try:
+                    for stream in (True, False):
+                        with self.subTest(stream=stream):
+                            body = {"model": "m", "messages": [{"role": "user", "content": "Explain"}],
+                                    "stream": stream, "reasoning_effort": "high"}
+                            req = urllib.request.Request(
+                                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+                            )
+                            with urllib.request.urlopen(req, timeout=10) as response:
+                                if stream:
+                                    choices = [
+                                        json.loads(line[6:])["choices"][0] for line in response
+                                        if line.startswith(b"data: {")
+                                    ]
+                                    messages = [choice["delta"] for choice in choices]
+                                else:
+                                    choices = json.load(response)["choices"]
+                                    messages = [choices[0]["message"]]
+                            self.assertEqual(choices[-1]["finish_reason"], "stop")
+                            self.assertEqual("".join(m.get("reasoning_content", "") for m in messages), reasoning)
+                            self.assertEqual("".join(m.get("content", "") for m in messages), answer)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+
+class GlmToolProtocol(unittest.TestCase):
+    def test_serialized_markup_in_undeclared_argument(self):
+        tok = LiteralSpecials.GlmTok()
+        engine = MockEngine(tok, "", max_context=CTX)
+        httpd = serve(Service(engine, tok, ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")), port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+        schema = {"type": "object", "properties": {
+            "operation": {"type": "string"}, "record_id": {"type": "integer"},
+            "version": {"type": "string"}, "payload": {"type": "string"},
+        }, "required": ["operation"]}
+        expected = {"operation": "edit", "record_id": 123, "version": "r1",
+                    "payload": "Preserve <arg_key>example</arg_key> in this text."}
+        valid = "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in expected.items())
+        corrupt = "<arg_key>edit</arg_key><arg_value>operation</arg_key><arg_value>edit"
+        cases = (
+            ("closed schema", corrupt + "</arg_value>", {**schema, "additionalProperties": False}, None),
+            ("unclosed value", valid + corrupt, schema, None),
+            ("valid", valid, schema, expected),
+            ("extra value", valid + "<arg_key>extra</arg_key><arg_value>plain</arg_value>",
+             schema, {**expected, "extra": "plain"}),
+            ("open schema", valid + corrupt + "</arg_value>",
+             {**schema, "additionalProperties": True}, {**expected, "edit": "operation</arg_key><arg_value>edit"}),
+        )
+        for label, args, parameters, want in cases:
+            for stream in (False, True):
+                with self.subTest(case=label, stream=stream):
+                    engine.script = tok.encode(f"<tool_call>update_record{args}</tool_call>" + IM_END, parse_special=True)
+                    body = {"model": "m", "messages": [{"role": "user", "content": "Call the fixture tool."}],
+                            "tools": [{"type": "function", "function": {"name": "update_record", "parameters": parameters}}],
+                            "reasoning_effort": "none", "stream": stream, "max_tokens": 1024}
+                    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                                     headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            status = response.status
+                            if stream:
+                                chunks = [json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                                error = next((c["error"] for c in chunks if "error" in c), {})
+                                choices = [c["choices"][0] for c in chunks if "choices" in c]
+                                sent = "".join(call["function"].get("arguments", "") for c in choices
+                                               for call in c["delta"].get("tool_calls", []))
+                                finish = choices[-1]["finish_reason"]
+                            else:
+                                choice = json.load(response)["choices"][0]
+                                sent = choice["message"]["tool_calls"][0]["function"]["arguments"]
+                                finish = choice["finish_reason"]
+                                error = {}
+                    except urllib.error.HTTPError as response:
+                        with response:
+                            status = response.code
+                            error = json.load(response)["error"]
+                        sent, finish = "", None
+                    if want is None:
+                        self.assertEqual(status, 200 if stream else 400)
+                        self.assertIn("does not match the expected", error.get("message", ""))
+                        self.assertNotIn('"edit":', sent)
+                        self.assertIsNone(finish)
+                    else:
+                        self.assertEqual(status, 200)
+                        self.assertEqual(error, {})
+                        self.assertEqual(finish, "tool_calls")
+                        self.assertEqual(json.loads(sent), want)
+
+    def test_streaming_quoted_value_of_a_held_field(self):
+        # The jstr arm (#1412's note): a rewriter that quotes string values as they stream (DsmlRewriter) and
+        # the reject gate have never shipped together (and dsml=True takes no schemas), so the parser is built
+        # with both flags and the schema a future pair would pass.  An undeclared field's pieces wait with its
+        # "name": prefix: neither may leave ahead of the markup check of the whole value.
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+
+        def fresh():
+            parser = OutputParser(thinking=False, stream_tools=True, dsml=True, reject_tool_protocol=True)
+            parser.schemas = {"update_record": {"name": "update_record", "parameters": {
+                "type": "object", "properties": {"operation": {"type": "string"}},
+                "additionalProperties": False}}}
+            return parser
+
+        def args_of(events):
+            return "".join(e.text for e in events if e.kind == "tool_args")
+
+        head = CALL_START + "update_record<arg_key>edit</arg_key><arg_value>"
+        parser = fresh()
+        sent = args_of(parser.feed(head))
+        sent += args_of(parser.feed('"ope'))
+        self.assertEqual((sent, args_of(parser.feed('ration'))), ("{", ""))    # held: the key has not left either
+        sent += args_of(parser.feed('"</arg_value>'))                          # check passed: prefix + pieces
+        self.assertEqual(sent, '{"edit":"operation"')
+        sent += args_of(parser.feed(CALL_END))
+        self.assertEqual(json.loads(sent), {"edit": "operation"})
+
+        parser = fresh()                                                       # the closed value smuggles markup
+        sent = args_of(parser.feed(head + '"a'))
+        args_of(parser.feed("</arg_key>b"))
+        with self.assertRaises(ValueError):
+            parser.feed('"</arg_value>')
+        self.assertEqual(sent, "{")                                            # no key, no pieces, no rejection bypassed
+
+        parser = fresh()                                                       # the call ends inside the string
+        sent = args_of(parser.feed(head + '"abc'))
+        sent += args_of(parser.finish())
+        self.assertEqual(json.loads(sent), {"edit": "abc"})
+
+        parser = fresh()                                                       # ... with markup in its held pieces
+        args_of(parser.feed(head + '"a</arg_key>b'))
+        with self.assertRaises(ValueError):
+            parser.finish()
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllowNetworks(unittest.TestCase):
+    """The config's "allow" (--allow / SAGUARO_ALLOW): the client networks the server answers; others are closed
+    before a byte is read (Server.verify_request).  Loopback always gets in; empty = every client."""
+
+    def test_parse(self):
+        from serve.server import parse_allow
+        self.assertEqual(parse_allow(None), [])
+        self.assertEqual(parse_allow(""), [])
+        self.assertEqual(parse_allow([]), [])
+        self.assertEqual([str(n) for n in parse_allow("192.168.40.0/22, 10.0.0.5")], ["192.168.40.0/22", "10.0.0.5/32"])
+        self.assertEqual([str(n) for n in parse_allow(["192.168.41.7/22"])], ["192.168.40.0/22"])   # (strict=False)
+        with self.assertRaises(ValueError):
+            parse_allow("192.168.400.0/22")
+
+    def test_allowed(self):
+        from serve.server import client_allowed, parse_allow
+        nets = parse_allow("192.168.40.0/22")
+        self.assertTrue(client_allowed("203.0.113.9", []))            # (no list: every client, as before)
+        self.assertTrue(client_allowed("192.168.42.20", nets))        # (inside the /22)
+        self.assertFalse(client_allowed("192.168.44.1", nets))        # (just outside it)
+        self.assertTrue(client_allowed("127.0.0.1", nets))            # (this PC, always)
+        self.assertTrue(client_allowed("::1", nets))
+        self.assertTrue(client_allowed("::ffff:192.168.41.5", nets))  # (IPv4 on a dual-stack socket)
+        self.assertFalse(client_allowed("::ffff:8.8.8.8", nets))
+        self.assertFalse(client_allowed("fe80::1%eth0", nets))        # (a scoped IPv6 outside the IPv4 list)
+        self.assertFalse(client_allowed("not-an-address", nets))
+
+    def test_verify_request_refuses_and_logs_once(self):
+        from serve.server import Server, parse_allow
+        import http.server
+        httpd = Server(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        try:
+            httpd.allow = parse_allow("192.168.40.0/22")
+            out = io.StringIO()
+            with unittest.mock.patch("sys.stdout", out):
+                self.assertTrue(httpd.verify_request(None, ("192.168.41.1", 5000)))
+                self.assertFalse(httpd.verify_request(None, ("10.1.2.3", 5000)))
+                self.assertFalse(httpd.verify_request(None, ("10.1.2.3", 5001)))
+            self.assertEqual(out.getvalue().count("refused a connection from 10.1.2.3"), 1)
+        finally:
+            httpd.server_close()
+
+
+class NetworkSettings(unittest.TestCase):
+    """Settings > Network (GET/POST /api/network): the client networks the server answers (the config's "allow")
+    and the low-priority idle grace (SAGUARO_PRIORITY_IDLE_S, default 5).  Both saved into the run config like the
+    port - the entries checked like parse_allow does - and followed at once, no restart.  The refusing of a client
+    itself is AllowNetworks'; here it is the settings API."""
+
+    def setUp(self):
+        import tempfile
+        from serve.server import parse_allow
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = Path(self.tmp.name) / "maya-test.json"
+        self.cfg.write_text(json.dumps({"exe": "strata", "args": ["--max-context", "32768"],
+                                        "allow": ["192.168.40.0/22"]}, indent=1))
+        os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.config_path = str(self.cfg)
+        self.httpd = serve(self.svc, port=0, allow=parse_allow(json.loads(self.cfg.read_text())["allow"]))
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+        os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
+
+    def req(self, method, path="/api/network", body=None, headers=None):
+        h = {"Content-Type": "application/json"} if body is not None else {}
+        h.update(headers or {})
+        r = urllib.request.Request(self.base + path, method=method, headers=h,
+                                   data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def saved(self):
+        return json.loads(self.cfg.read_text())
+
+    def test_get_reports_the_applied_list_the_grace_and_a_config(self):
+        code, b = self.req("GET")
+        self.assertEqual((code, b["allow"], b["saved"]), (200, ["192.168.40.0/22"], True))
+        self.assertEqual(b["idle_s"], 5.0)                    # (SAGUARO_PRIORITY_IDLE_S unset: the default 5)
+
+    def test_allow_saved_to_the_config_and_followed_at_once(self):
+        code, b = self.req("POST", body={"allow": ["192.168.41.7/22", "10.0.0.5"]})
+        # (as parse_allow reads them: a host address carries /32)
+        self.assertEqual((code, b), (200, {"allow": ["192.168.40.0/22", "10.0.0.5/32"]}))
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22", "10.0.0.5/32"])
+        self.assertEqual(self.saved()["args"], ["--max-context", "32768"])     # (the rest kept)
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertTrue(self.httpd.verify_request(None, ("192.168.41.1", 5000)))    # (inside the /22)
+            self.assertFalse(self.httpd.verify_request(None, ("203.0.113.9", 5000)))    # (outside it, from now)
+
+    def test_allow_emptied_back_to_every_client(self):
+        code, b = self.req("POST", body={"allow": []})
+        self.assertEqual((code, b), (200, {"allow": []}))
+        self.assertEqual(self.saved()["allow"], [])
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            self.assertTrue(self.httpd.verify_request(None, ("203.0.113.9", 5000)))
+
+    def test_a_bad_entry_is_refused_with_nothing_saved(self):
+        for value in (["192.168.400.0/22"], ["192.168.40.0/22", "not-a-network"], "everything", {"x": 1}):
+            code, b = self.req("POST", body={"allow": value})
+            self.assertEqual(code, 400, value)
+            self.assertIn("allow", b["error"]["message"])
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22"])            # (as it was)
+
+    def test_grace_saved_and_followed_at_once(self):
+        from serve.server import priority_idle_seconds
+        code, b = self.req("POST", body={"priority_idle_s": 2.5})
+        self.assertEqual((code, b), (200, {"idle_s": 2.5}))
+        self.assertEqual(self.saved()["priority_idle_s"], 2.5)
+        self.assertEqual(priority_idle_seconds(), 2.5)          # (the queue re-reads it on every grant check)
+        code, _ = self.req("POST", body={"priority_idle_s": 0})               # (0 = no grace)
+        self.assertEqual((self.saved()["priority_idle_s"], priority_idle_seconds()), (0, 0.0))
+
+    def test_a_bad_grace_is_refused_with_nothing_saved(self):
+        for value in ("x", -1, 3601, None, True):
+            code, _ = self.req("POST", body={"priority_idle_s": value})
+            self.assertEqual(code, 400, value)
+        self.assertNotIn("priority_idle_s", self.saved())
+        self.assertIsNone(os.environ.get("SAGUARO_PRIORITY_IDLE_S"))
+
+    def test_both_fields_or_one(self):
+        code, b = self.req("POST", body={"port": 8080})
+        self.assertEqual(code, 400)
+        self.assertIn("priority_idle_s", b["error"]["message"])
+        code, b = self.req("POST", body={"allow": [], "priority_idle_s": 1})
+        self.assertEqual((code, b), (200, {"allow": [], "idle_s": 1.0}))
+
+    def test_only_the_apps_own_page_may_change_it(self):
+        code, _ = self.req("POST", body={"allow": []}, headers={"Origin": "http://elsewhere.example"})
+        self.assertEqual(code, 403)
+        self.assertEqual(self.saved()["allow"], ["192.168.40.0/22"])
+
+    def test_without_a_config_nothing_can_be_saved(self):
+        self.svc.config_path = None
+        for body in ({"allow": []}, {"priority_idle_s": 5}):
+            code, b = self.req("POST", body=body)
+            self.assertEqual(code, 400, body)
+            self.assertIn("without a config", b["error"]["message"])
+
+    def test_under_a_supervisor_the_supervisor_owns_the_server(self):
+        self.svc.supervisor = "llama-swap"
+        code, b = self.req("POST", body={"allow": []})
+        self.assertEqual(code, 409)
+        self.assertIn("llama-swap", b["error"]["message"])
+
+    def test_the_config_key_starts_where_the_page_left_it(self):
+        from serve.server import apply_server_env, priority_idle_seconds
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({"priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 7.5)
+        with unittest.mock.patch.dict(os.environ, {"SAGUARO_PRIORITY_IDLE_S": "1"}, clear=True):
+            apply_server_env({"priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 1.0)      # (the environment keeps the lead)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({"env": {"SAGUARO_PRIORITY_IDLE_S": "1.5"}, "priority_idle_s": 7.5})
+            self.assertEqual(priority_idle_seconds(), 1.5)      # (as over every server setting, the config's env leads)
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            apply_server_env({})
+            self.assertEqual(priority_idle_seconds(), 5.0)      # (and the default stays 5)

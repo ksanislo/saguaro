@@ -417,7 +417,7 @@ def priority_idle_seconds() -> float:
     """SAGUARO_PRIORITY_IDLE_S (5): the idle rule (R122) - a low request starts, or resumes after a pause, only
     when nothing normal or high runs or waits AND none finished in the last this many seconds (0 = no grace):
     a person's follow-up a few seconds after an answer finds the model where they left it."""
-    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4: parks are fast now; 0 once a read can pause between layers)
+    return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch read is cut only where its leg keeps it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read - the P125m layer pause on the old-school leg - or keeps_stopped_batch_read - G10's slot keep on the slot-admit leg; an engine saying neither word drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
 
 
 class FairLock:
@@ -574,6 +574,22 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
     def unclaim_yield(self):
         with self._cv:
             self._yields = max(0, self._yields - 1)
+
+    def regrade_held(self, p: int):
+        """(the runner's own thread, at a pause point - task f1) its running grant moves to level p: the
+        conversation's own priority was set while this answer ran.  The (level, thread) pairs keep finding
+        this request's entry: the `yield_place` that follows releases it at p, and the idle rule and
+        `_last_normal` count the level the answer really runs at from here.  A place in line is never touched
+        from another thread: a request that was already queued when the level was set keeps the claim it
+        made and moves at its first pause point like a running one."""
+        tid = threading.get_ident()
+        with self._cv:
+            for i in range(len(self._held) - 1, -1, -1):
+                if self._held[i][1] == tid:                 # (this thread's grant, newest first, as in _unhold)
+                    if self._held[i][0] != p:
+                        self._held[i] = (p, tid)
+                        self._cv.notify_all()               # (what runs changed: the idle rule and the
+                    break                                   #  stepping-aside decisions around it deserve a look)
 
     def _unhold(self, p):
         """Giving one `_held` entry back (called under the lock): THIS thread's grant first - the (level, thread)
@@ -846,6 +862,20 @@ class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
 
 
+class EngineFault(EngineDied):
+    """The engine ended an answer itself because of an error - a GPU's fault, a failed decode step, numbers gone
+    non-finite - with nothing asking it to stop (#827: the server called that "length", as if max_tokens had been
+    reached).  Nothing catches it by name: it is caught as an EngineDied, so the request ends as an error with no
+    finish reason, and the engine ends after it (its END line) - the next request starts a fresh one.
+    engine_fault and restarts mark the kind for a reader that wants it; nothing here reads them."""
+    engine_fault = True                                  # (tells it from other failures)
+
+    def __init__(self, message: str, restarts: bool = False):
+        super().__init__(message)
+        self.restarts = restarts
+        self.partial_text, self.partial_reasoning = "", ""
+
+
 class EngineStartFailed(RuntimeError):
     """The engine process died before it said READY (P125m phase 2): the crash page shows its exit code and its
     last engine-log lines, so it carries them (`exit_code`, from the process; `lines`, the engine's own ~20 lines
@@ -905,6 +935,24 @@ THINK_RESTARTS = 2
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
+# Inkling 2, thinking off, a picture in the request (Service.prepare): the prompt opens the model's own thinking
+# segment, and run() leaves that reasoning out of the answer.  This is that prompt's end - and run()'s sign for it.
+IK2_HIDDEN_THINK = "<|message_model|><|content_thinking|>"
+# Inkling 2, thinking off, text (Service.prepare): the prompt opens the answer's text segment.  The model may still
+# write a note of its reasoning there and answer in a second message: run() reads that note as the reasoning
+# (OutputParser's inkling_note, InklingRewriter's `note`).
+IK2_TEXT_PREFILL = "<|message_model|><|content_text|>"
+
+
+def without_reasoning(answer):
+    """Service.run's events without the reasoning's (Inkling 2's hidden thinking); closed with it."""
+    try:
+        for item in answer:
+            if not (isinstance(item, tuple) and item[0] == "event" and getattr(item[1], "kind", None) == "reasoning"):
+                yield item
+    finally:
+        answer.close()
+
 # A model whose thinking ends the turn even after the restarts above leaves nothing for the answer; the turn goes out
 # with a reasoning block and no content at all, which an agent client retries as an empty answer.  As the loop guard
 # does (LOOP_STOP_NOTE), the turn says so in one line instead of ending empty.
@@ -1491,6 +1539,50 @@ def engine_log_tail(log: str | None, offset: int = 0, n: int = 20) -> list:
     return [x.rstrip()[:500] for x in text.splitlines() if x.strip()][-n:]
 
 
+# ADDENDUM 6: when KV streaming needs more RAM for a K/V host copy than is free, the engine shrinks the expert
+# RAM tier and says so - "the expert RAM tier gave %.2f GiB back (%.2f asked)" (engines/qfn/src/core/layer.cpp).
+# What those lines add up to since this start is the Monitor's Experts RAM cell ("current / full GB", its tooltip
+# naming the sum): read from the engine's log as they are written, each line once, the same incremental tail the
+# QFN driver uses for its conversation-cache lines (engines/qfn/serve/server.py, ConvCacheLog).
+EXPERT_RAM_GAVEBACK = re.compile(r"the expert RAM tier gave (\d+(?:\.\d+)?) GiB back")
+
+
+class ExpertRamGaveback:
+    """GiB the expert RAM tier has given back since the engine's current start, summed from its log lines."""
+    READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+
+    def __init__(self):
+        self.key, self.pos, self.gb = None, 0, 0.0
+        self.lock = threading.Lock()                    # poll reads the file AND adds to the sum: two /metrics
+                                                        # readers (two tabs) hitting it at once must not each
+                                                        # add the same window (unlike the ConvCacheLog it copies,
+                                                        # whose snapshot state is idempotent, a sum is not)
+
+    def poll(self, path, start) -> float:
+        """The sum after the log's new lines; `start` is where the engine's current run began in it."""
+        with self.lock:
+            if not path or start is None:
+                return self.gb if self.key == (path, start) else 0.0
+            if self.key != (path, start):               # another start of the engine: its sum starts empty
+                self.key, self.pos, self.gb = (path, start), start, 0.0
+            try:
+                size = os.path.getsize(path)
+                if size < self.pos:                     # the log was emptied or replaced: its counted lines are
+                    self.pos, self.gb = 0, 0.0          # gone, so the sum restarts from what the file now holds
+                if size - self.pos > self.READ_MAX:     # grew faster than the Monitor polls: the newest window
+                    self.pos = size - self.READ_MAX
+                with open(path, "rb") as f:
+                    f.seek(self.pos)
+                    data = f.read(size - self.pos)
+            except OSError:
+                return self.gb
+            end = data.rfind(b"\n") + 1                 # whole lines only: the rest is read next time
+            self.pos += end
+            for m in EXPERT_RAM_GAVEBACK.finditer(data[:end].decode("utf-8", "replace")):
+                self.gb += float(m.group(1))
+            return self.gb
+
+
 # Windows NTSTATUS codes of a process the system ended (a crash, not an exit the engine chose): the same table the
 # batch driver keeps (engines/qfn/serve/server.py), so both engines' crashes say the same thing on the page.
 _WIN_CRASH = {0xC0000135: "a DLL the program needs was not found", 0xC00000FD: "stack overflow",
@@ -1572,6 +1664,7 @@ class StrataEngine:
         except (OSError, ValueError):
             self.info["version"] = None
         head = []                        # its other lines before READY (saguaro-ik2's start lines)
+        keepread_said = False            # its READY carried the word `keepread` (below: the words are the truth)
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
                 print("[saguaro] " + line[5:].strip(), flush=True)
@@ -1579,7 +1672,9 @@ class StrataEngine:
                 head.append(line)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
+                    k, eq, v = kv.partition("=")
+                    if not eq or not k:      # (a sentence after INFO - saguaro-ik2's "INFO hand-offs between GPUs: ..."
+                        continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
@@ -1594,9 +1689,18 @@ class StrataEngine:
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 # P124h: GLM keeps a cancelled prompt read (#573), so solo reads can pause too; maya-metal drops one, so it does not
                 self.keeps_stopped_read = self.can_pause and Path(exe).name.lower() != "maya-metal"
-                if self.info.get("engine_kind") == "mm3":   # P124j: MM3 keeps a cancelled read too (solo and multi), so a cut read resumes
+                # P124u + the parity audit's shared/server gap: `keepread` is the engine's OWN word for "a STOPped
+                # prompt read keeps what it read" - saguaro-ds4 said it first (P124k) and saguaro-mm3 (solo and
+                # --parallel), saguaro-ik2 (solo, where its keep stands) and saguaro-hy4 say it now, so the driver
+                # reads the words and not the exe's name.  The engine_kind rules (this one and the ik2 / hy4 ones after
+                # the loop) are the fallback for a binary built before the word: mm3 and hy4 have no switch for their
+                # keep, so it cannot contradict the word, and an ik2 whose keep is off (keep_n 0: SAGUARO_IK2_KEEP=0,
+                # KV-streaming, KV-Q4) prints no word and keeps what P125l's rule always gave it - unchanged results
+                # for today's engines either way, the words being what a new engine is read by.
+                keepread_said = "keepread" in f[2:]
+                if keepread_said:
                     self.keeps_stopped_read = True
-                if "keepread" in f[2:]:   # P124u: an engine that says it keeps a stopped prompt read (DS4's READY word, P124k) gets the flag by its word, not its name
+                elif self.info.get("engine_kind") == "mm3":   # P124j: an older MM3 keeps a cancelled read too (solo and multi), so a cut read resumes
                     self.keeps_stopped_read = True
                 break
         loading.set()
@@ -1638,13 +1742,16 @@ class StrataEngine:
             for k, v in ik2_log_facts("".join(head), self.max_context).items():
                 self.info.setdefault(k, v)                # (an engine that says it itself, INFO: its own figure)
             self._ik2_log(head)
-            if not self.multi:   # P125l: SOLO saguaro-ik2 honours a STOP only between a prompt's chunk passes
-                self.keeps_stopped_read = True   #  (ik2_main.cu:10815-10841) and keeps the conversation at its last
-                #  snapshot then (the last turn's end, or the last message's start - :10870-10892), so a cut read
-                #  continues from where the engine kept it; --parallel slot_resets a stopped READER - "nothing of its
-                #  prompt is kept" (:10494-10499) - so the multi one is not given it and its reads run to their end.
-        if self.info.get("engine_kind") == "hy4":
-            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1086, :1106-1110)
+            if not self.multi and not keepread_said:   # P125l's rule, now the fallback for an ik2 predating the word
+                self.keeps_stopped_read = True   #  (an ik2 that keeps it says so itself: solo READY ... stop keepread,
+                #  ik2_main.cu:10187-10188, printed only where the keep is real).  SOLO saguaro-ik2 honours a STOP only
+                #  between a prompt's chunk passes (the two checks at ik2_main.cu:10860-10863,10881-10884) and keeps
+                #  the read and its conversation at that boundary, snapshotting there (:10913-10930: the last turn's
+                #  end, or the last message's start), so a cut read continues from where the engine kept it;
+                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (:10516-10525) - so the
+                #  multi one is not given it and its reads run to their end.
+        if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:983 says both words)
+            self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1119-1122, :1133-1141); its READY says `pause` too (G5, the audit's Hy4 gap), so can_pause comes from the word and the fair slices send PAUSE / PAUSE keep - the same keep, said as its own wire
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
@@ -1959,6 +2066,25 @@ class StrataEngine:
         else:
             self._reused = v
 
+    @staticmethod
+    def _pp_read_fields(f):
+        """(new_read, read_ms) of a PP line's key=value fields, or (None, None) (PLAN-s5-maya-new-read: GLM, DS4
+        and MiniMax append QFN's `new_read=<n> read_ms=<ms>` to their PP lines - this request's tokens read from
+        where its read started, never the reused / restored base, over the time that read has actually run, not
+        its waits or the other conversations' pieces between).  A line without them - or a figure that cannot
+        parse - is an engine before the fields: the caller keeps the pos - reuse fallback."""
+        new = ms = None
+        for kv in f:
+            k, _, v = kv.partition("=")
+            try:
+                if k == "new_read":
+                    new = int(float(v))
+                elif k == "read_ms":
+                    ms = float(v)
+            except ValueError:
+                pass
+        return new, ms
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -2235,10 +2361,21 @@ class StrataEngine:
                         #  line is its figure, 0 included - a GLM line says nothing)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         if getattr(self, "_tls", None) is not None:
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                            # (PLAN-s5-maya-new-read: a PP line that carries QFN's new_read=/read_ms= (GLM, DS4,
+                            #  MiniMax) states this request's own read outright - its counted tokens over its own
+                            #  running time - and the row and the read window take those, no pos-minus-reuse
+                            #  subtraction and no RESUME base. An engine before the fields keeps the fallback.)
+                            new, rms = self._pp_read_fields(f[5:])
                             cb = getattr(self._tls, "on_read", None)   # (engine-total read rate: Service._note_read)
-                            if cb:
-                                cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                            if new is not None:
+                                own = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, own)
+                                if cb:
+                                    cb(new, own, False, False, rms if rms and rms > 0 else None)
+                            else:
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb:
+                                    cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
@@ -2478,10 +2615,19 @@ class StrataEngine:
                         self._tls.pp = self.progress
                         self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
                         if getattr(self, "_tls", None) is not None:
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                            # (PLAN-s5-maya-new-read: same as the solo path - the engine's own new_read=/read_ms=
+                            #  when the line carries them, the pos - reuse fallback for an engine before them)
+                            new, rms = self._pp_read_fields(f[7:])
                             cb = getattr(self._tls, "on_read", None)   # (engine-total read rate: Service._note_read)
-                            if cb:
-                                cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                            if new is not None:
+                                own = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, own)
+                                if cb:
+                                    cb(new, own, False, False, rms if rms and rms > 0 else None)
+                            else:
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb:
+                                    cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
                     if cancel.is_set():
                         return
                     yield None
@@ -2644,6 +2790,17 @@ def clean_stale_picture_dirs(older_than: float = 86400.0, temp: str | None = Non
     return n
 
 
+def network_path(path: str) -> bool:
+    r"""A path to another computer: \\host\share or //host/share (either slash), \\?\UNC\host\..., \\.\UNC\host\...
+    or the NT form \??\UNC\host\...  Windows connects to that host at the first look at the path (os.path.isfile is
+    enough) and signs in with the user's NTLM credentials.  \\?\ and \??\ name local files too; no client needs them.
+    (R7: the QFN engine's loader - serve/qfn_engine.py, from engines/qfn - has had this helper and refused these
+    since its own review; the shared server's Vision.load reads the same paths a request names, so it refuses them
+    the same way.)"""
+    p = path.replace("/", "\\")
+    return p.startswith("\\\\") or p.startswith("\\??\\")
+
+
 class Vision:
     """The resident image encoder: `vision-glm` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
@@ -2759,11 +2916,31 @@ class Vision:
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
             req = urllib.request.Request(source, headers={"User-Agent": "maya"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read()
+            limit = body_limit()                    # (R7: a request body may not exceed this either; reading
+            with urllib.request.urlopen(req, timeout=60) as r:   #  an URL of any size into RAM until the PC
+                parts, total = [], 0                              #  stops was a DoS the body limit denies)
+                while True:
+                    piece = r.read(1 << 20)
+                    if not piece:
+                        return b"".join(parts)
+                    parts.append(piece)
+                    total += len(piece)
+                    if total > limit:
+                        raise ValueError(f"the downloaded media is larger than {limit >> 20} MiB "
+                                         "(SAGUARO_MAX_BODY_MIB raises the limit)")
         path = source[7:] if source.startswith("file://") else source
+        # (R7: refuse a path that names another computer before anything looks at it: on Windows even
+        #  os.path.isfile connects to \\host\share and signs in there with this PC's NTLM credentials -
+        #  an arbitrary host a request names.  serve/qfn_engine.py's loader refuses them the same way.)
+        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
+        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, "
+                             "//host/share, file://host/...) are not read")
         if path and os.path.isfile(path):
-            return Path(path).read_bytes()
+            try:
+                return Path(path).read_bytes()
+            except OSError as e:                    # (a picture that vanished mid-request is a 400, as in QFN's)
+                raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
@@ -3263,6 +3440,9 @@ class Conversation:
         self.prompt_last, self.out_last, self.ctx = 0, 0, 0            # its sizes: the idle row shows these
         self.stat = None                                                # the turn queued or with the engine now
         self.last_active = time.time()                                  # when one of its turns started or ended
+        self.priority = None       # (task f1: the conversation's OWN queue priority, set from the Monitor:
+        #  it beats what its requests ask for, for this turn and every following one, and it lives on this row
+        #  - kept while the conversation is in a slot or parked, gone when the row leaves the cache)
 
 
 class RequestStat:
@@ -3280,6 +3460,13 @@ class RequestStat:
         # R122: its queue priority's name (the Monitor's small tag: high / low, normal shows nothing) and
         # whether it gave its place up for a request of a higher priority and waits for the engine again
         self.priority, self.paused_for_priority = None, False
+        self.key_name = None       # (1.2.5: the name of the API key that authenticated this request - what the
+        #  Monitor shows beside its priority instead of the key; None: the server has no key, or it has no name)
+        self.prio, self.fifo_prio = PRIORITY_NORMAL, PRIORITY_NORMAL    # (task f1: the level its step-aside
+        #  decisions run at NOW, and the level its current FIFO grant / place-in-line was taken at.  A
+        #  conversation's own priority moves the first from its next tick on (set_conv_priority updates it);
+        #  at the next pause point the pause machinery moves the second with it (FairLock.regrade_held) -
+        #  the two are only ever apart between such a set and that pause, and the release names the second)
         self.had_to_wait = False                          # (R122, Ken's trigger decision: this request waited in
         #  the FIFO at least once, or gave its place up - set where each happens below; the padding and the
         #  stream's empty events fire only once it is True, so a request that never waited is framed as in 1.2.1)
@@ -3311,7 +3498,7 @@ class RequestStat:
         self.read_cur = None        # its read interval in Service.reads while one runs (closed when the answer starts)
         self.at_engine = False                            # it holds an engine place now (a fair slice lets it go)
         self.engine_t0 = None                             # when the engine took it (the real read time starts here)
-        # who this request is in the Monitor's "Right now": a stable id, the client it came from and when it queued
+        # who this request is in the Monitor's "Now": a stable id, the client it came from and when it queued
         self.id, self.api, self.queued_at = None, None, None
         self.conv = None                                # the Conversation its opening names (its row in the card)
         # shared with other answers (several at once): the most decoding beside it, and the engine's total rate
@@ -3332,6 +3519,7 @@ class RequestStat:
                 "phase": self.phase, "prompt_tokens": self.prompt_tokens, "generated": self.generated,
                 "priority": self.priority, "paused_for_priority": self.paused_for_priority,   # (R122: the tag, and
                 #  its words while it waits: "paused for a higher-priority request")
+                "key": self.key_name,                 # (1.2.5: the key that asked, by its name - never the key)
                 "max_tokens": self.max_tokens, "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prefill_tok_s": self.prefill_tok_s if not self.first_token else None,
                 "prefill_shared": self.read_shared,     # (it read beside another chat: that rate is a shared clock's)
@@ -3367,6 +3555,10 @@ class RequestStat:
 
 
 class Service:
+    # Inkling 2 Small (main(): its config): a picture with thinking off gets the model's thinking segment, hidden
+    # (prepare, IK2_HIDDEN_THINK).  Mini answers those plainly in its text segment and keeps it, as before.
+    ik2_hidden_think = False
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
@@ -3375,6 +3567,8 @@ class Service:
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.priority_default = None                  # the run config's `priority` (R122): None = normal
+        self._cap_said = set()                        # (1.2.5: the keys already logged for capping a request's
+        #  priority - one line per key, not one per request)
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.turbo_default = None                     # the model's live Turbo (PLAN-turbo-live): {"drop","skip"} or None
@@ -3394,7 +3588,7 @@ class Service:
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.running: set[RequestStat] = set()          # every request with the engine now, reading or writing
-        self.waiting: set[RequestStat] = set()          # requests in the FIFO for their first turn (the "Right now" rows)
+        self.waiting: set[RequestStat] = set()          # requests in the FIFO for their first turn (the "Now" rows)
         self._req_ids = itertools.count(1)              # stable per-request ids for the Monitor (live.chats)
         self.ended = collections.deque(maxlen=6)        # the last few that ended (kept for older readers of /metrics)
         # the Monitor's Conversations rows: recent conversations by their last turn (LRU, idle CONV_IDLE_S on gone;
@@ -3423,6 +3617,8 @@ class Service:
         self.loop_guard = True
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
+        # ADDENDUM 6: what the expert RAM tier has given back since this start, from the engine's log lines
+        self._gaveback = ExpertRamGaveback()
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -3527,16 +3723,25 @@ class Service:
         older one would answer as if it had none."""
         check_request_sampling(req)
         # R122: the queue priority.  The body's "priority" ("high" | "normal" | "low", anything else a 400),
-        # else the X-Saguaro-Priority header the handler passed in (the body wins), else the run config's
-        # "priority", else normal.  OpenAI's "service_tier" is NOT this: it names a billing tier and is refused
-        # where the dialect checks it (/v1/responses), it never steps another client's request aside.
+        # else the X-Saguaro-Priority header the handler passed in (the body wins), else the key that authenticated
+        # the request and its own "priority" (1.2.5), else the run config's "priority", else normal.  Last the key's
+        # "max_priority" caps whatever that came to (a capped request logs one line per key).  OpenAI's
+        # "service_tier" is NOT this: it names a billing tier and is refused where the dialect checks it
+        # (/v1/responses), it never steps another client's request aside.
         want, where = req.get("priority"), "priority"
         if want is None and req.get("_priority_header") is not None:
             want, where = req.get("_priority_header"), "X-Saguaro-Priority header"
         if want is not None:
-            req["_priority"] = priority_level(want, where)
+            level = priority_level(want, where)
+        elif req.get("_key_priority") is not None:
+            level = req["_key_priority"]        # (the key's own default, a level the handler stamped in)
         else:
-            req["_priority"] = self.priority_default if self.priority_default is not None else PRIORITY_NORMAL
+            level = self.priority_default if self.priority_default is not None else PRIORITY_NORMAL
+        cap = req.get("_key_max_priority")      # (the key's ceiling: the highest level it may run at)
+        if cap is not None and level > cap:
+            self._note_priority_cap(req.get("_key_label"), level, cap)
+            level = cap
+        req["_priority"] = level
         # PLAN-p124s: the model's live Turbo (control panel, sidecar) is the web app's own chats' setting only - an
         # API request (_api is the handler's own marker, never the client's word) runs exact unless its OWN `turbo`
         # field asks; one of the app's chats that says off keeps off - it overrides the panel's setting for itself
@@ -3579,6 +3784,15 @@ class Service:
             if not getattr(self, "_lp_said", False):
                 self._lp_said = True
                 print("[saguaro] logprobs asked, but this engine does not report them: answered without", flush=True)
+
+    def _note_priority_cap(self, label, asked, cap):
+        """A request held to its key's ceiling (1.2.5): one line per key for the whole run, naming the key and the
+        level it was kept to - never the key itself (`label` is the key's name, or a short hash when it has none)."""
+        if label is None or label in self._cap_said:
+            return
+        self._cap_said.add(label)
+        print(f"[saguaro] key '{label}': priority {PRIORITY_NAMES[asked]} asked, {PRIORITY_NAMES[cap]} allowed",
+              flush=True)
 
     def capabilities(self) -> dict:
         """What this engine does, for the web app and clients (the same keys for every engine): logprobs (how many
@@ -3693,7 +3907,8 @@ class Service:
                 print("[saguaro] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                print(f"[saguaro] the engine had stopped (exit code {code}); starting it again "
+                words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
+                print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
@@ -4104,12 +4319,8 @@ class Service:
     def _save_port(self, n: int):
         """"port" in the run config, and --port in Saguaro's start scripts beside it that start this config (setup writes
         run-saguaro-<model>.sh / .bat with the port then chosen; a script would otherwise move it back)."""
+        self._save_run_config({"port": int(n)})
         p = Path(self.config_path)
-        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-        cfg["port"] = int(n)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        os.replace(tmp, p)
         for script in list(p.parent.glob("run-*.bat")) + list(p.parent.glob("run-*.sh")):
             try:
                 raw = script.read_bytes()                # (bytes: a .bat keeps its CR LF line ends)
@@ -4120,6 +4331,68 @@ class Service:
                     script.write_bytes(new)
             except OSError as e:
                 print(f"[saguaro] could not change the port in {script.name}: {e}", flush=True)
+
+    def _save_run_config(self, patch: dict):
+        """Keys into the run config, the way the Port setting saves it: read, update, write beside, replace."""
+        p = Path(self.config_path)
+        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        cfg.update(patch)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+
+    def network_info(self) -> dict:
+        """The dashboard's Network: the client networks the server answers (the config's "allow", what
+        Server.verify_request holds right now) and the low-priority idle grace (SAGUARO_PRIORITY_IDLE_S)."""
+        httpd = getattr(self, "http_server", None)
+        if httpd is not None:
+            allow = [str(n) for n in httpd.allow]
+        elif self.config_path:
+            try:
+                allow = [str(n) for n in parse_allow(json.loads(
+                    Path(self.config_path).read_text(encoding="utf-8-sig")).get("allow"))]
+            except (OSError, ValueError):
+                allow = []                       # (a config a hand left broken: nothing shown, the page can fix it)
+        else:
+            allow = []
+        return {"allow": allow, "idle_s": priority_idle_seconds(), "saved": bool(self.config_path)}
+
+    def set_allow(self, value) -> dict:
+        """The dashboard's Network allow list: the client networks the server answers, others closed before a byte
+        is read.  Saved into the run config like the Port, and - the server checks every connection as it arrives -
+        new connections follow it from now; a restart is needed for nothing.  This PC (loopback) is always let in,
+        so this page cannot lock itself out.  parse_allow checks the entries and says which one is wrong."""
+        strings = [str(n) for n in parse_allow(value)]      # (ValueError names a bad entry, nothing saved)
+        if not self.config_path:
+            raise ValueError('this server runs without a config, so the allow list cannot be saved: start it with --allow')
+        self._save_run_config({"allow": strings})
+        httpd = getattr(self, "http_server", None)
+        if httpd is not None:
+            httpd.allow = parse_allow(strings)
+            httpd.__dict__.pop("_refused", None)           # (an address allowed again may tell about itself again)
+        print("[saguaro] \"allow\": " + (", ".join(strings) if strings else "every client the address reaches") +
+              " - saved, new connections follow it now", flush=True)
+        return {"allow": strings}
+
+    def set_priority_idle(self, value) -> dict:
+        """The dashboard's Network: the low-priority idle grace, SAGUARO_PRIORITY_IDLE_S (5 s; 0 = no grace).
+        The queue re-reads it on every grant check, so it applies at once; saved into the run config as
+        "priority_idle_s" and set in this server's environment, which is where it is read from."""
+        if isinstance(value, bool):
+            raise ValueError("the idle grace must be a number of seconds")
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("the idle grace must be a number of seconds") from None
+        if not 0 <= n <= 3600:                             # (NaN fails both sides of this)
+            raise ValueError("the idle grace must be 0 (no grace) to 3600 seconds")
+        if not self.config_path:
+            raise ValueError("this server runs without a config, so the idle grace cannot be saved: "
+                             "start it with SAGUARO_PRIORITY_IDLE_S")
+        self._save_run_config({"priority_idle_s": int(n) if n.is_integer() else n})
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = str(n)
+        print(f"[saguaro] low-priority idle grace: {n:g} s - saved, the queue follows it now", flush=True)
+        return {"idle_s": priority_idle_seconds()}
 
     # -------------------------------------------------------------- the Models page (serve/models.py)
     def models_root(self) -> Path:
@@ -5006,7 +5279,7 @@ class Service:
         return round(read_s, 3), round(decode_s, 3)
 
     def _chats_list(self, now):
-        """The Monitor's "Right now": one row per request queued or with the engine, built from the per-request
+        """The Monitor's "Now": one row per request queued or with the engine, built from the per-request
         state (not the single shared status), both drivers - ids stable for the request's life.  Each row: its
         own read/write progress and rates, and - when the engine reports kv_bytes_token - the cache its context
         costs now, split VRAM / RAM where the cache streams (kv_resident positions in VRAM, the rest pinned RAM)."""
@@ -5019,7 +5292,8 @@ class Service:
         for st in sorted(self.waiting, key=lambda r: r.queued_at or 0.0):
             rows.append({"id": st.id, "cid": getattr(st, "cid", None), "label": st.api, "conv": st.conv.id if st.conv else None,
                          "state": "queued", "phase": None,
-                         "priority": st.priority, "paused_for_priority": st.paused_for_priority,   # (R122)
+                          "priority": st.priority, "paused_for_priority": st.paused_for_priority,   # (R122)
+                          "key": st.key_name,           # (1.2.5: the key's name beside its priority)
                          "prompt_tokens": st.prompt_tokens or None, "prompt_read": None, "prompt_total": None,
                          "generated": 0, "max_tokens": st.max_tokens, "tok_s": None, "prefill_tok_s": None,
                          "turbo": dict(st.turbo) if st.turbo else None,
@@ -5118,7 +5392,7 @@ class Service:
     def _convs_list(self, now) -> list:
         """(status_lock held) /metrics' live.conversations: one entry per conversation - the ones with a turn queued
         or in the engine first (their `turn` holds the per-request fields a row showed today), the idle ones after,
-        most recently used first.  The cache split is the "Right now" rows' (kv_bytes_token, VRAM window)."""
+        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window)."""
         info = getattr(self.engine, "info", None) or {}
         kbt = info.get("kv_bytes_token")
         kbt = float(kbt) if isinstance(kbt, (int, float)) and not isinstance(kbt, bool) and kbt > 0 else None
@@ -5131,6 +5405,13 @@ class Service:
                  "read_tok_s": c.last_read_tok_s, "decode_tok_s": c.last_decode_tok_s,
                  "tokens_read": c.tokens_read, "tokens_written": c.tokens_written}
             st = c.stat
+            # (task f1) the conversation's queue level as the Monitor shows it: its OWN priority when one is set,
+            #  else the running turn's (the request's own level, which its next turn also gets), else none ("–":
+            #  idle with no override).  priority_set: the row's level was set here, not read off a request - the
+            #  control's "set here" dot; it sticks while the row is in the cache and is gone with it
+            e["priority"] = (PRIORITY_NAMES[c.priority] if c.priority is not None
+                             else st.priority if st is not None else None)
+            e["priority_set"] = c.priority is not None
             if st is not None:
                 v = st.view(now)
                 state, ph = v["state"], v["phase"] or ""
@@ -5161,9 +5442,38 @@ class Service:
             rows.append(e)
         return rows
 
+    def set_conv_priority(self, cid, value) -> dict | None:
+        """(task f1, ADDENDUM 4) A conversation's OWN queue priority, keyed by the id its Monitor row shows:
+        it beats what the conversation's requests ask for (their "priority" field, header or config default)
+        for its next turns, and an answer running now takes it at its next pause point - _sliced decides at
+        stat.prio, which this updates, and moves the request's queue claim with it there (regrade_held).  It
+        lives on the conversation's row: kept while the conversation is in a slot or parked (idle in the
+        table), gone when the row leaves the cache - the requests' own levels apply again as usual.  Exactly
+        the three names, anything else a ValueError naming the field (a 400); an id the Monitor does not
+        show: None (a 404).  Returns the row's new level, which /metrics carries back to the control."""
+        p = priority_level(value)
+        with self.status_lock:
+            c = self.convs.get(str(cid))
+            if c is None:
+                return None
+            c.priority = p
+            # (round-1 finding 3) EVERY turn the row carries takes the level, not just its newest: _conv_open
+            #  hands c.stat to the latest request while an older one still queues or runs, and a turn decides
+            #  at its OWN stat.prio - skip it and that turn runs its whole turn at its request's own level,
+            #  its ticks and pause points never seeing the set. A stat is in `waiting` until its turn starts
+            #  and in `running` from there on, both moved under this lock, so the two sets are every live
+            #  turn. Only the decision level moves here: stat.fifo_prio keeps naming the level the grant was
+            #  taken at until the runner's own thread regrades its held entry at the next pause point
+            #  (regrade_held) - no queue entry of another thread is touched
+            for st in list(self.waiting) + list(self.running):
+                if st.conv is c:
+                    st.prio = p
+                    st.priority = PRIORITY_NAMES[p]
+        return {"id": c.id, "priority": PRIORITY_NAMES[p], "priority_set": True}
+
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): every chat in a slot - active or
-        idle-in-slot, the "Right now" and idle conversation rows - summed over the positions the engine can hold at
+        idle-in-slot, the "Now" and idle conversation rows - summed over the positions the engine can hold at
         once.  Used splits into VRAM (each chat's positions inside its KV window), RAM (its positions streamed to
         pinned RAM) and PARKED (conversations the engine parked in RAM outside its slots - its VRAM lines' `parked=`,
         their positions only as its own bytes per position says); a conversation saved on disk is in neither.
@@ -5197,7 +5507,7 @@ class Service:
         else:                                              # 8 x 1M positions bind (or no budget figures to compare)
             kind, which, cap = "positional", "", pos_cap
         win = info.get("kv_resident") if isinstance(info.get("kv_resident"), (int, float)) else 0
-        stream = 0 < win < max_ctx                         # (the "Right now" rows' split, the same rule)
+        stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
         for e in convs:
             n = int(e.get("context_used") or 0)
@@ -5265,7 +5575,7 @@ class Service:
                 # Prefill figure and its label - the mean above stays what one chat's engine reported (as before)
                 "prefill_tok_s": round(pre_rate, 1) if s.get("busy") else None,
                 "reading_n": reading_n,
-                "chats": chats,                         # (every chat queued or with the engine: the "Right now" rows)
+                "chats": chats,                         # (every chat queued or with the engine: the "Now" rows)
                 "tok_s_window_s": RATE_WINDOW_S if s.get("busy") and writing else None}
         progress = getattr(self.engine, "progress", None)
         if state == "reading":
@@ -5276,8 +5586,8 @@ class Service:
                 live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
         # U5 read heartbeat (PLAN-u5-read-heartbeat): what the reads in flight report about once a second -
         # stage (staging the reused prefix from RAM, or reading new tokens), done/new (new tokens done of the
-        # total) and reused.  With most of a prompt reused the Monitor shows "restoring N cached · reading M
-        # new" (and the stage) by these instead of a bare 0 rate while nothing has been read yet.
+        # total) and reused.  A mostly-reused read shows its stage and done/new on the Now card's row by these,
+        # and keeps the Throughput card's Prefill slot at "–" while nothing has been read yet (M1: fixed labels).
         live["read_states"] = [{"stage": c["read_stage"], "done": c.get("read_done"), "new": c.get("read_new"),
                                 "reused": c.get("read_reused")}
                                for c in chats if c["state"] == "reading" and c.get("read_stage")]
@@ -5307,6 +5617,10 @@ class Service:
             tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
                                               ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo",
                                                "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
+            gb = self._gaveback.poll(getattr(self.engine, "log_path", None),
+                                     getattr(self.engine, "log_start", None))   # (ADDENDUM 6, from its log lines)
+            if gb > 0:
+                tiers["ram_gaveback_gb"] = round(gb, 2)
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),
@@ -5519,11 +5833,19 @@ class Service:
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
+                kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
             # Inkling 2 has no switch for its thinking, only its effort, and at "none" it still thinks a little: with
             # thinking off the prompt opens the answer's text segment (with tools the first segment may be a call)
             kwargs = {**kwargs, "enable_thinking": False}
-            prefill = "<|message_model|><|content_text|>"
+            prefill = IK2_TEXT_PREFILL   # (a note of its reasoning there and a second message: run() reads it so)
+            if self.ik2_hidden_think and media_of(messages):
+                # Inkling 2 Small, a picture: at that level the model still reasons first - and with its text segment
+                # opened, it wrote that reasoning as the answer's text, then a second text message with the answer
+                # ("The user is asking ... I should answer directly.The word written is ...").  The prompt opens its
+                # thinking segment instead, as with thinking on, and run() keeps that reasoning out of the answer.
+                # (Text requests, and Mini: as before.)
+                prefill = IK2_HIDDEN_THINK
         given["_prefill"] = prefill
         if prefill and getattr(self.template, "hy4", False):
             # Hy4-flash: GLM's form under its own suffixed tags, inside its <tool_calls:..> wrapper.  The prompt gets
@@ -5700,7 +6022,8 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        thinking = kwargs.get("enable_thinking", True) is not False
+        # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
+        thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -5712,7 +6035,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False))
+        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5837,10 +6160,13 @@ class Service:
         return now
 
     @contextlib.contextmanager
-    def _turn(self, hold, cancel=None, units=1, priority=None):
+    def _turn(self, hold, cancel=None, units=1, priority=None, stat=None):
         """The engine's turn for one request: the FIFO, given back at the end unless a fair slice already did.  The
         place is taken (and given up) inside the try: an exception while waiting - a FIFO that throws instead of
-        waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take."""
+        waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take.
+        `stat` (task f1): the request's own record - its release is named by the level its grant was taken at
+        (stat.fifo_prio), which a conversation-priority set moves at the pause points, not by the level the
+        request opened with; without a stat (a maintenance path, an encode) the level given is the one to name."""
         place = None
         try:
             if hold[0]:
@@ -5860,8 +6186,11 @@ class Service:
                 self.fifo.leave(place)
             if hold[0]:
                 hold[0] = False
-                self.fifo.release(units=units, priority=priority)   # (R122: its level - a normal or high request
-                #  that ends here is a finished answer: the idle rule's grace for the low queue starts with it)
+                # (R122: its level - a normal or high request that ends here is a finished answer: the idle
+                #  rule's grace for the low queue starts with it.  Task f1: the level its GRANT was taken at,
+                #  which a conversation-priority set moved with each pause point - naming the opening level
+                #  instead would look for a _held entry that is no longer at that level)
+                self.fifo.release(units=units, priority=stat.fifo_prio if stat is not None else priority)
 
     def _queue_wait(self, hold, cancel, units=1, priority=None, stat=None) -> Iterator[tuple[str, object]]:
         """A request's wait in the FIFO for its first turn, as ("ping", None) every QUEUE_PING_S - the streams write
@@ -6096,8 +6425,11 @@ class Service:
         engine calls and their sampling are the ones without it."""
         produced, cur, left, smp = [], list(ids), max_new, sampling
         segments = []                                   # each slice's DONE (engine.last), summed at the end
-        prio = request_priority(sampling)               # (R122: this answer gives its place up at once for a waiter
-        preempt = None                                  #  of a higher priority; while it waits, what it waits for)
+        # (R122 + task f1: the level this answer gives its place up at is NOT captured once - a conversation's
+        #  own priority can be set from the Monitor while the answer runs, so prio re-reads stat.prio at the top
+        #  of every tick: each decision below, and the pause lines under it, run at the level it holds NOW)
+        preempt = None                                  # (R122: the higher-priority request this answer gave its
+        #  place up for - while it waits, what it waits for; its name goes in the pause lines)
         pos = None                                      # (a read cut: where its PP/BRP tick found it)
         resume_note = None                              # (P124b: a read cut that got its place back: the prompt
         #  tokens it is waiting to log the engine's real reused figure for; None: nothing to report)
@@ -6124,6 +6456,11 @@ class Service:
             t_read, paused_for = None, set()            # fair reads: the first chunk report's time, who it paused for
             try:
                 for t in gen:
+                    prio = stat.prio                    # (task f1: the conversation's level NOW - a set from the
+                    if prio != stat.fifo_prio:          #  Monitor lands on the next tick, and the running grant
+                        self.fifo.regrade_held(prio)    #  moves to it at once: the step-aside decision below, the
+                        stat.fifo_prio = prio           #  idle rule's count and the pause line's naming all see
+                                                        #  the level the answer really runs at from here)
                     if resume_note is not None:         # P124b: the resumed read logs the engine's OWN reused
                         kept = getattr(self.engine, "reused", None)   #  figure (QFN's RESUME line, the same one its
                         if isinstance(kept, bool):                    #  DONE carries). P125l: saguaro-ik2 says no
@@ -6170,13 +6507,24 @@ class Service:
                         # no timer, and only for engines that keep a stopped read: GLM by its PAUSE, a multi
                         # conversation engine or solo with keeps_stopped_read (the line engine keeps a cancelled
                         # read, generate.cpp #573; maya-metal drops one, so it never claims it), and QFN by its
-                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - a QFN
-                        # BATCH slot's cancelled read is dropped, nothing of it reaches the next BGEN, so its
-                        # read runs on; every other engine's read runs to its end rather than lose what it read.
+                        # cut SOLO (the conversation stays live at the token reached, keeps_stopped_read) - and
+                        # since P125m by its cut under --batch too, each leg keeping what it read by ONE mechanism:
+                        # an old-school batch admission reads on the engine's own reader thread, which pauses
+                        # between two LAYERS of its chunk and is kept with the conversation, rows included
+                        # (generate.cpp captures the pause on that leg; the engine's INFO batch line says
+                        # layer_pause=1 while SAGUARO_LAYER_PAUSE is on - its pauses_batch_read), so the cut lands
+                        # within one layer pass; a slot-admit machine's read (SAGUARO_SLOT_ADMIT) is stopped in its
+                        # SLOT and keeps its part there - BRA 0 cancel kept=<n>, the driver books the slot, the next
+                        # BGEN continues (the engine says slot_keepread=1 - G10 - and the driver answers it with
+                        # keeps_stopped_batch_read). A batch engine saying neither word still drops a cut read
+                        # (nothing of it reaches the next BGEN), so its read runs on, as before; every other
+                        # engine's read runs to its end rather than lose what it read.
                         if (prio < PRIORITY_HIGH and t0 is None and not pausing and not emb and not self.stopping
                                 and ((getattr(self.engine, "can_pause", False) and getattr(self.engine, "multi", 0))
                                      or (getattr(self.engine, "keeps_stopped_read", False)
-                                         and not getattr(self.engine, "batch", 0)))):
+                                         and (not getattr(self.engine, "batch", 0)
+                                              or getattr(self.engine, "pauses_batch_read", False)
+                                              or getattr(self.engine, "keeps_stopped_batch_read", False))))):
                             pos = self._read_position()
                             if pos and pos[0] < pos[1] and self.fifo.step_aside(prio):
                                 # (the decision held; the last waiter can still have left the line by now -
@@ -6300,8 +6648,12 @@ class Service:
                 self.status["queued"] += 1
                 self._wall_tick()
             waiting = self.fifo.waiting()
+            prio = stat.prio                            # (task f1: take a level the conversation was given while
+            if prio != stat.fifo_prio:                  #  this answer ran - its pause point is where the queue
+                self.fifo.regrade_held(prio)            #  claim moves too: the held grant goes over first (the
+                stat.fifo_prio = prio                   #  release below names the new level), then the new place
             place = self.fifo.yield_place(units=1, priority=prio)   # in line, and the place free, in one step:
-            #                                     behind whoever waits now - at its own priority, so the resumed
+            #                                     behind whoever waits now - at its level NOW, so the resumed
             #                                     answer keeps its claim against the queue behind it
             stat.had_to_wait = True                     # (R122, Ken's trigger decision: back in line - a pause or
             #                                     a slice's wait counts as queued once: its client may get the
@@ -6309,9 +6661,19 @@ class Service:
             hold[0] = False
             if preempt:
                 stat.paused_for_priority = True
+                if produced:
+                    where = f"answer paused at {len(produced)} tokens"
+                else:
+                    where = f"prompt read paused at {pos[0]:,} of {pos[1]:,} prompt tokens"
+                    # P125j: a QFN solo read cut BETWEEN two layers of a chunk says where on its DONE
+                    # (paused_layer/paused_chunk/paused_at) - name it: the chunk's lower layers were read,
+                    # and the next call of this prompt goes on at that layer, not at the chunk's end.
+                    lp = fresh if fresh is not last0 and isinstance(fresh, dict) else None
+                    if lp is not None and isinstance(lp.get("paused_layer"), int):
+                        where += (f", inside chunk {lp.get('paused_chunk', -1)} at layer {lp['paused_layer']}"
+                                  f" (the chunk from token {lp.get('paused_at', -1):,})")
                 print(f"[saguaro] priority: a {PRIORITY_NAMES[prio]} "
-                      f"{f'answer paused at {len(produced)} tokens' if produced else f'prompt read paused at {pos[0]:,} of {pos[1]:,} prompt tokens'}"
-                      f" for a {preempt}-priority request ({waiting} waiting)", flush=True)
+                      f"{where} for a {preempt}-priority request ({waiting} waiting)", flush=True)
             else:
                 print(f"[saguaro] fair slice: {len(produced)} tokens written, the engine goes to the next request "
                       f"({waiting} waiting); this one continues after it", flush=True)
@@ -6386,34 +6748,56 @@ class Service:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
-        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
+        hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
+        if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
+            return without_reasoning(answer)
+        return answer
+
+    def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
+        """run()'s answer, every event of it."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
-        def new_parser(in_thinking=None):
+        glm = getattr(self.template, "glm_effort", False)   # (#1412: glm_dsa is not a Saguaro template, the effort flag is)
+        reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
+        def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=(getattr(self.template, "deepseek", False) or   # (P124q: every engine
-                                                # whose model ends thinking with a SINGLE token closes on the token
-                                                # alone - QFN's </think> is its token 248069 at every turn's end,
-                                                # GLM's is its </think> (the thinking budget's forced close sends
-                                                # that very id), MiniMax's is </mm:think>, Hy4's the suffixed
-                                                # </think:..> the pack renames to </think>.  A quote of the tag in
-                                                # the thinking - an agent reading this server's code - is text, not
-                                                # its end.  Inkling 2 has no such token: its segment marks end the
-                                                # reasoning, so it keeps the text search)
-                                                getattr(self, "engine_kind", None) in ("qfn", "glm",
-                                                                                        "minimax", "hy4")
+                                token_only_end=((getattr(self.template, "deepseek", False) or   # (P124q: every engine
+                                                 # whose model ends thinking with a SINGLE token closes on the token
+                                                 # alone - QFN's </think> is its token 248069 at every turn's end,
+                                                 # GLM's is its </think> (the thinking budget's forced close sends
+                                                 # that very id), MiniMax's is </mm:think>, Hy4's the suffixed
+                                                 # </think:..> the pack renames to </think>.  A quote of the tag in
+                                                 # the thinking - an agent reading this server's code - is text, not
+                                                 # its end.  Inkling 2 has no such token: its segment marks end the
+                                                 # reasoning, so it keeps the text search; and the whole rule needs
+                                                 # the token to EXIST (think_end_id): with a tokenizer that has no
+                                                 # end-of-thinking token the engine can never send one, so the text
+                                                 # </think> closes the reasoning after all)
+                                                 getattr(self, "engine_kind", None) in ("qfn", "glm",
+                                                                                         "minimax", "hy4"))
                                                 and self.think_end_id is not None),
+                                quoted_think_end=getattr(self.template, "glm_effort", False),   # (#1407: a GLM quoting
+                                                 # `</think>` in its reasoning keeps it - read only where the thinking
+                                                 # ends as text, which here is a tokenizer with no end-of-thinking
+                                                 # token (glm_dsa is not a Saguaro template))
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
-                                strict_tools=responses, single_tool=single_tool)
-        parser = new_parser()
+                                strict_tools=responses, single_tool=single_tool, inkling_note=note,
+                                reject_tool_protocol=reject_tool_protocol)
+        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
+        # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
+        # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
+        parser = new_parser(note=bool(getattr(self.template, "inkling", False)) and not thinking and
+                            prefill == IK2_TEXT_PREFILL)
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone
         # with a blocked call never goes out - the server answers it in the prompt and the model goes on, as often as
@@ -6429,10 +6813,10 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
+        note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
@@ -6472,23 +6856,29 @@ class Service:
         stat.spec_off = request_spec_off(sampling)
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
         stat.id, stat.api = next(self._req_ids), (sampling or {}).get("_api")
+        stat.key_name = (sampling or {}).get("_key_name")   # (1.2.5: the key's name beside its priority in the Monitor)
         prio = request_priority(sampling)               # (R122: its place in the FIFO and the preemption rule)
-        stat.priority = PRIORITY_NAMES[prio]
         stat.cid = (sampling or {}).get("_cid")
         stat.prompt_tokens, stat.max_tokens, stat.queued_at = len(ids), max_new, my_started
         conv_tail = (sampling or {}).get("_gen_tail")   # the reply's opening tokens (prepare's gt=): not the opening
         conv_tail = conv_tail if isinstance(conv_tail, int) and not isinstance(conv_tail, bool) and conv_tail > 0 else 0
         with self.status_lock:
             stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail)
+            cp = stat.conv.priority                     # (task f1: the conversation's OWN priority beats what this
+            if cp is not None:                          #  request asked for - body, header or config default
+                prio = cp
+            stat.prio = stat.fifo_prio = prio           # (its decisions and its FIFO claim start at one level;
+            stat.priority = PRIORITY_NAMES[prio]        #  a set mid-answer moves them again, at the pause points)
             self.status["queued"] += 1
-            self.waiting.add(stat)                      # (the Monitor's "Right now": queued until its turn comes)
+            self.waiting.add(stat)                      # (the Monitor's "Now": queued until its turn comes)
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
         try:
             yield from self._queue_wait(hold, cancel, priority=prio,   # (#483: keep-alives while queued; the turn
                                         stat=stat)                     #  taken there; R122: at its own priority)
-            with self._turn(hold, cancel, priority=prio):              #  (stat: the had_to_wait mark of a real wait)
+            with self._turn(hold, cancel, priority=prio, stat=stat):   #  (stat: the had_to_wait mark of a real
+                #  wait, and the level its grant is taken and given back at - task f1)
                 with self.status_lock:
                     self.status["queued"] -= 1
                     queued = False
@@ -6664,10 +7054,15 @@ class Service:
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
                             if held:
-                                for ev in parser.feed(held):
+                                was = parser.state
+                                for ev in with_lp(parser.feed(held), was):
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
                                 held = ""
+                            was = parser.state          # (the answer's last buffered log-probs go with its text)
+                            for ev in with_lp(parser.release(), was):   # (Inkling's held note: the answer's text)
+                                answered = answered or ev.kind != "reasoning"
+                                yield "event", ev
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
                                 said_note = True
                                 yield "event", Event("content", LOOP_STOP_NOTE)
@@ -6792,6 +7187,8 @@ class Service:
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
                             reasoning_tokens += 1
+                        elif parser.holding:
+                            note_tokens += 1
                         if n_top is not None:
                             e = logprob_entry(self.tok, t, n_top)
                             if e is not None:
@@ -6825,6 +7222,9 @@ class Service:
                         evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
                                       else parser.feed(text), was)
                         self._say_malformed(parser)
+                        if note_tokens and not parser.holding:   # (the note went out: as the reasoning, or not)
+                            reasoning_tokens += note_tokens if parser.noted else 0
+                            note_tokens = 0
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print, stat)
                         for ev in evs:
@@ -6862,6 +7262,10 @@ class Service:
                         for ev in with_lp(parser.feed(held), was):
                             yield "event", ev
                         held = ""
+                    was = parser.state          # (Inkling's held note at the answer's end: its text, as before)
+                    for ev in with_lp(parser.release(), was):
+                        answered = answered or ev.kind != "reasoning"
+                        yield "event", ev
                     if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
                         # reasoning holds a whole <tool_call>, the answer holds nothing, and an agent client sees a
@@ -6901,15 +7305,22 @@ class Service:
                     if NONFINITE in str(e) and n > 0:
                         # an answer already under way: it ends here (what was sent stands), and the engine has
                         # dropped the conversation's state, so the next turn reads it from token 0
-                        finish = "length"
-                        print(f"[saguaro] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
-                              "there", flush=True)
+                        finish = "error"                  # (#827: not "length" - the raise says an error ended it,
+                        #                                  and the finally's history row and /metrics follow this)
+                        print(f"[saguaro] the engine's numbers went non-finite after {n} tokens ({e}): the answer was "
+                              "cut there (not the token limit)", flush=True)
                         yield from flush()
                         if held:
                             was = parser.state
                             for ev in with_lp(parser.feed(held), was):
                                 yield "event", ev
                             held = ""
+
+                        was = parser.state
+                        for ev in with_lp(parser.release(), was):   # (what was written stands: Inkling's note too)
+                            yield "event", ev
+                        raise EngineFault(f"the engine's numbers went non-finite after {n} tokens ({e}); the answer "
+                                          "was cut there (not the token limit)") from e
                     else:
                         finish = "error"
                         print(f"[saguaro] the engine reported an error: {e}", flush=True)
@@ -6980,6 +7391,7 @@ class Service:
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
                         "spec_off": stat.spec_off,
                         "priority": stat.priority,      # (R122: the level it queued and answered at)
+                        "key": stat.key_name,           # (1.2.5: the key that asked, by name - never the key)
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
@@ -7589,14 +8001,84 @@ class BadBody(Exception):
         self.status = status
 
 
-def key_list(value) -> list[str]:
-    """The API keys the server accepts (Strata #1344): llama.cpp's form, several separated by commas ("k1,k2"), or a
-    list in the config ("api_key": ["k1", "k2"], for a key that contains a comma)."""
+def key_entries(value) -> list[dict]:
+    """The API keys the server accepts (Strata #1344), as their entries.  llama.cpp's form, several separated by
+    commas ("k1,k2"), or a list in the config ("api_key": ["k1", "k2"], for a key that contains a comma); since
+    1.2.5 a list's entries may also be objects that give a key its own queue priority:
+    {"key": "...", "priority": "low", "max_priority": "low", "name": "agents"} - `priority` the level its
+    requests run at when it names none, `max_priority` a ceiling it cannot be asked past, `name` what the logs
+    and the Monitor call it (never the key).  Every entry comes back as {"key", "priority", "max_priority",
+    "name"}: the two priorities are queue LEVELS (priority_level) or None, the name a label or None.  A plain
+    key (a string, or one half of a "k1,k2") carries none of the three - it behaves exactly as it always did.
+    A bad "priority" / "max_priority" is a ValueError naming the key (the caller makes it a startup error)."""
     if not value:
         return []
-    if isinstance(value, (list, tuple)):
-        return [str(k) for k in value if str(k)]
-    return [k.strip() for k in str(value).split(",") if k.strip()]
+    items = [value] if isinstance(value, dict) else (value if isinstance(value, (list, tuple))
+                                                     else str(value).split(","))
+    entries = []
+    for item in items:
+        if isinstance(item, dict):
+            k = str(item.get("key", "")).strip()
+            if not k:
+                continue
+            ent = {"key": k, "priority": None, "max_priority": None, "name": None}
+            for field in ("priority", "max_priority"):
+                v = item.get(field)
+                if v is not None:
+                    try:
+                        ent[field] = priority_level(v)
+                    except ValueError as e:
+                        raise ValueError(f"api_key {k!r}: {e}") from None
+            nm = item.get("name")
+            if isinstance(nm, str) and nm.strip():
+                ent["name"] = nm.strip()
+            entries.append(ent)
+        elif str(item).strip():
+            entries.append({"key": str(item).strip(), "priority": None, "max_priority": None, "name": None})
+    return entries
+
+
+def key_list(value) -> list[str]:
+    """The API keys the server accepts (Strata #1344): llama.cpp's form, several separated by commas ("k1,k2"), or a
+    list in the config ("api_key": ["k1", "k2"], for a key that contains a comma); an object entry (see key_entries)
+    contributes just its "key"."""
+    return [e["key"] for e in key_entries(value)]
+
+
+def parse_allow(value) -> list:
+    """The config's "allow" (or --allow / SAGUARO_ALLOW): the client networks the server answers, such as
+    "192.168.40.0/22" - a list, or several separated by commas; a bare address is one host.  Missing or empty = every
+    client the listening address reaches (the old behaviour).  This PC (loopback) is always let in.  A ValueError
+    says which entry is wrong."""
+    import ipaddress
+    if value is None or value == "" or value == []:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    nets = []
+    for item in items:
+        t = str(item).strip()
+        if not t:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(t, strict=False))
+        except ValueError:
+            raise ValueError(f'"allow": {t!r} is not a network like "192.168.40.0/22" or an address') from None
+    return nets
+
+
+def client_allowed(ip: str, nets) -> bool:
+    """Whether a client at `ip` may connect: every client when no networks are set, loopback always, else an address
+    inside one of `nets` (an IPv4 client on a dual-stack socket arrives as ::ffff:a.b.c.d and is checked as IPv4)."""
+    if not nets:
+        return True
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(a, "ipv4_mapped", None):
+        a = a.ipv4_mapped
+    return a.is_loopback or any(a.version == n.version and a in n for n in nets)
 
 
 def parse_cors_origins(value) -> list[str]:
@@ -7885,6 +8367,10 @@ def make_handler(svc: Service):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
                     self._mapi_chat(path.rsplit("/", 1)[1], req)
+            except RecursionError:                 # (R7: deeply nested JSON, as in do_POST; this path also runs
+                if self.answer_started:            #  under do_DELETE, outside that handler's try)
+                    raise
+                self._json(400, {"error": "the request body is nested too deeply to read"})
             except ValueError as e:
                 if self.answer_started:
                     raise
@@ -8067,7 +8553,7 @@ def make_handler(svc: Service):
             oreq["_api"] = "openai"
             self._priority_header(oreq)
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8180,12 +8666,16 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _authorized(self) -> bool:
+            self._auth_key = None                       # (1.2.5: the entry that let this request in, for check_request)
             if not svc.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(svc.api_key)):
-                return True
+            if given:
+                for e in key_entries(svc.api_key):      # (constant-time compare, as ever; the entry may carry a
+                    if hmac.compare_digest(given.encode(), e["key"].encode()):
+                        self._auth_key = e              #  priority and a name: _priority_header stamps them in)
+                        return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -8430,6 +8920,10 @@ def make_handler(svc: Service):
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
                     self._json(200, svc.port_info())
+            elif path == "/api/network":
+                # the dashboard's Network: the client networks answered, and the low-priority idle grace
+                if self._authorized():
+                    self._json(200, svc.network_info())
             elif path == "/api/turbo":
                 # the Turbo button (Settings > Chat defaults): on or off, and what it would change in the engine
                 if self._authorized():
@@ -8561,9 +9055,10 @@ def make_handler(svc: Service):
                     return
                 # under a supervisor (llama-swap: it starts, stops and switches the models, and owns their configs):
                 # what would restart this server, move it or rewrite a config is refused - said, not attempted
-                if svc.supervisor and path in ("/api/port", "/api/update", "/api/models/settings", "/api/models/switch",
-                                               "/api/models/delete", "/api/models/leftovers", "/api/context",
-                                               "/api/turbo", "/api/pull", "/api/delete", "/api/savings/live"):
+                if svc.supervisor and path in ("/api/port", "/api/network", "/api/update", "/api/models/settings",
+                                               "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
+                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete",
+                                               "/api/savings/live"):
                     self._body()
                     self._json(409, {"error": {"type": "invalid_request_error", "message":
                                      f"this server runs under {svc.supervisor}, which starts, stops and switches the "
@@ -8572,8 +9067,37 @@ def make_handler(svc: Service):
                 if path == "/api/context":
                     self._context()
                     return
+                if path.startswith("/api/conversations/") and path.endswith("/priority"):
+                    # (task f1) the Monitor's H/N/L control: this conversation's own queue priority override,
+                    #  keyed by the id its Conversations row shows.  API key like every POST here (the check at
+                    #  the door); a level that is not one of the three: the same 400 a request's "priority"
+                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404.
+                    #  (R7) the key's 1.2.5 "max_priority" caps this control as it caps a request's own level:
+                    #  the row's level beats body, header and default alike, so a capped key must not be able
+                    #  to lift a row above its ceiling here either: the asked level is held to the ceiling,
+                    #  as check_request holds a request's own level (a bad level still reads its 400 first)
+                    cid = path[len("/api/conversations/"):-len("/priority")]
+                    try:
+                        req = json.loads(self._body() or b"{}")
+                        want = req.get("priority") if isinstance(req, dict) else None
+                        cap = (self._auth_key or {}).get("max_priority")
+                        if want is not None and cap is not None:
+                            want = PRIORITY_NAMES[min(priority_level(want), cap)]
+                        out = svc.set_conv_priority(cid, want)
+                    except (TypeError, ValueError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    if out is None:
+                        self._json(404, {"error": {"type": "invalid_request_error",
+                                                   "message": f"no conversation {cid} in the cache"}})
+                        return
+                    self._json(200, out)
+                    return
                 if path == "/api/port":
                     self._port()
+                    return
+                if path == "/api/network":
+                    self._network()
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()
@@ -8685,6 +9209,11 @@ def make_handler(svc: Service):
                     self._json(404, {"error": {"message": "not found"}})
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
+            except RecursionError:
+                # (R7: a body - or a tool-call argument string - nested past Python's recursion depth makes
+                #  json.loads raise this: a 400 like any other malformed body, not a traceback in the log
+                #  and a connection dropped without an answer)
+                self._fail(400, "invalid_request_error", "the request body is nested too deeply to read")
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
@@ -8739,10 +9268,20 @@ def make_handler(svc: Service):
 
         def _priority_header(self, req: dict):
             """The X-Saguaro-Priority header onto the request (R122): Service.check_request reads it together with
-            the body's own "priority" - the body wins - and a bad value of either is the 400."""
+            the body's own "priority" - the body wins - and a bad value of either is the 400.  And the key that
+            authenticated this request (1.2.5): its default priority, its ceiling and its name, which check_request
+            applies under the body and the header - `_api`, `_priority_header` and these are the server's own fields."""
             h = self.headers.get("X-Saguaro-Priority")
             if h is not None:
                 req["_priority_header"] = h
+            e = getattr(self, "_auth_key", None)
+            if e:
+                for src, dst in (("priority", "_key_priority"), ("max_priority", "_key_max_priority"),
+                                 ("name", "_key_name")):
+                    if e.get(src) is not None:
+                        req[dst] = e[src]
+                # what the cap log calls the key: its name, or a short hash of it when it has none - never the key
+                req["_key_label"] = e.get("name") or logctx.key_print(e["key"])
 
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
@@ -8771,6 +9310,28 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, out)
+
+        def _network(self):
+            # It changes which clients the server answers, for everyone: only the app's own page
+            body = self._body()
+            if not self._own_page("the network settings can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if "allow" not in req and "priority_idle_s" not in req:
+                    raise ValueError('send "allow" (the networks answered, [] for every client) '
+                                     'or "priority_idle_s" (the idle grace in seconds)')
+                out = {}
+                if "allow" in req:
+                    out.update(svc.set_allow(req.get("allow")))
+                if "priority_idle_s" in req:
+                    out.update(svc.set_priority_idle(req.get("priority_idle_s")))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
 
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page
@@ -8937,7 +9498,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling)
+            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8974,7 +9535,7 @@ def make_handler(svc: Service):
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             self._priority_header(req)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -9087,7 +9648,7 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             self._priority_header(req)
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -9144,6 +9705,21 @@ class Server(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[0], self.server_address[1]
 
+    allow: list = []        # the client networks answered (parse_allow); empty = every client
+
+    def verify_request(self, request, client_address):
+        # "allow": a client outside the listed networks is closed before a byte is read - no page, no API, no error
+        # text (socketserver shuts the connection when this answers False).  One log line per address.
+        ip = client_address[0] if client_address else ""
+        if client_allowed(ip, self.allow):
+            return True
+        seen = self.__dict__.setdefault("_refused", set())
+        if ip not in seen and len(seen) < 256:
+            seen.add(ip)
+            print(f"[saguaro] refused a connection from {ip}: not in \"allow\" "
+                  f"({', '.join(str(n) for n in self.allow)})", flush=True)
+        return False
+
     def server_close(self):
         service = getattr(self, "response_service", None)
         try:
@@ -9174,6 +9750,10 @@ def apply_server_env(cfg: dict) -> None:
         v = (cfg.get("env") or {}).get(k)
         if v is not None:
             os.environ[k] = str(v)
+    # Settings > Network's low-priority idle grace: its own config key, applied when nothing set the variable
+    # already (the environment or the config's "env" keep the lead, as they do over every server setting)
+    if cfg.get("priority_idle_s") is not None and not os.environ.get("SAGUARO_PRIORITY_IDLE_S"):
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = str(cfg["priority_idle_s"])
     ENGINE_STALL_S = _stall_seconds()
     REQUEST_QUIET_S = _quiet_seconds()
     DRAIN_S = _drain_seconds()
@@ -9234,10 +9814,12 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
-def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
+    httpd.allow = list(allow)
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
+    svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
@@ -9574,7 +10156,8 @@ def make_loading_handler(state: LoadState):
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(state.api_key)):
+            if given and any(hmac.compare_digest(given.encode(), e["key"].encode())
+                             for e in key_entries(state.api_key)):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
@@ -9635,9 +10218,14 @@ def make_loading_handler(state: LoadState):
             if self._static(path):
                 return
             if path == "/health":
-                if state.status == "failed":
-                    state.failed_seen.set()      # (the supervisor has now heard it from us: main() may end)
-                self._json(503, state.health())
+                body = state.health()
+                self._json(503, body)
+                if body.get("status") == "failed":
+                    # (the supervisor has now heard it from us: main() may end) - after the answer left, never
+                    # before: this Event wakes the wait that ends the process under a supervisor, and the ending
+                    # tore the very answer that had just told the supervisor (a poll cut mid-write saw nothing and
+                    # every one after it a closed port).  The failed page answers until it ends.
+                    state.failed_seen.set()
                 return
             if state.switching and path in ("/v1/models", "/models"):
                 # (P125m: a switch keeps the model listing answering: the model asked for, status "loading")
@@ -9693,10 +10281,12 @@ def make_loading_handler(state: LoadState):
     return LoadingHandler
 
 
-def serve_loading(state: LoadState, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve_loading(state: LoadState, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     """Bind the port before the engine starts, and answer on it from the first second (issue #20 phase 1): every
-    start and restart used to leave the port dead for the minutes the model takes to load."""
+    start and restart used to leave the port dead for the minutes the model takes to load.  `allow`: the client
+    networks answered (parse_allow) - set before the first connection, kept when the real service takes over."""
     httpd = Server((host, port), make_loading_handler(state))
+    httpd.allow = list(allow)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 
@@ -9706,6 +10296,7 @@ def take_over(httpd, svc) -> None:
     reads the handler class per connection, so the connection after this line gets the real handler."""
     svc.start_telemetry()
     svc.listen = (httpd.server_address[0], httpd.server_address[1])   # (the dashboard's Port setting starts from it)
+    svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
     httpd.RequestHandlerClass = make_handler(svc)
 
@@ -9937,6 +10528,14 @@ def stop_signals(stop: threading.Event) -> None:
             pass
 
 
+def _fileno(f) -> int | None:
+    """A stream's descriptor, or None (an in-memory stream, a closed one)."""
+    try:
+        return f.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     """--parent-pipe: stdin is a pipe from the program that started the server (saguaro.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
@@ -9962,8 +10561,17 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     def eof():
         try:
             if not (os.name == "nt" and stdin is None and closed_polling()):
-                while src.read(1 << 12):
-                    pass
+                fd = _fileno(src) if os.name != "nt" else None
+                if fd is not None:
+                    # POSIX: the descriptor itself, not the buffered stdin - a thread blocked in the buffer's read()
+                    # holds its lock, and a server that ends while saguaro.py still runs (a SIGTERM to the server itself)
+                    # could not close stdin at its exit: "Fatal Python error: _enter_buffered_busy", an abort (rc 250
+                    # through saguaro.py) instead of 0.  os.read holds no lock of Python's.
+                    while os.read(fd, 1 << 12):
+                        pass
+                else:
+                    while src.read(1 << 12):
+                        pass
         except (OSError, ValueError, AttributeError):
             pass
         stop("the program that started it ended")
@@ -10135,18 +10743,45 @@ def _qfn_engine_class():
         the fair-slice PAUSE of the GLM engine does not apply (QFN admits and yields slots itself).  A STOP is its
         cut: SOLO, a stopped request keeps its conversation, so an answer or a half-read prompt continues from the
         token it reached (see keeps_stopped_read) - which is what lets a priority preemption cut a solo QFN read.
-        In a batch slot a stopped request's conversation is kept for the answer, but its half-read prompt is not:
-        a stopped batch read runs again from 0 on its next BGEN, so the preemption never cuts a batch read."""
+        Under --batch the READS still run on the control lines (one at a time, the slots decoding beside them), and
+        since P125m / G10 a stopped batch read is kept too - by ONE mechanism per leg, each said by its own INFO
+        word: an old-school admission (no SAGUARO_SLOT_ADMIT) reads on the main loop's concurrent reader leg, where
+        the engine pauses the read between two LAYERS of its chunk and keeps it, rows included, with the
+        conversation (the P125j pause, generate.cpp's capture on that leg; the INFO batch line says `layer_pause=1`
+        while SAGUARO_LAYER_PAUSE is on - what pauses_batch_read reads).  A slot-admit machine's read is stopped in
+        its SLOT and keeps its part there (G10, audit A1 "QFN: S": "a read that failed keeps none" is gone -
+        keep_stopped_read in generate.cpp, BRA 0 cancel kept=<n>, the driver books the slot and the same prompt's
+        next BGEN continues; the INFO batch line says `slot_keepread=1` - what keeps_stopped_batch_read reads).
+        A batch engine saying neither word (older, or SAGUARO_LAYER_PAUSE=0 without slot_admit) still drops a cut
+        read, so its read runs on; a stopped ANSWER keeps its conversation live at the token it reached, as before."""
         can_pause = False
         keeps_stopped_read = True      # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
-        #  the SOLO GEN path only: engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ...
-        #  it stays the live conversation", printed as "cancelled request keeps its conversation: N tokens live").
-        #  A BATCH slot's cancelled read is dropped, not kept: "a read that failed keeps none" - the BRA 0 cancel
-        #  and the BSTOP path clear the slot's read and ids and hand every checkpoint back to the pool
-        #  (generate.cpp, the cancelled-read and BSTOP branches), and the driver frees the slot with nothing held
-        #  for the next BGEN (leaving "queued" it drops its held tokens) - which is why Service._sliced fires the
-        #  read preemption for this engine only while it runs solo (`not engine.batch`).
+        #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
+        #  conversation", printed as "cancelled request keeps its conversation: N tokens live") and, for a read cut
+        #  BETWEEN two layers, the P125j keep ("the read paused at chunk c, layer l: ... MiB of chunk rows stay
+        #  with it", the rows parked with the conversation since P125x).  The batch side: the old-school leg keeps
+        #  the cut read by that same pause (P125m, pauses_batch_read below), the slot-admit machine's read by its
+        #  slot keep (G10, keeps_stopped_batch_read below) - the read preemption of Service._sliced fires for this
+        #  engine with or without batch, the batch half only on one of those two words.
+
+        @property
+        def pauses_batch_read(self) -> bool:
+            """The engine stops an old-school --batch prompt read (the main loop's concurrent reader leg) at a
+            LAYER boundary and keeps what it read, rows included: its INFO batch line says `layer_pause=1`
+            (generate.cpp, while Prefill::layer_pause_wanted() - SAGUARO_LAYER_PAUSE, default on).  With this the
+            cut lands within one layer pass and the next request goes on at the saved layer; without it (older
+            engine, or SAGUARO_LAYER_PAUSE=0) such a read runs to its end rather than lose what it read."""
+            return bool(self.batch) and str(self.info.get("layer_pause") or "") == "1"
+
+        @property
+        def keeps_stopped_batch_read(self) -> bool:
+            """G10: this engine's build keeps a stopped BATCH-slot read on the slot-admit machine's leg (INFO
+            slot_keepread=1, paired with the engine's keep_stopped_read): its BRA 0 cancel carries kept=<n>, the
+            driver books the slot as holding that part and the same prompt's next BGEN continues the read there.
+            An engine that says neither this nor `layer_pause=1` still drops a stopped batch read, so _sliced
+            leaves those run to their end."""
+            return bool(getattr(self, "slot_keepread", False))
         vram_reserve = QE.StrataEngine.vram   # the VRAM give-back command; self.vram (below) is the Monitor's lines
 
         def __init__(self, *a, **kw):
@@ -10427,6 +11062,9 @@ def main() -> int:
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
+    ap.add_argument("--allow", default=os.environ.get("SAGUARO_ALLOW", ""),
+                    help="answer only clients in these networks, e.g. 192.168.40.0/22 (several separated by commas; "
+                         "this PC is always let in); also \"allow\" in the config.  Empty = every client --host reaches")
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
@@ -10482,6 +11120,10 @@ def main() -> int:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     api_key = a.api_key or cfg.get("api_key", "")
+    try:
+        allow = parse_allow(a.allow or cfg.get("allow"))
+    except ValueError as e:
+        ap.error(str(e))
     supervisor = os.environ.get("SAGUARO_SUPERVISOR") or supervisor_name()
     # the page answers on this port from the first second of the load (issue #20); this bind doubles as the old
     # "is the port free" check: a second start stops here, before the minutes of loading.  SAGUARO_SWITCH=1 (set by
@@ -10492,7 +11134,7 @@ def main() -> int:
                            family=maya_quants.family_of(cfg) if cfg and kind != "mock" else "",   # (P125m: whose
                            config_path=str(Path(a.config).resolve()) if a.config else None)   # (milestones its log has)
     try:
-        httpd = serve_loading(load_state, host=a.host, port=a.port)
+        httpd = serve_loading(load_state, host=a.host, port=a.port, allow=allow)
     except OSError:
         ap.error(f"port {a.port} is already in use - is Saguaro (or another server) already running? "
                  f"Close it, or start this one with a different --port")
@@ -10684,6 +11326,10 @@ def main() -> int:
               flush=True)
     svc.api_key = api_key
     try:
+        key_entries(api_key)          # (1.2.5: validate the key objects now - a bad priority is a clear startup error)
+    except ValueError as e:
+        raise SystemExit(f"[saguaro] config: {e}")
+    try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
         raise SystemExit(f"config: {e}")
@@ -10702,6 +11348,7 @@ def main() -> int:
     svc.engine_kind = "qfn" if kind == "batch" else (maya_quants.family_of(cfg) if cfg else "mock")
     svc.model_label = cfg.get("label") or (maya_quants.config_label(cfg)   # (configs of every release: their installer record)
                                           if (cfg.get("installer") or {}).get("written") else None)   # (else the id)
+    svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     svc.model_name_pretty, svc.model_quant = maya_quants.display_names(cfg) if cfg else (None, None)
     # (/health and /metrics name the model in two parts: the page never splits the id to guess the quant)
     if a.config:
@@ -10771,8 +11418,12 @@ def main() -> int:
             print(f"       from other devices: http://{ip}:{a.port}/   (API: http://{ip}:{a.port}/v1)", flush=True)
         if not ips:
             print("       from other devices: http://<this PC's IP address>:" + str(a.port) + "/", flush=True)
+        if allow:
+            print(f"       only clients in: {', '.join(str(n) for n in allow)} (and this PC); others are refused",
+                  flush=True)
         if not svc.api_key:
-            print("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" "
+            print("       WARNING: no API key - anyone on your network" + (" in those ranges" if allow else "") +
+                  " can use this model. Add \"api_key\": \"...\" "
                   "to the config (clients send it as their API key; the web page asks for it)", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "

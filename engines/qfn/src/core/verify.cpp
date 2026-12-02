@@ -7,7 +7,7 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/pin_budget.hpp"
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
 #include "strata/core/host_graph_launch.hpp"
 #endif
 #include "strata/core/remote_expert_opt.hpp"
@@ -59,7 +59,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
 
@@ -80,7 +80,7 @@
 #include <exception>
 #include <immintrin.h>
 
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
 namespace strata::metal_engine {
 void window_destroy(void* w);
@@ -172,7 +172,7 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("SAGUARO_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
 // 143-amdk: SAGUARO_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_QFUSE_HC");
         if (v != nullptr) return std::atoi(v) != 0;
@@ -192,7 +192,7 @@ inline bool g_qfuse_hc() {
 inline int g_side_mixer() {
     static const int env = [] { const char* v = std::getenv("SAGUARO_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
     if (env >= 0) return env;
-#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_GPU_METAL)
     return 0;
 #else
     static int per_dev[64];   // 0 unknown, else mode + 1
@@ -228,7 +228,7 @@ bool env_on(const char* name) {
     const char* e = std::getenv(name);
     return e != nullptr && e[0] != 0 && e[0] != '0';
 }
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
 const bool g_coherent = env_on("SAGUARO_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("SAGUARO_DOORBELL_STORE");
 #endif
@@ -267,7 +267,7 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 bool sh_stream_on() {
     static const bool on = [] {
         if (const char* v = std::getenv("SAGUARO_SH_STREAM")) return v[0] != '0';
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         return false;
 #else
         return true;
@@ -287,7 +287,7 @@ bool sh_stream_on() {
 int early_ple_flag_mode() {
     static const int mode = [] {
         if (const char* v = std::getenv("SAGUARO_VERIFY_EARLY_PLE_FLAG")) return std::atoi(v) < 0 ? 0 : std::min(2, std::atoi(v));
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         return 2;
 #else
         return 0;
@@ -302,7 +302,7 @@ int early_ple_flag_mode() {
 // The head's hyper-connection read for the window's tokens in one launch set (CUDA; HIP keeps gr_read per token;
 // SAGUARO_HEAD_MIX_MULTI=0 does too): bitwise the same sums.
 bool head_mix_multi_enabled() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_HEAD_MIX_MULTI");   // HIP: opt-in (=1)
         return v != nullptr && std::atoi(v) != 0;
@@ -323,7 +323,7 @@ bool head_mix_multi_enabled() {
 // off / on (HIP builds; a CUDA build never fuses).
 // the Turing series (SAGUARO_SM75_PERF=1, sm75_series.hpp) defaults of the CUDA build's switches below, read per device
 bool device_is_sm75() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     return false;
 #else
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
@@ -341,7 +341,7 @@ bool device_is_sm75() {
 }
 
 bool fuse_wait_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const int env = [] {
         const char* v = std::getenv("SAGUARO_FUSE_WAIT");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
@@ -366,7 +366,7 @@ bool fuse_wait_on() {
 }
 // 143-amdk's rows version of the folded wait (copy_rows_from_mapped_after): HIP with fuse_wait_on, CUDA SAGUARO_FUSE_WAIT=1
 bool fuse_rows_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     return fuse_wait_on();
 #else
     static const bool on = [] { const char* v = std::getenv("SAGUARO_FUSE_WAIT"); return v != nullptr && std::atoi(v) == 1; }();
@@ -376,7 +376,7 @@ bool fuse_rows_on() {
 
 // 143-amdk: SAGUARO_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
 bool fuse_convab_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] { const char* v = std::getenv("SAGUARO_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
 #else
@@ -386,7 +386,7 @@ bool fuse_convab_on() {
 
 // 143-amdk: SAGUARO_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
 bool fuse_hits_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const int env = [] { const char* v = std::getenv("SAGUARO_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
@@ -403,7 +403,7 @@ bool fuse_hits_on() {
 }
 
 bool one_token_self_commit() {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
         return v != nullptr && std::atoi(v) != 0;
@@ -419,7 +419,7 @@ bool one_token_self_commit() {
 }
 
 bool mapped(size_t bytes, void** h, void** d) {
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
     if (g_coherent) {
         if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
                                         (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
@@ -676,7 +676,7 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
 #endif
@@ -789,7 +789,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     if (metal_ == nullptr) metal_ = strata::metal_engine::window_create();
     return strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
                                              err);
@@ -998,7 +998,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             trace_h_ = trace_m_ = nullptr;
             trace_n_ = 0;
         }
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
         std::fprintf(stderr, "saguaro verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
                              "HSA_ENABLE_SDMA=%s GPU_MAX_HW_QUEUES=%s\n", g_coherent ? "explicit" : "default",
                      g_doorbell_store ? "stored" : "incremented", std::getenv("HIP_HOST_COHERENT") ? std::getenv("HIP_HOST_COHERENT") : "-",
@@ -1044,7 +1044,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // SAGUARO_PIPED_CONCURRENT=1 / SAGUARO_SLOT_ADMIT=1 (opt-in): a prompt can run on the same GPU while the batch windows
     // run, so the windows' streams get the device's highest priority (HIP: the default priority, as the drafter's)
     auto make_stream = [](cudaStream_t* s) -> cudaError_t {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
         static const bool hi = [] {   // (SAGUARO_PIPED_CONCURRENT_PRIO=0: the default priority)
             auto on = [](const char* k) { const char* v = std::getenv(k); return v != nullptr && std::atoi(v) != 0; };
             const char* p = std::getenv("SAGUARO_PIPED_CONCURRENT_PRIO");
@@ -1061,7 +1061,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
     };
     bool copy_made = false;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     // engine-latency, SAGUARO_COPY_HIP_PRIO=1 (opt-in): the copy stream at high priority, so it gets a hardware queue of
     // its own (ROCm hands queues out per priority).  Sharing one with the window's stream, --pcie-mode dma's copies and
     // their host function queue behind the window's graph, which spins on the flag they raise (a timeout at layer 1).
@@ -1469,7 +1469,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); SAGUARO_QIL=0 / 1
         // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
-#if !defined(STRATA_USE_HIP)
+#if !defined(SAGUARO_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("SAGUARO_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
             if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
@@ -2051,7 +2051,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
-#if defined(STRATA_HIP_GFX906)
+#if defined(SAGUARO_HIP_GFX906)
         } else if (dec_batch) {
             // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
             // multi-column BF16 projection and one top-k, bitwise the per-token calls (route_window_parity); ~3 ms
@@ -2101,7 +2101,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               (uint32_t) ((l - lb_) * G + grp + 1), cs);
-#if defined(STRATA_USE_HIP)
+#if defined(SAGUARO_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                        m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
@@ -2314,7 +2314,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(SAGUARO_HAVE_DFLASH2)
             strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                         nt * N, n, N, (int) HC, cs);
 #else   // builds without the DFlash2 kernels (Metal, SYCL): the research dump's per-row path
@@ -2440,7 +2440,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
+        if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x / sm_6x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
             argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
         } else {
             SamplerParams sp;
@@ -2569,6 +2569,10 @@ int Verifier::row_level(int slot) const {
 bool Verifier::capture(int T, std::string& err) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T];
     if (exec_t != nullptr) return true;
+    // P125z2: stamp the pools' epoch the base pointers this capture will bake stand at BEFORE the body: a
+    // give-back that lands during the capture bumps the epoch, and the stale check at the next replay entry
+    // then drops and re-captures this graph rather than replaying the base it recorded.
+    host_epoch_stamp();
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -2594,7 +2598,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); SAGUARO_VERIFY_NODES=2 also lists the first nodes in graph order
+#if defined(SAGUARO_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); SAGUARO_VERIFY_NODES=2 also lists the first nodes in graph order
     if (std::getenv("SAGUARO_VERIFY_NODES") != nullptr) {
         size_t nn = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
@@ -2633,7 +2637,7 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "\n%s\n", seq.c_str());
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
     if (std::getenv("SAGUARO_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
         cudaGraphGetNodes(graph, nullptr, &nn);
@@ -2703,6 +2707,7 @@ bool Verifier::capture(int T, std::string& err) {
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_[lv()] != nullptr) return true;
+    host_epoch_stamp();   // P125z2: the commit graph writes host rows through the captured bases
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -2724,7 +2729,7 @@ bool Verifier::capture_commit(std::string& err) {
         // engine-latency (SAGUARO_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
         // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
         // The commit runs between a window and the draft round, which on HIP waits for it.
-#if defined(STRATA_GPU_METAL)   // no batched commit kernels on Metal: the per-layer loop (the Mac engine's gated path)
+#if defined(SAGUARO_GPU_METAL)   // no batched commit kernels on Metal: the per-layer loop (the Mac engine's gated path)
         static const bool commit_batch = false;
 #else
         static const bool commit_batch = [] { const char* e = std::getenv("SAGUARO_COMMIT_BATCH"); return !e || e[0] != '0'; }();
@@ -2961,13 +2966,155 @@ bool Verifier::chain_overlap() const {
            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
 }
 
+// ---- P125z2 (the host K/V race): the pool epoch the graphs were captured at, and the enqueue gate ----
+//
+// Every window graph of this Verifier bakes the host bases of its session's elastic host copies; the give-backs
+// (qsa_host_grow / qsa_host_trim on another thread's fit or pressure tick) move them and bump the pools' epochs.
+// A graph replayed after such a bump would write through an unregistered alias - the P125z fault. The stamp
+// check runs at every entry that captures or replays (capture, prelaunch, commit, the batch paths): a stale
+// set is freed and captured again against the current bases, and the LAUNCH itself crosses the gates of the
+// states it can write, so no enqueue can slip between the give-back's device sync and its cudaHostUnregister.
+
+uint64_t Verifier::host_epoch_now() const {
+    // P125z2 nit: fold over EVERY streamed state (no silent cap - a capped fold could miss a bump on a dropped
+    // state and leave a window gated-checked but unre-registered-detected; sized from the states, not a constant).
+    // Review #11 nit 9: the fold fills the Verifier's scratch vector (clear, not destroy - the capacity
+    // survives), so the per-window heap allocation is gone from the serve path; this runs at every gated
+    // entry, several times per window. With the feature OFF no state has a gate, nothing is ever pushed and
+    // the fold degenerates to its constant - the per-call cost then is a null check per streamed state.
+    // (A sticky "no elastic here" flag would make even that free, but an elastic pool is made mid-serve at
+    // slot fit (layer.cpp host_pool_make) and shared-state copies inherit its gate pointer without a new
+    // pool, so any once-set flag can go stale and MISS a bump - the scan is the honest floor.)
+    host_sts_.clear();
+    auto add = [&](const SessionState& sx) {
+        if (sx.qsa_states == nullptr) return;
+        for (int64_t i = sx.qsa_ord0; i < sx.qsa_ord0 + sx.qsa_alloc; ++i)
+            if (sx.qsa_states[i].host_gate != nullptr) host_sts_.push_back(&sx.qsa_states[i]);
+    };
+    if (ss_ != nullptr) add(*ss_);
+    for (const SessionState* sx : slots_) if (sx != nullptr) add(*sx);
+    return qsa_host_epoch_fold(host_sts_.data(), (int) host_sts_.size());
+}
+
+void Verifier::drop_host_graphs() {
+    if (released_.load()) return;
+    const OnDevice on_device(device_);
+    (void) cudaStreamSynchronize(cs_);   // never destroy an executing graph (the rare path pays a sync)
+    (void) cudaGetLastError();
+    for (int l = 0; l < 2; ++l) {
+        for (int t = 1; t <= max_t_ && t < 9; ++t) {
+            if (exec_[l][t] != nullptr) cudaGraphExecDestroy(exec_[l][t]);
+            if (exec_nr_[l][t] != nullptr) cudaGraphExecDestroy(exec_nr_[l][t]);
+            exec_[l][t] = nullptr;
+            exec_nr_[l][t] = nullptr;
+            launched_[l][t] = false;
+            launched_nr_[l][t] = false;
+        }
+        if (commit_exec_[l] != nullptr) {
+            cudaGraphExecDestroy(commit_exec_[l]);
+            commit_exec_[l] = nullptr;
+        }
+    }
+    for (auto& kv : exec_bm_) if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_bm_) if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
+    commit_bm_.clear();
+    bm_used_.clear();
+    host_epoch_ = 0;   // (host_epoch_stamp() takes the fresh fold once the replacement is captured)
+}
+
+Verifier::HostGateSet Verifier::host_gates_solo() const {
+    HostGateSet g;
+    if (ss_ != nullptr && ss_->qsa_states != nullptr)
+        for (int64_t i = ss_->qsa_ord0; i < ss_->qsa_ord0 + ss_->qsa_alloc; ++i) g.add(&ss_->qsa_states[i]);
+    return g;
+}
+
+// Review #12 F1: a solo window/commit graph's replay - enter the session's pool gates, check the epoch, launch
+// (host_gated_launch); a give-back that landed between the capture and the gate entry re-captures the window
+// (and the commit, which the drop frees too) outside the gates and tries again.
+template <class Launch>
+bool Verifier::solo_gated_launch(int T, Launch&& launch, const char* what, std::string& err) {
+    const strata::core::HostLaunch r = strata::core::host_gated_launch(
+        kHostRecaptureTries,
+        [&](auto&& f) {
+            const HostGateSet gates = host_gates_solo();
+            HostGateSet::Guard gate_guard(gates);
+            f();
+        },
+        [&] { return host_epoch_stale(); },
+        [&] {
+            drop_host_graphs();
+            return capture(T, err) && capture_commit(err);
+        },
+        launch);
+    if (r == strata::core::HostLaunch::kRefused)
+        err = std::string("verify: ") + what + " found the host copies re-registered under every recapture";
+    return r == strata::core::HostLaunch::kLaunched;
+}
+
+Verifier::HostGateSet Verifier::host_gates_rows(const int* rows, int S) const {
+    HostGateSet g;
+    for (int t = 0; t < S; ++t) {
+        const SessionState* sx = slots_[(size_t) rows[t]];
+        if (sx == nullptr || sx->qsa_states == nullptr) continue;
+        for (int64_t i = sx->qsa_ord0; i < sx->qsa_ord0 + sx->qsa_alloc; ++i) g.add(&sx->qsa_states[i]);
+    }
+    return g;
+}
+
+bool Verifier::host_grow_solo(int64_t end_cell, std::string& err) {
+    if (ss_ == nullptr || ss_->qsa_states == nullptr) return true;
+    for (int64_t i = ss_->qsa_ord0; i < ss_->qsa_ord0 + ss_->qsa_alloc; ++i) {
+        const QsaState& st = ss_->qsa_states[i];
+        if (st.host_gate == nullptr) continue;
+        if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
+        // grow first (qsa_host_grow takes the pool gate exclusive and is a cheap no-op once covered)
+        if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
+            err = "verify: a host copy is not backed for the window's rows (cell " + std::to_string(end_cell) +
+                  "; the ring recorded the bound failure)";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::string& err) {
+    for (int t = 0; t < S; ++t) {
+        const SessionState* sx = slots_[(size_t) rows[t]];
+        if (sx == nullptr || sx->qsa_states == nullptr) continue;
+        const int64_t end_cell = pos[t] + max_t_ + 1;   // the row plus the widest window it can be kept from
+        for (int64_t i = sx->qsa_ord0; i < sx->qsa_ord0 + sx->qsa_alloc; ++i) {
+            const QsaState& st = sx->qsa_states[i];
+            if (st.host_gate == nullptr) continue;
+            if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
+            if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
+                err = "verify: slot " + std::to_string(rows[t]) + "'s host copy is not backed for the window's "
+                      "rows (cell " + std::to_string(end_cell) + "; the ring recorded the bound failure)";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T];   // #871: the variant the previous stage refreshed
-    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    if (T < 1 || T > max_t_ || (ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T]) == nullptr) {   // #871: the variant the previous stage refreshed
+        err = "verify: prelaunch before the window was captured";
+        return false;
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    // P125z2: a graph of this size is only replayable while the pools stand where the capture saw them; the
+    // window's rows must be inside the registration the baked bases name. Review #12 F1: run()'s shape, not a
+    // refusal - grow first (a no-op normally: run() grew this stage's rows before it captured it), and a set a
+    // bump left stale is dropped and re-captured below, outside the gates, before the gated check and launch.
+    if (!host_graphs_prepare([&] { return host_grow_solo(pos0 + T + 1, err); }, [&] { return host_epoch_stale(); },
+                             [&] { drop_host_graphs(); }) ||
+        !capture(T, err) || !capture_commit(err))   // (no-ops while the set is current; on this helper thread when not)
+        return false;
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
@@ -2979,7 +3126,12 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
+    // P125z2: the enqueue is inside the pools' gates, the epoch checked INSIDE them (FIX-FIRST 3); a give-back
+    // between the capture and the gates re-captures outside them and tries again (review #12 F1)
+    cudaError_t le = cudaSuccess;
+    if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_); return true; },
+                           "prelaunch", err))
+        return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -2989,7 +3141,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) pool;
     (void) user;
     return strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
@@ -3008,11 +3160,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     prelaunched_ = 0;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
+    // P125z2: the window graph bakes the session's host bases: if a give-back re-registered a host copy since
+    // this set was captured, drop the graphs (capture() below takes them again at the current bases) and make
+    // sure the registration covers the window's rows before anything is launched (Part 2: grow first).
+    // Review #12 F1: grow BEFORE the stale check - the grow can move an alias and bump, and a set it left stale
+    // must be dropped here, not found stale (and refused) at the gated launch.
+    if (!host_graphs_prepare([&] { return host_grow_solo(pos0 + T + 1, err); }, [&] { return host_epoch_stale(); },
+                             [&] { drop_host_graphs(); }))
+        return false;
     if (!capture(T, err) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
+        // review #12 F1: the same grow -> drop -> capture for the next stage (capture() keeps a graph that exists,
+        // so a set a bump left stale would otherwise reach prelaunch's gated check unchanged)
+        if (!host_graphs_prepare([&] { return next_->host_grow_solo(pos0 + T + 1, err); },
+                                 [&] { return next_->host_epoch_stale(); }, [&] { next_->drop_host_graphs(); }))
+            return false;
         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
     }
     VDBG("captured; staging\n");
@@ -3030,7 +3195,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
@@ -3058,22 +3223,44 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
-        static const bool threaded_launch = [] {
-            const char* value = std::getenv("SAGUARO_VERIFY_ASYNC_LAUNCH");
-            return value != nullptr && value[0] == '1';
-        }();
-        launch_o.emplace(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
+        // P125z2: the window's graph nodes write the session's host copies; enter their pools' gates for the
+        // LAUNCH (the give-back thread waits on this gate before its device sync + unregister, so once a
+        // give-back is under way no window can be enqueued against a base it is about to release). The
+        // threaded variant launches on a helper thread, so the gate is held until that launch call has
+        // returned - the work is then on the stream, and a later give-back's device sync drains it.
+        cudaError_t le = cudaSuccess;
+        // P125z2 FIX-FIRST 3: the epoch check is inside the gates too, so a graph a give-back moved between the
+        // capture above and this launch is never replayed: review #12 F1 - it is re-captured outside the gates
+        // and the launch tried again (bounded: the race needs a fresh give-back per try)
+        if (!solo_gated_launch(T, [&] {
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
+            // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
+            static const bool threaded_launch = [] {
+                const char* value = std::getenv("SAGUARO_VERIFY_ASYNC_LAUNCH");
+                return value != nullptr && value[0] == '1';
+            }();
+            launch_o.emplace(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_, device_, threaded_launch,
+                             [this] { (void) release_gpu_waits(5000); });
+            le = launch_o->status();
+            {   // hold the gate until the launch has been submitted (the worker's own driver call).  A blocking
+                // instrumented launch (why the threaded variant exists) can hold `pending` past the submit: give
+                // up the spin after ~ms and leave the gate anyway - the same residual window that mode always had.
+                uint64_t spins = 0;
+                while (launch_o->pending() && spins < 200000ull) {
+                    _mm_pause();
+                    ++spins;
+                }
+            }
 #else
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_);
+            le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_);
 #endif
+            return true;
+        }, "run", err))
+            return false;
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
         (void) launch_o->query();
 #else
         (void) cudaStreamQuery(cs_);
@@ -3142,7 +3329,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             _mm_pause();
             if ((++spins & 1023u) != 0) continue;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
             const int r = check_external([&] { return launch_o ? launch_o->query() : cudaStreamQuery(cs_); }, err);
 #else
             const int r = check_external([&] { return cudaStreamQuery(cs_); }, err);
@@ -3165,7 +3352,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
                 const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
 #else
                 const cudaError_t q = cudaStreamQuery(cs_);
@@ -3180,7 +3367,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             if (now - a > std::chrono::seconds(20)) {
                 // #267: the caller ends the engine; no spin kernel may outlive it
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
 #else
                 trace_ev("TIMEOUT", k, l, (int64_t) cudaStreamQuery(cs_));
@@ -3282,7 +3469,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
@@ -3464,7 +3651,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                                std::string& err) {
     if (next_ != nullptr) return next_->window_logprobs(targets, T, pos0, extra_id, out, err);
     const OnDevice on_device(device_);
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     // the head logits are the Metal window's (window_copy_logits, row by row)
     if (n_vocab_ <= 0 || T <= 0 || targets == nullptr || out == nullptr) {
         err = "window_logprobs: no head logits for this window";
@@ -3534,7 +3721,7 @@ namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("SAGUARO_COMMIT_SYNC") == nullptr; }
 
 bool Verifier::commit(int n_keep, std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
     const OnDevice on_device(device_);
@@ -3546,6 +3733,13 @@ bool Verifier::commit(int n_keep, std::string& err) {
     if (last_t_ == 1 && !always_publish_ && one_token_self_commit()) {
         // a one-token window has advanced the state itself (record_window): no commit graph
     } else {
+        // P125z2: the commit graph bakes the host bases it writes the kept rows through - if a give-back moved
+        // them since the capture, take the graph again at the current bases before launching it. Review #11
+        // F2: the re-capture runs OUTSIDE the pools' reader gates (drop_host_graphs and the recapture
+        // synchronise, and a give-back waiting on the exclusive bit holds g_host_mu - it must never wait on
+        // a sync); the epoch check and the launch run INSIDE them (FIX-FIRST 3: enter -> check -> launch),
+        // retried when a give-back lands between the recapture and the gate entry, so the replay still
+        // cannot reach a base the recapture did not see.
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // SAGUARO_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
         // next commit, when the pair has long completed); printed every 300 commits
@@ -3566,8 +3760,22 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 std::fprintf(stderr, "saguaro verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
-        if (ct.on) cudaEventRecord(ct.b, cs_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_[lv()], cs_);
+        cudaError_t le = cudaSuccess;
+        for (int attempt = 0;; ++attempt) {
+            if (host_epoch_stale()) {   // (outside the gates: this path synchronises and re-captures)
+                drop_host_graphs();
+                if (!capture_commit(err)) return false;
+                if (commit_exec_[lv()] == nullptr) { err = "verify: the commit graph could not be recaptured"; return false; }
+            }
+            const HostGateSet gates = host_gates_solo();   // (P125z2: the commit enqueue is inside the pools' gates)
+            HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: check + launch under one hold
+            if (!host_epoch_stale()) {
+                if (ct.on) cudaEventRecord(ct.b, cs_);
+                le = cudaGraphLaunch(commit_exec_[lv()], cs_);
+                break;
+            }
+            if (attempt >= 2) { err = "verify: commit found the host copies re-registered since capture"; return false; }
+        }
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
@@ -3593,7 +3801,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
 }
 
 bool Verifier::wait_commit(std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     (void) err;
     return true;
 #endif
@@ -3651,6 +3859,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+    host_epoch_stamp();   // P125z2: the batch window bakes the rows' states' host bases
     // per-slot positions: the rows' rope kernels take the staged rotary positions as they are
     std::optional<strata::kernels::MropeScope> no_table;
     if (strata::kernels::slot_rope_enabled()) no_table.emplace(nullptr);
@@ -3696,6 +3905,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
     cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
     if (cex != nullptr) return true;
+    host_epoch_stamp();   // P125z2: the batch commit graph writes host rows through the captured bases
     std::optional<strata::kernels::MropeScope> no_table;
     if (strata::kernels::slot_rope_enabled()) no_table.emplace(nullptr);
     using namespace strata::kernels;
@@ -3964,6 +4174,11 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                      bwindow_note(S, rows, pos).c_str(), err.c_str());
         return false;
     }
+    // P125z2 Part 2: the window rows write each slot's host copy at their positions - the registrations must
+    // cover them (grow first; a copy that stays short is the ring's bound-fail event and a refused window,
+    // not a context fault past the registration's end); Part 1: batch graphs captured at the old bases go.
+    if (!host_grow_rows(rows, S, pos, err)) return false;
+    if (host_epoch_stale()) drop_host_graphs();
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
@@ -4108,13 +4323,18 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
-    if (le != cudaSuccess) {
-        // P124w: name the failed launch's window too (a sticky context error surfaces here as well)
-        std::fprintf(stderr, "saguaro verify: %s failed to launch (%s)\n", bwindow_note(S, rows, pos).c_str(),
-                     cudaGetErrorString(le));
-        err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
-        return false;
+    {   // P125z2: the batch window's rows write the slots' host copies - enqueue inside their pools' gates
+        const HostGateSet gates = host_gates_rows(rows, S);
+        HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
+        if (host_epoch_stale()) { err = "verify: the batch window found the host copies re-registered since capture"; return false; }
+        const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+        if (le != cudaSuccess) {
+            // P124w: name the failed launch's window too (a sticky context error surfaces here as well)
+            std::fprintf(stderr, "saguaro verify: %s failed to launch (%s)\n", bwindow_note(S, rows, pos).c_str(),
+                         cudaGetErrorString(le));
+            err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
+            return false;
+        }
     }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -4242,7 +4462,25 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        // P125z2 review #11 F2: as in commit()/run() - the re-capture (drop + capture, both of which
+        // synchronise) runs OUTSIDE the rows' slots' pool gates; the epoch check and the launch run INSIDE
+        // them (enter -> check -> launch, retried when a give-back lands between the recapture and the gate
+        // entry). This site's own cudaStreamSynchronize below - inside the hold even on the ordinary path -
+        // is outside it now too.
+        cudaError_t le = cudaSuccess;
+        for (int attempt = 0;; ++attempt) {
+            if (host_epoch_stale()) {
+                drop_host_graphs();
+                if (!capture_commit_batch(last_rows_, S, row_base_, err)) return false;
+            }
+            const HostGateSet gates = host_gates_rows(last_rows_, S);
+            HostGateSet::Guard gate_guard(gates);
+            if (!host_epoch_stale()) {
+                le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+                break;
+            }
+            if (attempt >= 2) { err = "verify: the batch commit found the host copies re-registered since capture"; return false; }
+        }
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
@@ -4296,9 +4534,16 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
     if (!deferred_save_live(err)) return false;   // (this window overwrites the arena rows a pending commit reads)
     if (defer && batch_self_commits(rows, S)) defer = false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, hbase)], cs_);
-    if (le == cudaSuccess && !defer && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, hbase)], cs_);   // right behind it: every row is kept
+    // P125z2: window + commit graph enqueue, inside the rows' slots' pool gates (the graphs write host rows).
+    cudaError_t le;
+    {
+        const HostGateSet gates = host_gates_rows(rows, S);
+        HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
+        if (host_epoch_stale()) { err = "verify: the batch window found the host copies re-registered since capture"; return false; }
+        le = cudaGraphLaunch(exec_bm_[bkey(rows, S, hbase)], cs_);
+        if (le == cudaSuccess && !defer && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
+            le = cudaGraphLaunch(commit_bm_[bkey(rows, S, hbase)], cs_);   // right behind it: every row is kept
+    }
     if (le != cudaSuccess) {
         // P124w: name the failed launch's window too (a sticky context error surfaces here as well)
         std::fprintf(stderr, "saguaro verify: %s failed to launch (%s)\n", bwindow_note(S, rows, pos).c_str(),
@@ -4430,15 +4675,34 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
         for (int j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) w.pos[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const auto ce = commit_bm_.find(w.key);
-    if (ce == commit_bm_.end() || ce->second == nullptr) { err = "verify: a deferred window lost its commit graph"; return false; }
+    // P125z2 review #11 F2: the deferred commit graph writes through the captured host bases: re-capture it
+    // if the pools moved since it was saved up (the key still names the row layout) - OUTSIDE the gates,
+    // because the drop and the recapture synchronise. The epoch check, the graph lookup and the launch run
+    // INSIDE them (a give-back cannot move a base between the check and the launch), retried when a
+    // give-back lands between the recapture and the gate entry; `ce` is still taken after a possible
+    // drop_host_graphs(), which would otherwise invalidate it.
     cudaEvent_t& ev = dcommit_ev_[hbase];
     if (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
         ev = nullptr;
         err = "verify: event creation failed";
         return false;
     }
-    cudaError_t le = cudaGraphLaunch(ce->second, cs_);
+    cudaError_t le = cudaSuccess;
+    for (int attempt = 0;; ++attempt) {
+        if (host_epoch_stale()) {
+            drop_host_graphs();
+            if (!capture_commit_batch(w.rows, w.S, hbase, err)) return false;
+        }
+        const HostGateSet gates = host_gates_rows(w.rows, w.S);
+        HostGateSet::Guard gate_guard(gates);
+        if (!host_epoch_stale()) {
+            const auto ce = commit_bm_.find(w.key);
+            if (ce == commit_bm_.end() || ce->second == nullptr) { err = "verify: a deferred window lost its commit graph"; return false; }
+            le = cudaGraphLaunch(ce->second, cs_);
+            break;
+        }
+        if (attempt >= 2) { err = "verify: the deferred batch commit found the host copies re-registered since capture"; return false; }
+    }
     if (le == cudaSuccess) le = cudaEventRecord(ev, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -4739,7 +5003,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
-#if defined(STRATA_GPU_METAL)
+#if defined(SAGUARO_GPU_METAL)
     return strata::metal_engine::window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
@@ -4838,7 +5102,16 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (exec_[lv()][T] == nullptr || commit_exec_[lv()] == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    if (ev_done_ == nullptr || pl_ple_rows_.empty()) { err = "verify: pipelined window not prepared (capture_all)"; return false; }
+    // P125z2 review #12 F1: the pipelined window replays a graph that bakes the session's host bases: drop a set
+    // a bump left stale and re-capture what is missing (capture_all took every size once; a drop here, or the one
+    // in pl_commit_async, frees them all), then check and launch inside the pools' gates below. No grow here:
+    // a prefix grow syncs the device, and this thread serves the doorbells of the windows still in flight (the
+    // slot's rows are grown with the slot, session.cpp).
+    if (host_epoch_stale()) drop_host_graphs();
+    if ((exec_[lv()][T] == nullptr && !capture(T, err)) || (commit_exec_[lv()] == nullptr && !capture_commit(err)))
+        return false;
+    if (exec_[lv()][T] == nullptr || commit_exec_[lv()] == nullptr) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -4860,7 +5133,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    const cudaError_t le = cudaGraphLaunch(exec_[lv()][T], cs_);
+    cudaError_t le = cudaSuccess;   // P125z2: inside the pools' gates, checked there (review #12 F1: re-captured on a race)
+    if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(exec_[lv()][T], cs_); return true; }, "the pipelined window", err))
+        return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
@@ -5040,8 +5315,25 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    // P125z2 review #11 F2: as in commit() - the re-capture (drop + capture, both of which synchronise) runs
+    // OUTSIDE the pools' reader gates, so a give-back never waits on a sync while it holds g_host_mu; the
+    // epoch check and the launch run INSIDE them (FIX-FIRST 3: enter -> check -> launch), retried when a
+    // give-back lands between the recapture and the gate entry.
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const cudaError_t le = cudaGraphLaunch(commit_exec_[lv()], cs_);
+    cudaError_t le = cudaSuccess;
+    for (int attempt = 0;; ++attempt) {
+        if (host_epoch_stale()) {
+            drop_host_graphs();
+            if (!capture_commit(err) || commit_exec_[lv()] == nullptr) {
+                err = "verify: the pipelined commit graph could not be recaptured";
+                return false;
+            }
+        }
+        const HostGateSet gates = host_gates_solo();   // (P125z2: the enqueue is inside the pools' gates)
+        HostGateSet::Guard gate_guard(gates);
+        if (!host_epoch_stale()) { le = cudaGraphLaunch(commit_exec_[lv()], cs_); break; }
+        if (attempt >= 2) { err = "verify: the pipelined commit found the host copies re-registered since capture"; return false; }
+    }
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);

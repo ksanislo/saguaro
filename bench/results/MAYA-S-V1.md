@@ -34,7 +34,7 @@ expert kernels, about 1.5% per expert), not only the quantization.
 
 ## Loops
 
-`tools/maya_quant/loop_test.py`, 5 prompts (a three.js scene, a canvas animation, an explanation, a study plan in
+Maya's loop test, 5 prompts (a three.js scene, a canvas animation, an explanation, a study plan in
 Portuguese, a proof) at temperature 1.0 and greedy, Max thinking (no effort line - the template's default), 6,000 new
 tokens: 10 of 10 answers without a repeated 64-token passage or a back-to-back repeat. None had closed its reasoning
 by 6,000 tokens at Max effort; the tails read as coherent planning (orbital mechanics for the scene, colour and
@@ -80,9 +80,3 @@ with it on demand, as shipped.  The context-fill numbers above (Uranus) predate 
 Long creative prompts at High effort planned past 14,000 tokens (above).  The server now caps a reasoning block at
 32,768 tokens by default (`thinking_budget` in the config; 0 = none): the engine emits `</think>` in place of the next
 sampled token and the answer follows in the same decode, nothing read again.
-
-## What v2 targets
-
-- Tool-call formats and memorized knowledge: more tool-call calibration, Q8_0 attention and shared experts.
-- Per-layer sensitivity for the down projections (IQ2_S / IQ3_XXS where it pays), and per-expert bits in the Maya pack.
-- Output-matching refinement of the quantized scales (the plan's scale-refinement step).

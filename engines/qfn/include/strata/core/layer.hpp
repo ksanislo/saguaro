@@ -34,7 +34,7 @@
 
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
-
+#include "strata/core/host_gate.hpp"   // P125z2: the elastic host copies' enqueue gate, epoch and backed bound
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -252,6 +252,10 @@ struct QsaState {
     /// SAGUARO_KV_HOST_ELASTIC: an elastic slot state's KV-streaming host copy has addresses for the whole context and
     /// RAM pinned only as far as qsa_host_grow has reached - its index in layer.cpp's registry; -1: pinned whole.
     int32_t host_elastic = -1;
+    /// P125z2 (the host K/V race): the pool's gate - the enqueue gate the writers cross, the epoch a captured graph
+    /// compares before replay, and the backed bound a row-writing launch checks (host_gate.hpp). Set with
+    /// `host_elastic`; null when there is no elastic pool (the copy is pinned whole): every gate op is a no-op.
+    strata::core::HostGate* host_gate = nullptr;
     /// P124e (round 4, manager card test): this streamed state's context-scaled device arrays (page table, pooled
     /// indexer keys) live in a FOLLOW pool (qsa_set_vram_elastic): addresses for the whole context, VRAM for the
     /// start step, grown with the conversation by qsa_follow_grow - its index in layer.cpp's pool registry; -1: carved.
@@ -445,6 +449,35 @@ float qsa_rope_yarn_spare_scale();
 /// device is synchronized first.  Returns the bytes given back.
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells);
 uint64_t qsa_host_backed_bytes(const QsaState& st);
+// ---- P125z2: the elastic host copies' enqueue gate, epoch and backed bound (host_gate.hpp) ----
+// (Review #11 nit 8: the qsa_host_gate_enter/qsa_host_gate_leave pair was dead - the manual pairs became RAII
+// HostGateGuard / HostGateSet::Guard / SessionHostReadGuards holds in FIX-FIRST 3, and the enter-time-epoch
+// the pair returned had no caller left. Same for qsa_host_backed_now_cells below.)
+/// The state's raw pool epoch (0: no elastic pool, AND a fresh pool). Not a stamp: stamps are folds
+/// (qsa_host_epoch_fold_step from kHostEpochFoldSeed), never the kHostEpochNone sentinel (review #12 nit 8).
+inline uint64_t qsa_host_gate_epoch(const QsaState& st) {
+    return st.host_gate == nullptr ? 0 : strata::core::host_gate_epoch(*st.host_gate);
+}
+/// Part 2's bound, one relaxed load: would a host write up to (exclusive) `end_cell` land inside what every
+/// array's registration covers now?  FALSE: the write must be SUPPRESSED (launch with no host pools) - the
+/// event is recorded in the ring (host_ring.hpp) instead of faulting the context past the registration's end.
+bool qsa_host_write_covers(const QsaState& st, int64_t end_cell);
+/// One state's step of the epoch fold (its contribution, or `f` unchanged when the state has no elastic
+/// pool). Exposed so a fold can STREAM its states in ordinal order with no array and no cap - review #11
+/// nit 7: session.cpp's fixed 256-entry arrays silently dropped every state past 256 from the fold AND
+/// from the gate set, the same silent-truncation class round #10's finding 8 removed in HostGateSet.
+inline uint64_t qsa_host_epoch_fold_step(const QsaState* st, uint64_t f) {
+    if (st == nullptr || st->host_gate == nullptr) return f;
+    return strata::core::host_epoch_fold_step(f, st->host_gate->epoch.load(std::memory_order_acquire));
+}
+/// A fold of these states' pool epochs: a site that captures graphs bakes the states' host bases in records it,
+/// and compares before a replay - a bump means a base was unregistered or moved, and the graphs are captured
+/// again rather than replayed onto a dead mapping (host_graph_stale / host_epoch_ensure).
+inline uint64_t qsa_host_epoch_fold(const QsaState* const* states, int n) {
+    uint64_t f = kHostEpochFoldSeed;
+    for (int i = 0; i < n; ++i) f = qsa_host_epoch_fold_step(states[i], f);
+    return f;
+}
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

@@ -2,7 +2,7 @@
 //
 //   maya-mm3 --pack <model>/maya-mm3 --serve [options]     Maya's engine protocol on stdin / stdout
 //
-// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
+// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop keepread`; per request
 // `GEN <max_new> [key=value ...] <id,id,...>` answered by `PP <read> <total> <ms> <tok/s> <reused>` while the prompt
 // is read, `T <id>` lines, `STAT ...` every 8 tokens and `DONE <generated> <prompt> <prompt ms> <decode ms>
 // <stop|length|cancel> 0 0 <reused> <hits> <lookups>` (the decode's routed experts in VRAM / all); `STOP` ends a
@@ -56,12 +56,15 @@
 #include "mm3_env.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_lane_plan.hpp"
+#include "mm3_meta.hpp"
 #include "mm3_model.hpp"
 #include "mm3_os.hpp"
 #include "mm3_pack.hpp"
+#include "mm3_park.hpp"
 #include "mm3_sample.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
+#include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -401,12 +404,40 @@ struct SlotStore {
         uint64_t bytes = 0;
     };
     std::filesystem::path dir;
-    std::string ident;
+    mm3::MetaFmt fmt;   // (the .meta's bytes for this model's identity, and where its tokens are: mm3_meta.hpp)
     std::vector<Slot> slots;
     size_t min_tokens = 1024;
     uint64_t cap = 64ull << 30;
     bool on = false;
-    static constexpr uint64_t kMagic = 0x3154415453334d4dull;   // "MM3STAT1"
+    // ---- S7: a conversation set aside off the serve thread (parity item 11, mm3_park.hpp).  A park copies the
+    // cache into a block of the pool (sized once, out of the engine's RAM budget, reused park after park) and
+    // writes its files on the park worker, while the serve loop goes on decoding the others; the conversation is
+    // "parking" until its copy lands, which is all a request that comes back to that cache waits for - the file
+    // itself keeps being written behind.  A park the pool cannot hold is written inline as before.
+    struct Park {
+        long long key = -1;   // (this park's own id)
+        long long cache = -1; // (the cache it was copied from: 0 solo, the sequence's number under --parallel)
+        long lease = -1;      // (its pool block: the state's image, then the .meta's bytes)
+        int job = -1;         // (Model::park_begin's id)
+        std::string bin, meta;
+        size_t n = 0;
+        size_t img = 0;       // (the state image's bytes at the block's start)
+        size_t toks_off = 0;  // (... and where its tokens are, inside the .meta's bytes staged after it)
+        uint64_t bytes = 0;   // (the .bin's size, once it is written)
+        double t0 = 0, secs = 0;
+        std::string err;
+        const int* toks(const mm3::ParkPool& pool) const {   // (the tokens parked with the state)
+            return (const int*) (pool.at(lease) + toks_off);
+        }
+    };
+    mm3::ParkPool pool;
+    std::map<long long, std::unique_ptr<Park>> parks;   // (parking and finished-until-reaped, by key)
+    // (declared after pool and parks on purpose: members destruct in reverse, and ~ParkQueue joins its threads,
+    //  whose drained jobs hold a raw Park* and use the pool - both must still be alive when it runs, in case an
+    //  exception or a future early return skips finish() and the drain happens here instead of there)
+    mm3::ParkQueue queue;
+    long long park_next = 1;
+    bool park_on = false;
     static uint64_t fnv(const std::vector<int>& t) {
         uint64_t h = 1469598103934665603ull;
         for (int x : t) {
@@ -420,22 +451,9 @@ struct SlotStore {
         std::printf("NOTE sessions: %s\n", m.c_str());
         std::fflush(stdout);
     }
-    bool meta_read(const std::string& path, std::vector<int>& toks) const {
-        std::ifstream f(path, std::ios::binary);
-        uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMagic || !f.read((char*) &il, 8) || il != ident.size()) return false;
-        std::string id(il, '\0');
-        if (!f.read(id.data(), (std::streamsize) il) || id != ident || !f.read((char*) &nt, 8) || nt == 0 ||
-            nt > (64ull << 20))
-            return false;
-        toks.resize(nt);
-        if (!f.read((char*) toks.data(), (std::streamsize) (nt * 4)) || !f.read((char*) &m1, 8) || m1 != kMagic)
-            return false;
-        return true;
-    }
     void open(const std::string& d, const std::string& id) {
         namespace fs = std::filesystem;
-        ident = id;
+        fmt = mm3::MetaFmt(id);
         dir = d;
         if (const char* v = ::mm3::env("MM3_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
         if (const char* v = ::mm3::env("MM3_SLOT_GB")) cap = (uint64_t) (std::atof(v) * 1073741824.0);
@@ -459,7 +477,7 @@ struct SlotStore {
             sl.bin = pth;
             const auto age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
                                                            fs::last_write_time(de.path(), ec)).count() / 86400.0;
-            if (!meta_read(meta, sl.toks) || age > days) {
+            if (!fmt.read(meta, sl.toks) || age > days) {
                 fs::remove(de.path(), ec);
                 fs::remove(meta, ec);
                 continue;
@@ -496,15 +514,200 @@ struct SlotStore {
     static bool prefix_of(const std::vector<int>& a, const std::vector<int>& b) {   // a is a prefix of b
         return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
     }
-    // the conversation in the cache (state, n tokens) to the folder
-    void save(mm3::Model& m, const std::vector<int>& state) {
+    // ---- the park worker (S7): the copy off the serve thread, out of the pool, into files written behind it
+    /// the pool's size: SAGUARO_MM3_PARK_MB MiB; else a quarter of the RAM the engine keeps pinned for its
+    /// conversations' streamed K / V (INFO kv_ram_bytes), clamped to [512 MiB, 32 GiB] and to half of the RAM this
+    /// host can still give; 0 turns the background park off, and a conversation is then set aside inline on the
+    /// serve thread exactly as before.  The top clamp has to clear a whole park: a 100K-token conversation stages
+    /// 8 GB+ (the card test: 7.88 GB), and a pool that does not reach that turns every park of the exact size class
+    /// this exists for back into an inline write on the serve thread (clamping to 4 GiB did just that).  A quarter
+    /// of the engine's K/V RAM budget is RAM the host has already proven it holds for one parked conversation's
+    /// size; if the arena still cannot be opened (or touched), parks stay inline.
+    void park_setup(mm3::Model& m) {
+        if (!on) return;
+        size_t mb;
+        if (const char* v = ::mm3::env("MM3_PARK_MB")) mb = (size_t) std::max(0, std::atoi(v));
+        else {
+            long long want = m.stats().kv_host_bytes / 4;
+            if (const uint64_t avail = mm3::os::ram_avail()) want = std::min(want, (long long) (avail / 2));
+            mb = (size_t) std::min<long long>(32768, std::max<long long>(512, want / (1 << 20)));
+        }
+        if (mb == 0 || !pool.open(mb << 20)) return;
+        park_on = true;
+        char msg[160];
+        std::snprintf(msg, sizeof msg, "conversations are set aside off the serve thread, into %.1f GB of pooled RAM "
+                                       "(SAGUARO_MM3_PARK_MB)", (double) mb / 1024.0);
+        note(msg);
+    }
+    // (the .meta's bytes - the size, the image staged behind a park's state, and the reader that opens the folder -
+    //  are mm3::MetaFmt in mm3_meta.hpp: one definition of the layout, and of where its tokens begin)
+    /// the parks that finished: their conversations are saved ones now and their blocks go back to the pool.  The
+    /// serve loop prints the NOTE lines, inline saves and background parks alike, so nothing but its own protocol
+    /// lines ever lands between two of those.
+    void reap() {
+        for (const mm3::ParkQueue::Done& d : queue.reap()) {
+            const auto it = parks.find(d.key);
+            if (it == parks.end()) continue;
+            const std::unique_ptr<Park> p = std::move(it->second);
+            parks.erase(it);
+            if (d.ok)
+                commit(p->bin, std::vector<int>(p->toks(pool), p->toks(pool) + p->n), p->bytes, p->secs);
+            else
+                note("a conversation not saved: " + (p->err.empty() ? (d.err.empty() ? std::string("the file") : d.err)
+                                                                     : p->err));
+            pool.release(d.lease);   // (the park is over and its copies were waited for: its block is nobody's)
+        }
+    }
+    /// a cache about to be written over (a request reading into it, a conversation read back into it): wait for the
+    /// copy of what was just parked there, and for nothing else - its file is still written behind, while the
+    /// request reads and decodes, and other conversations' parks run beside it.
+    void await_cache(long long cache) {
+        if (!park_on) return;
+        queue.wait_cache_copy(cache);
+        reap();   // (every request passes here, so a finished park's conversation is a saved one again soon after
+    }             //  its file landed - its pool block does not sit held until the next save or load)
+    /// every park of this run on disk, then the worker's threads gone and the pool's RAM back (the engine's end)
+    void finish() {
+        queue.flush();
+        reap();
+        queue.stop();
+        pool.close();
+        park_on = false;
+    }
+    /// a conversation whose files are whole: the older, shorter saves of it go, the folder is trimmed to its cap,
+    /// and the NOTE says what was set aside
+    void commit(const std::string& bin, std::vector<int> toks, uint64_t bytes, double secs) {
+        std::error_code ec;
+        for (size_t i = slots.size(); i-- > 0;)   // (its older, shorter saves)
+            if (prefix_of(slots[i].toks, toks)) drop(i);
+        Slot sl;
+        sl.bin = bin;
+        sl.toks = std::move(toks);
+        sl.bytes = bytes != 0 ? bytes : (uint64_t) std::filesystem::file_size(bin, ec);
+        slots.push_back(std::move(sl));
+        trim(bin);
+        char msg[160];
+        std::snprintf(msg, sizeof msg, "saved a conversation of %zu tokens (%.2f GB) in %.1f s",
+                      slots.back().toks.size(), (double) slots.back().bytes / 1e9, secs);
+        note(msg);
+    }
+    /// the park on the worker: park_capture lands the copy (the block stays pending until every copy it queued
+    /// completed - P125z's rule), then its files are written under the names the serve thread chose and renamed
+    /// into place; the outcome reaches the serve loop through reap().
+    void park_post(mm3::Model& m, std::unique_ptr<Park> p) {
+        Park* pr = p.get();
+        mm3::ParkQueue::Job j;
+        j.key = pr->key;
+        j.cache = pr->cache;
+        j.lease = pr->lease;
+        j.copy = [&m, pr, this](std::string& err) {
+            const bool ok = m.park_capture(pr->job, err);
+            // (park_capture waited for every copy it queued: the rows it read may be written over from here, and
+            //  its block holds nothing a GPU may still write, so the pool may give it to the next park)
+            pool.copy_done(pr->lease);
+            if (!ok) {
+                m.park_end(pr->job);   // (a whole job lives on until its write put the image in the file)
+                pr->err = err;
+            }
+            return ok;
+        };
+        j.write = [&m, pr, this](std::string& err) {
+            std::string e;
+            bool ok = false;
+            {
+                std::FILE* f = std::fopen((pr->bin + ".tmp").c_str(), "wb");
+                ok = f != nullptr && m.park_write(pr->job, f, e);
+                if (f != nullptr && std::fclose(f) != 0) ok = false;
+            }
+            if (ok) {
+                std::ofstream mf(pr->meta + ".tmp", std::ios::binary | std::ios::trunc);
+                mf.write((const char*) (pool.at(pr->lease) + pr->img), (std::streamsize) fmt.bytes(pr->n));
+                ok = (bool) mf;
+            }
+            m.park_end(pr->job);   // (the image is written out: the job and its block are free again)
+            std::error_code ec;
+            if (ok) {
+                std::filesystem::rename(pr->bin + ".tmp", pr->bin, ec);
+                ok = !ec;
+                std::filesystem::rename(pr->meta + ".tmp", pr->meta, ec);
+                ok = ok && !ec;
+            }
+            if (ok) pr->bytes = (uint64_t) std::filesystem::file_size(pr->bin, ec);
+            if (!ok) {
+                std::filesystem::remove(pr->bin + ".tmp", ec);
+                std::filesystem::remove(pr->meta + ".tmp", ec);
+                err = e.empty() ? std::string("writing its files") : e;
+            }
+            pr->secs = now() - pr->t0;
+            return ok;
+        };
+        parks[p->key] = std::move(p);
+        queue.post(std::move(j));
+    }
+    /// the conversation in the cache (state, n tokens) to the folder - copied into a pooled block and written by the
+    /// park worker while the serve loop goes on with the other conversations, or (no pool, no room in it, or the park
+    /// would not start) inline on this thread as before.
+    void save(mm3::Model& m, const std::vector<int>& state, long long cache = 0) {
         if (!on || state.size() < min_tokens) return;
+        reap();
         for (const Slot& x : slots)
             if (prefix_of(state, x.toks)) return;   // (already there, or a longer save of it)
+        for (const auto& kv : parks) {   // ... or a longer one of it is still parking, which covers this
+            const Park& pr = *kv.second;
+            const int* t = pr.toks(pool);
+            if (t != nullptr && state.size() <= pr.n && std::equal(state.begin(), state.end(), t)) return;
+        }
         const double t0 = now();
         char nm[64];
         std::snprintf(nm, sizeof nm, "conv-%016llx", (unsigned long long) fnv(state));
         const std::string bin = (dir / (std::string(nm) + ".bin")).string(), meta = (dir / (std::string(nm) + ".meta")).string();
+        if (park_on) {
+            const size_t img = m.park_bytes((int) state.size());
+            const long lease = img != 0 ? pool.lease(img + fmt.bytes(state.size())) : -1;
+            std::string perr;
+            int job = -1;
+            if (lease >= 0) {
+                // (the pool holds this block for the park from here: pending from the moment its gate is recorded,
+                //  so no other park is given bytes a copy of this one may still write)
+                pool.copy_pending(lease);
+                job = m.park_begin((int) state.size(), pool.at(lease), img, perr);
+            }
+            if (job >= 0) {
+                fmt.image(pool.at(lease) + img, state);   // (the .meta's bytes staged with the image)
+                auto p = std::make_unique<Park>();
+                p->key = park_next++;
+                p->cache = cache;
+                p->lease = lease;
+                p->job = job;
+                p->bin = bin;
+                p->meta = meta;
+                p->n = state.size();
+                p->img = img;
+                p->toks_off = img + fmt.toks_off();   // (inside the .meta's bytes staged after the image: the tokens
+                                                      //  begin after magic, il, ident and nt - mm3_meta.hpp)
+                p->t0 = t0;
+                char pmsg[160];
+                std::snprintf(pmsg, sizeof pmsg, "parking a conversation of %zu tokens: background, into the pool of %.1f GB",
+                              state.size(), (double) pool.cap() / 1e9);   // (the card test reads the log for WHICH path a park
+                                                      //  took; a park off this thread must say so the moment it is queued)
+                note(pmsg);
+                park_post(m, std::move(p));
+                return;
+            }
+            if (lease >= 0) {   // (the park did not start: the block goes back and this one is written right here)
+                pool.copy_done(lease);
+                pool.release(lease);
+            }
+            char pmsg[160];     // (and the fallback says so too: with the pool ON but a park that could not start, the
+                                //  serve thread is back to writing inline - the log must not let that hide as a background park)
+            if (lease < 0)
+                std::snprintf(pmsg, sizeof pmsg, "parking a conversation of %zu tokens: inline, no room in the pool of %.1f GB",
+                              state.size(), (double) pool.cap() / 1e9);
+            else
+                std::snprintf(pmsg, sizeof pmsg, "parking a conversation of %zu tokens: inline, %s",
+                              state.size(), perr.c_str());
+            note(pmsg);
+        }
         std::string err;
         {
             std::FILE* f = std::fopen((bin + ".tmp").c_str(), "wb");
@@ -518,35 +721,37 @@ struct SlotStore {
             }
         }
         {
+            // (the same bytes the park worker puts in the file: one image, from the one layout in mm3_meta.hpp)
+            std::vector<uint8_t> mimg(fmt.bytes(state.size()));
+            fmt.image(mimg.data(), state);
             std::ofstream f(meta + ".tmp", std::ios::binary | std::ios::trunc);
-            const uint64_t il = ident.size(), nt = state.size();
-            f.write((const char*) &kMagic, 8);
-            f.write((const char*) &il, 8);
-            f.write(ident.data(), (std::streamsize) il);
-            f.write((const char*) &nt, 8);
-            f.write((const char*) state.data(), (std::streamsize) (nt * 4));
-            f.write((const char*) &kMagic, 8);
+            f.write((const char*) mimg.data(), (std::streamsize) mimg.size());
         }
         std::error_code ec;
         std::filesystem::rename(bin + ".tmp", bin, ec);
         std::filesystem::rename(meta + ".tmp", meta, ec);
-        for (size_t i = slots.size(); i-- > 0;)   // (its older, shorter saves)
-            if (prefix_of(slots[i].toks, state)) drop(i);
-        Slot sl;
-        sl.bin = bin;
-        sl.toks = state;
-        sl.bytes = (uint64_t) std::filesystem::file_size(bin, ec);
-        slots.push_back(std::move(sl));
-        trim(bin);
-        char msg[160];
-        std::snprintf(msg, sizeof msg, "saved a conversation of %zu tokens (%.2f GB) in %.1f s", state.size(),
-                      (double) slots.back().bytes / 1e9, now() - t0);
-        note(msg);
+        commit(bin, state, (uint64_t) std::filesystem::file_size(bin, ec), now() - t0);
     }
     // the saved conversation the request continues best, past `from` tokens: read back (its tokens into state)
     // (1: read back; 0: none fits; -1: a read failed - the cache's rows may be part-written)
     int load(mm3::Model& m, const std::vector<int>& ids, size_t from, std::vector<int>& state) {
         if (!on) return 0;
+        reap();
+        // (a conversation still parking that this request continues further than the cache does: its file is the
+        //  read this request wants, so wait for that one park - and take it once it landed)
+        for (const auto& kv : parks) {
+            const Park& pr = *kv.second;
+            const int* t = pr.toks(pool);
+            if (t == nullptr) continue;   // (the same guard save()'s duplicate-park check makes: a park's tokens are
+                                          //  read out of its pool block, and a block that is not there is no match)
+            size_t n = 0;
+            while (n < pr.n && n + 1 < ids.size() && t[n] == ids[n]) ++n;
+            if (n > from + 256 && n >= min_tokens / 2) {
+                queue.wait(pr.key);
+                reap();
+                break;
+            }
+        }
         int best = -1;
         size_t bl = 0;   // (the shared start with the request: what is read back - the last token always read again)
         for (size_t i = 0; i < slots.size(); ++i) {
@@ -582,8 +787,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     serve_header(m, spec_on, kv_fmt);
     SlotStore slots;
     if (const char* sd = ::mm3::env("MM3_SLOT_DIR")) {
-        if (m.state_ok()) slots.open(sd, m.state_id() + " pack=" + pack);
-        else SlotStore::note("conversations are saved with KV streaming and one conversation at a time only (SAGUARO_MM3_SLOT_DIR ignored)");
+        if (m.state_ok()) {
+            slots.open(sd, m.state_id() + " pack=" + pack);
+            slots.park_setup(m);   // (S7: the pool the parks are copied into, off this thread)
+        } else
+            SlotStore::note("conversations are saved with KV streaming and one conversation at a time only (SAGUARO_MM3_SLOT_DIR ignored)");
     }
     // (the prompt lookup: one policy over every request of this run)
     std::unique_ptr<Lookup> lk;
@@ -598,7 +806,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         return e == nullptr || std::atoi(e) != 0;
     }();
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
-    std::printf("READY %d stop\n", m.max_ctx());
+    // (parity audit, shared/server gap: READY says its own `keepread` - P124j's keep of a STOPped read has no switch
+    //  here, so the word always rides: the tokens it read stand in the state, its cancel DONE reports how far it read
+    //  (the DONE's reused), and the next request of the same prompt reads only the rest.  serve/server.py takes
+    //  keeps_stopped_read from the word; its engine_kind=mm3 rule is only the fallback for a binary predating the word.)
+    std::printf("READY %d stop keepread\n", m.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "saguaro mm3 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, QUIT\n");
 #if defined(SIGPIPE)
@@ -669,9 +881,15 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         // next request sets its own; nothing routes between requests.
         m.set_turbo(0, r.turbo_drop, r.turbo_skip);
         if (slots.on && !abl && pics.empty()) {
-            // the conversation in the cache, about to be dropped past `from`: saved first; then a saved one the request
-            // continues further than the cache does, read back
+            // the conversation in the cache, about to be dropped past `from`: set aside first (S7: copied into the
+            // pool and written by the park worker, so this thread is done with it here)
             if (from + slots.min_tokens / 2 < state.size() && held.empty()) slots.save(m, state);
+        }
+        // (S7: this cache's park, if one is still copying, lands its copy before anything is read into these rows -
+        //  that copy only, and only now: its file keeps being written while this request reads and decodes)
+        slots.await_cache(0);
+        if (slots.on && !abl && pics.empty()) {
+            // ... and a saved one the request continues further than the cache does, read back
             std::vector<int> got;
             const int lr = slots.load(m, r.ids, from, got);
             if (lr > 0) {
@@ -712,8 +930,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         const int C = std::max(1, m.chunk() > 0 ? m.chunk() : chunk);   // (the model's: prefill-tune.txt applies there)
         auto pp_line = [&](size_t done) {
             const double ms = now() * 1e3 - t0;
-            std::printf("PP %zu %zu %.1f %.1f %zu\n", done, r.ids.size(), ms,
-                        ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from);
+            // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (its reused base
+            //  never counts) and read_ms= the time it has actually run, parity 2's clock - appended key=value,
+            //  an old server reads the positional fields exactly as before)
+            std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done, r.ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from, done - from, ms);
             std::fflush(stdout);
         };
         for (size_t a = from; a < r.ids.size();) {
@@ -1020,8 +1241,9 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
                      "in %.0f ms (%.2f tok/s); CPU lane %.1f%% of the experts\n",
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
-                     t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0, look > 0 ? 100.0 * cpu / look : 0.0);
+                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0, look > 0 ? 100.0 * cpu / look : 0.0);
     }
+    slots.finish();   // (S7: every conversation set aside during this run reached its file before the engine goes)
     return 0;
 }
 
@@ -1040,11 +1262,17 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
     serve_header(m, false, kv_fmt);
     SlotStore slots;   // (each conversation's cache: saved / read back as serve()'s one, the sequence bound first)
     if (const char* sd = ::mm3::env("MM3_SLOT_DIR")) {
-        if (m.state_ok()) slots.open(sd, m.state_id() + " pack=" + pack);
-        else SlotStore::note("conversations are saved with KV streaming only (SAGUARO_MM3_SLOT_DIR ignored)");
+        if (m.state_ok()) {
+            slots.open(sd, m.state_id() + " pack=" + pack);
+            slots.park_setup(m);   // (S7: the pool the parks are copied into, off this thread - one conversation's
+        } else                     //  copy landing while the others decode is the whole point of --parallel here)
+            SlotStore::note("conversations are saved with KV streaming only (SAGUARO_MM3_SLOT_DIR ignored)");
     }
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
-    std::printf("READY %d stop multi=%d\n", m.max_ctx(), N);
+    // (the same word as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
+    //  cancel DONE reports how far, release() hands the sequence back holding them, and the next request of that
+    //  prompt takes the sequence whose tokens it extends the most) - P124j)
+    std::printf("READY %d stop multi=%d keepread\n", m.max_ctx(), N);
     std::fflush(stdout);
     std::fprintf(stderr, "saguaro mm3 serve: %d conversations at once (--parallel); GEN <max_new> [keys] rid=<id> <ids>; "
                          "STOP <rid>, STOP, QUIT\n", N);
@@ -1381,9 +1609,14 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         if (run.empty()) in.stop.store(false);   // (a STOP for all before this request: nothing it could stop)
         Seq& S = seqs[(size_t) best];
         size_t bfrom2 = bfrom;
-        if (slots.on && !abl && pics.empty()) {   // (as serve(): the cache it drops saved, a saved one read back)
+        if (slots.on && !abl && pics.empty()) {   // (as serve(): the cache it drops set aside, a saved one read back)
             m.bind(best);
-            if (bfrom + slots.min_tokens / 2 < S.state.size() && S.held.empty()) slots.save(m, S.state);
+            if (bfrom + slots.min_tokens / 2 < S.state.size() && S.held.empty()) slots.save(m, S.state, best);
+        }
+        // (S7: the park of THIS sequence's cache lands its copy before this request reads into those rows - the
+        //  conversations decoding beside it keep running, and their parks (and every park's file write) run behind)
+        slots.await_cache(best);
+        if (slots.on && !abl && pics.empty()) {
             std::vector<int> got;
             const int lr = slots.load(m, r.ids, bfrom, got);
             if (lr > 0) {
@@ -1448,8 +1681,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             S.state.insert(S.state.end(), ids.begin() + (long) a, ids.begin() + (long) a + T);
             a += (size_t) T;
             const double ms = now() * 1e3 - g.t0 - g.gap_ms;   // (the read's own time: the steps between are out)
-            std::printf("PP %d %zu %zu %.1f %.1f %zu\n", g.rid, a, ids.size(), ms,
-                        ms > 0 ? 1000.0 * (double) (a - bfrom2) / ms : 0.0, bfrom2);
+            // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)
+            std::printf("PP %d %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", g.rid, a, ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (a - bfrom2) / ms : 0.0, bfrom2, a - bfrom2, ms);
             std::fflush(stdout);
             // (P124j: the STOP is taken after the LAST chunk too - before, `last` broke to decode first;
             //  the cancel path below keeps what this request read)
@@ -1543,9 +1777,10 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         for (int s = 0; s < N; ++s)
             if (!seqs[(size_t) s].busy && seqs[(size_t) s].held.empty() && !seqs[(size_t) s].abl) {
                 m.bind(s);
-                slots.save(m, seqs[(size_t) s].state);
-            }
+                slots.save(m, seqs[(size_t) s].state, s);   // (S7: parked, and the parks of the sequences land one
+            }                                               //  after the other off this thread)
     }
+    slots.finish();   // (... and all of them are on disk before the engine goes)
     return 0;
 }
 
@@ -1999,6 +2234,8 @@ int usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
+    maya::platform::install_fatal_trace();
     // cuBLAS gives the same bits run after run only with its workspace pinned (its notes on reproducibility): before
     // any handle; a setting the caller made stays
     if (std::getenv("CUBLAS_WORKSPACE_CONFIG") == nullptr) {

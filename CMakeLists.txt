@@ -85,13 +85,17 @@ if(MAYA_ENABLE_METAL)   # (the CUDA / AMD options do not apply to this build)
 endif()
 
 if(MAYA_ENABLE_CUDA)
+  # The default has to be set BEFORE enable_language(CUDA): that call fills CMAKE_CUDA_ARCHITECTURES with nvcc's own
+  # default (sm_75 on CUDA 13) when it is unset, so a check after it never fires. A plain `cmake -S . -B build`
+  # then built for sm_75 without a word, and on an RTX 3090 (sm_86) that build loaded and answered short chats but
+  # gave wrong answers past a couple of thousand tokens of context.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
+  endif()
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
-  endif()
   # "native" builds for every GPU in the PC that CUDA_VISIBLE_DEVICES leaves visible - at configure time and again at
   # build time (nvcc -arch=native), so a display card beside the GPUs (a Quadro P400 or a GTX 1060 next to V100s, sm_61)
   # was compiled for too and could stop the build (#56). It becomes the list of those cards' own architectures here:
@@ -224,6 +228,8 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME exl3_hip_scalar_policy_test COMMAND exl3_hip_scalar_policy_test)
   add_executable(ds4_path_policy_test tests/ds4_path_policy_test.cpp)
   add_test(NAME ds4_path_policy_test COMMAND ds4_path_policy_test)
+  add_executable(ds4_tp_kind_test tests/ds4_tp_kind_test.cpp)
+  add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
   add_executable(ds4_prefill_stats_test tests/ds4_prefill_stats_test.cpp)
@@ -257,6 +263,10 @@ if(MAYA_BUILD_TESTS)
   # saguaro-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+  # saguaro-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's
+  # estimate (src/ik2/ik2_tier.hpp; no GPU)
+  add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
+  add_test(NAME ik2_tier_test COMMAND ik2_tier_test)
   # saguaro-hy4's HY4_EG_POPULATE: a mapping's pages walked (src/mm3/mm3_os.hpp; no GPU)
   add_executable(hy4_populate_test tests/hy4_populate_test.cpp)
   target_include_directories(hy4_populate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -264,6 +274,24 @@ if(MAYA_BUILD_TESTS)
   # saguaro-hy4's rings after rewinds: a resume only where its window's rows are still held (src/hy4/hy4_ring.hpp)
   add_executable(hy4_ring_test tests/hy4_ring_test.cpp)
   add_test(NAME hy4_ring_test COMMAND hy4_ring_test)
+  # saguaro-hy4's elastic K/V: the host pin step's byte spans and the VRAM backing regions (src/hy4/hy4_elastic.hpp)
+  add_executable(hy4_elastic_test tests/hy4_elastic_test.cpp)
+  add_test(NAME hy4_elastic_test COMMAND hy4_elastic_test)
+  # maya-hy4's HY4_PSTREAM: the passes, the order their copies and kernels are queued in, the swaps
+  # (src/hy4/hy4_pstream.hpp; no GPU)
+  add_executable(hy4_pstream_test tests/hy4_pstream_test.cpp)
+  add_test(NAME hy4_pstream_test COMMAND hy4_pstream_test)
+  # maya-hy4's restore points: a prompt that leaves the sequence beyond the rings reads from the latest point before it,
+  # every row it reads right (src/hy4/hy4_snap.hpp; no GPU)
+  add_executable(hy4_snap_test tests/hy4_snap_test.cpp)
+  add_test(NAME hy4_snap_test COMMAND hy4_snap_test)
+  # maya-hy4's tensor-parallel Summer: immediate first dispatch after construction must not miss gen=1 (src/hy4/hy4_tp.cpp;
+  # no GPU)
+  add_executable(hy4_tp_summer_test tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp)
+  target_compile_definitions(hy4_tp_summer_test PRIVATE HY4_TP_HOST_ONLY)
+  find_package(Threads REQUIRED)
+  target_link_libraries(hy4_tp_summer_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_tp_summer_test COMMAND hy4_tp_summer_test)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
@@ -829,6 +857,45 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+      if(MAYA_ENABLE_HIP)   # (G12: the elastic K / V of the whole-context rows (src/hy4/hy4_elastic.hpp) grows on
+                            #  hipMemAddressReserve / hipMemCreate / hipMemMap when this ROCm ships them, as
+                            #  saguaro-ik2's does; where a piece is missing the engine allocates the rows whole for
+                            #  the start and says so once at the load)
+        set(_hy4_hip_vmm OFF)
+        if(TARGET hip::host)
+          include(CheckCXXSourceCompiles)
+          get_target_property(_hy4_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+          if(NOT _hy4_hip_inc OR _hy4_hip_inc MATCHES "NOTFOUND")
+            set(_hy4_hip_inc)
+          endif()
+          set(_hy4_req_inc "${CMAKE_REQUIRED_INCLUDES}")
+          set(_hy4_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+          set(CMAKE_REQUIRED_INCLUDES "${_hy4_hip_inc}")
+          set(CMAKE_REQUIRED_LIBRARIES hip::host)
+          check_cxx_source_compiles("
+#include <hip/hip_runtime.h>
+int main() {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned; p.location.type = hipMemLocationTypeDevice; p.location.id = 0;
+    size_t g = 0; hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended);
+    hipDeviceptr_t d = 0; hipMemGenericAllocationHandle_t h = 0; int vm = 0;
+    hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, 0);
+    hipMemAddressReserve(&d, g, 0, 0, 0); hipMemCreate(&h, g, &p, 0); hipMemMap(d, g, 0, h, 0);
+    hipMemAccessDesc a{}; a.location.type = hipMemLocationTypeDevice; a.location.id = 0;
+    a.flags = hipMemAccessFlagsProtReadWrite; hipMemSetAccess(d, g, &a, 1);
+    hipMemUnmap(d, g); hipMemRelease(h); hipMemAddressFree(d, g); return vm;
+}" HY4_HIP_HAS_VMM)
+          set(CMAKE_REQUIRED_INCLUDES "${_hy4_req_inc}")
+          set(CMAKE_REQUIRED_LIBRARIES "${_hy4_req_libs}")
+          set(_hy4_hip_vmm ${HY4_HIP_HAS_VMM})
+        endif()
+        if(_hy4_hip_vmm)
+          target_compile_definitions(maya-hy4 PRIVATE SAGUARO_HY4_HIP_VMM=1)
+          message(STATUS "Saguaro: saguaro-hy4 grows its K / V on HIP virtual memory")
+        else()
+          message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-hy4 keeps its K / V one allocation")
+        endif()
+      endif()
       # the CPU lane kernels' build: a hash of their sources (the engine remembers per PC whether its 4-bit expert
       # copies pay, by this too)
       file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/hy4/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
@@ -864,6 +931,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_include_directories(hy4_kernels_test PRIVATE ${_maya_gpu_include_directories} include src/hy4)
         target_link_libraries(hy4_kernels_test PRIVATE ${_maya_gpu_runtime_target})
         add_test(NAME hy4_kernels_test COMMAND hy4_kernels_test)
+        add_executable(hy4_vision_test tests/hy4_vision_test.cu)
+        target_include_directories(hy4_vision_test PRIVATE ${_maya_gpu_include_directories} include src/hy4)
+        target_link_libraries(hy4_vision_test PRIVATE ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target})
+        add_test(NAME hy4_vision_test COMMAND hy4_vision_test)
       endif()
     endif()
     if(MAYA_BUILD_TESTS)
@@ -946,6 +1017,21 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         add_executable(mm3_slots_test tests/mm3_slots_test.cpp)
         target_include_directories(mm3_slots_test PRIVATE src/mm3)
         add_test(NAME mm3_slots_test COMMAND mm3_slots_test)
+        # the streamed host K / V's growth rule (mm3_kv_host_growth.hpp): a conversation pays for the positions
+        # it reached - one step at the start, doubling, whole registrations back at a trim, every trim boundary
+        # a registration base (CPU-only arithmetic)
+        add_executable(mm3_kv_host_growth_test tests/mm3_kv_host_growth_test.cpp)
+        target_include_directories(mm3_kv_host_growth_test PRIVATE src/mm3)
+        add_test(NAME mm3_kv_host_growth_test COMMAND mm3_kv_host_growth_test)
+        # a parked conversation's staging RAM and its worker (mm3_park.hpp): the pool is opened once and its blocks
+        # reused, nothing is leased past its cap, and a block a copy may still write is never given back while that
+        # copy is pending (the host-memory rule); the worker's waits name one park, not the queue behind it.  Plus the
+        # .meta staged behind a park's state image (mm3_meta.hpp): its bytes and the offset its tokens are read from
+        add_executable(mm3_park_test tests/mm3_park_test.cpp)
+        target_include_directories(mm3_park_test PRIVATE src/mm3)
+        target_link_libraries(mm3_park_test PRIVATE Threads::Threads)
+        add_test(NAME mm3_park_test COMMAND mm3_park_test)
+        set_tests_properties(mm3_park_test PROPERTIES TIMEOUT 120)
       endif()
     endif()
     if(_mm3_filter)
@@ -1027,6 +1113,50 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
                           Threads::Threads maya_spec strata_fmt)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+    # (--drafting auto's remembered choice is this build's: maya-ds4's maya_build_id.h, written at every build)
+    if(TARGET maya_build_id)
+      add_dependencies(saguaro-ik2 maya_build_id)
+      target_include_directories(saguaro-ik2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    endif()
+    if(_ik2_hip)   # (the growable K / V of the elastic start (P125o a2, src/ik2/ik2_vmm.hpp): hipMemAddressReserve /
+                   #  hipMemCreate / hipMemMap when this ROCm ships them; where a piece is missing the engine keeps
+                   #  today's plain commit for the start step and says so once at the load)
+      set(_ik2_hip_vmm OFF)
+      if(TARGET hip::host)
+        include(CheckCXXSourceCompiles)
+        get_target_property(_ik2_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+        if(NOT _ik2_hip_inc OR _ik2_hip_inc MATCHES "NOTFOUND")
+          set(_ik2_hip_inc)
+        endif()
+        set(_ik2_req_inc "${CMAKE_REQUIRED_INCLUDES}")
+        set(_ik2_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+        set(CMAKE_REQUIRED_INCLUDES "${_ik2_hip_inc}")
+        set(CMAKE_REQUIRED_LIBRARIES hip::host)
+        check_cxx_source_compiles("
+#include <hip/hip_runtime.h>
+int main() {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned; p.location.type = hipMemLocationTypeDevice; p.location.id = 0;
+    size_t g = 0; hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityMinimum);
+    hipDeviceptr_t d = 0; hipMemGenericAllocationHandle_t h = 0; hipDevice_t cd; int vm = 0;
+    hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, 0);
+    hipDeviceGet(&cd, 0);
+    hipMemAddressReserve(&d, g, g, 0, 0); hipMemCreate(&h, g, &p, 0); hipMemMap(d, g, 0, h, 0);
+    hipMemAccessDesc a{}; a.location.type = hipMemLocationTypeDevice; a.location.id = 0;
+    a.flags = hipMemAccessFlagsProtReadWrite; hipMemSetAccess(d, g, &a, 1);
+    hipMemUnmap(d, g); hipMemRelease(h); hipMemAddressFree(d, g); return vm;
+}" IK2_HIP_HAS_VMM)
+        set(CMAKE_REQUIRED_INCLUDES "${_ik2_req_inc}")
+        set(CMAKE_REQUIRED_LIBRARIES "${_ik2_req_libs}")
+        set(_ik2_hip_vmm ${IK2_HIP_HAS_VMM})
+      endif()
+      if(_ik2_hip_vmm)
+        target_compile_definitions(saguaro-ik2 PRIVATE SAGUARO_IK2_HIP_VMM=1)
+        message(STATUS "Saguaro: saguaro-ik2 grows its K / V on HIP virtual memory")
+      else()
+        message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ik2 keeps its K / V one allocation")
+      endif()
+    endif()
     if(_ik2_hip)   # (clang's default -ffp-contract=fast fuses moe_combine_conv's sums unlike the window's kernels: drafting changed answers)
       set_source_files_properties(src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu
                                   PROPERTIES COMPILE_OPTIONS "-ffp-contract=on")
@@ -1045,6 +1175,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
     set(_ik2_targets ik2_kernels saguaro-ik2 ik2_kernels_test strata_fmt_gpu_test)
+    # (the load-time sizing decision: the committed start step of the global layers' K / V against the ceiling, no GPU)
+    add_executable(ik2_plan_test tests/ik2_plan_test.cpp)
     if(NOT _ik2_hip)
     # (the offload path's exact lane: the GPU's rows against the CPU's forms bit for bit; the staging plan, the fetch)
     add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})
@@ -1233,6 +1365,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
   # the unified-memory pool/RAM-tier sizing policy (host only)
   add_executable(glm_memory_test tests/glm_memory_test.cpp)
+  target_include_directories(glm_memory_test PRIVATE include)   # (glm_memory.hpp takes the house env switch)
   add_test(NAME glm_memory_test COMMAND glm_memory_test)
   # the devices of a layer split beside the expert helper (host only)
   add_executable(glm_split_devices_test tests/glm_split_devices_test.cpp)
@@ -1475,6 +1608,11 @@ if(MAYA_NATIVE_EXPERTS)
     endforeach()
   else()
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+    if(MSVC AND MAYA_CPU_X86)
+      # ggml-cpu's AVX2/FMA choice from the CPU itself, not from test programs Smart App Control can block
+      include(cmake/win_cpu_guard.cmake)
+      maya_win_cpu_guard_seed()
+    endif()
   endif()
   if(MAYA_GGML_DIR)
     add_subdirectory(${MAYA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
@@ -1489,6 +1627,9 @@ if(MAYA_NATIVE_EXPERTS)
       FetchContent_Populate(maya_llamacpp)
     endif()
     add_subdirectory(${maya_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+  endif()
+  if(COMMAND maya_win_cpu_guard_check)
+    maya_win_cpu_guard_check()
   endif()
   # part of maya_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
@@ -1507,8 +1648,19 @@ if(MAYA_NATIVE_EXPERTS)
     # Match the non-MSVC no-contraction mode: IQ1_M's subnormal-scale parity checks need it too.
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-    set_source_files_properties(src/kernels/cpu/iq2v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
-    set_source_files_properties(src/kernels/cpu/iq3v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
+    # (the second-generation IQ2 rows: VEX encodings throughout - without /arch the compiler's own SSE code beside
+    #  them cost a third of their speed on Golden Cove.  Their AVX-512 forms are compiled on their own under
+    #  /arch:AVX512 (the *_z.cpp files, MAYA_IQV_SPLIT): under /arch:AVX2 they ran at about half their speed, so the
+    #  CPU's pick took AVX2 forms that lose once every thread runs - Windows decode -40% on a 48-thread Xeon, #1235.
+    #  The caller runs each form only where the CPU takes it)
+    target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/iq2v_rows_z.cpp src/kernels/cpu/iq3v_rows_z.cpp)
+    set_source_files_properties(src/kernels/cpu/iq2v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict"
+                                COMPILE_DEFINITIONS "MAYA_IQV_SPLIT=1")
+    set_source_files_properties(src/kernels/cpu/iq2v_rows_z.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:strict")
+    # (the second-generation IQ3_XXS / IQ4_XS / 4-bit IQ2_XXS rows: the same, for the same reason)
+    set_source_files_properties(src/kernels/cpu/iq3v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict"
+                                COMPILE_DEFINITIONS "MAYA_IQV_SPLIT=1")
+    set_source_files_properties(src/kernels/cpu/iq3v_rows_z.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:strict")
   elseif(MAYA_CPU_X86)
     # (the second-generation IQ2 / IQ3 rows: each function's instruction set its own, no contraction; run only
     #  where the caller's CPU check says so - saguaro-hy4's src/hy4/ds4/ds4_iq_cpu.cpp)
@@ -1632,7 +1784,7 @@ if(MAYA_NATIVE_EXPERTS)
     if(_maya_mmq_glu)
       target_compile_definitions(maya_mmq PRIVATE MAYA_MMQ_GLU=1)
     endif()
-    foreach(_t q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 iq1_s q2_k q3_k q4_k q5_k q6_k)   # q8_0: the drafter's matrices (E-9); iq1_s, k-quants: GLM experts (docs/QUANT-PLAN.md)
+    foreach(_t q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 iq1_s q2_k q3_k q4_k q5_k q6_k q5_0)   # q8_0: the drafter's matrices (E-9); iq1_s, k-quants: GLM experts (docs/QUANT-PLAN.md)
       target_sources(maya_mmq PRIVATE ${_maya_mmq}/template-instances/mmq-instance-${_t}.cu)
     endforeach()
     target_include_directories(maya_mmq PRIVATE ${_maya_gg}/include ${_maya_gg}/src ${_maya_mmq}
@@ -1810,8 +1962,8 @@ if(SAGUARO_QFN)
 endif()
 if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   include(ExternalProject)
-  # (Pascal / Volta, second-class: a build for sm_6x / sm_70 only makes engines/qfn's experimental build - its
-  #  STRATA_EXPERIMENTAL_SM60 code paths, CUDA 12.x - for those archs, with this build's generator and compilers;
+  # (Pascal / Volta are a supported tier of engines/qfn since 1.2.5: its build takes the sm_6x / sm_70 archs when its
+  #  arch list names them (CUDA 12.x) - for those archs, with this build's generator and compilers;
   #  any other arch list keeps the live T4 build's options exactly)
   set(_qfn_gen Ninja)
   set(_qfn_archs 75)
@@ -1825,19 +1977,19 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
       set(_qfn_new ON)
     endif()
   endforeach()
-  set(_qfn_isa -DSTRATA_ISA_FLOOR=avx)   # (the T4 box's Ivy Bridge)
+  set(_qfn_isa -DSAGUARO_ISA_FLOOR=avx)   # (the T4 box's Ivy Bridge)
   set(_qfn_extra)
   set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata strata_kq strata_kq_tab)
   if(_qfn_old AND NOT _qfn_new)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
     set(_qfn_gen "${CMAKE_GENERATOR}")
     set(_qfn_isa)   # (this CPU's ISA: engines/qfn's default floor)
-    set(_qfn_extra -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+    set(_qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
     if(CMAKE_CUDA_HOST_COMPILER)
       list(APPEND _qfn_extra -DCMAKE_CUDA_HOST_COMPILER=${CMAKE_CUDA_HOST_COMPILER})
     endif()
-    message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_old} (engines/qfn's experimental pre-Turing build)")
+    message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_old} (engines/qfn's Pascal / Volta tier)")
   endif()
   if(_qfn_gen MATCHES "Makefiles")   # (the outer make's jobserver: `cmake --build` would start a serial make)
     set(_qfn_build $(MAKE) strata strata_kq strata_kq_tab)
@@ -1853,9 +2005,9 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     CMAKE_GENERATOR ${_qfn_gen}
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make_arg}
                -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER} -DCMAKE_CUDA_ARCHITECTURES=${_qfn_archs}
-               -DSTRATA_ENABLE_CUDA=ON ${_qfn_isa} -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_TESTS=ON
-               -DSTRATA_BUILD_CONVERSATION_TESTS=ON -DSTRATA_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSTRATA_MMQ_TAB=ON
-               -DSTRATA_MMQ_TAB_TYPES= "-DSTRATA_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q8_0"
+               -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=ON
+               -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_MMQ_TAB=ON
+               -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q8_0"
                ${_qfn_extra}
     BUILD_COMMAND ${_qfn_build}
     INSTALL_COMMAND ""          # (its strata target's OUTPUT_NAME is saguaro-qfn: nothing to copy or rename)
@@ -1875,8 +2027,8 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
     CMAKE_GENERATOR Ninja
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER=${CMAKE_HIP_COMPILER}
                -DCMAKE_HIP_ARCHITECTURES=${_saguaro_qfn_hip_archs} -DCMAKE_PREFIX_PATH=${_saguaro_qfn_prefix}
-               -DSTRATA_ENABLE_HIP=ON -DSTRATA_PREFILL_MMQ=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_TESTS=${MAYA_BUILD_TESTS}
-               -DSTRATA_GGML_DIR=${SAGUARO_QFN_GGML_DIR}
+               -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
+               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON)

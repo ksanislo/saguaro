@@ -3,15 +3,24 @@ priority, the plain order for equals), a lower-priority answer or prompt read gi
 higher-priority request and continuing from exactly where it was, the request's fields (the body's "priority",
 the X-Saguaro-Priority header, the config's default, a bad value a 400) and the /metrics fields - against
 scripted engines that continue an answer or a half-read prompt from wherever the prompt says it got to, as the
-real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620; a
-batch slot drops a cancelled read, so a batch read is never cut) - and GLM pauses by its PAUSE. saguaro-hy4 keeps a
-stopped read solo too (hy4_main.cpp:1086, :1106-1110; P124i: the driver reports keeps_stopped_read for its INFO
+real ones do: QFN keeps a stopped read's conversation live at the token it reached - solo (generate.cpp #1620) and,
+under --batch, by ONE mechanism per leg: an old-school admission's read pauses between two LAYERS of its chunk and
+is kept with the conversation, rows included (P125j/P125m, the INFO batch word layer_pause=1 -> pauses_batch_read),
+and a slot-admit machine's read keeps its part in its slot (G10, audit A1 "QFN: S": "a read that failed keeps none"
+is gone, BRA 0 cancel carries kept=<n>, the INFO word slot_keepread=1 -> keeps_stopped_batch_read); a batch engine
+saying neither word drops a stopped read, so its batch reads are never cut - and GLM pauses by its PAUSE.
+saguaro-hy4 keeps a stopped read solo too and says so, and pauses by its PAUSE as well (hy4_main.cpp:1119-1122,
+:1133-1141; its READY says `stop pause keepread`, G5 closing the audit's Hy4 "PAUSE wire" gap: the answer or read
+stops at its next step with the state kept, the same keep its STOP always gave; P124i: the driver reports
+keeps_stopped_read for its INFO
 engine_kind=hy4, and a LOW read steps aside for a waiting NORMAL one as well; saguaro-mm3 the same by its INFO line,
 P124j - and from P124u any line engine can claim it itself: READY carrying `keepread`, what saguaro-ds4 says when it
 keeps a stopped read live, keeps the read at the point it stored); P125l gives it to saguaro-ik2 SOLO by its INFO engine_kind=ik2 line - its
 STOP lands between the prompt's chunk passes and (after the lost_read.sh fix) the engine keeps the read AT that
-boundary, snapshot and rows (ik2_main.cu:10821-10846, :10888-10900), while its --parallel line drops a cut read
-(:10494-10499), so only the solo driver is given it. Who steps aside
+boundary, snapshot and rows (ik2_main.cu:10860-10863,10881-10884, :10913-10936), while its --parallel line drops a
+cut read (:10516-10525), so only the solo driver is given it. The audit's shared/server gap (G2) closed that from the
+other side: mm3, ik2 and hy4 now say `keepread` in READY themselves, so the driver reads their words and keeps the
+engine_kind rules only as the fallback for a binary predating the word. Who steps aside
 (Ken's 11-25 block): a LOW answer gives its place up whenever a normal or high request runs or waits - even when
 a place is free, all running lows at once; a NORMAL one only for a waiting high one that does not fit; a HIGH one
 never.
@@ -50,9 +59,11 @@ LONG = "".join(random.Random(600).choices(string.ascii_letters, k=400))     # (n
 SHORT = "s" * 20
 
 
-def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None):
-    """Run one request (at `prio`, normal when None) and collect its text; stop_after: the client going away."""
-    ids, thinking, max_new = svc.prepare([{"role": "user", "content": user}], None,
+def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None,
+        msgs=None):
+    """Run one request (at `prio`, normal when None) and collect its text; stop_after: the client going away;
+    msgs: the whole turn's message list (a conversation's next turn), the user alone being its first."""
+    ids, thinking, max_new = svc.prepare(msgs or [{"role": "user", "content": user}], None,
                                          {"enable_thinking": False}, max_new)
     sampling = {} if prio is None else {"_priority": prio}
     text, n = "", 0
@@ -89,8 +100,8 @@ class ReadEngine(ResumingEngine):
     """The prompt is read first, in chunks: one None heartbeat (a PP line) per chunk, with this request's read
     progress in `_tls.own_pp` like the drivers report it.  A consumer that goes away mid-read leaves the engine
     holding what it read: the conversation stays live at that token and the next call reads on from there - QFN's
-    stopped-read behaviour (#1620, the SOLO path: a batch slot drops a cancelled read - "a read that failed keeps
-    none" - so the server must not cut one, see the batch test below).  Chunks are counted per base: a read that
+    stopped-read behaviour (#1620; since G10 a batch slot keeps its part too - BRA 0 cancel kept=<n> - but only
+    engines saying so are cut, see the batch tests below).  Chunks are counted per base: a read that
     CONTINUED, not one re-read from 0, finishes its base in exactly CHUNKS of them."""
     keeps_stopped_read = True
     CHUNKS = 6
@@ -196,13 +207,36 @@ class Ds4Read(UnreportingRead):
 
 
 class Hy4Read(ReadEngine):
-    """saguaro-hy4 as the line driver sets it up: SOLO (its READY says stop only - no PAUSE, never a multi=), with
-    keeps_stopped_read - serve/server.py gives it to the engine when its INFO line says engine_kind=hy4, for its
-    read keeping every chunk in the conversation (hy4_main.cpp:1086; the cancel path :1106-1110 clears nothing)."""
+    """saguaro-hy4 as the line driver sets it up now (G5): SOLO (never a multi=), READY `stop pause keepread` -
+    keeps_stopped_read AND can_pause, both from its words.  A PAUSE lands between the read's chunks
+    (hy4_main.cpp:1119-1122) or at the decode's next check (:1191-1193), the DONE says cancel (:1133-1141) and the
+    conversation stays live at the token reached - the cancel paths clear nothing - so the next call reads on from
+    there, exactly as its STOP always did."""
     keeps_stopped_read = True
-    can_pause = False
+    can_pause = True
     multi = 0
     info = {"engine_kind": "hy4"}
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.paused, self.pauses, self.resumed_from = False, 0, []
+
+    def pause(self, keep=False):
+        self.paused = True
+        self.pauses += 1
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.paused = False
+        with self.lock:
+            base = next((b for b in self.bases if ids[:len(b)] == b), None)
+            if base is not None and self.read_pos.get(id(base), 0) > 0:
+                self.resumed_from.append(self.read_pos[id(base)])   # (this call continues a cut read)
+        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+            if self.paused and (t is None or isinstance(t, int)):
+                self.last = {"finish": "cancel", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+                return
+            yield t
+        self.last = {"finish": "stop", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
 
 
 class Ik2Read(ReadEngine):
@@ -277,6 +311,80 @@ class Ik2LostRead(Ik2Read):
     (ik2_main.cu:10807) - so the stopped read resets to 0 and the resume reads the prompt again from 0. Its PP
     line still reports its reuse: 0. (The keep that fixes the engine is Ik2Read's shape.)"""
     keeps_cut = False
+
+
+class QfnBatchRead(ReadEngine):
+    """saguaro-qfn --batch with SAGUARO_PIPED_CONCURRENT (the card's shipping shape), as P125m left the engine:
+    the long prompt read runs on a thread of its own (generate.cpp's reader thread, "read N tokens on a thread
+    of its own ... concurrent") while the batch slots decode, and a priority STOP (the server's cut - stdin sets
+    stop_req, generate.cpp:12812-12814) stops that read at the NEXT LAYER BOUNDARY of its chunk - the layer
+    split's head prefill now takes the P125j pause too (prefill.cpp lp_on) - keeping what it read: the DONE says
+    cancel and names the layer (paused_layer/paused_chunk/paused_at), the paused chunk counts as read (the keep:
+    live = lp_pos + lp_tokens, its lower layers read it), and the next call of the same prompt goes on at the end
+    of that chunk (the rows resume INSIDE it - invisible to the driver, which sees only the reuse figure). The
+    driver's fact from the engine's INFO batch line (`layer_pause=1`, generate.cpp: the server may cut such a
+    batch read only with it, or with G10's slot_keepread=1 on the slot-admit leg): pauses_batch_read."""
+    batch = 1
+    multi = 0
+    can_pause = False
+    keeps_stopped_read = True
+    pauses_batch_read = True           # what serve/server.py's gate asks for to cut a --batch read at all
+    PAUSE_LAYER = 7                    # the head stage's layer pass the mid-chunk STOP stops at (its [0, 11))
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.last = {}
+        self.resumed_from, self.chunk_reads, self.pauses_at = [], {}, []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.last = {}
+        with self.lock:
+            self.calls.append((list(ids), max_new, dict(sampling or {})))
+            base = next((b for b in self.bases if ids[:len(b)] == b), None)
+            if base is None:
+                base = list(ids)
+                self.bases.append(base)
+        key, total = id(base), len(base)
+        step = max(1, -(-total // self.CHUNKS))
+        pos = start = self.read_pos.get(key, 0)
+        if 0 < start < total:
+            self.resumed_from.append(start)     # this call goes on where the pause left the read
+        self._tls.own_pp = None
+        if self.reports_reused:                     # (RESUME: what THIS call reads on from - P124b's figure)
+            self.reused = pos
+        try:
+            while pos < total:
+                pos = min(total, pos + step)
+                if cancel.is_set():
+                    return
+                self._tls.own_pp = ((pos, total), None)
+                with self.rlock:
+                    self.read_pos[key] = pos
+                    self.ticks[key] = self.ticks.get(key, 0) + 1
+                    reads = self.chunk_reads.setdefault(key, [0] * self.CHUNKS)
+                    reads[min((pos - 1) // step, self.CHUNKS - 1)] += 1
+                time.sleep(self.delay)
+                yield None                      # a PP line: a keep-alive, a read tick
+        except GeneratorExit:                   # the cut: the reader's run ends between two LAYERS of the
+            if pos < total:                     #  NEXT chunk and keeps its rows (generate.cpp's capture, and
+                kept = min(pos + step, total)   #  the DONE keep counts the paused chunk as read)
+                with self.rlock:
+                    self.read_pos[key] = kept
+                    self.pauses_at.append((pos, kept))   # the chunk from pos, kept through its end
+                    reads = self.chunk_reads.setdefault(key, [0] * self.CHUNKS)
+                    reads[min(pos // step, self.CHUNKS - 1)] += 1
+                self.last = {"finish": "cancel", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0,
+                             "paused_layer": self.PAUSE_LAYER, "paused_chunk": pos // step, "paused_at": pos}
+            raise
+        self._tls.own_pp = None
+        text = self.tok.decode(base)
+        answer = next(v for k, v in self.answers.items() if k in text)
+        script = self.tok.encode(answer) + self.end
+        for t in script[len(ids) - len(base):][:max_new]:
+            if cancel.is_set():
+                return
+            time.sleep(self.delay)
+            yield t
 
 
 class FairLockPriority(Env):
@@ -814,8 +922,10 @@ class ReadsPreempt(Env):
         self.assertIn("priority: the low prompt read continued", log)     # ... with the engine's reused figure
 
     def test_a_hy4_solo_read_is_cut_for_a_normal_request_and_resumed(self):
-        # P124i: a solo engine reporting keeps_stopped_read (the hy4 driver's: INFO engine_kind=hy4) - a low
-        # read steps aside for a waiting NORMAL one (not only a high), and continues at the chunk it kept
+        # P124i + G5: a solo engine reporting keeps_stopped_read AND can_pause (its READY words `stop pause keepread`)
+        # - a low read steps aside for a waiting NORMAL one (not only a high), the driver sends PAUSE (not a bare
+        # STOP), the read stops at its next chunk boundary with the conversation kept there, and the resume continues
+        # from exactly that chunk - the engine's own reused figure says so
         engine = Hy4Read(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
         out, log = self.race_read(engine, second=PRIORITY_NORMAL)
         self.assertEqual(out["short one"][0], SHORT)
@@ -826,9 +936,13 @@ class ReadsPreempt(Env):
         long_calls = [c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]
         self.assertEqual(len(long_calls), 2)
         self.assertEqual(long_calls[1][0], long_calls[0][0])       # the same prompt: nothing written yet
+        self.assertEqual(engine.pauses, 1)                         # the cut went over the PAUSE wire, not a STOP
+        self.assertEqual(len(engine.resumed_from), 1)              # the resume started where the read stopped ...
+        total = len(engine.bases[0])
+        self.assertTrue(0 < engine.resumed_from[0] < total)        # ... at the boundary, not from 0
         self.assertIn("priority: a low prompt read paused", log)
         self.assertIn("prompt tokens for a normal-priority request", log)
-        self.assertIn("priority: the low prompt read continue", log)   # (continued: N reused, or continues - P124b)
+        self.assertIn(f"prompt read continued: {engine.resumed_from[0]:,} of {total:,} tokens reused", log)
 
     def test_an_ik2_solo_read_steps_aside_for_a_normal_and_continues_at_the_cut(self):
         # P125l (fixed, the lost_read.sh finding): a LOW read stops at the next chunk boundary (never inside a
@@ -919,6 +1033,49 @@ class ReadsPreempt(Env):
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
         self.assertEqual(set(engine.chunk_reads[id(engine.bases[0])]), {1})   # every chunk, exactly once
         self.assertNotIn("priority:", log.getvalue())
+
+    def test_a_qfn_batch_read_pauses_between_layers_and_continues_at_the_pause(self):
+        # P125m (the card FAIL of rc124-cand3): under --batch the long read runs on the concurrent reader
+        # thread and the read preemption used to skip it ("the preemption never cuts a batch read"). With the
+        # engine pausing reads between LAYERS (INFO batch ... layer_pause=1 -> pauses_batch_read) the cut
+        # lands within one layer pass, the DONE names the layer, and the resume goes on at the end of the
+        # paused chunk - every token read exactly once. The rc124-cand3 server fails this test: the gate
+        # keeps_stopped_read-and-not-batch never sends the STOP, no pause line, the read runs to its end.
+        engine = QfnBatchRead(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        out, log = self.race_read(engine, second=PRIORITY_NORMAL)
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])   # the normal one went first, the low after
+        self.assertEqual(out["long one"][0], LONG)
+        long_calls = [c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]
+        self.assertEqual(len(long_calls), 2)                       # cut once, and continued
+        self.assertEqual(long_calls[1][0], long_calls[0][0])       # the same prompt: nothing written yet
+        total = len(engine.bases[0])
+        step = max(1, -(-total // ReadEngine.CHUNKS))
+        self.assertEqual(len(engine.pauses_at), 1)                 # it paused INSIDE a chunk, not at its end
+        self.assertEqual(len(engine.resumed_from), 1)
+        self.assertTrue(0 < engine.resumed_from[0] < total)        # continued inside the read, never from 0
+        self.assertEqual(engine.resumed_from[0], engine.pauses_at[0][1])   # at the END of the paused chunk
+        self.assertEqual(engine.resumed_from[0] % step, 0)         #  (its rows resume inside it - engine-side)
+        reads = engine.chunk_reads[id(engine.bases[0])]
+        self.assertEqual(set(reads), {1})                          # every chunk read EXACTLY once
+        self.assertIn("priority: a low prompt read paused", log)
+        self.assertIn("for a normal-priority request", log)   # (the layer figures sit in between: the DONE's
+        self.assertIn(f"at layer {QfnBatchRead.PAUSE_LAYER}", log)      #  pause figures, named, on the pause
+        self.assertIn("inside chunk", log)                              #  line itself)
+        self.assertIn(f"prompt read continued: {engine.resumed_from[0]:,} of {total:,} tokens reused", log)
+
+    def test_a_batch_read_of_an_engine_without_the_layer_pause_is_never_cut(self):
+        # the gate keeps its other half: an engine that drops a stopped batch read (no layer_pause in its
+        # INFO - an older engine, or SAGUARO_LAYER_PAUSE=0) must NOT be cut: its read runs to its end rather
+        # than lose what it read (serve/server.py's keeps_stopped_read-and-not-batch rule stays for those)
+        engine = QfnBatchRead(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        engine.pauses_batch_read = False
+        out, log = self.race_read(engine, second=PRIORITY_NORMAL)
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertEqual(len(engine.pauses_at), 0)                 # nothing was cut, so nothing was kept
+        self.assertEqual(engine.resumed_from, [])                  # one call per read, run to its end
+        self.assertNotIn("prompt read paused", log)
 
     def test_a_glm_read_pauses_by_its_pause(self):
         engine = PausingRead(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
@@ -1023,20 +1180,46 @@ class ReadsPreempt(Env):
         self.assertNotIn("prompt read paused", log)
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
-    def test_a_batch_read_runs_to_its_end_even_for_a_high_request(self):
+    def test_a_batch_read_is_cut_and_continues_from_where_it_kept(self):
+        # G10 (audit A1 "QFN: S"): "a read that failed keeps none" is gone - a batch read a BSTOP stops keeps
+        # its part in its slot (BRA 0 cancel kept=<n>, keep_stopped_read in generate.cpp), the driver books the
+        # slot with it and the same prompt's next BGEN continues the read there - so the read preemption now
+        # cuts a QFN batch read as well (keeps_stopped_batch_read, from the engine's INFO slot_keepread=1)
         engine = ReadEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
-        engine.batch = 4                                # the batch engine: its slots DROP a stopped read
-        out, log = self.race_read(engine)               # (BRA 0 cancel keeps none of it) - so it is not cut,
-        self.assertEqual(out["long one"][0], LONG)      #  it runs to its end and the high one goes after
+        engine.batch = 4                                # the batch engine, G10: its slots KEEP a stopped read
+        engine.keeps_stopped_batch_read = True
+        out, log = self.race_read(engine)
         self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)   # every prompt chunk read
+        #                                                    # exactly once: the kept part was not read again
+        long_calls = [c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]
+        self.assertEqual(len(long_calls), 2)
+        self.assertEqual(long_calls[1][0], long_calls[0][0])          # the same prompt: nothing written yet
+        self.assertIn("priority: a low prompt read paused", log)
+        self.assertIn("prompt tokens for a high-priority request", log)
+        self.assertIn("priority: the low prompt read continued", log)     # ... with the engine's reused figure
+
+    def test_a_batch_read_on_an_engine_without_the_word_runs_to_its_end(self):
+        engine = ReadEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        engine.batch = 4                                # a batch engine BEFORE G10 (no slot_keepread=1): its
+        out, log = self.race_read(engine)               #  slots still drop a stopped read (BRA 0 keeps none) -
+        self.assertEqual(out["long one"][0], LONG)      #  so it is not cut, it runs to its end and the high
+        self.assertEqual(out["short one"][0], SHORT)    #  one goes after
         self.assertNotIn("prompt read paused", log)
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
     def test_the_qfn_engine_reports_where_the_property_comes_from(self):
         from serve.server import _qfn_engine_class     # the property: SOLO, a stopped request keeps its
         cls = _qfn_engine_class()                      # conversation live at the token it reached - generate.cpp
-        self.assertTrue(cls.keeps_stopped_read)        # #1620 (the GEN path) - a batch slot drops a cancelled
-        self.assertFalse(cls.can_pause)                # read, so only a solo read may be cut by a STOP
+        self.assertTrue(cls.keeps_stopped_read)        # #1620 (the GEN path) - and since G10 so does a BATCH
+        self.assertFalse(cls.can_pause)                # slot's read ("BRA 0 cancel kept=<n>").  The batch half
+        self.assertIsInstance(cls.__dict__["keeps_stopped_batch_read"], property)   # of the cut is gated on the
+        eng = cls.__new__(cls)                         # engine's INFO slot_keepread=1, so an engine that would
+        self.assertFalse(eng.keeps_stopped_batch_read)   # still drop a stopped batch read is never cut; with
+        eng.slot_keepread = True                         # the word (this build) its batch reads may be cut
+        self.assertTrue(eng.keeps_stopped_batch_read)
 
 
 # a saguaro-ds4-shaped fake LINE engine for the quiet-reader race (P124z, the card's rc2 shape): a long
@@ -1228,9 +1411,12 @@ class TheReadKeepDriver(Env):
     its stopped read keeps the conversation live at the chunk reached.  P124j did the same for mm3, and P124u let
     any engine claim it itself: READY carrying `keepread` (saguaro-ds4 says it with its keep on, P124k) - the word
     is the truth, not the engine's name.  P125l gave it to saguaro-ik2 SOLO (its STOP stops at a chunk boundary
-    and the engine keeps the read at its last snapshot, ik2_main.cu:10815-10841/:10870-10892); its --parallel
-    line slot_resets a stopped reader (:10494-10499), so the multi one is not given it.  An engine neither named
-    nor saying the word is not given it."""
+    and the engine keeps the read at its last snapshot, ik2_main.cu:10860-10863,10881-10884,10913-10930); its
+    --parallel line slot_resets a stopped reader (:10516-10525), so the multi one is not given it.  The audit's
+    shared/server gap (G2) closed it from the engines' side: mm3 (solo and --parallel), hy4 and ik2 SOLO now print
+    the word, so the driver reads their words too and its engine_kind rules are only the fallback for a binary
+    predating the word - the READY lines with no word below are those older shapes.  An engine neither named nor
+    saying the word is not given it."""
 
     def start(self, kind, ready="stop"):
         path = Path(tempfile.mkdtemp()) / "saguaro-x.py"
@@ -1242,21 +1428,62 @@ class TheReadKeepDriver(Env):
             shutil.rmtree(path.parent, ignore_errors=True)
 
     def test_the_hy4_driver_reports_keeps_stopped_read(self):
-        eng = self.start("hy4")
+        eng = self.start("hy4")                        # P124i's rule, the fallback for a binary predating the words
         try:
             self.assertEqual(eng.info.get("engine_kind"), "hy4")
-            self.assertTrue(eng.keeps_stopped_read)    # solo: READY ... stop - no PAUSE, no multi
-            self.assertFalse(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)    # solo: READY ... stop - no PAUSE, no multi, no word
+            self.assertFalse(eng.can_pause)            # (an older binary: the wordless READY gives no pause)
             self.assertEqual(eng.multi, 0)
         finally:
             eng.close()
 
     def test_the_mm3_driver_reports_keeps_stopped_read(self):
-        eng = self.start("mm3")                        # P124j: its INFO engine_kind=mm3 line gives it the flag
-        try:
+        eng = self.start("mm3")                        # P124j's rule, the fallback for a binary predating the word:
+        try:                                           #   mm3_main.cpp:605,1054 say the word, its READY here does not
             self.assertTrue(eng.keeps_stopped_read)
         finally:
             eng.close()
+
+    def test_the_engines_now_say_the_word_themselves(self):
+        # G2 (the audit's shared/server gap): the READY lines saguaro-mm3 (solo and --parallel), saguaro-hy4 and
+        # saguaro-ik2 SOLO print carry keepread, so these are those engines' shapes now - the word gives the flag,
+        # with nothing else needed of the driver; the tests above, READY with no word, are the older binaries.
+        # G5 (the audit's Hy4 "PAUSE wire" gap): saguaro-hy4 says `pause` on its one READY line too, and the driver
+        # reads can_pause from that word - the only one of the three that cuts an answer or a read mid-way by PAUSE
+        for kind, ready, pauses in (("mm3", "stop keepread", False),            # mm3_main.cpp:605
+                                    ("mm3", "stop multi=2 keepread", False),    #  :1054 - STOP <rid> keeps its read
+                                    ("ik2", "stop keepread", False),            # ik2_main.cu:10187-10188, keep on
+                                    ("hy4", "stop pause keepread", True)):      # hy4_main.cpp:983 (G5)
+            eng = self.start(kind, ready)
+            try:
+                self.assertTrue(eng.keeps_stopped_read, f"READY 4096 {ready}")
+                self.assertEqual(eng.can_pause, pauses, f"READY 4096 {ready}")
+            finally:
+                eng.close()
+        eng = self.start("ik2", "stop multi=2 keepread")             # an ik2 that starts keeping its parallel reads
+        try:                                                        #   says so there too, and the word beats the
+            self.assertEqual(eng.multi, 2)                          #   solo-only rule - as it does for saguaro-ds4
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+
+    def test_the_three_engines_print_the_word_the_driver_reads(self):
+        # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
+        # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line only, where its keep
+        # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) - G9 gives that engine PAUSE, so both its
+        # lines say `pause` as GLM's does; the --parallel one says no keepread, since a plain STOP there still
+        # slot_resets a stopped reader (the read's keep there arms on PAUSE alone, the cut the pause word gives it).
+        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does
+        mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
+        self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
+        self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
+        hy4 = (ROOT / "src/hy4/hy4_main.cpp").read_text(encoding="utf-8")
+        self.assertIn('"READY %lld stop pause keepread\\n"', hy4)    # (hy4_main.cpp:983)
+        self.assertIn('l == "PAUSE" || l == "PAUSE keep"', hy4)      # (its Lines reader takes the wire)
+        ik2 = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
+        self.assertIn('"READY %d stop pause multi=%d\\n"', ik2)      # (G9: no keepread - a STOP slot_resets a reader)
+        self.assertIn('"READY %d stop pause%s\\n"', ik2)             # (solo: keepread rides behind its keep's gate)
+        self.assertIn('keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread"', ik2)
 
     def test_the_keepread_word_gives_it_to_any_engine(self):
         # P124u: the word is the truth, not the engine's name - READY ... stop keepread (any engine's, DS4's with
@@ -1280,6 +1507,26 @@ class TheReadKeepDriver(Env):
         finally:
             eng.close()
 
+    def test_the_pause_word_gives_the_cut_and_the_keep(self):
+        # G9: saguaro-ik2's READY says `stop pause` (solo, and `stop pause multi=n` with --parallel) as GLM's does -
+        # the driver gives can_pause from the word and can_pause carries the keep (server.py), so the fair slices
+        # and R122 preemptions cut this engine's requests with PAUSE: an answer keeps its conversation at the token
+        # reached, a multi read keeps what it read (ik2_main.cu takes PAUSE / PAUSE keep / PAUSE <rid>)
+        eng = self.start("ik2", "stop pause")
+        try:
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
+            self.assertEqual(eng.multi, 0)
+        finally:
+            eng.close()
+        eng = self.start("ik2", "stop pause multi=4")  # the read preemption there gates on can_pause and multi
+        try:
+            self.assertEqual(eng.multi, 4)
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+
     def test_an_engine_without_the_word_is_not_given_it(self):
         eng = self.start("ds4")                        # SAGUARO_DS4_KEEP_READ=0 (P124k): its READY says no keepread,
         try:                                           #   it drops a stopped read - the name alone must not decide
@@ -1288,9 +1535,11 @@ class TheReadKeepDriver(Env):
             eng.close()
 
     def test_the_ik2_driver_is_given_it_solo_but_not_parallel(self):
-        # P125l: solo saguaro-ik2 keeps a cut read at its last snapshot (the STOP lands between chunk
-        # passes, ik2_main.cu:10815-10841) - its --parallel slot_resets a stopped reader (:10494-10499,
-        # audit 8.5), so ONLY the solo line gets the flag and its multi reads still run to their end
+        # P125l's rule, the fallback for an ik2 binary predating the word: solo saguaro-ik2 keeps a cut read at its
+        # last snapshot (the STOP lands between chunk passes, ik2_main.cu:10860-10863,10881-10884,10913-10930) - its
+        # --parallel slot_resets a stopped reader (:10516-10525, audit 8.5), so ONLY the solo line gets the flag and
+        # its multi reads still run to their end; a new one says `keepread` on its solo READY instead, where its keep
+        # stands (:10187-10188 - the test above)
         eng = self.start("ik2")                        # READY ... stop: solo
         try:
             self.assertEqual(eng.multi, 0)
@@ -1362,11 +1611,43 @@ class TheMultiCutNamesOneRequest(unittest.TestCase):
         self.assertEqual(err, [])
         self.assertEqual(got, [None])
         self.assertEqual(eng.proc.stdin.sent[-1], "STOP 1")     # its rid alone: never an engine-wide STOP
+# a saguaro-qfn-shaped fake BATCH engine (P125x): INFO batch_slots=1, so the shared server drives the batch
+# control reader (serve/qfn_engine.py generate_batched, the solo leg).  Its read says the engine's RESUME line
+# before its first PP (generate.cpp:21219) and carries the same figure in DONE's reused field; FAKE_RESUME is
+# what that read reuses.  The figure must reach StrataEngine.reused, which serve/server.py's "the <prio> prompt
+# read continued: N of M tokens reused" line reads off the engine at the continued call's first item.
+BATCH_RESUME_ENGINE = r'''#!/usr/bin/env python3
+import os, sys
+reuse = int(os.environ.get("FAKE_RESUME", "42240"))
+sys.stdout.write("INFO engine=fake-batch engine_kind=qfn batch_slots=1 model=FakeBatch ctx=8192\n")
+sys.stdout.write("READY 8192 stop\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    f = line.split()
+    if not f:
+        continue
+    if f[0] == "QUIT":
+        break
+    if f[0] in ("GEN", "GENI"):
+        ids = [int(x) for x in f[-1].split(",")]
+        sys.stdout.write(f"RESUME {reuse}\n")
+        sys.stdout.write(f"PP {reuse} {len(ids)} 12.0 900.0\n")
+        for tok in (111, 107, 257):
+            sys.stdout.write(f"T {tok}\n")
+        sys.stdout.write(f"DONE 3 {len(ids)} 12.0 5.0 stop 0 0 {reuse}\n")
+        sys.stdout.flush()
+
+
+'''
+
+
 class TheResumeLine(Env):
     """P124k round 3: the RESUME figure a line-protocol engine says before its read (GLM's prep_prompt, DS4's kept
     prompt read) must reach the attribute the continue line reads - not only the QFN driver set engine.reused, so
     a DS4 read kept at 32,768 logged its numberless line beside the figure its own engine had printed.  The real
-    StrataEngine driver, against the fake engines that speak those lines."""
+    StrataEngine driver, against the fake engines that speak those lines.  P125x: the same for the QFN BATCH
+    driver's solo leg - mortar's card run cut a low read twice and logged "0 of 80,198 tokens reused" three
+    times, because _control (the batch control-line reader) had no RESUME branch and the per-request 0 stood."""
 
     def test_the_solo_driver_keeps_its_resume_figure(self):
         from serve.server import StrataEngine
@@ -1390,6 +1671,28 @@ class TheResumeLine(Env):
             self.assertEqual(eng.reused, 0)                  # (RESUME <rid> 0: routed to its request, parsed)
         finally:
             eng.close()
+
+    def test_the_batch_solo_driver_keeps_its_resume_figure(self):
+        from serve.server import _qfn_engine_class           # P125x: the QFN batch driver's solo leg (GEN on the
+        with tempfile.TemporaryDirectory() as d:             #  control lines) is a THIRD reader of those lines
+            path = Path(d) / "fake_batch_resume_engine.py"
+            path.write_text(BATCH_RESUME_ENGINE)
+            path.chmod(0o755)
+            eng = _qfn_engine_class()(str(path), [], env=dict(os.environ, FAKE_RESUME="42240"))
+            try:
+                self.assertEqual(eng.reused, 0)              # (the batch driver's per-request reset: 0, not None)
+                seen, said = [], False
+                for item in eng.generate(list(range(60)), 3, {}, threading.Event()):
+                    if item is None and not said:            # the first heartbeat (the read's first PP line, the
+                        said = True                          #  moment serve/server.py logs the continued line)
+                        self.assertEqual(eng.reused, 42240)  #  (RESUME was heard BEFORE it: the engine's own figure)
+                    elif isinstance(item, int):
+                        seen.append(item)
+                self.assertTrue(said, "the fake's PP line never reached the control reader")
+                self.assertEqual(seen, [111, 107, 257])      # (the read completed over these lines)
+                self.assertEqual(eng.reused, 42240)          # (through DONE: what the continued line reports)
+            finally:
+                eng.close()
 
 
 class AcrossThePause(Env):
@@ -1840,6 +2143,28 @@ class RequestFields(Env):
             with self.assertRaises(ValueError, msg=repr(bad)):             #  other wrong value (ONE name)
                 svc.check_request({"messages": [], "priority": bad})
 
+    def test_a_key_gives_its_requests_a_level_and_a_ceiling(self):
+        # (S9 / 1.2.5): the authenticating key sits under the body and the header, above the config's default; its
+        #  max_priority caps the result and logs one line per key, naming the key by name and never the key.
+        svc = self.svc
+        req = {"messages": [], "_key_priority": PRIORITY_LOW}            # the key's default, no body or header
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)
+        req = {"messages": [], "priority": "high", "_key_priority": PRIORITY_LOW}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)               # the body still wins the key's default
+        req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            svc.check_request(req)
+            self.assertEqual(req["_priority"], PRIORITY_LOW)            # the ceiling caps a body "high" to low
+            req = {"messages": [], "priority": "high", "_key_max_priority": PRIORITY_LOW, "_key_label": "agents"}
+            svc.check_request(req)                                      # again on the same key: not logged twice
+        self.assertIn("key 'agents': priority high asked, low allowed", out.getvalue())
+        self.assertEqual(out.getvalue().count("priority high asked"), 1)
+        req = {"messages": [], "priority": "low", "_key_max_priority": PRIORITY_HIGH}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_LOW)                # a ceiling never lifts a lower ask
+
     def test_the_metrics_rows_and_the_live_state_carry_it(self):
         answer = "".join(random.Random(9).choices(string.ascii_lowercase, k=60))     # (no loop)
         self.svc.engine = MockEngine(self.tok, [answer], tok_s=25)                   # slow: it is still running
@@ -1864,6 +2189,243 @@ class RequestFields(Env):
         with urllib.request.urlopen(self.base + "/metrics", timeout=15) as r:
             m = json.loads(r.read())
         self.assertEqual(m["requests"][0]["priority"], "low")   # the finished request's row says it too
+
+
+class ConversationPriority(Env):
+    """(task f1, ADDENDUM 4) the conversation's OWN queue priority, set from the Monitor: it beats what the
+    conversation's requests ask for (body, header, config default), an answer running now takes it at its next
+    pause point - the step-aside machinery decides at the conversation's level from the next tick on, and the
+    request's FIFO grant moves to it there - and it lives on the conversation's row, gone when the row leaves
+    the cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.tok = ByteTokenizer()
+        self.engine = ResumingEngine(self.tok, {"long": LONG, "short": SHORT})
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def long_calls(self):
+        base = self.engine.bases[0]
+        return [c for c in self.engine.calls if c[0][:len(base)] == base]
+
+    def test_the_conversation_level_beats_what_the_request_asked_for(self):
+        # parallel 2: an answer whose own request says HIGH (it would never give its place up), whose
+        # CONVERSATION is set LOW from the Monitor while it runs: on its next token's tick it steps aside for
+        # the running normal one beside it (a free place is no shield for a low answer) and continues intact.
+        self.svc.fifo.set_capacity(2)
+        out, log = {}, io.StringIO()
+        a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_HIGH))
+        a.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        cid = self.svc.latest_request.conv.id
+        time.sleep(0.05)                                # the answer is past its first tokens
+        self.svc.set_conv_priority(cid, "low")          # the control, mid-answer
+        b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_NORMAL))
+        with contextlib.redirect_stdout(log):
+            # (started inside the capture: the answer's step-aside line is this request's doing, and on a
+            #  loaded machine its tick can beat a redirect opened AFTER b.start() - the line was lost there)
+            b.start()
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["long one"][0], LONG)      # nothing lost or repeated at the seam
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])
+        self.assertGreaterEqual(len(self.long_calls()), 2)          # cut, although its request said high
+        text = log.getvalue()
+        self.assertIn("[saguaro] priority: a low answer paused at", text)    # it decided at the CONVERSATION's
+        self.assertIn("for a normal-priority request", text)                #  level, not its request's
+        self.assertIn("[saguaro] priority: the low answer continues", text)
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo.waiting(), 0)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def test_the_running_answer_stops_stepping_aside_when_the_conversation_goes_high(self):
+        # the other way: a LOW answer that WOULD give its place up for the normal request behind it (capacity
+        # 1), but its conversation is set HIGH mid-answer: from the next tick its decisions run at high - a
+        # high one never steps aside - so it is never cut, and gives its place back at the level its grant
+        # moved to (the (level, thread) pairs stay true: nothing leaks).
+        out, log = {}, io.StringIO()
+        a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW))
+        a.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)
+        cid = self.svc.latest_request.conv.id
+        time.sleep(0.05)
+        self.svc.set_conv_priority(cid, "high")
+        b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_NORMAL))
+        b.start()
+        with contextlib.redirect_stdout(log):
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertEqual(len(self.long_calls()), 1)     # never cut: it ran through at the conversation's level
+        self.assertNotIn("priority:", log.getvalue())   # no pause, no resume: nothing to say
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])       # (released at the moved level, found and popped)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def test_every_turn_of_the_row_takes_the_level_not_just_its_newest(self):
+        # (round-1 finding 3) a row can carry two turns at once: the newer request moved c.stat to itself
+        # (_conv_open) while the older one is still queued, and every turn decides at its OWN stat.prio.
+        # The set moves them all: the older queued turn's decisions run at the conversation's level from
+        # its first tick - only its FIFO claim waits for its own pause point (fifo_prio untouched here).
+        self.svc.engine = MockEngine(self.tok, [SHORT])
+        ask(self.svc, "one row", 64, {})                  # turn 1 ends: the row parks holding its prompt
+        cid = self.svc.latest_request.conv.id
+        blk = "".join(random.Random(77).choices(string.ascii_lowercase, k=80))     # (no loop)
+        self.svc.engine = MockEngine(self.tok, [blk, LONG], tok_s=60)   # slow: the two turns stay queued
+        out, log = {}, io.StringIO()
+        blocker = threading.Thread(target=ask, args=(self.svc, "other chat", 4096, out, PRIORITY_NORMAL))
+        blocker.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)                             # the engine is taken: the row's turns will queue
+        msgs = [{"role": "user", "content": "one row"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "and on"}]
+        a = threading.Thread(target=ask, args=(self.svc, "and on", 4096, out, PRIORITY_NORMAL),
+                             kwargs={"msgs": msgs})
+        a.start()
+        while not self._row_turns(cid):                   # the older turn waits ...
+            time.sleep(0.001)
+        b = threading.Thread(target=ask,
+                             args=(self.svc, "then more", 4096, out, PRIORITY_NORMAL),
+                             kwargs={"msgs": msgs + [{"role": "assistant", "content": "ok"},
+                                                     {"role": "user", "content": "then more"}]})
+        b.start()
+        queued, deadline = [], time.monotonic() + 10
+        while len(queued) < 2 and time.monotonic() < deadline:      # ... and so waits the newer one
+            queued = self._row_turns(cid)
+            time.sleep(0.001)
+        self.assertEqual(len(queued), 2)
+        _older, newer = sorted(queued, key=lambda s: s.prompt_tokens)     # (turns join one row by prefix)
+        with self.svc.status_lock:
+            self.assertIs(self.svc.convs[str(cid)].stat, newer)     # the shape of the finding: the older
+        #  queued turn is no one's c.stat - and only c.stat used to be told about the set
+        self.assertEqual({s.prio for s in queued}, {PRIORITY_NORMAL})
+        self.svc.set_conv_priority(cid, "high")           # the control, with both turns still queued
+        self.assertEqual([(s.prio, s.priority) for s in queued],
+                         [(PRIORITY_HIGH, "high")] * 2)   # every turn of the row takes it now
+        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_NORMAL})   # its claim's level: not from here
+        with contextlib.redirect_stdout(log):
+            blocker.join(30)
+            a.join(30)
+            b.join(30)
+        self.assertEqual(out["and on"][0], LONG)          # (the mock answers each turn with LONG)
+        self.assertEqual(out["then more"][0], LONG)
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])         # (the pairs balanced through the tick-top move)
+        self.assertEqual(self.svc.fifo._yields, 0)
+
+    def _row_turns(self, cid):
+        """The row's turns that are in the FIFO for their first turn, right now."""
+        with self.svc.status_lock:
+            return [s for s in self.svc.waiting if s.conv is not None and s.conv.id == cid]
+
+    def test_the_level_lives_on_the_row_and_expires_with_the_cache(self):
+        self.svc.engine = MockEngine(self.tok, [SHORT])         # the turn runs and ends: the row parks idle
+        ask(self.svc, "keep this one", 64, {})
+        cid = self.svc.latest_request.conv.id
+        self.assertEqual(self.svc.set_conv_priority(cid, "high"),
+                         {"id": cid, "priority": "high", "priority_set": True})
+        with self.svc.status_lock:
+            rows = self.svc._convs_list(time.time())            # (status_lock held, as _convs_list asks)
+        self.assertEqual([(r["priority"], r["priority_set"]) for r in rows], [("high", True)])
+        self.assertRaisesRegex(ValueError, 'priority: "high"',      # the same 400 wording a request's field gets
+                               lambda: self.svc.set_conv_priority(cid, "urgent"))
+        self.svc.conv_idle_s = -1                               # the parked row leaves the cache ...
+        with self.svc.status_lock:
+            self.assertEqual(self.svc._convs_list(time.time()), [])   # ... and the override went with it
+        self.assertIsNone(self.svc.set_conv_priority(cid, "high"))    # 404 now: no such row to set
+
+
+class ConversationPriorityApi(Env):
+    """The Monitor's control over HTTP (task f1): POST /api/conversations/<id>/priority, the Conversations
+    rows' "priority" / "priority_set" fields, and the 400 / 404 / 401 the plan asks for."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, ["hello there"])
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+
+    def post(self, path, body, headers=None):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def metrics(self):
+        with urllib.request.urlopen(self.base + "/metrics", timeout=15) as r:
+            return json.loads(r.read())
+
+    def test_the_control_sets_the_row_and_the_row_expires(self):
+        answer = "".join(random.Random(11).choices(string.ascii_lowercase, k=60))     # (no loop)
+        self.svc.engine = MockEngine(self.tok, [answer], tok_s=25)                    # slow: it stays running
+        was = self.svc.conv_idle_s
+        try:
+            a = threading.Thread(target=self.post,
+                                 args=("/v1/chat/completions",
+                                       {"model": "m", "messages": [{"role": "user", "content": "a slow one"}],
+                                        "stream": False}))
+            a.start()
+            time.sleep(0.5)
+            rows = [c for c in self.metrics()["live"]["conversations"] if "turn" in c]
+            self.assertEqual(len(rows), 1)
+            cid = rows[0]["id"]
+            self.assertEqual(rows[0]["priority"], "normal")     # its running turn: the request's own level
+            self.assertFalse(rows[0]["priority_set"])           # nothing set here: no dot
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"})
+            self.assertEqual(s, 200, b[:200])
+            self.assertEqual(json.loads(b), {"id": cid, "priority": "high", "priority_set": True})
+            rows = [c for c in self.metrics()["live"]["conversations"] if "turn" in c]
+            self.assertEqual(rows[0]["priority"], "high")       # the row runs at the conversation's level now
+            self.assertTrue(rows[0]["priority_set"])            # ... and says it was set here: the dot
+            a.join(30)
+            row = next(r for r in self.metrics()["live"]["conversations"] if r["id"] == cid)
+            self.assertEqual((row["state"], row["priority"], row["priority_set"]),
+                             ("idle", "high", True))            # parked: the level sticks while it is in the
+            self.svc.conv_idle_s = -1                           #  cache ... and leaves the cache here,
+            self.assertNotIn(cid, [r["id"] for r in self.metrics()["live"]["conversations"]])
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "normal"})
+            self.assertEqual(s, 404)                            # with it: the row is no longer there to set
+        finally:
+            self.svc.conv_idle_s = was
+            self.svc.engine = self.engine
+
+    def test_the_api_refuses_a_bad_level_and_an_unknown_id(self):
+        s, b = self.post("/api/conversations/424242/priority", {"priority": "urgent"})
+        self.assertEqual(s, 400)                # the level is checked first: the same 400 a request's field
+        self.assertIn('priority: "high", "normal" or "low"',    #  gets, whatever the id (nothing half-set)
+                      json.loads(b)["error"]["message"])
+        s, b = self.post("/api/conversations/424242/priority", {})
+        self.assertEqual(s, 400)                # a missing field: the same wording
+        s, b = self.post("/api/conversations/424242/priority", {"priority": "high"})
+        self.assertEqual(s, 404)                # a row the Monitor does not show
+        self.assertIn("424242", json.loads(b)["error"]["message"])
+
+    def test_the_endpoint_is_behind_the_api_key(self):
+        # "API key required" as every other POST here reads it: refused before the route when the server has
+        # a key and none came; no key configured, no gate (the Monitor posts with the key from its Settings)
+        self.svc.api_key = "sekret"
+        try:
+            s, b = self.post("/api/conversations/424242/priority", {"priority": "high"})
+            self.assertEqual(s, 401)
+            self.assertEqual(json.loads(b)["error"]["type"], "authentication_error")
+            s, b = self.post("/api/conversations/424242/priority", {"priority": "high"},
+                             {"Authorization": "Bearer sekret"})
+            self.assertEqual(s, 404)            # with the key: the normal answer (404: no such row)
+        finally:
+            self.svc.api_key = ""
 
 
 if __name__ == "__main__":
@@ -2002,8 +2564,10 @@ class ClosingTheOtherWrappersClosesTheirRun(unittest.TestCase):
 
 
 class IdleGraceDefault(unittest.TestCase):
-    def test_the_default_grace_is_five_seconds(self):
+    def test_the_default_grace_is_five(self):
         from serve.server import priority_idle_seconds
         with unittest.mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SAGUARO_PRIORITY_IDLE_S", None)
-            self.assertEqual(priority_idle_seconds(), 5.0)   # (1.2.4: 30 -> 5; 0 once reads pause between layers)
+            # (1.2.4: 30 -> 5; P125j briefly 0 - the layer pause works only on the read that keeps its
+            #  rows, so the grace is back to 5 until that covers every lane; the card script sets 0 itself)
+            self.assertEqual(priority_idle_seconds(), 5.0)

@@ -22,6 +22,7 @@ class ModelChoice(unittest.TestCase):
         lines = []
         with tempfile.TemporaryDirectory() as d, \
                 patch.object(maya.S, "gpus", return_value=[{"vram_gb": vram_gb}]), \
+                patch.object(maya, "mem_gb", return_value=(251.0, 240.0)), \
                 patch.object(maya, "say", side_effect=lambda *a: lines.append(" ".join(map(str, a)))):
             kind, quant = maya.choose_model(args, Path(d), inst)
         return kind, quant, "\n".join(lines)
