@@ -25,7 +25,25 @@
 
 namespace maya::core {
 
-// ---- ELASTIC CONTEXTS: the driver's virtual memory calls, taken from the runtime (no link to libcuda)
+// ---- ELASTIC CONTEXTS: the driver's virtual memory calls, taken from the runtime (no link to libcuda).
+// (G20, PLAN-g20-glm-amd-elastic) the state is elastic on CUDA AND on a HIP build whose ROCm ships the virtual
+// memory API (SAGUARO_GLM_HIP_VMM, checked at configure the way saguaro-hy4's and saguaro-ik2's growing K / V
+// ask for it - CMakeLists.txt's HIP branches).  The HIP grows keep the shape the RX 9070 XT accepted for Hy4 in
+// 1.2.6 (src/hy4/hy4_model.cu's G15 / G16 card fixes, the same rules ik2's card rows proved): whole 2 MiB granule
+// steps (glmfast::glm_hip_alloc_step), a reservation taken at alignment 0, one allocation per grow mapped at its
+// own offset, the access grant over the whole backed prefix from a reservation's base where the bytes below the
+// grow really are backed (a prefix grant may not name unmapped VA), that grow's own span otherwise (ik2's / QFN's
+// run form, handles kept until the give-back - the 12-02 card check's refused abutting grant was the pair hy4
+// released at the map), the fresh granule zeroed before any kernel names it (hy4's HIP rule: what a fresh page
+// holds is nobody's promise), one hipMemUnmap per allocation at the give-back (on ROCm one mapping IS one
+// allocation - a span across mappings comes back whole, refused), and every refusal named by its HIP call and
+// code in the err (ik2's card-row rule: a VMM-API refusal leaves the runtime's last error clean).  Where a HIP
+// build has no SAGUARO_GLM_HIP_VMM everything below stays the 1.2.5 shape: an empty Elastic, the static carve,
+// and el_create naming why.
+#if !defined(MAYA_USE_HIP) || defined(SAGUARO_GLM_HIP_VMM)
+#define GLM_VMM_HERE 1
+#endif
+
 #if !defined(MAYA_USE_HIP)
 namespace {
 struct Vmm {
@@ -80,41 +98,261 @@ size_t vmm_granule(int dev) {
     if (v.granularity(&gr, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS) return 0;
     return gr;
 }
+// the primitives the shared Elastic / ElPool bodies below call - CUDA's, on this platform
+uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
+    (void) why;
+    const Vmm& v = vmm();
+    if (!v.ok) return 0;
+    CUdeviceptr p = 0;
+    if (v.reserve(&p, va, gran, 0, 0) != CUDA_SUCCESS) return 0;
+    return (uintptr_t) p;
+}
+void vmm_addr_free(uintptr_t p, size_t va) {
+    if (p != 0) vmm().addr_free((CUdeviceptr) p, va);
+}
+// back [off, off + bytes) with one allocation and grant access to the grow's own span - the shape every CUDA
+// elastic run in this tree has used since PLAN-vram-live.  `from_base` and `why` answer to the HIP branch below.
+bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
+              std::vector<unsigned long long>& hs, bool from_base, std::string& why) {
+    (void) from_base;
+    (void) why;
+    const Vmm& v = vmm();
+    const CUmemAllocationProp p = vmm_prop(dev);
+    CUmemGenericAllocationHandle h = 0;
+    if (v.create(&h, bytes, &p, 0) != CUDA_SUCCESS) return false;
+    if (v.map((CUdeviceptr) base + off, bytes, 0, h, 0) != CUDA_SUCCESS) {
+        v.release(h);
+        return false;
+    }
+    CUmemAccessDesc ad{};
+    ad.location = p.location;
+    ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (v.access((CUdeviceptr) base + off, bytes, &ad, 1) != CUDA_SUCCESS) {
+        v.unmap((CUdeviceptr) base + off, bytes);
+        v.release(h);
+        return false;
+    }
+    hs.push_back((unsigned long long) h);
+    (void) gran;
+    return true;
+}
+// give [off, off + bytes) back: CUDA's cuMemUnmap takes a span across mappings, so one call and the handles go
+void vmm_unback(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
+                std::vector<unsigned long long>& hs) {
+    (void) dev;
+    (void) gran;
+    const Vmm& v = vmm();
+    if (bytes != 0) v.unmap((CUdeviceptr) base + off, bytes);
+    for (auto h : hs) v.release((CUmemGenericAllocationHandle) h);
+    hs.clear();
+}
 }  // namespace
+#endif  // !MAYA_USE_HIP
 
+#if defined(MAYA_USE_HIP) && defined(SAGUARO_GLM_HIP_VMM)
+namespace {
+// (the hy4 G15 / G16 shape, named in the block comment above) what the driver's last answer was, in its own
+// words: hy4's hip_why (src/hy4/hy4_model.cu) - the call, hipGetErrorString's answer, the bytes and where.
+void hip_why(std::string& why, const char* what, int rc, uint64_t bytes, uint64_t off) {
+    char wb[200];
+    std::snprintf(wb, sizeof wb, "%s refused: hip %d (%s), %llu KiB at %llu.%03llu MiB", what, rc,
+                  hipGetErrorString((hipError_t) rc), (unsigned long long) (bytes >> 10),
+                  (unsigned long long) (off >> 20), (unsigned long long) ((off % (1ull << 20)) / 1024));
+    why = wb;
+}
+// the granule the reservation and every grow round to: hy4's HIP vmm_granule rule (G12 + G15) - the MINIMUM is
+// the support test, a power-of-two RECOMMENDED above it wins, and every answer is floored at the 2 MiB step
+size_t vmm_granule(int dev) {
+    int vm = 0;
+    if (hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || vm == 0) {
+        hipGetLastError();
+        return 0;
+    }
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned;
+    p.location.type = hipMemLocationTypeDevice;
+    p.location.id = dev;
+    size_t min = 0;
+    if (hipMemGetAllocationGranularity(&min, &p, hipMemAllocationGranularityMinimum) != hipSuccess || min == 0) {
+        hipGetLastError();
+        return 0;
+    }
+    const size_t step = glmfast::glm_hip_alloc_step(min);
+    size_t rec = 0;
+    if (hipMemGetAllocationGranularity(&rec, &p, hipMemAllocationGranularityRecommended) == hipSuccess && rec >= min &&
+        (rec & (rec - 1)) == 0)
+        return rec > step ? rec : step;
+    hipGetLastError();
+    return step;
+}
+// the primitives the shared bodies call - ROCm's.  A reservation at alignment 0 (ik2's card row: a
+// recommended-aligned reservation lands its offset-0 step and nothing past it; QFN has always asked 0); one
+// allocation per grow mapped whole at its own offset; the grant prefix-first from the reservation's base when
+// the grow really extends the backed prefix (from_base), this grow's own span otherwise, with hy4's form
+// learning if a driver takes the other one; fresh granules zeroed before a kernel can name them (blocking
+// memset, hy4's rule: the grow runs ahead of every launch that names these positions); the handle KEPT until
+// the give-back (QFN's proven pairing for run/span grants on this card - hy4's refused 12-02 grant abutted a
+// mapping whose handle it had already released).
+uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
+    (void) gran;   // (alignment 0: the proven shape, whatever the granule)
+    hipDeviceptr_t p = 0;
+    const int rc = hipMemAddressReserve(&p, va, 0, 0, 0);
+    if (rc != hipSuccess || p == 0) {
+        hip_why(why, "hipMemAddressReserve", rc, va, 0);
+        hipGetLastError();
+        return 0;
+    }
+    return (uintptr_t) p;
+}
+void vmm_addr_free(uintptr_t p, size_t va) {
+    if (p != 0 && hipMemAddressFree((hipDeviceptr_t) p, va) != hipSuccess) hipGetLastError();
+}
+bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
+              std::vector<unsigned long long>& hs, bool from_base, std::string& why) {
+    // one hipMemCreate / hipMemMap PER GRANULE mapped at its own offset (ik2's batch 6 rule: on ROCm one
+    // mapping IS one allocation and memory comes back only in whole allocations - so this call's granules and
+    // the give-back's unmaps are the same units; hy4's grows and QFN's chunks are the same shape), then ONE
+    // access grant over the freshly mapped run (ik2's map_units), then the memset, then the handles ride in hs
+    // until vmm_unback takes the granules down again.
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned;
+    p.location.type = hipMemLocationTypeDevice;
+    p.location.id = dev;
+    const size_t unit = gran != 0 ? gran : bytes;   // (bytes is always a whole number of granules here)
+    const size_t from = hs.size();
+    const auto roll_back = [&] {   // (this call's granules only, one unmap an allocation, hs stays honest)
+        while (hs.size() > from) {
+            const size_t k = hs.size() - 1;           // (this call's granule k - of (k - from))
+            const size_t o = off + (k - from) * unit;
+            if (hipMemUnmap((hipDeviceptr_t) ((char*) base + o), unit) != hipSuccess) hipGetLastError();
+            if (hipMemRelease((hipMemGenericAllocationHandle_t) hs[k]) != hipSuccess) hipGetLastError();
+            hs.pop_back();
+        }
+    };
+    for (size_t mapped = 0; mapped < bytes; mapped += unit) {
+        hipMemGenericAllocationHandle_t h = 0;
+        int rc = hipMemCreate(&h, unit, &p, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemCreate", rc, unit, off + mapped);
+            hipGetLastError();
+            roll_back();
+            return false;
+        }
+        rc = hipMemMap((hipDeviceptr_t) ((char*) base + off + mapped), unit, 0, h, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemMap", rc, unit, off + mapped);
+            hipGetLastError();
+            if (hipMemRelease(h) != hipSuccess) hipGetLastError();
+            roll_back();
+            return false;
+        }
+        hs.push_back((unsigned long long) h);
+    }
+    hipMemAccessDesc a{};
+    a.location.type = hipMemLocationTypeDevice;
+    a.location.id = dev;
+    a.flags = hipMemAccessFlagsProtReadWrite;
+    // (G16) the grant forms, hy4's learning kept per process: a grow is O(log) a conversation, and the retry
+    // bounds the cost wherever two AMD cards in one run ever disagree.  A prefix grant over a grow that does NOT
+    // extend the backed prefix would name unmapped VA between the base and the grow - no card has ever been
+    // asked that, and both APIs document the range's bytes as needing a mapping: those grows only ever see the
+    // span form (ik2 / QFN's proven run shape, handles kept).
+    static std::atomic<int> g_form{0};   // 0: prefix first, 1: grow's span first
+    int rc1 = hipSuccess, rc2 = hipSuccess;
+    bool tried2 = false;
+    if (from_base) {
+        if (g_form.load(std::memory_order_relaxed) == 0 || off == 0) {
+            rc1 = hipMemSetAccess((hipDeviceptr_t) base, off + bytes, &a, 1);
+            if (rc1 != hipSuccess) {
+                rc2 = hipMemSetAccess((hipDeviceptr_t) ((char*) base + off), bytes, &a, 1);
+                tried2 = true;
+            }
+        } else {
+            rc1 = hipMemSetAccess((hipDeviceptr_t) ((char*) base + off), bytes, &a, 1);
+            if (rc1 != hipSuccess) {
+                rc2 = hipMemSetAccess((hipDeviceptr_t) base, off + bytes, &a, 1);
+                tried2 = true;
+            }
+        }
+    } else {
+        rc1 = hipMemSetAccess((hipDeviceptr_t) ((char*) base + off), bytes, &a, 1);
+    }
+    const bool granted = rc1 == hipSuccess || (tried2 && rc2 == hipSuccess);
+    if (granted && rc1 != hipSuccess) {   // (the other form is the one this driver takes: remember, say once)
+        g_form.store(off == 0 ? 0 : (g_form.load(std::memory_order_relaxed) == 0 ? 1 : 0), std::memory_order_relaxed);
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "glm elastic: HIP%d: hipMemSetAccess took the %s grant (the other said hip %d); "
+                         "later grows ask it first\n", dev, g_form.load(std::memory_order_relaxed) == 1 ?
+                         "grow's span" : "whole backed prefix", rc1);
+    }
+    if (!granted) {
+        hip_why(why, from_base && g_form.load(std::memory_order_relaxed) == 0 ? "hipMemSetAccess on the whole backed prefix"
+                                                                              : "hipMemSetAccess on the grow's span",
+                rc1, from_base ? off + bytes : bytes, from_base ? 0 : off);
+        if (tried2) {
+            std::string w2;
+            hip_why(w2, "and on the other grant form", rc2, from_base ? bytes : off + bytes, from_base ? off : 0);
+            why += ", " + w2;
+        }
+        hipGetLastError();
+        roll_back();
+        return false;
+    }
+    // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel names it (hy4's HIP
+    // rule).  The memset is a device call: take the reservation's own GPU, whatever the caller had current, and
+    // wait: every engine stream here is non-blocking, so the wait is what guarantees the span is zero when a
+    // kernel first names it, and it costs one wait per grow (O(log) over a conversation).
+    if (hipSetDevice(dev) != hipSuccess) hipGetLastError();
+    const int ms = hipMemset((char*) base + off, 0, bytes);
+    if (ms != hipSuccess) {
+        hip_why(why, "hipMemset after the map", ms, bytes, off);
+        hipGetLastError();
+        roll_back();
+        return false;
+    }
+    return true;
+}
+// one hipMemUnmap per allocation (on ROCm one mapping IS one allocation - ik2's batch 6 row: a span across
+// mappings is refused whole and returns nothing), each handle released with the mapping it stood for
+void vmm_unback(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
+                std::vector<unsigned long long>& hs) {
+    size_t i = 0;
+    for (size_t o = off; o < off + bytes; o += gran, ++i) {
+        const int r = hipMemUnmap((hipDeviceptr_t) ((char*) base + o), gran);
+        if (r != hipSuccess) {
+            std::fprintf(stderr, "glm elastic: HIP%d: hipMemUnmap refused at %llu MiB of a reservation (%s)\n", dev,
+                         (unsigned long long) (o >> 20), hipGetErrorString((hipError_t) r));
+            hipGetLastError();
+        }
+        if (i < hs.size() && hs[i] != 0 && hipMemRelease((hipMemGenericAllocationHandle_t) hs[i]) != hipSuccess)
+            hipGetLastError();
+    }
+    for (; i < hs.size(); ++i)   // (handles whose unmap the walk did not reach: they hold nothing mapped now)
+        if (hs[i] != 0 && hipMemRelease((hipMemGenericAllocationHandle_t) hs[i]) != hipSuccess) hipGetLastError();
+    hs.clear();
+}
+}  // namespace
+#endif  // MAYA_USE_HIP && SAGUARO_GLM_HIP_VMM
+
+#if defined(GLM_VMM_HERE)
 struct Glm5Model::Elastic {
-    CUdeviceptr base = 0;
+    uintptr_t base = 0;
     size_t va = 0, fixed = 0, gran = 0;
     int dev = 0;
-    std::vector<CUmemGenericAllocationHandle> hfixed;
+    std::vector<unsigned long long> hfixed;
     struct Grow {
         size_t off = 0, cap = 0, backed = 0;   // bytes: where in the reservation, how many it may take, backed now
-        double bpt = 0;                         // bytes a position
-        std::vector<CUmemGenericAllocationHandle> h;
+        double bpt = 0;                        // bytes a position
+        bool prefix = false;                   // the region abuts the backed fixed part: its grows extend the prefix
+        std::vector<unsigned long long> h;     // one allocation a granule, held until the give-back
     };
     std::vector<Grow> grow;
-    int64_t tokens = 0, max_ctx = 0;            // positions every growing region backs; the context
-    bool fixed_on = false;                      // the fixed part (state, rings, snapshots) backed
+    int64_t tokens = 0, max_ctx = 0;           // positions every growing region backs; the context
+    bool fixed_on = false;                     // the fixed part (state, rings, snapshots) backed
     // back [off, off + bytes) of the reservation (a granule multiple) with one new handle
-    bool back(size_t off, size_t bytes, std::vector<CUmemGenericAllocationHandle>& hs) {
-        const Vmm& v = vmm();
-        const CUmemAllocationProp p = vmm_prop(dev);
-        CUmemGenericAllocationHandle h = 0;
-        if (v.create(&h, bytes, &p, 0) != CUDA_SUCCESS) return false;
-        if (v.map(base + off, bytes, 0, h, 0) != CUDA_SUCCESS) {
-            v.release(h);
-            return false;
-        }
-        CUmemAccessDesc ad{};
-        ad.location = p.location;
-        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        if (v.access(base + off, bytes, &ad, 1) != CUDA_SUCCESS) {
-            v.unmap(base + off, bytes);
-            v.release(h);
-            return false;
-        }
-        hs.push_back(h);
-        return true;
+    bool back(size_t off, size_t bytes, std::vector<unsigned long long>& hs, bool from_base, std::string& why) {
+        return vmm_back(dev, base, off, bytes, gran, hs, from_base, why);
     }
 };
 #else
@@ -123,15 +361,15 @@ struct Glm5Model::Elastic {};
 
 // the elastic expert pool: one reservation, every layer's main slots on a granule boundary, backed one granule a
 // handle so a layer's top can be given up a granule at a time (its last, partly used granule stays)
-#if !defined(MAYA_USE_HIP)
+#if defined(GLM_VMM_HERE)
 struct Glm5Model::ElPool {
-    CUdeviceptr base = 0;
+    uintptr_t base = 0;
     size_t va = 0, gran = 0;
     int dev = 0;
     struct Layer {
         size_t off = 0, stride = 0, mapped = 0;
         int max_slots = 0, live = 0;
-        std::vector<CUmemGenericAllocationHandle> h;   // granule i of the layer -> its handle (0: unbacked)
+        std::vector<unsigned long long> h;   // granule i of the layer -> its handle (0: unbacked)
     };
     std::vector<Layer> L;   // by absolute layer
     // back the layer up to `slots` slots / unback it down to them; the bytes that changed
@@ -139,25 +377,18 @@ struct Glm5Model::ElPool {
         Layer& y = L[(size_t) il];
         const size_t end = std::min(y.h.size() * gran, ((size_t) slots * y.stride + gran - 1) / gran * gran);
         size_t added = 0;
-        const Vmm& v = vmm();
-        const CUmemAllocationProp p = vmm_prop(dev);
-        CUmemAccessDesc ad{};
-        ad.location = p.location;
-        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        const bool from_base = y.off == 0;   // (the first layer extends the reservation's backed prefix; the
+                                             //  others' granules grow behind gaps other layers may not have
+                                             //  filled yet, and take ik2's / QFN's span grant form on HIP)
         while (y.mapped < end) {
-            const size_t i = y.mapped / gran;
-            CUmemGenericAllocationHandle hd = 0;
-            if (v.create(&hd, gran, &p, 0) != CUDA_SUCCESS) break;
-            if (v.map(base + y.off + y.mapped, gran, 0, hd, 0) != CUDA_SUCCESS) {
-                v.release(hd);
+            std::string why;
+            std::vector<unsigned long long> one;
+            if (!vmm_back(dev, base, y.off + y.mapped, gran, gran, one, from_base, why)) {
+                if (!why.empty())
+                    std::fprintf(stderr, "glm elastic: HIP%d layer %d grow refused: %s\n", dev, il, why.c_str());
                 break;
             }
-            if (v.access(base + y.off + y.mapped, gran, &ad, 1) != CUDA_SUCCESS) {
-                v.unmap(base + y.off + y.mapped, gran);
-                v.release(hd);
-                break;
-            }
-            y.h[i] = hd;
+            y.h[y.mapped / gran] = one[0];
             y.mapped += gran;
             added += gran;
         }
@@ -168,12 +399,11 @@ struct Glm5Model::ElPool {
         Layer& y = L[(size_t) il];
         const size_t end = ((size_t) slots * y.stride + gran - 1) / gran * gran;
         size_t freed = 0;
-        const Vmm& v = vmm();
         while (y.mapped > end) {
             y.mapped -= gran;
             const size_t i = y.mapped / gran;
-            v.unmap(base + y.off + y.mapped, gran);
-            v.release(y.h[i]);
+            std::vector<unsigned long long> one{y.h[i]};
+            vmm_unback(dev, base, y.off + y.mapped, gran, gran, one);
             y.h[i] = 0;
             freed += gran;
         }
@@ -203,9 +433,11 @@ uint8_t* Glm5Model::el_pool_alloc(const std::vector<std::array<size_t, 3>>& laye
         off += bytes;
     }
     P->va = off;
-    if (vmm().reserve(&P->base, P->va, gran, 0, 0) != CUDA_SUCCESS) {
+    std::string rwhy;
+    P->base = vmm_reserve(dev_, P->va, gran, rwhy);
+    if (P->base == 0) {
         delete P;
-        err = "glm elastic pool: no address space";
+        err = "glm elastic pool: no address space" + (rwhy.empty() ? "" : " (" + rwhy + ")");
         return nullptr;
     }
     elp_ = P;
@@ -223,7 +455,7 @@ void Glm5Model::el_pool_free() {
     cudaSetDevice(dev_);
     cudaDeviceSynchronize();
     for (size_t il = 0; il < elp_->L.size(); ++il) elp_->shrink((int) il, 0);
-    vmm().addr_free(elp_->base, elp_->va);
+    vmm_addr_free(elp_->base, elp_->va);
     delete elp_;
     elp_ = nullptr;
 }
@@ -445,13 +677,15 @@ static uint64_t el_layout_impl(const Glm5Geometry& g, bool lat_q8, int mtp_il, i
     return (uint64_t) floats * sizeof(float);
 }
 
-// SAGUARO_GLM_ELASTIC (the fast path, CUDA; on by default since 1.2.5, =0 off): a reservation for ctx tokens with its
-// fixed part backed and zeroed
+// SAGUARO_GLM_ELASTIC (the fast path; on by default since 1.2.5, =0 off; CUDA's virtual memory and since G20
+// ROCm's too, where this HIP build has hipMemCreate / hipMemMap): a reservation for ctx tokens with its fixed
+// part backed and zeroed
 bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed) {
-#if defined(MAYA_USE_HIP)
+#if !defined(GLM_VMM_HERE)
     (void) ctx;
     (void) c;
-    err = "glm elastic: not on HIP";
+    (void) back_fixed;
+    err = "glm elastic: not on HIP (this ROCm's hipMemCreate / hipMemMap are not in the build)";
     return false;
 #else
     const size_t gran = vmm_granule(dev_);
@@ -466,22 +700,30 @@ bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fi
     auto* e = new Elastic();
     e->dev = dev_;
     e->gran = gran;
-    e->va = (size_t) va;
     e->fixed = fixed;
     e->max_ctx = ctx;
-    if (vmm().reserve(&e->base, e->va, gran, 0, 0) != CUDA_SUCCESS || (back_fixed && !e->back(0, fixed, e->hfixed))) {
-        if (e->base) vmm().addr_free(e->base, e->va);
+    std::string why;
+    e->base = vmm_reserve(dev_, (size_t) va, gran, why);
+    e->va = (size_t) va;
+    if (e->base == 0 || (back_fixed && !e->back(0, fixed, e->hfixed, true, why))) {
+        if (e->base) vmm_addr_free(e->base, e->va);
         delete e;
         err = "glm elastic: CUDA" + std::to_string(dev_) + " could not reserve the context's address space or back " +
-              std::to_string(fixed >> 20) + " MB of fixed state";
+              std::to_string(fixed >> 20) + " MB of fixed state" + (why.empty() ? "" : " (" + why + ")");
         return false;
     }
+    size_t gi = 0;
     for (const auto& gr : grow) {
         Elastic::Grow r;
         r.off = (size_t) gr[0];
         r.cap = (size_t) gr[1];
         r.bpt = gr[2];
+        // (the HIP grant shape: a region that abuts the backed fixed part extends the reservation's contiguous
+        //  backed prefix and is granted from its base (hy4's G16 form); later regions sit behind gaps that are
+        //  still address space only, and their granules take the grow-span form instead)
+        r.prefix = gi == 0 && r.off == fixed;
         e->grow.push_back(r);
+        ++gi;
     }
     if (back_fixed) {
         cudaMemset((void*) e->base, 0, fixed);
@@ -497,7 +739,7 @@ bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fi
 
 // this part: sequence s's fixed part backed (zeroed) out of the budget - a slot costs nothing until a conversation is in it
 bool Glm5Model::seq_activate(int s, std::string& err) {
-#if defined(MAYA_USE_HIP)
+#if !defined(GLM_VMM_HERE)
     (void) s;
     (void) err;
     return true;
@@ -512,13 +754,14 @@ bool Glm5Model::seq_activate(int s, std::string& err) {
         return false;
     }
     cudaSetDevice(dev_);
-    if (!e.back(0, e.fixed, e.hfixed)) {
+    std::string why;
+    if (!e.back(0, e.fixed, e.hfixed, true, why)) {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
         cudaGetLastError();
         err = "glm elastic: CUDA" + std::to_string(dev_) + " could not back a conversation's state (" +
               std::to_string(e.fixed >> 20) + " MB; " + std::to_string(fr >> 20) + " MB free on the card, budget " +
-              std::to_string((el_budget_ - el_backed_) >> 20) + " MB left)";
+              std::to_string((el_budget_ - el_backed_) >> 20) + " MB left)" + (why.empty() ? "" : ": " + why);
         return false;
     }
     cudaMemset((void*) e.base, 0, e.fixed);
@@ -529,7 +772,7 @@ bool Glm5Model::seq_activate(int s, std::string& err) {
 }
 
 bool Glm5Model::seq_active(int s) const {
-#if !defined(MAYA_USE_HIP)
+#if defined(GLM_VMM_HERE)
     if (s >= 0 && s < (int) el_.size()) return el_[(size_t) s]->fixed_on;
 #else
     (void) s;
@@ -538,7 +781,7 @@ bool Glm5Model::seq_active(int s) const {
 }
 
 bool Glm5Model::seq_holds(int s) const {
-#if !defined(MAYA_USE_HIP)
+#if defined(GLM_VMM_HERE)
     if (s >= 0 && s < (int) el_.size()) return el_[(size_t) s]->tokens > 0 || (s > 0 && el_[(size_t) s]->fixed_on);
 #else
     (void) s;
@@ -547,7 +790,7 @@ bool Glm5Model::seq_holds(int s) const {
 }
 
 bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
-#if defined(MAYA_USE_HIP)
+#if !defined(GLM_VMM_HERE)
     (void) s;
     (void) tokens;
     (void) err;
@@ -576,6 +819,7 @@ bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
     }
     if (el_backed_ + more > el_budget_) want = tokens;
     cudaSetDevice(dev_);
+    std::string why_grow;
     for (auto& r : e.grow) {
         const size_t need = std::min(r.cap, (size_t) std::ceil((double) want * r.bpt));
         const size_t need_g = (need + e.gran - 1) / e.gran * e.gran;
@@ -585,8 +829,9 @@ bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
                       std::to_string(el_budget_ >> 20) + " MB) is used up";
                 return false;
             }
-            if (!e.back(r.off + r.backed, e.gran, r.h)) {
-                err = "glm elastic: CUDA" + std::to_string(dev_) + " could not back context memory";
+            if (!e.back(r.off + r.backed, e.gran, r.h, r.prefix && e.fixed_on, why_grow)) {
+                err = "glm elastic: CUDA" + std::to_string(dev_) + " could not back context memory" +
+                      (why_grow.empty() ? "" : " (" + why_grow + ")");
                 return false;
             }
             r.backed += e.gran;
@@ -606,7 +851,7 @@ bool Glm5Model::seq_grow_all(int s, int64_t tokens, std::string& err) {
 }
 
 bool Glm5Model::seq_can_grow(int s, int64_t tokens) const {
-#if defined(MAYA_USE_HIP)
+#if !defined(GLM_VMM_HERE)
     (void) s;
     (void) tokens;
     return true;
@@ -630,10 +875,11 @@ bool Glm5Model::seq_can_grow(int s, int64_t tokens) const {
 // the caller has nothing of s in flight; its state from the context-sized caches on is gone (reset or reload it)
 void Glm5Model::seq_release(int s, bool all) {
     // P125g (give-back): sequence s's pinned host latent copy goes back with its context - on every platform (the
-    // elastic VRAM mechanism below is CUDA-only, but since P125g the host copy grows granule-wise everywhere).
+    // host copy grows granule-wise everywhere, and since G20 the elastic VRAM mechanism does too, CUDA's and
+    // ROCm's alike, where the build has the virtual memory API).
     // A bound sequence keeps its stream in kv_, its SeqCtx in none; the card sync is what makes unregistering safe.
-    // The loops below switch the thread's device per split part - the elastic block restores it on CUDA only, so
-    // it is saved here and given back at the end on every platform (as kv_pinned_release does): on HIP every later
+    // The loops below switch the thread's device per split part - so the device is saved here and given back at
+    // the end on every platform (as kv_pinned_release does): on HIP every later
     // per-thread call after a seq_release would otherwise run on the last part's card.
     int cur = 0;
     cudaGetDevice(&cur);
@@ -645,7 +891,7 @@ void Glm5Model::seq_release(int s, bool all) {
         cudaDeviceSynchronize();
         kv_unpin(K);
     }
-#if !defined(MAYA_USE_HIP)
+#if defined(GLM_VMM_HERE)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         if (m->el_.empty() || s < 0 || s >= (int) m->el_.size()) continue;
         std::lock_guard<std::mutex> lk(m->el_mu_);
@@ -653,17 +899,13 @@ void Glm5Model::seq_release(int s, bool all) {
         cudaSetDevice(m->dev_);
         cudaDeviceSynchronize();
         for (auto& r : e.grow) {
-            if (r.backed > 0) vmm().unmap(e.base + r.off, r.backed);
-            for (auto h : r.h) vmm().release(h);
-            r.h.clear();
-            m->el_backed_ -= r.backed;
+            vmm_unback(m->dev_, e.base, r.off, r.backed, e.gran, r.h);   // (CUDA: one span call; HIP: one unmap
+            m->el_backed_ -= r.backed;                                   //  an allocation, per granule)
             r.backed = 0;
         }
         e.tokens = 0;
         if (all && s > 0 && e.fixed_on) {   // the whole slot: free until a conversation is in it again
-            vmm().unmap(e.base, e.fixed);
-            for (auto h : e.hfixed) vmm().release(h);
-            e.hfixed.clear();
+            vmm_unback(m->dev_, e.base, 0, e.fixed, e.gran, e.hfixed);
             m->el_backed_ -= e.fixed;
             e.fixed_on = false;
         }
@@ -676,7 +918,7 @@ void Glm5Model::seq_release(int s, bool all) {
 }
 
 int64_t Glm5Model::seq_backed(int s) const {
-#if !defined(MAYA_USE_HIP)
+#if defined(GLM_VMM_HERE)
     if (s >= 0 && s < (int) el_.size()) return el_[(size_t) s]->tokens;
 #else
     (void) s;
@@ -685,18 +927,14 @@ int64_t Glm5Model::seq_backed(int s) const {
 }
 
 void Glm5Model::el_destroy() {
-#if !defined(MAYA_USE_HIP)
+#if defined(GLM_VMM_HERE)
     if (el_.empty()) return;
     cudaSetDevice(dev_);
     cudaDeviceSynchronize();
     for (Elastic* e : el_) {
-        for (auto& r : e->grow) {
-            if (r.backed > 0) vmm().unmap(e->base + r.off, r.backed);
-            for (auto h : r.h) vmm().release(h);
-        }
-        if (e->fixed_on) vmm().unmap(e->base, e->fixed);
-        for (auto h : e->hfixed) vmm().release(h);
-        vmm().addr_free(e->base, e->va);
+        for (auto& r : e->grow) vmm_unback(dev_, e->base, r.off, r.backed, e->gran, r.h);
+        if (e->fixed_on) vmm_unback(dev_, e->base, 0, e->fixed, e->gran, e->hfixed);
+        vmm_addr_free(e->base, e->va);
         delete e;
     }
     el_.clear();
