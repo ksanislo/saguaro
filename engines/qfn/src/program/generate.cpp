@@ -105,6 +105,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/batch_read.hpp"
 #include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
+#include "strata/program/slot_fit.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -6125,6 +6126,33 @@ int main(int argc, char** argv) {
                                 : elastic_slots_mode() == 2 && strata::core::vmm_available(dev) ? 2 : 1;
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_kind);
             for (int b = 0; b < fit; ++b) {
+#if defined(SAGUARO_GPU_METAL)
+                // The Mac card's fix 2b: the CUDA-shaped session carve above costs 6.56 GiB a slot at 262144
+                // (the window's own state sets are ~122 MB with the lazy K/V), and on a 32 GB Mac TWO of them
+                // left 0.36 GiB free: the expert cache ended at 0 slots, the residency table was never sized,
+                // and the adaptive tier read the empty host_res (a fault at 0x0 on the first two requests).
+                // Refuse the slot before carving it instead of starving the cache: the same fewer-slots path
+                // the failed cudaMalloc below takes, so fit < 2 turns --batch off with its existing line.
+                {
+                    size_t sf = 0, st_ = 0;
+                    cudaMemGetInfo(&sf, &st_);
+                    const int64_t cblob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                    const int64_t cmin = (o.prefill_chunk > 0 && pf_borrow)
+                        ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + cblob - 1) / cblob + 128
+                        : 1;   // (the #496 working minimum, the same figures the cache sizing enforces below)
+                    if (!strata::program::slot_fit::slot_still_fits(sf, bytes, (uint64_t) cblob, (uint64_t) cmin)) {
+                        std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: slot %d's session would leave "
+                                             "the expert cache no room to work on CUDA%d (%.2f GiB each, %.2f GiB "
+                                             "free, the cache's floor is %lld slots plus the reserve): %d slot%s - "
+                                             "a smaller --max-context, --kv q4_0, or SAGUARO_ELASTIC_SLOTS=1 makes "
+                                             "the slot sessions smaller\n", o.batch, b, dev,
+                                     (double) bytes / 1073741824.0, (double) sf / 1073741824.0,
+                                     (long long) cmin, b, b == 1 ? "" : "s");
+                        fit = b;
+                        break;
+                    }
+                }
+#endif
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
                 cudaError_t slot_alloc;
@@ -12624,6 +12652,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (!lazy_fly.empty()) return true;  // lent slots still landing: their experts are not candidates
+            // The Mac card's fix 2a: the residency table is sized with the expert cache's hit path, so an empty
+            // host_res means this run has no cache slots to choose between - and `r = host_res.data() + l *
+            // n_expert` below would read past it (the fault at 0x0 the card caught at 262144 with --batch 2,
+            // where the slot carve had starved the cache to 0 slots).  Nothing resident, nothing to swap: the
+            // tier has simply nothing to do.  (The carve's own clamp - slot_fit.hpp - keeps the cache alive;
+            // this guard makes an uncached run survive no matter how it came about.)
+            if (host_res.empty()) return true;
             fold_skip_usage();   // PLAN-turbo-live: what a skipping request asked for counts too (the tier must not freeze)
             if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
