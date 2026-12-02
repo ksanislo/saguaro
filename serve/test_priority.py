@@ -17,8 +17,10 @@ engine_kind=hy4, and a LOW read steps aside for a waiting NORMAL one as well; sa
 P124j - and from P124u any line engine can claim it itself: READY carrying `keepread`, what saguaro-ds4 says when it
 keeps a stopped read live, keeps the read at the point it stored); P125l gives it to saguaro-ik2 SOLO by its INFO engine_kind=ik2 line - its
 STOP lands between the prompt's chunk passes and (after the lost_read.sh fix) the engine keeps the read AT that
-boundary, snapshot and rows (ik2_main.cu:10860-10863,10881-10884, :10913-10936), while its --parallel line drops a
-cut read (:10516-10525), so only the solo driver is given it. The audit's shared/server gap (G2) closed that from the
+boundary, snapshot and rows (ik2_main.cu:10860-10863,10881-10884, :10913-10936), while its --parallel line dropped a
+cut read until the 1.2.7 multi-keep (a2 §4): with SAGUARO_IK2_KEEP_READ on (default) a STOP <rid> there keeps a
+reader's read at its last finished pass like the PAUSE always did, and the multi READY says `keepread` with it - so
+both its lines carry the read keep now. The audit's shared/server gap (G2) closed that from the
 other side: mm3, ik2 and hy4 now say `keepread` in READY themselves, so the driver reads their words and keeps the
 engine_kind rules only as the fallback for a binary predating the word.  I3 (the G9 review's MEDIUM, a2 brief 7)
 tightened the ik2 line's PAIR: its solo READY says `pause` always but `keepread` only where its keep is real, and
@@ -1471,7 +1473,10 @@ class TheReadKeepDriver(Env):
     any engine claim it itself: READY carrying `keepread` (saguaro-ds4 says it with its keep on, P124k) - the word
     is the truth, not the engine's name.  P125l gave it to saguaro-ik2 SOLO (its STOP stops at a chunk boundary
     and the engine keeps the read at its last snapshot, ik2_main.cu:10860-10863,10881-10884,10913-10930); its
-    --parallel line slot_resets a stopped reader (:10516-10525), so the multi one is not given it.  The audit's
+    --parallel line dropped a cut read until the 1.2.7 multi-keep (a2 §4): SAGUARO_IK2_KEEP_READ (default on) gives
+    a STOPped reader the keep there too - rows and snapshot at its last finished pass, READY's multi line saying
+    `keepread` with it - and with the switch off that line says no word and its STOP slot_resets the reader again.
+    The audit's
     shared/server gap (G2) closed it from the engines' side: mm3 (solo and --parallel), hy4 and ik2 SOLO now print
     the word, so the driver reads their words too and its engine_kind rules are only the fallback for a binary
     predating the word - the READY lines with no word below are those older shapes.  I3 (the G9 review's MEDIUM)
@@ -1532,10 +1537,11 @@ class TheReadKeepDriver(Env):
 
     def test_the_three_engines_print_the_word_the_driver_reads(self):
         # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
-        # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line only, where its keep
-        # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) - G9 gives that engine PAUSE, so both its
-        # lines say `pause` as GLM's does; the --parallel one says no keepread, since a plain STOP there still
-        # slot_resets a stopped reader (the read's keep there arms on PAUSE alone, the cut the pause word gives it).
+        # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line where its keep stands
+        # (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) and on the --parallel line with its read keep on
+        # (SAGUARO_IK2_KEEP_READ, default - the 1.2.7 multi-keep, a2 §4: a STOP there keeps a reader's read at its
+        # last finished pass as the PAUSE always did; off: the STOP slot_resets and no word is said).
+        # G9 gives that engine PAUSE, so both its lines say `pause` as GLM's does.
         # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does
         mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
         self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
@@ -1544,9 +1550,11 @@ class TheReadKeepDriver(Env):
         self.assertIn('"READY %lld stop pause keepread\\n"', hy4)    # (hy4_main.cpp:983)
         self.assertIn('l == "PAUSE" || l == "PAUSE keep"', hy4)      # (its Lines reader takes the wire)
         ik2 = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
-        self.assertIn('"READY %d stop pause multi=%d\\n"', ik2)      # (G9: no keepread - a STOP slot_resets a reader)
+        self.assertIn('"READY %d stop pause multi=%d%s\\n"', ik2)    # (the 1.2.7 multi-keep: keepread rides the
+        self.assertIn('keep_read_on() ? " keepread" : ""', ik2)      #   multi line, behind SAGUARO_IK2_KEEP_READ)
         self.assertIn('"READY %d stop pause%s\\n"', ik2)             # (solo: keepread rides behind its keep's gate)
         self.assertIn('keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread"', ik2)
+        self.assertIn('!getenv("SAGUARO_IK2_KEEP_READ") || std::atoi(getenv("SAGUARO_IK2_KEEP_READ")) != 0', ik2)
 
     def test_the_keepread_word_gives_it_to_any_engine(self):
         # P124u: the word is the truth, not the engine's name - READY ... stop keepread (any engine's, DS4's with

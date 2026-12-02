@@ -39,6 +39,14 @@ Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
   the setup takes compute capability 6.1 again (6.0 stays refused).
+- **Inkling 2 Mini: a multi-conversation read keeps its prompt** (the a2 parity audit §4's first Inkling gap): under
+  `--parallel` only `PAUSE <rid>` kept a half-read prompt - a plain `STOP <rid>` slot_reset the reader, nothing of its
+  prompt stood, and the multi READY said `pause` with no `keepread` on purpose. A stopped reader now keeps the rows
+  it wrote at its last finished pass, with a snapshot there - the multi read keep `saguaro-ds4` has
+  (`SAGUARO_DS4_KEEP_READ`) - so a resumed read of the same prompt is admitted onto them and reads only the rest, and
+  the multi READY says `keepread` with the keep on (`SAGUARO_IK2_KEEP_READ=0` drops both the keep and the word;
+  `PAUSE <rid>` keeps either way). The server already cut multi reads by the `pause` word alone; the word now says
+  what both cut words do.
 
 ### Saguaro 1.2.6 (2026-12-02)
 
