@@ -100,6 +100,7 @@ size_t vmm_granule(int dev) {
 }
 // the primitives the shared Elastic / ElPool bodies below call - CUDA's, on this platform
 uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
+    (void) dev;    // (CUDA takes the device through the allocation property, at create time)
     (void) why;
     const Vmm& v = vmm();
     if (!v.ok) return 0;
@@ -194,6 +195,7 @@ size_t vmm_granule(int dev) {
 // the give-back (QFN's proven pairing for run/span grants on this card - hy4's refused 12-02 grant abutted a
 // mapping whose handle it had already released).
 uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
+    (void) dev;    // (HIP binds the device at hipMemCreate; the range itself is deviceless)
     (void) gran;   // (alignment 0: the proven shape, whatever the granule)
     hipDeviceptr_t p = 0;
     const int rc = hipMemAddressReserve(&p, va, 0, 0, 0);
