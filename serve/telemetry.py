@@ -472,6 +472,34 @@ def amd_device_dir(index, sysfs=None):
     return dev if os.path.isdir(dev) else None
 
 
+# libdrm's device id -> name table, the one rocm-smi reads ("7550,\tC0,\tAMD Radeon RX 9070 XT"): ROCm's copy first,
+# the distro's is often too old for the newest cards. sysfs product_name is only filled on server cards (FRU).
+AMDGPU_IDS = ("/opt/amdgpu/share/libdrm/amdgpu.ids", "/opt/rocm/share/libdrm/amdgpu.ids", "/usr/share/libdrm/amdgpu.ids")
+
+
+def amd_marketing_name(dev, tables=AMDGPU_IDS):
+    """The card's name from amdgpu.ids by its PCI device id + revision (sysfs device / revision), or None."""
+    if not dev:
+        return None
+    try:
+        with open(os.path.join(dev, "device"), encoding="utf-8") as f:
+            did = "%04X" % int(f.read().strip(), 16)
+        with open(os.path.join(dev, "revision"), encoding="utf-8") as f:
+            rev = "%02X" % int(f.read().strip(), 16)
+    except (OSError, ValueError, TypeError):
+        return None
+    for path in tables:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    part = [x.strip() for x in ln.split(",", 2)]
+                    if len(part) == 3 and part[0].upper() == did and part[1].upper() == rev and part[2]:
+                        return part[2]
+        except OSError:
+            continue
+    return None
+
+
 class _Amd:
     """An AMD card's readings from the amdgpu driver's sysfs files (Linux; no ROCm library needed), with _Nvml's
     interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total), and from its hwmon folder the temperature
@@ -502,9 +530,10 @@ class _Amd:
     def name(self):
         try:
             with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
-                return f.read().strip() or "AMD Radeon"
+                got = f.read().strip()
         except (OSError, TypeError):
-            return "AMD Radeon"
+            got = ""
+        return got or amd_marketing_name(self.dev) or "AMD Radeon"
 
     def pci(self):
         """The card's own PCI address as _Nvml's "0000:03:00" (domain:bus:device, what the GPU map matches the engine's

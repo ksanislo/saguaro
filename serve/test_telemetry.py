@@ -450,5 +450,28 @@ class AmdWindows(unittest.TestCase):
                 self.assertFalse(T.amd_card(0).ok())
 
 
+class AmdMarketingName(unittest.TestCase):
+    """consumer cards leave sysfs product_name empty: the name comes from libdrm's amdgpu.ids by device + revision"""
+
+    def test_lookup(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            dev = os.path.join(d, "dev")
+            os.makedirs(dev)
+            for f, v in (("device", "0x7550\n"), ("revision", "0xc0\n"), ("product_name", "")):
+                with open(os.path.join(dev, f), "w") as h:
+                    h.write(v)
+            old = os.path.join(d, "old.ids")
+            new = os.path.join(d, "new.ids")
+            with open(old, "w") as h:
+                h.write("# List of AMDGPU IDs\n1.0.0\n1309,\t00,\tAMD Radeon R7 Graphics\n")
+            with open(new, "w") as h:
+                h.write("7550,\tC3,\tAMD Radeon RX 9070\n7550,\tC0,\tAMD Radeon RX 9070 XT\n")
+            self.assertEqual(T.amd_marketing_name(dev, (os.path.join(d, "none.ids"), old, new)),
+                             "AMD Radeon RX 9070 XT")
+            self.assertIsNone(T.amd_marketing_name(dev, (old,)))
+            self.assertIsNone(T.amd_marketing_name(None))
+
+
 if __name__ == "__main__":
     unittest.main()
