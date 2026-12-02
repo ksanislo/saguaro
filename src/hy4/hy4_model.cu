@@ -12644,7 +12644,7 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
     }
     const int64_t N = hd[0], lo = hd[1], flags = hd[3], md = hd[4];
     const int64_t back = (int64_t) std::max(x.g.n_swa, x.g.ix_kpool) - 1;
-    if (!conv::load_ok(n, n_file, lo, hd[2], md, flags, x.g.n_layer, x.o.max_ctx, x.ring)) {
+    if (N != n_file || !conv::load_ok(n, N, lo, hd[2], md, flags, x.g.n_layer, x.o.max_ctx, x.ring)) {
         err = "not a conversation of this model and length";
         return false;
     }
