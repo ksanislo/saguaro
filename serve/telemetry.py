@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import functools
 import json
 import os
 import platform
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -472,32 +474,45 @@ def amd_device_dir(index, sysfs=None):
     return dev if os.path.isdir(dev) else None
 
 
-# libdrm's device id -> name table, the one rocm-smi reads ("7550,\tC0,\tAMD Radeon RX 9070 XT"): ROCm's copy first,
-# the distro's is often too old for the newest cards. sysfs product_name is only filled on server cards (FRU).
-AMDGPU_IDS = ("/opt/amdgpu/share/libdrm/amdgpu.ids", "/opt/rocm/share/libdrm/amdgpu.ids", "/usr/share/libdrm/amdgpu.ids")
-
-
-def amd_marketing_name(dev, tables=AMDGPU_IDS):
-    """The card's name from amdgpu.ids by its PCI device id + revision (sysfs device / revision), or None."""
-    if not dev:
-        return None
-    try:
-        with open(os.path.join(dev, "device"), encoding="utf-8") as f:
-            did = "%04X" % int(f.read().strip(), 16)
-        with open(os.path.join(dev, "revision"), encoding="utf-8") as f:
-            rev = "%02X" % int(f.read().strip(), 16)
-    except (OSError, ValueError, TypeError):
-        return None
-    for path in tables:
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                for ln in f:
-                    part = [x.strip() for x in ln.split(",", 2)]
-                    if len(part) == 3 and part[0].upper() == did and part[1].upper() == rev and part[2]:
-                        return part[2]
-        except OSError:
-            continue
+def _amd_tool(name):
+    """ROCm's own tool, found as the setup finds it: PATH, then $ROCM_PATH/bin, then ROCm's default /opt/rocm/bin"""
+    exe = shutil.which(name)
+    if exe:
+        return exe
+    for root in (os.environ.get("ROCM_PATH"), "/opt/rocm"):
+        if root and os.path.isfile(os.path.join(root, "bin", name)):
+            return os.path.join(root, "bin", name)
     return None
+
+
+@functools.lru_cache(maxsize=1)
+def amd_card_names():
+    """{"0000:03:00": "AMD Radeon RX 9070 XT"} from amd-smi (asic market_name) or rocm-smi (Card Series), asked once:
+    sysfs product_name is only filled on server cards, and these tools resolve the consumer names through libdrm's
+    own table. Keyed by PCI address (domain:bus:device) as _Amd.pci(); {} when neither tool answers."""
+    asks = (("amd-smi", ["static", "--asic", "--bus", "--json"]), ("rocm-smi", ["--showproductname", "--showbus", "--json"]))
+    for name, args in asks:
+        exe = _amd_tool(name)
+        if not exe:
+            continue
+        try:
+            data = json.loads(subprocess.run([exe, *args], capture_output=True, text=True, timeout=15).stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        got = {}
+        if name == "amd-smi":
+            rows = data if isinstance(data, list) else data.get("gpu_data", []) if isinstance(data, dict) else []
+            for g in rows:
+                if isinstance(g, dict):
+                    got[str((g.get("bus") or {}).get("bdf", "")).lower()] = (g.get("asic") or {}).get("market_name")
+        elif isinstance(data, dict):
+            for v in data.values():
+                if isinstance(v, dict):
+                    got[str(v.get("PCI Bus", "")).lower()] = v.get("Card Series")
+        got = {k.rsplit(".", 1)[0]: str(v).strip() for k, v in got.items() if k and v and str(v).strip()}
+        if got:
+            return got
+    return {}
 
 
 class _Amd:
@@ -533,7 +548,7 @@ class _Amd:
                 got = f.read().strip()
         except (OSError, TypeError):
             got = ""
-        return got or amd_marketing_name(self.dev) or "AMD Radeon"
+        return got or amd_card_names().get(self.pci() or "") or "AMD Radeon"
 
     def pci(self):
         """The card's own PCI address as _Nvml's "0000:03:00" (domain:bus:device, what the GPU map matches the engine's

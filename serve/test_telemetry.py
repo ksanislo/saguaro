@@ -450,27 +450,30 @@ class AmdWindows(unittest.TestCase):
                 self.assertFalse(T.amd_card(0).ok())
 
 
-class AmdMarketingName(unittest.TestCase):
-    """consumer cards leave sysfs product_name empty: the name comes from libdrm's amdgpu.ids by device + revision"""
+class AmdCardNames(unittest.TestCase):
+    """consumer cards leave sysfs product_name empty: the name comes from amd-smi / rocm-smi, by PCI address"""
 
-    def test_lookup(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            dev = os.path.join(d, "dev")
-            os.makedirs(dev)
-            for f, v in (("device", "0x7550\n"), ("revision", "0xc0\n"), ("product_name", "")):
-                with open(os.path.join(dev, f), "w") as h:
-                    h.write(v)
-            old = os.path.join(d, "old.ids")
-            new = os.path.join(d, "new.ids")
-            with open(old, "w") as h:
-                h.write("# List of AMDGPU IDs\n1.0.0\n1309,\t00,\tAMD Radeon R7 Graphics\n")
-            with open(new, "w") as h:
-                h.write("7550,\tC3,\tAMD Radeon RX 9070\n7550,\tC0,\tAMD Radeon RX 9070 XT\n")
-            self.assertEqual(T.amd_marketing_name(dev, (os.path.join(d, "none.ids"), old, new)),
-                             "AMD Radeon RX 9070 XT")
-            self.assertIsNone(T.amd_marketing_name(dev, (old,)))
-            self.assertIsNone(T.amd_marketing_name(None))
+    def run_with(self, outputs):
+        from unittest import mock
+        T.amd_card_names.cache_clear()
+        def fake_run(cmd, **kw):
+            return mock.Mock(stdout=outputs.get(os.path.basename(cmd[0]), ""))
+        with mock.patch.object(T.shutil, "which", lambda n: "/usr/bin/" + n if n in outputs else None), \
+                mock.patch.object(T.subprocess, "run", fake_run):
+            got = T.amd_card_names()
+        T.amd_card_names.cache_clear()
+        return got
+
+    def test_amd_smi(self):
+        out = json.dumps([{"gpu": 0, "asic": {"market_name": "AMD Radeon RX 9070 XT"}, "bus": {"bdf": "0000:03:00.0"}}])
+        self.assertEqual(self.run_with({"amd-smi": out}), {"0000:03:00": "AMD Radeon RX 9070 XT"})
+
+    def test_rocm_smi_when_amd_smi_says_nothing(self):
+        out = json.dumps({"card0": {"Card Series": "AMD Radeon RX 7900 XTX", "PCI Bus": "0000:0A:00.0"}})
+        self.assertEqual(self.run_with({"amd-smi": "not json", "rocm-smi": out}), {"0000:0a:00": "AMD Radeon RX 7900 XTX"})
+
+    def test_no_tool(self):
+        self.assertEqual(self.run_with({}), {})
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
 
 - **AMD cards show their model name:** the page's GPU line read "AMD Radeon" on consumer cards (the driver fills its
-  name file only on server cards); it now looks the card up in libdrm's ID table the way rocm-smi does (ROCm's copy
-  first) - "AMD Radeon RX 9070 XT".
+  name file only on server cards); it now asks ROCm's own amd-smi (or rocm-smi) once at start, matched by PCI
+  address - "AMD Radeon RX 9070 XT".
 - **Ling-3.2-air drafts again by default:** with the growing K/V on several GPUs the drafter's own cache was laid
   out past its card's reservation and the load stopped (`could not back the drafter's context-cache start span`),
   so 1.2.6 shipped Ling with drafting off. The card that holds the drafter now reserves its span with the trunk's
