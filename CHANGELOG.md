@@ -27,8 +27,11 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   server's built-in prices together, and stops on an odd fetch (an output price under the input price, or a move
   of more than 5x) unless `--force` - 1.2.5's release kept the 2026-11 prices because the 2026-12 fetch had one.
 - **Hy4-Flash on AMD: the growing K/V maps whole 2 MiB steps** (the RX 9070 XT reports a 4 KiB minimum, so a grow
-  mapped less than a page of the cache), and a refused grow names the HIP call and its code. Still off by default on
-  AMD: the 9070 XT then refused the mapping at position 8191 (`hipMemSetAccess`: invalid argument) - being fixed.
+  mapped less than a page of the cache), a refused grow names the HIP call and its code, and a grow grants access
+  to its reservation's whole backed prefix from the reservation's base - the RX 9070 XT then refused the second
+  grow's `hipMemSetAccess` (invalid argument) for a range starting flush against the first allocation, a form no
+  AMD card in the fleet has ever accepted. Still off by default on AMD: the card check of the 2K + 8K reads has
+  to pass before the default goes back to on.
 
 ### Saguaro 1.2.5 (2026-12-01)
 
