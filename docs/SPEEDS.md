@@ -22,8 +22,9 @@ again in 1.2.9) measured 25.2 with drafting off on the same cards and keeps it o
 
 **Intel Arc B580 12 GB** (upstream Project Maya's own measurement, v1.1.90's Arc preview: Inkling 2 Mini Maya-L,
 32K context, FP8 KV, oneMKL installed): **34.2** writing / **1043** reading tokens/s (1119 at 2K). No Saguaro machine
-row yet: the Arc intake ships its build, setup and Monitor this round, and the engine's SYCL kernel port follows
-(REPORT-u90-merge); the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
+row yet: the Arc intake ships its build machinery, setup and Monitor this round, and until the engine's SYCL
+kernel port lands (REPORT-u90-merge) the setup refuses `--backend intel` in one plain line before building
+anything; the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
 
 ## Several conversations at once
 

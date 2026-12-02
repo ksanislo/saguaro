@@ -76,8 +76,10 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.8. Draft of what is on dev since t
   its own `build-sycl` folder, the Monitor's `--bench` and hardware lines naming the Arc card, and an Inkling 2
   Mini Intel config that writes plain decoding and text only. Opt-in: on a PC with an NVIDIA or AMD card nothing
   changes. **The Arc engine's own SYCL kernel port is not in this build yet** - it rides the two engine files the
-  merge held (see `REPORT-u90-merge.md`), so a first `--backend intel` setup reaches the compiler step and stops
-  there until that port lands; the inert build switches (`MAYA_ENABLE_SYCL`) and compat headers are in.
+  merge held (see `REPORT-u90-merge.md`), so `--backend intel` stops in one plain line before anything is
+  checked, built or downloaded (Intel Arc is not supported by this version's engines yet) until that port
+  lands; the inert build switches (`MAYA_ENABLE_SYCL`), compat headers and the recognition side stay in, and
+  the port takes that refusal out when it lands.
 - **The chat page's three.js starter idea is a full Neptune scene spec** (upstream b7e4747cf): both idea lists
   share one text, so the shaders reach the model as written. Idea text only - no engine touched.
 
@@ -106,10 +108,12 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.8. Draft of what is on dev since t
 
 **Known issues**
 
-- **Intel Arc is a setup-side preview only in 1.2.9**: `--backend intel` recognises the card, says the plain
-  lines and refuses the unsupported shapes, but the engine it would compile is this tree's `saguaro-ik2`,
-  which does not build for SYCL yet (see Not taken). Until the ik2 kernel re-port lands, the Intel engine
-  build is expected to fail at the compile step.
+- **Intel Arc is a setup-side preview only in 1.2.9**: the setup side is in - the Arc card reads, the plain
+  lines and the unsupported-shape refusals are there - but the engine it would compile is this tree's
+  `saguaro-ik2`, which does not build for SYCL yet (see Not taken). Until the ik2 kernel re-port lands,
+  `--backend intel` therefore refuses before anything is checked, built or downloaded, in one plain line:
+  Intel Arc is not supported by this version's engines yet (the SYCL port of Inkling 2 Mini's engine is not in
+  this build); the recognition and build side stays in place for the port to take the refusal out.
 
 ### Saguaro 1.2.7 (2026-12-02)
 

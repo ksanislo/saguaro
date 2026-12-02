@@ -1,8 +1,10 @@
 # Intel Arc: the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend
 
-**This is outside Saguaro.** Saguaro's own Intel Arc backend (a preview from upstream v1.1.90) runs Inkling 2 Mini
-only, not DeepSeek ([#37](https://github.com/mw00/project-maya/issues/37)),
-and we have not tested anything on this page: it is what @Jumbomuffin777 reported in
+**This is outside Saguaro.** Saguaro's own Intel Arc backend is a preview from upstream v1.1.90: its setup side
+is in this build and it will run Inkling 2 Mini only, not DeepSeek
+([#37](https://github.com/mw00/project-maya/issues/37)) - the SYCL port of the engine it would compile is not in
+this build yet, so `--backend intel` refuses in one plain line until that port lands. We have not tested anything
+on this page: it is what @Jumbomuffin777 reported in
 [#401](https://github.com/mw00/project-maya/issues/401), written down so others with an Intel Arc card can find it.
 The setup, the dashboard, DSpark drafting and the other Saguaro features do not run on this path.
 
