@@ -12686,9 +12686,11 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
     // and pools grow too - when the file carries the block and this start runs the block.
     auto grow = [&](Layer& l) -> bool {
         if (l.swa) return true;
+        // (a forward's order, attn_core's: host arena, elastic rows, pools - all three before any copy names a
+        //  byte, so the reads below find every range they land in already backed and pinned)
+        if (l.res > 0 && !x.kv_host_grow(l, n, err)) return false;
         if (!x.kv_grow_rows(l, n, err)) return false;
-        if (l.ix && !x.kv_grow_pool(l, n, err)) return false;
-        return l.res <= 0 || x.kv_host_grow(l, n, err);
+        return !l.ix || x.kv_grow_pool(l, n, err);
     };
     for (int j = 0; j < copies; ++j)
         for (int il = 0; il < x.g.n_layer; ++il)
