@@ -862,6 +862,20 @@ class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
 
 
+class EngineFault(EngineDied):
+    """The engine ended an answer itself because of an error - a GPU's fault, a failed decode step, numbers gone
+    non-finite - with nothing asking it to stop (#827: the server called that "length", as if max_tokens had been
+    reached).  Nothing catches it by name: it is caught as an EngineDied, so the request ends as an error with no
+    finish reason, and the engine ends after it (its END line) - the next request starts a fresh one.
+    engine_fault and restarts mark the kind for a reader that wants it; nothing here reads them."""
+    engine_fault = True                                  # (tells it from other failures)
+
+    def __init__(self, message: str, restarts: bool = False):
+        super().__init__(message)
+        self.restarts = restarts
+        self.partial_text, self.partial_reasoning = "", ""
+
+
 class EngineStartFailed(RuntimeError):
     """The engine process died before it said READY (P125m phase 2): the crash page shows its exit code and its
     last engine-log lines, so it carries them (`exit_code`, from the process; `lines`, the engine's own ~20 lines
@@ -921,6 +935,24 @@ THINK_RESTARTS = 2
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
+# Inkling 2, thinking off, a picture in the request (Service.prepare): the prompt opens the model's own thinking
+# segment, and run() leaves that reasoning out of the answer.  This is that prompt's end - and run()'s sign for it.
+IK2_HIDDEN_THINK = "<|message_model|><|content_thinking|>"
+# Inkling 2, thinking off, text (Service.prepare): the prompt opens the answer's text segment.  The model may still
+# write a note of its reasoning there and answer in a second message: run() reads that note as the reasoning
+# (OutputParser's inkling_note, InklingRewriter's `note`).
+IK2_TEXT_PREFILL = "<|message_model|><|content_text|>"
+
+
+def without_reasoning(answer):
+    """Service.run's events without the reasoning's (Inkling 2's hidden thinking); closed with it."""
+    try:
+        for item in answer:
+            if not (isinstance(item, tuple) and item[0] == "event" and getattr(item[1], "kind", None) == "reasoning"):
+                yield item
+    finally:
+        answer.close()
+
 # A model whose thinking ends the turn even after the restarts above leaves nothing for the answer; the turn goes out
 # with a reasoning block and no content at all, which an agent client retries as an empty answer.  As the loop guard
 # does (LOOP_STOP_NOTE), the turn says so in one line instead of ending empty.
@@ -1640,7 +1672,9 @@ class StrataEngine:
                 head.append(line)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
+                    k, eq, v = kv.partition("=")
+                    if not eq or not k:      # (a sentence after INFO - saguaro-ik2's "INFO hand-offs between GPUs: ..."
+                        continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
@@ -1660,9 +1694,11 @@ class StrataEngine:
                 # --parallel), saguaro-ik2 (solo, where its keep stands) and saguaro-hy4 say it now, so the driver
                 # reads the words and not the exe's name.  The engine_kind rules (this one and the ik2 / hy4 ones after
                 # the loop) are the fallback for a binary built before the word: mm3 and hy4 have no switch for their
-                # keep, so it cannot contradict the word, and an ik2 whose keep is off (keep_n 0: SAGUARO_IK2_KEEP=0,
-                # KV-streaming, KV-Q4) prints no word and keeps what P125l's rule always gave it - unchanged results
-                # for today's engines either way, the words being what a new engine is read by.
+                # keep, so it cannot contradict the word, and an ik2 says its keep on its line: with it off (keep_n 0:
+                # SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP) its solo READY
+                # says `pause` but no `keepread`, and I3 (the G9 review's MEDIUM, a2 brief 7) reads that pair - a solo
+                # ik2 is given the flag by `keepread` alone, or by P125l's name rule only when its line predates BOTH
+                # words, for its keep-off cut read rewinds instead of keeping (the ik2 block after the loop).
                 keepread_said = "keepread" in f[2:]
                 if keepread_said:
                     self.keeps_stopped_read = True
@@ -1708,14 +1744,24 @@ class StrataEngine:
             for k, v in ik2_log_facts("".join(head), self.max_context).items():
                 self.info.setdefault(k, v)                # (an engine that says it itself, INFO: its own figure)
             self._ik2_log(head)
-            if not self.multi and not keepread_said:   # P125l's rule, now the fallback for an ik2 predating the word
-                self.keeps_stopped_read = True   #  (an ik2 that keeps it says so itself: solo READY ... stop keepread,
-                #  ik2_main.cu:10187-10188, printed only where the keep is real).  SOLO saguaro-ik2 honours a STOP only
-                #  between a prompt's chunk passes (the two checks at ik2_main.cu:10860-10863,10881-10884) and keeps
-                #  the read and its conversation at that boundary, snapshotting there (:10913-10930: the last turn's
-                #  end, or the last message's start), so a cut read continues from where the engine kept it;
-                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (:10516-10525) - so the
-                #  multi one is not given it and its reads run to their end.
+            if not self.multi and not keepread_said:   # (I3, the G9 review's MEDIUM: a SOLO ik2's read keep comes from
+                self.keeps_stopped_read = not self.can_pause   #  its WORDS - `keepread` above, and here the two no-word
+                #  shapes apart.  A line saying `pause` (G9) but no `keepread` is a G9-or-newer engine whose keep is
+                #  OFF (keep_n 0: SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP
+                #  - the same gate as the word, ik2_main.cu:13976-13978): its stopped read takes the rewind to the
+                #  latest snapshot, or the reset (the cancelled branch :14911-14934: "nothing is kept there ... the
+                #  cache rewinds"), so the pause word alone must NOT promise a continued read - a cut would throw the
+                #  read away - and such solo reads run to their end, like every engine that says no keep word.
+                #  can_pause itself stands: an ANSWER is kept at the token it wrote whatever the keep setting (the
+                #  paused-answer note :15161-15170), so the fair slices and R122 preemptions still cut its answers
+                #  with PAUSE, and a --parallel PAUSE keeps a reader's rows at its last finished pass (:13972-13975) -
+                #  the multi line keeps the flag from the pause rule above, its cut gating on can_pause + multi.  Only
+                #  a line predating BOTH words - a bare `stop`, P125l's era, whose keep had no switch to contradict -
+                #  still gets P125l's rule: SOLO honours a STOP only between a prompt's chunk passes (the two
+                #  g_cancel checks at :14820-14822,14842-14844) and keeps the read and its conversation at that
+                #  boundary, snapshotting there (:14860-14866), so a cut read continues from where the engine kept it;
+                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (the act loop) - so the
+                #  multi one is not given it either way.)
         if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:983 says both words)
             self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1119-1122, :1133-1141); its READY says `pause` too (G5, the audit's Hy4 gap), so can_pause comes from the word and the fair slices send PAUSE / PAUSE keep - the same keep, said as its own wire
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
@@ -2756,6 +2802,17 @@ def clean_stale_picture_dirs(older_than: float = 86400.0, temp: str | None = Non
     return n
 
 
+def network_path(path: str) -> bool:
+    r"""A path to another computer: \\host\share or //host/share (either slash), \\?\UNC\host\..., \\.\UNC\host\...
+    or the NT form \??\UNC\host\...  Windows connects to that host at the first look at the path (os.path.isfile is
+    enough) and signs in with the user's NTLM credentials.  \\?\ and \??\ name local files too; no client needs them.
+    (R7: the QFN engine's loader - serve/qfn_engine.py, from engines/qfn - has had this helper and refused these
+    since its own review; the shared server's Vision.load reads the same paths a request names, so it refuses them
+    the same way.)"""
+    p = path.replace("/", "\\")
+    return p.startswith("\\\\") or p.startswith("\\??\\")
+
+
 class Vision:
     """The resident image encoder: `vision-glm` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
@@ -2871,11 +2928,31 @@ class Vision:
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
             req = urllib.request.Request(source, headers={"User-Agent": "maya"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read()
+            limit = body_limit()                    # (R7: a request body may not exceed this either; reading
+            with urllib.request.urlopen(req, timeout=60) as r:   #  an URL of any size into RAM until the PC
+                parts, total = [], 0                              #  stops was a DoS the body limit denies)
+                while True:
+                    piece = r.read(1 << 20)
+                    if not piece:
+                        return b"".join(parts)
+                    parts.append(piece)
+                    total += len(piece)
+                    if total > limit:
+                        raise ValueError(f"the downloaded media is larger than {limit >> 20} MiB "
+                                         "(SAGUARO_MAX_BODY_MIB raises the limit)")
         path = source[7:] if source.startswith("file://") else source
+        # (R7: refuse a path that names another computer before anything looks at it: on Windows even
+        #  os.path.isfile connects to \\host\share and signs in there with this PC's NTLM credentials -
+        #  an arbitrary host a request names.  serve/qfn_engine.py's loader refuses them the same way.)
+        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
+        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, "
+                             "//host/share, file://host/...) are not read")
         if path and os.path.isfile(path):
-            return Path(path).read_bytes()
+            try:
+                return Path(path).read_bytes()
+            except OSError as e:                    # (a picture that vanished mid-request is a 400, as in QFN's)
+                raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
@@ -3259,6 +3336,9 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
+_BYTE_TOKENIZER_RX: dict = {}           # encode()'s special scan, compiled once per SPECIALS list
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -3266,16 +3346,32 @@ class ByteTokenizer:
     special_ids = {"eos": 256 + 1}         # (its <|im_end|>: the engine's own end of a turn, as the packs' eos is theirs)
 
     def encode(self, text, parse_special=False, plain=()):
+        if not parse_special:                     # (no specials to look for: the bytes, one id each - the
+            return list(text.encode("utf-8"))     #  per-char special scan was the test runs' hot spot)
+        rx = _BYTE_TOKENIZER_RX.get(tuple(self.SPECIALS))
+        if rx is None:                            # (one alternation per tokenizer's SPECIALS list)
+            rx = _BYTE_TOKENIZER_RX[tuple(self.SPECIALS)] = re.compile(
+                "|".join(re.escape(s) for s in self.SPECIALS))
         out, i = [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if parse_special and text.startswith(s, i) and not any(a <= i < b for a, b in plain):
-                    out.append(256 + k)
-                    i += len(s)
-                    break
-            else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
+        for m in rx.finditer(text):
+            if plain and any(a <= m.start() < b for a, b in plain):
+                # (a special spelled out inside protected text is bytes, and its tail goes back to walking
+                #  one character at a time - the rare path, plain (carried image pads) is)
+                j = i
+                while j < len(text):
+                    for k, s in enumerate(self.SPECIALS):
+                        if text.startswith(s, j) and not any(a <= j < b for a, b in plain):
+                            out.append(256 + k)
+                            j += len(s)
+                            break
+                    else:
+                        out.extend(text[j].encode("utf-8"))
+                        j += 1
+                return out
+            out.extend(text[i:m.start()].encode("utf-8"))
+            out.append(256 + self.SPECIALS.index(m.group()))
+            i = m.end()
+        out.extend(text[i:].encode("utf-8"))
         return out
 
     def decode(self, ids, errors="replace"):
@@ -3490,6 +3586,10 @@ class RequestStat:
 
 
 class Service:
+    # Inkling 2 Small (main(): its config): a picture with thinking off gets the model's thinking segment, hidden
+    # (prepare, IK2_HIDDEN_THINK).  Mini answers those plainly in its text segment and keeps it, as before.
+    ik2_hidden_think = False
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
@@ -5769,7 +5869,14 @@ class Service:
             # Inkling 2 has no switch for its thinking, only its effort, and at "none" it still thinks a little: with
             # thinking off the prompt opens the answer's text segment (with tools the first segment may be a call)
             kwargs = {**kwargs, "enable_thinking": False}
-            prefill = "<|message_model|><|content_text|>"
+            prefill = IK2_TEXT_PREFILL   # (a note of its reasoning there and a second message: run() reads it so)
+            if self.ik2_hidden_think and media_of(messages):
+                # Inkling 2 Small, a picture: at that level the model still reasons first - and with its text segment
+                # opened, it wrote that reasoning as the answer's text, then a second text message with the answer
+                # ("The user is asking ... I should answer directly.The word written is ...").  The prompt opens its
+                # thinking segment instead, as with thinking on, and run() keeps that reasoning out of the answer.
+                # (Text requests, and Mini: as before.)
+                prefill = IK2_HIDDEN_THINK
         given["_prefill"] = prefill
         if prefill and getattr(self.template, "hy4", False):
             # Hy4-flash: GLM's form under its own suffixed tags, inside its <tool_calls:..> wrapper.  The prompt gets
@@ -5946,7 +6053,8 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        thinking = kwargs.get("enable_thinking", True) is not False
+        # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
+        thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -6671,14 +6779,24 @@ class Service:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
-        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
+        hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
+        if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
+            return without_reasoning(answer)
+        return answer
+
+    def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
+        """run()'s answer, every event of it."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
-        def new_parser(in_thinking=None):
+        glm = getattr(self.template, "glm_effort", False)   # (#1412: glm_dsa is not a Saguaro template, the effort flag is)
+        reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
+        def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
@@ -6698,10 +6816,19 @@ class Service:
                                                  getattr(self, "engine_kind", None) in ("qfn", "glm",
                                                                                          "minimax", "hy4"))
                                                 and self.think_end_id is not None),
+                                quoted_think_end=getattr(self.template, "glm_effort", False),   # (#1407: a GLM quoting
+                                                 # `</think>` in its reasoning keeps it - read only where the thinking
+                                                 # ends as text, which here is a tokenizer with no end-of-thinking
+                                                 # token (glm_dsa is not a Saguaro template))
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
-                                strict_tools=responses, single_tool=single_tool)
-        parser = new_parser()
+                                strict_tools=responses, single_tool=single_tool, inkling_note=note,
+                                reject_tool_protocol=reject_tool_protocol)
+        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
+        # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
+        # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
+        parser = new_parser(note=bool(getattr(self.template, "inkling", False)) and not thinking and
+                            prefill == IK2_TEXT_PREFILL)
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone
         # with a blocked call never goes out - the server answers it in the prompt and the model goes on, as often as
@@ -6717,10 +6844,10 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
+        note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
@@ -6958,10 +7085,15 @@ class Service:
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
                             if held:
-                                for ev in parser.feed(held):
+                                was = parser.state
+                                for ev in with_lp(parser.feed(held), was):
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
                                 held = ""
+                            was = parser.state          # (the answer's last buffered log-probs go with its text)
+                            for ev in with_lp(parser.release(), was):   # (Inkling's held note: the answer's text)
+                                answered = answered or ev.kind != "reasoning"
+                                yield "event", ev
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
                                 said_note = True
                                 yield "event", Event("content", LOOP_STOP_NOTE)
@@ -7086,6 +7218,8 @@ class Service:
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
                             reasoning_tokens += 1
+                        elif parser.holding:
+                            note_tokens += 1
                         if n_top is not None:
                             e = logprob_entry(self.tok, t, n_top)
                             if e is not None:
@@ -7119,6 +7253,9 @@ class Service:
                         evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
                                       else parser.feed(text), was)
                         self._say_malformed(parser)
+                        if note_tokens and not parser.holding:   # (the note went out: as the reasoning, or not)
+                            reasoning_tokens += note_tokens if parser.noted else 0
+                            note_tokens = 0
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print, stat)
                         for ev in evs:
@@ -7156,6 +7293,10 @@ class Service:
                         for ev in with_lp(parser.feed(held), was):
                             yield "event", ev
                         held = ""
+                    was = parser.state          # (Inkling's held note at the answer's end: its text, as before)
+                    for ev in with_lp(parser.release(), was):
+                        answered = answered or ev.kind != "reasoning"
+                        yield "event", ev
                     if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
                         # reasoning holds a whole <tool_call>, the answer holds nothing, and an agent client sees a
@@ -7195,15 +7336,22 @@ class Service:
                     if NONFINITE in str(e) and n > 0:
                         # an answer already under way: it ends here (what was sent stands), and the engine has
                         # dropped the conversation's state, so the next turn reads it from token 0
-                        finish = "length"
-                        print(f"[saguaro] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
-                              "there", flush=True)
+                        finish = "error"                  # (#827: not "length" - the raise says an error ended it,
+                        #                                  and the finally's history row and /metrics follow this)
+                        print(f"[saguaro] the engine's numbers went non-finite after {n} tokens ({e}): the answer was "
+                              "cut there (not the token limit)", flush=True)
                         yield from flush()
                         if held:
                             was = parser.state
                             for ev in with_lp(parser.feed(held), was):
                                 yield "event", ev
                             held = ""
+
+                        was = parser.state
+                        for ev in with_lp(parser.release(), was):   # (what was written stands: Inkling's note too)
+                            yield "event", ev
+                        raise EngineFault(f"the engine's numbers went non-finite after {n} tokens ({e}); the answer "
+                                          "was cut there (not the token limit)") from e
                     else:
                         finish = "error"
                         print(f"[saguaro] the engine reported an error: {e}", flush=True)
@@ -8250,6 +8398,10 @@ def make_handler(svc: Service):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
                     self._mapi_chat(path.rsplit("/", 1)[1], req)
+            except RecursionError:                 # (R7: deeply nested JSON, as in do_POST; this path also runs
+                if self.answer_started:            #  under do_DELETE, outside that handler's try)
+                    raise
+                self._json(400, {"error": "the request body is nested too deeply to read"})
             except ValueError as e:
                 if self.answer_started:
                     raise
@@ -8950,11 +9102,19 @@ def make_handler(svc: Service):
                     # (task f1) the Monitor's H/N/L control: this conversation's own queue priority override,
                     #  keyed by the id its Conversations row shows.  API key like every POST here (the check at
                     #  the door); a level that is not one of the three: the same 400 a request's "priority"
-                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404
+                    #  gets; an id the Monitor does not show (never seen, or gone from the cache): 404.
+                    #  (R7) the key's 1.2.5 "max_priority" caps this control as it caps a request's own level:
+                    #  the row's level beats body, header and default alike, so a capped key must not be able
+                    #  to lift a row above its ceiling here either: the asked level is held to the ceiling,
+                    #  as check_request holds a request's own level (a bad level still reads its 400 first)
                     cid = path[len("/api/conversations/"):-len("/priority")]
                     try:
                         req = json.loads(self._body() or b"{}")
-                        out = svc.set_conv_priority(cid, req.get("priority") if isinstance(req, dict) else None)
+                        want = req.get("priority") if isinstance(req, dict) else None
+                        cap = (self._auth_key or {}).get("max_priority")
+                        if want is not None and cap is not None:
+                            want = PRIORITY_NAMES[min(priority_level(want), cap)]
+                        out = svc.set_conv_priority(cid, want)
                     except (TypeError, ValueError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -9080,6 +9240,11 @@ def make_handler(svc: Service):
                     self._json(404, {"error": {"message": "not found"}})
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
+            except RecursionError:
+                # (R7: a body - or a tool-call argument string - nested past Python's recursion depth makes
+                #  json.loads raise this: a 400 like any other malformed body, not a traceback in the log
+                #  and a connection dropped without an answer)
+                self._fail(400, "invalid_request_error", "the request body is nested too deeply to read")
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
@@ -9687,7 +9852,9 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
     svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # (poll 0.05, not the 0.5 default: shutdown() waits out the loop's sleep - every test class that starts a
+    #  server per test paid a fixed 0.5 s in tearDown for it, and the loading page's hand-over waits on it too)
+    threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
 
@@ -10084,9 +10251,14 @@ def make_loading_handler(state: LoadState):
             if self._static(path):
                 return
             if path == "/health":
-                if state.status == "failed":
-                    state.failed_seen.set()      # (the supervisor has now heard it from us: main() may end)
-                self._json(503, state.health())
+                body = state.health()
+                self._json(503, body)
+                if body.get("status") == "failed":
+                    # (the supervisor has now heard it from us: main() may end) - after the answer left, never
+                    # before: this Event wakes the wait that ends the process under a supervisor, and the ending
+                    # tore the very answer that had just told the supervisor (a poll cut mid-write saw nothing and
+                    # every one after it a closed port).  The failed page answers until it ends.
+                    state.failed_seen.set()
                 return
             if state.switching and path in ("/v1/models", "/models"):
                 # (P125m: a switch keeps the model listing answering: the model asked for, status "loading")
@@ -10148,7 +10320,7 @@ def serve_loading(state: LoadState, host="127.0.0.1", port=8095, allow=()) -> Th
     networks answered (parse_allow) - set before the first connection, kept when the real service takes over."""
     httpd = Server((host, port), make_loading_handler(state))
     httpd.allow = list(allow)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
 
@@ -10389,6 +10561,14 @@ def stop_signals(stop: threading.Event) -> None:
             pass
 
 
+def _fileno(f) -> int | None:
+    """A stream's descriptor, or None (an in-memory stream, a closed one)."""
+    try:
+        return f.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     """--parent-pipe: stdin is a pipe from the program that started the server (saguaro.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
@@ -10414,8 +10594,17 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     def eof():
         try:
             if not (os.name == "nt" and stdin is None and closed_polling()):
-                while src.read(1 << 12):
-                    pass
+                fd = _fileno(src) if os.name != "nt" else None
+                if fd is not None:
+                    # POSIX: the descriptor itself, not the buffered stdin - a thread blocked in the buffer's read()
+                    # holds its lock, and a server that ends while saguaro.py still runs (a SIGTERM to the server itself)
+                    # could not close stdin at its exit: "Fatal Python error: _enter_buffered_busy", an abort (rc 250
+                    # through saguaro.py) instead of 0.  os.read holds no lock of Python's.
+                    while os.read(fd, 1 << 12):
+                        pass
+                else:
+                    while src.read(1 << 12):
+                        pass
         except (OSError, ValueError, AttributeError):
             pass
         stop("the program that started it ended")
@@ -11192,6 +11381,7 @@ def main() -> int:
     svc.engine_kind = "qfn" if kind == "batch" else (maya_quants.family_of(cfg) if cfg else "mock")
     svc.model_label = cfg.get("label") or (maya_quants.config_label(cfg)   # (configs of every release: their installer record)
                                           if (cfg.get("installer") or {}).get("written") else None)   # (else the id)
+    svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     svc.model_name_pretty, svc.model_quant = maya_quants.display_names(cfg) if cfg else (None, None)
     # (/health and /metrics name the model in two parts: the page never splits the id to guess the quant)
     if a.config:

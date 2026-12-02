@@ -153,6 +153,13 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   `HY4_KV_VRAM_ELASTIC=0` pin / allocate the whole context as before (and the plan then charges the whole context
   too). The rows, the pools, the kernels and the answers are the same either way. On a context of several hundred
   K, `--kv-spill` is the RAM's ceiling: the newest rows in RAM, the rest on the drive.
+- **The cache's room lent to the experts (`HY4_KV_GROW=1`: on; off by default, one GPU):** where the latent cache
+  stays in VRAM (no KV streaming, no tensor parallel), its room past the conversation - and 16,384 positions more -
+  takes the layer's most routed experts of the CPU lane between answers (`HY4_HOT`'s scores); a window that would
+  write a row inside the lent room gives those slots back first (the slot tables only, no copies), so the cache holds
+  every position as before. The experts in VRAM change between answers only, as with `HY4_HOT`, so one answer runs on
+  one placement - but an expert that moves between the VRAM and the CPU lane changes the answers' last bits, so
+  answers can differ from the same requests with the switch off.
 - **Elastic K/V on AMD (G12).** Both halves work on HIP too. The host rows: a driver that *refuses the promise*
   (`CanUseHostPointerForRegisteredMem`, which every ROCm so far does) still gets the arena when a probe proves a
   registered page keeps its host address - the same gate GLM's cache has since P125w, and the line
@@ -163,7 +170,18 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   management - the rows and pools stay one whole-context allocation, the plan charges the context (so the experts
   do move with the ceiling there), and the engine says which of the two it is exactly once at the load:
   `NOTE elastic KV rows off: this ROCm has no hipMemCreate / hipMemMap - ...` or
-  `NOTE elastic KV rows off: HIP0: no virtual memory management - ...`.
+  `NOTE elastic KV rows off: HIP0: no virtual memory management - ...`. **G15:** the 12-01 sweep's RX 9070 XT
+  refused a grow under 1 MiB ("cannot back 0 MiB more of layer 0's cache at position 6144") - the card reports a
+  4 KiB minimum granularity and RDNA 4's driver wants the 2 MiB steps every proven AMD user asks in (QFN's chunks,
+  ik2's units), so a grow's allocations now round to 2 MiB at least (a whole number of the reported minimum) and a
+  refused grow quotes the driver's answer and the card's free memory instead of guessing "the VRAM is full".
+  **G16:** the 12-02 re-check passed 6144 and refused layer 0 at position 8191 - the second grow's
+  `hipMemSetAccess` answered invalid argument for a range starting mid-reservation, flush against the first
+  allocation, where the card had accepted every grant that starts at the reservation's own base (and QFN proves
+  one grant may cover several whole allocations on this driver) - so a grow now grants access to the whole
+  backed prefix from the base and keeps the allocation handle until the grant accepted; a driver that wants the
+  old grow-span form is retried with it and remembered. On by default on AMD again since 1.2.6 (RX 9070 XT: an 8K
+  and a 40K prompt read with no refused grow); `HY4_KV_VRAM_ELASTIC=0` pins the rows whole at the load.
 - **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
   the members' wire in 16 bits, and past 65536 pools it does not fit): the same picks and the same answers, a
   little more work per prompt chunk.

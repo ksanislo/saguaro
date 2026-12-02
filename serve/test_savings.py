@@ -4,7 +4,10 @@ price) - against the mock engine, no GPU.  And the prices themselves: the shippe
 OpenRouter list fetched once a day on a background thread when the user turns live_prices on (off by default: a
 default install dials nothing, ever), and the precedence the page's own prices > OpenRouter > shipped > built-ins.
 urllib is mocked throughout: nothing here touches the network; the OpenRouter answer is
-serve/testdata/openrouter-models-sample.json, a real response cut to our models.
+serve/testdata/openrouter-models-sample.json, a real response cut to our models.  And P1: a release refresh of
+data/api-prices.json (tools/refresh_prices.py) changes no test here - the shipped table is read as a table (which
+families, which ids, which regexes), its figures are only ever looked up from the one source or counted from the
+fixed figures of serve/testdata/api-prices-fixture.json.
 
     python -m unittest serve.test_savings -v
 """
@@ -32,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UTC = lambda *a: calendar.timegm((*a, 0, 0, 0))   # noqa: E731  (year, month, day, hour, minute, second)
 TUE_OFF, TUE_PEAK, SAT = UTC(2026, 10, 27, 12, 0, 0), UTC(2026, 10, 27, 2, 30, 0), UTC(2026, 10, 31, 2, 30, 0)
 SAMPLE_TEXT = (ROOT / "serve" / "testdata" / "openrouter-models-sample.json").read_text(encoding="utf-8")   # a real OpenRouter answer
+FIXTURE = ROOT / "serve" / "testdata" / "api-prices-fixture.json"    # (fixed figures: refresh never touches this file)
 REAL_OPEN = urllib.request.urlopen    # (the test's own client, kept out of the way of tests that patch urlopen)
 
 
@@ -43,38 +47,33 @@ def answered(text=None):
 
 class Prices(unittest.TestCase):
     def test_references(self):
-        self.assertEqual(SV.reference("deepseek-v4.1-flash")["api"], "DeepSeek")
-        self.assertEqual(SV.reference("glm-5.3-flash")["output"], 0.50)
-        mm = SV.reference("minimax-m3.1-flash")                       # (MiniMax's: flat, no peak hours)
-        self.assertEqual((mm["api"], mm["input"], mm["cached"], mm["output"], mm.get("peak")),
-                         ("MiniMax", 0.075, 0.0075, 0.30, None))
-        self.assertEqual(SV.reference("MiniMax-M3.1-Flash")["api"], "MiniMax")
-        hy = SV.reference("hy4-flash")                                # (Tencent's: flat, no peak hours)
-        self.assertEqual((hy["api"], hy["input"], hy["cached"], hy["output"], hy.get("peak")),
-                         ("Tencent", 0.035, 0.0015, 0.1405, None))
-        for name in ("Hy4-Flash", "tencent/Hy4-flash", "hy4_flash", "Hy4-Flash-Maya-GGUF"):
-            self.assertEqual((SV.reference(name) or {}).get("api"), "Tencent", name)
-        for name in ("why4-flash", "hy4", "hy4-pro"):
-            self.assertIsNone(SV.reference(name), name)
-        q = SV.reference("Qwen3.8-Flash-Next-UD-Q4_K_XL")             # (every quant of the family has the same API)
-        self.assertEqual((q["api"], q["input"], q["cached"], q["output"]), ("Qwen", 0.15, 0.016, 0.47))
-        ik = SV.reference("Inkling-2-Mini-UD-Q4_K_XL")
-        self.assertEqual((ik["api"], ik["input"], ik["cached"], ik["output"]), ("Thinking Machines", 0.075, 0.015, 0.30))
-        for name in ("qwen3.9-flash", "inkling-3-mini"):
+        """What no refresh of the shipped figures may change (P1: the figures are looked up from the one source,
+        never re-told here): which family a model name resolves to - every quant of it - and the regexes' play
+        around the family set, plus the shape of it: the two flat APIs carry no peak factor, DeepSeek's carries one."""
+        for name, api in (("deepseek-v4.1-flash", "DeepSeek"), ("glm-5.3-flash", "Z.ai"),
+                          ("minimax-m3.1-flash", "MiniMax"), ("MiniMax-M3.1-Flash", "MiniMax"),
+                          ("hy4-flash", "Tencent"), ("Hy4-Flash", "Tencent"), ("tencent/Hy4-flash", "Tencent"),
+                          ("hy4_flash", "Tencent"), ("Hy4-Flash-Maya-GGUF", "Tencent"),
+                          ("Qwen3.8-Flash-Next-UD-Q4_K_XL", "Qwen"),          # (every quant: the family's API)
+                          ("Inkling-2-Mini-UD-Q4_K_XL", "Thinking Machines")):
+            self.assertEqual((SV.reference(name) or {}).get("api"), api, name)
+        for flat in ("minimax-m3.1-flash", "hy4-flash"):              # (MiniMax's and Tencent's: flat, no peak hours)
+            self.assertIsNone(SV.reference(flat).get("peak"), flat)
+        self.assertEqual(SV.reference("deepseek-v4.1-flash").get("peak"), 2.0)   # (the one API with peak hours)
+        for name in ("why4-flash", "hy4", "hy4-pro", "qwen3.9-flash", "inkling-3-mini"):
             self.assertIsNone(SV.reference(name), name)
 
     def test_openrouter_ids(self):
-        """"openrouter" per family: the built-ins and data/api-prices.json name the same ids, and the built-ins
-        carry every price the shipped file does (tools/refresh_prices.py and the live fetch map by these)."""
+        """One source (P1): the built-ins ARE data/api-prices.json (serve/savings.py reads it at import), so there is
+        no second copy to keep in step; what a refresh must not change is the family set.  The shipped file checks
+        out, no family is listed twice, and ids stay as written (the live fetch and tools/refresh_prices.py map
+        by these)."""
         doc = SV.load_price_file(SV.ROOT / "data" / SV.PRICE_FILE)
         self.assertIsNotNone(doc)
         by_id = {p["openrouter"]: (name, p) for name, p in doc["prices"].items()}
-        self.assertEqual(len(by_id), len(doc["prices"]))               # (no family listed twice)
-        for ref in SV.REFERENCES:
-            name, p = by_id[ref["openrouter"]]
-            for k in ("input", "cached", "output", "peak", "api"):
-                self.assertEqual(p.get(k), ref.get(k), f"{name}.{k}")  # (the fallback and the file agree)
-        self.assertEqual(set(p["openrouter"] for p in SV.REFERENCES),
+        self.assertEqual(len(by_id), len(doc["prices"]))                # (no family listed twice)
+        self.assertEqual(SV.REFERENCES, list(doc["prices"].values()))   # (the built-ins: that file, read at import)
+        self.assertEqual({p["openrouter"] for p in SV.REFERENCES},
                          {"deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "minimax/minimax-m3.1-flash",
                           "tencent/hy4-flash", "qwen/qwen3.8-flash", "thinkingmachines/inkling-2-mini"})
 
@@ -87,13 +86,15 @@ class Prices(unittest.TestCase):
 
     def test_cost(self):
         # FreeToken's "This launch": 2.8M in + 118K out at V4 Flash's $0.14 / $0.28 = $0.43; here the cached part is
-        # priced as an API bills it, and DeepSeek's peak hours at twice
+        # priced as an API bills it, and DeepSeek's peak hours at its entry's factor.  The expectation is the entry's
+        # own figures (the one source, P1): the arithmetic is what is tested, not the November 2026 numbers.
         b = SV.zero()
         b["base"].update(input=1_000_000, cached=10_000_000, output=1_000_000)
         ds = SV.reference("deepseek-v4.1-flash")
-        self.assertAlmostEqual(SV.cost(b, ds), 0.15 + 0.03 + 0.60)
+        want = ds["input"] + 10 * ds["cached"] + ds["output"]
+        self.assertAlmostEqual(SV.cost(b, ds), want)
         b["peak"].update(input=1_000_000)
-        self.assertAlmostEqual(SV.cost(b, ds), 0.15 + 0.03 + 0.60 + 0.30)
+        self.assertAlmostEqual(SV.cost(b, ds), want + ds["peak"] * ds["input"])
         self.assertIsNone(SV.cost(b, None))
 
 
@@ -101,16 +102,19 @@ class Counting(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / SV.FILE
+        # (P1: these ledgers price with the fixed fixture, not the file a release refreshes - the arithmetic below
+        # stays true whichever figures data/api-prices.json carries on the day the release cuts)
+        self.book = SV.PriceBook(self.path.parent, FIXTURE)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_kept_across_starts_and_per_model(self):
-        a = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash", "UD-Q8_K_XL")
+        a = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash", "UD-Q8_K_XL", prices=self.book)
         a.add(1_000_000, 900_000, 500_000, now=TUE_OFF)
         a.add(1_000_000, 0, 0, now=TUE_PEAK)
         self.assertAlmostEqual(a.summary()["usd"], 0.1 * 0.15 + 0.9 * 0.003 + 0.5 * 0.60 + 0.30, places=6)
-        b = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash", "Maya-M")     # (another model starts)
+        b = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash", "Maya-M", prices=self.book)  # (another starts)
         self.assertEqual(b.summary()["start_usd"], 0.0)
         b.add(2_000_000, 1_000_000, 100_000, now=TUE_PEAK)                         # (no peak price for GLM)
         glm = 0.15 + 0.03 + 0.05
@@ -123,7 +127,7 @@ class Counting(unittest.TestCase):
 
     def test_hy4_flash_is_priced(self):
         # (the sidebar shows Saved only for a priced model: Hy4-flash had none, so its line never showed)
-        h = SV.Ledger(self.path, "maya-hy4.json", "hy4-flash", "hy4")
+        h = SV.Ledger(self.path, "maya-hy4.json", "hy4-flash", "hy4", prices=self.book)
         h.add(1_000_000, 400_000, 100_000, now=TUE_PEAK)              # (Tencent has no peak hours: the base price)
         s = h.summary()
         self.assertTrue(s["priced"])
@@ -131,32 +135,32 @@ class Counting(unittest.TestCase):
         self.assertEqual(h.report()["prices"][0]["api"], "Tencent")
 
     def test_reused_never_above_the_prompt_and_unknown_models(self):
-        q = SV.Ledger(self.path, "x.json", "no-such-model-9000")
+        q = SV.Ledger(self.path, "x.json", "no-such-model-9000", prices=self.book)
         q.add(100, 500, 10)
         self.assertEqual(q.report()["models"][0]["tokens"]["cached"], 100)
         self.assertEqual(q.summary(), {"usd": 0.0, "start_usd": 0.0, "priced": False})
 
     def test_reset(self):
-        a = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash")
+        a = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash", prices=self.book)
         a.add(1_000_000, 0, 0)
         a.set_price("glm-5.3-flash", {"input": 1, "cached": 0.1, "output": 2})
         a.reset()
-        b = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash")
+        b = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash", prices=self.book)
         self.assertEqual(b.summary()["usd"], 0.0)
         self.assertEqual(b.ref["input"], 1.0)                          # (the page's prices stay)
 
     def test_own_prices_count_every_total_again(self):
-        a = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash")
+        a = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash", prices=self.book)
         a.add(1_000_000, 0, 1_000_000, now=TUE_OFF)
         self.assertAlmostEqual(a.summary()["usd"], 0.75, places=6)
         a.set_price("deepseek-v4.1-flash", {"input": 0.30, "cached": 0.006, "output": 1.20})
         self.assertAlmostEqual(a.summary()["usd"], 1.50, places=6)
-        p = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash").price_list()[0]   # (kept in the file)
+        p = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash", prices=self.book).price_list()[0]  # (file)
         self.assertEqual((p["custom"], p["input"], p["peak"], p["default"]["input"]), (True, 0.30, 2.0, 0.15))
         a.set_price("deepseek-v4.1-flash", None)                        # (back to the built-in ones)
         self.assertAlmostEqual(a.summary()["usd"], 0.75, places=6)
         # a model without a built-in price can get one; nonsense is refused with nothing changed
-        q = SV.Ledger(self.path, "maya-q.json", "no-such-model-9000")
+        q = SV.Ledger(self.path, "maya-q.json", "no-such-model-9000", prices=self.book)
         q.add(2_000_000, 0, 0)
         self.assertIsNone(q.price("no-such-model-9000"))               # (unpriced until the page gives it one)
         q.set_price("no-such-model-9000", {"input": 0.5, "cached": 0.05, "output": 1})
@@ -197,7 +201,8 @@ class Page(unittest.TestCase):
         self.svc = Service(MockEngine(tok, "</think>\n\nhello", max_context=32768), tok,
                            ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="glm-5.3-flash")
         self.tmp = tempfile.TemporaryDirectory()
-        self.svc.savings = SV.Ledger(Path(self.tmp.name) / SV.FILE, "maya-maya-m.json", "glm-5.3-flash", "Maya-M")
+        self.svc.savings = SV.Ledger(Path(self.tmp.name) / SV.FILE, "maya-maya-m.json", "glm-5.3-flash", "Maya-M",
+                                     prices=SV.PriceBook(Path(self.tmp.name), FIXTURE))   # (fixed figures: P1)
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -301,7 +306,8 @@ class PriceFiles(unittest.TestCase):
 
     def test_precedence_page_file_builtins(self):
         led = self.ledger()
-        self.assertEqual(led.price("glm-5.3-flash")["input"], 0.15)             # (no file yet: the built-ins count)
+        built_in = SV.reference("glm-5.3-flash")["input"]                       # (the one source's figure: P1)
+        self.assertEqual(led.price("glm-5.3-flash")["input"], built_in)         # (no file yet: the built-ins count)
         self.repo_file.write_text(self.text())
         led = self.ledger()
         self.assertEqual(led.price("glm-5.3-flash")["input"], 0.99)             # (the file on disk beats the built-ins)
@@ -324,7 +330,8 @@ class PriceFiles(unittest.TestCase):
             self.repo_file.write_text(text)
             with redirect_stdout(out):
                 led = self.ledger()
-            self.assertEqual(led.price("glm-5.3-flash")["input"], 0.15, text)   # (the built-ins count)
+            self.assertEqual(led.price("glm-5.3-flash")["input"],
+                             SV.reference("glm-5.3-flash")["input"], text)      # (the built-ins count: the one source)
         self.assertEqual(out.getvalue().count("ignored"), len(bad))
 
 

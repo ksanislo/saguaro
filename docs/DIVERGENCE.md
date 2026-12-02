@@ -302,6 +302,11 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584` (`Model::state_ok` in `mm3_model.hpp`).
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
    `_MIN` / `_DAYS`; off when unset, and ignored without KV streaming or with several conversations.
+   Since S7 the set-aside runs off the serve thread (parity item 11): the state is copied into a block of a pool
+   sized once and its `.bin` / `.meta` written behind, while the loop keeps decoding - `SAGUARO_MM3_PARK_MB` sizes
+   that pool (a quarter of the pinned host K/V by default, clamped to [512 MiB, 4 GiB]; `0`: the inline write, and
+   a conversation bigger than the free pool is written inline too). The same files, the same bytes, the same
+   answers after a restore.
    Gain: 9.8K tokens saved 0.5 s, read back 0.3 s (vs ~60 s of reading); 25.7K saved 1.2 s / 2.0 GB
    (ref/PERF-LEDGER.md:123-128). Greedy answer after a restore identical to the cold read.
 7. **The learned expert profile (this box's routing).** Where: `--expert-profile <file>`, written after each request,
@@ -755,8 +760,11 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   see the item above); the Strata pack format
   (`src/strata_fmt`), `tools/strata/` and the Python module names; the quant names; the browser's `maya.*` keys; and
   `tools/maya_bench.py`, whose filename is kept to ease merges. ref/reports/REPORT-upstream-v1.1.75.md:50-57, 86.
-- **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5),
-  `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` / `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
+- **Names that arrived bare upstream and were renamed here**: #1154's `IK2_*` -> `SAGUARO_IK2_*` (d700057c5), and
+  the same for what v1.1.85/v1.1.86 brought into `docs/INKLING2.md` - its multi-card, PFX, split-fetch, pin-piece
+  and Turing paragraphs arrived with the bare `IK2_*` names (the rename tool only rewrites `MAYA_`/`STRATA_`, so it
+  could not catch them; `saguaro-ik2` reads `SAGUARO_IK2_*` only), `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` /
+  `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
   hot-flag variables -> `SAGUARO_*` (`tools/maya_bench.py:34`), and the `MAYA_*` names the rename left behind in
   comments (e58d740a3). ref/reports/REPORT-upstream-v1.1.75.md:111-118.
 - **Bare per-engine families stay bare, with the prefix accepted**: the DS4 engine reads each switch as `SAGUARO_DS4_*`

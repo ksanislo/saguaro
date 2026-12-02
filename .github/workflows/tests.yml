@@ -13,16 +13,19 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks
+      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks;
+      # its tools/mtmd for the picture reader's patch tests (tools/test_inkling2v_patch.py)
       - uses: actions/checkout@v4
         with:
           repository: ggml-org/llama.cpp
           ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
           path: third_party/llama.cpp
-          sparse-checkout: gguf-py
+          sparse-checkout: |
+            gguf-py
+            tools/mtmd
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -33,9 +36,22 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
       - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      # (the Pascal tier's other half of the same reading: no runner can build CUDA for sm_61, so 1.2.5's unguarded
+      #  __nanosleep in saguaro-ik2 reaches a release - tools/check_pre75.py reads the sources instead)
+      - name: The Pascal-tier engines guard every sm_70+ device intrinsic (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_pre75.py'
+      # (the tools discover below picks this up too; the own step so a docs gap names itself in the run log)
+      - name: Every setting serve/ and saguaro.py reads is on docs/SETTINGS.md (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_settings_doc.py'
+      # (the tools discover below picks this up too; the own step so a models-doc gap names itself in the run log)
+      - name: Every model and quant the setup offers is on docs/MODELS.md, with its context menu (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_models_doc.py'
+      # (same idea one level up: docs/USING.md's API list vs the routes serve/server.py really registers)
+      - name: Every route serve/server.py answers is on docs/USING.md (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_api_doc.py'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
-          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
           "$RUNNER_TEMP/glm_memory_test"
       # (the upstream MAYA_GLM_NO_REUSE and multi-NUMA diagnostics steps (tests/glm_dsa/*) are not taken:
       #  Saguaro dropped the glm-dsa tree in M1 and its tests came in with it)
@@ -55,8 +71,8 @@ jobs:
           "$RUNNER_TEMP/hy4_tp_summer_test"
       - name: Server tests
         # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
-        # step at 14 minutes instead of the job's 20 with nothing to read
-        timeout-minutes: 14
+        # step at 25 minutes instead of the job's 40 with nothing to read (1360 tests took ~14 min on 11-30)
+        timeout-minutes: 25
         run: |
           cat > "$RUNNER_TEMP/run_server_tests.py" <<'PYEOF'
           import faulthandler, sys, unittest

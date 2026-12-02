@@ -31,6 +31,7 @@
 #include "hy4_elastic.hpp"               // (G3: the elastic K/V's byte spans and backing regions)
 
 #include <atomic>
+#include <limits>
 #include <cublas_v2.h>
 #if defined(__linux__)
 #include <unistd.h>
@@ -403,9 +404,11 @@ size_t vmm_granule(int dev) {
 // check saguaro-ik2's growing K / V asks - CMakeLists.txt's HIP branch and src/ik2/ik2_vmm.hpp).  0: this GPU cannot
 // do it (the driver refuses the attribute or the granule), so the rows stay one whole-context allocation; else the
 // granule the reservation and each grow's bytes round to - ik2's granule_rounding (src/ik2/ik2_vmm.hpp:358-380):
-// the MINIMUM is the support test and the fallback, the RECOMMENDED one joins only when it is a power of two and
-// not below the minimum, since a recommended under the minimum would pass here and then refuse every grow's
-// hipMemCreate / hipMemMap instead of starting eager.
+// the MINIMUM is the support test, the RECOMMENDED one joins only when it is a power of two and not below the
+// minimum, since a recommended under the minimum would pass here and then refuse every grow's hipMemCreate /
+// hipMemMap instead of starting eager.  Since G15 every answer is floored at el::hip_alloc_step (2 MiB at least,
+// a whole number of the minimum): QFN's proven AMD chunk - the card that reported a 4 KiB minimum refused the
+// sub-megabyte grows that minimum produced.
 size_t vmm_granule(int dev) {
     int vm = 0;
     if (hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || vm == 0) {
@@ -421,12 +424,18 @@ size_t vmm_granule(int dev) {
         hipGetLastError();
         return 0;
     }
+    // (G15) the step is floored at QFN's proven 2 MiB AMD chunk (el::hip_alloc_step): gfx1201 reports a 4 KiB
+    // minimum and no recommended this guard can take, and grows rounded to that minimum - tens of KiB for the
+    // indexer's pooled keys at a position line - are what the 12-01 sweep's card refused at position 6144
+    // ("cannot back 0 MiB more of layer 0's cache"; the same run's MiB-scale rows grew at position 4096).
+    // A usable RECOMMENDED above the floor still wins, as the sibling engines' rounding rule keeps it.
+    const size_t step = el::hip_alloc_step(min);
     size_t rec = 0;
     if (hipMemGetAllocationGranularity(&rec, &p, hipMemAllocationGranularityRecommended) == hipSuccess && rec >= min &&
         (rec & (rec - 1)) == 0)
-        return rec;
+        return rec > step ? rec : step;
     hipGetLastError();
-    return min;
+    return step;
 }
 #endif  // MAYA_USE_HIP && SAGUARO_HY4_HIP_VMM
 
@@ -540,6 +549,11 @@ struct Layer {
     float* pooled = nullptr;     // the indexer's pooled keys [max_ctx / kpool][ix_dim]
     float* ivg = nullptr;        // ... and each position's value | gate [ring][2 ix_dim]
     size_t bytes = 0;            // (the plan: its VRAM)
+    // HY4_KV_GROW (Impl::grow_set): the latent cache and the VRAM experts in one allocation, the cache first - its
+    // rows past the positions in use lend the room of grow_k more expert slots, just below `experts` (slots 0 ..
+    // grow_k - 1 of the layer's, the others numbered after them)
+    uint8_t* grow_buf = nullptr;
+    int grow_k = 0;
 };
 
 struct Gpu {
@@ -2054,13 +2068,18 @@ struct Model::Impl {
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
         return (double) nix * (double) o.max_ctx * (double) kv_rb();
     }
+    // HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load).  AMD was off for 1.2.5; g15/g16's
+    // card check on the RX 9070 XT (12-01: 8K and 40K prompts read, no refused grow) put it back on
+    static bool kv_elastic_wanted() {
+        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+        return !(e && *e && std::atoi(e) == 0);
+    }
     // (G4) whether the whole-context VRAM rows live as an elastic reservation this build and run: the plan then
     // charges one step of rows, not the context (el::charged_rows).  Where the rows really are one whole-context
     // allocation - HY4_KV_VRAM_ELASTIC=0, or a HIP build whose ROCm or GPU has no virtual memory API - the plan
     // charges the whole thing, as that allocation really costs.
     bool vram_lazy() const {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (e && *e && std::atoi(e) == 0) return false;
+        if (!kv_elastic_wanted()) return false;
 #if defined(MAYA_USE_HIP)
         return hip_vmm_here();   // (G12: ROCm's own VMM, where this build and these GPUs have it)
 #else
@@ -2437,7 +2456,15 @@ struct Model::Impl {
     bool mtp_room = false;
     bool mtp_counted() const { return mtp_room && g.n_mtp > 0; }
     double mtp_plan_bytes() const {
-        return mtp_counted() ? (double) layer_bytes(g.n_layer) * 0.56 + mtp_rows_bytes(Tc, g.n_embd) : 0;
+        if (!mtp_counted()) return 0;
+        // (its tensors already quantized in the file load as they are - mat() rounds BF16 ones only: their whole size,
+        //  hy4_plan.hpp's mtp_block_bytes, #1295)
+        double kept = 0;
+        const std::string pre = "blk." + std::to_string(g.n_layer) + ".";
+        for (const auto& [n, t] : pk.t)
+            if (n.compare(0, pre.size(), pre) == 0 && t.type != "BF16" && t.type != "F32" && t.type != "F16")
+                kept += (double) t.bytes + 256;
+        return mtp_block_bytes((double) layer_bytes(g.n_layer), kept) + mtp_rows_bytes(Tc, g.n_embd);
     }
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
@@ -4089,9 +4116,17 @@ struct Model::Impl {
             std::sort(res.begin(), res.end());
             for (int s2 = 0; s2 < l.n_res; ++s2) l.slot_of[(size_t) res[(size_t) s2]] = s2;
             VPart vpool(l.mtp ? kVDrafter : kVPool);
-            if (!gp.alloc(l.experts, l.blob * (size_t) std::max(1, l.n_res), err) ||
-                !gp.alloc(l.slot_d, (size_t) g.n_expert, err))
+            if (grow_wanted() && N == 1 && !l.mtp && l.ix && !l.dense && l.n_res < g.n_expert) {
+                // (HY4_KV_GROW: the cache's rows and the experts in one allocation - caches() takes its first part)
+                const size_t kvb = (size_t) o.max_ctx * kv_rb();
+                if (!gp.alloc(l.grow_buf, kvb + l.blob * (size_t) std::max(1, l.n_res), err) ||
+                    !gp.alloc(l.slot_d, (size_t) g.n_expert, err))
+                    return false;
+                l.experts = l.grow_buf + kvb;
+            } else if (!gp.alloc(l.experts, l.blob * (size_t) std::max(1, l.n_res), err) ||
+                       !gp.alloc(l.slot_d, (size_t) g.n_expert, err)) {
                 return false;
+            }
             CK(cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice));
             const uint8_t *sg = pk.data(*tg), *su = pk.data(*tu), *sd = pk.data(*td);
             if (l.partial()) {   // (the CPU lane reads the others where they lie)
@@ -4320,8 +4355,7 @@ struct Model::Impl {
     // the whole-context rows: reserve instead of cudaMalloc where HY4_KV_VRAM_ELASTIC is on (default) and the GPU
     // manages virtual memory; the reservation or the driver's calls failing keep the plain allocation, as before
     bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t rb = kv_rb(), bytes = (uint64_t) rows * rb;
@@ -4357,8 +4391,7 @@ struct Model::Impl {
     // behind them (kv_grow_pool)
     bool kv_reserve_pool(Layer& l, Gpu& gp, size_t rows, std::string& err) {
         const size_t rb = (size_t) g.ix_dim * pool_b();
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t bytes = (uint64_t) rows * rb;
@@ -4442,10 +4475,11 @@ struct Model::Impl {
     // hipMemSetAccess - in the shape the sibling engines' AMD runs proved (src/ik2/ik2_vmm.hpp's HIP branch over
     // engines/qfn/src/core/vmm.cpp): ONE allocation per grow, mapped whole at its own offset (one mapping IS one
     // allocation on ROCm - a hipMemUnmap across two of them is refused whole, so the give-back unmaps exactly what one
-    // create mapped), the handle released at the map (the mapping holds the memory), one access grant for the freshly
-    // mapped span, and the reservation taken at alignment 0: a recommended-aligned reservation on this ROCm lands its
-    // offset-0 step and nothing past it (ik2_vmm.hpp's card row says so and its own fallback is alignment 0, which QFN
-    // has always asked).  Nothing documents a fresh page as zero, here any more than on CUDA, so a grow zeroes the
+    // create mapped), the handle released once the access grant accepted the mapping (the mapping holds the memory),
+    // one access grant over the whole backed prefix of the reservation (G16 - see kv_vmm_back), and the reservation
+    // taken at alignment 0: a recommended-aligned reservation on this ROCm lands its offset-0 step and nothing past
+    // it (ik2_vmm.hpp's card row says so and its own fallback is alignment 0, which QFN has always asked).  Nothing
+    // documents a fresh page as zero, here any more than on CUDA, so a grow zeroes the
     // span it mapped before anything names it: the pooled keys' whole-context cudaMemset (which `caches()` skips for
     // exactly the elastic path, `l.poolv == nullptr`) becomes a memset of what a conversation reached, and the rows
     // - which the eager path left uninitialized and the tags never name unwritten - read zero rather than the
@@ -4459,32 +4493,101 @@ struct Model::Impl {
         std::mutex mu;
     };
     std::vector<std::unique_ptr<KvVmm>> kv_vmms;
-    // back [off, off + bytes) of the reservation (a whole number of granules) with one new allocation
-    static bool kv_vmm_back(KvVmm& r, uint64_t off, uint64_t bytes) {
+    // (G15) what the driver's last answer was, in its own words - ik2's card-row rule (src/ik2/ik2_vmm.hpp: the
+    // driver codes ride every err): the 12-01 sweep's "cannot back 0 MiB" said nothing a log could name, since
+    // a VMM-API refusal leaves the runtime's last error clean and the grown message was all the engine said.
+    // why names the call, hipGetErrorString names the answer (ik2's err_str does the same cast).
+    static void hip_why(std::string& why, const char* what, int rc, uint64_t bytes, uint64_t off) {
+        char wb[200];
+        std::snprintf(wb, sizeof wb, "%s refused: hip %d (%s), %llu KiB at %llu.%03llu MiB", what, rc,
+                      hipGetErrorString((hipError_t) rc), (unsigned long long) (bytes >> 10),
+                      (unsigned long long) (off >> 20), (unsigned long long) ((off % (1ull << 20)) / 1024));
+        why = wb;
+    }
+    // back [off, off + bytes) of the reservation (a whole number of granules) with one new allocation, and grant
+    // access to the reservation's whole backed prefix [base, off + bytes) with it (G16): the 12-02 card check
+    // refused the grow-span form at the SECOND grow of layer 0's rows - "hipMemSetAccess refused: hip 1 (invalid
+    // argument), 4096 KiB at 4.000 MiB", the create and map of that 4 MiB having passed - a grant range starting
+    // mid-reservation, flush against the reservation's first allocation, on a handle the driver had already seen
+    // released.  The forms this card has never refused: a grant that starts at the reservation's own base (the
+    // first grow of every reservation, every sweep since G12) and - per QFN's gfx1201 runs, whose commit_run
+    // grants one hipMemSetAccess over a run of freshly mapped chunks, one separate allocation each
+    // (engines/qfn/include/strata/core/vmm.hpp:95-118, engines/qfn/src/core/vmm.cpp:397-415) - a range
+    // covering several whole allocations.  The prefix
+    // grant is both: it covers every mapping of the reservation whole, starts at the first mapping's start, and
+    // re-grants the older mappings (documented as allowed on CUDA and HIP).  For the first grow (off 0) it is
+    // the very call G12 shipped.  The span form stays as the retry, so a driver that refused the multi-allocation
+    // range - the other half of the plan's ROCm rule - keeps growing exactly as it did; which form a driver
+    // takes is remembered per process (a grow is O(log) a conversation, and the retry bounds the cost wherever
+    // two AMD cards in one run ever disagree).  The handle is released only after the grant accepted, the way
+    // QFN keeps it and the way hy4's own CUDA branch keeps its handles until the give-back.
+    static bool kv_vmm_back(KvVmm& r, uint64_t off, uint64_t bytes, std::string& why) {
         hipMemAllocationProp p{};
         p.type = hipMemAllocationTypePinned;
         p.location.type = hipMemLocationTypeDevice;
         p.location.id = r.dev;
         hipMemGenericAllocationHandle_t h = 0;
-        if (hipMemCreate(&h, (size_t) bytes, &p, 0) != hipSuccess) {
+        int rc = hipMemCreate(&h, (size_t) bytes, &p, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemCreate", rc, bytes, off);
             hipGetLastError();
             return false;
         }
-        if (hipMemMap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, 0, h, 0) != hipSuccess) {
+        rc = hipMemMap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, 0, h, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemMap", rc, bytes, off);
             hipGetLastError();
             if (hipMemRelease(h) != hipSuccess) hipGetLastError();
             return false;
         }
-        hipMemRelease(h);   // (the mapping holds the memory: the unmap is what gives it back)
         hipMemAccessDesc a{};
         a.location.type = hipMemLocationTypeDevice;
         a.location.id = r.dev;
         a.flags = hipMemAccessFlagsProtReadWrite;
-        if (hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1) != hipSuccess) {
+        // (G16) the grant: prefix-first (form 0) or span-first (form 1, learned where a prefix grant was refused)
+        static std::atomic<int> g_form{0};
+        const uint64_t grant = el::vram_grant_bytes(off, bytes);
+        const bool prefix_first = g_form.load(std::memory_order_relaxed) == 0 || off == 0;
+        int rc1 = hipSuccess, rc2 = hipSuccess;
+        bool tried2 = false;
+        if (prefix_first) {
+            rc1 = hipMemSetAccess((hipDeviceptr_t) r.base, (size_t) grant, &a, 1);
+            if (rc1 != hipSuccess && off != 0) {
+                rc2 = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+                tried2 = true;
+            }
+        } else {
+            rc1 = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+            if (rc1 != hipSuccess) {
+                rc2 = hipMemSetAccess((hipDeviceptr_t) r.base, (size_t) grant, &a, 1);
+                tried2 = true;
+            }
+        }
+        const bool granted = rc1 == hipSuccess || (tried2 && rc2 == hipSuccess);
+        if (granted && rc1 != hipSuccess) {   // (the other form is the one this driver takes: remember, say once)
+            g_form.store(prefix_first ? 1 : 0, std::memory_order_relaxed);
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "saguaro hy4: HIP%d: hipMemSetAccess took the %s grant (the %s one said hip %d); "
+                             "later grows ask it first\n", r.dev, prefix_first ? "grow's span" : "whole backed prefix",
+                             prefix_first ? "whole backed prefix" : "grow's span", rc1);
+        }
+        if (!granted) {
+            hip_why(why, off == 0 ? "hipMemSetAccess" : (prefix_first ? "hipMemSetAccess on the whole backed prefix"
+                                                                       : "hipMemSetAccess on the grow's span"),
+                    rc1, prefix_first ? grant : bytes, prefix_first ? 0 : off);
+            if (tried2) {
+                std::string w2;
+                hip_why(w2, prefix_first ? "and on the grow's span" : "and on the whole backed prefix", rc2,
+                        prefix_first ? bytes : grant, prefix_first ? off : 0);
+                why += ", " + w2;
+            }
             hipGetLastError();
             if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
+            if (hipMemRelease(h) != hipSuccess) hipGetLastError();
             return false;
         }
+        if (hipMemRelease(h) != hipSuccess) hipGetLastError();   // (the mapping holds the memory: unmap gives it back)
         // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel can read it (the grow
         // runs ahead of every launch that names these positions, and nothing in flight can reach VA it never had).
         // The memset is a device call: take the reservation's own GPU, whatever the caller had current.
@@ -4493,7 +4596,9 @@ struct Model::Impl {
         // before them - the wait is what guarantees the span is zero when a kernel first names it, and it costs
         // one wait per grow (O(log) over a conversation).
         if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
-        if (cudaMemset((char*) r.base + off, 0, (size_t) bytes) != cudaSuccess) {
+        const cudaError_t ms = cudaMemset((char*) r.base + off, 0, (size_t) bytes);
+        if (ms != cudaSuccess) {
+            hip_why(why, "cudaMemset after the map", (int) ms, bytes, off);   // (a runtime code: the string still names it)
             cudaGetLastError();
             if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
             return false;
@@ -4504,8 +4609,7 @@ struct Model::Impl {
     // the whole-context rows: reserve instead of hipMalloc where HY4_KV_VRAM_ELASTIC is on (default) and this GPU
     // manages virtual memory; a reservation or a driver call failing keeps the plain allocation, as before
     bool kv_reserve_rows(Layer& l, Gpu& gp, size_t rows, std::string& err) {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t rb = kv_rb(), bytes = (uint64_t) rows * rb;
@@ -4539,8 +4643,7 @@ struct Model::Impl {
     // (G4) the indexer's pooled keys: the same elastic reservation on the group scale
     bool kv_reserve_pool(Layer& l, Gpu& gp, size_t rows, std::string& err) {
         const size_t rb = (size_t) g.ix_dim * pool_b();
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-        if (!(e && *e && std::atoi(e) == 0)) {
+        if (kv_elastic_wanted()) {
             const size_t gran = vmm_granule(gp.dev);
             if (gran != 0) {
                 const uint64_t bytes = (uint64_t) rows * rb;
@@ -4581,12 +4684,23 @@ struct Model::Impl {
         const uint64_t to = el::vram_backed(r.backed.load(), need, r.cap, r.gran);
         const uint64_t off = r.backed.load(), len = el::vram_map_bytes(off, to);
         if (len == 0) return true;
-        if (!kv_vmm_back(r, off, len)) {
-            char eb[256];
-            std::snprintf(eb, sizeof eb, "elastic KV rows: GPU %d cannot back %llu MiB more of layer %d's cache at "
-                          "position %lld (the VRAM is full: HY4_KV_VRAM_ELASTIC=0 pins it whole at the load instead)",
-                          r.dev, (unsigned long long) (len >> 20), l.il, (long long) end_pos);
+        std::string why;
+        if (!kv_vmm_back(r, off, len, why)) {
+            // (G15) the driver's answer and the card's free figure ride the line: "the VRAM is full" was a guess -
+            // the 12-01 sweep's refusal was a grow under 1 MiB (its len >> 20 said 0), and whether the next one is
+            // the driver refusing a shape or the memory really gone is exactly what the code and this reading say
+            size_t fr = 0, tot = 0;
+            if (cudaSetDevice(r.dev) != cudaSuccess) cudaGetLastError();
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); fr = tot = 0; }
+            char eb[512];
+            std::snprintf(eb, sizeof eb, "elastic KV rows: GPU %d cannot back %llu KiB more of layer %d's cache at "
+                          "position %lld (%s; the card has %.2f GB free of %.2f GB - if the driver refused the "
+                          "shape rather than the free memory, HY4_KV_VRAM_ELASTIC=0 pins it whole at the load)",
+                          r.dev, (unsigned long long) (len >> 10), l.il, (long long) end_pos,
+                          why.empty() ? "no driver answer" : why.c_str(), (double) fr / 1e9, (double) tot / 1e9);
             err = eb;
+            std::fprintf(stderr, "saguaro hy4: %s\n", eb);
+            std::fflush(stderr);
             return false;
         }
         r.backed.store(to, std::memory_order_relaxed);
@@ -4684,7 +4798,8 @@ struct Model::Impl {
             }
         } else {
             l.ring = 0;
-            if (!kv_reserve_rows(l, gp, (size_t) o.max_ctx, err) ||   // (G3: reserved here, backed as the conversation writes)
+            if (l.grow_buf != nullptr) l.kv = (uint16_t*) l.grow_buf;   // (HY4_KV_GROW: load_layer's allocation)
+            if ((l.grow_buf == nullptr && !kv_reserve_rows(l, gp, (size_t) o.max_ctx, err)) ||   // (G3: reserved here, backed as the conversation writes)
                 !kv_reserve_pool(l, gp, el::pool_rows(o.max_ctx, g.ix_kpool), err) ||   // (G4: same rule, group scale)
                 !gp.alloc(l.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
                 return false;
@@ -8073,6 +8188,107 @@ struct Model::Impl {
         for (int i = 0; i < T * g.n_used; ++i) ++c[shost().h_ids[i]];
     }
 
+    // HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -, no GPU fetch): an
+    // indexed layer's latent cache is allocated for the whole context (--max-context), but a conversation uses its first
+    // `end` positions.  The rest lends its room to more of the layer's routed experts: the cache and the VRAM experts
+    // are one allocation, the cache first, and grow_k slots just below the experts' own live in the cache's tail - the
+    // experts' base moved down by grow_k blobs, the slots renumbered (the experts already in VRAM keep their bytes and
+    // addresses).  Between answers (idle) the room past end + kGrowRoom positions takes the layer's most routed experts
+    // of the CPU lane (HY4_HOT's scores); a window that would write a row inside the lent room first gives slots back
+    // (their experts to the CPU lane again - no copies, the slot tables only), so the cache holds every position as
+    // before.  The experts in VRAM change between answers only, as HY4_HOT's: an answer runs on one placement.
+    static constexpr int64_t kGrowRoom = 16384, kGrowStep = 8192;
+    int64_t grow_cap = std::numeric_limits<int64_t>::max();   // (positions every growing layer's cache holds: none lent yet)
+    int64_t grow_lent = 0, grow_back = 0, grow_moves = 0;
+    int grow_said = 0;
+    bool grow_wanted() const {
+        const char* e = std::getenv("HY4_KV_GROW");
+        return e && *e && std::atoi(e) != 0 && G.size() == 1 && tp <= 1 && kv_res() == 0 && !o.trial;
+    }
+    bool grow_any() const {
+        for (const Layer& l : L)
+            if (l.grow_buf != nullptr) return true;
+        return false;
+    }
+    // every growing layer's cache to hold `cap` positions at least (and no more than it must: the rest lent) - slots
+    // given back first where the cap rises, the most routed lane experts copied in where it falls
+    bool grow_set(int64_t cap, std::string& err) {
+        cap = std::min<int64_t>(std::max<int64_t>(cap, 0), o.max_ctx);
+        if (fx.mode != 0) return true;   // (the GPU fetch owns the slots)
+        const size_t kvb = (size_t) o.max_ctx * kv_rb();
+        int64_t held = o.max_ctx;
+        for (Layer& l : L) {
+            if (l.grow_buf == nullptr) continue;
+            Gpu& gp = G[(size_t) l.gpu];
+            const int want = cap >= o.max_ctx ? 0 : (int) std::min<size_t>((kvb - (size_t) cap * kv_rb()) / l.blob,
+                                                                          (size_t) (g.n_expert - (l.n_res - l.grow_k)));
+            if (want < l.grow_k) {   // (the lowest slots - the cache's next rows - back to the CPU lane)
+                const int d = l.grow_k - want;
+                for (int e = 0; e < g.n_expert; ++e) {
+                    int& sl = l.slot_of[(size_t) e];
+                    if (sl >= 0) sl = sl < d ? -1 : sl - d;
+                }
+                l.experts += (size_t) d * l.blob;
+                l.n_res -= d;
+                l.grow_k = want;
+                grow_back += d;
+                CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+            } else if (want > l.grow_k && sh[0].h_stage != nullptr) {   // (the lane's most routed ones into new lowest slots)
+                const float* sc = hot.score.size() >= (size_t) (l.il + 1) * g.n_expert
+                                      ? hot.score.data() + (size_t) l.il * g.n_expert : nullptr;
+                std::vector<int> cand;
+                for (int e = 0; e < g.n_expert; ++e)
+                    if (l.slot_of[(size_t) e] < 0) cand.push_back(e);
+                if (sc) std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+                const int a = std::min<int>(want - l.grow_k, (int) cand.size());
+                if (a <= 0) continue;
+                CK(cudaSetDevice(gp.dev));
+                uint8_t* base = l.experts - (size_t) a * l.blob;
+                for (int b0 = 0; b0 < a; b0 += kStage) {   // (the new slots' bytes first; the tables after)
+                    const int nb = std::min<int>(kStage, a - b0);
+                    auto gather = [&](int it) {
+                        const int i = it / 3, role = it % 3;
+                        const size_t e = (size_t) cand[(size_t) (b0 + i)];
+                        uint8_t* dst = sh[0].h_stage + (size_t) i * stage_blob + l.tr[role];
+                        const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
+                        std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
+                    };
+                    if (lane && nb >= 2) lane->parallel_for(nb * 3, gather);
+                    else
+                        for (int it = 0; it < nb * 3; ++it) gather(it);
+                    for (int i = 0; i < nb; ++i)
+                        CK(cudaMemcpyAsync(base + (size_t) (b0 + i) * l.blob, sh[0].h_stage + (size_t) i * stage_blob,
+                                           l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaStreamSynchronize(gp.s));   // (the staging blobs taken before they are reused)
+                }
+                for (int e = 0; e < g.n_expert; ++e) {
+                    int& sl = l.slot_of[(size_t) e];
+                    if (sl >= 0) sl += a;
+                }
+                for (int i = 0; i < a; ++i) l.slot_of[(size_t) cand[(size_t) i]] = i;
+                l.experts = base;
+                l.n_res += a;
+                l.grow_k += a;
+                grow_lent += a;
+                CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+            }
+            held = std::min<int64_t>(held, (int64_t) ((kvb - (size_t) l.grow_k * l.blob) / kv_rb()));
+        }
+        int lent = 0;
+        for (const Layer& l : L) lent += l.grow_k;
+        if (lent != grow_said)
+            std::fprintf(stderr, "saguaro hy4: HY4_KV_GROW: %d more routed experts in VRAM, in the latent cache's room past "
+                         "%lld positions\n", lent, (long long) held);
+        grow_said = lent;
+        grow_cap = held;
+        ++grow_moves;
+        return true;
+    }
+    // a window writes rows p0 .. p1 - 1: the lent room given back first where they reach it
+    bool grow_fit(int64_t p1, std::string& err) {
+        if (p1 <= grow_cap) return true;
+        return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err);
+    }
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
     // as 256 tokens of history, else none.  On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)
     void hot_init() {
@@ -9938,6 +10154,7 @@ struct Model::Impl {
     // (HY4_LOGIT_HASH: every window's logits rows hashed, bit by bit, as they come - printed with the reports at the
     //  end; two builds or settings that print the same hash made the same logits for every row)
     bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
+        if (grow_cap < o.max_ctx && !grow_fit(p0 + T, err)) return false;   // (HY4_KV_GROW: the rows not lent)
         if (!window_run(ids, T, p0, want, logits_out, err)) return false;
         if (logit_hash && want > 0 && logits_out != nullptr) {
             const size_t n = (size_t) want * g.n_vocab;
@@ -12515,6 +12732,9 @@ void Model::idle() {
     std::string err;
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "saguaro hy4: HY4_HOT: %s\n", err.c_str());
+    // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
+    if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
+        std::fprintf(stderr, "saguaro hy4: HY4_KV_GROW: %s\n", err.c_str());
 }
 
 int Model::vocab() const { return m->g.n_vocab; }

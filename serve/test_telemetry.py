@@ -137,7 +137,7 @@ class ReaderProcess(unittest.TestCase):
 
     def test_a_hanging_call_is_left_out(self):
         r = self.keep(reader(hang=["nvmlDeviceGetPowerUsage"]))
-        r.TIMEOUT = 3.0
+        r.TIMEOUT = 1.0
         with quiet():
             g = r.call({"op": "read", "idx": [0]})["gpus"][0]
         self.assertIsNone(g["power"])
@@ -146,8 +146,9 @@ class ReaderProcess(unittest.TestCase):
 
     def test_a_slow_init_and_a_slow_read_are_waited_for(self):
         """Each call has its own time (a slow call is not a hung one), nvmlInit a longer one (many GPUs)."""
-        r = self.keep(reader(slow={"nvmlInit_v2": 3, "nvmlDeviceGetMemoryInfo": 1, "nvmlDeviceGetPowerUsage": 1}))
-        r.TIMEOUT, r.INIT_TIMEOUT = 1.5, 6.0
+        r = self.keep(reader(slow={"nvmlInit_v2": 1.5, "nvmlDeviceGetMemoryInfo": 0.5,
+                                   "nvmlDeviceGetPowerUsage": 0.5}))
+        r.TIMEOUT, r.INIT_TIMEOUT = 0.75, 3.0
         g = r.call({"op": "read", "idx": [0]})["gpus"][0]
         self.assertEqual((g["util"], g["mem_used"], g["power"]), (42, 8 << 30, 150.0))
         self.assertEqual((r.crashes, r.skip), (0, set()))

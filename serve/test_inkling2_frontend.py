@@ -12,8 +12,10 @@ marks as single tokens, the engine a scripted one.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -185,10 +187,97 @@ class Parser(unittest.TestCase):
                     with self.subTest(name=name, thinking=thinking, step=step):
                         self.assertEqual(self.feed(text, thinking, step), (reasoning, content, calls))
 
-    def test_unfinished_call_is_text(self):
+    # A call streams once its name and the opening of "args" are there (see InklingRewriter), so a call that breaks after
+    # that point can no longer become text: what a client has been sent stays a call, ended where the model's JSON stops
+    # - the way OutputParser ends a streamed call of any model.  Before streaming these were text.
+    def test_streamed_call_ends_where_its_json_stops(self):
+        for body, args in (('{"name":"get_weather","args":{"city":"Paris"}} and more', {"city": "Paris"}),
+                           ('{"name":"get_weather","args":{"ci', {})):
+            for step in (1, 5, 1000):
+                with self.subTest(body=body, step=step):
+                    self.assertEqual(self.feed(MODEL + "get_weather" + CALL + body + END, False, step),
+                                     ("", "", [("get_weather", args)]))
+        # cut off by the end of the answer (max_tokens): a streaming client has the call's pieces - its JSON closed by
+        # OutputParser.finish as for any model (that final event carries no parsed arguments: OutputParser's own way)
+        for step in (1, 5, 1000):
+            p, events = OutputParser(thinking=False, stream_tools=True, inkling=True), []
+            text = MODEL + "get_weather" + CALL + '{"name":"get_weather","args":{"city":"Pa'
+            for i in range(0, len(text), step):
+                events += p.feed(text[i:i + step])
+            events += p.finish()
+            self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"city": "Pa"})
+            self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["get_weather"])
+
+    def test_unfinished_call_is_left_open(self):
+        # the answer cut off inside a streamed call (max_tokens): the rewriter leaves it open, OutputParser.finish ends it
         r = InklingRewriter(thinking=False)
         out = r.feed(MODEL + "get_weather" + CALL + '{"name":"get_weather","args":{"ci') + r.finish()
-        self.assertEqual(out, '{"name":"get_weather","args":{"ci')
+        self.assertEqual(out, "<tool_call>get_weather")
+
+    def test_other_shapes_as_before(self):
+        # a body the stream does not start on goes out whole at its end, as before streaming: a call where it is JSON,
+        # its text where it is not (here the comma before "args" left out, or no JSON at all)
+        for body in ('{"name":"get_weather"args":{"city":"Paris"}}', 'not json at all', '{"name":"get_wea'):
+            with self.subTest(body=body):
+                r = InklingRewriter(thinking=False)
+                out = r.feed(MODEL + "get_weather" + CALL + body + END) + r.finish()
+                self.assertEqual(out, body)
+                self.assertEqual(r.streamed_calls, 0)
+        r = InklingRewriter(thinking=False)
+        out = r.feed(MODEL + "get_weather" + CALL + '{"args":{"city":"Rome"},"name":"get_weather"}' + END) + r.finish()
+        self.assertEqual(out, "<tool_call>get_weather<arg_key>city</arg_key><arg_value>\"Rome\"</arg_value></tool_call>")
+
+
+class Streaming(unittest.TestCase):
+    """A call goes out as it is written: tool_start and tool_args pieces long before its end, the pieces one JSON object
+    equal to the call's arguments, the same call however the output is cut."""
+
+    BODIES = (
+        {},
+        {"city": "Paris"},
+        {"city": "a <b> \"c\" </arg_value></tool_call> <|x|>?", "days": -3, "x": 1.5e3, "t": True, "n": None},
+        {"path": "C:\\dir\\f.txt", "content": "line1\nline2\t\u00e9\u2603 \U0001f600 \\\" end"},
+        {"opts": {"x": [1, 2, {"y": "<z>"}], "s": "}{][,"}, "list": ["a", "b<", {}], "e": ""},
+        {"k\u00e9y \"q\"": "v", "<tag>": "<tag>"},
+    )
+
+    @staticmethod
+    def run_out(text, step):
+        p, events, first = OutputParser(thinking=True, stream_tools=True, inkling=True), [], None
+        for i in range(0, len(text), step):
+            got = p.feed(text[i:i + step])
+            if first is None and any(e.kind in ("tool_start", "tool_args") for e in got):
+                first = i + step
+            events += got
+        events += p.finish()
+        return events, first
+
+    def check(self, body_text, args, step):
+        text = MODEL + THINK + "Plan." + END + MODEL + "write" + CALL + body_text + END + EOS
+        events, first = self.run_out(text, step)
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual([(c.call.name, c.call.arguments) for c in calls], [("write", args)])
+        pieces = "".join(e.text for e in events if e.kind == "tool_args")
+        # (a call with no arguments has no pieces: it goes out as its one final event, as it always did)
+        self.assertEqual(sum(e.kind == "tool_start" for e in events), 1 if args else 0)
+        if args:
+            self.assertEqual(json.loads(pieces), args)
+        return text, first
+
+    def test_bodies_however_cut(self):
+        for args in self.BODIES:
+            for body_text in (json.dumps({"name": "write", "args": args}),
+                              json.dumps({"name": "write", "args": args}, ensure_ascii=False, indent=2)):
+                for step in (1, 2, 3, 5, 13, 1000):
+                    with self.subTest(body=body_text[:60], step=step):
+                        self.check(body_text, args, step)
+
+    def test_a_long_write_streams(self):
+        content = "<html>\n" + "\n".join(f'<p class="x">line {i} \u00e9 "q" \\ </p>' for i in range(2000)) + "\n</html>"
+        args = {"path": "pelican.html", "content": content}
+        text, first = self.check(json.dumps({"name": "write", "args": args}), args, 7)
+        self.assertLess(first, len(text) // 20)        # the first pieces within the first 5% of the output
+
 
 
 class Serving(unittest.TestCase):
@@ -319,6 +408,103 @@ class Serving(unittest.TestCase):
             svc.check_request({"messages": ASK, "logit_bias": {"65": 5}})
 
 
+class PicturesThinkingOff(unittest.TestCase):
+    """Thinking off with a picture (v1.1.85 pre-release check): at that level the model still reasons first, and with
+    the prompt opening its text segment it wrote that reasoning as the answer ("The user is asking ... I should answer
+    directly.The word written is ...").  The prompt now opens its thinking segment, and the reasoning stays out of the
+    answer.  Text requests, and pictures with thinking on, are as before."""
+
+    PIC_FIRST = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                                             {"type": "text", "text": "What word is written?"}]}
+
+    def service(self, script, small=True):
+        tok = InkTok()      # (upstream's PicTok is not needed here: this tree's InkTok has the placeholder already,
+                            #  and adding it again would give it an id its own encode() never returns)
+        eng = Scripted(tok, script)
+        svc = Service(eng, tok, public())
+        if small:
+            svc.ik2_hidden_think = True                   # (main(): Inkling 2 Small's config)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        class Vision:
+            dir, owed = Path(tmp.name), False
+
+            def active(self):
+                return contextlib.nullcontext()
+
+            def encode(self, source):
+                path = self.dir / "pic.sve"
+                path.write_bytes(b"rows")
+                return path, 3
+
+        svc.vision = Vision()
+        svc.ensure_engine = lambda *a, **k: None
+        svc.engine_for = lambda *a, **k: None
+        return svc, eng, tok
+
+    def test_reasoning_stays_out_of_the_answer(self):
+        script = "The user is asking what word is written. I should answer directly." + END + MODEL + TEXT + \
+            "The word is SATURN." + END
+        for off in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}}):
+            for pic in (self.PIC_FIRST, PICTURE):
+                with self.subTest(off=off, picture_first=pic is self.PIC_FIRST):
+                    svc, eng, tok = self.service(script)
+                    got = answer(svc, {"messages": [pic], **off})
+                    self.assertEqual((got["content"], got["reasoning"]), ("The word is SATURN.", ""))
+                    prompt = tok.decode(eng.prompts[0])
+                    self.assertTrue(prompt.endswith(END + MODEL + THINK), prompt[-80:])
+                    self.assertIn(EFFORT + "0" + END, prompt)          # (still the template's lowest level)
+                    self.assertEqual(eng.prompts[0].count(tok.special_tokens["<|unused_200054|>"]), 3)
+
+    def test_mini_as_before(self):
+        """Inkling 2 Mini answers a picture plainly with thinking off: its prompt and answer as in v1.1.84 (off unless
+        main() reads a Small config)."""
+        self.assertFalse(Service.ik2_hidden_think)
+        svc, eng, tok = self.service("SATURN" + END, small=False)
+        got = answer(svc, {"messages": [self.PIC_FIRST], "reasoning_effort": "none"})
+        self.assertEqual((got["content"], got["reasoning"]), ("SATURN", ""))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith(END + MODEL + TEXT))
+
+    def test_which_configs_get_it(self):   # (main(): not maya_quants.is_ik2_mini(cfg))
+        Q = server.maya_quants
+        # (upstream's fixture was its Small config; ours is the Mini the setup writes here, so the Small shape is
+        #  spelled out: its file set and name, the way maya_quants.is_ik2_mini reads a hand-written config)
+        small = {"exe": "/saguaro/bin/saguaro-ik2",
+                 "args": ["--model", "/models/Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf",
+                          "--max-context", "32768"], "model_name": "inkling-2-small"}
+        self.assertFalse(Q.is_ik2_mini(small))                                            # Small: on
+        self.assertTrue(Q.is_ik2_mini(Defaults.CFG))                                      # Mini: off
+        self.assertTrue(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}))   # Mini: off
+
+    def test_text_requests_as_before(self):
+        svc, eng, tok = self.service("Paris" + END)
+        got = answer(svc, {"messages": ASK, "reasoning_effort": "none"})
+        self.assertEqual((got["content"], got["reasoning"]), ("Paris", ""))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith(END + MODEL + TEXT))
+
+    def test_pictures_with_thinking_on_as_before(self):
+        svc, eng, tok = self.service(MODEL + THINK + "A word." + END + MODEL + TEXT + "SATURN." + END)
+        got = answer(svc, {"messages": [self.PIC_FIRST], "reasoning_effort": "high"})
+        self.assertEqual((got["content"], got["reasoning"]), ("SATURN.", "A word."))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith(USER + TEXT + "What word is written?" + END))   # (no prefill)
+
+    def test_only_the_hidden_thinking_is_filtered(self):
+        evs = [("event", server.Event("reasoning", "r")), ("event", server.Event("content", "c")), ("done", {})]
+        closed = []
+
+        def gen():
+            try:
+                yield from evs
+            finally:
+                closed.append(True)
+        self.assertEqual(list(server.without_reasoning(gen())), evs[1:])
+        g = server.without_reasoning(gen())
+        next(g)
+        g.close()
+        self.assertEqual(closed, [True, True])                     # (closing it closes the answer)
+
+
 class Defaults(unittest.TestCase):
     CFG = {"exe": "/saguaro/bin/saguaro-ik2", "args": ["--model", "/models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
                                                                "--max-context", "32768"],
@@ -327,12 +513,17 @@ class Defaults(unittest.TestCase):
     def test_models_own(self):
         Q = server.maya_quants
         self.assertEqual(Q.family_of(self.CFG), "ik2")
-        self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "auto"))
+        self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "high"))   # (its template's 0.9)
 
     def test_engine_kind(self):   # (the line protocol's driver, and upstream's name for the binary too)
         self.assertEqual(server.engine_kind(self.CFG), "line")
         self.assertEqual(server.maya_quants.family_of(dict(self.CFG, exe="/x/maya-ik2")), "ik2")
         self.assertEqual(effort_kwargs("auto"), {"reasoning_effort": "auto"})
+
+    @unittest.skip("upstream's checked_config_effort (#807) is not in Saguaro's server")
+    def test_config_effort(self):
+        cfg = server.checked_config_effort(dict(self.CFG), public(), True)
+        self.assertEqual(cfg["reasoning_effort"], "high")
 
     def test_two_gpus_no_layer_split(self):   # (its own --gpus; the GLM engine's flag would stop it)
         cfg = dict(self.CFG, gpu=[0, 1])
@@ -475,6 +666,7 @@ class ToolRoundTripHttp(unittest.TestCase):
             {"type": "function_call_output", "call_id": "call_1", "output": ToolRoundTrip.RESULT}]})
         self.assertIn("It is 18C in Paris.", json.dumps(out))
         self.assertIn(ToolRoundTrip.NAMED, self.sent())
+
 
 if __name__ == "__main__":
     unittest.main()

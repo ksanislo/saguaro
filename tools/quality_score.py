@@ -227,10 +227,13 @@ def ask(url: str, key: str, question: dict, timeout: float, max_tokens: int) -> 
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions",
                                  data=json.dumps(body).encode(), headers=headers)
-    t0 = time.time()
+    t0 = time.monotonic()                                # (a clock step mid-answer must not skew a measured time)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         out = json.loads(r.read())
-    secs = round(time.time() - t0, 2)
+    secs = round(time.monotonic() - t0, 6)               # (not to 0.01 s: against a server on the same box an answer
+                                                         #  arrives in milliseconds - 4 ms on the scripted mock of
+                                                         #  tools/test_quality_score - and two digits rounded that
+                                                         #  real answer to exactly 0.0 s on the runners' faster CPU)
     choice = (out.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
     return {"text": msg.get("content") or "", "thinking": msg.get("reasoning_content") or "",

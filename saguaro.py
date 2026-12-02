@@ -2214,9 +2214,12 @@ def setup_family(cfg: dict) -> str:
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qfn")
 
 
-def check_parallel(a, family: str) -> None:
+def check_parallel(a, family: str, cfg: dict | None = None) -> None:
+    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2's size from the
+    installed config when there is one, else from the setup's options)."""
     if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
-        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": IK2_SHOWN, "qfn": QFN_SHOWN}.get(
+        ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
+        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN}.get(
             family, Q.SHOWN.get(family, family))
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
@@ -4827,7 +4830,7 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         args = cfg.get("args") or []
         if "--drafting" in args[:-1] and args[args.index("--drafting") + 1] == "auto":
             ik2_draft_forget()
-            ok(f"{IK2_SHOWN}: its drafting is measured again at the next start (the engine times no drafting, the "
+            ok(f"{ik2_cfg_shown(cfg)}: its drafting is measured again at the next start (the engine times no drafting, the "
                "prompt lookup and the drafter once, before its first answer)")
             return True
         warn(f"no speed calibration for {IK2_SHOWN}: drafting is on or off, not measured (--drafting on|off; on by "
@@ -5181,7 +5184,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
     cfg = read_json(cfg_path)
-    check_parallel(a, config_family(cfg))
+    check_parallel(a, config_family(cfg), cfg)
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs)
     old_env = migrate_env_names(cfg)                   # (a config of the old setting names: rewritten to SAGUARO_*)
@@ -5679,6 +5682,22 @@ def bench_exe(cfg: dict) -> Path:
     return exe_for_target(family_target(config_family(cfg)))
 
 
+def bench_build_dir(cfg: dict) -> Path | None:
+    """--bench --compare: this build's CMake build folder for the other checkout - None (the exe's own folder) for
+    every family whose engine is built straight into the build folder; for QFN the folder above the exe when the top
+    project built it: the top project builds engines/qfn as its qfn_engine external project into <build>/qfn
+    (CMakeLists' saguaro-qfn target), so the CMakeCache.txt whose settings the other checkout gets and the
+    saguaro-qfn target itself live one level above <build>/qfn/saguaro-qfn - configuring the top project into
+    <build>/qfn itself leaves the other checkout with no qfn target (the 11-30 mortar failure: "building <ref>
+    failed").  A STANDALONE engines/qfn build (the P40's build-p40, tools/qfn/build.sh) has no such folder above:
+    its own one holds the cache of the engines/qfn project, and other_root configures that project there (12-01:
+    the P40's --compare could not build the other commit at all)."""
+    if config_family(cfg) != "qfn":
+        return None
+    exe = Path(cfg["exe"])
+    return exe.parent.parent if (exe.parent.parent / "CMakeCache.txt").exists() else None
+
+
 def bench_start_command(cfg: dict, tok=None) -> tuple:
     """--bench's engine command and environment: QFN's batch driver started the way its server starts it
     (serve/server.py's start_qfn -> serve/qfn_engine.py: its engine_args - the config's args, the layer split,
@@ -5840,8 +5859,6 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             elif not compare:                    # (off: said on the console only - the bench file keeps its old bytes)
                 say("  several at once: skipped (--bench-parallel off)")
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"saguaro-bench{tag}.log")  # noqa
-        cmd, env = bench_start_command(cfg, tok)      # (QFN's batch driver as its server starts it; the rest: SV's)
-        here = start(cfg, cmd, env, "")
         found = S.amd_gpus() if backend == "hip" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
@@ -5851,6 +5868,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
         if not compare:
+            cmd, env = bench_start_command(cfg, tok)  # (QFN's batch driver as its server starts it; the rest: SV's)
+            here = start(cfg, cmd, env, "")
             before = MB.learned_listing(ROOT, cfg)
             run = MB.run_session(here, chats, prompts, warm, "", say,
                                  MB.SMOKE_TOKENS if smoke else MB.DECODE_TOKENS,
@@ -5880,8 +5899,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                     ", ".join(f"{a['produced']} tokens" for a in run["answers"]) + " - not a speed number", lines[-1]]
                 records = []
         else:
-            lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, here, start, chats, prompts, warm,
-                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV)
+            lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, start, chats, prompts, warm,
+                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV, tok=tok)
         if tokens_file:                          # (--bench-tokens: every request's greedy tokens, for saved answers)
             first = runs["this"][0]["tokens"]
             for k, v in MB.choice_files(ROOT, cfg).items():   # (a first start's measurements: part of the state too)
@@ -5937,11 +5956,13 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
     return lines
 
 
-def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
-                  t_quiet, t_all, SV):
+def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
+                  t_quiet, t_all, SV, tok=None):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
-    (this, other, this, other ...), each round one engine session; exactness first, then the medians."""
-    other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)))
+    (this, other | other, this | ...: MB.round_order), each round one engine session per build, every session from
+    empty kept conversations (side_start's throwaway folders); exactness first, then the medians."""
+    other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)),
+                          build_dir=bench_build_dir(cfg))
     ocfg = MB.map_cfg(cfg, ROOT, other)
     if not Path(ocfg["exe"]).exists():
         fail(f"--compare {spec}: its engine is not built ({ocfg['exe']})", "build it there first")
@@ -5949,12 +5970,22 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     work.mkdir(exist_ok=True)
     ocfg_file = work / "other-config.json"
     ocfg_file.write_text(json.dumps(ocfg, indent=1), encoding="utf-8")
-    try:
-        cmd, env = MB.start_command(other, ocfg, ocfg_file)
-    except RuntimeError as e:                     # (an older build without this start code: this build's command)
-        warn(f"{e} - starting its engine with this build's command")
-        cmd, env = bench_start_command(ocfg)
-    there = start(ocfg, cmd, env, "-other")
+    # both sides from THIS build's one command builder, the other config's mapped paths and all: its own start code
+    # can lag this one's settings away (11-30 mortar batch 19b: this side ran --batch 2 from "parallel": 2 while
+    # the other build's MB.start_command started it without - the A/B read -25.9 % decode for the harness's own
+    # difference).  The engine INFO check below is the net if a pair still loads shaped differently.
+    family = config_family(cfg)
+    conv = work / "conversations"
+
+    def side_start(side: str, tag: str) -> tuple:
+        """One side's start of one session, its command from this build's one builder and its kept conversations
+        (the *_SLOT_DIR folders, QFN's --session-dir) pointed at a fresh throwaway folder: every session starts
+        with empty conversations, so a round never reads back the fixed bench prompts the round before it - or the
+        other side, on the same pack - kept (12-01 release sweep: from round 2 on, the 2K / 8K prompts "read" a
+        handful of new tokens and printed ~7 tok/s; the user's own conversation folders stay untouched)."""
+        c = MB.throwaway_conversations(ocfg if side == "other" else cfg, conv / f"{tag}-{side}", family)
+        cmd, env = bench_start_command(c, tok)
+        return start(c, cmd, env, "" if side == "this" else "-other")
     learned = MB.LearnedState(ROOT, cfg, work / "learned-snapshot")
     runs = {"this": [], "other": []}
     try:
@@ -5965,22 +5996,37 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
             # round starts from that state (the timing is the same in all of them)
             for side in ("this", "other"):
                 learned.restore(other if side == "other" else None)
-                MB.prime_session(here if side == "this" else there, warm, say, f"[{side}] ")
+                MB.prime_session(side_start(side, "prime"), warm, say, f"[{side}] ")
                 learned.prime_keep(other if side == "other" else ROOT)
             n = MB.share_timing(ROOT / "data" / MB.CAL_FILE, other / "data" / MB.CAL_FILE)
             if n:
                 say(f"  the other build's CPU-lane timing set to this build's ({n} line(s))")
                 learned.prime_keep(other)
         for r in range(rounds):
-            for side in ("this", "other"):
+            for side in MB.round_order(r):      # (the build that opens a round alternates: the opener runs slower)
                 learned.restore(other if side == "other" else None)
                 say(f"  round {r + 1} of {rounds}: {side} build")
-                runs[side].append(MB.run_session(here if side == "this" else there, chats, prompts, warm,
+                runs[side].append(MB.run_session(side_start(side, f"r{r + 1}"), chats, prompts, warm,
                                                  f"[{side}] ", say))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
     finally:
         learned.finish()
+        shutil.rmtree(conv, ignore_errors=True)   # (the throwaway conversation folders go with the run)
+    # what each side's engine said about its own shape at load: a pair that starts with a different batch window
+    # measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.  expert_slots is
+    # the one number with a tolerance: builds legitimately size their expert caches a little differently (12-01:
+    # 4417 vs 4420, 4651 vs 4654, 1949 vs 1931 refused runs that measured the same thing), said in the output.
+    fp = {side: MB.engine_start_fingerprint(runs[side][0]["engine_lines"]) for side in ("this", "other")}
+    bad, slot_note = MB.fingerprint_pair(fp["this"], fp["other"])
+    if bad:
+        fail(f"--compare {spec}: the two sides did not start the same engine: " + ", ".join(bad) +
+             f" (this side's INFO said {fp['this'] or 'nothing about slots'}, the other's "
+             f"{fp['other'] or 'nothing about slots'})",
+             "the A/B would measure that difference, not the builds - make both sides start the same command "
+             "(the config, its \"parallel\" and this version's bench_start_command), then run it again")
+    if slot_note:
+        say("  " + slot_note)
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
     verdict, exact = MB.exact_verdict([r["tokens"] for r in runs["this"]], [r["tokens"] for r in runs["other"]])
     again = {k: MB.exactness(v[0]["tokens"], v[-1]["tokens"]) for k, v in runs.items() if len(v) > 1}
@@ -5996,6 +6042,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
         lines += [f"{side} build {names[side]}: {root}"] + [
             "  " + x for x in bench_text(ver, cfg_path, cfg, ctx, gpu_text, res[side], drafting, runs[side],
                                          t_quiet, t_all)[2:]]
+    if slot_note:
+        lines.append("engine start: " + slot_note)
     lines.append("exactness (greedy tokens of every bench request, this vs other, every pairing of rounds): " +
                  verdict + ("" if not exact else " - " + "; ".join(exact)))
     for side, d in again.items():
@@ -7041,6 +7089,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if hip:
             rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    # AMD on Linux: the experts VRAM and RAM cannot both hold kept in the RAM store, read past the page cache
+    # (--ssd-cache auto; the engine turns it off where every expert fits in RAM) - RX 9070 XT + 91 GB, GSQ-RCO IQ2_XS:
+    # decode 4.4 -> 11.1 tok/s, the same prompt speed
+    if hip and not WIN and quant not in DS4_EXL3 and "--ssd-cache" not in args[:-1]:
+        args += ["--ssd-cache", "auto"]
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
@@ -7831,12 +7884,12 @@ def qfn_mtp_entry() -> dict:
 def qfn_about() -> str:
     m = qfn_entry()
     return (f"Qwen's Qwen3.8-Flash-Next itself (125B, 10 of 512 experts a token) in unsloth's GGUFs (UD-Q4_K_XL "
-            f"{m['download_gb']:.0f} GB, Q8_0 177 GB) on its own engine, saguaro-qfn (from Strata); one GPU with "
+            f"{m['download_gb']:.0f} GB, Q8_0 188 GB) on its own engine, saguaro-qfn (from Strata); one GPU with "
             "about 96 GB of RAM is the layout it was measured on (16 GB cards; smaller cards and less RAM run it "
             "too, slowly, and only a PC that cannot hold the model at all is refused): on AMD one RDNA "
             "3 / 4 card (measured on an RX 9070 XT), on NVIDIA one card, or the layers split across up to four equal "
             "ones (the live server: 4x Tesla T4) - the experts the cards do not hold in RAM, the rest read from the "
-            "SSD; MTP drafting, tool calls, up to a 256K context; pictures with its vision tower (the reader starts "
+            "SSD; MTP drafting, tool calls, up to a 1M context (past 256K by YaRN, per conversation); pictures with its vision tower (the reader starts "
             "when the first one arrives). Not CYBER-FROST: the model as Qwen released it (CYBER-FROST-3.8-PS is "
             "offered as a quant of its own, in the quant list).")
 
@@ -9486,14 +9539,36 @@ def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
     return order[pick]
 
 
-def ik2_vision_model() -> dict | None:
+IK2_SMALL_SHOWN = Q.IK2_SMALL_SHOWN                # (Inkling 2's other size: its name on screen (tools/maya_quants.py))
+
+
+def ik2_small(a) -> bool:
+    """Whether this setup is Inkling-2-Small's (its file set named by --model or picked).  The setup does not
+    offer it yet (its files are in tools/ik2/download.json's "small", not asked for: deferred, REPORT)."""
+    return Q.ik2_small_key(getattr(a, "ik2_quant", None))
+
+
+def ik2_cfg_shown(cfg: dict) -> str:
+    """The model's name on screen for an Inkling 2 config."""
+    return IK2_SHOWN if Q.is_ik2_mini(cfg) else IK2_SMALL_SHOWN
+
+
+def ik2_man(small: bool = False) -> dict:
+    """tools/ik2/download.json's table of one size: Inkling-2-Mini's (its top) or Inkling-2-Small's ("small")."""
+    man = read_json(IK2_MANIFEST)
+    return (man.get("small") or {}) if small else man
+
+
+def ik2_vision_model(small: bool = False) -> dict | None:
     """The model's vision tower as offer_download reads it (the manifest's "vision": the mmproj of the model's tower
-    from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest names none."""
-    man = read_json(IK2_MANIFEST).get("vision") or {}
-    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+    from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest names none - or, for
+    Inkling-2-Small, until its "ready" says the image encoder reads its tower (its repo and files are the small
+    table's own: the top one is Mini's BF16 tower, a different file of a different repo)."""
+    man = ik2_man(small).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision") or not man.get("ready", True):
         return None
-    return {"about": f"{IK2_SHOWN}'s vision tower (it lets the model read pictures): the mmproj of the model's "
-                     "own tower (BF16)", "format": "mmproj",
+    return {"about": f"{IK2_SMALL_SHOWN if small else IK2_SHOWN}'s vision tower (it lets the model read pictures): "
+                     f"the mmproj of the model's own tower ({'F16' if small else 'BF16'})", "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
@@ -9590,11 +9665,16 @@ def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | Non
     if a.no_vision:
         ok("skipped (--no-vision): the model reads text only")
         return None
-    m = ik2_vision_model()
+    small = ik2_small(a)
+    m = ik2_vision_model(small)
+    if m is None and small and (ik2_man(True).get("vision") or {}).get("files"):
+        ok(f"pictures: off - {IK2_MANIFEST.name} holds {IK2_SMALL_SHOWN}'s vision tower back (\"ready\": false); the "
+           "model reads text")
+        return None
     if m is None:
         warn(f"{IK2_MANIFEST} names no vision tower: the model reads text only")
         return None
-    legacy = (read_json(IK2_MANIFEST).get("vision") or {}).get("legacy_names") or []
+    legacy = (ik2_man(small).get("vision") or {}).get("legacy_names") or []
     files, fetch = [], []                              # (the files used; the ones to fetch, by their names here)
     for n in m["files"]:
         f = d / n

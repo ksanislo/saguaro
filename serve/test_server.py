@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, EngineDied, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
+from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, EngineDied, IM_END, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
@@ -1022,7 +1022,8 @@ class NonFiniteEngine(MockEngine):
 
 class NonFiniteRetry(unittest.TestCase):
     """A NaN in the engine's numbers: nothing sent yet - the request runs once more (the engine has dropped that
-    conversation's state); an answer under way ends there as "length"; a second failure is an error."""
+    conversation's state); an answer under way ends there as an error (#827: what was sent stands); a second
+    failure is an error too."""
 
     def answer(self, fail):
         tok = ByteTokenizer()
@@ -1035,7 +1036,7 @@ class NonFiniteRetry(unittest.TestCase):
                     out += v.text
                 elif kind == "done":
                     done = v
-        except ValueError as e:
+        except (ValueError, EngineDied) as e:
             err = str(e)
         return out, done, err, eng.calls
 
@@ -1043,9 +1044,12 @@ class NonFiniteRetry(unittest.TestCase):
         out, done, err, calls = self.answer([0])
         self.assertEqual((out, done["finish"], err, calls), ("all good, and then some", "stop", None, 2))
 
-    def test_answer_under_way_ends_as_length(self):
+    def test_answer_under_way_ends_as_an_error(self):
+        # (#827: it used to end as "length", which a client reads as max_tokens reached; what was sent stands)
         out, done, err, calls = self.answer([8])
-        self.assertEqual((out, done["finish"], err, calls), ("all good", "length", None, 1))
+        self.assertEqual((out, done, calls), ("all good", None, 1))
+        self.assertIn("non-finite", err)
+        self.assertIn("cut there", err)
 
     def test_twice_is_an_error(self):
         out, done, err, calls = self.answer([0, 0])
@@ -3923,6 +3927,153 @@ class QfnBoundedShutdown(unittest.TestCase):
         proc.terminate.assert_not_called()
         proc.kill.assert_called_once()
         self.assertIsNone(engine.proc)
+
+
+class GlmQuotedReasoning(unittest.TestCase):
+    def test_chat_completion_preserves_reasoning_boundary(self):
+        tok = LiteralSpecials.GlmTok()
+        template = ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")
+        answer = "Final answer shows `<think>` as syntax."
+        for reasoning in ('Refer to `</think>` and "</think>" in the explanation.',
+                          'The user said "show a literal tag."'):
+            with self.subTest(reasoning=reasoning):
+                engine = MockEngine(tok, reasoning + "</think>" + answer, max_context=CTX)
+                httpd = serve(Service(engine, tok, template), port=0)
+                try:
+                    for stream in (True, False):
+                        with self.subTest(stream=stream):
+                            body = {"model": "m", "messages": [{"role": "user", "content": "Explain"}],
+                                    "stream": stream, "reasoning_effort": "high"}
+                            req = urllib.request.Request(
+                                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+                            )
+                            with urllib.request.urlopen(req, timeout=10) as response:
+                                if stream:
+                                    choices = [
+                                        json.loads(line[6:])["choices"][0] for line in response
+                                        if line.startswith(b"data: {")
+                                    ]
+                                    messages = [choice["delta"] for choice in choices]
+                                else:
+                                    choices = json.load(response)["choices"]
+                                    messages = [choices[0]["message"]]
+                            self.assertEqual(choices[-1]["finish_reason"], "stop")
+                            self.assertEqual("".join(m.get("reasoning_content", "") for m in messages), reasoning)
+                            self.assertEqual("".join(m.get("content", "") for m in messages), answer)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+
+class GlmToolProtocol(unittest.TestCase):
+    def test_serialized_markup_in_undeclared_argument(self):
+        tok = LiteralSpecials.GlmTok()
+        engine = MockEngine(tok, "", max_context=CTX)
+        httpd = serve(Service(engine, tok, ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")), port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+        schema = {"type": "object", "properties": {
+            "operation": {"type": "string"}, "record_id": {"type": "integer"},
+            "version": {"type": "string"}, "payload": {"type": "string"},
+        }, "required": ["operation"]}
+        expected = {"operation": "edit", "record_id": 123, "version": "r1",
+                    "payload": "Preserve <arg_key>example</arg_key> in this text."}
+        valid = "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in expected.items())
+        corrupt = "<arg_key>edit</arg_key><arg_value>operation</arg_key><arg_value>edit"
+        cases = (
+            ("closed schema", corrupt + "</arg_value>", {**schema, "additionalProperties": False}, None),
+            ("unclosed value", valid + corrupt, schema, None),
+            ("valid", valid, schema, expected),
+            ("extra value", valid + "<arg_key>extra</arg_key><arg_value>plain</arg_value>",
+             schema, {**expected, "extra": "plain"}),
+            ("open schema", valid + corrupt + "</arg_value>",
+             {**schema, "additionalProperties": True}, {**expected, "edit": "operation</arg_key><arg_value>edit"}),
+        )
+        for label, args, parameters, want in cases:
+            for stream in (False, True):
+                with self.subTest(case=label, stream=stream):
+                    engine.script = tok.encode(f"<tool_call>update_record{args}</tool_call>" + IM_END, parse_special=True)
+                    body = {"model": "m", "messages": [{"role": "user", "content": "Call the fixture tool."}],
+                            "tools": [{"type": "function", "function": {"name": "update_record", "parameters": parameters}}],
+                            "reasoning_effort": "none", "stream": stream, "max_tokens": 1024}
+                    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                                     headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            status = response.status
+                            if stream:
+                                chunks = [json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                                error = next((c["error"] for c in chunks if "error" in c), {})
+                                choices = [c["choices"][0] for c in chunks if "choices" in c]
+                                sent = "".join(call["function"].get("arguments", "") for c in choices
+                                               for call in c["delta"].get("tool_calls", []))
+                                finish = choices[-1]["finish_reason"]
+                            else:
+                                choice = json.load(response)["choices"][0]
+                                sent = choice["message"]["tool_calls"][0]["function"]["arguments"]
+                                finish = choice["finish_reason"]
+                                error = {}
+                    except urllib.error.HTTPError as response:
+                        with response:
+                            status = response.code
+                            error = json.load(response)["error"]
+                        sent, finish = "", None
+                    if want is None:
+                        self.assertEqual(status, 200 if stream else 400)
+                        self.assertIn("does not match the expected", error.get("message", ""))
+                        self.assertNotIn('"edit":', sent)
+                        self.assertIsNone(finish)
+                    else:
+                        self.assertEqual(status, 200)
+                        self.assertEqual(error, {})
+                        self.assertEqual(finish, "tool_calls")
+                        self.assertEqual(json.loads(sent), want)
+
+    def test_streaming_quoted_value_of_a_held_field(self):
+        # The jstr arm (#1412's note): a rewriter that quotes string values as they stream (DsmlRewriter) and
+        # the reject gate have never shipped together (and dsml=True takes no schemas), so the parser is built
+        # with both flags and the schema a future pair would pass.  An undeclared field's pieces wait with its
+        # "name": prefix: neither may leave ahead of the markup check of the whole value.
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+
+        def fresh():
+            parser = OutputParser(thinking=False, stream_tools=True, dsml=True, reject_tool_protocol=True)
+            parser.schemas = {"update_record": {"name": "update_record", "parameters": {
+                "type": "object", "properties": {"operation": {"type": "string"}},
+                "additionalProperties": False}}}
+            return parser
+
+        def args_of(events):
+            return "".join(e.text for e in events if e.kind == "tool_args")
+
+        head = CALL_START + "update_record<arg_key>edit</arg_key><arg_value>"
+        parser = fresh()
+        sent = args_of(parser.feed(head))
+        sent += args_of(parser.feed('"ope'))
+        self.assertEqual((sent, args_of(parser.feed('ration'))), ("{", ""))    # held: the key has not left either
+        sent += args_of(parser.feed('"</arg_value>'))                          # check passed: prefix + pieces
+        self.assertEqual(sent, '{"edit":"operation"')
+        sent += args_of(parser.feed(CALL_END))
+        self.assertEqual(json.loads(sent), {"edit": "operation"})
+
+        parser = fresh()                                                       # the closed value smuggles markup
+        sent = args_of(parser.feed(head + '"a'))
+        args_of(parser.feed("</arg_key>b"))
+        with self.assertRaises(ValueError):
+            parser.feed('"</arg_value>')
+        self.assertEqual(sent, "{")                                            # no key, no pieces, no rejection bypassed
+
+        parser = fresh()                                                       # the call ends inside the string
+        sent = args_of(parser.feed(head + '"abc'))
+        sent += args_of(parser.finish())
+        self.assertEqual(json.loads(sent), {"edit": "abc"})
+
+        parser = fresh()                                                       # ... with markup in its held pieces
+        args_of(parser.feed(head + '"a</arg_key>b'))
+        with self.assertRaises(ValueError):
+            parser.finish()
 
 
 if __name__ == "__main__":

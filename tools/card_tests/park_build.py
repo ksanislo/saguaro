@@ -37,7 +37,9 @@ import urllib.error
 import urllib.request
 
 WORDS = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet")
-MAX_TOKENS = 16        # the reply cap park.sh sends; prepare(): prompt + max_tokens + CTX_SLACK (8) must fit
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "16"))   # the reply cap park.sh sends (MAX_TOKENS= for a longer
+#                                                      answer - amd_ds4mm3_rerun.sh asks 128); prepare():
+#                                                      prompt + max_tokens + CTX_SLACK (8) must fit
 MARGIN = 40            # CTX_SLACK (8) with room over it: the a2 turn's few extra tokens never tip the cap
 TOL = 0.05             # the asked size, plus or minus five per cent
 FALLBACK_CHARS_PER_TOKEN = 2.0   # only when /tokenize cannot answer: measured for this word list's BPE

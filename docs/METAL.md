@@ -6,13 +6,22 @@ GLM-5.3-Flash on a Mac with Apple Silicon, on its GPU through Metal, with the sa
 OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, tool calls, thinking levels). It reads
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
-DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash are NVIDIA / AMD only for now. Qwen3.8-Flash-Next has its own Metal
-engine (`saguaro-qfn`, `engines/qfn/metal`); since MP4 it answers two chats at once there, and since MP5 it reads
-to a 1M context - see the last two sections.
+its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
+offers no other model here: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash and Inkling 2 Mini are NVIDIA / AMD only
+for now, and picking one stops the setup with that reason.
+
+Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
+two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower
+and no draft layer there yet; its Mac figures are on [SPEEDS.md](SPEEDS.md). **Context:** the menu goes from 16384 up to
+the 1M the CUDA / HIP configs reach: at or below the trained 262144 the window rotates with the plain table, past it the
+Mac config writes the YaRN triple and the window rotates with YaRN (static - the per-conversation elastic switch stays
+NVIDIA / AMD). Since MP4 the engine answers two chats at once; the last two sections have both. The window's K/V is
+backed lazily as a conversation grows, so a longer context costs only what a conversation reads.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
-Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), but the
-Saguaro team has no Mac and has not run it with the real model. If you try it on a Mac, please tell us how it went in a
+Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
+Qwen3.8-Flash-Next runs on an Apple M2 Max with 32 GB (GSQ-RCO IQ3_S: [Speeds](SPEEDS.md)); GLM-5.3-Flash on Metal
+has not been run with the real model here. If you try it on a Mac, please tell us how it went in a
 [GitHub issue](https://github.com/ksanislo/saguaro/issues): the chip and its unified memory, the model, the speed
 `./saguaro.sh --bench` prints, and anything that went wrong (`./saguaro.sh --report` collects the details).
 
@@ -51,7 +60,8 @@ not resident, and so on the SSD.
 
 ## Speed
 
-Not measured by the Saguaro team yet (no Mac): your `./saguaro.sh --bench` numbers are welcome in an issue. What to expect:
+Qwen3.8-Flash-Next GSQ-RCO IQ3_S on an Apple M2 Max (32 GB): see [Speeds](SPEEDS.md). Your `./saguaro.sh --bench` numbers on
+other Macs are welcome in an issue. What to expect:
 with less unified memory than the model, part of the experts come from the SSD as a conversation needs them, and decode
 is bound by those reads rather than by the GPU - so MTP drafting is off then (`SAGUARO_GLM_MTP_DECODE=1` turns it on). A
 Mac that holds every expert (128 GB and more for the smaller quants) decodes from memory, where drafting pays.

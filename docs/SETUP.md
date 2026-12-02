@@ -8,12 +8,12 @@ fails. Back to the
 
 | | |
 | --- | --- |
-| **GPU - NVIDIA** | compute capability 7.0 or newer, measured from the V100 / RTX 20 on: one card, or up to 16 that share the model; more VRAM is faster. Pascal (Tesla P40 / P100, GTX 10) runs Qwen3.8-Flash-Next, GLM-5.3-Flash and Inkling 2 Mini with its own kernels (Qwen on a P40: 17.8 tok/s, users' 2x Tesla P40 at 28.0 tok/s and 3x Tesla P100 at 17.9 tok/s with GLM, #212/#214 and #479/#504 - [docs/BENCHMARKS.md](BENCHMARKS.md#measured-on-saguaro)). Qwen3.8-Flash-Next takes one card of 16 GB or more, or up to four equal ones |
-| **GPU - AMD** | RDNA 3 (RX 7900 XT / XTX), RDNA 4 (Radeon AI PRO R9700 / RX 9070) and the Strix Halo / Gorgon Halo APUs (Radeon 8060S / 8065S) with ROCm 7: GLM-5.3-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini build and run there (measured on an RX 9070 XT, gfx1201, ROCm 7.1); the DeepSeek and MiniMax engines compile for HIP and have not run on a card yet; Hy4-Flash builds for HIP, is offered there and has run on an RX 9070 XT (Maya-S IQ2_S: 17.3 tokens/s writing, 445 reading). RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800) builds with the portable kernels - run once on a PRO V620. Which models build today, with pictures: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd) |
+| **GPU - NVIDIA** | compute capability 7.0 or newer, measured from the V100 / RTX 20 on: one card, or up to 16 that share the model; more VRAM is faster. Pascal (Tesla P40 / P100, GTX 10) runs Qwen3.8-Flash-Next, GLM-5.3-Flash and Inkling 2 Mini with its own kernels (Qwen on a P40: 17.8 tok/s, users' 2x Tesla P40 at 28.0 tok/s and 3x Tesla P100 at 17.9 tok/s with GLM, #212/#214 and #479/#504 - [docs/BENCHMARKS.md](BENCHMARKS.md#measured-on-saguaro), the headline figures on [docs/SPEEDS.md](SPEEDS.md)). Qwen3.8-Flash-Next takes one card of 16 GB or more, or up to four equal ones |
+| **GPU - AMD** | RDNA 3 (RX 7900 XT / XTX), RDNA 4 (Radeon AI PRO R9700 / RX 9070) and the Strix Halo / Gorgon Halo APUs (Radeon 8060S / 8065S) with ROCm 7: GLM-5.3-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini build and run there (measured on an RX 9070 XT, gfx1201, ROCm 7.1); DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash run there too with their GGUF quants (RX 9070 XT, measured; MiniMax at 16K on a 16 GB card); Hy4-Flash builds for HIP, is offered there and has run on an RX 9070 XT (Maya-S IQ2_S: 17.3 tokens/s writing, 445 reading). RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800) builds with the portable kernels - run once on a PRO V620. Which models build today, with pictures: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd); the measured figures of every machine: [docs/SPEEDS.md](SPEEDS.md) |
 | **Windows** | 10 / 11 native (not WSL2): `START-SAGUARO.bat`, with the GLM-5.3-Flash, DeepSeek and MiniMax engines ([docs/WINDOWS.md](WINDOWS.md)); the other engines are Linux only for now. AMD on Windows incl. Strix Halo / Gorgon Halo: [docs/AMD_SAGUARO.md](AMD_SAGUARO.md) |
-| **Mac** | Apple Silicon: `./saguaro.sh --backend metal`, GLM-5.3-Flash only ([docs/METAL.md](METAL.md)); built and unit-tested on GitHub's Macs, not run with the real model by us (we have no Mac) - if you run it, please tell us how it went in an issue |
+| **Mac** | Apple Silicon: `./saguaro.sh --backend metal`, with the GLM-5.3-Flash engine and Qwen3.8-Flash-Next's Metal engine (its two streaming quants, GSQ-RCO IQ3_S and UD-Q4_K_XL, a context of 16384 to 262144) - the other four models have no Metal engine and the setup stops on them with that reason ([docs/METAL.md](METAL.md)); built and unit-tested on GitHub's Macs; Qwen3.8-Flash-Next runs on an Apple M2 Max with 32 GB ([Speeds](SPEEDS.md)), GLM-5.3-Flash on Metal is not run with the real model yet - if you run it, please tell us how it went in an issue |
 | **RAM** | More RAM keeps more experts close and is faster; Qwen3.8-Flash-Next wants about 96 GB beside its 16 GB card |
-| **Disk** | **a fast NVMe SSD** with room for the model (~100 GB for GLM-5.3 · Maya-S, ~160 GB for GLM-5.3 · Maya-L, ~350 GB for DeepSeek V4.1 · Maya-S, ~470 GB for unsloth's Q8 GGUF of it, ~95 GB for MiniMax M3.1 · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant, 111-177 GB for Qwen3.8-Flash-Next, 44.8-89.5 GB plus a shared 63.4 GB table for Hy4-Flash, 18.3 GB for Inkling 2 Mini) and its picture encoder (1.1 GB). Not a hard disk |
+| **Disk** | **a fast NVMe SSD** with room for the model (~100 GB for GLM-5.3 · Maya-S, ~160 GB for GLM-5.3 · Maya-L, ~350 GB for DeepSeek V4.1 · Maya-S, ~470 GB for unsloth's Q8 GGUF of it, ~95 GB for MiniMax M3.1 · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant, 58.4-188.2 GB for Qwen3.8-Flash-Next by its quant, 44.8-89.5 GB plus a shared 63.4 GB table for Hy4-Flash, 10.5-19.4 GB for Inkling 2 Mini by its file set) and its picture encoder (1.1 GB). Not a hard disk |
 | **System** | Linux (x86-64; a CPU with AVX2 is best), the NVIDIA driver, CUDA 12.x (CUDA 13 works for RTX 20 and newer, not for the V100 or Pascal), g++, Python 3.10+ |
 
 The setup checks all of this, prints the exact command for anything missing, and installs nothing system-wide.
@@ -40,7 +40,7 @@ It first asks which model to set up:
   (211 GB) or [at 3.5 bits](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) (258 GB, about
   280 GB of VRAM and RAM; `--ds4-quant exl3-3.5`, its own folder; a second quant hard-links the Engram tables from the
   first instead of downloading them) and its two Engram tables from [DeepSeek's repo](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-   (203 GB), on its own engine (`build/saguaro-ds4`): Linux, NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer); on AMD the kernels pass their tests and the whole model has had a smoke test only ([docs/EXL3_HIP.md](EXL3_HIP.md)). It is fast with about 230 GB
+   (203 GB), on its own engine (`build/saguaro-ds4`): Linux, NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer); on AMD the kernels pass their tests and the whole model has had a smoke test only ([docs/EXL3_HIP.md](EXL3_HIP.md)); the GGUF quants do run on AMD: an RX 9070 XT with 91 GB of RAM writes ~13 tok/s with ISTA-DASLab's GSQ-RCO IQ2_XS, [AMD_SAGUARO.md](AMD_SAGUARO.md#deepseek-v41-flash-on-amd). It is fast with about 230 GB
   of VRAM and RAM together; with less, the setup warns and the engine reads the experts that do not fit from the
   model's files on the SSD (`--mmap-experts auto`), much slower - one RTX 3090 with 64 GB of RAM: prompts about 50
   tokens/s, answers 4-5 tokens/s (faster with `--dspark none`). The same steps with these differences: the
@@ -75,24 +75,31 @@ It first asks which model to set up:
   (`tools/hy4/pack_gguf.py`) and writes the config for the cards chosen: four equal 16 GB cards get the layout measured
   on 4x Tesla T4 (`--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K context, `HY4_HOT=1`), any other set the engine's own
   choices at 32K. [HY4-FLASH.md](HY4-FLASH.md).
-- **Inkling 2 Mini** (`--model inkling-2-mini`) - unsloth's UD-Q4_K_XL GGUF on its own engine (`build/saguaro-ik2`),
-  Linux: NVIDIA from the V100 / Tesla T4 on (compute capability 7.0 / 7.5 and newer) with 8 GB or more, one card or two
+- **Inkling 2 Mini** (`--model inkling-2-mini`) - unsloth's UD-Q4_K_XL GGUF, or one of Strata's packs of the same model
+  (SQ-20 the original weights for a 24 GB card, SQ-15 for a 16 GB card, SQ-10 for a 12 GB card: `--ik2-quant
+  ud-q4_k_xl|strata-sq-20|strata-sq-15|strata-sq-10`, `--model inkling-2-mini-sq-15` and its two siblings), on its own
+  engine (`build/saguaro-ik2`),
+  Linux: NVIDIA from the V100 / Tesla T4 on, Pascal second class (compute capability 6.0 and newer, its own scalar
+  kernels) with 8 GB or more, one card or two
   (`--gpu N`, `--gpus A,B`); or one AMD RDNA 3 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Where
   a card does not hold every expert the engine takes the offload path (the most-used experts in VRAM, the others pinned
-  in RAM). The setup downloads the GGUF and the vision tower (18.3 GB, pinned and sha256-checked,
+  in RAM). The setup downloads the chosen file set and the vision tower (18.3 GB for unsloth's GGUF, pinned and
+  sha256-checked,
   `tools/ik2/download.json`), or takes the files you have (`--model-dir`, also a quant of your own such as the one-T4
   quant), writes the tokenizer folder with the model's own chat template and the config for the layout (one 16 GB card:
-  32K context; two: 131K). Each GGUF gets its own config (`saguaro-inkling-2-mini.json`, a file of your own
+  32K context; two: 131K; the menu offers 32768 to 1048576). Each GGUF gets its own config (`saguaro-inkling-2-mini.json`, a file of your own
   `saguaro-inkling-2-mini-<its name>.json`), so the Models page switches between them each with its own layout; a setup run
   again works out what the setup chose (`--chunk`, drafting) for the file and cards, and keeps what you set yourself (on
   the Models page or by hand) - a Prompt chunk that does not fit the card is said, and the fitting one offered. It is the model the setup recommends on a PC with one or two NVIDIA cards under
-  24 GB or one 16-23 GB AMD RDNA 3 / 4 GPU. Speeds: [INKLING2-MINI.md](INKLING2-MINI.md).
+  24 GB or one 16-23 GB AMD RDNA 3 / 4 GPU, where no Qwen3.8-Flash-Next quant runs there. Speeds:
+  [INKLING2-MINI.md](INKLING2-MINI.md), and on [SPEEDS.md](SPEEDS.md) beside the other models.
 - **MiniMax-M3.1-Flash** (`--model MiniMax-M3.1-Flash`) - [Mia-AiLab's EXL3 quant at 3.5 bits](https://huggingface.co/Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.5-bpw)
   (197 GB with MiniMax's DSpark drafter; every file pinned and checked, `tools/mm3/download.json`) on its own engine
   (`build/saguaro-mm3`): NVIDIA from V100 on, Linux and Windows; on AMD (as GLM's EXL3 quants there: the
   kernels pass their tests on AMD, the whole model has not run on one yet) - on AMD, Project Maya's GGUF quants
-  (`--model minimax-maya-xs` / `minimax-maya-s`: [SETTINGS.md](SETTINGS.md#minimax-m31-flash)) are the tested way
-  (whether its engine builds for AMD in this version: [AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)).
+  (`--model minimax-maya-xs` / `minimax-maya-s`: [SETTINGS.md](SETTINGS.md#minimax-m31-flash)) run on one
+  (an RX 9070 XT with 91 GB of RAM: Maya-S 69-118 tok/s prompts, ~5.5 tok/s answers,
+  [AMD_SAGUARO.md](AMD_SAGUARO.md#minimax-m31-flash-on-amd)).
   About 250 GB of VRAM
   and RAM hold all of it; with less the setup warns. The same steps with these differences: the contexts are 32K-1M,
   the recommended one the largest (up to 256K) whose KV cache fits beside the model in this PC's VRAM + RAM, its RAM
@@ -114,17 +121,25 @@ It first asks which model to set up:
   sends that token (curl reads it from a file only you can read). It is served as `deepseek-v4.1-flash-abliterated`,
   with DeepSeek's DSpark drafter and vision tower as for unsloth's GGUFs (the drafter only proposes tokens - the model
   checks each one).
-- **Qwen3.8-Flash-Next** (`--model qwen3.8-flash-next`, or `--model qwen3.8-flash-next-q8_0`; `qfn` and
-  `qfn-q8_0` work too) - unsloth's GGUF quants of Qwen's own Qwen3.8-Flash-Next (UD-Q4_K_XL 111 GB, Q8_0 177 GB) on
-  its own engine (`build/qfn/saguaro-qfn`, `engines/qfn`, from Strata): Linux only (Windows is refused with the reason).
-  NVIDIA from the V100 on (compute capability 7.0): one GPU of 16 GB or more, or up to four equal ones taking the 48
+- **Qwen3.8-Flash-Next** (`--model qwen3.8-flash-next`, or `--model qwen3.8-flash-next-q8_0` / `-iq3_s` /
+  `-coder-iq1_m`; `qfn` and `qfn-q8_0` work too) - unsloth's GGUF quants of Qwen's own Qwen3.8-Flash-Next (UD-Q4_K_XL
+  111.3 GB, the default, and Q8_0 188.2 GB) beside IST-DASLab's smaller GSQ-RCO IQ3_S (83.6 GB) and GSQ-RCO Coder IQ1_M
+  (58.4 GB) for one 16-24 GB card, and Blackfrost-AI's CYBER-FROST-3.8 fine-tune as a quant of its own (112.5 GB,
+  `--model cyber-frost`) on
+  its own engine (`build/qfn/saguaro-qfn`, `engines/qfn`, from Strata): Linux only (Windows is refused with the reason);
+  on Apple Silicon `--backend metal` sets it up too, in the two quants whose experts stream from the SSD
+  (GSQ-RCO IQ3_S and UD-Q4_K_XL, a context of 16384 to 262144, no pictures and no draft layer there -
+  [METAL.md](METAL.md)).
+  NVIDIA from Pascal on (compute capability 6.1: a Tesla P40 is what it is measured on): one GPU of 16 GB or more, or up
+  to four equal ones taking the 48
   layers in turn (`--gpus A,B,C,D`; four "16 GB" sm_75 cards get the live 4x Tesla T4 server's own split); AMD: one
   RDNA 3 / 4 GPU of 16 GB or more, an APU not yet. `--check` prints the layout it would write for your cards, or the
   reason it does not fit - the 4x Tesla T4 server's split and one RX 9070 XT are what is measured; other layouts get
   the 48 layers shared out evenly and the engine's own prompt pipeline, and are said to be unmeasured.
   About 96 GB of RAM either way: the experts a card does
   not hold go in a pinned RAM tier of the RAM less 20 GB (`--resident-budget-gib`), the rest is read from the SSD;
-  the contexts are 32K-256K (65536 recommended on one card, 262144 on a split). The same steps with these differences:
+  the contexts are 32768 to 1048576 (65536 recommended on one card, 262144 on a split; past the trained 262144 the
+  elastic YaRN offers 524288 and 1048576). The same steps with these differences:
   the quant's files come pinned and sha256-checked from `tools/qfn/download.json`, or from the folder you have
   (`--gguf-dir DIR`; `--import-model FOLDER` finds them in a folder you downloaded yourself), and the pack indexes
   them in place; the picture tower (its mmproj, 0.9 GB) is fetched and its reader built for these cards
@@ -137,20 +152,24 @@ It first asks which model to set up:
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
   [MODELS.md](MODELS.md#qwen38-flash-next-saguaro-qfn); the AMD install and its measurements:
-  [AMD_SAGUARO.md](AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine).
+  [AMD_SAGUARO.md](AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine); every measured figure on one screen:
+  [SPEEDS.md](SPEEDS.md).
 
 GLM-5.3-Flash's first run takes 20-40 minutes plus the download:
 
 1. checks the PC (GPUs, driver, CUDA toolkit, compiler, RAM, CPU);
-2. asks which GPUs to use (all of them by default, up to 16), how much context (32K recommended), which model to
-   download: GLM-5.3 · Maya-S (recommended; Maya-S24 on cards of 24 GB or less), Maya-M, Maya-M-Derisked or Maya-L, and how it
+2. asks which GPUs to use (all of them by default, up to 16), how much context (32K recommended, 8K to 1M on offer),
+   which model to
+   download: GLM-5.3 · Maya-S (recommended; on cards of 24 GB or less the recommendation is Maya-S24), Maya-XS, Maya-M,
+   Maya-M-Derisked, Maya-L, or turboderp's EXL3 quants at 3.05 or 4.05 bits (the EXL3 ones on NVIDIA and AMD, not on the
+   Mac), and how it
    drafts: the model's MTP block (the default) or a [DFlash2 drafter](SETTINGS.md#drafting-with-dflash2) (NVIDIA RTX
    30 / A100 and newer, and one AMD Ryzen AI Max APU);
 3. installs its Python packages into `.venv` and gets llama.cpp's source at a pinned commit (it lists both and asks);
 4. compiles the engine for your GPU(s) (a few minutes, once);
 5. **the model**: it shows the source, the size (Maya-S: 96.5 GB) and the exact `curl` commands, and downloads only
    when you answer `y`; every file is checked against its published sha256. You can run the commands yourself
-    instead, or use files you already have: `./saguaro.sh --gguf-dir DIR` - other quants than these four
+    instead, or use files you already have: `./saguaro.sh --gguf-dir DIR` - other quants than the ones the list offers
     run, but Saguaro is not measured with them. With DFlash2 it also downloads the drafter (0.7 GB,
    checked against its sha256) next to the models;
 6. builds the *pack* - the engine's index of the model files, about 1 GB, written into the model folder. A Saguaro
@@ -264,14 +283,16 @@ WantedBy=multi-user.target
 | `--import-model FOLDER` | use model files you downloaded some other way (a download manager, a copy from another PC, a Hugging Face cache): finds Saguaro's published files in FOLDER and its subfolders by size and sha256 - their names do not matter - and moves them into `--models-dir`'s layout (same drive) or copies them (another drive, a cache link: `--copy`; the originals stay). Prints what was found, what is missing and what did not match; files that did not match are never touched, and a file already in place is never replaced. Moved files are recorded as verified |
 | `--copy` | with `--import-model`: copy the files that cannot be moved |
 | `--download-model` | download the model without asking (the commands and size are still printed) |
-| `--model NAME` | which model and files, without asking. Project Maya's quants by their setup id - the model first, then the tier (XS, S, M, L by the experts' bits): `glm-maya-s`, `glm-maya-s24`, `glm-maya-m`, `glm-maya-m-derisked`, `glm-maya-l`, `deepseek-maya-xs`, `deepseek-maya-s`, `deepseek-maya-m`, `minimax-maya-xs`, `minimax-maya-s` (or the full name, e.g. `MiniMax-M3.1-Flash-Maya-XS`). Or a model, its files asked: `DeepSeek-V4.1-Flash-1017`, `MiniMax-M3.1-Flash`. The names used before still work: `Maya-S-v2-IQ2_XXS` (GLM-5.3 · Maya-S), `Maya-S24`, `Maya-M`, `Maya-M-Derisked`, `Maya-L`, and `EXL3-3.05bpw` / `EXL3-4.05bpw` / `EXL3-sc_4.10bpw` - an EXL3 quant of GLM-5.3-Flash at 3.05 or 4.05 bits per weight, or the self-calibrated one at 4.10 with 8-bit attention and shared experts ([3.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/3.05bpw), 125.3 GB; [4.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/4.05bpw), 165.2 GB; [sc_4.10bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/sc_4.10bpw), 167.8 GB; all with the MTP block) that the engine reads in place from its safetensors: NVIDIA, and AMD; 3.05bpw tested on Linux, none measured against the FP8 model (`EXL3-sc_4.10bpw` is not in the setup's list: named by hand, or set up before, it works as before) |
+| `--model NAME` | which model and files, without asking. Project Maya's quants by their setup id - the model first, then the tier (XS, S, M, L by the experts' bits): `glm-maya-s`, `glm-maya-s24`, `glm-maya-xs`, `glm-maya-m`, `glm-maya-m-derisked`, `glm-maya-l`, `deepseek-maya-xs`, `deepseek-maya-s`, `deepseek-maya-m` (Maya-M's files are not published yet: named, it says so), `minimax-maya-xs`, `minimax-maya-s`, `hy4-flash-maya-xs`, `hy4-flash-maya-s`, `hy4-flash-maya-m`, `hy4-flash-maya-l` (or the full name, e.g. `MiniMax-M3.1-Flash-Maya-XS`). Or a model, its files asked: `DeepSeek-V4.1-Flash-1017`, `MiniMax-M3.1-Flash`, `Hy4-Flash`, `Inkling-2-Mini` (`inkling-2-mini`, and its Strata packs `inkling-2-mini-sq-20` / `-sq-15` / `-sq-10`), `Qwen3.8-Flash-Next` (`qwen3.8-flash-next`, `-q8_0`, `-iq3_s`, `-coder-iq1_m`; `qfn` and `qfn-q8_0` too) and its CYBER-FROST quant (`cyber-frost`). The names used before still work: `Maya-S-v2-IQ2_XXS` (GLM-5.3 · Maya-S), `Maya-S24`, `Maya-M`, `Maya-M-Derisked`, `Maya-L`, and `EXL3-3.05bpw` / `EXL3-4.05bpw` / `EXL3-sc_4.10bpw` - an EXL3 quant of GLM-5.3-Flash at 3.05 or 4.05 bits per weight, or the self-calibrated one at 4.10 with 8-bit attention and shared experts ([3.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/3.05bpw), 125.3 GB; [4.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/4.05bpw), 165.2 GB; [sc_4.10bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/sc_4.10bpw), 167.8 GB; all with the MTP block) that the engine reads in place from its safetensors: NVIDIA, and AMD; 3.05bpw tested on Linux, none measured against the FP8 model (`EXL3-sc_4.10bpw` is not in the setup's list: named by hand, or set up before, it works as before) |
 | `--model-dir DIR` | use DeepSeek-V4.1-Flash-1017's files you already have: the folder with a GGUF's shards, or with the EXL3 quant's files and the Engram shards `model-00047-of-00048.safetensors` / `model-00048-of-00048.safetensors` of DeepSeek's repo (it must be writable: the pack goes inside it). Or an EXL3 folder of GLM-5.3-Flash or MiniMax-M3.1-Flash at any bit rate that is not one of the listed downloads (turboderp's other branches, Mia-AiLab's other bit rates): the setup reads the folder's own `config.json` and `model.safetensors.index.json`, checks each file whole by its header, never offers the listed downloads for it, writes a config named after the folder (`saguaro-<folder>.json`) and uses the folder's own sampling (`generation_config.json`) and chat template (`chat_template.jinja`) - GLM's / MiniMax's where the folder has none. MiniMax: `--model MiniMax-M3.1-Flash --model-dir DIR` is the same |
-| `--ds4-quant Q` | DeepSeek-V4.1-Flash-1017's files: `maya-s`, `maya-xs` (Project Maya's quants, the same as `--model deepseek-maya-s` / `deepseek-maya-xs`; Maya-S the default), `gguf-q8` (unsloth's UD-Q8_K_XL GGUF), `gguf-q4` (its UD-Q4_K_XL: dense weights Q8_0; not in the setup's list, named by hand), `exl3` (LibertAIDAI's EXL3 quant at 2.9 bits), `exl3-3.5` (its 3.5-bit quant: closer to the original, about 280 GB of VRAM and RAM), `abliterated-128g` / `abliterated-256g` (orcarouter's abliterated model as its Mix-128G / Mix-256G GGUF, with Saguaro's Q6_K n-gram tables; `abliterated`: the one this PC holds; a gated repo: `HF_TOKEN` or `hf auth login`); the EXL3 quants need NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer) and are offered only there, and on AMD (as GLM's EXL3 quants there; [docs/EXL3_HIP.md](EXL3_HIP.md)) |
+| `--ds4-quant Q` | DeepSeek-V4.1-Flash-1017's files: `maya-s`, `maya-xs` (Project Maya's quants, the same as `--model deepseek-maya-s` / `deepseek-maya-xs`; Maya-S the default), `gguf-q8` (unsloth's UD-Q8_K_XL GGUF), `gguf-q4` (its UD-Q4_K_XL: dense weights Q8_0; not in the setup's list, named by hand), `gguf-iq1_m` (its UD-IQ1_M: for PCs with about 150 GB of VRAM + RAM) and `gguf-iq3_s` (its UD-IQ3_S, close to Q8's quality, about 270 GB) - the two smaller UD quants its list shows; the other UD ones (`gguf-iq1_s` / `gguf-iq2_xxs` / `gguf-q2_k_xl` / `gguf-iq3_xxs` / `gguf-q3_k_xl`) are named by hand only, as is `gguf-q4`, `exl3` (LibertAIDAI's EXL3 quant at 2.9 bits), `exl3-3.5` (its 3.5-bit quant: closer to the original, about 280 GB of VRAM and RAM), `abliterated-128g` / `abliterated-256g` (orcarouter's abliterated model as its Mix-128G / Mix-256G GGUF, with Saguaro's Q6_K n-gram tables; `abliterated`: the one this PC holds; a gated repo: `HF_TOKEN` or `hf auth login`); the EXL3 quants need NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer) and are offered only there, and on AMD (as GLM's EXL3 quants there; [docs/EXL3_HIP.md](EXL3_HIP.md)) |
+| `--ik2-quant Q` | Inkling 2 Mini's files: `ud-q4_k_xl` (unsloth's GGUF, the one measured here), `strata-sq-20` (Strata's pack of the original weights: a 24 GB card), `strata-sq-15` (a 16 GB card), `strata-sq-10` (a 12 GB card) - the same as `--model inkling-2-mini-sq-15` and its siblings; not given: the setup picks the file set that fits these cards |
+| `--hy4-quant Q` | Hy4-Flash's size: `maya-s` (the measured one), `maya-xs`, `maya-m`, `maya-l` - the same as `--model hy4-flash-maya-s` and its siblings; not given: the setup asks, the size your memory holds recommended |
 | `--mm3-quant Q` | MiniMax-M3.1-Flash's files: `exl3` (Mia-AiLab's EXL3 quant at 3.5 bits, NVIDIA), `maya-xs` or `maya-s` (Project Maya's GGUF quants, the same as `--model minimax-maya-xs` / `minimax-maya-s`; `gguf-xs` / `gguf-s` before) |
 | `--no-vision` | text only: no image encoder (DeepSeek, MiniMax: their vision tower off; Qwen-3.8-Flash-Next: no mmproj download) |
 | `--draft mtp` / `--draft dflash2` | how the model drafts tokens ahead: its MTP block (the default), or a DFlash2 drafter - downloaded (0.7 GB) into `DIR/GLM-5.3-Flash-DFlash2/` and passed as `--dflash` (Maya-L: +44% on nine GPUs, +12% on two, +19% on one GPU; NVIDIA RTX 30 / A100 and newer, and one AMD Ryzen AI Max APU (Strix / Gorgon Halo) - older cards and other AMD GPUs keep the MTP block unless you pass this; the drafter's license is CC BY-NC-ND 4.0, non-commercial use only). The [speed calibration](SETTINGS.md#the-speed-calibration) then keeps it only if it is faster on your PC |
 | `--gpu N` / `--gpus 0,1,2,3` | one GPU, or several (up to 16) that split the model's layers |
-| `--context N` | context length in tokens: 8192, 32768 (default), 65536, 131072, 262144, 524288, 1048576 - GLM-5.3-Flash's own reach, which the engine runs (its context's caches are elastic by default: positions you do not use cost no VRAM); on the Mac (Metal) the menu stops at 131072; DeepSeek: 32768, 65536, 131072, 262144, 524288, 1048576 (the default 262144 where VRAM + RAM hold the model, else 65536); MiniMax: the same, the default by this PC's memory |
+| `--context N` | context length in tokens: 8192, 32768 (default), 65536, 131072, 262144, 524288, 1048576 - GLM-5.3-Flash's own reach, which the engine runs (its context's caches are elastic by default: positions you do not use cost no VRAM); on the Mac (Metal) the menu stops at 131072; DeepSeek: 32768, 65536, 131072, 262144, 524288, 1048576 (recommended 262144 where VRAM + RAM hold the model, else 65536); MiniMax: the same list, the recommended one by this PC's memory and run end to end here to 262144; Hy4-Flash: 8192, 32768 .. 1048576 (the model's own 1M, elastic); Inkling 2 Mini: 32768 .. 1048576 (32768 on one 16 GB card, 131072 on two); Qwen3.8-Flash-Next: 32768 .. 1048576, 65536 by default and 262144 where the layers are split (past the trained 262144 the elastic YaRN takes it to 1M; a Mac stops at 262144, from 16384 up) |
 | `--vram-reserve-mib N` | VRAM in MiB the expert pool leaves free on each GPU (default 700), kept in the config - more where the desktop or other programs on the GPU need room ([the expert pool's size](SETTINGS.md#the-expert-pools-size)) |
 | `--port N`, `--host 0.0.0.0 --api-key KEY` | another port; reachable from your network (always set a key; several: `KEY1,KEY2`) |
 | `--env KEY=VALUE` | an engine setting kept in the config (see [Tuning](SETTINGS.md)) |

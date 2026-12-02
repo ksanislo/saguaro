@@ -17,16 +17,48 @@ import queue
 import re
 import sys
 import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import qfn_engine as QE  # noqa: E402  (the module the pump reads `time` from - step() scopes it)
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, RequestStat, Service, _qfn_engine_class  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
+
+
+class NowQueue(queue.Queue):
+    """The pump polls its slot's line queue with `get(timeout=0.5)` between engine lines - real time it
+    waits when nothing landed.  These tests feed the lines by hand, so an empty queue answers Empty at
+    once here; what _admission_wait does with every line, and the 10 s heartbeat `yield None` it still
+    issues on an empty one, stay exactly the code under test."""
+
+    def get(self, block=True, timeout=None):
+        if timeout is not None:
+            return super().get(block=False)
+        return super().get(block, timeout)
+
+
+class BeatClock:
+    """A `time` stand-in for the pump whose monotonic() walks a full heartbeat interval per call: the
+    10 s wait between keep-alive beats is the driver's own real-time poll between engine lines, and
+    with the lines fed by hand a step must not sit out it.  Everything else passes through to the real
+    module, and the swap lives only for the duration of one ReadingEngine.step(), so no other code -
+    the Service's booked times above all - ever sees this clock."""
+
+    def __init__(self):
+        self.n = 0
+
+    def monotonic(self):
+        self.n += 10.0
+        return 1000000.0 + self.n
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 def make_svc():
@@ -49,9 +81,9 @@ class ReadingEngine:
         self.svc = svc
         self.eng = _qfn_engine_class().__new__(_qfn_engine_class())
         self.eng._tls = threading.local()
-        self.eng.slot_q = [queue.Queue() for _ in range(max(slots) + 1)]
+        self.eng.slot_q = [NowQueue() for _ in range(max(slots) + 1)]
         self.eng.read_live = {"solo": None, "slots": {}}
-        self.hooked, self.active = {}, slots[0]
+        self.hooked, self.active, self.beat = {}, slots[0], BeatClock()
 
     def watch(self, slot, stat):
         self.hooked[slot] = stat
@@ -71,12 +103,15 @@ class ReadingEngine:
                                          {"state": "reading", "prompt_read": 0, "prompt_tokens": 0})
 
     def step(self, it, slot=7):
-        self.active = slot
-        try:
-            next(it)
-            return None
-        except StopIteration as e:
-            return e.value
+        self.active = slot                               # (which admission this step belongs to)
+        with unittest.mock.patch.object(QE, "time", self.beat):
+            # (the pump's own clock only, only while it runs this step: its empty-queue poll and its
+            #  10 s keep-alive beat are real-time waits between engine lines - hand-fed lines answer them)
+            try:
+                next(it)
+                return None
+            except StopIteration as e:
+                return e.value
 
 
 class Base(unittest.TestCase):
@@ -663,7 +698,7 @@ class SplitReadFollowsEngineFigure(Base):
     """P124v2 review round 5 (P2): a two-card layer split (each card half the layers, 78 passes each), one
     fresh 13,824-token read in three 4,608-token units, replayed as the engine really prints it: RHB lines
     every 230 ms from EITHER card's host points, done= the read's ONE shared figure - ReadProgress
-    (engines/qfn/include/strata/program/read_progress.hpp) gives no part credit while no boundary above a
+    (engines/qfn/include/maya/program/read_progress.hpp) gives no part credit while no boundary above a
     card's unit position has been revealed, so between boundaries done == pos0 - reused for BOTH cards and
     their pass fractions differ - and BRP steps carrying that figure at the chunk ends.  Before this round
     every such beat added its own share and the belt kept the MAX: the counter followed the leading card,

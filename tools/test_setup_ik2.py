@@ -73,12 +73,15 @@ class Names(unittest.TestCase):
         self.assertEqual(maya.choose_family(a, {}), "ik2")
 
     def test_defaults(self):
-        """The setup's config: the model's own sampling, its template's default level by name; a config written by
-        hand keeps the engine family's."""
+        """The setup's config: the model's own sampling, its template's default level by name.  Since u85 a config
+        written by hand gets that level too: is_ik2_mini reads its GGUF name and takes the "ik2-mini" row (upstream
+        v1.1.86's model_key rule) - the template's own 0.9, named; the family's "ik2" row is Inkling-2-Small's now,
+        whose template defaults the same way, and "auto" there would hand the deferred Small a level its template
+        names none of (serve/models.py's switch writes these values into a hand config as the setup wrote them)."""
         mini = {"exe": "/b/saguaro-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
         self.assertEqual(Q.model_defaults(mini), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         by_hand = {"exe": "build/saguaro-ik2", "args": ["--model", "Inkling-2-Mini-UD-Q4_K_XL.gguf"]}
-        self.assertEqual(Q.model_defaults(by_hand)[1], "auto")
+        self.assertEqual(Q.model_defaults(by_hand), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual(Q.config_label(mini), "Inkling 2 Mini · unsloth UD-Q4_K_XL")
         self.assertEqual(Q.config_key(mini), Q.IK2_QUANT)
 

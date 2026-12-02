@@ -770,6 +770,7 @@ CALL_END = "</tool_call>"
 FUNC_START = "<function="                       # Qwen's form: <function=NAME><parameter=P>V</parameter>...</function>
 ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # GLM's form: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
+_TOOL_PROTOCOL_MARKUP = re.compile(r"</?(?:arg_key|arg_value|tool_call|function|parameter)\b", re.IGNORECASE)
 
 
 def _arg_value(value: str, declared) -> object:
@@ -1220,6 +1221,9 @@ def inkling_messages(messages: list[dict]) -> list[dict]:
 INK_THINK, INK_TEXT, INK_CALL = "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>"
 INK_MODEL, INK_END, INK_EOS = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
 INK_OTHER_TEXT = ("<|content_tool_error|>", "<|content_invoke_tool_text|>")
+# Inkling 2, thinking off with the answer's text segment opened by the prompt (InklingRewriter's `note`): how much of
+# that first segment is held while it may still be the model's note of its reasoning.  A longer one is the answer's.
+IK2_NOTE_MAX = 1024
 
 
 class InklingRewriter:
@@ -1227,18 +1231,48 @@ class InklingRewriter:
     tool-call form with JSON values).  The model writes typed segments: <|content_thinking|> opens reasoning
     (THINK_AGAIN), <|content_text|> (and the tool-error / text-invoke kinds) opens answer text (</think> while
     reasoning is open), and a tool call is <|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}
-    <|end_message|>, which goes out whole at its end as <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..
-    </tool_call> with V JSON.  What stands between segments (the tool's name after <|message_model|>, <|end_message|>)
-    is dropped.  A mark split across deltas is held until it is whole."""
+    <|end_message|>, which goes out as <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..</tool_call> with V
+    JSON.  The call streams as it is written (_stream): <tool_call>NAME once the name and the opening of "args" are
+    there, then each argument - a string value piece by piece (OutputParser's "jstr" path sends those pieces on as the
+    call's tool_args), any other value once it is whole - so a client sees a long file being written instead of a
+    reasoning that seems to have stalled for minutes.  A body of any other shape goes out whole at its end, as before.
+    What stands between segments (the tool's name after <|message_model|>, <|end_message|>) is dropped.  A mark split
+    across deltas is held until it is whole.
+
+    `note` (thinking off, the prompt opened the answer's text segment: the server's IK2_TEXT_PREFILL): at effort 0 the
+    model - the original too - may still reason first, in that text segment, then close it and answer in a message of
+    its own: "The user is asking ... Paris.<|end_message|><|message_model|><|content_text|>Paris".  The first text
+    segment is held while it may be that note.  Another model message after it makes it the reasoning, read as with
+    thinking on (open until the next segment: </think> at its text, THINK_AGAIN never twice, a call closes it).  The
+    answer's end, a line break in it or IK2_NOTE_MAX characters make it the answer's text, as it always was (release()
+    lets it go early).  The answer's text is the same either way; only when it goes out differs."""
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
-    def __init__(self, thinking: bool = True):
+    def __init__(self, thinking: bool = True, note: bool = False):
         self.buf = ""
         self.mode = "lead"           # lead (before any segment) | think | text | name | call | between
         self.open = thinking         # the parser is in its reasoning state (it starts there when thinking)
         self.name = ""
         self.body = ""
+        self.streamed_calls = 0      # calls that went out as they were written (_stream)
+        self.armed = bool(note) and not thinking   # (the first segment, if it is text, is held: see the docstring)
+        self.note = None             # that segment's text while it is held, else None
+        self.noted = False           # a held segment went out as the reasoning
+        self._reset_stream()
+
+    def release(self) -> str:
+        """The held segment (`note`) as the answer's text - "" when none is held; nothing is held after it."""
+        self.armed = False
+        held, self.note = self.note, None
+        return held or ""
+
+    def _reset_stream(self):
+        self.sp = 0                  # how much of self.body the streaming scan has consumed
+        self.st = "head"             # head -> akey -> acolon -> aval -> astr -> ... -> after | off (whole at its end) | broken
+        self.streamed = False        # <tool_call>NAME has gone out: the call is being streamed
+        self.akey = ""               # the argument whose value comes next
+        self.esc = False             # (astr) the last character was a backslash
 
     def feed(self, text: str) -> str:
         self.buf += text
@@ -1263,10 +1297,15 @@ class InklingRewriter:
             return ""
         if self.mode == "call":
             self.body += s
-            return ""
+            return self._stream()
         if self.mode == "lead":      # (no segment opened: a model that answers plainly)
             self.mode = "text" if s.strip() else "lead"
+            if self.mode == "text":
+                self.armed = False   # (no segment of its own to hold)
             return (self._close() + s) if self.mode == "text" else ""
+        if self.note is not None and self.mode == "text":
+            self.note += s           # (the held segment: a line break or IK2_NOTE_MAX makes it the answer's text)
+            return self.release() if "\n" in s or len(self.note) >= IK2_NOTE_MAX else ""
         return s if self.mode in ("think", "text") else ""
 
     def _close(self) -> str:
@@ -1276,6 +1315,22 @@ class InklingRewriter:
         return ""
 
     def _mark(self, m: str) -> str:
+        if self.note is not None:
+            if m == INK_END:
+                self.mode = "between"  # (still held: what comes next decides)
+                return ""
+            if m == INK_MODEL:
+                # another model message after the held segment: that segment was the model's reasoning, open until
+                # the next segment closes it (its text, a call) - as with thinking on
+                held, self.note, self.noted, self.open = self.note, None, True, True
+                self.mode, self.name = "name", ""
+                return THINK_AGAIN + held
+            return self.release() + self._mark(m)   # (any other mark: the held text is the answer's, as before)
+        if self.armed and m != INK_MODEL:
+            self.armed = False         # (the prompt's own opening: its message, then its text segment - held)
+            if m == INK_TEXT:
+                self.mode, self.note = "text", ""
+                return self._close()
         if m == INK_THINK:
             self.mode = "think"
             if self.open:
@@ -1290,20 +1345,135 @@ class InklingRewriter:
             return ""
         if m == INK_CALL:
             self.mode, self.body = "call", ""
+            self._reset_stream()
             return ""
-        out = self._call() if self.mode == "call" else ""
+        out = self._end_call(final=False) if self.mode == "call" else ""
         self.mode = "between"          # <|end_message|> / the end of sampling: the segment is over
         return out
 
     def finish(self) -> str:
         """The end of the answer: a mark's partial text held back is text; a call still open goes out as far as it is
-        whole (an unfinished one as its text)."""
+        whole (an unfinished one as its text - or, already streaming, left open for OutputParser.finish, which ends a
+        call that was announced the way it ends any model's)."""
         rest, self.buf = self.buf, ""
-        out = self._text(rest)
+        out = self._text(rest) + self.release()   # (a segment still held: the answer's text, as before)
         if self.mode == "call":
-            out += self._call()
+            out += self._end_call(final=True)
             self.mode = "between"
         return out
+
+    # The streaming scan of a call body (see the class docstring).  It starts on the usual shape only - the name first,
+    # then , "args": and its opening brace; on anything else the body waits for its end and _call reads it whole.
+    _HEAD = re.compile(r'\s*\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+    _ARGS_OPEN = re.compile(r'\s*,\s*"args"\s*:\s*\{')
+    _STR = re.compile(r'"(?:[^"\\]|\\.)*"')
+    _WS = " \t\r\n"
+
+    def _stream(self) -> str:
+        b, out = self.body, []
+        dec = json.JSONDecoder()
+        while True:
+            if self.st == "head":
+                m = self._HEAD.match(b)
+                if m is None:
+                    if len(b) > 256 or (b.lstrip() and not b.lstrip().startswith("{")):
+                        self.st = "off"          # not the usual head: the whole body at its end
+                    return ""
+                a = self._ARGS_OPEN.match(b, m.end())
+                if a is None:
+                    if len(b) - m.end() > 32:    # (', "args": {' is far shorter: another shape)
+                        self.st = "off"
+                    return ""
+                name = json.loads('"' + m.group(1) + '"') or self.name.strip()
+                if not name:
+                    self.st = "off"
+                    return ""
+                out.append(self._close() + CALL_START + name)
+                self.streamed, self.sp, self.st = True, a.end(), "akey"
+                self.streamed_calls += 1
+            elif self.st == "akey":
+                while self.sp < len(b) and (b[self.sp] in self._WS or b[self.sp] == ","):
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                if b[self.sp] == "}":
+                    self.sp += 1
+                    self.st = "after"
+                    break
+                k = self._STR.match(b, self.sp)
+                if k is None:
+                    if b[self.sp] != '"':
+                        self.st = "broken"
+                    break                        # (a key still arriving)
+                try:
+                    self.akey = json.loads(k.group())
+                except ValueError:
+                    self.st = "broken"
+                    break
+                self.sp, self.st = k.end(), "acolon"
+            elif self.st == "acolon":
+                while self.sp < len(b) and b[self.sp] in self._WS:
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                if b[self.sp] != ":":
+                    self.st = "broken"
+                    break
+                self.sp, self.st = self.sp + 1, "aval"
+            elif self.st == "aval":
+                while self.sp < len(b) and b[self.sp] in self._WS:
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                head = ARG_KEY + self.akey + ARG_KEY_END + ARG_VAL
+                if b[self.sp] == '"':            # a string: its JSON goes out as it is written
+                    out.append(head + '"')
+                    self.sp, self.st, self.esc = self.sp + 1, "astr", False
+                    continue
+                try:                             # anything else whole, once what ends a member follows it: "1500" may
+                    v, e = dec.raw_decode(b, self.sp)   # still become 1500.5, "tr" true (a prefix decodes, or fails)
+                except ValueError:
+                    break
+                j = e
+                while j < len(b) and b[j] in self._WS:
+                    j += 1
+                if j >= len(b) or b[j] not in ",}":
+                    break
+                out.append(head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
+                self.sp, self.st = e, "akey"
+            elif self.st == "astr":
+                j, esc = self.sp, self.esc
+                while j < len(b):
+                    c = b[j]
+                    if esc:
+                        esc = False
+                    elif c == "\\":
+                        esc = True
+                    elif c == '"':
+                        break
+                    j += 1
+                # "<" only ever stands in a string: as \u003c it can never be read as the start of a tag
+                out.append(b[self.sp:j].replace("<", "\\u003c"))
+                self.esc = esc
+                if j >= len(b):
+                    self.sp = j
+                    break
+                out.append('"' + ARG_VAL_END)
+                self.sp, self.st = j + 1, "akey"
+            else:                                # after / off / broken: nothing more streams
+                break
+        return "".join(out)
+
+    def _end_call(self, final: bool) -> str:
+        """The call's segment is over (<|end_message|>, or the end of the answer when `final`)."""
+        if not self.streamed:
+            return self._call()                  # the whole body, as before: a call, or its text
+        out = self._stream()
+        if final:
+            return out                           # (cut off inside: OutputParser.finish closes the announced call)
+        if self.st == "astr":
+            out += '"' + ARG_VAL_END             # (the message ended inside a string: it ends there)
+        return out + CALL_END
 
     def _call(self) -> str:
         try:
@@ -1325,7 +1495,8 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
-                 token_only_end: bool = False, inkling: bool = False):
+                 token_only_end: bool = False, inkling: bool = False,
+                 inkling_note: bool = False, quoted_think_end: bool = False, reject_tool_protocol: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1334,10 +1505,13 @@ class OutputParser:
         # MiniMax's </mm:think>, Hy4's suffixed tag and QFN's are single tokens too); a vocabulary with none - Inkling
         # 2, whose reasoning ends at segment marks - keeps the text search.
         self.token_only_end = token_only_end
+        self.reject_tool_protocol = reject_tool_protocol
+        self.quoted_think_end = quoted_think_end   # (#1407: a template whose thinking ends as text keeps a quoted tag)
+        self._think_tail = ""
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
-            InklingRewriter(thinking) if inkling else None   # (Inkling 2: its typed segments)
+            InklingRewriter(thinking, note=inkling_note) if inkling else None   # (Inkling 2: its typed segments)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
@@ -1390,6 +1564,24 @@ class OutputParser:
             self.fence, self.line, self.ticks = snap
 
     @property
+    def holding(self) -> bool:
+        """Inkling 2, thinking off: the answer's first text segment is held while it may be the model's note of its
+        reasoning (InklingRewriter's `note`)."""
+        return isinstance(self.dsml, InklingRewriter) and self.dsml.note is not None
+
+    @property
+    def noted(self) -> bool:
+        """... and a held segment went out as the reasoning (another model message followed it)."""
+        return isinstance(self.dsml, InklingRewriter) and self.dsml.noted
+
+    def release(self) -> list[Event]:
+        """A held segment (holding) goes out now, as the answer's text - where the server ends or judges the answer
+        before finish() (the loop guard's stop, an engine error).  [] when nothing is held."""
+        if self.finished or not self.holding:
+            return []
+        return self._feed(self.dsml.release())
+
+    @property
     def call_opened(self) -> bool:
         """A tool call is being read (its body): inside one, even quoted markers are the call's text."""
         return self.state == "call"
@@ -1401,6 +1593,8 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sunknown = None
+        self.sjval = None            # pieces of an undeclared jstr value, held with its prefix (see _jval)
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
 
@@ -1408,10 +1602,37 @@ class OutputParser:
         self.scall = ToolCall(name=name, arguments={})
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        parameters = (self.schemas.get(name) or {}).get("parameters") or {}
+        props = parameters.get("properties") or {}
         self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+        self.scheck_unknown = (self.reject_tool_protocol and bool(props)
+                               and parameters.get("additionalProperties", False) is False
+                               and not parameters.get("patternProperties"))
         out.append(Event("tool_start", call=self.scall))
         args("{")
+
+    def _raw_prefix(self, value) -> str:
+        if self.sunknown is None:
+            return ""
+        name, prefix = self.sunknown
+        self.sunknown = None
+        if isinstance(value, str) and _TOOL_PROTOCOL_MARKUP.search(value):
+            raise ValueError("Generated tool call does not match the expected arguments: "
+                             f"undeclared field {name[:80]!r} contains serialized tool markup")
+        return prefix
+
+    def _jval(self, tail: str) -> str:
+        """The held pieces of an undeclared field whose value streams as a quoted string (the jstr arm):
+        nothing of it may go out before _raw_prefix has checked the whole value and released the "name":
+        it held - `tail` completes the JSON text for the decode when the call ended inside the string."""
+        pieces = self.sjval or ""
+        self.sjval = None
+        whole = pieces + tail
+        try:
+            v = json.loads(whole)
+        except ValueError:
+            v = whole
+        return self._raw_prefix(v) + pieces
 
     def _scan(self) -> list[Event]:
         """Advance the streaming view of the call body in self.buf (see stream_tools)."""
@@ -1455,7 +1676,12 @@ class OutputParser:
                 if not after[v0:].startswith(ARG_VAL):
                     return out
                 pname = stripped[len(ARG_KEY):k1].strip()
-                args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
+                prefix = ("" if self.sfirst else ",") + json.dumps(pname) + ":"
+                if self.scheck_unknown and pname not in self.sdeclared:
+                    # Wait for the value before sending an undeclared field to the client.
+                    self.sunknown = (pname, prefix)
+                else:
+                    args(prefix)
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
                 if self.sdeclared.get(pname) == "string":
@@ -1515,9 +1741,15 @@ class OutputParser:
                 # DsmlRewriter's value: JSON string content between quotes as it is written (its closing quote comes
                 # with the end tag), or a string="false" value whole.  A value that is not complete yet is a string's:
                 # its pieces go out as they are (issue #403); one that arrives complete takes the raw path.
+                # An undeclared field holds its pieces with its prefix (see _jval): #403 streams values the client
+                # is entitled to, not the markup a held field must be checked for first.
                 end = rest.find(self.vend)
                 if end >= 0 and self.sval_started:
-                    args(rest[:end])                 # (its last piece and the closing quote)
+                    if self.sunknown is not None:
+                        self.sjval = (self.sjval or "") + rest[:end]
+                        args(self._jval(""))         # (check + prefix + the pieces, in order)
+                    else:
+                        args(rest[:end])             # (its last piece and the closing quote)
                     self.sp += end + len(self.vend)
                     self.ss = "between"
                     continue
@@ -1526,7 +1758,10 @@ class OutputParser:
                     continue
                 if not rest or (not self.sval_started and rest[0] != '"'):
                     return out                       # (a string="false" value: complete at its end tag)
-                args(rest)
+                if self.sunknown is not None:
+                    self.sjval = (self.sjval or "") + rest
+                else:
+                    args(rest)
                 self.sp += len(rest)
                 self.sval_started = True
                 return out
@@ -1544,7 +1779,7 @@ class OutputParser:
                     v = json.loads(value)
                 except ValueError:
                     v = value
-                args(json.dumps(v, ensure_ascii=False))
+                args(self._raw_prefix(v) + json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(self.vend)
                 self.ss = "between"
             else:
@@ -1556,10 +1791,13 @@ class OutputParser:
         if self.scall is None or self.ss == "done":
             return out
         tail = ""
-        if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
+        if self.ss == "str":
             tail += '"'
+        elif self.ss == "jstr" and self.sval_started:
+            tail += (self._jval('"') if self.sunknown is not None else "") + '"'
         elif self.ss in ("raw", "jstr"):
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            value = self.buf[self.sp:].strip("\n")
+            tail += self._raw_prefix(value) + json.dumps(value)
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
@@ -1592,7 +1830,11 @@ class OutputParser:
             delta = self.dsml.feed(delta)
         return self._feed(delta)
 
-    def _feed(self, delta: str) -> list[Event]:
+    def _reasoning(self, text: str) -> Event:
+        self._think_tail = (self._think_tail + text[-2:])[-2:]
+        return Event("reasoning", text)
+
+    def _feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.finished:
             return []
         self.buf += delta
@@ -1610,12 +1852,24 @@ class OutputParser:
                 if i < 0:
                     keep = self._hold(self.buf, (THINK_END,))
                     if len(self.buf) > keep:
-                        out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
+                        out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 if i:
-                    out.append(Event("reasoning", self.buf[:i]))
-                self.buf = self.buf[i + len(THINK_END):]
+                    out.append(self._reasoning(self.buf[:i]))
+                    self.buf = self.buf[i:]
+                after = self.buf[len(THINK_END):]
+                if self.quoted_think_end:
+                    # GLM can use the same token for a literal and for the protocol boundary.
+                    before, quote = self._think_tail[-2:-1], self._think_tail[-1:]
+                    if quote in ("`", '"', "'") and (not before or before.isspace() or before in "([{<=:,;"):
+                        if not after and not final:
+                            return out
+                        if after.startswith(quote):
+                            out.append(self._reasoning(THINK_END))
+                            self.buf = after
+                            continue
+                self.buf = after
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
@@ -1726,6 +1980,8 @@ class OutputParser:
         if self.finished:
             return []
         out = self._feed(self.dsml.finish()) if self.dsml is not None else []
+        if self.state == "reasoning" and self.quoted_think_end and self.buf:
+            out += self._feed("", final=True)
         if self.finished:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:

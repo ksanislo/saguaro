@@ -12,6 +12,7 @@ A fourth (section 4) keeps a load from holding memory that no context is using.
 | `tools/maya_nightly.py` | per machine and model, every night: answers and speed against the previous release | yes |
 | `tools/mem_vs_ctx.py <config>` | does the model hold the same memory at load whatever `--max-context` says | yes (two loads) |
 | `tools/refresh_prices.py` | before cutting the release: refill the shipped Saved-line price fallback `data/api-prices.json` from OpenRouter's public model list (the file's `match`, `api`, `peak` and ids stay as written; docs/SETTINGS.md) | no |
+| `tools/check_pre75.py` | do the CUDA sources the Pascal builds compile (saguaro-ik2, engines/qfn) keep every sm_70+ device intrinsic (`__nanosleep`, wmma, mma.sync / cp.async PTX, ...) inside a guard that excludes `__CUDA_ARCH__ < 700` - run it in CI (every push, `tests.yml`), and build QFN and ik2 for sm_61 on the P40 box before cutting a release: GitHub's runners cannot build CUDA for sm_61, and 1.2.5 shipped an unguarded `__nanosleep` in saguaro-ik2 that way | no |
 
 The first three sit on `./saguaro.sh --bench` (the speed-test standard: quiet machine, GPU lock, warm-up, 3 answers of
 256 tokens, the 2K / 8K prompts, greedy, thinking off, and after them 1 / 2 / 4 different 2K prompts sent together
@@ -229,13 +230,20 @@ What still needs a person:
 - A `DIFF` that is meant (an answer-changing fix): decide, then capture again.
 - The loop test, vision, tool calls, long context (32K and the deep points), the dashboard - the bench's requests do
   not cover them.
-- Every install's page, on every machine: `python3 tools/page_check.py http://127.0.0.1:<port>` - it loads the page
-  in headless chromium and fails on any uncaught error or console error, or when neither the shell nor the loading
-  screen draws (1.2.2 shipped a page that died on load while every API smoke passed - none of them opened the page).
+- Every install's page, on every machine: `python3 tools/page_check.py http://127.0.0.1:<port>` - it loads every
+  page the server serves - the chat, and the Models, Monitor and Settings views (`#models`, `#monitor`,
+  `#settings`) - in headless chromium and fails on any uncaught error, console error or failed request, or when a
+  page draws its shell without its own view (or without even the loading screen: 1.2.2 shipped a page that died
+   on load while every API smoke passed - none of them opened the page; W2 widened the one page load to every
+   page, since the views break on their own). A loaded model is the precondition: while the model is still loading
+   every page answers with the loading screen, which passes on its own, so a machine whose model never loads shows
+   four PASS lines without exercising a view - run the line once the page says the model is up.
   Where a machine uses llama-swap, the page of the install it runs as well - that server's own port, with
   llama-swap holding it loaded (the page only answers while the Saguaro runs); `--key-file <the install's key file>`
   proves the install's key against `/v1/models` too (the page renders without it - the app asks inside). A PC with
-  no chromium prints SKIP and exits 0: open that page by hand there.
+  no chromium prints SKIP and exits 0: open that page by hand there. The tools suite (always run, section 1) runs
+  the same check against the mock engine (`tools/test_page_check.py`), so a page break is caught even where no
+  machine ran the line by hand - it skips itself cleanly when that PC has no chromium.
 - The load-memory check: `python3 tools/mem_vs_ctx.py <config>` per engine, on the smallest-RAM machine that
   runs the model - never only on a big one (section 4; QFN's FAIL is the known state until P124e lands).
 - Sampling: the saved answers are greedy; nothing here checks the sampler.

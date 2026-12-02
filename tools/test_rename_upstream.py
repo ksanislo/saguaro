@@ -33,6 +33,16 @@ def run(*files):
 def upstream(rel):
     """v1.1.78's own text for a path (the M1 intake's input; the tag is local, git only)"""
     got = subprocess.run(["git", "show", f"v1.1.78:{rel}"], cwd=ROOT, capture_output=True, text=True)
+    if got.returncode != 0 and "invalid object name" in got.stderr:   # (a checkout without upstream's tags: CI)
+        raise unittest.SkipTest("upstream tag v1.1.78 is not in this checkout")
+    assert got.returncode == 0, got.stderr
+    return got.stdout
+
+
+def committed(rel, sha):
+    """our committed text for a path at a commit - the text the hand-rename left; a later prose edit in the
+    working copy is no fault of the tool, which is only asked to reproduce the rename"""
+    got = subprocess.run(["git", "show", f"{sha}:{rel}"], cwd=ROOT, capture_output=True, text=True)
     assert got.returncode == 0, got.stderr
     return got.stdout
 
@@ -301,7 +311,9 @@ class M1FromV1178(unittest.TestCase):
     def test_settings_lines_match_our_commit(self):
         for rel, needle in (("src/core/vram_late.hpp", "SAGUARO_VRAM_LATE_MB=0 turns this off"),
                             ("src/ds4/ds4_model.cu", 'std::getenv("SAGUARO_DS4_PROMPT_SKIP")'),
-                            ("src/core/glm_window.cu", "SAGUARO_GLM_DSA_SCORE2's kernel")):   # the 02c95f94a comment
+                            # a comment mention, as 02c95f94a's was: that one's sentence was re-indented and re-wrapped
+                            # by our tree since (the block moved), so a line of it no longer stands for the rename
+                            ("src/core/glm_window.cu", "SAGUARO_GLM_WIN_MLA=0: mla() per token")):
             with self.subTest(rel, needle=needle):
                 self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
 
@@ -312,13 +324,17 @@ class M1FromV1178(unittest.TestCase):
                 self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
 
     def test_name_and_brand_lines_match_our_commit(self):
-        for rel, needle in (("docs/RELEASE-CHECKS.md", "sit on `./saguaro.sh --bench`"),               # b2e85aa52
-                            ("docs/RELEASE-CHECKS.md", "`saguaro-nightly.json` in the checkout"),
-                            ("docs/SETUP.md", "Saguaro checks the Installer"),                          # 2d4246a26
-                            ("docs/SETUP.md", "restart Saguaro"),
-                            ("src/core/glm_fast_path.cu", "saguaro.py --speed-calibration marks")):    # a4a45bd71
+        # the commit column: HEAD where the line still reads as the hand-rename left it, and the commit that
+        # made the rename where the prose was edited afterwards - 27f3266e0 (P124n nit 8) turned "All three sit
+        # on" into "The first three" and re-wrapped the bench sentence in docs/RELEASE-CHECKS.md; the tool is
+        # not asked to undo that edit, only to reproduce the rename onto the text the intake commit left
+        for rel, needle, sha in (("docs/RELEASE-CHECKS.md", "sit on `./saguaro.sh --bench`", "b2e85aa52"),
+                                 ("docs/RELEASE-CHECKS.md", "`saguaro-nightly.json` in the checkout", "HEAD"),
+                                 ("docs/SETUP.md", "Saguaro checks the Installer", "HEAD"),              # 2d4246a26
+                                 ("docs/SETUP.md", "restart Saguaro", "HEAD"),
+                                 ("src/core/glm_fast_path.cu", "saguaro.py --speed-calibration marks", "HEAD")):  # a4a45bd71
             with self.subTest(rel, needle=needle):
-                self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, (ROOT / rel).read_text()))
+                self.assertEqual(self.line(rel, needle, self.texts[rel]), self.line(rel, needle, committed(rel, sha)))
 
     def test_idempotent_on_the_upstream_text(self):
         again = {rel: [Path(rel), renv.family_of(Path(rel)), self.texts[rel], False, False] for rel in self.FILES}

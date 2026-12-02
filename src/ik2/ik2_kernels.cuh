@@ -197,12 +197,66 @@ void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, in
 /// does not hold; the token path's expert kernels leave such a pick's row alone.  two_take_rows: the rows of GPU 0's
 /// picks marked kHeldElsewhere (blob [S]) taken from GPU 1's rows (other [S][C], copied over) into y [S][C].
 constexpr uintptr_t kHeldElsewhere = 1;
-void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s);
+/// Three GPUs or more (GPUs 1 .. N-1 each hold a share of the experts): which of them a pick's row comes from.  hold
+/// [E] (the layer's, on GPU 0): 1 + the index of the GPU among them that holds the expert, 0 none; top: the picks'
+/// experts (route_token's top [K], a window's ids [S]).  A take with mark m fills only the rows of the picks hold says
+/// m for - one take per GPU, each its own rows.  hold null (two GPUs): every pick marked kHeldElsewhere.
+struct HeldBy {
+    const int* top = nullptr;
+    const uint8_t* hold = nullptr;
+    int mark = 0;
+};
+void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s,
+                   HeldBy h = {});
 /// ... for a verify window: group_route's groups (blob / n / row [G]) - the members' rows of the groups marked
 /// kHeldElsewhere from other [S][C] into y [S][C].  The window's expert kernels (experts_block_gu / _down,
-/// experts_*_mem) leave such a group, and one with a null block, alone.
+/// experts_*_mem) leave such a group, and one with a null block, alone.  (h.top: the window's ids [S], a group's
+/// expert that of its first member's row)
 void two_take_rows_g(const uint8_t* const* blob, const int* n, const int* row, const float* other, int G, int C,
-                     float* y, cudaStream_t s);
+                     float* y, cudaStream_t s, HeldBy h = {});
+
+/// Two GPUs, a visit's hand-off through host memory both map (maya-ik2, SAGUARO_IK2_PEER_DIRECT_SIGNAL=1; CUDA, NVIDIA sm_70 and newer):
+/// a ring of kMailSlots slots, each holding a visit's x [C] and router logits [E], its rows [K][C], and two words that
+/// carry the visit's number n (1, 2, ..) - the slot's "free again" once GPU 1 read the message, the rows' once GPU 1
+/// wrote them.  GPU 0 writes the message and GPU 1 is woken by an event (the host waits its stream on it); GPU 0 takes the
+/// rows by waiting for the rows word.  A word of host memory another GPU writes is read again each time (never a line
+/// kept from a read before) and written through.  A wait is bounded: out of time (kMailWaitNs) the kernel puts n into
+/// err, which the host reads once the token is done.  mail_layout: where each of them is in a slot (the words each on a
+/// line of 128 bytes of its own).
+constexpr int kMailSlots = 4;
+constexpr unsigned long long kMailWaitNs = 5000000000ull;   // (5 s: a hand-off is tens of microseconds)
+struct MailLayout {
+    size_t x = 0, logits = 0, rows = 0;            // in a slot: the visit's x, its router logits, its rows
+    size_t freed = 0, rows_word = 0;               // in a slot: the visit's number, once each is in place
+    size_t slot = 0;                               // a slot's bytes
+    size_t ring = 0;                               // the slots' bytes
+    size_t err = 0;                                // after them, on a line of its own
+};
+MailLayout mail_layout(int C, int E, int K, int max_t = 1);
+/// GPU 0, visit n: waits for the slot's freed word to read free_n (n - kMailSlots: the visit that used the slot last was
+/// read; 0 on the first turn), writes x and the logits into the slot (its writes through to the host memory by the end).
+void mail_send(const float* x, const float* logits, int C, int E, float* slot_x, const unsigned* freed, unsigned n,
+               unsigned free_n, unsigned* err, cudaStream_t s);
+/// GPU 1, visit n, its stream ordered after GPU 0's mail_send (the host waits it on an event): copies the slot's x and
+/// logits into its own memory (x, the logits), sets the slot's freed word to n.
+void mail_recv(const float* slot_x, int C, int E, float* x, float* logits, unsigned* freed, unsigned n, cudaStream_t s);
+/// GPU 1, visit n, its picks run (y [K][C] on its device): the rows of the slots it ran (blob [K]: a block's pointer -
+/// not a null, not kHeldElsewhere) written into the slot's rows; the slot's rows word set to n.
+void mail_publish(const uint8_t* const* blob, const float* y, int K, int C, float* rows, unsigned* rows_word, unsigned n,
+                  cudaStream_t s);
+/// Grouped form of mail_publish for a verify window (groups 0..G-1 from group_route).
+void mail_publish_g(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* y, int G, int C,
+                    float* rows, unsigned* rows_word, unsigned visit_n, cudaStream_t s);
+/// GPU 0, visit n: the rows of its picks marked kHeldElsewhere (blob [K]) taken from the slot's rows into y [K][C].  A
+/// block with no such pick leaves at once - most visits have none (GPU 1 holds the experts the profile picks rarely);
+/// one with waits for the rows word to read n.
+void two_take_rows_mail(const uint8_t* const* blob, const float* rows, const unsigned* rows_word, unsigned n, int S, int C,
+                        float* y, unsigned* err, cudaStream_t s, HeldBy h = {});
+/// Grouped form of two_take_rows_mail for a verify window.  (Three GPUs or more: a ring for each of GPUs 1 .. N-1,
+/// one take each with its mark - HeldBy above; a pick another GPU holds is neither taken nor waited for.)
+void two_take_rows_mail_g(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* rows,
+                          const unsigned* rows_word, unsigned visit_n, int G, int C, float* y, unsigned* err,
+                          cudaStream_t s, HeldBy h = {});
 
 /// y = a + b, n values (y may alias either).
 void add(const float* a, const float* b, size_t n, float* y, cudaStream_t s);
@@ -400,7 +454,8 @@ struct MvAlt {
     int r0 = 0, n = 0;
 };
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
-/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).
+/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).  Volta (sm_70):
+/// the same values on mma.m8n8k4 (K a multiple of 32, q aligned to 8 bytes, x to 16).
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
@@ -573,12 +628,16 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 // ---- the weights' decodes (ggml's block types; values exactly ggml's dequantize_row_*, then rounded to the output)
 
 /// ggml type ids of the blocks these decode.
-constexpr int kQ5_0 = 6, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kIQ3_XXS = 18, kIQ4_NL = 20, kIQ4_XS = 23, kNVFP4 = 40;
+constexpr int kQ5_0 = 6, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
+               kIQ1_S = 19, kIQ4_NL = 20, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
+/// The Q6_K column products' input scratch (16 x 8 x 8192 floats) on the current GPU, allocated now (else at their
+/// first use): before an expert tier takes the GPU's memory or a CUDA graph is captured.
+void q6k_cols_reserve();
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
