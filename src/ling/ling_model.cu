@@ -3,6 +3,7 @@
 #include "ling_model.hpp"
 
 #include "ling_dense.hpp"
+#include "ling_elastic.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
@@ -324,32 +325,42 @@ static bool ling_env_on(const char* name, bool dflt) {
 // Lay out (and VA-reserve, costing nothing) the ctx-wide lat/k_pe regions of every MLA layer this GPU owns, plus
 // the MTP block's own when it will load.  load_layer_weights finds l.lat / l.k_pe here instead of cudaMalloc-ing
 // them per layer; backing follows the conversation (kv_back_gpu), so a context that is not in use costs nothing.
-void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b) {
+// with_drafter (LF1): this GPU hosts the drafter, so the reservation is sized through the two regions the MTP
+// block registers below - the reservation is made once, and a granule standing outside it can never be mapped
+// (the 12-02 T4 smoke: the drafter's span began at the trunk span's end and its first backing failed).
+void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b, bool with_drafter) {
     const size_t gran = gp.gran;
     gp.kv_lat_row = lat_row_b;
     gp.kv_kpe_row = kpe_row_b;
     size_t va = 0;
     auto add = [&](Layer& l) {
-        const uint64_t o1 = align_up(va, gran);
-        va = (size_t) o1 + align_up((size_t) o_.ctx * lat_row_b, gran);
-        const uint64_t o2 = align_up(va, gran);
-        va = (size_t) o2 + align_up((size_t) o_.ctx * kpe_row_b, gran);
+        elastic::Region r[2];
+        uint64_t va_end = 0;
+        elastic::mla_pair((uint64_t) va, (size_t) o_.ctx, lat_row_b, kpe_row_b, gran, r, &va_end);
         Gpu::ElasticRegion r1;
-        r1.off = o1;
-        r1.cap = o2 - o1;
+        r1.off = r[0].off;
+        r1.cap = r[0].cap;
         r1.row = lat_row_b;
         r1.h.assign(r1.cap / gran, 0);
         Gpu::ElasticRegion r2;
-        r2.off = o2;
-        r2.cap = va - o2;
+        r2.off = r[1].off;
+        r2.cap = r[1].cap;
         r2.row = kpe_row_b;
         r2.h.assign(r2.cap / gran, 0);
         l.el_kv = (int) gp.kv_reg.size();
         gp.kv_reg.push_back(std::move(r1));
         gp.kv_reg.push_back(std::move(r2));
+        va = (size_t) va_end;
     };
     for (int il = gp.l0; il < gp.l1; ++il)
         if (!c_.kda[il]) add(layers_[(size_t) il]);   // (c_.kda, not l.kda: the layer threads set that after this)
+    if (with_drafter) {   // (address space only here: the MTP block registers and backs the regions themselves,
+                          //  at the same offsets - elastic::mla_pair is the one arithmetic both sides run)
+        elastic::Region r[2];
+        uint64_t va_end = 0;
+        elastic::mla_pair((uint64_t) va, (size_t) o_.ctx, lat_row_b, kpe_row_b, gran, r, &va_end);
+        va = (size_t) va_end;
+    }
     if (!vmm::reserve(&gp.kv_base, va, gran))
         throw std::runtime_error("saguaro ling: CUDA" + std::to_string(gp.dev) +
                                  ": could not reserve the context's address space for the elastic K/V");
@@ -1293,9 +1304,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         // first prefill's cudaMemGetInfo-based plans see the VRAM it really costs.
         const size_t lat_row_b = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
         const size_t kpe_row_b = (size_t) R * sizeof(uint16_t);
-        for (auto& gp : gpus_) {
+        // The drafter's cache joins ONE card's reservation when the MTP block loads below (the same choice of card
+        // it makes); that card's reservation is sized for it up front (LF1: a granule outside the reserved span
+        // cannot be mapped, and the trunk span ended exactly where the drafter's began).
+        const bool mtp_here = o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty();
+        const int mtp_gi = (o_.tp && ngpu > 1) ? 0 : ngpu - 1;
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
             set_dev(gp.dev);
-            kv_reserve_gpu(gp, lat_row_b, kpe_row_b);
+            kv_reserve_gpu(gp, lat_row_b, kpe_row_b, mtp_here && gi == mtp_gi);
             int64_t t0 = std::min<int64_t>(o_.ctx, 4096);
             for (;;) {
                 if (kv_back_gpu(gp, t0)) break;
@@ -1720,25 +1737,26 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         mtp_.layer.dev_idx = (o_.tp && ngpu > 1) ? 0 : (ngpu - 1);
         mtp_.layer.kda = false;
-        if (elastic_kv_) {   // (the drafter's own cache joins the last GPU's reservation: the same grow hooks cover it)
-            const uint64_t o1 = align_up(glast.kv_va, glast.gran);
-            const uint64_t c1 = align_up((uint64_t) o_.ctx * glast.kv_lat_row, glast.gran);
-            const uint64_t o2 = o1 + c1;   // (already granule-aligned: o1 and c1 both are)
-            const uint64_t c2 = align_up((uint64_t) o_.ctx * glast.kv_kpe_row, glast.gran);
+        if (elastic_kv_) {   // (the drafter's own cache joins the last GPU's reservation: the same grow hooks cover
+                             //  it, and kv_reserve_gpu sized that reservation through these two regions up front)
+            elastic::Region dr[2];
+            uint64_t va_end = 0;
+            elastic::mla_pair((uint64_t) glast.kv_va, (size_t) o_.ctx, glast.kv_lat_row, glast.kv_kpe_row,
+                              glast.gran, dr, &va_end);
             Gpu::ElasticRegion r1;
-            r1.off = o1;
-            r1.cap = c1;
+            r1.off = dr[0].off;
+            r1.cap = dr[0].cap;
             r1.row = glast.kv_lat_row;
-            r1.h.assign(c1 / glast.gran, 0);
+            r1.h.assign(dr[0].cap / glast.gran, 0);
             Gpu::ElasticRegion r2;
-            r2.off = o2;
-            r2.cap = c2;
+            r2.off = dr[1].off;
+            r2.cap = dr[1].cap;
             r2.row = glast.kv_kpe_row;
-            r2.h.assign(c2 / glast.gran, 0);
+            r2.h.assign(dr[1].cap / glast.gran, 0);
             mtp_.layer.el_kv = (int) glast.kv_reg.size();
             glast.kv_reg.push_back(std::move(r1));
             glast.kv_reg.push_back(std::move(r2));
-            glast.kv_va = (size_t) (o2 + c2);
+            glast.kv_va = (size_t) va_end;   // (== the size kv_reserve_gpu reserved when this GPU hosts the drafter)
             const int64_t had = glast.kv_backed;   // (back the drafter's two regions to the span the others hold)
             glast.kv_backed = 0;
             if (!kv_back_gpu(glast, had < 128 ? 128 : had))

@@ -542,7 +542,8 @@ private:
     void kv_reuse_release();
     void* host_alloc(Gpu& g, size_t bytes);
     // ---- elastic state (growable K/V, give-way expert pool, elastic YaRN) ----
-    void kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b);  // VA for the whole ctx, backed from 0
+    void kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b,
+                        bool with_drafter);  // VA for the whole ctx (+ the drafter's pair when this GPU hosts it), backed from 0
     bool kv_back_gpu(Gpu& gp, int64_t tok_end);  // back tokens [0, tok_end); the expert pool gives way if asked
     void kv_unback_gpu(Gpu& gp, int64_t tok_end);  // hand the backing above tok_end back (a refused grow's roll-back)
     void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
