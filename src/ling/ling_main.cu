@@ -42,6 +42,7 @@
 #include <string>
 #include <vector>
 
+
 namespace {
 
 std::vector<int> parse_ints(const std::string& buf) {
@@ -940,21 +941,28 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     vg->image_token, vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels,
                     vg->min_pixels, model.vision_room(), model.vision_room_bytes() >> 20);
     }
-    // Restore points: in-memory rolling cache + optional disk persistence across restarts.
+    // Restore points: in-memory rolling cache + disk persistence across restarts, in the default folder beside the
+    // model unless --restore-dir named another (empty = memory only; see main).
     // Measured before READY: the READY line's words name what the cut lines below really keep.
+    // The slot count budgets the KDA-only snapshot; the byte budget below budgets what a snapshot really holds,
+    // MLA rows included (every push carries them once a restore folder exists, the default), so long prompts
+    // cannot run the rolling cache past the headroom measured here - context not in use costs nothing.
     const size_t snap_bytes = model.kda_snapshot_bytes();
     const uint64_t avail_after = hy4::ram_available();
     const uint64_t total_ram = hy4::ram_total();
     const uint64_t snap_headroom = std::max<uint64_t>(4ULL << 30, total_ram / 10);
+    uint64_t snap_budget = 0;   // bytes the whole cache may hold (0 = not measured: count cap only, the old way)
     size_t max_snaps = 0;
     if (snap_bytes > 0) {
         if (avail_after == 0) max_snaps = 2;
         else if (avail_after > snap_headroom) {
-            const uint64_t budget = std::min<uint64_t>((avail_after - snap_headroom) / 20, 2ULL << 30);
-            max_snaps = std::min<size_t>((size_t) (budget / snap_bytes), 24);
+            snap_budget = std::min<uint64_t>((avail_after - snap_headroom) / 20, 2ULL << 30);
+            max_snaps = std::min<size_t>((size_t) (snap_budget / snap_bytes), 24);
         }
     }
     std::deque<ling::Model::KdaSnapshot> snaps;
+    uint64_t snap_ram = 0;   // bytes of host RAM `snaps` pins (ling::sys::restore_snapshot_ram_bytes)
+    bool snap_budget_said = false;
     const std::string& rdir = model.opts().restore_dir;
 
     // READY: the words serve/server.py reads (serve/server.py:1684-1704), and this engine keeps each one.
@@ -982,12 +990,17 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::vector<std::string> skipped;
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
+        for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
         for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
         std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
                      rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
+
+    // The prefix rule (pics matching too) and the deepest-prefix scan both live in ling_restore.hpp now, unit-
+    // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
+    // a cut read stands when its state is kept, deepest wins and a tie goes to the newest snapshot.
 
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
@@ -1003,7 +1016,28 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
             }
         }
-        if (snaps.size() >= max_snaps) snaps.pop_front();
+        // The byte budget over the count: hold the cache within the measured headroom however deep its snapshots
+        // go (the oldest give way first; a snapshot bigger than the whole budget is not held in memory at all -
+        // it stays on disk where it was just written, and shallower points keep working).
+        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(sp);
+        if (snap_budget > 0 && nb > snap_budget) {
+            if (!snap_budget_said) {
+                snap_budget_said = true;
+                std::fprintf(stderr, "ling restore: a %zu MiB snapshot exceeds the %zu MiB RAM budget; "
+                                     "the cache keeps its shallower points\n",
+                             (size_t) (nb >> 20), (size_t) (snap_budget >> 20));
+            }
+            return;
+        }
+        while (snaps.size() >= max_snaps) {
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snaps.pop_front();
+        }
+        while (snap_budget > 0 && !snaps.empty() && snap_ram + nb > snap_budget) {
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snaps.pop_front();
+        }
+        snap_ram += nb;
         snaps.push_back(std::move(sp));
     };
 
@@ -1564,6 +1598,7 @@ int main(int argc, char** argv) {
     int top_k = 40;
     unsigned seed = 42;
     bool print_text = false, no_stop = false, mtp_check = false, serve_mode = false;
+    bool restore_dir_named = false;   // the command named --restore-dir (its empty value too: that one means OFF)
     int spec_k = 0;           // 0=off, 1..3=fixed max drafts, -1=auto
     bool draft_measure = true;   // spec_k -1: measured at the first start (--drafting auto), or used as is (on)
     int lookup_mode = -1;     // -1=auto (on where wins), 0=off, 1=on
@@ -1674,7 +1709,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile") opt.profile_path = val("--profile");
         else if (a == "--profile-out") opt.profile_out = val("--profile-out");
         else if (a == "--cal-file") opt.cal_file = val("--cal-file");
-        else if (a == "--restore-dir") opt.restore_dir = val("--restore-dir");
+        else if (a == "--restore-dir") { opt.restore_dir = val("--restore-dir"); restore_dir_named = true; }
         else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
@@ -1711,6 +1746,13 @@ int main(int argc, char** argv) {
     }
 
     if (const char* sd = std::getenv("LING_SEAM_DIR")) opt.seam_dir = sd;
+
+    // Conversations kept by default: a serve run that named no --restore-dir keeps its .lingrp restore points in the
+    // folder beside the model (ling::sys::default_restore_dir) - the same folder the setup writes into the config -
+    // so a restart answers on from its restore points instead of re-reading every prompt. --restore-dir still
+    // decides (its empty value keeps the points in memory only, the old state); a folder that cannot be written
+    // skips its saves with a line in the log, as every disk restore path does.
+    if (serve_mode && !restore_dir_named) opt.restore_dir = ling::sys::default_restore_dir(gguf).string();
 
     try {
         const auto t_load0 = std::chrono::steady_clock::now();

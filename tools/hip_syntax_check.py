@@ -40,6 +40,9 @@ def variants(rel: str) -> list:
     if rel.startswith("src/ik2/"):
         return [["-ffp-contract=on"] + (MIN_FORMS if rel.endswith(("ik2_draft.cu", "ik2_main.cu")) else []) +
                 inc(*HY4_INC, "src/ik2", "src/strata_fmt")]
+    if rel.startswith("src/ling/"):   # (saguaro-ling's build of its files: CMakeLists.txt's ling target - the IQ lane
+        return [MIN_FORMS + ["-DMAYA_LING_SWIGLU"] +       # at its minimal forms, the gate/up clamp, its own headers
+                inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")]   # first, then hy4's and ds4's)
     if rel.startswith("src/hy4/"):
         return [MIN_FORMS + inc(*HY4_INC)]
     if rel.startswith("src/mm3/"):
