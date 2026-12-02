@@ -223,10 +223,23 @@ class Dashboard(unittest.TestCase):
                 made.append("ran")
                 return 0
         with mock.patch("tools.saguaro_top.main.dashboard_app",
-                        lambda b, k, i: made.append((b, k, i)) or Fake()):
+                        lambda b, k, i, g=None: made.append((b, k, i, g)) or Fake()):
             self.assertEqual(run(parse_args(["--key", "K", "--port", "43210"])), 0)
-        self.assertEqual(made[0], ("http://127.0.0.1:43210", "K", 1.0))
+        self.assertEqual(made[0], ("http://127.0.0.1:43210", "K", 1.0, None))
         self.assertEqual(made[1], "ran")
+
+    def test_graph_pins_the_dashboard_screen_too(self):
+        # T1: --graph reaches the dashboard screen too (b cycles its graphs live; ascii is left to the
+        # screen's own detection - a terminal that needs ascii has no block characters either)
+        made = []
+
+        class Fake:
+            def run(self):
+                return 0
+        with mock.patch("tools.saguaro_top.main.dashboard_app",
+                        lambda b, k, i, g=None: made.append(g) or Fake()):
+            self.assertEqual(run(parse_args(["--graph", "block"])), 0)
+        self.assertEqual(made, ["block"])
 
     def test_the_plain_flags_never_touch_the_dashboard(self):
         boom = lambda *a: (_ for _ in ()).throw(AssertionError("the dashboard must not open"))  # noqa: E731

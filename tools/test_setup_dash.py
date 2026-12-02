@@ -728,13 +728,127 @@ class Mangonel(unittest.TestCase):
 
 
 @unittest.skipIf(D is None, "Textual is not installed (./saguaro.sh --setup installs it)")
+class GraphModes(unittest.TestCase):
+    """T1: the dashboard's graphs in the plain monitor's braille - graphs.braille() reused (two sample columns
+    in one cell, so a graph holds twice the history at the same width), each cell coloured the way the block
+    sparkline colours its sample, by the higher of the two samples it carries, the Throughput card's tok/s in
+    the 2-row form (8 dot levels, the blocks' 8), b cycling braille / block, the default from the caps rule -
+    and the two forms of one known series pinned as goldens, the Snapshot way."""
+
+    SERIES = [2.0, 5.0, 1.0, 8.0, 3.0, 0.0, None, 6.5, 4.0, 4.0, 7.0, 2.0, 9.0, 0.0, 1.5, 5.0]
+    GOLDEN = {"braille": Path(__file__).resolve().parent / "goldens" / "dashboard-graphs-braille.txt",
+              "block": Path(__file__).resolve().parent / "goldens" / "dashboard-graphs-block.txt"}
+
+    def setUp(self):
+        self.was = D._graph_mode
+
+    def tearDown(self):
+        D._graph_mode = self.was
+
+    @staticmethod
+    def plain(renderable, width: int = 8) -> str:
+        console = Console(file=io.StringIO(), width=width, record=True, color_system=None)
+        console.print(renderable)
+        return "\n".join(line.rstrip() for line in console.export_text().splitlines())
+
+    def test_the_dots_come_from_graphs_braille(self):
+        """Two samples a character: the braille spark is graphs.braille()'s own output - the whole 16-sample
+        series inside 8 cells, where the block form holds 8 samples at that width."""
+        from saguaro_top import graphs as G
+        D.set_graph_mode("braille")
+        self.assertEqual(D.spark(self.SERIES, 8).plain, G.braille(self.SERIES, 8))
+        self.assertEqual(len(D.spark(self.SERIES, 8).plain), 8)
+        D.set_graph_mode("block")
+        self.assertEqual(len(D.spark(self.SERIES, 8).plain), 8)               # (same width, half the history)
+        D.set_graph_mode("braille")
+        self.assertEqual(D.spark([], 8).plain, " " * 8)                       # (nothing to draw: blanks, both ways)
+
+    def test_the_higher_of_the_two_samples_picks_the_colour(self):
+        """As the block sparkline colours each sample (faint while it does not rise, the graph's colour once it
+        does): a cell carries two samples, so its colour is the higher one's."""
+        D.set_graph_mode("braille")
+        t = D.spark([0.0, 3.0, 0.0, 0.0, None, 2.0, 0.0, None], 4, color="#ff0000")
+        self.assertEqual([s.style for s in t.spans], ["#ff0000", D.FAINT, "#ff0000", D.FAINT])
+        self.assertEqual([s.style for s in D.spark([1.0, 2.0], 1).spans], [D.ACCENT])   # (the web sparkline's accent)
+
+    def test_the_tall_form_is_two_rows_of_eight_levels(self):
+        from saguaro_top import graphs as G
+        D.set_graph_mode("braille")
+        self.assertEqual(D.spark(self.SERIES, 8, tall=True).plain.split("\n"), G.braille(self.SERIES, 8, 2))
+        D.set_graph_mode("block")
+        self.assertNotIn("\n", D.spark(self.SERIES, 8, tall=True).plain)      # (blocks keep their one row: their
+        # (8 levels are already in it, and the boxes around them are built one line a row)
+
+    def test_b_cycles_and_the_mode_must_be_known(self):
+        D.set_graph_mode("braille")
+        self.assertEqual(D.cycle_graph_mode(), "block")
+        self.assertEqual(D.cycle_graph_mode(), "braille")
+        with self.assertRaises(ValueError):
+            D.set_graph_mode("dots")
+
+    def test_the_default_follows_the_caps_rule(self):
+        """braille where stdout carries UTF-8 (caps.utf8_output - the plain monitor's own rule), the blocks where
+        it does not; the detection happens once, and b's cycle starts from what showed."""
+        D._graph_mode = None
+        with patch.object(D, "utf8_output", lambda *a: True):
+            self.assertEqual(D.graph_mode(), "braille")
+        D._graph_mode = None
+        with patch.object(D, "utf8_output", lambda *a: False):
+            self.assertEqual(D.graph_mode(), "block")
+
+    def test_the_throughput_takes_the_second_row_for_its_hero(self):
+        """The card's tok/s graph grows one line in braille (the 2-row form); everything else the card holds -
+        digits, sub lines, the prefill spark - is the line it was, and the card keeps folding to 80 columns."""
+        D.set_graph_mode("block")
+        blocky = text(D.speed(METRICS, 56)).splitlines()
+        tier_block = text(D.tiers(METRICS, 56)).splitlines()
+        hw_block = text(D.hardware(METRICS, 116)).splitlines()
+        D.set_graph_mode("braille")
+        brai = text(D.speed(METRICS, 56)).splitlines()
+        self.assertEqual(len(brai), len(blocky) + 1)
+        self.assertEqual([len(x) for x in brai[:4]], [len(x) for x in blocky[:4]])     # (the big digits: as they
+        # were)
+        self.assertTrue(any(any("\u2800" <= c <= "\u28ff" for c in line) for line in brai))
+        # (where the layout has no room it stays one row: the Experts card's tier sparks and the System strip's
+        #  tiles hold the same lines in both modes - a taller one there would retower the whole grid)
+        self.assertEqual(len(text(D.tiers(METRICS, 56)).splitlines()), len(tier_block))
+        self.assertEqual(len(text(D.hardware(METRICS, 116)).splitlines()), len(hw_block))
+
+    def test_the_two_forms_are_pinned(self):
+        """Goldens of the known series (tools/saguaro_top/goldens style): pin with
+        SAGUARO_SNAPSHOT=1 python tools/test_setup_dash.py, compare otherwise."""
+        for mode in ("braille", "block"):
+            D.set_graph_mode(mode)
+            out = [f"== spark one row ({mode}) ==", self.plain(D.spark(self.SERIES, 8))]
+            if mode == "braille":
+                out += ["== spark two rows (braille) ==", self.plain(D.spark(self.SERIES, 8, tall=True))]
+            out = "\n".join(out) + "\n"
+            path = self.GOLDEN[mode]
+            if os.environ.get("SAGUARO_SNAPSHOT"):
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(out, encoding="utf-8")
+                continue
+            self.assertTrue(path.exists(), f"no golden pinned: run with SAGUARO_SNAPSHOT=1 to write {path}")
+            self.assertEqual(out.splitlines(), path.read_text(encoding="utf-8").splitlines())
+
+
+@unittest.skipIf(D is None, "Textual is not installed (./saguaro.sh --setup installs it)")
 class Snapshot(unittest.TestCase):
     """A snapshot of the rendered text of the whole screen's worth of boxes against the fixture: pin it with
-    SAGUARO_SNAPSHOT=1 tools/... python tools/test_setup_dash.py, compare otherwise."""
+    SAGUARO_SNAPSHOT=1 tools/... python tools/test_setup_dash.py, compare otherwise.  The graphs are pinned in
+    their block form (T1's braille goldens have a class of their own below), so the snapshot does not turn on
+    whatever locale the test process runs under."""
 
     @classmethod
     def setUpClass(cls):
         cls.m = json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+    def setUp(self):
+        self.was = D._graph_mode
+        D.set_graph_mode("block")
+
+    def tearDown(self):
+        D._graph_mode = self.was
 
     def plain_all(self, width: int = 96) -> str:
         secs = (("throughput", D.speed(self.m, width // 2)), ("now", D.now(self.m, width // 2)),
@@ -797,6 +911,23 @@ class Attach(unittest.IsolatedAsyncioTestCase):
                 # server named it, and the context in the web's words: 1M, not 1024K)
                 self.assertIn("Model: Qwen3.8 Flash Next · UD-Q4_K_XL · 1M context",
                               app.query_one("#dash-card").plain)
+                # T1: b cycles the graphs braille / block (the plain monitor's g) - the boxes draw again at once
+                was = D._graph_mode
+                try:
+                    D.set_graph_mode("braille")
+                    await pilot.pause(1.3)                       # (the next second's draw takes the new form)
+                    dots = lambda s: any("\u2800" <= c <= "\u28ff" for c in s)   # noqa: E731
+                    self.assertTrue(dots(text(app.query_one("#dash-speed").content)))   # (the dots show)
+                    await pilot.press("b")
+                    await pilot.pause(0.3)
+                    self.assertEqual(D.graph_mode(), "block")
+                    out = text(app.query_one("#dash-speed").content)
+                    self.assertFalse(dots(out), out)
+                    self.assertTrue(any(c in D.BLOCKS for c in out), out)         # (the blocks, redrawn at once)
+                    await pilot.press("b")
+                    self.assertEqual(D.graph_mode(), "braille")
+                finally:
+                    D._graph_mode = was
                 await pilot.press("q")
         finally:
             httpd.shutdown()

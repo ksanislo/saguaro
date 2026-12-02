@@ -8,7 +8,8 @@
     [--graph braille|block|ascii] [--vt100] [--once]
 
 By default the Monitor opens Saguaro's own dashboard screen (tools/setup_dash.py's Dashboard, the same look as the
-foreground screen) attached to the running server, refreshing once a second; q quits.  The plain renderer in this
+foreground screen) attached to the running server, refreshing once a second; q quits, b cycles its graphs braille /
+block (T1; `--graph braille|block` pins them at the start).  The plain renderer in this
 package (stdlib only) stays for `--once` and `--plain` (one frame / log lines with no escape code at all) and for
 `--vt100` (no Textual), and it is the fallback when Textual is not installed - one line says so, its output is
 unchanged.
@@ -38,13 +39,15 @@ from pathlib import Path
 from . import caps, fetch, keys, render, screen, view
 
 
-def dashboard_app(base: str, key: str, interval: float):
-    """The dashboard screen of tools/setup_dash.py as a standalone app (ImportError without Textual)."""
+def dashboard_app(base: str, key: str, interval: float, graph: str | None = None):
+    """The dashboard screen of tools/setup_dash.py as a standalone app (ImportError without Textual).  graph
+    (T1): --graph braille|block pins the screen's graphs; anything else (ascii) leaves the screen's own
+    detection - a plain terminal never got braille anyway."""
     tools_dir = str(Path(__file__).resolve().parents[1])
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     import setup_dash                                    # noqa: PLC0415 - only when Textual is there
-    return setup_dash.MonitorApp(base, key, interval)
+    return setup_dash.MonitorApp(base, key, interval, graph=graph)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -63,7 +66,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--interval", type=float, default=1.0, help="refresh seconds (default 1)")
     ap.add_argument("--timeout", type=float, default=4.0, help="fetch timeout seconds")
     ap.add_argument("--colors", choices=caps.COLOR_LEVELS, help="force a colour level (plain frames)")
-    ap.add_argument("--graph", choices=caps.GRAPH_MODES, help="force a graph mode (plain frames)")
+    ap.add_argument("--graph", choices=caps.GRAPH_MODES,
+                    help="force a graph mode (plain frames; on the dashboard screen braille|block pins its graphs, "
+                         "b cycles them live)")
     ap.add_argument("--vt100", action="store_true",
                     help="vintage terminal: no Textual - no colour, ascii graphs, VT100 escape codes only")
     ap.add_argument("--once", action="store_true",
@@ -152,7 +157,7 @@ def run(args: argparse.Namespace) -> int:
         c = caps.detect(colors=args.colors, graph=args.graph, vt100=args.vt100)
         return plain_run(args, base, key, c)
     try:
-        app = dashboard_app(base, key, args.interval)
+        app = dashboard_app(base, key, args.interval, args.graph)
     except ImportError:
         print("Textual is not installed (./saguaro.sh --setup installs it): the plain Monitor instead")
     else:

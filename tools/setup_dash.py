@@ -5,9 +5,10 @@ and prefill speeds big, per chat against the engine total, the drafts kept and t
 running request is doing, with its priority), the Conversations and Recent requests tables (one row a conversation,
 live / parked / on disk, context used, reused %, took m:ss), the Context card (used against the ceiling, the K/V
 split VRAM / RAM, parked), the Experts card (where the tiers live, per engine), the GPUs and the system strip.
-Fixed-width slots, nothing jumps; in binsider's boxes and the dashboard's desert colours (setup_look.py).  While the
-model loads, a box of its own instead: how far the start is (the engine log's warm-up of each GPU's experts), which
-GPU, how long."""
+Fixed-width slots, nothing jumps; in binsider's boxes and the dashboard's desert colours (setup_look.py).  The graphs
+draw btop-style braille where the terminal carries UTF-8 - two samples a character, graphs.braille() reused from the
+plain monitor - and the blocks they always showed elsewhere; b cycles the two.  While the model loads, a box of its
+own instead: how far the start is (the engine log's warm-up of each GPU's experts), which GPU, how long."""
 from __future__ import annotations
 
 import json
@@ -25,6 +26,8 @@ from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
+from saguaro_top import graphs as top_graphs
+from saguaro_top.caps import utf8_output
 from setup_bridge import LoadWatch
 from setup_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INFO_TEXT, INK, INK_SOFT, LINE, MUTED, OK,
                         QUADRANTS, SCREEN_VARS, THEME, WARN, Card, bar, clock, gradient, hints, serving_card, title)
@@ -210,9 +213,67 @@ def big(s: str) -> list:
     return rows
 
 
-def spark(values, width: int, top=None, color: str | None = None) -> Text:
+# T1: the graphs draw btop-style braille when the terminal can show it - one cell carries 2 sample columns x 4 dot
+# rows (graphs.braille(), reused from the plain monitor, not copied), so the same width holds twice the history.
+# b cycles braille / block the way the plain monitor's g cycles its graph modes; the detection is caps' own rule
+# (a UTF-8 output shows braille, a plain one keeps the blocks it always showed).
+GRAPH_MODES = ("braille", "block")
+_graph_mode = None
+
+
+def graph_mode() -> str:
+    """The graphs' drawing mode: braille where stdout carries UTF-8 (the caps rule), block where it does not;
+    b in the dashboard cycles the two (and --graph pins it from the monitor's command line)."""
+    global _graph_mode
+    if _graph_mode is None:
+        _graph_mode = "braille" if utf8_output() else "block"
+    return _graph_mode
+
+
+def set_graph_mode(mode: str) -> str:
+    global _graph_mode
+    if mode not in GRAPH_MODES:
+        raise ValueError(f"unknown graph mode {mode!r}; want one of {'|'.join(GRAPH_MODES)}")
+    _graph_mode = mode
+    return mode
+
+
+def cycle_graph_mode() -> str:
+    """b: braille becomes block and block becomes braille (the plain monitor's g, between the two the dashboard
+    has)."""
+    global _graph_mode
+    graph_mode()                                              # (detect first: the cycle starts from what shows)
+    _graph_mode = GRAPH_MODES[(GRAPH_MODES.index(_graph_mode) + 1) % len(GRAPH_MODES)]
+    return _graph_mode
+
+
+def spark_braille(values, width: int, color: str | None = None, height: int = 1) -> Text:
+    """The braille form of spark(): graphs.braille() draws the dots (2 sample columns x 4 dot rows a cell, a
+    `height`-row graph has 4 x height dot levels - two rows match the blocks' 8 levels).  One cell is two samples,
+    so its colour is what the block sparkline would give the higher of the two: faint while neither rises, the
+    graph's colour from the moment one does."""
+    if width <= 0:
+        return Text("")
+    v = [None if x is None else float(x) for x in (values or [])]
+    drawn = top_graphs.braille(v, width, height)
+    win = top_graphs._window(v, 2 * width)                    # the samples that went into the cells (newest right)
+    t = Text()
+    for r, line in enumerate([drawn] if height == 1 else drawn):
+        if r:
+            t.append("\n")
+        for i, ch in enumerate(line):
+            hi = max((x for x in win[2 * i:2 * i + 2] if x is not None), default=None)
+            t.append(ch, FAINT if hi is None or hi <= 0 else color or ACCENT)
+    return t
+
+
+def spark(values, width: int, top=None, color: str | None = None, tall: bool = False) -> Text:
     """A sparkline of the last minute, one character a column (the newest on the right); nothing to draw: a faint
-    baseline."""
+    baseline.  In braille mode the same width holds twice the history (two samples a character), and a tall graph -
+    the Throughput card's tok/s - takes the 2-row form: 8 dot levels, matching the 8 block levels.  (The dots scale
+    over the window's own low and high, the btop way; the `top` hint is the block form's.)"""
+    if graph_mode() == "braille":
+        return spark_braille(values, width, color=color, height=2 if tall else 1)
     v = [0.0 if x is None else float(x) for x in (values or [])]
     if len(v) > width:                                  # (more samples than columns: each column's peak)
         step = len(v) / width
@@ -325,7 +386,7 @@ def speed(m: dict, width: int):
     lines = [Text.assemble(gradient(row, "bold"), "   ", Text("tok/s", f"bold {MUTED}") if not i else "")
              for i, row in enumerate(digits)]
     lines += [d_sub, pre]
-    lines.append(spark(h.get("tok_s"), width, color=ACCENT))
+    lines.append(spark(h.get("tok_s"), width, color=ACCENT, tall=True))   # (the hero graph: the 2-row braille form)
     lines.append(spark(h.get("prefill_tok_s"), width, color=INFO_TEXT))
     fresh = bool(tn and tn.get("time") and time.time() - tn["time"] <= 30)
     ms = tn.get("ms_tok") if (gen and tn and tn.get("ms_tok")) else (1000 / rate if rate else None)
@@ -848,6 +909,7 @@ class Dashboard(VerticalScroll):
     """The boxes above, filled from GET /metrics once a second while they show."""
 
     SCOPED_CSS = False                                  # (.narrow is the screen's: the top boxes stack on 80 columns)
+    BINDINGS = [Binding("b", "graphs", show=False)]     # (T1: b cycles the graphs braille / block, the plain g)
     DEFAULT_CSS = """
     Dashboard { height: 1fr; scrollbar-size-vertical: 1; scrollbar-color: $maya-edge;
                 scrollbar-background: $background; }
@@ -909,6 +971,13 @@ class Dashboard(VerticalScroll):
                     self.fails += 1
                 time.sleep(1)
         threading.Thread(target=poll, name="dashboard", daemon=True).start()
+
+    def action_graphs(self) -> None:
+        """b: cycle the graphs between braille and block and draw the boxes again at once (the shape of every box
+        holding a graph changes with it, so put() lays those out anew)."""
+        cycle_graph_mode()
+        self.drawn = None                               # (the next draw() is a new reading even on the same one)
+        self.draw()
 
     def draw(self) -> None:
         if not self.display:
@@ -978,24 +1047,27 @@ class Dashboard(VerticalScroll):
 
 
 class MonitorApp(App):
-    """`./saguaro.sh monitor`: the Dashboard above as an app of its own, attached to a running server - the same
+    """    `./saguaro.sh monitor`: the Dashboard above as an app of its own, attached to a running server - the same
     look as Saguaro's screen and the same one-second poll of its GET /metrics (the model is never woken: both
     /health and /metrics answer from the server's bookkeeping).  The loading box shows while the attached server
-    still has no numbers; q quits."""
+    still has no numbers; q quits, b cycles the graphs braille / block (the plain monitor's g)."""
 
     CSS = """
     Screen { background: $background; }
     #frame { height: 1fr; border: solid $maya-edge; border-title-align: center; border-subtitle-align: center;
              padding: 0 1; }
     """
-    BINDINGS = [Binding("q", "quit", show=False), Binding("ctrl+c", "quit", show=False, priority=True)]
+    BINDINGS = [Binding("q", "quit", show=False), Binding("ctrl+c", "quit", show=False, priority=True),
+                Binding("b", "graphs", show=False)]      # (the fallback when the Dashboard itself is not focused)
     ENABLE_COMMAND_PALETTE = False
     TITLE = "saguaro-monitor"
 
-    def __init__(self, base: str, key: str = "", interval: float = 1.0):
+    def __init__(self, base: str, key: str = "", interval: float = 1.0, graph: str | None = None):
         super().__init__()
         self.base, self.key = base.rstrip("/"), key
         self.interval = max(0.2, interval)
+        if graph in GRAPH_MODES:                         # (--graph braille|block pins the screen's graphs; an
+            set_graph_mode(graph)                        #  ascii request stays the plain renderer's own mode)
         self.serving = {"state": "Loading the model", "since": time.monotonic(), "speed": None, "model": "",
                         "name": None, "quant": None, "context": None, "dashboard": self.base + "/",
                         "api": self.base + "/v1"}
@@ -1013,9 +1085,12 @@ class MonitorApp(App):
         frame = self.query_one("#frame")
         frame.border_title = Text.assemble(("│", EDGE), ("saguaro-monitor", f"bold {INK}"),
                                            ("│", EDGE))
-        frame.border_subtitle = hints(("q", "Quit"), ("↑↓", "Scroll"))
+        frame.border_subtitle = hints(("q", "Quit"), ("b", "Graphs"), ("↑↓", "Scroll"))
         self.query_one(Dashboard).follow(self.base + "/metrics", self.key)
         self.set_interval(self.interval, self.tick)
+
+    def action_graphs(self) -> None:
+        self.query_one(Dashboard).action_graphs()
 
     def on_resize(self, event: events.Resize) -> None:
         self.screen.set_class(event.size.width < 100, "narrow")
