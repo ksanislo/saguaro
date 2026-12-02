@@ -21,7 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.9 (unreleased - draft)
 
-Based on 1.2.9. Draft of what is on dev since the 1.2.6 cut (1.2.7 and 1.2.9 are 1.2.6 + hotfixes).
+Based on 1.2.8. Draft of what is on dev since the 1.2.6 cut (1.2.7 and 1.2.8 are 1.2.6 + hotfixes).
 
 - **`./saguaro.sh monitor` shows the dashboard on a PC whose Saguaro runs as a service:** its library (Textual) went
   into Saguaro's .venv only when Saguaro was first started in a terminal, so a service-only PC got the plain "top"
