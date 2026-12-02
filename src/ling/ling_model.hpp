@@ -1,6 +1,7 @@
 // src/ling/ling_model.hpp - Ling-3.2-air (llama.cpp bailingmoe3) inference engine.
 // Supports 1..N GPUs (layer split with verified peer copies), adaptive per-expert VRAM/RAM/NVMe-SSD tiers,
-// GPU PCIe fetch (CUDA-graphable), AVX2 CPU lane with GPU-parity mode, double-buffered batched prefill,
+// GPU PCIe fetch (CUDA-graphable), AVX2 / AVX1 CPU lane (the hy4 ds4 lane: iq_avx1_kern.inc where AVX2 is absent) with
+// GPU-parity mode, double-buffered batched prefill,
 // FP16 / INT8 MLA latent KV cache up to 262K context, persistent restore points, vision, and blk.42 MTP + lookup.
 #pragma once
 

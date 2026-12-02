@@ -1202,9 +1202,12 @@ int main() {
   # this tree's src/ds4 (ds4_iq.cu: its mixed gate / up of two types works with kActSwiglu, as Ling's GGUFs ask, and it
   # carries the MAYA_LING_SWIGLU clamp) and of src/hy4/ds4's CPU lane (ds4_iq_cpu.cpp / ds4_gguf_cpu.cpp: the
   # iq_cpu_q4x_* rows and iq_cpu_row_hint that src/hy4/hy4_lane.cpp calls live only in that copy), plus saguaro-hy4's
-  # small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_70+ on Linux and
-  # Windows, AMD (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
-  # kernel is CUDA's only) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
+  # small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_61+ on Linux and
+  # Windows (Pascal second class, L3: the tensor-core kernels are per-device gated at sm_70+ and a Pascal device pass
+  # compiles out of them - ds4_iq.cu's wg F32 kernels and the DP4A rows, ling_kernels.cu's mla_dec falling back to
+  # glmd::mla_dec, glmd_batch's mla_prompt_f32; an sm_61 build needs a CUDA older than 13, which dropped Pascal), AMD
+  # (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
+  # kernel is CUDA's, AMD's decode attention is glmd::mla_dec) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
   option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
   # All seven ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0 - the
@@ -1239,14 +1242,14 @@ int main() {
         set(_ling_filter OFF)
       else()
         string(REGEX REPLACE "[^0-9].*$" "" _num "${_base}")
-        if(NOT _num LESS 70)
+        if(NOT _num LESS 61)
           list(APPEND _ling_archs "${_a}")
         endif()
       endif()
     endforeach()
     list(REMOVE_DUPLICATES _ling_archs)
     if(_ling_filter AND NOT _ling_archs)
-      message(STATUS "Saguaro: saguaro-ling not built - it needs sm_70 or newer, arch ${_maya_archs}")
+      message(STATUS "Saguaro: saguaro-ling not built - it needs sm_61 or newer, arch ${_maya_archs}")
     endif()
   elseif(MAYA_ENABLE_CUDA AND NOT _ling_os)
     message(STATUS "Saguaro: saguaro-ling not built on Windows (SAGUARO_LING_WINDOWS=OFF)")

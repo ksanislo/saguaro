@@ -12,10 +12,11 @@
 //     both; the combine merges the S partials per head (f32), as mla2_combine did its chunks.
 // Arithmetic f32 throughout (FP16 latents as staged by mla2, INT8 records decoded to FP16 the same way); the sums are
 // associated differently from mla2's (f32 rounding apart).  kv_lora 512, qk_rope 64, n_head % 16 == 0 (GLM-5.3);
-// other shapes keep mla2's kernels.  Where it runs (glmd_dec.cu, auto_device): every CUDA device it fits; on HIP only
-// the archs it was measured faster on (gfx1151) unless SAGUARO_GLMD_MLA_DEC=1 - or the caller has no other kernel for
-// the shape and asks for any device (maya-ling's decode); 8 heads a block where a block gets 64 KB of shared memory
-// (the AMD GPUs).
+// other shapes keep mla2's kernels.  Where it runs (glmd_dec.cu, auto_device): every CUDA device it fits - 16-cell
+// tiles (37 KB of shared memory instead of 55 KB, f32 rounding apart) where the 32-cell form cannot get its opt-in:
+// Pascal, L3; on HIP only the archs it was measured faster on (gfx1151) unless SAGUARO_GLMD_MLA_DEC=1 - or the caller
+// has no other kernel for the shape and asks for any device (maya-ling's decode); 8 heads a block where a block gets
+// 64 KB of shared memory (the AMD GPUs).
 #pragma once
 
 #include <cstddef>

@@ -31,7 +31,8 @@ void cpu_experts_parity(hy4::Lane& lane, int tg, int td, int E, int F, float lim
 bool bench_lane_verify(int n_calls = 300);
 
 /// Verify a single expert format against ggml-cpu at first use (cached per type).
-/// Returns true if native AVX2 rows match ggml bit-for-bit; otherwise disables native override for that type (ggml fallback).
+/// Returns true if the native rows (AVX2 / AVX1, whichever this CPU runs) match ggml bit-for-bit; otherwise disables
+/// the native override for that type (ggml fallback).
 bool verify_format_once(int type, std::string& msg);
 
 }  // namespace ling::par

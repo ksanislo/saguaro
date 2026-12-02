@@ -3,7 +3,8 @@
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
-#include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD the tensor-core MLA kernel's body is empty and never launched)
+#include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD this kernel's body is empty and never launched; AMD's decode
+                   // attention is glmd::mla_dec, its matrix-core form glmd_dec.cu's mla_dec_rdna_kernel opted in)
 #endif
 #include <cmath>
 #include <cstdio>
@@ -1954,7 +1955,8 @@ template <int LQ8>
 static int mla_dec_wmma_tile_ok() {
 #if defined(MAYA_USE_HIP)
     // AMD: no nvcuda::wmma (the kernel's body is compiled out, and HIP reports a compute capability such as 11.5 that
-    // would pass the checks below) - the decode attention takes the portable split kernel (glmd::mla_dec)
+    // would pass the checks below) - the decode attention takes the portable split kernel (glmd::mla_dec), or the
+    // matrix-core one inside it where SAGUARO_GLMD_MLA_DEC_RDNA=1 opts in (glmd_dec.cu, docs/SETTINGS.md)
     return 0;
 #endif
     int dev = 0;

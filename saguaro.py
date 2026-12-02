@@ -782,8 +782,9 @@ IK2_MODEL_NAME = "inkling-2-mini"
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: SAGUARO_IK2_WARM)
 # Ling-3.2-air (inclusionAI's Ling-3.2-air: 512 experts a layer, 8 a token) on its own engine, build/saguaro-ling
 # (upstream Maya v1.1.84's): Project Maya's GGUF quants (tools/ling/download.json, a size's files pinned to the repo's
-# commit) read in place (--gguf, the file or its first shard); NVIDIA sm_70+ on Linux and Windows (V100 / RTX 20 and
-# newer, the Tesla T4 among them), one GPU or several (the layers split), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux
+# commit) read in place (--gguf, the file or its first shard); NVIDIA sm_61+ on Linux and Windows (L3: Pascal is second
+# class - the Tesla P40 / GTX 10 take the engine's FP32 / DP4A kernels, V100 / RTX 20 and newer, the Tesla T4 among
+# them, the tensor-core ones), one GPU or several (the layers split), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux
 # (HIP, a Ryzen AI Max APU too); the experts a card does not hold computed from RAM, the rest read from the SSD
 LING = Q.MODEL["ling"]                               # "Ling-3.2-air" (its id: the installer record, --model)
 LING_SHOWN = Q.SHOWN["ling"]
@@ -1440,7 +1441,8 @@ def vs_2026(vcvars) -> bool:
 
 def cpu_avx1_rows(family: str, gguf: bool = False) -> bool:
     """Whether the family's CPU expert lane has AVX1 rows (plain AVX: no AVX2 / FMA).  GLM's native rows,
-    Strata's (qfn), Inkling's and the maya-ds4 GGUF rows (deepseek / minimax from a GGUF quant) all do.  Only
+    Strata's (qfn), Inkling's, Ling's and the maya-ds4 GGUF rows (deepseek / minimax from a GGUF quant) all do -
+    Ling's lane is that maya-ds4 GGUF lane (src/hy4/ds4's ds4_iq_cpu.cpp, which includes iq_avx1_kern.inc).  Only
     the EXL3 quant's lane does not: its rows come from
     src/kernels/cpu/exl3_cpu.cpp, whose tiers start at scalar, so such a CPU runs it slower."""
     return not (family in ("deepseek", "minimax") and not gguf)
@@ -10092,7 +10094,8 @@ def ling_about() -> str:
     sizes = [f"{LING_QUANTS[k]} ({ling_entry(k)['download_gb']:.0f} GB)" for k in LING_QUANTS if ling_published(k)]
     return ("inclusionAI's Ling-3.2-air (512 experts a layer, 8 a token) on its own engine"
             + (", in Maya's own GGUF quants: " + ", ".join(sizes) if sizes else "") +
-            "; NVIDIA from V100 / RTX 20 on (Linux and Windows), one GPU or several (the layers split across "
+            "; NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 second class: its FP32 / DP4A kernels; Linux and "
+            "Windows), one GPU or several (the layers split across "
             "them), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux (a Ryzen AI Max APU too), where its engine's HIP "
             "build is still owed; the experts that do not fit "
             "in VRAM computed from RAM, the rest read from the SSD; tool calls, "
@@ -10153,21 +10156,6 @@ def ling_model_step(a, d: Path, key: str | None) -> Path | None:
         warn(f"{gguf.parent} is on a spinning hard disk: the experts that do not fit in memory are read from it at "
              "every token - an NVMe SSD is far faster (--models-dir)")
     return gguf
-
-
-def ling_avx2_available() -> bool:
-    """Check whether the host CPU supports AVX2 (required for saguaro-ling's CPU expert lane)."""
-    if WIN:   # (Windows' feature bit, else the CPU itself - setup.py's cpu_info test, without its PowerShell call)
-        try:
-            import ctypes
-            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40)) or S._cpuid_avx2()
-        except Exception:  # noqa: BLE001 - it cannot be asked: as before (the engine says so itself)
-            return True
-    try:
-        txt = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
-        return " avx2" in txt or "	avx2" in txt
-    except OSError:
-        return True
 
 
 def ling_find_gguf_and_mmproj(folder: Path) -> tuple[Path | None, Path | None]:
@@ -10338,7 +10326,8 @@ def reset_ling_calibration(cfg: dict) -> bool:
 
 def set_up_ling(a, prev: dict) -> Path | None:
     """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
-    or an AMD GPU it has no kernels for, a card older than V100 / RTX 20 or under 8 GB, no AVX2), the size
+    or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (Pascal 6.1, second class) or under
+    8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
     (--model's, the one before, else the largest that fits this PC), the context and the fit (tools/ling_fit.py, the
     planner the Models page reads too), the engine (build/saguaro-ling), the file (pinned and sha256-checked for a
     Maya size, or a GGUF of your own in --model-dir), the tokenizer with the model's own chat template, the pictures
@@ -10358,7 +10347,7 @@ def set_up_ling(a, prev: dict) -> Path | None:
     amd = pc.get("backend") == "hip"
     cards = [dict(g, unified_memory=hip_unified_memory(g)) for g in pc.get("gpus") or []] if amd else \
         pc.get("gpus") or []
-    why = LINGF.unsupported(pc.get("backend", "cuda"), WIN, cards, ram_gb, ling_avx2_available())
+    why = LINGF.unsupported(pc.get("backend", "cuda"), WIN, cards, ram_gb)
     if why:
         fail(why)
     vrams, fit_ram = ling_memory(pc, ram_gb)
@@ -10410,8 +10399,8 @@ def set_up_ling(a, prev: dict) -> Path | None:
     meta = build_step(a, pc, llama, LING_TARGET)       # 4
     if not LING_EXE.exists():
         fail(f"the engine was not built ({LING_EXE})",
-             f"the reason is in the build's messages above ({LING_TARGET} needs a V100 / RTX 20 or newer card, or an "
-             "AMD RDNA 3 / 3.5 / 4 GPU on Linux)")
+             f"the reason is in the build's messages above ({LING_TARGET} needs a Pascal 6.1 (Tesla P40 / GTX 10) or "
+             "newer card, or an AMD RDNA 3 / 3.5 / 4 GPU on Linux)")
 
     gguf = ling_model_step(a, d, key)                  # 5
     if gguf is None:
@@ -10716,7 +10705,8 @@ def main() -> int:
                          f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / "
                          f"--hy4-quant), cyber-frost = {QFN_SHOWN}'s CYBER-FROST quant, "
                          f"{Q.IK2_IDS[0]} = {IK2_SHOWN} (one or two 16 GB NVIDIA cards or a 12 GB+ AMD GPU), "
-                         f"{LING_MODEL_NAME} = {LING_SHOWN} (NVIDIA from V100 / RTX 20 on, its files asked; "
+                         f"{LING_MODEL_NAME} = {LING_SHOWN} (NVIDIA from Pascal 6.1 on - the Tesla P40 / GTX 10 are "
+                         "second class - its files asked; "
                          "--model-dir with a GGUF of your own; on AMD its engine's HIP build is still owed, so there "
                          "the setup stops before it downloads anything),"
                          " or a GLM-5.3-Flash "
