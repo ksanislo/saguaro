@@ -19,9 +19,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.6 (unreleased - draft)
+### Saguaro 1.2.6 (2026-12-02)
 
-Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
+Based on Project Maya v1.1.88.
 
 - **The API price fallback refreshes in one step:** `tools/refresh_prices.py` rewrites the shipped price file and the
   server's built-in prices together, and stops on an odd fetch (an output price under the input price, or a move
