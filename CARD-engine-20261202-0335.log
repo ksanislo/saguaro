@@ -1,0 +1,131 @@
+2026-12-02 02:07:51.000 [saguaro] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=20
+loading the model (the first start takes a minute or two) ...
+2026-12-02 02:07:51.001 [saguaro] starting the engine: reading the model's weights ...
+saguaro ling: unknown argument --expert-profile
+maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]
+          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]] [--layer-split N0,N1[,...]] [--tp [auto|H0,H1]]
+          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]
+          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]
+          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]
+          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]
+          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]
+(docs/LING.md: setting it up and its options)
+2026-12-02 02:07:51.104 [saguaro] the model failed to load: the engine exited before it was ready (see /data/llm/rc125-run/ling-smoke/engine.log)
+2026-12-02 02:07:51.104 [saguaro] the page at http://127.0.0.1:8097/ says what went wrong; Ctrl+C closes it
+2026-12-02 02:16:00.439 [saguaro] stopping (SIGTERM): the engine ends
+2026-12-02 02:23:22.591 [saguaro] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=20
+loading the model (the first start takes a minute or two) ...
+2026-12-02 02:23:22.592 [saguaro] starting the engine: reading the model's weights ...
+ling env: CUDA_VISIBLE_DEVICES=0,1,2,3 LING_PROFILE=<unset> LING_CAL_FILE=<unset> LING_SEAM_DIR=<unset> LING_WATCHDOG_S=<unset> LING_PYTHON=<unset>
+ling gpus: order=[0,1,2,3] auto_sort=on
+ling numa: 2 node(s), 20 physical core(s) in affinity mask [n0:10,n1:10]; pinning GPU workers & host expert arenas (gpu0->n0,gpu1->n0,gpu2->n1,gpu3->n1)
+ling elastic: kv=on yarn=off
+ling peer: CUDA0->CUDA1 peer(verified), CUDA0->CUDA3 host-stage, CUDA1->CUDA0 peer(verified), CUDA1->CUDA2 host-stage, CUDA2->CUDA1 host-stage, CUDA2->CUDA3 peer(verified), CUDA3->CUDA0 host-stage, CUDA3->CUDA2 peer(verified)
+saguaro ds4: CPU lane iq2_xxs rows: AVX1 (bit-identical to ggml-cpu's dot)
+ling cpu-check: iq2_xxs: native vs ggml diff_bits=0/256 max_abs=0.000e+00 (exact)
+CUDA0 VRAM before the expert pool: used 2.27 GiB, free 13.30 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA0 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA1 VRAM before the expert pool: used 1.66 GiB, free 13.91 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.16 GiB
+ling elastic: CUDA1 state/KV reserved as address space (0.16 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA2 VRAM before the expert pool: used 1.63 GiB, free 13.94 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA2 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA3 VRAM before the expert pool: used 2.03 GiB, free 13.54 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA3 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+ling start-plan: ctx=131072 kv=f16 trunk_vram_slots=20480/40960 reserve_gb=0.00
+ling elastic: CUDA3 could not map a context-cache granule at +301989888
+saguaro ling: saguaro ling: could not back the drafter's context-cache start span
+2026-12-02 02:23:30.850 [saguaro] the model failed to load: the engine exited before it was ready (see /data/llm/rc125-run/ling-smoke/engine.log)
+2026-12-02 02:23:30.850 [saguaro] the page at http://127.0.0.1:8097/ says what went wrong; Ctrl+C closes it
+2026-12-02 02:35:39.218 [saguaro] stopping (SIGTERM): the engine ends
+2026-12-02 02:35:43.978 [saguaro] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=20
+loading the model (the first start takes a minute or two) ...
+2026-12-02 02:35:43.979 [saguaro] starting the engine: reading the model's weights ...
+ling env: CUDA_VISIBLE_DEVICES=0,1,2,3 LING_PROFILE=<unset> LING_CAL_FILE=<unset> LING_SEAM_DIR=<unset> LING_WATCHDOG_S=<unset> LING_PYTHON=<unset>
+ling gpus: order=[0,1,2,3] auto_sort=on
+ling numa: 2 node(s), 20 physical core(s) in affinity mask [n0:10,n1:10]; pinning GPU workers & host expert arenas (gpu0->n0,gpu1->n0,gpu2->n1,gpu3->n1)
+ling elastic: kv=on yarn=off
+ling peer: CUDA0->CUDA1 peer(verified), CUDA0->CUDA3 host-stage, CUDA1->CUDA0 peer(verified), CUDA1->CUDA2 host-stage, CUDA2->CUDA1 host-stage, CUDA2->CUDA3 peer(verified), CUDA3->CUDA0 host-stage, CUDA3->CUDA2 peer(verified)
+saguaro ds4: CPU lane iq2_xxs rows: AVX1 (bit-identical to ggml-cpu's dot)
+ling cpu-check: iq2_xxs: native vs ggml diff_bits=0/256 max_abs=0.000e+00 (exact)
+CUDA0 VRAM before the expert pool: used 2.27 GiB, free 13.30 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA0 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA1 VRAM before the expert pool: used 1.66 GiB, free 13.91 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.16 GiB
+ling elastic: CUDA1 state/KV reserved as address space (0.16 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA2 VRAM before the expert pool: used 1.63 GiB, free 13.94 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA2 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA3 VRAM before the expert pool: used 2.03 GiB, free 13.54 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA3 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+ling start-plan: ctx=131072 kv=f16 trunk_vram_slots=20480/40960 reserve_gb=0.00
+ling elastic: CUDA3 could not map a context-cache granule at +301989888
+saguaro ling: saguaro ling: could not back the drafter's context-cache start span
+2026-12-02 02:35:50.506 [saguaro] the model failed to load: the engine exited before it was ready (see /data/llm/rc125-run/ling-smoke/engine.log)
+2026-12-02 02:35:50.506 [saguaro] the page at http://127.0.0.1:8097/ says what went wrong; Ctrl+C closes it
+2026-12-02 02:50:45.499 [saguaro] stopping (SIGTERM): the engine ends
+2026-12-02 02:51:04.218 [saguaro] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=20
+loading the model (the first start takes a minute or two) ...
+2026-12-02 02:51:04.218 [saguaro] starting the engine: reading the model's weights ...
+ling env: CUDA_VISIBLE_DEVICES=0,1,2,3 LING_PROFILE=<unset> LING_CAL_FILE=<unset> LING_SEAM_DIR=<unset> LING_WATCHDOG_S=<unset> LING_PYTHON=<unset>
+ling gpus: order=[0,1,2,3] auto_sort=on
+ling numa: 2 node(s), 20 physical core(s) in affinity mask [n0:10,n1:10]; pinning GPU workers & host expert arenas (gpu0->n0,gpu1->n0,gpu2->n1,gpu3->n1)
+ling elastic: kv=on yarn=off
+ling peer: CUDA0->CUDA1 peer(verified), CUDA0->CUDA3 host-stage, CUDA1->CUDA0 peer(verified), CUDA1->CUDA2 host-stage, CUDA2->CUDA1 host-stage, CUDA2->CUDA3 peer(verified), CUDA3->CUDA0 host-stage, CUDA3->CUDA2 peer(verified)
+saguaro ds4: CPU lane iq2_xxs rows: AVX1 (bit-identical to ggml-cpu's dot)
+ling cpu-check: iq2_xxs: native vs ggml diff_bits=0/256 max_abs=0.000e+00 (exact)
+CUDA0 VRAM before the expert pool: used 2.27 GiB, free 13.30 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA0 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA1 VRAM before the expert pool: used 1.66 GiB, free 13.91 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.16 GiB
+ling elastic: CUDA1 state/KV reserved as address space (0.16 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA2 VRAM before the expert pool: used 1.63 GiB, free 13.94 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA2 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA3 VRAM before the expert pool: used 2.03 GiB, free 13.54 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA3 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+ling start-plan: ctx=131072 kv=f16 trunk_vram_slots=20480/40960 reserve_gb=0.00
+ling profile: loaded /data/llm/stage-m126/data/expert-profile-ling32.bin (41 moe layers x 512 experts)
+2026-12-02 02:51:24.229 [saguaro] still starting (20 s) - please wait ...
+2026-12-02 02:51:44.240 [saguaro] still starting (40 s) - please wait ...
+ling ram: planned=0.00 GiB (pinned=0.00 pageable=0.00) rss=1.38 GiB ssd=0.00 GiB
+saguaro ling: 42L (35 KDA + 7 MLA), E=2560 H=32, 4 GPU, offload=cpu graph=off pf=2048/16384, VRAM=20480/40960 (50.0%, 36.64 GiB), RAM=0 (0.00 GiB), SSD=0 (0.00 GiB), kv=f16, repeatable=0
+load: 40.81 s
+GPU0 VRAM: 9.53 / 15.57 GiB used
+GPU1 VRAM: 8.92 / 15.57 GiB used
+GPU2 VRAM: 8.89 / 15.57 GiB used
+GPU3 VRAM: 9.29 / 15.57 GiB used
+Host RAM: 1.38 GiB RSS (peak 34.11 GiB)
+saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)
+ling restore: disk restore points enabled at /opt/llm/models/Ling-3.2-air-Maya-S/saguaro-ling/restore-points (cap 2048 MiB, loaded 0)
+2026-12-02 02:51:45.148 [saguaro] thinking level when a request names none: medium (the config says high)
+2026-12-02 02:51:45.149 [saguaro] thinking budget: 32768 tokens (then the answer)
+2026-12-02 02:51:45.149 [saguaro] model management: on (/models/load, /models/unload, /models/sse)
+ready: http://127.0.0.1:8097/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, context 131072 tokens)
+       open http://127.0.0.1:8097/ in a browser to chat; close this window to stop the model
+ling prompt: tok=2005 pos0=0 B=2048 P=2048 total=2865.8ms (compute=2865.8ms warm=0.0ms, 699.6 t/s) free_vram_before=[6.04,6.65,62026-12-02 02:51:50.817 [saguaro] reading the prompt: 2,005 of 2,005 tokens, 3 s so far
+.68,6.28] free_vram_after=[5.96,6.58,6.61,6.20] idle=0.0%
+2026-12-02 02:51:51.510 [saguaro] thinking reached its budget (23 tokens): closed, answering
+2026-12-02 02:51:51.827 [saguaro] answering: 36 of max 48 tokens, 41.1 tok/s, 4 s
+ling stat: decode 30.19 ms/tok (33.12 t/s) prompt 2867.5 ms
+2026-12-02 02:51:52.267 [saguaro] done: 48 tokens in 4 s (33.1 tok/s) (length, cancel=False)
+2026-12-02 02:51:52.384 [saguaro] stopping (SIGTERM): the engine ends
+2026-12-02 03:35:38.472 [saguaro] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=20
+loading the model (the first start takes a minute or two) ...
+2026-12-02 03:35:38.473 [saguaro] starting the engine: reading the model's weights ...
+ling env: CUDA_VISIBLE_DEVICES=0,1,2,3 LING_PROFILE=<unset> LING_CAL_FILE=<unset> LING_SEAM_DIR=<unset> LING_WATCHDOG_S=<unset> LING_PYTHON=<unset>
+ling gpus: order=[0,1,2,3] auto_sort=on
+ling numa: 2 node(s), 20 physical core(s) in affinity mask [n0:10,n1:10]; pinning GPU workers & host expert arenas (gpu0->n0,gpu1->n0,gpu2->n1,gpu3->n1)
+ling elastic: kv=on yarn=off
+ling peer: CUDA0->CUDA1 peer(verified), CUDA0->CUDA3 host-stage, CUDA1->CUDA0 peer(verified), CUDA1->CUDA2 host-stage, CUDA2->CUDA1 host-stage, CUDA2->CUDA3 peer(verified), CUDA3->CUDA0 host-stage, CUDA3->CUDA2 peer(verified)
+saguaro ds4: CPU lane iq2_xxs rows: AVX1 (bit-identical to ggml-cpu's dot)
+ling cpu-check: iq2_xxs: native vs ggml diff_bits=0/256 max_abs=0.000e+00 (exact)
+CUDA0 VRAM before the expert pool: used 2.27 GiB, free 13.30 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA0 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA1 VRAM before the expert pool: used 1.66 GiB, free 13.91 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.16 GiB
+ling elastic: CUDA1 state/KV reserved as address space (0.16 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA2 VRAM before the expert pool: used 1.63 GiB, free 13.94 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA2 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+CUDA3 VRAM before the expert pool: used 2.03 GiB, free 13.54 GiB (reserve 0.00 GiB), state/KV (131072 ctx) 0.30 GiB
+ling elastic: CUDA3 state/KV reserved as address space (0.30 GiB at 131072 ctx), 0.01 GiB backed now and grown with the conversations; the expert pool gives way as they do
+ling start-plan: ctx=131072 kv=f16 trunk_vram_slots=20480/40960 reserve_gb=0.00
+ling elastic: CUDA3 could not map a context-cache granule at +452984832
+saguaro ling: saguaro ling: could not back the drafter's context-cache start span
+2026-12-02 03:35:45.073 [saguaro] the model failed to load: the engine exited before it was ready (see /data/llm/rc125-run/ling-smoke/engine.log)
+2026-12-02 03:35:45.073 [saguaro] the page at http://127.0.0.1:8097/ says what went wrong; Ctrl+C closes it
+2026-12-02 03:44:07.543 [saguaro] stopping (SIGTERM): the engine ends
