@@ -672,6 +672,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
   # libraries (src/ds4)
   # (CUDA, or HIP through include/maya/hip_compat as the GLM engine; Linux and Windows)
+  # NVIDIA Pascal (sm_61) is a second-class tier since 1.2.8 (P3), like saguaro-glm's: the target builds for the
+  # archs the PC names with no filter of its own, and every sm_70+ instruction in the sources it compiles sits in
+  # a guard a Pascal pass does not compile (ds4_iq.cu / ds4_gguf.cu trap in their WMMA kernels below sm_70, the
+  # wmma / mma attention and indexer kernels of ds4_kernels.cu are per-arch, the TP waits spin plainly, the PDL
+  # PTX is sm_90) - and none of them is launched on a 6.1 card: tc_ok, attn_v7 / attn_v7t4 / attn_mma and the
+  # indexer's TC / PDL gates read the compute capability per device, so a Pascal card takes the FP32 / DP4A
+  # kernels (6.0 has no DP4A and stays refused: saguaro.py's DS4_MIN_CC / DS4_GGUF_MIN_CC). An sm_61 build needs
+  # CUDA 12.x (13 dropped Pascal). tools/check_pre75.py reads these sources as the build gate.
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
