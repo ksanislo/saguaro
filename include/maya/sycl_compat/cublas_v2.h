@@ -337,7 +337,7 @@ inline bool gemm_cols(sycl::queue& q, size_t M, size_t N, size_t K, float alpha,
     return true;
 }
 
-// An opt-in form with ANOTHER ORDER of the sum (MAYA_SYCL_GEMM=lanes; not the plain form's bits): a sub-group of 16
+// An opt-in form with ANOTHER ORDER of the sum (SAGUARO_SYCL_GEMM=lanes; not the plain form's bits): a sub-group of 16
 // owns a patch of RI x RJ elements and its lanes split the inner index - lane l the terms l, l + 16, l + 32 .. - so
 // every read is 16 neighbours of a row of the weights or of a column of the activations; an element is its 16 lanes'
 // sums added together at the end.  op(A) = the transpose, FP16 / BF16.
@@ -373,7 +373,7 @@ inline void gemm_lanes(sycl::queue& q, size_t M, size_t N, size_t K, float alpha
 }
 
 #ifdef MAYA_SYCL_ONEMKL
-// MAYA_SYCL_GEMM=mkl (the default where oneMKL is found): a product of FP16 (or FP32) matrices by oneMKL's gemm.  On an Arc B580 its FP16
+// SAGUARO_SYCL_GEMM=mkl (the default where oneMKL is found): a product of FP16 (or FP32) matrices by oneMKL's gemm.  On an Arc B580 its FP16
 // products run on the card's matrix engines - more than ten times the terms a second of the kernels above -
 // in an order of its own: NOT the plain form's bits.  false: not taken (oneMKL refused it) - the caller's own kernel.
 inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, float alpha, const void* A, int type,
@@ -438,7 +438,7 @@ inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, floa
 }
 #endif
 
-// MAYA_SYCL_GEMM=plain: every product by the plain form (tests: the two forms give the same bits); =t16: the wide
+// SAGUARO_SYCL_GEMM=plain: every product by the plain form (tests: the two forms give the same bits); =t16: the wide
 // patch for the transposed FP16 / BF16 products whatever their shape, the others plain; =patch: a patch a lane for
 // every shape, the forms before the shared columns (A/B); =rows: the shared columns without the copy of the
 // activations the other way round (A/B); =lanes: the experts' products with the lanes along the inner
@@ -593,14 +593,14 @@ inline bool onemkl_ready(std::string* where = nullptr) {
 
 inline const ProductPath& product_path() {
     static const ProductPath v = [] {
-        const char* e = std::getenv("MAYA_SYCL_GEMM");
+        const char* e = std::getenv("SAGUARO_SYCL_GEMM");
         const std::string m = e ? e : "";
         ProductPath p;
         const int named = m == "plain" ? 0 : m == "t16" ? 1 : m == "patch" ? 2 : m == "rows" ? 3 : m == "lanes" ? 4 :
                           m == "exact" ? 5 : m == "wide" ? 7 : m == "fused" ? 6 : -1;
         if (named >= 0) {
             p.forms = named;
-            p.line = "product path: Maya's own kernels (MAYA_SYCL_GEMM=" + m + ")";
+            p.line = "product path: Maya's own kernels (SAGUARO_SYCL_GEMM=" + m + ")";
             return p;
         }
         std::string where;
@@ -626,7 +626,7 @@ inline int gemm_forms() { return product_path().forms; }
 //     repeats the last column up to RJ: 1 x 1 for up to 4 columns, 1 x 2 up to 8, 2 x 2 up to 16 (a fifth to a
 //     third of the wide patch's time), a work-group a run of rows;
 //   A itself - 4 x 4 (the wide patch takes 1.8 times as long there).
-// narrow false: the wide patch for every shape (MAYA_SYCL_GEMM=t16).
+// narrow false: the wide patch for every shape (SAGUARO_SYCL_GEMM=t16).
 template <int TYPE, bool AT>
 inline void gemm_patch_run(sycl::queue& q, bool narrow, bool shared, size_t M, size_t N, size_t K, float alpha,
                            const void* A, size_t la, size_t a_stride, const void* B, size_t lb, size_t b_stride,

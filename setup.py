@@ -1009,7 +1009,7 @@ def saved_calibration(cfg: dict) -> dict | None:
     return (load_settings().get("calibration") or {}).get(hardware_key(cfg))
 
 
-# ---- Intel GPUs (the SYCL engine, maya.py's --backend intel): which cards a PC has, and whether one can run it.
+# ---- Intel GPUs (the SYCL engine, saguaro.py's --backend intel): which cards a PC has, and whether one can run it.
 # Discrete Arc cards only: Alchemist (A-series, PCI device 56xx) and Battlemage (B-series, e20x .. e22x).  A PC whose
 # only Intel GPU is the processor's own (UHD, Iris Xe, Arc Graphics of a Core Ultra) is told so in words.
 INTEL_ARC_FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))

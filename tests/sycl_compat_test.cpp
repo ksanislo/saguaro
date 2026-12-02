@@ -115,9 +115,9 @@ int main() {
     // (the products through cublasGemmEx are checked bit for bit against the CPU: the plain form's bits; the
     //  default's fused forms are checked on their own below)
 #ifdef _WIN32
-    _putenv_s("MAYA_SYCL_GEMM", "exact");
+    _putenv_s("SAGUARO_SYCL_GEMM", "exact");
 #else
-    setenv("MAYA_SYCL_GEMM", "exact", 1);
+    setenv("SAGUARO_SYCL_GEMM", "exact", 1);
 #endif
 #if defined(MAYA_USE_SYCL)
     try {
@@ -310,7 +310,7 @@ int main() {
         cublasHandle_t h = nullptr;
         cublasCreate(&h);
         cublasSetStream(h, s);
-        // (few columns: the narrow patches; MAYA_SYCL_GEMM=t16: the wide one for them too)
+        // (few columns: the narrow patches; SAGUARO_SYCL_GEMM=t16: the wide one for them too)
         const int shapes[][4] = {{37, 11, 131, 131}, {64, 16, 128, 160}, {9, 1, 6, 6},   {130, 70, 257, 300},
                                  {33, 2, 131, 131},  {35, 3, 66, 70},    {41, 5, 37, 40}, {300, 1, 129, 130},
                                  {530, 40, 43, 50},  {513, 17, 131, 131}, {33, 17, 7, 9},  {600, 500, 16, 16},

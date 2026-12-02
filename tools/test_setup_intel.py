@@ -83,12 +83,12 @@ UHD = {"index": 0, "name": "Intel(R) UHD Graphics 770", "vram_gb": 0.0, "device"
 
 
 class Backend(unittest.TestCase):
-    """maya.py's --backend intel: found by itself on a PC whose only usable GPU is a discrete Arc card, Inkling-2-Mini
+    """saguaro.py's --backend intel: found by itself on a PC whose only usable GPU is a discrete Arc card, Inkling-2-Mini
     only, an integrated GPU refused in words; NVIDIA and AMD PCs keep their backend."""
 
     @classmethod
     def setUpClass(cls):
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         import saguaro as maya
         cls.maya = maya
 

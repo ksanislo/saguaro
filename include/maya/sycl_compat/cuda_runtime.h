@@ -152,7 +152,7 @@ namespace maya::sycl_compat {
 
 inline sycl::queue& queue_of(cudaStream_t s) { return s ? *s : default_queue(); }
 
-// MAYA_SYCL_PROF (a developer's tool of the Intel build): where a run's time goes, by kernel and by host call, a line
+// SAGUARO_SYCL_PROF (a developer's tool of the Intel build): where a run's time goes, by kernel and by host call, a line
 // each on stderr at the end.  1: launches, copies and waits counted, with the host's time inside each call (a
 // launch's is its submission).  2: every launch waited for as well - a kernel's own time, the run slower for it.
 struct Prof {
@@ -164,7 +164,7 @@ struct Prof {
     std::mutex m;
     std::map<std::string, Row> rows;
     Prof() {
-        const char* e = std::getenv("MAYA_SYCL_PROF");
+        const char* e = std::getenv("SAGUARO_SYCL_PROF");
         mode = e ? std::atoi(e) : 0;
     }
     static double now() {
@@ -229,7 +229,7 @@ struct Launch {
 template <class K>
 Launch<K> launch(const char* name, cudaStream_t s, dim3 grid, dim3 block, K k, size_t dyn_shared_bytes = 0) {
     if (dyn_shared_bytes > MAYA_SYCL_DYN_SHARED_BYTES) {
-        std::fprintf(stderr, "maya (Intel): a launch asked for %zu bytes of run-time shared memory, the build has %d\n",
+        std::fprintf(stderr, "saguaro ik2 (Intel): a launch asked for %zu bytes of run-time shared memory, the build has %d\n",
                      dyn_shared_bytes, (int) MAYA_SYCL_DYN_SHARED_BYTES);
         std::abort();
     }
@@ -438,8 +438,8 @@ inline cudaError_t cudaMemsetAsync(void* dst, int v, size_t bytes, cudaStream_t 
 // is recorded by waiting for its stream.  An event made to order streams (cudaEventDisableTiming) is the stream's
 // work up to the record, not waited for: the host goes on submitting, another stream waits for it with
 // cudaStreamWaitEvent - an expert's upload then runs beside the products before it instead of stopping the host
-// twice an expert, and the card is not left idle between them.  MAYA_SYCL_EVENTS=wait: every event recorded by
-// waiting (the form before); under MAYA_SYCL_PROF=2 and more too (a kernel's own time).
+// twice an expert, and the card is not left idle between them.  SAGUARO_SYCL_EVENTS=wait: every event recorded by
+// waiting (the form before); under SAGUARO_SYCL_PROF=2 and more too (a kernel's own time).
 constexpr cudaError_t cudaErrorNotReady = 600;
 constexpr unsigned cudaEventDefault = 0, cudaEventBlockingSync = 1, cudaEventDisableTiming = 2;
 struct MayaSyclEvent {
@@ -451,7 +451,7 @@ using cudaEvent_t = MayaSyclEvent*;
 namespace maya::sycl_compat {
 inline bool events_deferred() {
     static const bool d = [] {
-        const char* e = std::getenv("MAYA_SYCL_EVENTS");
+        const char* e = std::getenv("SAGUARO_SYCL_EVENTS");
         return !(e && std::strcmp(e, "wait") == 0) && prof().mode < 2;
     }();
     return d;
