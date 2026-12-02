@@ -13,7 +13,9 @@
 // loading the file with its drafter on re-derives what it lacks at the next draft step (draft() from the head
 // ring, which the file carries too; a file saved without a drafter leaves mtp_done 0 and the same re-derivation).
 // A file of N positions reads back as its first n (a request continuing part of it) where resume_ok holds: the
-// window a forward at n reads stands in the file's ring rows.
+// window a forward at n reads stands in the file's ring rows, and the drafter's mark comes back cut to n - the
+// block's rows the prefix holds stand, what the cut leaves out re-derives at the next draft step like a
+// blockless file's.
 #pragma once
 
 #include <algorithm>
@@ -39,8 +41,11 @@ inline int64_t save_lo(int64_t ring_lo, int64_t end, int64_t rows) {
 
 // The part of a read-back header that says "not a conversation of this model and length": the layer count, the
 // file's length against the read-back length and the context, the ring rows the file claims against the start's
-// ring, flags this format must know, and the MTP count standing within the read-back length.  The window's reach
-// is the separate resume_ok - the one a request that merely starts too far back in the file takes.
+// ring, flags this format must know, and the MTP count standing within the file's own length (the save's
+// mtp_valid(mtp_done, n_save) guarantees it: mtp_done tracks the conversation's end while the drafter drafts, so
+// a read-back of a prefix sees md above its n - that is the file saved mid-draft, not a damaged one, and the
+// load clamps the mark to n).  The window's reach is the separate resume_ok - the one a request that merely
+// starts too far back in the file takes.
 inline bool load_ok(int64_t n, int64_t n_file, int64_t lo, int64_t n_layer, int64_t md, int64_t flags,
                     int64_t want_layers, int64_t max_ctx, int64_t ring) {
     if (n_layer != want_layers) return false;
@@ -48,7 +53,7 @@ inline bool load_ok(int64_t n, int64_t n_file, int64_t lo, int64_t n_layer, int6
     if (lo < 0 || lo > n_file) return false;
     if (n_file - lo > ring) return false;
     if ((flags & ~kKnownFlags) != 0) return false;
-    return md >= 0 && md <= n;
+    return md >= 0 && md <= n_file;
 }
 
 // Whether the file's ring rows [lo, n_file) can carry a forward at the prefix n: the `back` positions its window

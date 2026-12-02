@@ -35,7 +35,9 @@ int save_lo_area() {
 }
 
 // load_ok against its conditions straight, and the edges a real folder produces: the whole file (n == n_file),
-// a prefix, a file whose ring rows are more than the start's ring, md at the read-back length, an unknown flag.
+// a prefix, a file whose ring rows are more than the start's ring, md at the file's length and above the
+// read-back length (a file saved while the drafter drafted, read back shorter - the load clamps the mark), an
+// unknown flag.
 int load_ok_area() {
     const int64_t L = 12, X = 100000, R = 96;
     CHECK(load_ok(100, 100, 40, L, 0, 0, L, X, R));
@@ -46,8 +48,10 @@ int load_ok_area() {
     CHECK(!load_ok(100, 100, 3, L, 0, 0, L, X, R));          // (ring rows more than the ring: 97 > 96)
     CHECK(load_ok(100, 100, 4, L, 0, 0, L, X, R));           // (exactly the ring)
     CHECK(!load_ok(100, 100, 40, L, 0, kFlagMtp << 4, L, X, R));   // (a flag this reader does not know)
-    CHECK(!load_ok(100, 100, 40, L, 101, kFlagMtp, L, X, R));      // (md past the read-back length)
+    CHECK(!load_ok(100, 100, 40, L, 101, kFlagMtp, L, X, R));      // (md past the file's length: a damaged header)
     CHECK(load_ok(100, 100, 40, L, 100, kFlagMtp, L, X, R));       // (md at it: every row the drafter kept)
+    CHECK(load_ok(64, 100, 40, L, 100, kFlagMtp, L, X, R));   // (md above a prefix's n: a file saved while the
+    CHECK(load_ok(64, 100, 40, L, 90, kFlagMtp, L, X, R));    //  drafter drafted - the load clamps the mark)
     CHECK(!load_ok(0, 100, 40, L, 0, 0, L, X, R));
     CHECK(!load_ok(100, 0, 0, L, 0, 0, L, X, R));
     return 0;

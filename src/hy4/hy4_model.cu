@@ -12474,8 +12474,9 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
 // latent rows, the indexer's value | gate rows and the head ring the MTP block reads - are [lo, n) with
 // lo = conv::save_lo: what the rings still held at the save.  With a drafter loaded the MTP block rides
 // the file too, between the trunk and the head ring: its rows, valid [0, md) with md its mark and zeros
-// past (behind the mark the block's rows were never written), and the mark is put back with them - the
-// resumed conversation's drafts go on from the very row the save stopped at.  A file without the block
+// past (behind the mark the block's rows were never written), and the mark is put back with them, cut to the
+// length read back - the resumed conversation's drafts go on from the very row the save stopped at, a shorter
+// read from the last row the file keeps below its clamp.  A file without the block
 // leaves mtp_done 0 and the block's first draft step re-derives the rows it lacks from the head ring,
 // which the file carries; a start without a drafter skips the block.  A DFly2 drafter keeps no rows of
 // its own: its picks of the last window are dropped (snap_p0 -1) and the next forward takes them again.
@@ -12881,9 +12882,12 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
             }
         }
     }
-    x.mtp_done = f_mtp ? md : 0;   // (the drafter's state comes back with its rows; a file without them leaves
-                                    //  0 and the block's first draft step re-derives the rows it lacks from the
-                                    //  head ring the file carries too)
+    x.mtp_done = f_mtp ? std::min(md, n) : 0;   // (the drafter's state comes back with its rows, cut to the
+                                    //  read-back length: a prefix of a file saved mid-draft (md above its n, the
+                                    //  mark tracked the saving end) keeps the rows the file really holds and
+                                    //  re-derives the rest; a file without the block leaves 0 and the block's
+                                    //  first draft step re-derives the rows it lacks from the head ring the
+                                    //  file carries too)
     x.mtp_apos = -1;               // (no MTP anchor across a restore)
     x.mtp_atok = -1;
     cudaSetDevice(x.G[(size_t) x.head_gpu].dev);
