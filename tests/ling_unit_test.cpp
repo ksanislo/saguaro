@@ -979,52 +979,72 @@ static void test_deepest_prefix_snap_rule() {
 
 static void test_elastic_kv_reservation_covers_drafter() {
     namespace X = ling::elastic;
-    // The 12-02 T4 smoke (LF1): Ling-3.2-air Maya-S IQ2_XXS, 4x T4, --max-context 131072, --kv fp16,
-    // --drafting auto.  GPU3 carried two MLA layers - fp16 rows 1024 B (lat, kv_lora 512) + 128 B (k_pe,
-    // n_rot 64) at 131072 ctx on 2 MiB granules - so its trunk span ended at exactly 288 MiB, the drafter's
-    // pair began there, and the start backing died on "could not map a context-cache granule at +301989888":
-    // kv_reserve_gpu had sized the address-space reservation for the trunk alone, while the MTP block
-    // registered its regions at the trunk span's end.  The reservation is sized through the drafter's pair
-    // now - the same elastic::mla_pair both sides run.
+    // The 12-02 T4 smoke (LF1) and its card rerun at 03:35: Ling-3.2-air Maya-S IQ2_XXS on 4x T4, 42L = 35 KDA +
+    // 7 MLA split 12/10/10/10 - the MLA layers (every 6th: 5,11,17,23,29,35,41) land 2,1,2,2 per GPU - at 131072
+    // ctx, fp16 rows 1024 B (lat, kv_lora 512) + 128 B (k_pe, n_rot 64) on 2 MiB granules.  GPU3's trunk span ends
+    // at exactly 288 MiB and the drafter (the MTP block, always the split's last stage) rides at its end.  The
+    // reservation is elastic::reserve_span - the ONE layout Model::kv_reserve_gpu runs, regions and all, with the
+    // drafter's pair registered inside it.  Two load failures pinned here:
+    //   before the fix:      trunk-only reservation, the MTP block's pair at its end
+    //                        -> "could not map a context-cache granule at +301989888"
+    //   the fix's card rerun: reservation grown through the pair, but the pair laid out AGAIN off the grown va
+    //                        -> "could not map a context-cache granule at +452984832" (the reservation's own end);
+    //     unrepeatable now: kv_reserve_gpu registers these very regions and the MTP block picks them up by index.
     const size_t gran = (size_t) 2 << 20, ctx = 131072, lat = 1024, kpe = 128;
-    uint64_t trunk_va = 0;
-    for (int il = 0; il < 2; ++il) {   // (kv_reserve_gpu's add loop, shape for shape)
-        X::Region r[2];
-        X::mla_pair(trunk_va, ctx, lat, kpe, gran, r, &trunk_va);
-        EXPECT(r[0].cap == (uint64_t) 128 << 20 && r[1].cap == (uint64_t) 16 << 20, "layer %d: 128 MiB lat + 16 MiB k_pe", il);
-        EXPECT((r[0].off % gran) == 0 && (r[1].off % gran) == 0, "layer %d: regions start on granule bounds", il);
-        EXPECT(r[1].off == r[0].off + r[0].cap, "layer %d: k_pe follows lat without a gap", il);
+    const int mla_per_gpu[4] = {2, 1, 2, 2};   // (the smoke's 4-way split; CUDA3 hosts the drafter)
+    for (int gi = 0; gi < 4; ++gi) {
+        const X::Span sp = X::reserve_span(ctx, lat, kpe, gran, mla_per_gpu[gi], gi == 3);
+        EXPECT((sp.drafter >= 0) == (gi == 3), "CUDA%d: the drafter is %s", gi, gi == 3 ? "here" : "elsewhere");
+        EXPECT(sp.regions.size() == 2 * (size_t) mla_per_gpu[gi] + (gi == 3 ? 2u : 0u),
+               "CUDA%d: two regions per MLA layer, the drafter's pair last", gi);
+        EXPECT(sp.va % gran == 0, "CUDA%d: the reservation is a granule multiple", gi);
+        for (size_t r = 0; r < sp.regions.size(); ++r) {
+            EXPECT(sp.regions[r].off % gran == 0 && sp.regions[r].cap % gran == 0,
+                   "CUDA%d region %zu: granule-bounded", gi, r);
+            EXPECT(r == 0 || sp.regions[r].off == sp.regions[r - 1].off + sp.regions[r - 1].cap,
+                   "CUDA%d region %zu: no gap behind its neighbour", gi, r);
+            for (uint64_t o = sp.regions[r].off; o < sp.regions[r].off + sp.regions[r].cap; o += gran)
+                if (o + gran > sp.va) EXPECT(false, "CUDA%d region %zu: a granule at +%llu stands outside the reservation",
+                                             gi, r, (unsigned long long) o);
+        }
+        if (gi == 3) continue;
+        EXPECT(sp.va == (uint64_t) mla_per_gpu[gi] * (((uint64_t) 128 << 20) + ((uint64_t) 16 << 20)),
+               "CUDA%d: the trunk-only reservation is %d x one 144 MiB pair", gi, mla_per_gpu[gi]);
     }
-    EXPECT(trunk_va == (uint64_t) 288 << 20, "the smoke's GPU3 trunk span is 288 MiB (got %llu MiB)",
-           (unsigned long long) (trunk_va >> 20));
-    // the drafter's pair (the MTP block's regions) sits inside a reservation sized through it
-    X::Region d[2];
-    uint64_t va_end = 0;
-    X::mla_pair(trunk_va, ctx, lat, kpe, gran, d, &va_end);
-    EXPECT(d[0].off == trunk_va, "the drafter begins at the trunk's end (+288 MiB = the failure's +301989888)");
-    EXPECT(va_end == (uint64_t) 432 << 20, "the reservation reaches 432 MiB, not the trunk's 288 (got %llu MiB)",
-           (unsigned long long) (va_end >> 20));
-    EXPECT(va_end - trunk_va == ((uint64_t) 128 << 20) + ((uint64_t) 16 << 20), "the drafter's span is one MLA pair");
-    EXPECT(d[1].off + d[1].cap == va_end, "the last drafter granule ends exactly at the reservation's end");
-    // the failure itself, as an invariant: a granule maps at off only while off + gran fits the reservation
-    const auto fits = [gran](uint64_t res, uint64_t off) { return off + gran <= res; };
-    EXPECT(!fits(trunk_va, d[0].off), "a trunk-sized reservation cannot map the drafter's first granule (LF1)");
-    EXPECT(fits(va_end, d[1].off + d[1].cap - gran), "a drafter-sized reservation maps its last granule too");
-    // a trunk end off the granule grid still puts the drafter's regions on bounds, gap-free
-    X::Region m[2];
-    uint64_t v = 0;
-    X::mla_pair((uint64_t) 1 << 20, 4096, lat, kpe, gran, m, &v);
-    EXPECT(m[0].off == gran && (m[0].cap % gran) == 0 && (m[1].off % gran) == 0 && v % gran == 0,
-           "a non-aligned trunk end rounds the drafter's regions onto the granule grid");
-    EXPECT(m[1].off == m[0].off + m[0].cap && m[1].off + m[1].cap == v, "the pair stays gap-free on a rounded start");
+    const X::Span g3 = X::reserve_span(ctx, lat, kpe, gran, 2, true);
+    EXPECT(g3.drafter == 4, "GPU3: the drafter's lat region is kv_reg index 4, after the trunk's four");
+    EXPECT(g3.regions[(size_t) g3.drafter].off == (uint64_t) 288 << 20,
+           "the drafter begins at GPU3's trunk end: +%llu (the smoke's +301989888)",
+           (unsigned long long) g3.regions[(size_t) g3.drafter].off);
+    EXPECT(g3.va == (uint64_t) 452984832, "GPU3's reservation reaches 432 MiB = 452984832 B, not the trunk's 288 (got %llu B)",
+           (unsigned long long) g3.va);
+    EXPECT(g3.regions[(size_t) g3.drafter + 1].off + g3.regions[(size_t) g3.drafter + 1].cap == g3.va,
+           "the last drafter granule ends exactly at the reservation's end");
+    // failure #1 as an invariant: with the trunk-only reservation the drafter's FIRST granule was the one refused
+    const uint64_t res_trunk = (uint64_t) 288 << 20;   // 301989888 B
+    EXPECT(g3.regions[(size_t) g3.drafter].off == res_trunk && g3.regions[(size_t) g3.drafter].off + gran > res_trunk,
+           "a trunk-sized reservation cannot map the drafter's first granule (the smoke's +301989888)");
+    // failure #2 as an invariant: mla_pair run a SECOND time off the grown reservation parks the pair's first
+    // granule at exactly +452984832 - the card rerun's message - one pair past the reserved bytes
+    X::Region bad[2];
+    uint64_t bad_end = 0;
+    X::mla_pair(g3.va, ctx, lat, kpe, gran, bad, &bad_end);
+    EXPECT(bad[0].off == g3.va && bad[0].off + gran > g3.va,
+           "a pair based on the grown reservation begins at its end (+452984832) - the base is the trunk's end, never the reservation");
+    EXPECT(bad_end == (uint64_t) 576 << 20, "that pair reaches 576 MiB: 144 MiB outside the reservation");
+    // a trunk end off the granule grid still puts every region on bounds, gap-free, inside the reservation
+    const X::Span m = X::reserve_span(4096, lat, kpe, gran, 2, true);
+    for (const auto& r : m.regions)
+        EXPECT(r.off % gran == 0 && r.cap % gran == 0 && r.off + r.cap <= m.va,
+               "a non-aligned span still puts the regions on the granule grid, inside the reservation");
     // a one-token ctx still costs a granule per region (the h vectors size by cap / gran: never zero)
-    X::Region t[2];
-    uint64_t v2 = 0;
-    X::mla_pair(0, 1, 10, 10, gran, t, &v2);
-    EXPECT(t[0].cap == gran && t[1].cap == gran && v2 == 2 * gran, "a one-token ctx still reserves a granule pair");
+    const X::Span t = X::reserve_span(1, 10, 10, gran, 1, true);
+    EXPECT(t.regions.size() == 4 && t.va == 4 * gran && t.drafter == 2,
+           "a one-token ctx still reserves a granule pair for the trunk and one for the drafter");
     // the grow loops' backing arithmetic on the drafter's regions: rows * row bytes rounded up, never past the cap
-    const uint64_t back = std::min<uint64_t>(d[0].cap, (uint64_t) X::align_up(ctx / 2 * d[0].row, gran));
-    EXPECT(back == (uint64_t) X::align_up(ctx / 2 * d[0].row, gran) && d[0].off + back <= va_end,
+    const X::Region& dlat = g3.regions[(size_t) g3.drafter];
+    const uint64_t back = std::min<uint64_t>(dlat.cap, (uint64_t) X::align_up(ctx / 2 * dlat.row, gran));
+    EXPECT(back == (uint64_t) X::align_up(ctx / 2 * dlat.row, gran) && dlat.off + back <= g3.va,
            "half the ctx of drafter lat rows backs inside the reservation");
     std::printf("PASS test_elastic_kv_reservation_covers_drafter\n");
 }
