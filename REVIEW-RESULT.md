@@ -29,3 +29,9 @@ already has the Apple libc++ fix for engines/qfn/src/core/expert_source.cpp:262 
 PASS as-is: --parallel 2 at --max-context 32768 (both streams together, correct, ~2.5 tok/s each); --context 999999
 refused; --context 1048576 writes --rope-scaling yarn / --rope-scale 4 / --yarn-orig-ctx 262144. A 300K needle run at
 512K is still going on the Mac (result to follow). No GPU here; the Mac test is Ken's machine.
+
+## Update (the Mac session's FINAL, 12-01 ~23:40 PST)
+- The 300K needle at 512K PASSED (tools/needle_bench.py --lengths 300k --depths 90: FOUND, 299,013 prompt tokens, answer
+  exact, 2979 s, no crash) - the Metal window's YaRN table is coherent past 262144. 1M could not load on 32 GB (item 3).
+- The Mac's own local fixes for items "atomic_ref" (already on dev - take dev's) and 1 ("--parallel" -> cfg["parallel"])
+  are in ./MAC-FIXES.patch in this worktree: use it as a reference for item 1 (apply or re-implement; test it).
