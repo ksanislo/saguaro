@@ -8099,7 +8099,9 @@ __device__ __forceinline__ bool mail_wait(const unsigned* p, unsigned n, unsigne
                 seen = false;
                 break;
             }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // (Pascal has no __nanosleep: a plain spin, as ik2_off.cu)
             __nanosleep(200);
+#endif
         }
     }
     __syncthreads();
