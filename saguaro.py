@@ -842,6 +842,9 @@ NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - n
 # ling targets are in the default CUDA build and link (CMakeLists.txt, REPORT-l0-ling-build.md), so on NVIDIA
 # the setup runs it - but the HIP path of src/ling has never been compiled anywhere, and that is what this line waits
 # on: tools/hip_syntax_check.py for src/ling (gfx1100 / gfx1201) with ROCm's clang. Drop it when that comes back clean.
+# (L6: the HIP-compliance pass is in - the sources follow the repo's rules and the check's variants now cover the
+#  ling build of every file saguaro-ling compiles - and SAGUARO_LING_HIP_TEST=1 lifts this for a test build on a PC
+#  whose HIP compile passed; the default stays the refusal until the manager's gfx1201 build and smoke come back.)
 LING_HIP_PENDING = (f"{LING_SHOWN}'s engine ({LING_EXE.name}) has not been built for AMD yet - its HIP compile has "
                     "never been run (its CUDA build is here and in the default build); the AMD check owed is "
                     "tools/hip_syntax_check.py for src/ling")
@@ -9405,7 +9408,9 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
     if family == "ling" and (backend or "cuda") == "hip":   # (AMD only: the engine builds for CUDA, and its HIP
-        return LING_HIP_PENDING                              #  compile has never been run - LING_HIP_PENDING)
+        if os.environ.get("SAGUARO_LING_HIP_TEST") != "1":   #  compile has never been run - LING_HIP_PENDING.
+            return LING_HIP_PENDING                          #  SAGUARO_LING_HIP_TEST=1 lifts it for the manager's
+                                                             #  test build on a verified card; unset, it stays)
     if WIN and family == "qfn":   # (engines/qfn is not built on Windows: a CUDA/HIP build only)
         return (f"the setup offers {QFN_SHOWN} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on "
                 "Windows here yet)")

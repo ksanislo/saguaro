@@ -232,6 +232,19 @@ class Picker(unittest.TestCase):
             maya.choose_family(args(model=None, backend="hip"), {})
         self.assertEqual(stop[0], (maya.LING_HIP_PENDING, maya.NOT_HERE))
 
+    def test_the_amd_hold_lifts_only_for_the_test_switch(self):
+        """L6's switch: SAGUARO_LING_HIP_TEST=1 lifts the AMD hold (a test build on a PC whose HIP compile passed -
+        the manager's card run); unset or 0, the refusal above is what every PC meets."""
+        p1, p2 = with_manifest(manifest("0" * 40))
+        with p1, p2, mock.patch.dict(maya.os.environ, {"SAGUARO_LING_HIP_TEST": "1"}), \
+                mock.patch.object(maya, "WIN", False):
+            self.assertIsNone(maya.family_unavailable("ling", "hip"))
+            got, _ = self.rows(backend="hip")
+            self.assertEqual(got["mark"]["Ling-3.2-air"], "new")
+            self.assertNotIn(maya.LING_HIP_PENDING, got["about"]["Ling-3.2-air"])
+        with mock.patch.dict(maya.os.environ, {"SAGUARO_LING_HIP_TEST": "0"}), mock.patch.object(maya, "WIN", False):
+            self.assertEqual(maya.family_unavailable("ling", "hip"), maya.LING_HIP_PENDING)   # (0 does not lift it)
+
     def test_the_other_rows_are_as_before(self):
         p1, p2 = with_manifest(manifest(""))
         with p1, p2:

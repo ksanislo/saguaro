@@ -2174,6 +2174,15 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 |---|---|---|
 | `SAGUARO_HIP_ALLOW_ROCM6` | unset (ROCm 6 refused) | `1`: the setup goes on with a ROCm 6.x, with a warning (untested: the build or the engine may fail); the build then takes hipBLAS 2's `HIPBLAS_V2` API and leaves out `hipblasSetWorkspace`, which hipBLAS 2 does not have |
 
+## Ling-3.2-air on AMD (test switch)
+
+The setup refuses `--model ling*` on AMD (`LING_HIP_PENDING`): the engine builds for HIP since L6, but the card run that
+closes the port (the ROCm 7.1 build and a smoke on the target GPU) is owed - see [AMD_SAGUARO.md](AMD_SAGUARO.md).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_LING_HIP_TEST` | unset (refused) | `1`: the setup and `--check` go on with `--model ling*` on AMD - it builds `saguaro-ling` and sets the model up like on NVIDIA; a test switch for a PC whose HIP build was verified by hand, unset it keeps refusing |
+
 ## Qwen3.8-Flash-Next (saguaro-qfn)
 
 `./saguaro.sh --setup --model qwen3.8-flash-next` sets up Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0 quants,
