@@ -350,6 +350,10 @@ def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_g
     yet; ram_gb: the PC's RAM (0: not read yet; the offload path pins what the card does not keep)."""
     if backend == "metal":
         return "Inkling 2 Mini runs on NVIDIA and AMD GPUs only for now (no Mac engine yet)"
+    if backend == "intel":   # (a discrete Arc card: one GPU; the card itself is the setup's check_intel_pc)
+        if gpus_asked > 1:
+            return "Inkling 2 Mini on Intel runs on one GPU for now: pick one (--gpu N)"
+        return None
     if windows:
         return "Inkling 2 Mini runs on Linux only for now (its engine is not built on Windows here yet)"
     if backend == "hip":

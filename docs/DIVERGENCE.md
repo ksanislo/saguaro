@@ -766,7 +766,11 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   could not catch them; `saguaro-ik2` reads `SAGUARO_IK2_*` only), `MAYA_GLM_KDA_GRAPH` / `MAYA_GLM_DEFER_CPU` /
   `MAYA_GLM_SPEC_WIN` -> `SAGUARO_GLM_*`, `--bench`'s GPU-lock and
   hot-flag variables -> `SAGUARO_*` (`tools/maya_bench.py:34`), and the `MAYA_*` names the rename left behind in
-  comments (e58d740a3). ref/reports/REPORT-upstream-v1.1.75.md:111-118.
+  comments (e58d740a3). ref/reports/REPORT-upstream-v1.1.75.md:111-118. The same for the knobs v1.1.89/v1.1.90
+  bring (u90): the ik2 lane-form switch reads `SAGUARO_IK2_LANE_ROWS`, the new engine knobs land as
+  `SAGUARO_IK2_{RECENT,RECENT_PCT,WLEND,WLEND_CHECK,HEADROOM_MB,HOT_POOL,KEEP_EST,VRAM_TRACE,HFETCH}` - their
+  `docs/SETTINGS.md` rows already say so; and the SYCL build's three environment names are `SAGUARO_SYCL_{PROF,
+  GEMM,EVENTS}` (the rename tool's settings pattern caught them by itself).
 - **Bare per-engine families stay bare, with the prefix accepted**: the DS4 engine reads each switch as `SAGUARO_DS4_*`
   first and the plain `DS4_*` second (`ds4_env`, `src/ds4/ds4_model.cu:15715-15718`), so its entries above name the
   `DS4_*` form the configs write; the HY4 engine reads `HY4_*` directly (e.g. `HY4_HOT_SEED`,

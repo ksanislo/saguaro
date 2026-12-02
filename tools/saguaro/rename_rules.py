@@ -145,6 +145,9 @@ LOG_RULES = [
     (re.compile(r'(["\'])((?:NOTE|WARN|WARNING|ERROR|FATAL|END|INFO|DBG|TRACE) )(' + LOG_NAME + r')-([a-z0-9]+)'
                 r'(?=(?:: | [A-Za-z(]))'), r"\1\2" + LOG_NEW + r" \4"),                                        # "NOTE maya-ik2: x"
     (re.compile(r'(["\'])(ds4)(?=[: ])'), r"\1" + LOG_NEW + r" ds4"),                                   # "ds4: x", "ds4 x"
+    # "maya (Intel):" (ca6337556: the SYCL compat layer's own prints): the engine name with the backend in
+    #  brackets after it - the same shape as our "saguaro ik2:" lines, naming the engine the card runs
+    (re.compile(r'(["\'])(' + LOG_NAME + r')( \(Intel\):)'), r"\1" + LOG_NEW + r" ik2\3"),               # "maya (Intel): x"
     (re.compile(r'(["\'])(' + LOG_NAME + r') (batch GPU stages|decode GPU stages|KV prefetch|DMA|DBG|Q2_0)'),
      r"\1" + LOG_NEW + r" \3"),                                                                           # "strata GPU/DBG ... :"
     (re.compile(r'(["\'])(' + LOG_NAME + r')(?=" \+)'), r"\1" + LOG_NEW),                             # "strata " + label
@@ -158,13 +161,14 @@ LOG_LINE_RULES = [
     (re.compile(r"^(" + LOG_NAME + r")( [a-z0-9][a-z0-9 ._()#-]*)(?= \()", re.M), LOG_NEW + r"\2"),
     (re.compile(r"^(" + LOG_NAME + r")-([a-z0-9]+)(?=(?:: | [A-Za-z(]))", re.M), LOG_NEW + r" \2"),
     (re.compile(r"^(ds4)(?=[: ])", re.M), LOG_NEW + r" ds4"),
+    (re.compile(r"^(" + LOG_NAME + r")( \(Intel\):)", re.M), LOG_NEW + r" ik2\2"),                     # "maya (Intel): x"
     (re.compile(r"^(" + LOG_NAME + r")( (?:batch GPU stages|decode GPU stages|KV prefetch|DMA|DBG|Q2_0))", re.M),
      LOG_NEW + r"\2")]
 LOG_CPP_SUFFIXES = {".c", ".h", ".hpp", ".cpp", ".cc", ".cxx", ".cu", ".cuh"}
 # the whole-tree scope of the prefix rules: the engines' sources, rename_log_prefixes.py's default paths -
 # engines/qfn/src and its vision encoder included (inside that tree the prefix and settings passes are all
 # rename_upstream.py runs); tests' own banners are not engine logs and are not swept
-LOG_SRC_PATHS = ("src/", "tools/vision/", "engines/qfn/src/", "engines/qfn/tools/vision/")
+LOG_SRC_PATHS = ("src/", "tools/vision/", "include/maya/sycl_compat/", "engines/qfn/src/", "engines/qfn/tools/vision/")
 
 
 # ---- the program's and the launcher's names (the M1 hand renames: b2e85aa52, ef27c2650, fe22cd559, a4a45bd71) ------
@@ -195,6 +199,9 @@ NAMES_RULES = [
     (re.compile(r"(?<![\w-])maya-mm3-pictures-"), PROG_NEW + "-mm3-pictures-"),
     (re.compile(r"(?<![\w./-])maya-<model>\.json"), PROG_NEW + "-<model>.json"),
     (re.compile(r"(?<![\w-])run-maya-<model>\.(sh|bat)"), "run-" + PROG_NEW + r"-<model>.\1"),
+    # an upstream setup test importing the launcher by its bare module name (test_setup_intel.py's `import maya`):
+    #  ours is saguaro.py, and the test's `maya.X` reads stay - the alias the tree's own setup tests already use
+    (re.compile(r"^import ma" + r"ya$", re.M), "import " + PROG_NEW + " as ma" + "ya"),                 # "import maya"
 ]
 # the server's log tag: main has no `[maya]` in any .py / .js / .md (ef27c2650: the merge's two new lines are
 # the case); only in those text families, where a bracketed lowercase word is always OUR print prefix

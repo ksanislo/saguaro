@@ -20,6 +20,11 @@ serving setup runs them. Ling-3.2-air's two cells are its own first runs: the RX
 at the 32K context its setup offered; the T4 one is Maya-S at 131072 with drafting on - `--drafting auto` (the default
 again in 1.2.9) measured 25.2 with drafting off on the same cards and keeps it on.</sub>
 
+**Intel Arc B580 12 GB** (upstream Project Maya's own measurement, v1.1.90's Arc preview: Inkling 2 Mini Maya-L,
+32K context, FP8 KV, oneMKL installed): **34.2** writing / **1043** reading tokens/s (1119 at 2K). No Saguaro machine
+row yet: the Arc intake ships its build, setup and Monitor this round, and the engine's SYCL kernel port follows
+(REPORT-u90-merge); the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
+
 ## Several conversations at once
 
 On the 4x Tesla T4, Qwen3.8-Flash-Next UD-Q4_K_XL writes **37.3** tokens/s for one conversation, **61.1** for two and
