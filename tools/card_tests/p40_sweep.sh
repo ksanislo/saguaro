@@ -101,8 +101,9 @@
 # What it touches: a TEST COPY of the given config (its own session dir, its own engine log and server log, no
 # api_key, port 8091) under --out (default ${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/<time>, OUTSIDE the tree -
 # an --out inside an install, a tree with a saguaro-*.json next to saguaro.py, is refused unless --out-inside: the
-# 12-02 run from Paul's install left 189 GB of session folders inside it).  The live box's config, log and sessions
-# are only read.
+# 12-02 run from Paul's install left 189 GB of session folders inside it).  Every arm's and every warm pass's
+# session folder is removed the moment that arm's server stops, and all of them on the EXIT path (Ctrl-C included):
+# only the logs, the test configs and runs.jsonl stay.  The live box's config, log and sessions are only read.
 # The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
 # so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
 # call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
@@ -717,6 +718,15 @@ cleanup() {   # the port is ours again: this run's server and whatever still hol
     true
 }
 
+sessions_cleanup_all() {   # every sessions.* folder this sweep made: the engines are stopped and nothing reads
+                           # them again, so only the logs, the test configs and runs.jsonl stay.  The 12-02
+                           # incident: run_one removed only OTHER runs' folders older than 10 min, never its own
+                           # and never at the end, and ~74 folders of 1.5 GB stayed behind (189 GB)
+    [ -n "${DIR:-}" ] && [ -d "$DIR" ] || return 0
+    rm -rf "$DIR"/sessions.*
+    true
+}
+
 # ---- the clock lock: opt-in (--lock-clocks), never the default, because this card runs production ------------------
 LOCK_DONE=""      # what was taken on the card: "lgc", "rmc", both - empty means there is nothing to give back
 
@@ -771,11 +781,16 @@ unlock_clocks() {   # give back whatever --lock-clocks took: this box serves pro
     LOCK_DONE=""
 }
 
-finish() {   # the EXIT path: the clocks this run took on, then the port
+finish() {   # the EXIT path: the clocks this run took on, then the port, then every session folder the sweep
+             # made - the 12-02 run left 189 GB of them behind, and an interrupted run left whatever its last
+             # arm had made.  finish is idempotent, so the INT/TERM traps and the EXIT trap can both run it
     [ -n "$LOCK_DONE" ] && unlock_clocks
     cleanup
+    sessions_cleanup_all
 }
 trap finish EXIT
+trap 'finish; exit 130' INT     # Ctrl-C: the server on the port dies and its session folder goes with it
+trap 'finish; exit 143' TERM
 
 # ---- the fixed prompts: the same text in every run, so each run reads fresh but stays comparable ------------------
 "$PYTHON" - "$DIR/probes" "$CONTEXTS" <<'PY' || fail "could not write the probe prompts"
@@ -1037,9 +1052,10 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
-    # the finished runs' conversation folders - never this run's own: a cold load or 30K read can leave it
-    # untouched for well over 10 minutes, and a sweep must not delete the session dir the engine is using
-    find "$DIR" -maxdepth 1 -name 'sessions.*' ! -name "${sess##*/}" -mmin +10 -exec rm -rf {} + 2>/dev/null
+    # the arm's OWN session folder goes the moment the arm is done: its server is stopped (cleanup above) and
+    # nothing reads the folder after.  The old line removed only folders older than 10 min - never this arm's,
+    # never at the end - and the 12-02 sweep left ~74 of them, ~1.5 GB each, inside the tree it ran from
+    rm -rf "$sess"
 }
 
 warm_run() {   # warm_run <spec> <index> <pair> <arm>: --warm's predecessor of ONE measured run - the SAME config,
@@ -1072,6 +1088,8 @@ warm_run() {   # warm_run <spec> <index> <pair> <arm>: --warm's predecessor of O
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
+    rm -rf "$sess"   # the warm pass is done and its server stopped: its throwaway session folder goes too
+                     # (night 2 ran --warm: every warm pass made one of these and nothing ever removed it)
 }
 
 if [ "$LOCK_CLOCKS" = 1 ]; then                  # opt-in only: the card is shared with production
