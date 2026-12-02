@@ -252,8 +252,10 @@ What it needs, the install on four cards, the clock lock for Tesla T4s and the m
 (`saguaro-ling`, upstream Maya v1.1.84's), in Project Maya's GGUF quants
 ([peasantsmith/Ling-3.2-air-Maya-GGUF](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF),
 the files pinned to a commit in `tools/ling/download.json`): `./setup.sh --model ling-3.2-air-maya-s`.
-The GGUF is read in place (`--gguf`, the file or its first shard) - no pack. Its context menu: 8192 to 262144 tokens
-(the model's trained reach; the elastic K/V of [LING.md](LING.md) carries a conversation past it).
+The GGUF is read in place (`--gguf`, the file or its first shard) - no pack. Its context menu: 8192 to
+1048576 tokens - the model's trained reach is 262,144; past it the conversation rides the elastic YaRN and the
+elastic K/V of [LING.md](LING.md) (upstream measured to 262,144; past the trained reach the setup says plainly
+that the answer is extrapolation, as ERNIE's does).
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
@@ -263,7 +265,8 @@ The GGUF is read in place (`--gguf`, the file or its first shard) - no pack. Its
 
 One GPU or several (the layers split across them); the experts a card does not hold are computed from RAM, the
 rest read from the SSD - the split is the engine's own to measure at its first start and keep
-(`--cal-file`). Tool calls, thinking on or off (its own template), up to a **256K** context; MTP drafting where the
+(`--cal-file`). Tool calls, thinking on or off (its own template), up to a **1M** context (262K trained, past it
+extrapolation on the elastic YaRN); MTP drafting where the
 file has the model's draft block, measured once on this PC (`--drafting auto`); pictures through its vision file
 (the 0.9 GB mmproj, downloaded beside the model; the engine borrows VRAM only while a picture is read); one answer
 at a time. Its own sampling: temperature 1.0, top-p 0.95, top-k 20 (inclusionAI's `generation_config.json`).
