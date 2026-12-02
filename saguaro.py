@@ -2334,7 +2334,6 @@ def choose_family(a, prev: dict) -> str:
             (HY4_SHOWN, "recommended for this PC" if fit == "hy4" else "new", hy4_about(here)),
             (LING_SHOWN, "new", ling_about()),
             (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about()),
-            (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about()),
             (ERNIE, "new",
              "Baidu's ERNIE-5.5-Flash-Preview (~300B) on DeepSeek's engine (saguaro-ds4): peasantsmith's Maya quants "
              "- Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB) or Maya-M IQ3_S (127 GB of VRAM + RAM), the experts "
