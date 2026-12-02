@@ -104,6 +104,7 @@ import qfn_calibrate as CQ  # noqa: E402  QFN's: the Lamina drafter measured on 
 import calibrate as CALH  # noqa: E402  QFN's engine family: the PCIe share, the draft floor, the CPU workers
 import hy4_fit as HY4F  # noqa: E402  Hy4-Flash: the layout for the cards a PC has
 import ik2_fit as IK2F  # noqa: E402  Inkling 2 Mini: one card or two
+import ling_fit as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Models page reads the same one)
 import qfn_fit as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
 
 WIN = S.WIN
@@ -614,6 +615,26 @@ DS4_UD_LISTED = ("gguf-iq1_m", "gguf-iq3_s")   # (UD-IQ3_S: close to Q8's qualit
 DS4_ABL = ("abliterated-128g", "abliterated-256g")
 DS4_ABL_ALIAS = "abliterated"
 DS4_ABL_MODEL_NAME = "deepseek-v4.1-flash-abliterated"
+# ERNIE-5.5-Flash-Preview on the same engine (upstream PR #1360, docs/ERNIE55.md): baidu's model in peasantsmith's
+# Maya GGUF quants, packed by tools/ds4/pack_ernie55.py.  A deepseek-family config of a model of its own
+# (maya_quants.ERNIE: its card and files are not DeepSeek's, saguaro-ds4 and its K/V machinery are): --model
+# ERNIE-5.5-Flash, its files asked by --ds4-quant ernie-xs / -s / -m.  The manifest lists the shards with their sizes
+# and sha256 once they are pinned - until then --model-dir takes a folder of them already on this PC.
+ERNIE = Q.ERNIE                                        # "ERNIE-5.5-Flash"
+ERNIE_MODEL_NAME = "ernie-5.5-flash-preview"           # the config's model_name (the API's id)
+ERNIE_MANIFEST = ROOT / "tools" / "ds4" / "download_ernie55.json"
+ERNIE_PACK_TOOLS = ("tools/ds4/pack_ernie55.py", "tools/strata_tokenizer.py", "tools/ds4/ernie55_chat_template.jinja")
+ERNIE_QUANTS = Q.ERNIE_QUANTS                          # ernie-xs / ernie-s / ernie-m -> Maya-XS / -S / -M
+ERNIE_ALIAS = "ernie"
+ERNIE_MEMORY_GB = {"ernie-xs": 65.0, "ernie-s": 81.0, "ernie-m": 127.0}   # VRAM + RAM holding each (docs/ERNIE55.md)
+# elastic conversation caches since 1.2.6 (E2): at load the K/V costs the same pool whatever --max-context says,
+# a conversation takes expert room as it grows past it (DS4_ELASTIC_CONV, DeepSeek's own rule); the compressed
+# layers run the pack's YaRN, the six MLA layers plain RoPE measured to 128K - sizes past the model's trained
+# reach are extrapolation, said plainly in docs/ERNIE55.md
+ERNIE_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]
+ERNIE_DEFAULT_CONTEXT = 32768
+ERNIE_SAMPLING = {"temperature": 1.0, "top_p": 0.95}   # baidu's generation_config.json (docs/ERNIE55.md)
+ERNIE_KV_GB = 1.1                                      # a 128K context's caches on a 12 GB card (docs/ERNIE55.md)
 DS4_DEFAULT_QUANT = "gguf-q8"
 DS4_GGUF_MIN_CC = 70
 # (the model's own reach, natively: 1M positions - its config's max_position_embeddings, nothing scaled; 512K and 1M
@@ -779,11 +800,30 @@ IK2_TOKENIZER_TOOLS = ("tools/strata_tokenizer.py", "tools/ik2/chat_template.jin
 IK2_DIR = "saguaro-ik2"                            # (in the model's folder: tokenizer/, sources.json)
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: SAGUARO_IK2_WARM)
+# Ling-3.2-air (inclusionAI's Ling-3.2-air: 512 experts a layer, 8 a token) on its own engine, build/saguaro-ling
+# (upstream Maya v1.1.84's): Project Maya's GGUF quants (tools/ling/download.json, a size's files pinned to the repo's
+# commit) read in place (--gguf, the file or its first shard); NVIDIA sm_61+ on Linux and Windows (L3: Pascal is second
+# class - the Tesla P40 / GTX 10 take the engine's FP32 / DP4A kernels, V100 / RTX 20 and newer, the Tesla T4 among
+# them, the tensor-core ones), one GPU or several (the layers split), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux
+# (HIP, a Ryzen AI Max APU too); the experts a card does not hold computed from RAM, the rest read from the SSD
+LING = Q.MODEL["ling"]                               # "Ling-3.2-air" (its id: the installer record, --model)
+LING_SHOWN = Q.SHOWN["ling"]
+LING_EXE = BUILD / "saguaro-ling"
+LING_TARGET = "saguaro-ling"                         # (program and CMake target share the Saguaro name, as saguaro-ik2)
+LING_MANIFEST = ROOT / "tools" / "ling" / "download.json"
+LING_TEMPLATE = ROOT / "tools" / "ling" / "chat_template.jinja"
+LING_TOKENIZER_TOOLS = ("tools/strata_tokenizer.py", "tools/ling/chat_template.jinja")
+LING_DIR = "saguaro-ling"                            # (in the model's folder: tokenizer/, sources.json)
+LING_MODEL_NAME = "ling-3.2-air"
+LING_PROFILE = ROOT / "data" / "expert-profile-ling32.bin"   # (the expert placement's starting profile: --profile)
+LING_QUANTS = {k: Q.full_name("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"}   # "maya-s": "Ling-3.2-air-Maya-S" ...
+LING_LOCAL = LINGF.DEFAULT_QUANT                     # a GGUF of the user's own (--model-dir): no table entry
 # (the setup's model question; "qfn" is a family of its own: maya_quants.family_of reads its configs by it)
-FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ik2")
+FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ling", "ik2", "ernie")
 FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN,
                 "hy4": HY4_SHOWN,
-                "ik2": IK2_SHOWN}
+                "ling": LING_SHOWN,
+                "ik2": IK2_SHOWN, "ernie": ERNIE}
 # The models a backend has no engine for in this version (family_unavailable): the model list marks them, the setup
 # stops on them. Take one out when its engine builds and runs there - and update docs/AMD_SAGUARO.md's table with it.
 NO_ENGINE = {
@@ -798,6 +838,13 @@ NO_ENGINE = {
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
+# Why Ling-3.2-air is still not settable on an AMD PC (L0, after the port): its engine builds - the seven
+# ling targets are in the default CUDA build and link (CMakeLists.txt, REPORT-l0-ling-build.md), so on NVIDIA
+# the setup runs it - but the HIP path of src/ling has never been compiled anywhere, and that is what this line waits
+# on: tools/hip_syntax_check.py for src/ling (gfx1100 / gfx1201) with ROCm's clang. Drop it when that comes back clean.
+LING_HIP_PENDING = (f"{LING_SHOWN}'s engine ({LING_EXE.name}) has not been built for AMD yet - its HIP compile has "
+                    "never been run (its CUDA build is here and in the default build); the AMD check owed is "
+                    "tools/hip_syntax_check.py for src/ling")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
@@ -805,13 +852,13 @@ def exe_for_target(target: str) -> Path:
     """The engine binary for a build target name ("maya" or "maya-ds4"; EXE's and DS4_EXE's own stems) - resolved
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, HY4_TARGET: HY4_EXE, IK2_TARGET: IK2_EXE,
-            QFN_TARGET: qfn_exe()}[target]
+            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe()}[target]
 
 
 def family_target(family: str) -> str:
     """The build target of a model family's engine."""
     return {"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": HY4_TARGET, "ik2": IK2_TARGET,
-            "qfn": QFN_TARGET}.get(family, "maya")
+            "ling": LING_TARGET, "qfn": QFN_TARGET}.get(family, "maya")
 
 
 def qfn_exe() -> Path:
@@ -1414,7 +1461,8 @@ def vs_2026(vcvars) -> bool:
 
 def cpu_avx1_rows(family: str, gguf: bool = False) -> bool:
     """Whether the family's CPU expert lane has AVX1 rows (plain AVX: no AVX2 / FMA).  GLM's native rows,
-    Strata's (qfn), Inkling's and the maya-ds4 GGUF rows (deepseek / minimax from a GGUF quant) all do.  Only
+    Strata's (qfn), Inkling's, Ling's and the maya-ds4 GGUF rows (deepseek / minimax from a GGUF quant) all do -
+    Ling's lane is that maya-ds4 GGUF lane (src/hy4/ds4's ds4_iq_cpu.cpp, which includes iq_avx1_kern.inc).  Only
     the EXL3 quant's lane does not: its rows come from
     src/kernels/cpu/exl3_cpu.cpp, whose tiers start at scalar, so such a CPU runs it slower."""
     return not (family in ("deepseek", "minimax") and not gguf)
@@ -1817,6 +1865,13 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                        "it runs on a Linux PC with NVIDIA GPUs (V100 / T4 and newer) or AMD GPUs on Linux "
                        "(--backend hip)"),
                  end=NOT_HERE)
+    if family == "ling":   # (said before anything is built or downloaded: on AMD the engine's HIP compile has never
+                           #  been run, so --model ling* stops there instead of failing in the step-4 build)
+        why = family_unavailable("ling", a.backend)
+        if why:
+            fail(why, "the setup can set up another model on this PC; on an NVIDIA GPU the Ling setup runs (the AMD "
+                      "check owed is tools/hip_syntax_check.py for src/ling)",
+                 end=NOT_HERE)
     if a.backend == "hip":
         if ds4 and not gguf:   # (v1.2.1-D: no experimental label - what is measured and what is not, plainly;
                                #  the GGUFs go on to check_hip_pc with no line of theirs, as GLM's and MiniMax's)
@@ -1839,7 +1894,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "the engine needs an NVIDIA GPU and CUDA")
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else HY4F.MIN_CC if family == "hy4"
-              else IK2F.MIN_CC if family == "ik2" else QF.MIN_CC if family == "qfn" else MIN_CC)
+              else IK2F.MIN_CC if family == "ik2" else LINGF.MIN_CC if family == "ling"
+              else QF.MIN_CC if family == "qfn" else MIN_CC)
     if S.is_wsl():
         warn("this is WSL2, which Saguaro does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Saguaro's RAM tier pins tens of GB. Use a native Linux install.")
@@ -2203,8 +2259,9 @@ def is_qfn_config(cfg: dict) -> bool:
 
 def setup_family(cfg: dict) -> str:
     """The setup's model choice a config came from: config_family (CYBER-FROST's old-engine config reads "qfn" too:
-    its model is QFN's quant now, migrate_cyber_frost rewrites the config)."""
-    return config_family(cfg)
+    its model is QFN's quant now, migrate_cyber_frost rewrites the config); ERNIE's config reads "ernie" (its server
+    family stays "deepseek" - one engine, its card and files are not DeepSeek's)."""
+    return "ernie" if Q.ernie_key(cfg) else config_family(cfg)
 
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
@@ -2219,8 +2276,8 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     installed config when there is one, else from the setup's options)."""
     if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
         ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
-        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN}.get(
-            family, Q.SHOWN.get(family, family))
+        model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN,
+                 "ernie": ERNIE}.get(family, Q.SHOWN.get(family, family))
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
@@ -2230,7 +2287,8 @@ def choose_family(a, prev: dict) -> str:
     """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft), else asked - the model set up before
     is the default."""
     if a.model:
-        return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", IK2: "ik2"}.get(a.model, "glm")
+        return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", LING: "ling", IK2: "ik2",
+                ERNIE: "ernie"}.get(a.model, "glm")
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir and prev and setup_family(prev) not in ("glm", None, ""):   # (a setup again of a QFN / other config:
         return setup_family(prev)                      #  --gguf-dir names that model's files, not GLM's)
@@ -2274,7 +2332,14 @@ def choose_family(a, prev: dict) -> str:
             (QFN_SHOWN, (f"recommended for this PC ({Q.QFN_QUANTS[qfn_q]})" if qfn_q else None)
              if fit == "qfn" else "new", qfn_about()),
             (HY4_SHOWN, "recommended for this PC" if fit == "hy4" else "new", hy4_about(here)),
-            (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about())]
+            (LING_SHOWN, "new", ling_about()),
+            (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about()),
+            (ERNIE, "new",
+             "Baidu's ERNIE-5.5-Flash-Preview (~300B) on DeepSeek's engine (saguaro-ds4): peasantsmith's Maya quants "
+             "- Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB) or Maya-M IQ3_S (127 GB of VRAM + RAM), the experts "
+             "that do not fit read from RAM and the SSD; NVIDIA from V100 on and AMD, Linux; its own think blocks "
+             "and tool calls, up to a 1M context on the elastic caches, and an opt-in AMD side card reading experts "
+             "beside the NVIDIA one.")]
     for i, f in enumerate(FAMILIES):   # (a model this PC's GPUs have no engine for: listed, with the reason)
         why = family_unavailable(f, backend)
         if why:
@@ -2923,7 +2988,8 @@ def refresh_engine(cfg: dict) -> None:
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
-           IK2_EXE.resolve(): IK2_TARGET, qfn_exe().resolve(): QFN_TARGET, EXE.resolve(): "maya"}
+           IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
+           EXE.resolve(): "maya"}
     target = own.get(exe, "maya")
     if not meta or exe not in own:
         return
@@ -4350,12 +4416,15 @@ def set_vram_reserve(args: list, family: str, mib: int, backend: str | None = No
 
 def keep_args(old: list, new: list, flags: tuple) -> list:
     """The engine arguments `flags` as the old config had them (edited by hand, or written by an earlier setup):
-    their values replace the new ones, or are added.  `new` is changed in place; what was kept is returned."""
+    their values replace the new ones, or are added.  `new` is changed in place; what was kept is returned.
+    A flag the old args named twice keeps the LAST value: the engine's argument loop assigns each occurrence
+    over the previous one, so the last is what the engine runs with - and a setup that now writes such a flag
+    by default (--restore-dir) leaves an appended user entry as the effective one."""
     kept = []
     for flag in flags:
         if flag not in old[:-1]:
             continue
-        v = old[old.index(flag) + 1]
+        v = old[max(i for i in range(len(old) - 1) if old[i] == flag) + 1]
         if flag in new[:-1]:
             if new[new.index(flag) + 1] == v:
                 continue
@@ -4646,6 +4715,9 @@ def calibrate_config(cfg_path: Path) -> bool:
         #  draft floor, the CPU workers - tools/calibrate.py, what the old Strata --calibrate measured), then its
         #  Lamina drafter measured with its drafts on and off)
         return qfn_calibrate_config(cfg_path)
+    if config_family(cfg) == "ling":      # (saguaro-ling measures its expert split and its drafting itself at its
+                                          #  first start; --calibrate drops that measurement: the next start re-measures)
+        return reset_ling_calibration(cfg)
     if config_family(cfg) in ("hy4", "ik2"):   # (their engines measure what they tune at their own first start)
         ok(f"{Q.SHOWN[config_family(cfg)]}: nothing to tune here - its engine measures this PC at its first start")
         return False
@@ -4805,7 +4877,8 @@ def needs_speed_calibration(cfg: dict) -> bool:
     args = cfg.get("args") or []
     if cfg.get("backend") == "metal":                  # (CUDA's measurement: on a Mac MTP or DFlash2 is the user's choice)
         return False
-    if config_family(cfg) in ("qfn", "hy4", "ik2"):   # (QFN: measured at its setup; Hy4, Inkling: no drafter set up)
+    if config_family(cfg) in ("qfn", "hy4", "ik2", "ling"):   # (QFN: measured at its setup; Hy4, Inkling: no drafter
+                                                              #  set up; Ling: --drafting auto measures at its start)
         return False
     if config_family(cfg) in ("deepseek", "minimax"):  # (their DSpark drafter: measured once too)
         return CDS.has_drafter(cfg) and "speed_calibration" not in (cfg.get("installer") or {}) and             not (config_family(cfg) == "minimax" and parallel_of(cfg) > 1)   # (maya-mm3 --parallel: no drafting)
@@ -5219,10 +5292,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     ds4 = config_family(cfg) == "deepseek"
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (saguaro-ik2 reads its GGUF in place: --model, no pack)
-    flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 else "--pack"
+    ling = config_family(cfg) == "ling"                # (saguaro-ling too: --gguf, the file or its first shard)
+    flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else \
+        "--model" if ik2 else "--gguf" if ling else "--pack"
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -5483,6 +5558,9 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # MiniMax's: where the model went (its --serve start) and each answer's prompt / decode speed
                           r"^saguaro mm3:|^saguaro mm3 serve: (?:prompt|DSpark) |"
+                          # Ling-3.2-air's: where the model went and what its start decided (saguaro ling: ...) and
+                          # its per-answer speed (ling stat: ...); what it prints is its own text, not a renamed one
+                          r"^saguaro ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|"
                           # QFN's: each prompt read's own figures (PP ... new_read=, per chunk), the read's RDONE
                           # summary, the per-card VRAM bookkeeping (read by engines/qfn/serve/server.py), its STAT
                           # line (the only place its sustained tok/s appears) and the serve/batch prompt lines
@@ -5733,6 +5811,14 @@ def bench_chat(family: str, tokenizer_dir: Path):
         tpl = ChatTemplate(path if path.exists() else IK2_TEMPLATE)
         return lambda q: tpl.render([{"role": "user", "content": q}], reasoning_effort="none",
                                     enable_thinking=False) + "<|message_model|><|content_text|>"
+    if family == "ling":       # (Ling-3.2-air: its verbatim chat template with thinking off; without the file -
+        from serve.frontend import ChatTemplate    #  its turns with the empty think block, what it renders at off)
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        tpl_p = path if path.exists() else LING_TEMPLATE
+        if tpl_p.exists():
+            tpl = ChatTemplate(tpl_p)
+            return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
+        return "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>".format
     if family == "qfn":   # (Qwen's turns, the think block closed: the answer itself)
         return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
@@ -6099,6 +6185,8 @@ def set_up(a, prev: dict) -> Path | None:
                      c.get("backend", "cuda") == a.backend), {})
     if family == "deepseek":
         return set_up_ds4(a, prev)
+    if family == "ernie":                              # (ERNIE-5.5-Flash on the same saguaro-ds4: its own steps)
+        return set_up_ernie(a, prev)
     if family == "minimax":
         return set_up_mm3(a, prev)
     if family == "qfn":
@@ -6107,6 +6195,8 @@ def set_up(a, prev: dict) -> Path | None:
         return set_up_hy4(a, prev)
     if family == "ik2":
         return set_up_ik2(a, prev)
+    if family == "ling":
+        return set_up_ling(a, prev)
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
@@ -7152,6 +7242,8 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = choose_ds4_quant(a, prev)
+    if quant in ERNIE_QUANTS:                          # (--ds4-quant ernie-*: ERNIE on this same engine - its steps)
+        return set_up_ernie(a, prev, quant)
     gguf = quant not in DS4_EXL3
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
     step(2, "your choices")                            # 2
@@ -7245,6 +7337,271 @@ def set_up_ds4(a, prev: dict) -> Path | None:
             if S.UI is not None:
                 S.UI.step(9, "speed calibration: the DSpark drafter or none")
             speed_calibration(cfg_path)
+    return cfg_path
+
+
+# ------------------------------------------------------------------------------------------------ ERNIE-5.5-Flash (saguaro-ds4's ernie55 path, docs/ERNIE55.md)
+def ernie_recommended(vram: float, ram: float) -> str:
+    """The ERNIE quant this PC's VRAM + RAM hold: the largest of the three whose figure (ERNIE_MEMORY_GB, the PR's)
+    the PC reaches, else the smallest."""
+    fit = [k for k in ERNIE_QUANTS if vram + ram >= ERNIE_MEMORY_GB[k]]
+    return max(fit, key=lambda k: ERNIE_MEMORY_GB[k]) if fit else min(ERNIE_QUANTS, key=lambda k: ERNIE_MEMORY_GB[k])
+
+
+def choose_ernie_quant(a, prev: dict) -> str:
+    """--ds4-quant ernie-xs / ernie-s / ernie-m (--ds4-quant ernie: the one this PC's memory holds), else the one set
+    up before, else asked (the one that fits this PC recommended)."""
+    if getattr(a, "ds4_quant", None):
+        q = a.ds4_quant
+        if q == ERNIE_ALIAS:
+            try:
+                cards, have = setup_cards(getattr(a, "backend", None) or "cuda"), mem_gb()[0]
+            except Exception:  # noqa: BLE001 - no GPU tools: the smallest, the same as an unreadable PC below
+                cards, have = [], 0.0
+            return ernie_recommended(sum(g.get("vram_gb", 0) for g in cards), have)
+        return q
+    before = (prev.get("installer") or {}).get("ds4_quant")
+    keys = list(ERNIE_QUANTS)
+    default = before if before in keys else None
+    try:
+        vram = sum(g.get("vram_gb", 0) for g in setup_cards(getattr(a, "backend", None) or "cuda"))
+    except Exception:  # noqa: BLE001 - no GPU tools: no figure for this PC
+        vram = 0.0
+    rec = ernie_recommended(vram, mem_gb()[0])
+    default = default or rec
+    about = {"ernie-xs": "the experts in IQ1_S: ~65 GB of VRAM + RAM hold it - for a PC with about 80 GB",
+             "ernie-s": "the experts in IQ2_XXS: ~81 GB of VRAM + RAM hold it, the quant the engine was measured on",
+             "ernie-m": "the experts in IQ3_S: ~127 GB of VRAM + RAM hold it, the closest of the three"}
+    pick = choose(f"Which files of {ERNIE}?",
+                  ["Peasantsmith's Maya quants of baidu's ERNIE-5.5-Flash-Preview, read by saguaro-ds4 on any NVIDIA",
+                   "GPU from Volta (V100) on and on AMD: the experts that do not fit in VRAM are read from RAM and "
+                   "the SSD."],
+                  [(f"{ERNIE} {ERNIE_QUANTS[k]}", "recommended for this PC" if k == rec else None,
+                    about[k] + (f" (this PC: {vram + mem_gb()[0]:.0f} GB)" if vram else "")) for k in keys],
+                  keys.index(default), a.yes or a.check)
+    return keys[pick]
+
+
+def ernie_published(quant: str) -> bool:
+    """Whether the ERNIE quant's files are pinned in download_ernie55.json (they are listed once uploaded, the way
+    DeepSeek's are in download_gguf.json)."""
+    q = ((read_json(ERNIE_MANIFEST).get("quants") or {}).get(ERNIE_QUANTS[quant]) or {})
+    return bool(q.get("files"))
+
+
+def ernie_entry(quant: str) -> dict:
+    """A published ERNIE quant as a MODELS entry (offer_download's form, ds4_gguf_model's shape): its shards, sizes
+    and sha256 from the manifest."""
+    man = read_json(ERNIE_MANIFEST)
+    q = (man.get("quants") or {}).get(ERNIE_QUANTS[quant]) or {}
+    files = {Path(k).name: v for k, v in (q.get("files") or {}).items()}
+    return {"about": f"{ERNIE} {ERNIE_QUANTS[quant]}: {man.get('model', ERNIE)} as Maya GGUFs "
+                     f"({q.get('about', 'the experts quantized')}; {man.get('license', 'the model licence')})",
+            "format": "ds4-gguf", "repo": man["repo"], "revision": man["revision"], "folder": ERNIE_QUANTS[quant],
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "download_gb": sum(v[0] for v in files.values()) / 1e9}
+
+
+def ernie_dir(a, models: Path, prev: dict, quant: str) -> Path:
+    """The model's folder: --model-dir, else the folder of the ERNIE setup before when it still holds its shards
+    (the pack is inside it), else <models folder>/ERNIE-5.5-Flash-Maya-GGUF/<Maya-XS / -S / -M>."""
+    if a.model_dir:
+        return Path(a.model_dir).expanduser().resolve()
+    args = prev.get("args") or []
+    inst = prev.get("installer") or {}
+    if Q.ernie_key(prev) == quant:
+        cands = ([Path(args[args.index("--pack") + 1]).parent] if "--pack" in args[:-1] else []) + \
+                ([Path(inst["model_dir"])] if inst.get("model_dir") else [])
+        for d in dict.fromkeys(cands):
+            if ds4_shards(d):
+                return d
+    return models / f"{ERNIE}-Maya-GGUF" / ERNIE_QUANTS[quant]
+
+
+def ernie_model_step(a, d: Path, quant: str, announce: bool = True) -> list | None:
+    """ERNIE's GGUF shards in d: taken from the manifest's pinned files and downloaded when they are not there yet,
+    or read as they are when the PC already holds them (the repo's files are listed once they are pinned - until
+    then --model-dir / the models folder takes a folder of them, the way MiniMax's GGUF quants do)."""
+    if announce:
+        step(5, f"the model ({ERNIE})")
+    files = sorted(ds4_shards(d))
+    if not files:
+        if not ernie_published(quant):
+            man = read_json(ERNIE_MANIFEST)
+            fail(f"{ERNIE} {ERNIE_QUANTS[quant]}: {d} holds no GGUF shards, and the repo's files are not pinned in "
+                 f"{ERNIE_MANIFEST.relative_to(ROOT)} yet - they are listed with their sizes and sha256 once uploaded",
+                 f"put the {ERNIE_QUANTS[quant]} shards of {man.get('repo', '')} (a {man.get('license', 'licensed')} "
+                 f"quant of {man.get('model', ERNIE)}) into {d} and run this again"
+                 f" ({ME} --setup --model {ERNIE} --model-dir <that folder>)")
+        m = ernie_entry(quant)
+        want = [d / n for n in m["files"]]
+        if any(file_incomplete(m, f) for f in want) and not offer_download(a, ERNIE, d, want, m):
+            return None
+        files = want
+    ok(f"{ERNIE} ({ERNIE_QUANTS[quant]}): {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB "
+       f"in {d}")
+    if rotational(d):
+        warn(f"{d} is on a spinning hard disk: the engine reads the experts that do not fit in RAM from it while it "
+             "answers - use an NVMe SSD (--models-dir)")
+    return files
+
+
+def ernie_pack_step(a, d: Path, announce: bool = True) -> Path:
+    """tools/ds4/pack_ernie55.py's pack in <model>/maya-ds4: the ernie55 geometry, where every tensor sits in the
+    GGUF shards (read in place), the ernie5 tokenizer and baidu's chat template - built again when its tools or the
+    shards changed."""
+    if announce:
+        step(6, "the pack (the engine's index of the model files)")
+    pack = d / "maya-ds4"
+    tools = S.source_hash(ERNIE_PACK_TOOLS)
+    need = ("ds4.txt", "tensors.txt", "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json",
+            "tokenizer/chat_template.jinja")
+    shards = ds4_shards(d)
+    if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
+            all((pack / f).exists() for f in need) and pack_stale(pack, shards) is None:
+        ok(f"pack already built: {pack}")
+        return pack
+    if not os.access(d, os.W_OK):
+        fail(f"{d} is not writable: the pack is written inside the model's folder")
+    say("  Indexing every tensor of the GGUFs (the weights stay where they are), the ernie5 tokenizer and")
+    say("  baidu's chat template (about a minute) ...")
+    run([sys.executable, str(ROOT / "tools" / "ds4" / "pack_ernie55.py"), "--model", str(d), "--out", str(pack)])
+    missing = [f for f in need if not (pack / f).exists()]
+    if missing:
+        fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
+    stamp_pack(pack, shards)
+    rec = read_json(pack / PACK_SOURCES)
+    rec["tools"] = tools
+    (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    ok(f"pack: {pack}")
+    return pack
+
+
+def ernie_kv_gb(ctx: int) -> float:
+    """ERNIE's K/V caches for a context written full, in GB: one 128K context measured at 1.1 GB beside a 12 GB
+    card (docs/ERNIE55.md), the latent cache and the indexer's keys growing with the positions used.  The caches
+    are elastic since 1.2.6 - nothing of this stands in VRAM before the conversation writes it - so the figure
+    sizes the worst case a conversation of this length can reach for, room it takes from the experts as it goes."""
+    return ERNIE_KV_GB * ctx / 131072
+
+
+def ernie_recommended_context(vram: float, ram: float, need: float, parallel: int = 1) -> int:
+    """The context the setup recommends for ERNIE on this PC: the largest of those offered whose worst-case
+    caches fit in what VRAM + RAM hold beyond the quant's files - else its smallest.  The caches are elastic
+    (DS4_ELASTIC_CONV): a conversation takes them from the expert room as it writes, so the figure is what a
+    context this long can cost when it is full, not what its start costs.  parallel: --parallel's conversations,
+    each its own (the ERNIE path takes one - the argument keeps the shape of DeepSeek's)."""
+    total = vram + ram
+    if total <= 0:
+        return ERNIE_DEFAULT_CONTEXT
+    spare = total - need
+    n = max(1, int(parallel or 1))
+    fits = [c for c in ERNIE_CONTEXTS if n * ernie_kv_gb(c) <= spare]
+    return max(fits) if fits else ERNIE_CONTEXTS[0]
+
+
+def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, quant: str) -> Path:
+    """saguaro-ernie55.json and run-saguaro-ernie55.sh: the same saguaro-ds4 as DeepSeek's, reading the pack
+    tools/ds4/pack_ernie55.py wrote.  A setup again keeps what the config before says that this one does not ask.
+    No drafter and no vision tower: ERNIE-5.5-Flash-Preview drafts nothing and reads text only; the sampling is
+    baidu's (ERNIE_SAMPLING, its generation_config.json - docs/ERNIE55.md says what happens without it)."""
+    step(8, "the configuration and the start script")
+    port = a.port or 8080
+    hip = pc.get("backend") == "hip"
+    cfg_path = CN.locate(ROOT, "maya-ernie55")
+    old = read_json(cfg_path)
+    args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", "1"]   # (one GPU a layer: what the engine's
+                                                                            #  ERNIE preflight takes, any other
+                                                                            #  --tp it turns down and says so)
+    if "--prefill-chunk" not in args[:-1]:
+        args += ["--prefill-chunk", "2048"]      # (the chunked path's window, docs/ERNIE55.md's config)
+    # (no --threads and no --tp above 1: ernie_supported forces --threads off and one GPU a layer, and the chunked
+    #  prompt path it writes this config for runs without either - docs/ERNIE55.md)
+    kept = keep_args(old.get("args") or [], args,
+                     ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads",
+                      "--expert-profile", "--mmap-experts", "--parallel", "--ssd-cache"))
+    rmark = None
+    if hip and (old.get("env") or {}).get(VRAM_RESERVE_SETUP):
+        rmark = (mark_reserve, old["env"][VRAM_RESERVE_SETUP])   # (kept from the config before: the setup's own mark)
+    elif "--reserve-mib" not in args[:-1]:
+        mib = gpu_reserve_mib(pc["gpus"])
+        set_arg(args, "--reserve-mib", mib)
+        rmark = (mark_reserve, mib) if hip else None
+        ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+           **({"backend": "hip"} if hip else {}),
+           "model_name": ERNIE_MODEL_NAME,
+           "gpu": [g["index"] for g in pc["gpus"]],
+           "sampling": dict(ERNIE_SAMPLING),
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+            kept.append(k)
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if rmark is not None:
+        rmark[0](env, *rmark[1:])
+    # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
+    # engine, one rule; the folder is the model's var/slots, a folder the config before names wins
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+        env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
+        ok(f"kept conversations: {slots} (SAGUARO_DS4_SLOT_DIR; SAGUARO_DS4_SLOT_KEEP=0 turns keeping off)")
+    except OSError as e:
+        warn(f"{slots}: {e} - the kept conversations go to the engine's own folder (<pack>/slots)")
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {"family": "deepseek", "model": ERNIE, "models_dir": str(models), "quant": ERNIE,
+                        "ds4_quant": quant, "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, port)}")
+    return cfg_path
+
+
+def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
+    """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from V100 on, AMD, Linux), the quant this
+    PC's VRAM + RAM hold, the context (up to 1M on the elastic caches, docs/ERNIE55.md), the engine (the DeepSeek
+    build), the GGUFs, the pack, the config.  No tuning and no drafter: the engine balances its own split, and the
+    model drafts nothing."""
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = quant or choose_ernie_quant(a, prev)
+    pc = check_pc(a, "deepseek", True, quant)          # 1 (the saguaro-ds4 check: the same engine)
+    step(2, "your choices")                            # 2
+    ok(f"files: {ERNIE} {ERNIE_QUANTS[quant]} ({ERNIE_MODEL_NAME}: docs/ERNIE55.md)")
+    vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
+    par = getattr(a, "parallel", None) or int(flag_value(prev_args, "--parallel") or 1)   # (--parallel: kept)
+    rec = ernie_recommended_context(vram, mem_gb()[0], ERNIE_MEMORY_GB[quant], par)
+    ctx = choose_context(a, prev_ctx, ERNIE_CONTEXTS, rec)
+    ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
+       (f", for each of {par} conversations at once (--parallel)" if par > 1 else "") +
+       (" (the elastic caches take the experts' room as a conversation grows; upstream measured to 128K, past "
+        "the model's trained reach the answer is extrapolation - docs/ERNIE55.md)" if ctx > 131072 else ""))
+    inst = prev.get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    d = ernie_dir(a, models, prev, quant)
+    ok(f"model folder: {d}")
+    llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's tokenizer map normalizes with it)
+    meta = build_step(a, pc, llama, "maya-ds4")           # 4 (one binary: the DeepSeek engine's build)
+    files = ernie_model_step(a, d, quant)                 # 5
+    if files is None:
+        return None
+    pack = ernie_pack_step(a, d)                          # 6
+    step(7, "images (the vision tower)")                   # 7
+    ok("skipped: ERNIE-5.5-Flash-Preview reads text only (no vision tower in its GGUFs)")
+    cfg_path = write_config_ernie(a, pc, meta, pack, ctx, models, d, quant)   # 8
+    ok(f"the DS4_ERNIE_RX side card (docs/ERNIE55.md): opt-in - an AMD card reading experts beside the NVIDIA one "
+       f"({ME} --engine-env DS4_ERNIE_RX=1 DS4_ERNIE_RX_DEVICE=<index>)")
     return cfg_path
 
 
@@ -9046,6 +9403,8 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
+    if family == "ling" and (backend or "cuda") == "hip":   # (AMD only: the engine builds for CUDA, and its HIP
+        return LING_HIP_PENDING                              #  compile has never been run - LING_HIP_PENDING)
     if WIN and family == "qfn":   # (engines/qfn is not built on Windows: a CUDA/HIP build only)
         return (f"the setup offers {QFN_SHOWN} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on "
                 "Windows here yet)")
@@ -9990,6 +10349,424 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     return write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, lay, vision, drafter, prev, quant=quant)   # 8
 
 
+# ------------------------------------------------------------------------------------------------ Ling-3.2-air
+def ling_table(key: str | None) -> str | None:
+    """A Maya size's name in tools/ling/download.json ("maya-s" -> "Ling-3.2-air-Maya-S"); None for any other files."""
+    return LING_QUANTS.get(str(key or "").lower())
+
+
+def ling_listed(key: str | None) -> bool:
+    """Whether the table lists a size's files (their sizes and sha256): it can be set up from a folder that has them."""
+    return bool(ling_table(key)) and bool(LINGF.quant_files(ling_table(key)))
+
+
+def ling_published(key: str | None) -> bool:
+    """Whether the setup downloads a size: its files are listed and the table names the repo's commit that has them."""
+    return bool(ling_table(key)) and LINGF.published(ling_table(key))
+
+
+def named_quants() -> list:
+    """Maya's quants by their setup ids, as --model's help and its error list them: Ling-3.2-air's only once their
+    files are listed (the sizes not made yet are in the table, not on screen)."""
+    return [i for f, k, _, i in Q.QUANTS if f != "ling" or ling_listed(k)]
+
+
+def ling_entry(key: str) -> dict:
+    """A Maya size of Ling-3.2-air as offer_download's form (tools/ling/download.json: its files pinned by the repo's
+    commit, their sizes and sha256)."""
+    man, name = read_json(LING_MANIFEST), ling_table(key)
+    files = LINGF.quant_files(name, man)
+    if not name or not files:
+        fail(f"{LING_MANIFEST} lists no files for {Q.shown('ling', key)}",
+             "that size is not made yet - set up one that is, or a GGUF of your own with --model ling-3.2-air "
+             "--model-dir <folder>")
+    return {"about": f"{Q.shown('ling', key)}: inclusionAI's Ling-3.2-air in Project Maya's GGUF quant "
+                     f"({(man['quants'][name].get('about') or 'GGUF')}); {man.get('license', 'MIT')}",
+            "format": "ling-gguf", "repo": man.get("repo", ""), "revision": man.get("revision", ""),
+            "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "gguf": next(iter(files)), "download_gb": sum(v[0] for v in files.values()) / 1e9,
+            "memory_gb": LINGF.quant_spec(name)["memory_gb"]}
+
+
+def ling_about() -> str:
+    """The setup's model row for Ling-3.2-air: what runs today, the sizes that can be downloaded."""
+    sizes = [f"{LING_QUANTS[k]} ({ling_entry(k)['download_gb']:.0f} GB)" for k in LING_QUANTS if ling_published(k)]
+    return ("inclusionAI's Ling-3.2-air (512 experts a layer, 8 a token) on its own engine"
+            + (", in Maya's own GGUF quants: " + ", ".join(sizes) if sizes else "") +
+            "; NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 second class: its FP32 / DP4A kernels; Linux and "
+            "Windows), one GPU or several (the layers split across "
+            "them), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux (a Ryzen AI Max APU too), where its engine's HIP "
+            "build is still owed; the experts that do not fit "
+            "in VRAM computed from RAM, the rest read from the SSD; tool calls, "
+            "thinking on or off, up to a 256K context, MTP drafting where the file has the model's draft block "
+            "(measured once on this PC), pictures (its vision file, 0.9 GB, downloaded with the model; not with "
+            "--no-vision); one answer at a time.")
+
+
+def ling_choose_quant(a, pc: dict, prev: dict) -> str | None:
+    """The size to set up, by its key ("maya-s"), or None for a GGUF of the user's own (--model-dir without a size
+    named, or the config before's): --model's, else the one set up before, else - nothing named - the largest
+    downloadable size whose files plus cache fit this PC's VRAM and RAM together, or the smallest where none does."""
+    key = getattr(a, "ling_quant", None)
+    inst = prev.get("installer") or {}
+    if not key and not getattr(a, "model_dir", None) and config_family(prev) == "ling":
+        key = inst.get("ling_quant")
+        if not key and inst.get("model_dir"):          # (a GGUF of the user's own, set up before: the same again)
+            return None
+    if key:
+        return str(key).lower()
+    if getattr(a, "model_dir", None):
+        return None
+    offered = {k: ling_entry(k)["memory_gb"] for k in LING_QUANTS if ling_published(k)}
+    if not offered:
+        fail("no size of Ling-3.2-air can be downloaded by the setup yet",
+             f"with a GGUF of it in a folder: {ME} --setup --model ling-3.2-air --model-dir <folder>")
+    pool = sum(float(g.get("vram_gb") or 0) for g in pc.get("gpus") or []) + mem_gb()[0]
+    ladder = sorted(offered, key=lambda k: -offered[k])
+    fits = [k for k in ladder if offered[k] <= pool]   # (the largest whose memory holds everything: no expert is
+    return fits[0] if fits else min(ladder, key=lambda k: offered[k])   #  read from the SSD; else the smallest)
+
+
+def ling_model_step(a, d: Path, key: str | None) -> Path | None:
+    """Step 5, the model's GGUF in d.  A Maya size: downloaded when it is not there (once the table names the repo's
+    commit; before that only a copy already in the folder), then checked against its published sha256.  A GGUF of the
+    user's own (key None): the one in the folder, as it is.  None when a download was declined."""
+    step(5, f"the model ({Q.shown('ling', key)})")
+    if key is None:
+        gguf, _ = ling_find_gguf_and_mmproj(d)
+        if gguf is None:
+            fail(f"no Ling-3.2-air .gguf found in {d}", "pass --model-dir <the folder with the model's .gguf>")
+    else:
+        m = ling_entry(key)
+        files = [d / n for n in m["files"]]
+        missing = [f for f in files if file_incomplete(m, f)]
+        if missing and not ling_published(key):
+            fail(f"{Q.shown('ling', key)}: {missing[0].name} is not in {d}, and the setup cannot download it yet",
+                 f"with the file in a folder: {ME} --setup --model {Q.setup_id('ling', key)} --model-dir <folder>")
+        if missing and not offer_download(a, Q.shown("ling", key, m["download_gb"]), d, files, m):
+            return None
+        for f in files:                                # (a file that was already there: checked once, then remembered)
+            if not sha256_checked(f, m["sha256"][f.name]):
+                fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
+                     f"let the download finish, or delete the file and run {ME} --setup --download-model")
+        gguf = files[0]
+    ok(f"{Q.shown('ling', key)}: {gguf.name}, {gguf.stat().st_size / 1e9:.1f} GB in {gguf.parent}")
+    if rotational(gguf.parent):
+        warn(f"{gguf.parent} is on a spinning hard disk: the experts that do not fit in memory are read from it at "
+             "every token - an NVMe SSD is far faster (--models-dir)")
+    return gguf
+
+
+def ling_find_gguf_and_mmproj(folder: Path) -> tuple[Path | None, Path | None]:
+    """Locate Ling-3.2-air model GGUF (excluding mmproj) and optional mmproj GGUF in `folder`."""
+    if folder.is_file() and folder.suffix == ".gguf":
+        parent = folder.parent
+        mm = next((p for p in sorted(parent.glob("*.gguf")) if "mmproj" in p.name.lower()), None)
+        return folder, mm
+    if not folder.is_dir():
+        return None, None
+    ggufs = [p for p in sorted(folder.rglob("*.gguf")) if p.is_file()]
+    mm = next((p for p in ggufs if "mmproj" in p.name.lower()), None)
+    main_g = next((p for p in ggufs if "mmproj" not in p.name.lower() and "00001-of-" in p.name), None)
+    if main_g is None:
+        main_g = next((p for p in ggufs if "mmproj" not in p.name.lower()), None)
+    return main_g, mm
+
+
+def ling_tokenizer_step(a, d: Path, gguf: Path) -> Path:
+    """The tokenizer from the GGUF with inclusionAI's own chat template (tools/ling/chat_template.jinja: the official
+    file's text under a licence line) in <model folder>/saguaro-ling/tokenizer, round-trip checked
+    (tools/strata_tokenizer.py --check); built again when its tools or the GGUF changed.  A chat_template.jinja the
+    user put beside the model wins (the model's own folder first, as for every model)."""
+    step(6, "the tokenizer and the chat template")
+    out = d / LING_DIR
+    own = d / "chat_template.jinja"
+    template = own if own.is_file() else LING_TEMPLATE
+    tools = S.source_hash(LING_TOKENIZER_TOOLS)
+    rec = read_json(out / PACK_SOURCES)
+    vocab = out / "tokenizer" / "vocab.json"
+    sig = {"name": gguf.name, "size": gguf.stat().st_size}
+    import hashlib
+    tpl = hashlib.sha256(template.read_bytes()).hexdigest()
+    same = rec.get("tools") == tools and rec.get("gguf") == sig and rec.get("template") == tpl
+    if not getattr(a, "repack", False) and same and vocab.exists() and (out / "tokenizer" / "chat_template.jinja").exists():
+        ok(f"tokenizer already exported: {vocab.parent}")
+        return out / "tokenizer"
+    if not os.access(d, os.W_OK):
+        fail(f"{d} is not writable: the tokenizer is written next to the GGUF file",
+             "pass --model-dir with a writable folder")
+    r = run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(out),
+             "--chat-template", str(template), "--check"], check=False)
+    if r.returncode != 0 or not vocab.exists():
+        fail(f"the tokenizer could not be exported from {gguf.name}", "the reason is in the messages above")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / PACK_SOURCES).write_text(json.dumps({"tools": tools, "gguf": sig, "template": tpl, "files": [sig]},
+                                               indent=1), encoding="utf-8")
+    ok(f"tokenizer: {vocab.parent} (" + ("the chat template beside the model" if template == own else
+                                         "inclusionAI's chat template") + ")")
+    return out / "tokenizer"
+
+
+# (the engine flags a user sets by hand in the config: a setup again keeps them - each takes one value)
+LING_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--ram-cap-gib", "--prefill-chunk", "--prefill-block",
+                   "--expert-vram-gib", "--pin-ram-gib", "--offload", "--mix-k-gpu", "--lookup", "--lookahead",
+                   "--restore-dir", "--restore-dir-max-mb")
+
+
+def ling_drafting(a, prev_args: list) -> str:
+    """The engine's --drafting from the setup's: off by hand; mtp by hand (on, not measured); else auto - measured
+    once on this PC at the engine's first start and kept in its calibration file (another model's dfly2 / measure,
+    --yes: the same as auto).  Nothing given: what the config before says."""
+    how = getattr(a, "drafting", None)
+    if how is None and "--drafting" in prev_args[:-1]:
+        how = prev_args[prev_args.index("--drafting") + 1]
+    how = str(how or "auto").lower()
+    return "off" if how in ("off", "none", "0") else "mtp" if how in ("mtp", "on", "1") else "auto"
+
+
+def ling_memory(pc: dict, ram_gb: float) -> tuple[list, float]:
+    """(each GPU's memory for the model, the RAM beside it) as the fit planner (tools/ling_fit.py) counts them: NVIDIA
+    the cards' VRAM and the PC's RAM.  AMD: a card's VRAM less what the engines leave the desktop (gpu_reserve_mib);
+    a unified-memory APU (hip_unified_memory: Strix / Gorgon Halo) its one memory less the system's margin
+    max(8 GB, 10%) - the same count saguaro-ik2's AMD path makes (ik2_amd_room) - and only the rest of the RAM beside
+    it, nothing counted twice."""
+    gpus = pc.get("gpus") or []
+    if pc.get("backend") != "hip":
+        return [float(g.get("vram_gb") or 0) for g in gpus], ram_gb
+    vrams = [ik2_amd_room(g) if hip_unified_memory(g) else
+             max(float(g.get("vram_gb") or 0) - gpu_reserve_mib([g]) / 1024.0, 0.0) for g in gpus]
+    shared = sum(v for g, v in zip(gpus, vrams) if hip_unified_memory(g))
+    return vrams, (max(ram_gb - shared, 0.1) if ram_gb > 0 else 0.0)   # (0: the planner's "RAM not read")
+
+
+def ling_gguf_gib(gguf: Path) -> float:
+    """The model's size on the disk, GiB: the file, or every shard of its set (<name>-0000N-of-0000M.gguf)."""
+    m = SHARD_RE.search(gguf.name)
+    files = [gguf] if not m else sorted(gguf.parent.glob(gguf.name[:m.start()] + "-*-of-" + m.group(2) + ".gguf"))
+    return sum(f.stat().st_size for f in files if f.is_file()) / LINGF.GIB
+
+
+def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
+                      models_root: Path, d: Path, mmproj: Path | None, quant_name: str, prev: dict,
+                      key: str | None = None) -> Path:
+    """A Ling-3.2-air config and its start script: saguaro-ling-3.2-air-maya-s.json for a Maya size (key), one config a
+    size, saguaro-ling-3.2-air.json for a GGUF of the user's own (Q.config_stem, found under either name family by
+    tools/config_names.py).  A setup again keeps what the config before says that this one does not ask (the engine
+    flags set by hand: LING_KEPT_FLAGS, where the server listens and its key); the model's own sampling and thinking
+    level every setup (its generation_config.json: tools/maya_quants.py).  Conversations are kept by default: the
+    config names <model folder>/saguaro-ling/restore-points as the engine's --restore-dir (the folder a hand-run
+    engine falls back to itself, ling::sys::default_restore_dir); one the config before named stays."""
+    step(8, "the configuration and the start script")
+    cfg_path = CN.locate(ROOT, Q.config_stem("ling", key))
+    old = read_json(cfg_path) if cfg_path.exists() else {}
+    gpus = [int(g["index"]) for g in pc["gpus"]]
+    args = ["--serve", "--gguf", str(gguf), "--max-context", str(ctx),
+            "--kv", "fp16" if LINGF.normalize_kv(kv) == "f16" else "q8"]
+    if len(gpus) > 1:                                  # (the config's GPUs as the engine counts them: 0..N-1)
+        args += ["--gpus", ",".join(str(i) for i in range(len(gpus)))]
+    if pc.get("backend") == "hip":
+        # AMD: the memory the engine leaves free beside its expert pool (it sizes the pool from what HIP says is
+        # free) - an APU's free memory is the system's RAM: the margin the other engines keep there,
+        # max(8 GB, 10%); a card: what the engines leave its desktop (gpu_reserve_mib)
+        apu = any(hip_unified_memory(g) for g in pc["gpus"])
+        res = max(8.0, 0.1 * mem_gb()[0]) if apu else gpu_reserve_mib(pc["gpus"]) / 1024.0
+        args += ["--reserve-gb", f"{res:.1f}"]
+    args += ["--drafting", drafting if drafting in ("auto", "mtp") else "off"]
+    if mmproj is not None and not getattr(a, "no_vision", False):
+        args += ["--mmproj", str(mmproj)]
+    cal_file = d / LING_DIR / "ling-calibration.txt"
+    args += ["--cal-file", str(cal_file)]
+    # conversations kept by default: the validated .lingrp restore points live beside the model, the same folder a
+    # hand-run engine defaults to (ling::sys::default_restore_dir); the engine's cap (--restore-dir-max-mb, 2 GiB
+    # of folder, oldest first) rides with it, and a --restore-dir the config before named stays (LING_KEPT_FLAGS)
+    args += ["--restore-dir", str(d / LING_DIR / "restore-points")]
+    if LING_PROFILE.is_file():
+        args += ["--profile", str(LING_PROFILE)]
+    kept = keep_args(old.get("args") or [], args, LING_KEPT_FLAGS)
+    inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
+    sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
+    cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
+           "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
+           "model_name": old.get("model_name") or LING_MODEL_NAME,
+           "port": getattr(a, "port", None) or old.get("port") or 8080,
+           "sampling": sampling, "reasoning_effort": effort,
+           "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
+           "log": str(cfg_path.with_suffix(".log"))}
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):   # (where the server listens, its key: kept)
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+            kept.append(k)
+    env = dict(old.get("env") or {})
+    env.update(parse_env(getattr(a, "env", None) or []))
+    if env:
+        cfg["env"] = env
+    for k in ("host", "api_key"):
+        if getattr(a, k, None):
+            cfg[k] = getattr(a, k)
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(d), "cal_file": str(cal_file),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
+    return cfg_path
+
+
+def reset_ling_calibration(cfg: dict) -> bool:
+    """Remove the saved Ling calibration file so the next start re-measures the expert split and the drafting."""
+    inst = cfg.get("installer") or {}
+    cf = inst.get("cal_file")
+    if not cf:
+        args = [str(x) for x in cfg.get("args") or []]
+        if "--cal-file" in args[:-1]:
+            cf = args[args.index("--cal-file") + 1]
+    if cf and Path(cf).is_file():
+        Path(cf).unlink()
+        ok(f"cleared Ling calibration store: {cf} (next start will re-measure)")
+        return True
+    return False
+
+
+def set_up_ling(a, prev: dict) -> Path | None:
+    """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
+    or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (Pascal 6.1, second class) or under
+    8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
+    (--model's, the one before, else the largest that fits this PC), the context and the fit (tools/ling_fit.py, the
+    planner the Models page reads too), the engine (build/saguaro-ling), the file (pinned and sha256-checked for a
+    Maya size, or a GGUF of your own in --model-dir), the tokenizer with the model's own chat template, the pictures
+    (its vision file, downloaded beside the model), the config.  What is faster on a PC is the engine's own to
+    measure at its first start and keep in its calibration file (--cal-file): the expert split over VRAM, CPU and
+    SSD, and whether drafting pays (--drafting auto)."""
+    if config_family(prev) != "ling":                  # (another model's config: nothing of it is Ling's)
+        prev = {}
+    inst = prev.get("installer") or {}
+    prev_args = [str(x) for x in (prev.get("args") or [])]
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else LINGF.DEFAULT_KV
+    a.gpus_before = prev.get("gpu")
+
+    pc = check_pc(a, "ling")                           # 1
+    ram_gb = mem_gb()[0]
+    amd = pc.get("backend") == "hip"
+    cards = [dict(g, unified_memory=hip_unified_memory(g)) for g in pc.get("gpus") or []] if amd else \
+        pc.get("gpus") or []
+    why = LINGF.unsupported(pc.get("backend", "cuda"), WIN, cards, ram_gb)
+    if why:
+        fail(why)
+    vrams, fit_ram = ling_memory(pc, ram_gb)
+
+    step(2, "your choices")                            # 2
+    key = ling_choose_quant(a, pc, prev)
+    quant_name = ling_table(key) or LING_LOCAL
+    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
+                   Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    same = (inst.get("ling_quant") or None) == key
+    if getattr(a, "model_dir", None):
+        d = Path(a.model_dir).expanduser().resolve()
+    elif inst.get("model_dir") and same:
+        d = Path(inst["model_dir"])
+    else:
+        d = models_root / LING
+    gguf_gib = None
+    if key is None:                                    # (a GGUF of the user's own: its size is the file's)
+        own, _ = ling_find_gguf_and_mmproj(d)
+        if own is None:
+            fail(f"no Ling-3.2-air .gguf found in {d}", "pass --model-dir <the folder with the model's .gguf>")
+        gguf_gib = ling_gguf_gib(own)
+        ok(f"model: {LING_SHOWN} - {own.name} ({gguf_gib * LINGF.GIB / 1e9:.1f} GB), your own file")
+    else:
+        m = ling_entry(key)
+        ok(f"model: {Q.shown('ling', key, m['download_gb'])} - inclusionAI's Ling-3.2-air in Project Maya's GGUF "
+           "quant (MIT)")
+    kv = LINGF.normalize_kv(getattr(a, "kv", None) or prev_kv)
+    rec_ctx = LINGF.recommended_context(vrams, kv, quant_name)
+    ctx = choose_context(a, prev_ctx, LINGF.CONTEXTS, rec_ctx)
+    label = Q.shown("ling", key)
+    word, line = LINGF.verdict(vrams, fit_ram, ctx, kv, quant_name, gguf_gib=gguf_gib)
+    if word == "does not fit":
+        fail(f"{label} does not fit at {context_label(ctx)}: {line}",
+             "pick a shorter --context, or a PC with more memory (--check shows this one's)")
+    elif word == "runs slowly":
+        warn(f"{label} at {context_label(ctx)} will run slowly: {line}")
+    else:
+        ok(f"fit ({label}, {context_label(ctx)}, {kv.upper()} cache): {line}")
+    drafting = ling_drafting(a, prev_args)
+    ok("drafting: " + {"off": "off - every token from a full model step",
+                       "mtp": "on (the model's draft block), not measured",
+                       "auto": "auto - where the file has the model's draft block, the engine measures once at its "
+                               "first start on this PC whether drafting makes answers faster, and keeps the result"
+                       }[drafting])
+    ok(f"model folder: {d}")
+
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama, LING_TARGET)       # 4
+    if not LING_EXE.exists():
+        fail(f"the engine was not built ({LING_EXE})",
+             f"the reason is in the build's messages above ({LING_TARGET} needs a Pascal 6.1 (Tesla P40 / GTX 10) or "
+             "newer card, or an AMD RDNA 3 / 3.5 / 4 GPU on Linux)")
+
+    gguf = ling_model_step(a, d, key)                  # 5
+    if gguf is None:
+        return None
+    home = gguf.parent if gguf.parent.is_dir() else d
+    tok = ling_tokenizer_step(a, home, gguf)           # 6
+
+    mmproj = ling_vision_step(a, home)                 # 7
+    return write_config_ling(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, home, mmproj, quant_name, prev,
+                             key)
+
+
+def ling_vision_model() -> dict | None:
+    """The model's vision file as offer_download's form (tools/ling/download.json's "vision": the mmproj of
+    Ling-3.2-air's tower from Maya's own repo, by size and sha256), or None when the table names none."""
+    man = read_json(LING_MANIFEST).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": f"{LING}'s vision file (it lets the model read pictures): the mmproj of the model's own tower "
+                     "(BF16)", "format": "mmproj",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def ling_vision_step(a, d: Path) -> Path | None:
+    """Step 7: the mmproj saguaro-ling reads (--mmproj), beside the model in d, or None (text only, said why).  The
+    table's file: downloaded when it is not there (a partly downloaded one is finished), then sha256-checked.  An
+    mmproj already beside the model under another name (an earlier one, or the user's own) is used as it is.  None
+    with --no-vision or a declined download.  No VRAM is kept for it: the engine borrows room only while a picture is
+    read."""
+    step(7, "images (the vision file)")
+    if getattr(a, "no_vision", False):
+        ok("skipped (--no-vision): the model reads text only")
+        return None
+    m = ling_vision_model()
+    files = [d / n for n in m["files"]] if m else []
+    _, here = ling_find_gguf_and_mmproj(d)
+    if here is not None and here not in files:         # (another mmproj beside the model: kept, not downloaded)
+        f = here
+    elif m is None:
+        if here is None:
+            ok("pictures: off - no vision file (an mmproj .gguf of Ling-3.2-air) beside the model, and "
+               f"{LING_MANIFEST.name} names none to download. The model reads text only")
+            return None
+        f = here
+    else:
+        fetch = [x for x in files if file_incomplete(m, x)]
+        if fetch and not offer_download(a, "the vision file", d, fetch, m):
+            warn(f"the vision file was not downloaded: the model reads text only ({ME} --setup asks again)")
+            return None
+        for x in files:                                # (offer_download checked the ones it fetched; these too)
+            if not sha256_checked(x, m["sha256"][x.name]):
+                x.unlink(missing_ok=True)              # else the next run finds it complete and fails here again
+                fail(f"{x}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+        f = files[0]
+    ok(f"pictures: ON - {f.name} ({f.stat().st_size / 1e9:.1f} GB on the SSD); no VRAM kept for it, the engine "
+       "borrows room only while a picture is read")
+    return f
+
+
 def set_up_and_serve(a, prev: dict) -> tuple | None:
     """On the setup's screen: the setup, then Saguaro running on the same screen - its server's output there, Ctrl+C
     stops it.  (The config, the server's exit code or None when it was not started), or None when the model was not
@@ -10018,9 +10795,9 @@ def model_option(a) -> str | None:
         return None
     hit = Q.resolve(a.model, list(MODELS))
     if hit is None:
-        return (f"--model {a.model}: not a model Saguaro knows - one of " + ", ".join(i for _, _, _, i in Q.QUANTS) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QFN_SHOWN} CYBER-FROST quant, "
-                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, or a "
+        return (f"--model {a.model}: not a model Saguaro knows - one of " + ", ".join(named_quants()) +
+                f", {DS4}, {MM3}, {HY4}, {ERNIE} (on saguaro-ds4: Maya-XS / -S / -M), cyber-frost = {QFN_SHOWN} CYBER-FROST quant, "
+                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {LING_MODEL_NAME} = {LING_SHOWN}, or a "
                 "GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -10040,6 +10817,26 @@ def model_option(a) -> str | None:
             return (f"--model {Q.ik2_setup_id(key)} is {Q.shown('ik2', key)}, but --ik2-quant says {given}: give "
                     "one of them")
         a.ik2_quant = key
+        return None
+    if family == "deepseek" and (key in Q.ERNIE_QUANTS or (
+            key is None and a.model.strip().lower() in ("ernie", "ernie-5.5-flash", "ernie-5.5-flash-preview"))):
+        if key is not None:                            # (ernie-xs, ernie-maya-xs, ERNIE-5.5-Flash-Maya-S ...)
+            given = getattr(a, "ds4_quant", None)
+            if given and given not in (key, ERNIE_ALIAS):
+                return (f"--model {a.model} is {ERNIE} {Q.ERNIE_QUANTS[key]}, but --ds4-quant says {given}: give "
+                        "one of them")
+            a.ds4_quant = given if given == ERNIE_ALIAS else key
+        a.model = ERNIE                                # (choose_family and the setup read it as ERNIE's)
+    if family == "ling":                               # (Ling-3.2-air: a Maya size by its id, or the model by its
+                                                       #  name - a size whose files are not listed is named, not set
+                                                       #  up; a GGUF of your own: --model-dir)
+        if key is not None and not ling_listed(key):   # (a size in the table without files: not made yet)
+            return (f"--model {a.model}: {Q.shown(family, key)} is not available yet - one of "
+                    + ", ".join(i for i in named_quants() if i.startswith("ling-")) +
+                    ", or a GGUF of your own with --model ling-3.2-air --model-dir <folder>")
+        a.model = LING
+        if key is not None:
+            a.ling_quant = key
         return None
     a.model, flag = {"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant"))
     if key is not None:
@@ -10218,13 +11015,19 @@ def main() -> int:
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
                     help="which model and files (default: asked): a Saguaro quant - "
-                         + ", ".join(i for _, _, _, i in Q.QUANTS) +
+                         + ", ".join(named_quants()) +
                          f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / "
-                         f"--hy4-quant), cyber-frost = {QFN_SHOWN}'s CYBER-FROST quant, "
-                         f"{Q.IK2_IDS[0]} = {IK2_SHOWN} (one or two 16 GB NVIDIA cards or a 12 GB+ AMD GPU),"
+                         f"--hy4-quant), {ERNIE} (baidu's ERNIE-5.5-Flash-Preview on saguaro-ds4: its Maya-XS / -S / "
+                         "-M files asked, or --ds4-quant ernie-xs / ernie-s / ernie-m), "
+                         "cyber-frost = {QFN_SHOWN}'s CYBER-FROST quant, "
+                         f"{Q.IK2_IDS[0]} = {IK2_SHOWN} (one or two 16 GB NVIDIA cards or a 12 GB+ AMD GPU), "
+                         f"{LING_MODEL_NAME} = {LING_SHOWN} (NVIDIA from Pascal 6.1 on - the Tesla P40 / GTX 10 are "
+                         "second class - its files asked; "
+                         "--model-dir with a GGUF of your own; on AMD its engine's HIP build is still owed, so there "
+                         "the setup stops before it downloads anything),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
-    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax or "
+    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {ERNIE} or "
                                         f"{IK2_SHOWN}: their folder (a GGUF's shards, or the EXL3 quant's files and "
                                         "the Engram shards 47 / 48 of DeepSeek's repo; Inkling: its GGUF - unsloth's "
                                         "UD-Q4_K_XL or a quant of your own such as the one-T4 quant - and "
@@ -10478,10 +11281,11 @@ def main() -> int:
         say(f"  The CYBER-FROST config is rewritten for {Q.QFN_ENGINE}: its context, port, sampling and model "   #  so it must not rewrite the config here either
             "files are kept; the setup builds the pack and drafter it reads.")
     if a.check:
-        ds4 = a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
-        quant = choose_ds4_quant(a, prev) if ds4 else None
-        fam = "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn"}.get(a.model, "glm")
-        pc = check_pc(a, fam, gguf=ds4 and quant != "exl3")
+        ds4 = a.model in (DS4, ERNIE) or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
+        ernie = a.model == ERNIE or Q.ernie_key(prev)
+        quant = (choose_ernie_quant(a, prev) if ernie else choose_ds4_quant(a, prev)) if ds4 else None
+        fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn"}.get(a.model, "glm")
+        pc = check_pc(a, "deepseek" if fam == "ernie" else fam, gguf=ds4 and quant not in DS4_EXL3)
         say()
         if fam == "ik2":                               # (what the setup would write for these cards)
             if pc.get("backend") == "hip":
@@ -10512,6 +11316,13 @@ def main() -> int:
             say(qfn_check_line(quant, lay))
             memlock_tier_warn(lay["resident_budget_gib"])   # (P3: --check says the same thing the setup's fit step
                                                             #  does: limit, tier, fix - and changes nothing)
+        elif fam == "ernie":                           # (what the setup would write for these cards: docs/ERNIE55.md)
+            have = sum(g.get("vram_gb", 0) for g in pc["gpus"]) + mem_gb()[0]
+            rec = ernie_recommended_context(sum(g.get("vram_gb", 0) for g in pc["gpus"]), mem_gb()[0],
+                                            ERNIE_MEMORY_GB[quant])
+            say(f"{ERNIE} {ERNIE_QUANTS[quant]} - about {ERNIE_MEMORY_GB[quant]:.0f} GB of VRAM + RAM hold it "
+                f"(this PC: {have:.0f} GB); a {rec} token context (its largest is 128K for now), the experts that do "
+                "not fit in VRAM read from RAM and the SSD (more RAM is faster)")
         if fam == "glm" and a.backend != "metal":
             for line in glm_fit_lines(pc["gpus"]):
                 say(line)

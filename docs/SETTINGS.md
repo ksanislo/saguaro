@@ -328,19 +328,29 @@ you and a low, capped key for agents:
  {"key": "k-for-agents", "priority": "low", "max_priority": "low", "name": "agents"}]
 ```
 
-**A conversation's own priority** (the Monitor's control). `POST /api/conversations/<id>/priority` with
-`{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names them;
-an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
+**A conversation's own priority** (the Monitor's and the chat's control). `POST /api/conversations/<id>/priority`
+with `{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names
+them; an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
 everything that conversation does. It beats what the conversation's requests ask for (the body field, the header,
 the config default), and it sticks while the conversation is in a slot or parked - gone when its row leaves the
-cache, after which the requests' own levels apply again as usual. An answer running now takes it at its next
-pause point: from the next tick its step-aside decisions run at the conversation's level - an agent's long answer
-can be pushed to `low` while it is being written and give its place up from there, or brought back to `high` and
-stop giving it up - and its claim in the queue moves to the new level when it does. `/metrics` conversations rows
+cache, after which the requests' own levels apply again as usual. A turn that is still WAITING moves in the queue
+the moment it is set: the place it stands in is found and regraded, so raising a queued turn to `high` puts it in
+front of the normals that arrived before it (and pushes it down again just as plainly). An answer running now takes
+it at its next pause point: from the next tick its step-aside decisions run at the conversation's level - an
+agent's long answer can be pushed to `low` while it is being written and give its place up from there, or brought
+back to `high` and stop giving it up - and its grant moves to the new level there. Where the engine cannot pause
+what it holds (a batch slot's prompt read on an engine that keeps no stopped read) the level applies from that
+turn's end, and both controls say so in their tooltip. The caller's key caps the set exactly as it caps a request's
+own level (g9): a key whose `max_priority` is `low` cannot raise a conversation above `low` - the answer carries
+the level it was allowed plus `"capped": true`, and the log says so once per key
+(`[saguaro] key 'agents': conversation priority high asked, low allowed`). `/metrics` conversations rows
 carry `"priority"` (the level the row runs at: the conversation's own when one is set, its running turn's
-otherwise, `null` for a parked row with neither) and `"priority_set"` (an override is set - the Monitor's
-"set here" dot). In the Monitor's Conversations card the `P` badge is the control: hover or tap it for the
-`H` / `N` / `L` choices; the level shows in the badge the moment the server has it.
+otherwise, `null` for a parked row with neither) and `"priority_set"` (an override is set - the "set here" dot). In
+the Monitor's Conversations card the `P` badge is the control: hover or tap it for the `H` / `N` / `L` choices; in
+the chat itself the same control sits in the header, keyed by the conversation the server names in the answer's
+stream (`strata_conv`, which only the app's own chats are sent), so what either shows is what the server says. A
+choice that no longer has a row to set - the conversation left the server's memory - is a 404 the page says out
+loud; the chat's next turn starts a new one.
 
 
 **An agent's alias at low** (the example below was validated with `llama-swap -validate` on llama-swap v260):
@@ -941,6 +951,12 @@ experts left in the files); all 101 GB of copies pinned in 3.3 s.
 | `DS4_STREAM_SLOTS` | 16 | a verify window's streamed experts at most, a layer (1-16) |
 | `DS4_LAND` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: a streamed expert does not stay in VRAM, and a GGUF gets no recent slots |
 | `DS4_RECENT` | 32 (a GGUF: with `DS4_LAND`) | the recent slots a layer (VRAM slots taken from the profile's coldest experts) |
+| `DS4_ERNIE_CHUNKS` | on (1) | ERNIE-5.5-Flash ([ERNIE55.md](ERNIE55.md)): `0` reads prompts in windows of 16 instead of the chunked prompt path (much slower; for comparisons) |
+| `DS4_ERNIE_HEAD_Q8` | on (1) | ERNIE-5.5-Flash: the BF16 head held as Q8_0 at load (half its 1.65 GB: the VRAM a 128K context's chunked prompts need on a 12 GB card, and 0.8 GB less read a token); `0` keeps BF16 |
+| `DS4_ERNIE_SYNC` | off (0) | ERNIE-5.5-Flash: `1` waits for the GPU at each decoded layer's end (as before; a check) |
+| `DS4_ERNIE_RX` | unset | ERNIE-5.5-Flash, Linux, opt-in: the path of `libmaya_ds4_ernie_rx.so` (`tools/ds4/build_ernie_rx.sh`, an AMD card's HIP build of the expert kernels): the card computes the CPU lane's most-routed experts for a decoded token, beside the lane (measured: an RX 6700 10 GB beside an RTX 5070 takes 2977 experts - 44% of the profile's picks, 9.7 GB - and decode goes 17.3-20.4 -> 20.4-21.5 tok/s; [ERNIE55.md](ERNIE55.md#an-amd-card-beside-the-nvidia-one-linux)) |
+| `DS4_ERNIE_RX_DEVICE` | 0 | its HIP ordinal |
+| `DS4_ERNIE_RX_MIB` | 9216 | its experts' budget on the card (MiB) |
 | `SAGUARO_DS4_PIN_BY_NEED` | off (0); on for Windows' one-GPU path | where the system cannot lock every expert copied into RAM for the GPU (Windows locks about half the RAM): `1` pins them a layer at a time, the layers whose copies the routing profile uses most first, until a pin fails or `SAGUARO_DS4_PIN_GB` is reached; the GPU pulls those in place, the rest go through the staging. Without it a pin that fails leaves every copy to the staging (an RTX 3090, Maya-XS, 101 GB of copies held to 50 GB pinned: decode 16.3 -> 20.3 tokens/s; all of them pinned: 29.0). A GPU that does not address registered memory at its host address (Windows' WDDM) takes its mapped address, with one GPU |
 | `SAGUARO_DS4_PIN_GB` | 0 (no cap) | with `SAGUARO_DS4_PIN_BY_NEED`: pin at most this many GB of the copies |
 
@@ -2082,6 +2098,7 @@ Setup and debugging variables:
 | --- | --- | --- |
 | `SAGUARO_DS4_EXPERT_MMQ` | unset (off) | `1`: use the existing GLM q8_1/int8 MMQ path for supported DeepSeek IQ expert prompt sets of at least 32 rows; other sets keep the existing path. HIP only. |
 | `SAGUARO_DS4_PREFILL_FUSED` | on for gfx1151 (Strix / Gorgon Halo) | the prompt sets through GLM's fused int8 experts (`SAGUARO_GLM_PREFILL_FUSED`'s kernels at DeepSeek-V4.1's 5120 / 2304 shape, with IQ1_M gate / up and down and IQ2_XXS / IQ2_XS downs added): the weights decoded to int8 in the WMMA tiles' shared memory, the activations and the SwiGLU's H rounded to int8 per 32 values, the products on the int8 matrix cores - where it covers both formats of a layer's experts (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS gate / ups), else the existing path. No VRAM of its own: the int8 rows sit in the set's down output and H in its FP16 rows until the down writes them. Radeon 8060S, the GSQ-RCO IQ2_XXS GGUF (IQ1_M / IQ2_XXS / IQ2_XS experts): `--bench` prompts 234 -> 257 tok/s (2K), 430 -> 468 (8K), decode unchanged; perplexity over 7,699 tokens of these docs 8.4907 -> 8.4937. It changes answers slightly (the int8 activations). `0` = off; `1` = on for gfx1100 and RDNA4 too (not measured). Takes the sets it covers before `SAGUARO_DS4_EXPERT_MMQ` |
+| `SAGUARO_DS4_MXFP4_WMMA_FP8` | unset (off; upstream #1243 defaults it to `2` on RDNA4) | the DeepSeek MXFP4 prompt sets on HIP gfx1200 / gfx1201 through the FP8 matrix cores instead of the F16 ones, the MXFP4 weights decoded to E4M3 in the tiles' shared memory: `2` = the BF16 inputs and SwiGLU H with the E4M3 activation scales rounded up to a power of two per 32 values (what upstream made automatic - only for a layer whose gate / up AND down are MXFP4, which is what shares the BF16 H), `1` = FP8 with amax / 448 scales, FP16 inputs and H, `0` or unset = the existing F16 matrix path. Off here because the BF16 / E8M0 rounding moved 2.81% of the gate / up FP8 codes and 1.73% of the SwiGLU ones upstream, and that moves answers: turn it on only after a KL run of the quant you actually run on the card (`tools/card_tests/ds4_w4a8_kl.sh` runs the off and on arms). Other GPUs keep the F16 matrix path whatever the value; `1` keeps FP16 inputs and H as well, so it also covers a layer whose two roles differ. Every mode reads the same MXFP4 weight files and PCIe payloads. HIP only |
 
 The switch quantizes both the prompt activations and the FP16 SwiGLU intermediate to q8_1.
 This approximate prompt path can change answers; it is off by default. It uses a separate workspace for each
@@ -2128,6 +2145,25 @@ inconclusive because the controls drifted. These are limited model measurements,
 a general speed guarantee. Full-vocabulary diagnostic dumps matched across settings and repeats on the tested
 states; other GPU architectures and broader workloads remain unvalidated.
 
+## The MLA decode attention on the matrix cores (AMD RDNA 3, experimental)
+
+Opt-in. On RDNA 3 / 3.5 (`gfx11`: RX 7000, Radeon 780M, Strix / Gorgon Halo) the decode attention of `glmd::mla_dec`
+(saguaro-ling's on AMD, and GLM-5.3's where it takes that kernel: gfx1151, or `SAGUARO_GLMD_MLA_DEC=1`) can run on the
+WMMAs: a block for 16 heads instead of 8, the scores and the weighted sum from FP16 products with F32 sums (the
+arithmetic of the CUDA build's tensor-core decode) in place of the portable kernel's F32 FMAs. The logits differ from the
+portable kernel's by rounding, so a long greedy answer can part from it after a while. Measured with Ling-3.2-air Maya-L
+on three Radeon RX 7900 XTX (gfx1100), 32K context: a decode step 16.08 -> 12.88 ms, the context's cost 0.152 -> 0.047
+ms per 1K cells, decode with drafting 73.1 -> 91.5 tok/s at 32K and 88.6 -> 107.8 at 16K, about the same at 2K (8.16
+against 8.04 ms a token); all 12 questions about 16K- and 32K-token prompts answered right, as with the portable kernel,
+and drafts accepted on a real 32K summary 76-80% of the time (72.7% with it; on a prompt of random tokens fewer were
+accepted). Not measured on other gfx11 GPUs or with GLM-5.3; NVIDIA and other AMD cards keep the portable kernel.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `SAGUARO_GLMD_MLA_DEC_RDNA` | unset (off) | `1`: the decode attention on the matrix cores on `gfx1100` / `gfx1101` / `gfx1102` / `gfx1150` / `gfx1151` (the log says so per GPU, or that it was ignored on another arch) |
+| `SAGUARO_GLMD_MLA_DEC_RDNA_SPLITS` | `64` | with the above, the most splits of the context a block of heads takes (1-64) |
+| `SAGUARO_GLMD_MLA_DEC_RDNA_MIN_TILES` | `2` | with the above, the fewest 32-cell tiles a split takes (1-64): fewer, larger splits at short contexts |
+
 ## AMD: setting up with a ROCm older than 7
 
 The HIP setup takes ROCm 7 or newer. A distribution's own ROCm 6.x packages (Debian's 6.4 under `/usr`, hipBLAS 2.x) are
@@ -2168,6 +2204,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_SLOT_ADMIT` | off (opt-in) | `--batch`: an admission's prompt is read into its slot beside the decoding slots (the engine reports `slot_admit=1` and the server schedules reads around the windows); beside reads the slot drafter's stream takes the highest priority, so the reads never delay the drafts. The same tokens |
 | `SAGUARO_SLOT_ADMIT_MULTI` | off (needs `SLOT_ADMIT`) | more than one queued read runs at once instead of one after the other; the base `READ_YIELD` and `SLOT_ADMIT_CHUNK` build on. The same tokens |
 | `SAGUARO_SLOT_ADMIT_CHUNK` | 0 | a beside-read lends the prompt path at most N tokens of its buffers at a time (0: the prompt path's own chunk); the T4 setups run 4096. The same tokens |
+| `SAGUARO_QFN_EVEN_CHUNKS` | on | PF1: a prompt longer than one chunk reads in `n = ceil(prompt / chunk)` chunks of EQUAL size (ceil(prompt / n) rounded up to the 256-token tile, never above the auto/configured chunk) instead of full chunks and a short last one - the same chunk count and streamed experts, and no chunk runs underfilled (an RX 9070 XT: the 2,662-token tail of a 60,006-token read ran ~3 s at half power). A last chunk below 1024 tokens moves only the experts its own tokens route to and stays as it is: evening it out would add a full pass over the experts. `0`: fixed chunks and the short tail (today's rule; the A/B off). `SAGUARO_PREFILL_EQUAL` keeps its old meaning (off unless `=1`) only while this name is unset |
 | `SAGUARO_READ_YIELD` | off (needs `SLOT_ADMIT_MULTI`) | beside-reads go in pieces of `SAGUARO_READ_YIELD_CHUNK` tokens (2048), the one with the least left first (one unfed for `SAGUARO_READ_YIELD_STARVE_S`, 20, goes first), and at a piece boundary they give way to a waiting text request, held in their slots with the loan kept. The same tokens |
 | `SAGUARO_BATCH_READS` | off | one batch carries the experts the SSD reads several queued prompt reads all want: at most `SAGUARO_BATCH_READS_MAX` segments per read (default 4, kept in 2..16). The same tokens |
 | `SAGUARO_BATCH_READS_FAST` | 512 (when batched) | a read of at most N tokens is urgent and takes its share of the next batch at once; `SAGUARO_BATCH_READS_FAST_SHARE` (128), `_CHUNK` (0) and `_SHRINK` (512) are its companion rules. The same tokens |
@@ -2417,6 +2454,16 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   model's mmproj (0.9 GB, pinned and sha256-checked) and writes the elastic `"vision"` entry above - `vision-qfn`
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
+
+## Ling-3.2-air (saguaro-ling)
+
+Engine `saguaro-ling` (`src/ling`), run and set up per [LING.md](LING.md). The elastic knobs go in the config's
+`"env"` block; `1` turns a switch on, `0` off, unset the default. The family of the GLM elastic rows above.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_LING_ELASTIC_KV` | on where it works (CUDA, the driver's virtual-memory management on every card of the split, none of them an APU) | the MLA layers' latent caches are one address-space reservation a card the size of the whole `--ctx`, and physical pages follow the conversation: a context not in use costs no VRAM (until this, every MLA layer paid its whole `--ctx` cache at the load, ~1.15 GB a layer at 1M). When the cache reaches into the expert pool's room the pool gives way (the layer with the most giveable slots, never below the route's experts plus two spares, only layers whose experts have a RAM/SSD copy to refill from); a span the cards still cannot back fails the request (ERR, the engine stays up) and rolls the cards that grew back. Off (`0`, or silently where the gate does not hold): the static per-layer caches as before - the same answers either way |
+| `SAGUARO_LING_YARN_ELASTIC` | on when the context passes the trained length (`--ctx` > 262144) | the Ling rope has no trained extension; past 262144 the engine runs elastic YaRN (QFN's scheme): below the trained length every bit is the plain rotation, a conversation that crosses it re-rotates its stored k_pe rows to the YaRN level once (factor `--ctx` / 262144) and walks on - the continuation answers like the same conversation on a yarn-off start up to the crossing. Restore points that run past the trained length need it: loading one into a start without it is refused (ERR, the request alone) rather than read through the wrong rotation. `0`: past the trained length the context simply fills |
 
 ## Live API prices (`live_prices`, `SAGUARO_LIVE_PRICES`) - off by default
 

@@ -2046,6 +2046,97 @@ console.log(JSON.stringify({
                                        {"p": None, "set": False}, {"p": None, "set": False}])
         self.assertTrue(got["one"])
 
+    def test_the_chat_header_control_shows_the_row_and_says_why_a_set_was_capped(self):
+        # W3 (Ken 11-26: "the web UI can change the priority of a waiting or running conversation (e.g. on the
+        # Monitor's request row / the chat)"): the same control on the chat's header.  It is keyed by the
+        # conversation id the server sends with the answer and reads its level from /metrics' row of that id, so
+        # this pins the page half: nothing at all where the server has no row for the chat yet, the badge + the
+        # "set here" dot + the aria state of an override, the note that an answer running now takes the level at
+        # its next pause point (or from its next turn where the engine cannot pause), the row leaving the cache,
+        # and the POST - whose `capped` answer (g9: the key may not raise above its ceiling) writes the level the
+        # server ALLOWED into the row and says why.  The endpoint itself is serve.test_priority's.
+        got = self.node("""
+const cv = await import(web + "/chat-view.js");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const cell = () => renderAll(cv.ChatPrio());
+const has = (s, ...subs) => subs.map((x) => s.includes(x));
+const RUN = "takes it at its next pause point";
+const fresh = {id: "c1", messages: []};
+st.S.current = fresh; st.S.metrics = null; st.S.toasts = [];
+const none = cell();                                    // (a chat the server has no row for: no control)
+const chat = {id: "c2", conv: 12, messages: []};
+st.S.current = chat;
+st.S.metrics = {live: {conversations: [{id: 12, priority: "low", priority_set: true, state: "writing"}]}};
+const set = has(cell(), 'class="pctl pctl--chat"', 'class="pctl__b"', 'aria-haspopup="true"',
+                 'aria-expanded="false"', `aria-label="This chat's queue priority: low"`,
+                 'class="prio prio--low"', 'class="prio__set"', 'role="group"',
+                 `aria-label="set this chat's queue priority"`, ">H</button>", ">N</button>", ">L</button>",
+                 'class="prio prio--low is-on"', 'aria-pressed="true"',
+                 "low priority: it waits its turn behind the others");
+const setNoRun = !cell().includes(RUN);                 // (nothing being written: no pause-point note)
+st.S.running.set(chat, {});                             // the chat is answering now
+const running = has(cell(), RUN, "where the engine cannot pause");
+const runOnce = cell().split(RUN).length - 1;           // (the badge's tip and the three choices: four notes)
+st.S.running.delete(chat);
+st.S.metrics = {live: {conversations: []}};             // its row left the server's cache
+const gone = has(cell(), 'class="muted">–</span>', "left the server's memory", 'aria-pressed="false"');
+const goneNoDot = !cell().includes("prio__set");
+const pure = [cv.chatPrio(fresh, null), cv.chatPrio({id: "c3", conv: 12}, null),
+              cv.chatPrio(chat, st.S.metrics),
+              cv.chatPrio(chat, {live: {conversations: [{id: 12, priority: "high", priority_set: false}]}})];
+// the POST: its path and body, the capped answer, a plain one and a 404
+st.S.metrics = {live: {conversations: [{id: 12, priority: "normal", priority_set: false}]}};
+st.S.toasts = [];
+let asked = null;
+globalThis.fetch = async (u, o) => { asked = [u, o.method, o.body];
+  return {ok: true, status: 200, json: async () => ({id: 12, priority: "low", priority_set: true, capped: true})}; };
+const capped = await cv.setChatPrio(chat, "high");
+const cappedToast = st.S.toasts.map((t) => [t.kind, t.title, t.text]);
+const rowAfter = JSON.parse(JSON.stringify(st.S.metrics.live.conversations[0]));
+st.S.toasts = [];
+globalThis.fetch = async () => ({ok: true, status: 200, json: async () => ({id: 12, priority: "high", priority_set: true})});
+await cv.setChatPrio(chat, "high");
+const plainToast = st.S.toasts.length;
+st.S.toasts = [];
+globalThis.fetch = async () => ({ok: false, status: 404,
+                                 json: async () => ({error: {message: "no conversation 12 in the cache"}})});
+let code = null;
+try { await cv.setChatPrio(chat, "high"); } catch (e) { code = e.status; }   // (the caller sees it too)
+const goneToast = st.S.toasts.map((t) => [t.kind, t.title, t.text]);
+console.log(JSON.stringify({none, set, setNoRun, running, runOnce, gone, goneNoDot, pure, asked, capped,
+                            cappedToast, rowAfter, plainToast, code, goneToast}));""")
+        self.assertEqual(got["none"], "")                       # (no conversation yet: nothing up here)
+        self.assertEqual(got["set"], [True] * len(got["set"]), [x for x in got["set"] if not x])
+        self.assertTrue(got["setNoRun"])
+        self.assertEqual(got["running"], [True] * len(got["running"]), [x for x in got["running"] if not x])
+        self.assertEqual(got["runOnce"], 4)                     # (badge + H + N + L, no more)
+        self.assertEqual(got["gone"], [True] * len(got["gone"]), [x for x in got["gone"] if not x])
+        self.assertTrue(got["goneNoDot"])
+        self.assertEqual(got["pure"], [{"id": None, "p": None, "set": False, "gone": False},
+                                       {"id": 12, "p": None, "set": False, "gone": True},
+                                       {"id": 12, "p": None, "set": False, "gone": True},
+                                       {"id": 12, "p": "high", "set": False, "gone": False}])
+        self.assertEqual(got["asked"], ["api/conversations/12/priority", "POST", '{"priority":"high"}'])
+        self.assertEqual(got["capped"], {"id": 12, "priority": "low", "priority_set": True, "capped": True})
+        self.assertEqual(got["rowAfter"], {"id": 12, "priority": "low", "priority_set": True})
+        self.assertEqual([t[0] for t in got["cappedToast"]], ["warn"])
+        self.assertEqual(got["cappedToast"][0][1], "The key's ceiling")
+        self.assertIn("may not raise a conversation above low", got["cappedToast"][0][2])
+        self.assertEqual(got["plainToast"], 0)                  # (a set that went through says nothing)
+        self.assertEqual(got["code"], 404)
+        self.assertEqual([t[0] for t in got["goneToast"]], ["error"])
+        self.assertIn("no longer in the server's memory", got["goneToast"][0][2])
+
     def test_the_gpu_table_and_the_system_strip_are_fixed(self):
         # PLAN-m4-monitor-gpus (PROPOSAL changes 5 and 8, ADDENDUM 8): the GPU table over the real mangonel
         # payload - a header row of labels, fixed rows of numbers with mini meters, the "All" row, the card

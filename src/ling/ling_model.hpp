@@ -1,6 +1,7 @@
 // src/ling/ling_model.hpp - Ling-3.2-air (llama.cpp bailingmoe3) inference engine.
 // Supports 1..N GPUs (layer split with verified peer copies), adaptive per-expert VRAM/RAM/NVMe-SSD tiers,
-// GPU PCIe fetch (CUDA-graphable), AVX2 CPU lane with GPU-parity mode, double-buffered batched prefill,
+// GPU PCIe fetch (CUDA-graphable), AVX2 / AVX1 CPU lane (the hy4 ds4 lane: iq_avx1_kern.inc where AVX2 is absent) with
+// GPU-parity mode, double-buffered batched prefill,
 // FP16 / INT8 MLA latent KV cache up to 262K context, persistent restore points, vision, and blk.42 MTP + lookup.
 #pragma once
 
@@ -19,6 +20,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_tp.hpp"
 #include "ling_kernels.cuh"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
@@ -86,6 +88,9 @@ struct Options {
     double pin_ram_gib = -1.0;       // < 0: derive from host available RAM; 0: off; > 0: explicit cap in GiB
     double ram_cap_gib = -1.0;       // < 0: auto (avail - 8 GiB); >= 0: cap RAM expert tier (remainder goes to NVMe SSD)
     std::vector<int> gpus = {0};     // CUDA device ordinals (layer split when size > 1)
+    std::vector<int> layer_split;    // optional per-GPU layer counts summing to n_layers (empty = even MoE split)
+    bool tp = false;                 // --tp: tensor-parallel attention/shared + disjoint VRAM experts across GPUs
+    std::vector<int> tp_heads;       // optional per-GPU head counts for asymmetric TP (empty = even split)
     bool auto_sort_gpus = true;      // sort GPUs non-display & larger VRAM first by default (--no-auto-sort-gpus opts out)
     OffloadMode offload = OffloadMode::kAuto;
     int mix_k_gpu = 1;               // in kMix mode, max misses fetched on GPU per layer
@@ -104,7 +109,8 @@ struct Options {
     std::string profile_path;        // binary LNGP expert profile path
     std::string profile_out;         // optional output path to save accumulated routing profile
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
-    std::string restore_dir;         // opt-in directory for persistent disk restore points (empty = OFF by default)
+    std::string restore_dir;         // directory for persistent disk restore points; a serve run defaults it to
+                                     // ling::sys::default_restore_dir (beside the model), an explicit empty one is OFF
     size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
     std::string seam_dir;
     std::string mmproj_path;
@@ -137,10 +143,13 @@ public:
     const std::string& cal_file_path() const { return cal_file_; }
     const std::string& gguf_path() const { return gguf_path_; }
     const Options& opts() const { return o_; }
-    int output_dev() const { return gpus_.back().dev; }
-    cudaStream_t output_stream() const { return gpus_.back().s; }
+    int output_dev() const { return o_.tp ? gpus_[0].dev : gpus_.back().dev; }
+    cudaStream_t output_stream() const { return o_.tp ? gpus_[0].s : gpus_.back().s; }
     bool has_mtp() const { return mtp_loaded_; }
     bool kv_q8() const { return o_.kv_q8; }
+    bool elastic_kv() const { return elastic_kv_; }   // growable ctx-wide K/V reservations (ling_vmm.hpp)
+    bool yarn_elastic() const { return yarn_elastic_; }   // elastic YaRN past the trained context
+    int rope_level() const { return rope_level_; }    // 0: plain (bit-exact), 1: YaRN level since crossing it
     const float* last_h_nextn() const { return gpus_.back().hn; }
     double last_warm_s() const { return last_warm_s_; }
     int cpu_threads_used() const { return lane_ ? lane_->threads() + 1 : 0; }
@@ -257,6 +266,10 @@ private:
         const float* kv_a_norm = nullptr;
         void* lat = nullptr;
         uint16_t* k_pe = nullptr;
+        // elastic KV (ling_vmm.hpp): this layer's lat region in its GPU's kv_reg (k_pe is the next one), -1: static
+        int el_kv = -1;
+        // elastic expert pool: this layer's slot region in its GPU's pool_reg, -1: static pool
+        int el_pool = -1;
         // Dense or Shared FFN
         Mat fg, fu, fd;
         // MoE
@@ -304,6 +317,9 @@ private:
         int dev = 0;
         int numa_node = -1;
         int l0 = 0, l1 = 0;
+        int tp_h0 = 0, tp_h = 0, tp_di0 = 0, tp_di = 0;
+        int tp_ff0 = 0, tp_ff = 0, tp_sh0 = 0, tp_sh = 0;
+        std::vector<Layer> tp_layers;
         cudaStream_t s = nullptr;
         cudaStream_t s_copy = nullptr;
         cudaStream_t s_d2h = nullptr;
@@ -317,8 +333,28 @@ private:
         cudaEvent_t ev_comp[2] = {nullptr, nullptr};
         uint8_t* vram_pool = nullptr;
         size_t vram_pool_bytes = 0;
+        // elastic state (src/ling/ling_vmm.hpp, CUDA only): one VA reservation for this GPU's MLA lat/k_pe caches
+        // (backed token-by-token as conversations grow) and one for the expert pool (granules given back as the
+        // context grows).  Region handles index by granule: 0 = not backed.  All zero with elastic off.
+        struct ElasticRegion {
+            uint64_t off = 0;          // byte offset of the region inside the reservation (granule-aligned)
+            uint64_t cap = 0;          // bytes the region may take
+            uint64_t mapped = 0;       // bytes backed so far (a granule multiple; the pool shrinks from its top)
+            uint64_t row = 0;          // bytes a position (KV regions; 0 for expert-pool regions)
+            std::vector<uint64_t> h;   // granule i -> physical handle (0: not backed)
+        };
+        uint64_t kv_base = 0, pool_base = 0;
+        size_t kv_va = 0, pool_va = 0, gran = 0;
+        size_t kv_lat_row = 0, kv_kpe_row = 0;    // bytes a position of lat / of k_pe
+        int64_t kv_backed = 0;                    // tokens backed across every kv_reg region
+        std::vector<ElasticRegion> kv_reg;        // 2 regions per MLA layer on this GPU (lat, k_pe), in layer order
+        std::vector<ElasticRegion> pool_reg;      // 1 region per trunk moe layer on this GPU (its VRAM slots)
+        k::RopeLevel* d_rope = nullptr;           // device rope level the KV/q rope kernels read (elastic YaRN)
         std::vector<void*> dev_allocs;
         std::vector<void*> host_allocs;
+        float* tp_dev_part = nullptr;
+        float* tp_dev_sum = nullptr;
+        uint32_t* tp_dev_flags = nullptr;
         // decode scratch
         float *x = nullptr, *cur = nullptr, *out = nullptr, *hn = nullptr;
         int8_t *xq = nullptr, *xq2 = nullptr;
@@ -438,6 +474,19 @@ private:
     std::vector<Gpu> gpus_;
     std::vector<std::vector<bool>> p2p_mat_;
     std::vector<Layer> layers_;
+    std::vector<int> tp_own_;        // [n_layers * n_expert] when o_.tp: owning GPU index, or -1 for CPU lane
+    std::unique_ptr<hy4::Crew> tp_crew_;
+    std::unique_ptr<hy4::Summer> tp_summer_;
+    float* tp_part_host_ = nullptr;  // pinned [ngpu * tp_buf_rows_ * E]
+    float* tp_sum_host_ = nullptr;   // pinned [tp_buf_rows_ * E]
+    int tp_buf_rows_ = 0;
+    bool tp_direct_ = false;
+    float* tp_mapped_part_ = nullptr;
+    float* tp_mapped_sum_ = nullptr;
+    uint32_t* tp_mapped_flags_ = nullptr;
+    uint32_t tp_seq_ = 0;
+    Layer& layer_at(int gi, int il) { return o_.tp ? gpus_[(size_t) gi].tp_layers[(size_t) il] : layers_[(size_t) il]; }
+    const Layer& layer_at(int gi, int il) const { return o_.tp ? gpus_[(size_t) gi].tp_layers[(size_t) il] : layers_[(size_t) il]; }
     Mat emb_, out_w_;
     const float* out_norm_ = nullptr;
     size_t max_blob_ = 0;
@@ -477,6 +526,12 @@ private:
     std::vector<Image> images_;
     int rope_delta_ = 0;
     bool vlent_ = false;
+    bool elastic_kv_ = false;    // elastic K/V reservations and pool on every GPU (env/availability gate at load)
+    bool yarn_elastic_ = false;  // elastic YaRN is armed (only with ctx past ctx_train; SAGUARO_LING_YARN_ELASTIC=0 off)
+    double yarn_factor_ = 1.0;   // the factor ctx / ctx_train the YaRN level rotates by
+    int rope_level_ = 0;         // the conversation's rope level: 0 plain, 1 YaRN (raised at ctx_train, once)
+    int conv_hi_ = 0;            // rows written by the current conversation (the re-rotation range on crossing)
+    bool conv_mrope_ = false;    // the conversation used M-RoPE rows (their rope positions are not their index)
     std::vector<VlendSaved> vlend_saved_;
     std::thread warmup_thread_;
     std::atomic<bool> warmup_done_{true};
@@ -486,6 +541,16 @@ private:
     void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
     void kv_reuse_release();
     void* host_alloc(Gpu& g, size_t bytes);
+    // ---- elastic state (growable K/V, give-way expert pool, elastic YaRN) ----
+    void kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b);  // VA for the whole ctx, backed from 0
+    bool kv_back_gpu(Gpu& gp, int64_t tok_end);  // back tokens [0, tok_end); the expert pool gives way if asked
+    void kv_unback_gpu(Gpu& gp, int64_t tok_end);  // hand the backing above tok_end back (a refused grow's roll-back)
+    void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
+    size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
+    bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
+    void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
+    void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
+    void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere
     void set_dev(int dev);
     void check_token_id(int tok, const char* where) const;
     void check_route_and_fault(const char* stage);
@@ -503,13 +568,13 @@ private:
     void decode_segment(int gi, bool capture_safe);
     void kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
     void mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
-    void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm);
-    void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm);
+    void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);
+    void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);
     void decode_segment_win(int gi, int W, bool capture_safe);
     void kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
-    void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
-    void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
+    void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
+    void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
 
     void gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32);
@@ -518,11 +583,11 @@ private:
         float *pipe_x = nullptr;
         int *ids = nullptr, *tok = nullptr, *row_of = nullptr;
     };
-    void kda_prefill(Gpu& gp, Layer& l, int T, float* x_io);
-    void mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos = nullptr, int mrope_stride = 0);
-    void ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io);
+    void kda_prefill(Gpu& gp, Layer& l, int T, float* x_io, bool add_to_x = true);
+    void mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos = nullptr, int mrope_stride = 0, bool add_to_x = true);
+    void ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io, bool add_to_x = true);
     void ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_block, bool layer_borrowed,
-                               const std::vector<MacroBufs>& mbufs);
+                               const std::vector<MacroBufs>& mbufs, bool tp_partial = false);
     void warm_vram_cache();
 
     void dump_seam_f32(Gpu& gp, const std::string& name, const float* dev, size_t n);

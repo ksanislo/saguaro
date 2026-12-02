@@ -127,6 +127,26 @@ inline Pick choose(const Host& h, const Tier& t, int64_t tokens, const std::vect
     return p;
 }
 
+/// PF1 (1.2.6): the chunk a segment of `tokens` reads in when the prompt path's chunk is `cap` (the auto/configured one).
+/// Today's split is n = ceil(tokens / cap) chunks of `cap` and a last one of the rest; a last chunk of
+/// `stream_all_min` tokens or more streams every expert the GPU does not hold whatever its length, so the same n read in
+/// EQUAL chunks of ceil(tokens / n) - rounded up to the 256-token tile the prompt path works on, never above `cap` -
+/// does the same total work with no underfilled pass and no stub of a tail (RX 9070 XT probe, 11-30: a 60,006-token
+/// read in 4 x 14,336 + 2,662 ran its last chunk ~3 s at half power).  A shorter last chunk moves only the experts its
+/// own tokens route to - nearly free - and is left alone: evening it out would add a full pass over the experts (two
+/// RTX 4090, a prompt 25 tokens past 8192: 25% slower; the same guard as SAGUARO_PREFILL_EQUAL's rule (#693) and
+/// `--prefill-pipe 1`).  n <= 1 reads one chunk of min(cap, tokens rounded up to the tile), as `request_chunk`.
+inline int64_t even_chunk(int64_t tokens, int64_t cap, int64_t stream_all_min) {
+    if (tokens <= 0 || cap <= 0) return 0;
+    const int64_t rounded = tokens > INT64_MAX - 255 ? tokens : ((tokens + 255) / 256) * 256;
+    const int64_t plain = std::min(cap, rounded);
+    const int64_t n = tokens / cap + (tokens % cap != 0);
+    if (n <= 1 || tokens - (n - 1) * cap < stream_all_min) return plain;
+    const int64_t per = tokens / n + (tokens % n != 0);
+    const int64_t even = per > INT64_MAX - 255 ? per : ((per + 255) / 256) * 256;
+    return std::min(cap, even);
+}
+
 /// The chunk a request of `tokens` reads in when the plan chose `plan` < `cap` (the buffers' chunk, what the VRAM scan picked): a
 /// prompt that fits one chunk of `cap` keeps ONE chunk (rounded to 256) - one pass reads each expert once, so it cannot thrash the
 /// page cache and splitting it only adds a pass - and a longer one reads in n = ceil(tokens / plan) chunks of equal size (rounded up

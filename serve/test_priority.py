@@ -2274,11 +2274,12 @@ class RequestFields(Env):
 
 
 class ConversationPriority(Env):
-    """(task f1, ADDENDUM 4) the conversation's OWN queue priority, set from the Monitor: it beats what the
-    conversation's requests ask for (body, header, config default), an answer running now takes it at its next
-    pause point - the step-aside machinery decides at the conversation's level from the next tick on, and the
-    request's FIFO grant moves to it there - and it lives on the conversation's row, gone when the row leaves
-    the cache."""
+    """(task f1, ADDENDUM 4; W3) the conversation's OWN queue priority, set from the Monitor or the chat's header:
+    it beats what the conversation's requests ask for (body, header, config default), an answer running now takes
+    it at its next pause point - the step-aside machinery decides at the conversation's level from the next tick
+    on, and the request's FIFO grant moves to it there - and (W3) a turn that is still WAITING moves in the queue
+    at once, because the place it stands in is found by its tag and regraded.  It lives on the conversation's row,
+    gone when the row leaves the cache."""
 
     def setUp(self):
         super().setUp()
@@ -2388,7 +2389,12 @@ class ConversationPriority(Env):
         self.svc.set_conv_priority(cid, "high")           # the control, with both turns still queued
         self.assertEqual([(s.prio, s.priority) for s in queued],
                          [(PRIORITY_HIGH, "high")] * 2)   # every turn of the row takes it now
-        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_NORMAL})   # its claim's level: not from here
+        # (W3) and its claim in the queue moves with it: both turns now stand in line at the row's level, so a
+        #  queued turn the control raises is granted before the ones that arrived before it - not at a pause
+        #  point it has never reached
+        self.assertEqual({s.fifo_prio for s in queued}, {PRIORITY_HIGH})
+        with self.svc.fifo._cv:
+            self.assertEqual([e[4] for e in self.svc.fifo._queue], [PRIORITY_HIGH, PRIORITY_HIGH])
         with contextlib.redirect_stdout(log):
             blocker.join(30)
             a.join(30)
@@ -2403,6 +2409,82 @@ class ConversationPriority(Env):
         """The row's turns that are in the FIFO for their first turn, right now."""
         with self.svc.status_lock:
             return [s for s in self.svc.waiting if s.conv is not None and s.conv.id == cid]
+
+    def _queue_line(self):
+        """The FIFO's line as it stands, in arrival order: each entry's request (its W3 tag), the conversation
+        that request belongs to, and the level the entry counts at - which IS its place in the grant order."""
+        with self.svc.fifo._cv:
+            return [(e[5], e[5].conv if e[5] is not None else None, e[4]) for e in self.svc.fifo._queue]
+
+    def _queued_behind_one_answer(self, chats):
+        """One answer writing on the engine (capacity 1) with `chats` queued behind it, in that order; answers the
+        chats with the same scripted text, so who the engine takes NEXT is who finishes next.  Different
+        openings, so each chat is its own row of the Conversations card - the row the control is keyed by.
+        Returns the requests' results and their threads (the answer's first)."""
+        answer = "".join(random.Random(91).choices(string.ascii_lowercase, k=64))      # (no loop)
+        self.svc.engine = MockEngine(self.tok, [answer], tok_s=60)
+        out, threads = {}, []
+        blocker = threading.Thread(target=ask, args=(self.svc, "the blocker", 4096, out, PRIORITY_NORMAL))
+        blocker.start()
+        while self.svc.latest_request not in self.svc.current_requests:
+            time.sleep(0.001)                             # the engine is taken: the chats will queue
+        for name in chats:
+            t = threading.Thread(target=ask, args=(self.svc, name, 4096, out, PRIORITY_NORMAL))
+            t.start()
+            threads.append(t)
+        deadline = time.monotonic() + 10
+        while len(self._queue_line()) < len(chats) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(len(self._queue_line()), len(chats), "the chats did not queue behind the answer")
+        return out, [blocker] + threads
+
+    def test_a_waiting_turn_moves_in_the_queue_the_moment_its_row_is_set_high(self):
+        # (W3, the plan's "changes a waiting request's queue position") task f1 moved an ANSWER's level and left a
+        # queued turn standing where it had queued - it would only have moved at a pause point it had not reached,
+        # which for a turn that never started is never. Two chats queue behind one answer and the SECOND one's
+        # conversation is set high: its place in line moves at once, and it is the one the engine takes next.
+        out, threads = self._queued_behind_one_answer(["chat A", "chat B is longer"])
+        line = self._queue_line()
+        self.assertEqual([lvl for _, _, lvl in line], [PRIORITY_NORMAL, PRIORITY_NORMAL])
+        (a_stat, a_conv, _), (b_stat, b_conv, _) = line
+        self.assertIsNot(a_conv, b_conv)
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            self.assertEqual(self.svc.set_conv_priority(b_conv.id, "high"),
+                             {"id": b_conv.id, "priority": "high", "priority_set": True})
+            self.assertEqual([lvl for _, _, lvl in self._queue_line()], [PRIORITY_NORMAL, PRIORITY_HIGH])
+            # the grant this entry wins will be taken at high, so the release that names it has to say high as
+            # well (stat.fifo_prio): the (level, thread) pairs keep finding the right entry either way
+            self.assertEqual((b_stat.prio, b_stat.fifo_prio, b_stat.priority),
+                             (PRIORITY_HIGH, PRIORITY_HIGH, "high"))
+            self.assertEqual((a_stat.fifo_prio, a_conv.priority), (PRIORITY_NORMAL, None))   # A: untouched
+            for t in threads:
+                t.join(60)
+        self.assertEqual(out["chat A"][0], out["chat B is longer"][0])   # nothing lost in the reorder
+        self.assertLess(out["chat B is longer"][1], out["chat A"][1])    # B was granted first
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])         # (the pairs balanced: it was granted at high, given
+        self.assertEqual(self.svc.fifo._yields, 0)        #  back at high, and any place it claimed was given up)
+
+    def test_a_waiting_turn_pushed_to_low_waits_behind_the_ones_behind_it(self):
+        # the same move downwards, which is what the control is usually pressed for: the agent's chat that queued
+        # first is pushed to low, and the two people behind it go first. (The idle rule's grace is off in this
+        # class, as everywhere here - the low turn waits behind the normals, not out a timer.)
+        out, threads = self._queued_behind_one_answer(["chat A", "chat B", "chat C"])
+        a_stat, a_conv, _ = self._queue_line()[0]
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            self.svc.set_conv_priority(a_conv.id, "low")
+            self.assertEqual([lvl for _, _, lvl in self._queue_line()],
+                             [PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_NORMAL])
+            self.assertEqual((a_stat.prio, a_stat.fifo_prio), (PRIORITY_LOW, PRIORITY_LOW))
+            for t in threads:
+                t.join(60)
+        done = sorted(out, key=lambda k: out[k][1])
+        self.assertEqual(done[-1], "chat A")              # the low one of the three wrote last
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._held, [])
+        self.assertEqual(self.svc.fifo._yields, 0)
 
     def test_the_level_lives_on_the_row_and_expires_with_the_cache(self):
         self.svc.engine = MockEngine(self.tok, [SHORT])         # the turn runs and ends: the row parks idle
@@ -2422,8 +2504,9 @@ class ConversationPriority(Env):
 
 
 class ConversationPriorityApi(Env):
-    """The Monitor's control over HTTP (task f1): POST /api/conversations/<id>/priority, the Conversations
-    rows' "priority" / "priority_set" fields, and the 400 / 404 / 401 the plan asks for."""
+    """The priority control over HTTP (task f1, W3): POST /api/conversations/<id>/priority, the Conversations
+    rows' "priority" / "priority_set" fields, the key's ceiling on what it may set, the 400 / 404 / 401 the plan
+    asks for, and the id the chat header's copy of the control is keyed by."""
 
     @classmethod
     def setUpClass(cls):
@@ -2446,9 +2529,111 @@ class ConversationPriorityApi(Env):
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
-    def metrics(self):
-        with urllib.request.urlopen(self.base + "/metrics", timeout=15) as r:
+    def metrics(self, headers=None):
+        req = urllib.request.Request(self.base + "/metrics", headers=headers or {})
+        with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read())
+
+    def expire_rows(self):
+        """(W3) this class shares one Service, so a test that made a Conversations row leaves it to the next one:
+        let the rows age out and read /metrics once to run the prune, as the class's own first test does."""
+        was, self.svc.conv_idle_s = self.svc.conv_idle_s, -1
+        try:
+            self.metrics()
+        finally:
+            self.svc.conv_idle_s = was
+
+    def stream(self, body):
+        """(W3) one streaming chat completion, read to the end: the `strata_conv` values the chunks carried and
+        how many chunks there were."""
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        seen, n = [], 0
+        with urllib.request.urlopen(req, timeout=30) as r:
+            for raw in r:
+                line = raw.decode().strip()
+                if not line.startswith("data:"):
+                    continue                          # ": keep-alive" comments
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                n += 1
+                j = json.loads(data)
+                if "strata_conv" in j:
+                    seen.append(j["strata_conv"])
+        return seen, n
+
+    def test_the_page_s_own_stream_carries_the_id_its_control_is_keyed_by(self):
+        # (W3) the chat header's control is keyed by the conversation id the Monitor shows, and the page has never
+        # had it: the server sends it once, as `strata_conv`, for the web app's own chats only - the ones its
+        # strata_resume marks - so an API client's stream keeps every byte it had, as with strata_mcp.
+        was = self.svc.engine
+        try:
+            self.svc.engine = MockEngine(self.tok, ["".join(random.Random(17).choices(string.ascii_lowercase,
+                                                                                       k=40))])   # (no loop)
+            before = {c["id"] for c in self.metrics()["live"]["conversations"]}
+            seen, n = self.stream({"model": "m", "stream": True, "strata_resume": True,
+                                   "messages": [{"role": "user", "content": "one for the chat"}]})
+            self.assertGreater(n, 1)                  # (more than the opening chunk: the id rides on a later one)
+            self.assertEqual(len(seen), 1, seen)      # once, not on every chunk
+            rows = self.metrics()["live"]["conversations"]
+            self.assertEqual({c["id"] for c in rows} - before, {seen[0]},
+                             "the id the page got is not the row the Monitor shows")
+            seen2, n2 = self.stream({"model": "m", "stream": True,
+                                     "messages": [{"role": "user", "content": "one for the api client"}]})
+            self.assertGreater(n2, 1)
+            self.assertEqual(seen2, [])               # an API client sees no such field
+        finally:
+            self.svc.engine = was
+            self.expire_rows()
+
+    def test_a_key_ceiling_caps_what_a_conversation_can_be_set_to(self):
+        # (W3, g9's rule) the ceiling a key already puts on its requests' own level now stands on this endpoint
+        # too: a key whose max_priority is low cannot raise a conversation above low. The row gets the level it
+        # was ALLOWED and the answer says "capped", so the control shows the truth instead of quietly disagreeing
+        # with the click; a level at or under the ceiling goes through, a ceiling never lifts a lower ask, and a
+        # key that names no ceiling caps nothing. The log says it once per key, by name and never by key.
+        was_engine, was_key = self.svc.engine, self.svc.api_key
+        out = {}
+        try:
+            self.svc.engine = MockEngine(self.tok, ["".join(random.Random(19).choices(string.ascii_lowercase,
+                                                                                       k=80))], tok_s=20)
+            talk = threading.Thread(target=ask, args=(self.svc, "a slow one", 4096, out))
+            talk.start()
+            deadline, cid = time.monotonic() + 10, None
+            while cid is None and time.monotonic() < deadline:      # its row, as the Monitor lists it
+                live = [c for c in self.metrics()["live"]["conversations"] if "turn" in c]
+                cid = live[0]["id"] if live else None
+                time.sleep(0.05)
+            self.assertIsNotNone(cid, "the slow answer never reached the Conversations rows")
+            # (and only now a key on the door: /metrics itself asks for it, so the row above was read without one)
+            self.svc.api_key = [{"key": "k-low", "priority": "low", "max_priority": "low", "name": "agents"},
+                                "k-open"]
+            low = {"Authorization": "Bearer k-low"}
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"}, low)
+            self.assertEqual(s, 200, b[:200])
+            self.assertEqual(json.loads(b), {"id": cid, "priority": "low", "priority_set": True,
+                                             "capped": True})
+            row = next(c for c in self.metrics(low)["live"]["conversations"] if c["id"] == cid)
+            self.assertEqual((row["priority"], row["priority_set"]), ("low", True))
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "normal"}, low)
+            self.assertEqual(json.loads(b)["priority"], "low")       # normal is above a low ceiling as well
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "low"}, low)
+            self.assertEqual(json.loads(b), {"id": cid, "priority": "low", "priority_set": True})
+            s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"},
+                             {"Authorization": "Bearer k-open"})
+            self.assertEqual(json.loads(b), {"id": cid, "priority": "high", "priority_set": True})
+            self.assertEqual(log.getvalue().count("conversation priority high asked"), 1)   # once per key
+            self.assertIn("key 'agents': conversation priority high asked, low allowed", log.getvalue())
+            self.assertEqual(log.getvalue().count("asked, low allowed"), 1)   # the uncapped key said nothing
+            self.assertNotIn("k-low", log.getvalue())                 # the key itself is never in the log
+        finally:
+            self.svc.api_key = was_key
+            self.svc.engine = was_engine
+            self.expire_rows()
+        talk.join(60)
 
     def test_the_control_sets_the_row_and_the_row_expires(self):
         answer = "".join(random.Random(11).choices(string.ascii_lowercase, k=60))     # (no loop)

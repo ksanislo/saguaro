@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import saguaro as maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
+import ling_fit as LINGF  # noqa: E402
 
 DOC = (ROOT / "docs" / "MODELS.md").read_text(encoding="utf-8")
 FLAT = " ".join(DOC.split())                       # (a page's line wraps are not part of a sentence)
@@ -63,6 +64,8 @@ DOC_NAMES = {
     ("hy4", "maya-l"): "Maya-L",
     ("ik2", Q.IK2_QUANT): "UD-Q4_K_XL", ("ik2", "strata-sq-20"): "SQ-20", ("ik2", "strata-sq-15"): "SQ-15",
     ("ik2", "strata-sq-10"): "SQ-10",
+    ("ling", "maya-s"): "Maya-S", ("ling", "maya-m"): "Maya-M", ("ling", "maya-l"): "Maya-L",
+    ("ernie", "ernie-xs"): "Maya-XS", ("ernie", "ernie-s"): "Maya-S", ("ernie", "ernie-m"): "Maya-M",
 }
 
 # the setup's questions, per family: the (family, key) pairs it offers on a PC that can run everything
@@ -74,13 +77,18 @@ OFFERED = {
     "qfn": [("qfn", k) for k in Q.QFN_QUANTS],
     "hy4": [("hy4", k) for k in maya.HY4_QUANTS if maya.hy4_published(k)],
     "ik2": [("ik2", k) for k in Q.IK2_QUANTS if maya.ik2_published(k)],
+    "ling": [("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"],
+    "ernie": [("ernie", k) for k in maya.ERNIE_QUANTS],
 }
 MODEL_NAMES = {"glm": "GLM-5.3", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1", "qfn": "Qwen3.8-Flash-Next",
-               "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini"}
+               "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
+               "ernie": "ERNIE-5.5-Flash-Preview"}
 HEADINGS = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
-            "qfn": "Qwen3.8-Flash-Next (saguaro-qfn)", "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini"}
+            "qfn": "Qwen3.8-Flash-Next (saguaro-qfn)", "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini",
+            "ling": "Ling-3.2-air", "ernie": "ERNIE-5.5-Flash"}
 CONTEXTS = {"glm": maya.CONTEXTS, "deepseek": maya.DS4_CONTEXTS, "minimax": maya.MM3_CONTEXTS,
-            "qfn": maya.QFN_CONTEXTS, "hy4": maya.HY4F.CONTEXTS, "ik2": maya.IK2F.CONTEXTS}
+            "qfn": maya.QFN_CONTEXTS, "hy4": maya.HY4F.CONTEXTS, "ik2": maya.IK2F.CONTEXTS,
+            "ling": LINGF.CONTEXTS, "ernie": maya.ERNIE_CONTEXTS}
 MENU = re.compile(r"its context menu: (\d+) to (\d+) tokens", re.I)
 
 

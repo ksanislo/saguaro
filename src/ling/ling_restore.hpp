@@ -690,6 +690,27 @@ inline size_t load_restore_dir(const std::string& dir, const RestoreExpect& ex, 
     return loaded;
 }
 
+// Where a serve run keeps its restore points when nothing named --restore-dir: beside the model file it reads,
+// <gguf folder>/saguaro-ling/restore-points - the folder the setup names in the config too, so conversations are
+// kept across the engine's restarts by default. An explicit --restore-dir still decides; an explicit empty one
+// keeps the points in memory only, the state from before this default.
+inline std::filesystem::path default_restore_dir(const std::filesystem::path& gguf_path) {
+    return gguf_path.parent_path() / "saguaro-ling" / "restore-points";
+}
+
+// The RAM one saved snapshot pins in the host: the state buffers it carries (KDA state + conv, plus the
+// per-token MLA rows whenever the snapshot has them) and its token / picture index. The serve loop budgets its
+// rolling cache with this, so snapshots that carry MLA rows - every one, once a restore folder exists - cannot
+// run past the headroom its slot count was measured with.
+inline uint64_t restore_snapshot_ram_bytes(const RestoreSnapshotData& sp) {
+    uint64_t b = sp.tokens.size() * sizeof(int) + sp.pics.size() * sizeof(std::pair<int64_t, uint64_t>);
+    for (const auto& v : sp.states) b += v.size() * sizeof(float);
+    for (const auto& v : sp.convs) b += v.size() * sizeof(float);
+    for (const auto& v : sp.mla_lat) b += v.size();
+    for (const auto& v : sp.mla_kpe) b += v.size() * sizeof(uint16_t);
+    return b;
+}
+
 // Whether two conversations' picture lists agree over their first `prefix_len` tokens: a picture starting at or
 // after the cut is not in the kept part, so it neither matches against nor breaks the match.
 inline bool pics_match_prefix(const std::vector<std::pair<int64_t, uint64_t>>& a,

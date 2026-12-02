@@ -258,6 +258,16 @@ EXC_TEXT = [
     ("tools/config_names.py", re.compile(r"maya-<model>\.json")),
     ("serve/models.py", re.compile(r"maya-<model>\.json")),
     ("saguaro.py", re.compile(r"maya-<model>\.json")),
+    # P1369: a test docstring quoting the QFN engine's real header path - engines/qfn keeps include/strata,
+    # so the text is correct as it stands and the internal family must not rewrite it: kept, reported by --check
+    ("serve/test_read_rate_true.py", re.compile(r"engines/qfn/include/strata/")),
+    # M126 / PR1243: the W4A8 switch's test asserts the upstream MAYA_DS4_* spellings are GONE and pins the
+    # build macros that stay MAYA_* (its own allow list) - every MAYA_ name in the file is quoted on purpose,
+    # the way test_setup_qfn.py above does it.  Left unexcused, its string literals read as env uses to the
+    # decision pass, the names became known settings and the rename pass rewrote the MAYA_HAS_WMMA /
+    # MAYA_DS4_IQ_ONLY build-macro comments in ds4_iq.cu, ds4_pdl.cuh, hy4/ds4/ds4_iq.cu and glm_batch.cu -
+    # comments naming defines that are and stay MAYA_.  Kept, reported by --check
+    ("tools/test_ds4_w4a8_switch.py", re.compile(BRAND_OLD.upper() + r"_[A-Z0-9_]+")),
 ]
 
 

@@ -473,10 +473,12 @@ class Server(unittest.TestCase):
         self.assertEqual(done["finish"], "stop")
         self.assertEqual(len(eng.calls), 2)
         (p1, n1, s1), (p2, n2, s2) = eng.calls
-        self.assertEqual((n1, s1), (3000, {"temperature": 0}))     # the request's own until the loop
+        # (W3: the conversation's id rides in every call's sampling from the moment it opens - the server's own
+        #  underscore field, which the engines ignore; the loop guard's own fields are what this test reads)
+        self.assertEqual((n1, s1), (3000, {"temperature": 0, "_conv_id": 1}))   # the request's own until the loop
         period = len(BLOCK)
         self.assertEqual(p2, p1 + svc.tok.encode(HEAD + body))     # on from what was sent
-        self.assertEqual(s2, {"temperature": 0, "repetition_penalty": LG.LOOP_PENALTY,
+        self.assertEqual(s2, {"temperature": 0, "_conv_id": 1, "repetition_penalty": LG.LOOP_PENALTY,
                               "penalty_last_n": max(LG.PENALTY_MIN_N, 2 * period)})
         self.assertEqual(n2, 2 * period + LG.PENALTY_EXTRA)
         m = svc.metrics()
@@ -515,7 +517,7 @@ class Server(unittest.TestCase):
         self.assertEqual(len(eng.calls), 3)
         window = 2 * len(BLOCK) + LG.PENALTY_EXTRA
         self.assertEqual(eng.calls[1][1], window)
-        self.assertEqual(eng.calls[2][2], {"temperature": 0.7, "seed": 5})   # the request's own again
+        self.assertEqual(eng.calls[2][2], {"temperature": 0.7, "seed": 5, "_conv_id": 1})   # the request's own again
         written = len(svc.tok.encode(HEAD + body)) + window
         self.assertEqual(eng.calls[2][1], 3000 - written)
 

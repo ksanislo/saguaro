@@ -72,11 +72,16 @@ class Picker(unittest.TestCase):
     def test_no_model_is_marked_off_on_amd_anymore(self):
         # (G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines - nothing is engine-less on AMD now;
         #  its row stays "new", not a stop: offered and run on the 9070 XT (Maya-S IQ2_S, 17.3 writing / 445 reading),
-        #  the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED)
+        #  the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED.
+        #  M126 / L3: Ling is the one row marked off on AMD again - its HIP compile has never been run, so the picker
+        #  says so and the setup refuses it in step 1; the row lifts when tools/hip_syntax_check.py for src/ling lands)
         _, got = self.pick([rx9070()])
         for fam in maya.FAMILIES:
+            if fam == "ling":
+                continue
             self.assertNotEqual(got["rows"][maya.FAMILIES.index(fam)][1], "not on this PC's GPU yet")
         self.assertEqual(got["rows"][maya.FAMILIES.index("hy4")][1], "new")
+        self.assertEqual(got["rows"][maya.FAMILIES.index("ling")][1], "not on this PC's GPU yet")
 
     def test_picking_hy4_on_amd_no_longer_stops(self):
         text, stopped = output(lambda: self.pick([rx9070()], answer="hy4"))

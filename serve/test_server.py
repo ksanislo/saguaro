@@ -4076,10 +4076,6 @@ class GlmToolProtocol(unittest.TestCase):
             parser.finish()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AllowNetworks(unittest.TestCase):
     """The config's "allow" (--allow / SAGUARO_ALLOW): the client networks the server answers; others are closed
     before a byte is read (Server.verify_request).  Loopback always gets in; empty = every client."""
@@ -4251,3 +4247,7 @@ class NetworkSettings(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
             apply_server_env({})
             self.assertEqual(priority_idle_seconds(), 5.0)      # (and the default stays 5)
+
+
+if __name__ == "__main__":   # (at the end of the file: with it before the classes defined after it,
+    unittest.main()          #  `python -m serve.test_server` silently skipped those tests - U84b nit 6)

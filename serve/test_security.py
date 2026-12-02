@@ -87,10 +87,11 @@ class KeyPriorityCeilingOnConversationControl(unittest.TestCase):
         try:
             cid = self.new_row("sk-admin-one")
             # the ceiling holds here too: the row's level beats body, header and default, so setting it
-            # is asking for that level - and it gets the ceiling, like a request's own "priority" does
+            # is asking for that level - and it gets the ceiling, like a request's own "priority" does.
+            # (W3: the answer now also says "capped" - the level it was allowed and why, for the control)
             s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"}, key="sk-agent-two")
             self.assertEqual(s, 200, b)
-            self.assertEqual(b, {"id": cid, "priority": "low", "priority_set": True})
+            self.assertEqual(b, {"id": cid, "priority": "low", "priority_set": True, "capped": True})
             self.assertEqual(self.row_level(cid), PRIORITY_LOW)
             # normal is above low as well: capped the same way
             s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "normal"}, key="sk-agent-two")

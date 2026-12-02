@@ -3,7 +3,8 @@
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
-#include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD the tensor-core MLA kernel's body is empty and never launched)
+#include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD this kernel's body is empty and never launched; AMD's decode
+                   // attention is glmd::mla_dec, its matrix-core form glmd_dec.cu's mla_dec_rdna_kernel opted in)
 #endif
 #include <cmath>
 #include <cstdio>
@@ -59,12 +60,19 @@ __device__ __forceinline__ int mrope_pos_at(int t, int kv_p, int rope_delta, int
     return mrope_pos[(size_t) t];
 }
 
-__device__ __forceinline__ void rope_pair_d(float& a, float& b, int pos, int i, int n_rot, float base) {
+__device__ __forceinline__ void rope_pair_d(float& a, float& b, int pos, int i, int n_rot, float base,
+                                            const RopeLevel* rope = nullptr) {
     const double inv = pow((double) base, -2.0 * (double) i / (double) n_rot);
-    const double theta = (double) pos * inv;
+    double theta = (double) pos * inv;
+    float ms = 1.0f;
+    if (rope != nullptr && rope->yarn) {   // elastic YaRN: every angle on this level shrinks by 1/factor (the
+                                           // SAGUARO_YARN_ELASTIC level: freq_scale = 1/factor, mscale 1 by default)
+        theta *= rope->scale;
+        ms = (float) rope->mscale;
+    }
     double sd, cd;
     sincos(theta, &sd, &cd);
-    const float c = (float) cd, s = (float) sd;
+    const float c = (float) cd * ms, s = (float) sd * ms;   // ms 1.0f: identity, the plain path keeps its bits
     const float x0 = a, x1 = b;
     a = x0 * c - x1 * s;
     b = x0 * s + x1 * c;
@@ -475,7 +483,8 @@ __global__ void __launch_bounds__(256)
     kv_store_split_kernel(const float* __restrict__ kv_in, int kv_lora, int n_rot, const float* __restrict__ w,
                           float eps, const int* __restrict__ pos_dev, int p0, float base, void* __restrict__ lat,
                           int lat_q8, uint16_t* __restrict__ k_pe, const int* __restrict__ rope_delta_dev,
-                          const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride) {
+                          const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
+                          const RopeLevel* __restrict__ rope) {
     __shared__ float sred[8];
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -520,7 +529,7 @@ __global__ void __launch_bounds__(256)
         float a = x[kv_lora + 2 * i];
         float b = x[kv_lora + 2 * i + 1];
         const int rp = mrope_pos_at(t, p, rd, i, mrope_pos, mrope_hw, mrope_stride);
-        rope_pair_d(a, b, rp, i, n_rot, base);
+        rope_pair_d(a, b, rp, i, n_rot, base, rope);
         kp[2 * i] = __float2half_rn(a);
         kp[2 * i + 1] = __float2half_rn(b);
     }
@@ -531,7 +540,8 @@ __global__ void __launch_bounds__(256)
     mla_q_prep_kernel(float* __restrict__ qm, int T, int n_head, int qk_head, int qk_nope, int n_rot,
                       const int* __restrict__ pos_dev, int p0, float base, int8_t* __restrict__ q8n,
                       float* __restrict__ d8n, uint16_t* __restrict__ qm16, const int* __restrict__ rope_delta_dev,
-                      const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride) {
+                      const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
+                      const RopeLevel* __restrict__ rope) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int c = threadIdx.x;
@@ -548,7 +558,7 @@ __global__ void __launch_bounds__(256)
         const int rp = mrope_pos_at(t, p, rd, i, mrope_pos, mrope_hw, mrope_stride);
         float a = qh[qk_nope + 2 * i];
         float b = qh[qk_nope + 2 * i + 1];
-        rope_pair_d(a, b, rp, i, n_rot, base);
+        rope_pair_d(a, b, rp, i, n_rot, base, rope);
         qh[qk_nope + 2 * i] = a;
         qh[qk_nope + 2 * i + 1] = b;
     }
@@ -817,7 +827,8 @@ __global__ void fill_iota_kernel(int* __restrict__ dst, int n) {
 __global__ void __launch_bounds__(256)
     mla_q_split_rope_f16_kernel(const float* __restrict__ qm, int T, int n_head, int qk_head, int qk_nope, int n_rot,
                                 int pos0, float base, uint16_t* __restrict__ q_nope16, uint16_t* __restrict__ q_pe16,
-                                const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride) {
+                                const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
+                                const RopeLevel* __restrict__ rope) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int c = threadIdx.x;
@@ -829,11 +840,32 @@ __global__ void __launch_bounds__(256)
         float a = qh[qk_nope + 2 * i];
         float b = qh[qk_nope + 2 * i + 1];
         const int rp = mrope_pos_at(t, pos0 + t, 0, i, mrope_pos, mrope_hw, mrope_stride);
-        rope_pair_d(a, b, rp, i, n_rot, base);
+        rope_pair_d(a, b, rp, i, n_rot, base, rope);
         __half* dst = (__half*) q_pe16 + ((size_t) h * T + t) * n_rot;
         dst[2 * i] = __float2half_rn(a);
         dst[2 * i + 1] = __float2half_rn(b);
     }
+}
+
+// ---- Elastic YaRN level step: stored k_pe rows [0, n) plain -> YaRN (grid: n, block: n_rot/2) ----
+// A row was written as k' = R(theta_p) k at its own position p; the level-1 keys must read R(scale*theta_p) k.
+// R(a)R(b)^-1 = R(a-b) for 2D rotations, so one rotation by scale*theta - theta (= theta*(scale-1)), times the
+// level's mscale, moves the row over - the same re-rotation yarn_step.hpp runs on QFN's parked keys, per pair.
+__global__ void kv_rerotate_yarn_kernel(uint16_t* __restrict__ k_pe, int n_rot, float base, double scale,
+                                        double mscale) {
+    const int p = blockIdx.x;
+    const int i = threadIdx.x;
+    if (i >= n_rot / 2) return;
+    const double inv = pow((double) base, -2.0 * (double) i / (double) n_rot);
+    const double dth = ((double) p * inv) * (scale - 1.0);
+    double sd, cd;
+    sincos(dth, &sd, &cd);
+    const float c = (float) cd * (float) mscale, s = (float) sd * (float) mscale;
+    uint16_t* row = k_pe + (size_t) p * (size_t) n_rot;
+    const float x0 = __half2float(__ushort_as_half(row[2 * i]));
+    const float x1 = __half2float(__ushort_as_half(row[2 * i + 1]));
+    row[2 * i] = __half_as_ushort(__float2half_rn(x0 * c - x1 * s));
+    row[2 * i + 1] = __half_as_ushort(__float2half_rn(x0 * s + x1 * c));
 }
 
 __global__ void __launch_bounds__(256)
@@ -1954,7 +1986,8 @@ template <int LQ8>
 static int mla_dec_wmma_tile_ok() {
 #if defined(MAYA_USE_HIP)
     // AMD: no nvcuda::wmma (the kernel's body is compiled out, and HIP reports a compute capability such as 11.5 that
-    // would pass the checks below) - the decode attention takes the portable split kernel (glmd::mla_dec)
+    // would pass the checks below) - the decode attention takes the portable split kernel (glmd::mla_dec), or the
+    // matrix-core one inside it where SAGUARO_GLMD_MLA_DEC_RDNA=1 opts in (glmd_dec.cu, docs/SETTINGS.md)
     return 0;
 #endif
     int dev = 0;
@@ -2384,9 +2417,7 @@ __global__ void set_step_win_kernel(int* __restrict__ d_step, int* __restrict__ 
     for (int i = 0; i < W; ++i) {
         d_tok[i] = ts[i];
         d_pos[i] = pos0 + i;
-#if defined(MAYA_USE_HIP)
-        d_step[kStepWinCounts + i] = pos0 + i + 1;   // (AMD: each window row's own cache length - mla_decode_win)
-#endif
+        d_step[kStepWinCounts + i] = pos0 + i + 1;
     }
 }
 
@@ -2429,20 +2460,26 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
-                    const int* rope_delta_dev, const int* mrope_pos, int mrope_hw, int mrope_stride) {
+                    const int* rope_delta_dev, const int* mrope_pos, int mrope_hw, int mrope_stride,
+                    const RopeLevel* rope) {
     if (T <= 0) return;
     kv_store_split_kernel<<<(unsigned) T, 256, 0, s>>>(kv_in, kv_lora, n_rot, kv_a_norm, eps, pos_dev, p0, base, lat,
                                                        lat_q8 ? 1 : 0, k_pe, rope_delta_dev, mrope_pos, mrope_hw,
-                                                       mrope_stride > 0 ? mrope_stride : T);
+                                                       mrope_stride > 0 ? mrope_stride : T, rope);
 }
 
 void mla_q_prep(float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, const int* pos_dev, int p0,
                 float base, int8_t* q8n, float* d8n, uint16_t* qm16, cudaStream_t s, const int* rope_delta_dev,
-                const int* mrope_pos, int mrope_hw, int mrope_stride) {
+                const int* mrope_pos, int mrope_hw, int mrope_stride, const RopeLevel* rope) {
     if (T <= 0) return;
     mla_q_prep_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
         qm, T, n_head, qk_head, qk_nope, n_rot, pos_dev, p0, base, q8n, d8n, qm16, rope_delta_dev, mrope_pos, mrope_hw,
-        mrope_stride > 0 ? mrope_stride : T);
+        mrope_stride > 0 ? mrope_stride : T, rope);
+}
+
+void kv_rerotate_yarn(uint16_t* k_pe, int n, int n_rot, float base, double scale, double mscale, cudaStream_t s) {
+    if (n <= 0) return;
+    kv_rerotate_yarn_kernel<<<(unsigned) n, (unsigned) (n_rot / 2), 0, s>>>(k_pe, n_rot, base, scale, mscale);
 }
 
 void head_gate_out(float* o, const float* gate, int T, int n_head, int head_dim, int8_t* xq_out, float* xd_out,
@@ -2493,11 +2530,11 @@ void fill_iota(int* dst, int n, cudaStream_t s) {
 
 void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, int pos0, float base,
                           uint16_t* q_nope16, uint16_t* q_pe16, cudaStream_t s, const int* mrope_pos, int mrope_hw,
-                          int mrope_stride) {
+                          int mrope_stride, const RopeLevel* rope) {
     if (T <= 0) return;
     mla_q_split_rope_f16_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
         qm, T, n_head, qk_head, qk_nope, n_rot, pos0, base, q_nope16, q_pe16, mrope_pos, mrope_hw,
-        mrope_stride > 0 ? mrope_stride : T);
+        mrope_stride > 0 ? mrope_stride : T, rope);
 }
 
 void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s) {
@@ -2847,6 +2884,84 @@ bool verify_fused_kernels(cudaStream_t s, std::string& err) {
 
     cleanup();
     return cudaGetLastError() == cudaSuccess;
+}
+
+__device__ __forceinline__ void tp_wait_u32(const volatile uint32_t* p, uint32_t target) {
+    while (*p < target) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(MAYA_USE_HIP)
+        __nanosleep(64);
+#endif
+    }
+}
+
+__global__ void tp_bcast_pub_kernel(const float* __restrict__ src, float* __restrict__ mapped_sum, int n,
+                                    uint32_t* __restrict__ mapped_flag0, uint32_t seq) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) mapped_sum[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *const_cast<volatile uint32_t*>(mapped_flag0) = seq;
+    }
+}
+
+__global__ void tp_bcast_wait_kernel(float* __restrict__ dst, const float* __restrict__ mapped_sum, int n,
+                                     const uint32_t* __restrict__ mapped_flag0, uint32_t seq) {
+    if (threadIdx.x == 0) tp_wait_u32(mapped_flag0, seq);
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = mapped_sum[i];
+}
+
+__global__ void tp_slave_allreduce_kernel(float* __restrict__ gp_out, float* __restrict__ mapped_part_gi,
+                                          const float* __restrict__ mapped_sum, int n,
+                                          uint32_t* __restrict__ mapped_flag_gi,
+                                          const uint32_t* __restrict__ mapped_flag0, uint32_t seq) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) mapped_part_gi[i] = gp_out[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *const_cast<volatile uint32_t*>(mapped_flag_gi) = seq;
+        tp_wait_u32(mapped_flag0, seq);
+    }
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) gp_out[i] = mapped_sum[i];
+}
+
+__global__ void tp_master_allreduce_kernel(float* __restrict__ g0_out, const float* __restrict__ mapped_parts,
+                                           int ngpu, int stride, int n, float* __restrict__ mapped_sum,
+                                           uint32_t* __restrict__ mapped_flags, uint32_t seq) {
+    if (threadIdx.x == 0) {
+        for (int g = 1; g < ngpu; ++g) tp_wait_u32(mapped_flags + g, seq);
+    }
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        float v = g0_out[i];
+        for (int g = 1; g < ngpu; ++g) v += mapped_parts[(size_t) g * (size_t) stride + (size_t) i];
+        g0_out[i] = v;
+        mapped_sum[i] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *const_cast<volatile uint32_t*>(mapped_flags) = seq;
+    }
+}
+
+void tp_bcast_pub(const float* src, float* mapped_sum, int n, uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s) {
+    tp_bcast_pub_kernel<<<1, 256, 0, s>>>(src, mapped_sum, n, mapped_flag0, seq);
+}
+
+void tp_bcast_wait(float* dst, const float* mapped_sum, int n, const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s) {
+    tp_bcast_wait_kernel<<<1, 256, 0, s>>>(dst, mapped_sum, n, mapped_flag0, seq);
+}
+
+void tp_slave_allreduce(float* gp_out, float* mapped_part_gi, const float* mapped_sum, int n, uint32_t* mapped_flag_gi,
+                        const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s) {
+    tp_slave_allreduce_kernel<<<1, 256, 0, s>>>(gp_out, mapped_part_gi, mapped_sum, n, mapped_flag_gi, mapped_flag0, seq);
+}
+
+void tp_master_allreduce(float* g0_out, const float* mapped_parts, int ngpu, int stride, int n, float* mapped_sum,
+                         uint32_t* mapped_flags, uint32_t seq, cudaStream_t s) {
+    tp_master_allreduce_kernel<<<1, 256, 0, s>>>(g0_out, mapped_parts, ngpu, stride, n, mapped_sum, mapped_flags, seq);
 }
 
 }  // namespace ling::k

@@ -104,10 +104,76 @@ struct BfJob {
     int k, n, ncol;
     const int8_t* xq;   // (Q8_0: the activations rounded to int8, q8_quant's)
     const float* xd;
+    const float* sc;    // (FP8: the 128 x 128 blocks' scales, sk a row of blocks)
+    int sk;
 };
 struct BfJobs {
     BfJob j[x3::kMaxMvJobs];
 };
+
+// ---------------------------------------------------------------- FP8 (E4M3) matrices with 128 x 128 block scales
+// ERNIE-5.5's dense FP8 as Baidu publishes it: a weight is its E4M3 value (sign, 4 exponent bits of bias 7, 3 mantissa
+// bits; E4M3FN: no infinities, its NaN never in a checkpoint) times its block's F32 scale - exact in F32.
+__device__ __forceinline__ float e4m3_value(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    const float v = e != 0 ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float) m * 0.001953125f;   // 2^-9 m
+    return (b & 0x80u) ? -v : v;
+}
+// grid (max rows / 8, jobs): a warp a row, each of its activations' dot in F32 - a lane 16 weights a step (16 bytes,
+// within one 128-wide block: its scale once for them)
+template <int NC>
+__global__ void __launch_bounds__(kThreads) f8_mv_kernel(const BfJobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const BfJob& b = J.j[blockIdx.y];
+    const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= b.n) return;
+    const uint8_t* w = (const uint8_t*) b.w + (size_t) row * b.ld;
+    const float* srow = b.sc + (size_t) (row >> 7) * b.sk;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int i = lane * 16; i < b.k; i += 512) {
+        const uint4 q = *(const uint4*) (w + i);
+        const uint32_t wq[4] = {q.x, q.y, q.z, q.w};
+        float wf[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) wf[j] = e4m3_value((wq[j >> 2] >> (8 * (j & 3))) & 0xffu);
+        const float sb = __ldg(srow + (i >> 7));
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float4* xp = (const float4*) (b.x + c * b.xcs + i);
+                float a = 0.0f;
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const float4 x4 = __ldg(xp + v);
+                    a = fmaf(wf[4 * v], x4.x, a);
+                    a = fmaf(wf[4 * v + 1], x4.y, a);
+                    a = fmaf(wf[4 * v + 2], x4.z, a);
+                    a = fmaf(wf[4 * v + 3], x4.w, a);
+                }
+                acc[c] = fmaf(a, sb, acc[c]);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < b.ncol) {
+            const float v = warp_sum(acc[c]);
+            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+        }
+}
+__global__ void f8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, const float* __restrict__ sc, int sk, int k,
+                               int n, uint16_t* __restrict__ dst, bool bf16) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t total = (size_t) n * (size_t) k;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const size_t r = i / (size_t) k, c = i - r * (size_t) k;
+        const float v = e4m3_value(w[r * ld + c]) * sc[(r >> 7) * (size_t) sk + (c >> 7)];
+        dst[i] = bf16 ? maya::ds4::bf16_rn(v) : __half_as_ushort(__float2half_rn(v));
+    }
+}
 
 // grid (max rows / 8, jobs): a warp a row, each of its activations' dot in F32 - a lane 8 BF16 weights (16 bytes) and
 // 8 activations a step (VEC), or one of each (rows or activations not 16-byte aligned)
@@ -1161,6 +1227,156 @@ __global__ void __launch_bounds__(kThreads) mx_set_wmma_kernel(const SetK a) {
             else a.y[lr * a.ldo + c0 + cc] = fg[j][i];
         }
 }
+
+template <bool GATE_UP, bool E8M0, bool BF16 = false>
+__global__ void __launch_bounds__(kThreads) mx_set_fp8_wmma_kernel(const SetK a) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    pdl_wait();
+    pdl_trigger();
+    using i2v = int __attribute__((ext_vector_type(2)));
+    struct Tiles {
+        i2v x[BM][4], wg[BN][4], wu[GATE_UP ? BN : 1][4];
+        float xs[BM], gs[BN], us[GATE_UP ? BN : 1];
+    };
+    __shared__ Tiles t;
+    __shared__ int src[BM];
+    // E4M3 bytes for the exact values in lut_init, including signed zero.
+    __shared__ uint8_t codes[16];
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        constexpr uint8_t magnitude[] = {0x00, 0x38, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54};
+        codes[tid] = magnitude[tid & 7] | ((tid & 8) << 4);
+    }
+    const int e = blockIdx.z, lo = a.bounds[e] - a.row0, end = a.bounds[e + 1] - a.row0;
+    const int r0 = lo + blockIdx.x * BM, c0 = blockIdx.y * BN;
+    if (r0 >= end || end - lo <= a.skip_le) return;
+    const int nr = min(BM, end - r0);
+    if (tid < BM) src[tid] = tid < nr ? (GATE_UP ? a.idx[r0 + tid] : r0 + tid) : -1;
+    __syncthreads();
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const int K = GATE_UP ? a.n_embd : a.n_ff;
+    const size_t rb = mx_row_bytes(K);
+    const int lane = tid & 31, l16 = lane & 15, hi = lane >> 4, warp = tid >> 5;
+    const int mr = (warp >> 1) * 16, nc = (warp & 1) * 32;
+    const int tr = tid >> 2, tq = tid & 3;
+    f8v gate[2]{}, up[2]{};
+    for (int kb = 0; kb < K / kMxBlock; ++kb) {
+#pragma unroll
+        for (int m = 0; m < (GATE_UP ? 2 : 1); ++m) {
+            const uint8_t* q = blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb + (size_t) kb * kMxBytes;
+            i2v w{};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t b = q[1 + (tq & 1) * 8 + j];
+                const uint32_t nibble = (tq & 2) ? (b >> 4) : (b & 15u);
+                w[j / 4] |= (uint32_t) codes[nibble] << ((j & 3) * 8);
+            }
+            (m == 0 ? t.wg : t.wu)[tr][tq] = w;
+            if (tq == 0) (m == 0 ? t.gs : t.us)[tr] = e8m0_half(q[0]);
+        }
+        float values[8];
+        float peak = 0.0f;
+        const int sr = src[tr];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const size_t at = (size_t) max(sr, 0) * a.ldx + (size_t) kb * kMxBlock + tq * 8 + j;
+            if (sr < 0) values[j] = 0.0f;
+            else if constexpr (BF16) {
+                const uint16_t bits = GATE_UP ? bf16_rn(a.xf[at]) : reinterpret_cast<const uint16_t*>(a.xh)[at];
+                values[j] = __uint_as_float((uint32_t) bits << 16);
+            } else {
+                values[j] = GATE_UP && !a.xh_vec ? (float) (_Float16) a.xf[at] : __half2float(a.xh[at]);
+            }
+            peak = fmaxf(peak, fabsf(values[j]));
+        }
+        peak = fmaxf(peak, __shfl_xor(peak, 1));
+        peak = fmaxf(peak, __shfl_xor(peak, 2));
+        float scale = peak * (1.0f / 448.0f);
+        float inv = peak > 0.0f ? 448.0f / peak : 0.0f;
+        if constexpr (E8M0) {
+            // DeepSeek's act_quant uses ceil(log2(max(amax, 1e-4) / 448)).
+            const uint32_t bits = __float_as_uint(fmaxf(peak, 1e-4f) * (1.0f / 448.0f));
+            const uint32_t exponent = (bits >> 23) + ((bits & 0x7fffffu) != 0);
+            scale = __uint_as_float(exponent << 23);
+            inv = __uint_as_float((254u - exponent) << 23);
+        }
+        if (tq == 0) t.xs[tr] = scale;
+        i2v x;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = j * 4;
+            const int pair = __builtin_amdgcn_cvt_pk_fp8_f32(values[i] * inv, values[i + 1] * inv, 0, false);
+            x[j] = __builtin_amdgcn_cvt_pk_fp8_f32(values[i + 2] * inv, values[i + 3] * inv, pair, true);
+        }
+        t.x[tr][tq] = x;
+        __syncthreads();
+        const i2v a0 = t.x[mr + l16][hi], a1 = t.x[mr + l16][hi + 2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int c = nc + 16 * j + l16;
+            f8v g = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, t.wg[c][hi], f8v{});
+            g = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, t.wg[c][hi + 2], g);
+            f8v u{};
+            if (GATE_UP) {
+                u = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, t.wu[c][hi], u);
+                u = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, t.wu[c][hi + 2], u);
+            }
+            // Weight and activation scales vary by K block. Restore them before the next block is accumulated.
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float d = t.xs[mr + set_wmma_row(i, hi)];
+                gate[j][i] = fmaf(g[i], d * t.gs[c], gate[j][i]);
+                if (GATE_UP) up[j][i] = fmaf(u[i], d * t.us[c], up[j][i]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = mr + set_wmma_row(i, hi), c = nc + 16 * j + l16;
+            if (r >= nr) continue;
+            const size_t out = (size_t) (r0 + r) * a.ldo + c0 + c;
+            if constexpr (GATE_UP) {
+                const float h = swiglu(gate[j][i], up[j][i], a.limit);
+                if constexpr (BF16) reinterpret_cast<uint16_t*>(a.h)[out] = bf16_rn(h);
+                else a.h[out] = __float2half_rn(h);
+            }
+            else a.y[out] = gate[j][i];
+        }
+#else
+    (void) a;
+    __builtin_trap();
+#endif
+}
+
+// upstream #1243's RDNA4 FP8 matrix prefill for MXFP4 experts, taken OPT-IN (docs/UPSTREAM.md section 6: an upstream
+// change that moves answers is off until a KL run clears it): unset / `0` keeps today's FP16 matrix path byte for byte,
+// `2` takes the BF16-input E8M0 path (the one upstream made the default), `1` the amax/448 FP8 one - both only on
+// gfx1200 / gfx1201, and mode 2 only for a layer whose gate / up AND down are MXFP4 (they share a BF16 SwiGLU buffer)
+int fp8_wmma_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("SAGUARO_DS4_MXFP4_WMMA_FP8");
+        if (v != nullptr && std::strcmp(v, "2") == 0) return 2;
+        return v != nullptr && std::strcmp(v, "1") == 0 ? 1 : 0;
+    }();
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (mode == 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    int k = known[dev].load(std::memory_order_relaxed);
+    if (k == 0) {
+        cudaDeviceProp prop{};
+        const bool supported = cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            (std::strncmp(prop.gcnArchName, "gfx1200", 7) == 0 || std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0);
+        k = supported ? 2 : 1;
+        if (supported)
+            std::fprintf(stderr, "saguaro ds4: GPU%d MXFP4 prefill FP8 WMMA uses %s activation scales\n", dev,
+                         mode == 2 ? "E8M0 power-of-two (paired MXFP4, BF16 inputs)" : "amax/448");
+        known[dev].store(k, std::memory_order_relaxed);
+    }
+    return k == 2 ? mode : 0;
+}
 #endif
 // sm_70 and later (WMMA F16) / AMD gfx11, gfx12 (wave32 WMMA); SAGUARO_DS4_NO_TC=1 keeps the F32 kernel - per device
 // (the GPUs of a run need not be of one generation: a card before sm_70 beside newer ones keeps its F32 kernel)
@@ -1500,8 +1716,17 @@ size_t row_stride(const x3::Mat& m) {   // values (BF16) or bytes (MXFP4, Q8_0, 
 bool mx_role(const x3::ExpertLayout& lay, bool gu) { return expert_type(lay, gu ? 0 : 2) == kTypeMXFP4; }
 // a layer's low-bit gate / up (gu) or down as ds4_iq's arguments - the other role may be MXFP4, which takes these
 // kernels (false: the role's types not covered - printed)
-bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq::Args& ia, const char* who, bool gu) {
+// the routed experts' activation for ds4_iq's kernels (set_expert_act: ERNIE-5.5's SiTU; the default the clamped SwiGLU)
+std::atomic<int> g_act{iq::kActSwiglu};
+float g_act_a = 0.0f, g_act_b = 0.0f;
+bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq::Args& ia, const char* who, bool gu,
+             bool two_pass = false) {
     ia = iq::Args{};
+    if (g_act.load(std::memory_order_relaxed) == iq::kActSitu) {   // (set_expert_act)
+        ia.act = iq::kActSitu;
+        ia.lin = g_act_b;
+        limit = g_act_a;
+    }
     for (int r = 0; r < 3; ++r) ia.tr[r] = lay.trellis[r];
     ia.n_embd = n_embd;
     ia.n_ff = n_ff;
@@ -1509,7 +1734,10 @@ bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq:
     ia.tg = expert_type(lay, 0);
     ia.td = expert_type(lay, 2);
     // (a row of the role's inputs in whole blocks: 256 values, IQ4_NL's 32)
-    if (gu ? ia.tg != expert_type(lay, 1) || !iq::supported(ia.tg) || n_embd % iq::block_values(ia.tg) != 0
+    // (gate and up of different types: the sets' two passes alone, two_pass - ERNIE-5.5's mixed layers)
+    const int tu = expert_type(lay, 1);
+    const bool mixed_ok = two_pass && iq::supported(tu) && n_embd % iq::block_values(tu) == 0;
+    if (gu ? (ia.tg != tu && !mixed_ok) || !iq::supported(ia.tg) || n_embd % iq::block_values(ia.tg) != 0
            : !iq::supported(ia.td) || n_ff % iq::block_values(ia.td) != 0) {
         std::fprintf(stderr, "saguaro ds4 gguf %s: expert types %s / %s / %s (n_embd %d, n_ff %d) not covered\n", who,
                      type_name(expert_type(lay, 0)), type_name(expert_type(lay, 1)), type_name(expert_type(lay, 2)),
@@ -1556,6 +1784,8 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         else if (R == 2) { if (pk) Q8L_(2, true); else Q8L_(2, false); }
         else if constexpr (NC < 16) { if (pk) Q8L_(4, true); else Q8L_(4, false); }
 #undef Q8L_
+    } else if (f == 3) {   // (ERNIE-5.5: FP8 E4M3 with 128 x 128 F32 block scales, kFmtF8)
+        pdl_launch(f8_mv_kernel<NC>, grid, kThreads, 0, s, J);
     } else {
         if (vec) pdl_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
@@ -1577,6 +1807,7 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
     v.ld = (int) ld;
     v.raw = m.fmt != kFmtBF16 ? (const void*) ((const uint8_t*) m.raw + (size_t) c0 * ld)
                               : (const void*) ((const uint16_t*) m.raw + (size_t) c0 * ld);
+    if (m.fmt == kFmtF8) v.sc = m.sc + (size_t) (c0 / 128) * (size_t) ((m.k + 127) / 128);   // (c0 % 128 == 0)
     v.n = nc;
     return v;
 }
@@ -1585,9 +1816,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) { return mv(jobs, n, s, nu
 
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
-    BfJobs J[3] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones: a launch each
-    int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
-    bool vec[3] = {true, true, true};
+    BfJobs J[4] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones, the FP8 ones: a launch each
+    int nj[4] = {0, 0, 0, 0}, max_n[4] = {0, 0, 0, 0}, max_c[4] = {1, 1, 1, 1};
+    bool vec[4] = {true, true, true, true};
     iq::MvJob IJ[x3::kMaxMvJobs];   // the low-bit ones (ds4_iq: a launch a type)
     int nij = 0;
     Q8Round QR;   // (the jobs' int8 inputs: one launch before the GEMVs, an input read by several jobs rounded once)
@@ -1623,10 +1854,12 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
             b.alpha = q.alpha;
             continue;
         }
-        const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : 0;
-        if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0) || m.raw == nullptr || q.xf == nullptr ||
-            q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0 ||
-            (f != 0 && m.k % kMxBlock != 0)) {
+        const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : m.fmt == kFmtF8 ? 3 : 0;
+        if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0 && m.fmt != kFmtF8) || m.raw == nullptr ||
+            q.xf == nullptr || q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0 ||
+            (f != 0 && m.k % kMxBlock != 0) ||
+            (f == 3 && (m.sc == nullptr || m.k % 16 != 0 || row_stride(m) % 16 != 0 || ((uintptr_t) m.raw & 15u) ||
+                        ((uintptr_t) q.xf & 15u) || (q.ncol > 1 && q.xf_cs % 4 != 0)))) {
             std::fprintf(stderr, "saguaro ds4 gguf mv: job %d unsupported (fmt %d k %d n %d, %d activations)\n", i, m.fmt, m.k,
                          m.n, q.ncol);
             g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -1644,6 +1877,8 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         b.k = m.k;
         b.n = m.n;
         b.ncol = q.ncol;
+        b.sc = m.sc;
+        b.sk = (m.k + 127) / 128;
         max_n[f] = std::max(max_n[f], m.n);
         max_c[f] = std::max(max_c[f], q.ncol);
         const bool xa = ((uintptr_t) b.x & 15u) == 0 && (q.ncol == 1 || b.xcs % 4 == 0);
@@ -1667,7 +1902,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         }
     }
     QR.flush(s);
-    for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
+    for (int f = 0; f < 4; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
     if (nij > 0 && !iq::mv(IJ, nij, s)) {
         fail("mv: a low-bit job not covered");
         return false;
@@ -1682,14 +1917,18 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
         check("rows");
         return;
     }
-    if ((m.fmt != kFmtBF16 && m.fmt != kFmtQ8_0) || m.raw == nullptr) {
-        fail("rows: not a BF16 or Q8_0 matrix");
+    if ((m.fmt != kFmtBF16 && m.fmt != kFmtQ8_0 && m.fmt != kFmtF8) || m.raw == nullptr ||
+        (m.fmt == kFmtF8 && m.sc == nullptr)) {
+        fail("rows: not a BF16, Q8_0 or FP8 matrix");
         return;
     }
     const size_t ld = row_stride(m);
     const size_t total = (size_t) m.n * (size_t) m.k;
     const unsigned blocks = (unsigned) std::min<size_t>((total + 255) / 256, 65535);
-    if (m.fmt == kFmtQ8_0) pdl_launch(q8_rows_kernel, blocks, 256, 0, s, (const uint8_t*) m.raw, ld, m.k, m.n, dst, bf16);
+    if (m.fmt == kFmtF8)
+        pdl_launch(f8_rows_kernel, blocks, 256, 0, s, (const uint8_t*) m.raw, ld, m.sc, (m.k + 127) / 128, m.k, m.n, dst,
+                   bf16);
+    else if (m.fmt == kFmtQ8_0) pdl_launch(q8_rows_kernel, blocks, 256, 0, s, (const uint8_t*) m.raw, ld, m.k, m.n, dst, bf16);
     else pdl_launch(bf16_rows_kernel, blocks, 256, 0, s, (const uint16_t*) m.raw, ld, m.k, m.n, dst, bf16);
     check("rows");
 }
@@ -1877,6 +2116,11 @@ iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (th
     q.n_ff = sa.n_ff;
     q.limit = sa.limit;
     q.skip_ge = sa.skip_ge;
+    if (g_act.load(std::memory_order_relaxed) == iq::kActSitu) {
+        q.act = iq::kActSitu;
+        q.limit = g_act_a;
+        q.lin = g_act_b;
+    }
     return q;
 }
 }  // namespace
@@ -1887,7 +2131,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     if (!mx_geometry("set_gate_up", 1, sa.n_embd, sa.n_ff)) return;
     if (!mx_role(sa.lay, true)) {   // a low-bit gate / up: ds4_iq's sets
         iq::Args ia;
-        if (!iq_args(sa.lay, sa.n_embd, sa.n_ff, sa.limit, ia, "set_gate_up", true)) return;
+        if (!iq_args(sa.lay, sa.n_embd, sa.n_ff, sa.limit, ia, "set_gate_up", true, true)) return;
         iq::SetArgs q = iq_set(sa);
         q.xf = x;
         q.xh = x16;   // (the tensor-core tiles' FP16 rows; the light kernels keep xf)
@@ -1897,6 +2141,10 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         q.ldo = ldh;
         q.tg = ia.tg;
         q.td = ia.td;
+        if (expert_type(sa.lay, 1) != expert_type(sa.lay, 0)) {   // (ERNIE-5.5's mixed gate / up: two passes)
+            q.tu = expert_type(sa.lay, 1);
+            q.graw = sa.graw;
+        }
         if (!iq::set_gate_up(q, s)) fail("set_gate_up: not covered");
         check("set_gate_up");
         return;
@@ -1936,13 +2184,20 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     k.ldo = ldh;
     k.xh_vec = x16 != nullptr && ((uintptr_t) x16 & 15) == 0 && (ldx & 7) == 0;
     const dim3 grid((unsigned) ((sa.max_rows + BM - 1) / BM), (unsigned) (sa.n_ff / BN), (unsigned) sa.n_exp);
+    if (tc_ok()) {
 #if !defined(MAYA_USE_HIP)
-    if (tc_ok()) pdl_launch(mx_set_tc_kernel<true>, grid, kThreads, 0, s, k);
+        pdl_launch(mx_set_tc_kernel<true>, grid, kThreads, 0, s, k);
 #else
-    if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);
+        const int fp8 = fp8_wmma_mode();
+        // Only the paired MXFP4 kernels share a BF16 SwiGLU buffer.
+        if (fp8 == 2 && mx_role(sa.lay, false))
+            pdl_launch((mx_set_fp8_wmma_kernel<true, true, true>), grid, kThreads, 0, s, k);
+        else if (fp8 == 1) pdl_launch((mx_set_fp8_wmma_kernel<true, false>), grid, kThreads, 0, s, k);
+        else pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);
 #endif
-    else
+    } else {
         pdl_launch(mx_set_kernel<true>, grid, kThreads, 0, s, k);
+    }
     check("set_gate_up");
 }
 
@@ -1994,14 +2249,27 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     k.ldo = ldy;
     k.xh_vec = ((uintptr_t) h16 & 15) == 0 && (ldh & 7) == 0;
     const dim3 grid((unsigned) ((sa.max_rows + BM - 1) / BM), (unsigned) (sa.n_embd / BN), (unsigned) sa.n_exp);
+    if (tc_ok()) {
 #if !defined(MAYA_USE_HIP)
-    if (tc_ok()) pdl_launch(mx_set_tc_kernel<false>, grid, kThreads, 0, s, k);
+        pdl_launch(mx_set_tc_kernel<false>, grid, kThreads, 0, s, k);
 #else
-    if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);
+        const int fp8 = fp8_wmma_mode();
+        // Only the paired MXFP4 kernels share a BF16 SwiGLU buffer.
+        if (fp8 == 2 && mx_role(sa.lay, true))
+            pdl_launch((mx_set_fp8_wmma_kernel<false, true, true>), grid, kThreads, 0, s, k);
+        else if (fp8 == 1) pdl_launch((mx_set_fp8_wmma_kernel<false, false>), grid, kThreads, 0, s, k);
+        else pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);
 #endif
-    else
+    } else {
         pdl_launch(mx_set_kernel<false>, grid, kThreads, 0, s, k);
+    }
     check("set_down");
+}
+
+void set_expert_act(int act, float a, float b) {
+    g_act_a = a;
+    g_act_b = b;
+    g_act.store(act, std::memory_order_relaxed);
 }
 
 }  // namespace maya::ds4::gguf

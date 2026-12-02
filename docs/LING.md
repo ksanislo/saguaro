@@ -19,10 +19,10 @@ alesha-pro contributed (PR #1224).
 
 | | |
 | --- | --- |
-| NVIDIA, Linux | V100 / RTX 20 and newer (compute capability 7.0 on), one GPU or several |
+| NVIDIA, Linux | Tesla P40 / GTX 10 (Pascal, compute capability 6.1) and newer, one GPU or several. Pascal is second class: its kernels are the engine's FP32 / DP4A ones and the portable decode attention (no tensor cores there); V100 / RTX 20 and newer take the WMMA tensor-core decode |
 | NVIDIA, Windows | the same cards (`START-SAGUARO.bat --setup --model ling-3.2-air-maya-s`); the experts read from the SSD go through Windows' file cache (no unbuffered reads there) |
 | AMD, Linux | one RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12): a Radeon RX 7000 / 9000 or PRO card of 8 GB or more, or a Ryzen AI Max APU (Strix / Gorgon Halo), whose memory is the RAM |
-| CPU | AVX2 (the experts that are not in VRAM are computed on the CPU) |
+| CPU | AVX2; an AVX1-only CPU (a Xeon E5 v2) runs the lane's AVX1 rows, the same bits |
 | AMD on Windows, Mac; several AMD GPUs; older AMD GPUs | not yet: the setup says so in one line and stops |
 
 On AMD the engine is the same program built with ROCm (HIP), as the other models' AMD engines are. Run by Maya's
@@ -101,8 +101,10 @@ beside the model is used as it is. No VRAM is kept for it: the engine borrows ro
 
 ## 7. Restore points on disk
 
-Off by default. `--restore-dir <folder>` in the config's arguments turns them on (`--restore-dir-max-mb`, default
-2048, caps the folder; the oldest files go first). The files hold the conversation's tokens in plain form.
+On by default: the setup writes `--restore-dir <model folder>/saguaro-ling/restore-points` into the config's
+arguments, and a serve run with no `--restore-dir` keeps its points in that same folder beside the model file
+(`--restore-dir ""` puts them back in memory only, `--restore-dir-max-mb`, default 2048, caps the folder; the
+oldest files go first). The files hold the conversation's tokens in plain form.
 
 ## 8. Not there yet
 

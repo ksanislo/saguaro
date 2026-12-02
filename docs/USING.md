@@ -24,7 +24,11 @@ Back to the [README](../README.md).
   token and continues from exactly where it stopped. An `api_key` entry can also be an object that gives a key its
   own default level and a ceiling it cannot pass - `{"key": "...", "priority": "low", "max_priority": "low", "name":
   "agents"}` - so you hand an agent a low, capped key while your own key stays normal. The Monitor shows each
-  request's level and, where its key has one, the key's name (never the key itself). Details:
+  request's level and, where its key has one, the key's name (never the key itself). And a conversation you are
+  watching gets its own level from the page: the `H` / `N` / `L` control on the Monitor's Conversations row or in
+  the chat's header beats what its requests ask, for its next turns - a request still waiting moves in the queue
+  at once, an answer being written takes it at its next pause point or from its next turn where the engine cannot
+  pause - and a key may not raise a conversation above its own ceiling. Details:
   [SETTINGS.md](SETTINGS.md).
 - **Responses API:** `/v1/responses` supports text/image conversations, streaming, function tool calls,
   schema-validated output, background tasks with cancellation/replay, and optional shared in-memory history

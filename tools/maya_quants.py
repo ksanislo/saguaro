@@ -16,16 +16,18 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ik2")
+FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ik2", "ling")
 # ("qfn": Qwen3.8-Flash-Next on its own engine, saguaro-qfn - its own family since the identity split; CYBER-FROST
 #  -3.8-PS, the fine-tune, is a quant of it since the Qwen path went - its old ids are aliases, QWEN_IDS)
 # ("ik2": thinkingmachines' Inkling 2 on saguaro-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on
 #  the same engine: its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
+# ("ling": inclusionAI's Ling-3.2-air on saguaro-ling - the sizes are offered once tools/ling/download.json
+#  lists their files, maya.named_quants)
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
-         "qfn": "Qwen3.8-Flash-Next", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini"}
+         "qfn": "Qwen3.8-Flash-Next", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air"}
 SHOWN = {"glm": "GLM-5.3", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1", "hy4": "Hy4-Flash",
-         "ik2": "Inkling 2 Mini"}                   # the model's name on screen (the chat header: serve/web/lib.js's
-                                                    #  modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
+         "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air"}   # the model's name on screen (the chat header:
+                                                     #  serve/web/lib.js's modelName(id, true), "Qwen-3.8-Flash-Next")
 SEP = " · "
 
 # Each model's own defaults - what its config gets (the setup, the dashboard's switch to it) and what a config without
@@ -58,6 +60,10 @@ MODEL_DEFAULTS = {
     # high / max: its xhigh is max's 0.99; a client's "minimal" reaches its template as its own 0.1, where the server
     # reads it as off for the other models)
     "ik2-mini": ({"temperature": 1.0, "top_p": 1.0}, "high"),
+    # Ling-3.2-air (saguaro-ling): inclusionAI/Ling-3.2-air's generation_config.json - do_sample, temperature 1.0,
+    # top_p 0.95, top_k 20 (no min-p, no penalties); its chat template has one switch, enable_thinking, on unless a
+    # request turns it off ("detailed thinking on" / "off" in the system turn) - "high" by name
+    "ling": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
 }
 IK2_MINI = "ik2-mini"
 
@@ -154,6 +160,11 @@ QUANTS = (
     ("hy4", "maya-s", "Maya-S", "hy4-flash-maya-s"),
     ("hy4", "maya-m", "Maya-M", "hy4-flash-maya-m"),
     ("hy4", "maya-l", "Maya-L", "hy4-flash-maya-l"),
+    # Ling-3.2-air (saguaro-ling): a size is offered once tools/ling/download.json lists its files (tools/ling_fit.py's
+    # listed / published) - until then its row is here and nowhere on screen
+    ("ling", "maya-s", "Maya-S", "ling-3.2-air-maya-s"),
+    ("ling", "maya-m", "Maya-M", "ling-3.2-air-maya-m"),
+    ("ling", "maya-l", "Maya-L", "ling-3.2-air-maya-l"),
 )
 # the other files the setup offers, as shown after the model's name (a GLM download not listed: its own name); also
 # the ones an install can still have though the list no longer offers them (DeepSeek's UD-Q4_K_XL: maya.DS4_BY_HAND)
@@ -177,6 +188,21 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
 # quant_name and serve/models.py's quant_label read this one map (the model-names review's nit 3: the page's
 # model_quant showed the bare key where the row's quant said "Mix-256G")
 OTHER_QUANTS = {("deepseek", "abliterated"): "Mix-256G"}
+# ERNIE-5.5-Flash-Preview on saguaro-ds4 (upstream PR #1360, docs/ERNIE55.md): baidu's model in peasantsmith's Maya
+# GGUF quants.  A deepseek-family config of a model of its own - the engine and its K/V machinery are DeepSeek's, the
+# files and the card are not: the config records installer "model": ERNIE, and its ds4_quant names the files.
+ERNIE = "ERNIE-5.5-Flash"
+ERNIE_QUANTS = {"ernie-xs": "Maya-XS", "ernie-s": "Maya-S", "ernie-m": "Maya-M"}
+OTHERS.update({("deepseek", k): f"{ERNIE} {v}" for k, v in ERNIE_QUANTS.items()})
+OTHER_QUANTS.update({("deepseek", k): v for k, v in ERNIE_QUANTS.items()})
+
+
+def ernie_key(cfg_or_inst: dict) -> str | None:
+    """The quant key of an ERNIE config (a deepseek-family config whose installer record says its model is
+    ERNIE-5.5-Flash), else None; a bare installer record works too.  What makes saguaro.py and the pages treat the
+    config as ERNIE's: its own card, name and files, on saguaro-ds4's pack like DeepSeek's."""
+    inst = cfg_or_inst.get("installer") if "installer" in cfg_or_inst else cfg_or_inst
+    return str(inst.get("ds4_quant") or "") if isinstance(inst, dict) and inst.get("model") == ERNIE else None
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by.  Since
 # the move onto saguaro-qfn (QFN-first T7) they resolve to its quant there; every id still works
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
@@ -254,6 +280,11 @@ def ik2_setup_id(key: str | None) -> str:
     return IK2_STRATA.get(key or "", IK2_IDS[0])
 
 
+# Ling-3.2-air: the names it is asked for by beyond its setup ids (QUANTS) and its model name (MODEL); the sizes'
+# files arrive with tools/ling/download.json (ling_fit.published), the ids resolve either way
+LING_IDS = ("ling", "ling-3.2-air", "ling32", "ling32-air")
+
+
 def tier(family: str, key: str | None) -> str | None:
     """A Maya quant's tier ("Maya-XS"), or None for any other files."""
     return next((t for f, k, t, _ in QUANTS if f == family and k == key), None)
@@ -292,6 +323,8 @@ def config_stem(family: str, key: str | None) -> str | None:
         return "maya-" + qfn_setup_id(key)
     if family == "ik2":                                # (Inkling 2: Mini keeps UD-Q4_K_XL's name, a Strata pack its
         return "maya-inkling-2-small" if ik2_small_key(key) else "maya-" + ik2_setup_id(key)   #  own; Small its own)
+    if family == "ling":                               # (a Maya size: its own config; any other GGUF of the model: one)
+        return f"maya-{setup_id(family, key)}" if setup_id(family, key) else "maya-ling-3.2-air"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
 
 
@@ -320,6 +353,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     for k, i in IK2_STRATA.items():                    # (inkling-2-mini-sq-15, Inkling-2-Mini-SQ-15, strata-sq-15)
         if low in (i, k, i.replace("inkling-2-mini-", "inkling-2-mini-strata-")):
             return "ik2", k
+    if low in LING_IDS:                                # (the model by its name or short id: its size then asked,
+        return "ling", None                            #  or a GGUF of the user's own with --model-dir)
     if low == "hy4":                                   # (the model by its short name: its size then asked)
         return "hy4", None
     # Inkling-2-Small's ids (IK2_SMALL_IDS, IK2_SMALL_FILE_IDS) resolve with its setup entry - 1.2.6,
@@ -328,6 +363,11 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     # lands --model inkling-2-small is a name Saguaro does not know (as the Ling wiring stayed before its
     # entry); the data layer stays in and inert: the file sets above (read by is_ik2_mini and serve's
     # naming), download.json's "small", the profile, the kernels.
+    if low in ("ernie", ERNIE.lower(), "ernie-5.5-flash-preview"):
+        return "deepseek", None                        # (ERNIE on saguaro-ds4: its files then asked, or --ds4-quant)
+    for k, v in ERNIE_QUANTS.items():                  # (ernie-xs, ernie-maya-xs, ERNIE-5.5-Flash-Maya-XS ...)
+        if low in (k, f"ernie-{v.lower()}", f"ernie-5.5-flash-{v.lower()}"):
+            return "deepseek", k
     for f in ("deepseek", "minimax", "hy4"):
         if low == MODEL[f].lower():
             return f, None
@@ -350,6 +390,8 @@ def family_of(cfg: dict) -> str:
         return "hy4"
     if inst.get("family") == "ik2" or exe.startswith(("maya-ik2", "saguaro-ik2")):   # (Inkling 2)
         return "ik2"
+    if inst.get("family") == "ling" or exe.startswith(("maya-ling", "saguaro-ling")):   # (Ling-3.2-air)
+        return "ling"
     if inst.get("family") == "minimax" or exe.startswith(("maya-mm3", "saguaro-mm3")):
         return "minimax"
     if inst.get("family") in ("qfn", "qwen"):          # ("qwen": every config of the old path reads as QFN)
@@ -381,6 +423,8 @@ def config_key(cfg: dict) -> str | None:
         return str(inst.get("hy4_quant") or "maya-s").lower()
     if fam == "ik2":
         return str(inst.get("ik2_quant") or IK2_QUANT).lower()
+    if fam == "ling":                                  # (a Maya size's key, "maya-s"; a GGUF of the user's own: none)
+        return str(inst["ling_quant"]).lower() if inst.get("ling_quant") else None
     return inst.get("quant")
 
 
@@ -392,6 +436,9 @@ def config_label(cfg: dict) -> str | None:
     if own:                                            # (an Inkling GGUF of the user's own: its name, each its config)
         rest = re.sub(r"(?i)^inkling-2-mini-?", "", re.sub(r"(?i)\.gguf$", "", str(own))) or str(own)
         return f"{SHOWN['ik2']} · {rest}"
+    ek = ernie_key(cfg)                                # (ERNIE on saguaro-ds4: its own line, not DeepSeek's)
+    if ek:
+        return f"{ERNIE} · {ERNIE_QUANTS.get(ek, ek)}"
     return shown(family_of(cfg), config_key(cfg))
 
 
@@ -430,6 +477,9 @@ def display_names(cfg: dict) -> tuple:
         if own:                                        # (an Inkling GGUF of the user's own: its name as the quant)
             rest = re.sub(r"(?i)^inkling-2-mini-?", "", re.sub(r"(?i)\.gguf$", "", str(own))) or str(own)
             return pretty_name(fam), rest
+        ek = ernie_key(cfg)                            # (ERNIE-5.5-Flash on saguaro-ds4: its own card, not DeepSeek's)
+        if ek:
+            return ERNIE.replace("-", " "), ERNIE_QUANTS.get(ek, ek)
         key = config_key(cfg)
         if key is not None:
             return pretty_name(fam), quant_name(fam, key)

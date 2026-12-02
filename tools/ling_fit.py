@@ -58,7 +58,9 @@ CUDA_CTX_GIB = 0.40
 HEADROOM_GIB = 1.25  # matches Model::Model headroom (absorbs optional MTP dense+KV so trunk plan is MTP-invariant)
 RAM_SPARE_GIB = 8.0
 MIN_VRAM_GIB = 7.5   # 8 GB class card minimum (zero-expert VRAM pool works)
-MIN_CC = 70          # Volta / Turing+ (sm_70+)
+MIN_CC = 61          # Pascal on, second class (L3, the P40 target): sm_61 takes the FP32 / DP4A kernels and the
+                     # portable decode attention - the wmma / mma tensor-core kernels are gated per device at sm_70+
+                     # (ds4_iq.cu tc_ok, ling_kernels.cu mla_dec_wmma_tile_ok, glmd_batch mla_prompt_wmma_ok)
 # AMD (HIP, Linux): wave32 RDNA 3 / 3.5 / 4 (gfx11 / gfx12), the HIP build's own family - run on a Gorgon Halo's
 # Radeon 8065S (gfx1151); one GPU for now (the layer split across AMD cards is not run yet)
 AMD_ARCHS = ("gfx11", "gfx12")
@@ -289,13 +291,15 @@ def recommended_context(vram_gbs: list[float] | float, kv: str = DEFAULT_KV, qua
     return 32768  # 1x 24 GB card: 32K FP16 KV = 0.25 GiB, leaving ~17+ GiB for experts
 
 
-def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, avx2: bool = True) -> str | None:
+def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) -> str | None:
     """Clear refusal message for unsupported machines (None = supported).  AMD (backend "hip"): the setup's amd_gpus
     entries ({"arch": "gfx1151", "vram_gb", "unified_memory": an APU whose memory is the RAM - no VRAM minimum}).
-    Windows: NVIDIA only (maya-ling is not built for AMD there)."""
+    Windows: NVIDIA only (saguaro-ling is not built for AMD there).  The CPU is never a refusal: without AVX2 the
+    CPU lane runs its AVX1 rows (iq_avx1_kern.inc, bit-identical to ggml-cpu's dot) for the Maya quants' types
+    (IQ2_XXS / IQ2_S / IQ3_S among them), exactly as saguaro-hy4's lane does - check_pc says which lane a CPU gets."""
     if backend == "hip":
         if win:
-            return ("Ling-3.2-air on AMD runs on Linux only for now; on Windows maya-ling runs on NVIDIA GPUs only")
+            return ("Ling-3.2-air on AMD runs on Linux only for now; on Windows saguaro-ling runs on NVIDIA GPUs only")
         if len(gpus) > 1:
             return "Ling-3.2-air on AMD runs on one GPU for now: pick one (--gpu N)"
         if gpus and not str(gpus[0].get("arch") or "").startswith(AMD_ARCHS):
@@ -306,13 +310,11 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
         if gpus and not gpus[0].get("unified_memory") and 0 < v < MIN_VRAM_GIB:
             return (f"GPU {gpus[0].get('name', '?')} has {v:.1f} GB VRAM (minimum {MIN_VRAM_GIB:.1f} GB for "
                     "Ling-3.2-air trunk + KV)")
-        if not avx2:
-            return "This CPU lacks AVX2; maya-ling's CPU expert lane requires AVX2"
         return None
     if win and backend != "cuda":
-        return "Ling-3.2-air (maya-ling) on Windows runs on NVIDIA GPUs only; on an AMD GPU it needs Linux for now"
+        return "Ling-3.2-air (saguaro-ling) on Windows runs on NVIDIA GPUs only; on an AMD GPU it needs Linux for now"
     if backend == "metal":
-        return "Ling-3.2-air (maya-ling) requires an NVIDIA CUDA GPU (compute capability >= 7.0); Metal is not supported yet"
+        return "Ling-3.2-air (saguaro-ling) requires an NVIDIA CUDA GPU (compute capability >= 6.1); Metal is not supported yet"
     if not gpus:
         return "Ling-3.2-air requires at least one NVIDIA CUDA GPU with >= 8 GB VRAM"
     for g in gpus:
@@ -323,14 +325,14 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
                 if cc_num < 10:
                     cc_num *= 10
                 if cc_num < MIN_CC:
-                    return f"GPU {g.get('name', '?')} has compute capability {cc} (< 7.0); maya-ling requires Volta/Turing (sm_70) or newer"
+                    return (f"GPU {g.get('name', '?')} has compute capability {cc} (< {MIN_CC / 10:.1f}); Ling-3.2-air runs "
+                            "on a Tesla P40 / GTX 10 (Pascal 6.1, second class: no tensor cores - its FP32 / DP4A "
+                            "kernels) or newer, older cards are not supported by its engine")
             except ValueError:
                 pass
         v = float(g.get("vram_gb") or 0)
         if v > 0 and v < MIN_VRAM_GIB:
             return f"GPU {g.get('name', '?')} has {v:.1f} GB VRAM (minimum {MIN_VRAM_GIB:.1f} GB for Ling-3.2-air trunk + KV)"
-    if not avx2:
-        return "This CPU lacks AVX2; maya-ling's CPU expert lane requires AVX2"
     return None
 
 

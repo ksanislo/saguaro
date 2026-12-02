@@ -36,14 +36,24 @@ const PRIO = {high: ["high", "H", "high priority: it steps longer answers aside 
               normal: ["normal", "N", "normal priority"],
               low: ["low", "L", "low priority: it waits its turn behind the others"]};
 export const priorityTag = (p) => PRIO[p] || null;
+// W3, g9's rule said out loud: the caller's key has a ceiling under the level that was clicked, so the server set
+// the level it was allowed and the answer says `capped`. One wording for both controls (the Monitor's row and the
+// chat header's), because both would otherwise let the badge quietly disagree with the click.
+export function prioCapped(j, who) {
+  toast("warn", "The key's ceiling",
+        `This API key may not raise a conversation above ${j.priority}, so ${who} is ${j.priority}.`, 6000);
+}
 const PrioBadge = ({p, via}) => { const x = priorityTag(p);   // (via: the request's key, by its NAME - never the key)
   const tip = x ? (via ? `${x[2]} · via key "${via}"` : x[2]) : null;
   return x ? html`<span class=${`prio prio--${x[0]}`} title=${tip}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
 // the Conversations row's control (task f1, ADDENDUM 4): the badge, and on hover/focus/tap the H / N / L
 // choices beside it - setting one POSTs the conversation's own priority, which beats what the conversation's
-// requests ask for, sticks while it is in a slot or parked (the dot says "set here"), and an answer running
-// now takes it at its next pause point. The server's answer is the truth: the row shows it at once and the
-// next /metrics tick confirms it; a failed set says so in a toast and the row keeps what the server says.
+// requests ask for, sticks while it is in a slot or parked (the dot says "set here"), moves a request that is
+// still waiting in the queue at once, and an answer running now takes it at its next pause point (from its next
+// turn where the engine cannot pause).  W3: the answer may come back `capped` - the key's ceiling is lower than
+// what was clicked - and the row then shows the level it was allowed, with a toast that says why.  The server's
+// answer is the truth: the row shows it at once and the next /metrics tick confirms it; a failed set says so in a
+// toast and the row keeps what the server says.
 // Pure model of a row's cell, for the page-logic test.
 export function convPrio(c) {
   return {p: c && c.priority != null ? c.priority : null, set: !!(c && c.priority_set)};
@@ -64,6 +74,7 @@ export function PrioCell({c}) {       // (exported: a page-logic test can render
         const rows = ((S.metrics || {}).live || {}).conversations || [];   //  it: the same level, and the dot)
         const me = rows.find((y) => y.id === c.id);
         if (me) { me.priority = j.priority; me.priority_set = j.priority_set; }
+        if (j.capped) prioCapped(j, `#${c.id}`);      // (W3) the key's ceiling held it to j.priority
         emit();
       })
       .catch((e) => toast("error", "The priority did not change", e.message, 4000));
@@ -1081,7 +1092,7 @@ function Conversations({m}) {
     <div class="twrap"><table class="t t-conv num">
       <colgroup><col style="width:28px"/><col style="width:100px"/><col/><col style="width:64px"/><col style="width:84px"/>
         <col style="width:76px"/><col style="width:120px"/><col style="width:76px"/><col style="width:76px"/><col style="width:56px"/></colgroup>
-      <thead><tr><th title="The conversation's queue level: H high, N normal, L low; the dot means it was set here. Hover or tap the badge for the control: the conversation's own level beats what its requests ask, sticks while it is in a slot or parked, and an answer running now takes it at its next pause point">P</th>
+      <thead><tr><th title="The conversation's queue level: H high, N normal, L low; the dot means it was set here. Hover or tap the badge for the control: the conversation's own level beats what its requests ask, sticks while it is in a slot or parked, moves a request that is still waiting in the queue at once, and an answer running now takes it at its next pause point - or from its next turn where the engine cannot pause. A key may not raise a conversation above its own ceiling">P</th>
         <th class="l">State</th><th class="l">Conversation</th><th title="Turns this conversation has had">Turns</th>
         <th title="Positions its context holds now">Context</th>
         <th title="What its K/V cache costs: in VRAM and streamed in RAM">Cache</th><th>Output</th>

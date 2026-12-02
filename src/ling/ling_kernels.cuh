@@ -10,6 +10,18 @@
 
 namespace ling::k {
 
+/// Elastic YaRN level (SAGUARO_LING_YARN_ELASTIC, ling_model.cu): positions below the trained context rotate
+/// plain (yarn = 0, bit-identical to the engine before scaling existed: theta is multiplied by 1.0 in double and
+/// cos/sin by 1.0f in float - exact identities); a conversation that crosses it re-rotates its stored keys once
+/// and continues with every angle shrunk by 1/factor, the way SAGUARO_YARN_ELASTIC gives QFN's conversations a
+/// YaRN level (strata's rope_scaling.hpp defaults: freq_scale = 1/factor, ext_factor 0, attn_factor 1 -> mscale 1).
+/// Lives in device memory so CUDA graphs replay the level a conversation is on.  null: always plain.
+struct RopeLevel {
+    int yarn = 0;        // 0: plain trained rotation, 1: YaRN level
+    double scale = 1.0;  // freq_scale: the factor every angle is multiplied by
+    double mscale = 1.0; // ggml's rope_yarn magnitude correction (1 with the default knobs)
+};
+
 /// Fused KDA decode prep (1 token): causal conv1d + SiLU + history slide on q/k/v (conv_state [3][d_inner][d_conv-1],
 /// matching glmb::kda_conv), ggml L2 norm on q/k per head, and full-width decay gate
 /// g1 = lb * sigmoid(f * ssm_a[h]) where ssm_a holds positive exp(A_log) and f already includes dt_bias.
@@ -37,7 +49,7 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
                     const int* rope_delta_dev = nullptr, const int* mrope_pos = nullptr, int mrope_hw = 24,
-                    int mrope_stride = 0);
+                    int mrope_stride = 0, const RopeLevel* rope = nullptr);
 
 /// MLA query prep on qm [T][n_head][qk_head]:
 ///   - Applies double-precision NORM RoPE in place to qm[t][h][qk_nope .. qk_head).
@@ -46,7 +58,7 @@ void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const flo
 void mla_q_prep(float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, const int* pos_dev, int p0,
                 float base, int8_t* q8n, float* d8n, uint16_t* qm16, cudaStream_t s,
                 const int* rope_delta_dev = nullptr, const int* mrope_pos = nullptr, int mrope_hw = 24,
-                int mrope_stride = 0);
+                int mrope_stride = 0, const RopeLevel* rope = nullptr);
 
 /// MLA per-head output gate: o[t][h][e] *= sigmoid(gate[t][h]), with optional fused Q8 or FP16 output.
 void head_gate_out(float* o, const float* gate, int T, int n_head, int head_dim, int8_t* xq_out, float* xd_out,
@@ -74,7 +86,12 @@ void fill_iota(int* dst, int n, cudaStream_t s);
 /// Apply double-precision NORM RoPE on q_pe and write head-major FP16 q_nope16 [H][T][qk_nope], q_pe16 [H][T][n_rot].
 void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, int pos0, float base,
                           uint16_t* q_nope16, uint16_t* q_pe16, cudaStream_t s, const int* mrope_pos = nullptr,
-                          int mrope_hw = 24, int mrope_stride = 0);
+                          int mrope_hw = 24, int mrope_stride = 0, const RopeLevel* rope = nullptr);
+
+/// Elastic YaRN level step (SAGUARO_LING_ELASTIC): stored k_pe rows [0, n) were rotated plain at their own position;
+/// rotate them to the YaRN level in place: k'' = mscale * R(theta*(scale-1)) k' (R(new)*R(old)^-1 = R(new-old), the
+/// re-rotation yarn_step.hpp does for QFN's parked keys - no recompute of the latent, the lat rows are not rotated).
+void kv_rerotate_yarn(uint16_t* k_pe, int n, int n_rot, float base, double scale, double mscale, cudaStream_t s);
 
 /// Dequantize BK rows of INT8 MLA latent cache starting at k0 -> FP16 [BK][kv_lora].
 void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s);
@@ -172,16 +189,20 @@ void set_step(int* d_step, int tok, int pos, int n_kv, int rope_delta, cudaStrea
 /// d_step: [tok, pos, n_kv, rope_delta]; on AMD (no tensor-core window kernel) set_step_win also writes each window
 /// row's own cache length at d_step[kStepWinCounts + i] (kStepInts in all), for the row-by-row MLA decode
 constexpr int kStepWinCounts = 4;
-#if defined(MAYA_USE_HIP)
 constexpr int kStepInts = 8;
-#else
-constexpr int kStepInts = 4;
-#endif
 void set_step_win(int* d_step, int* d_tok, int* d_pos, int t0, int t1, int t2, int t3, int W, int pos0, int rope_delta,
                   cudaStream_t s);
 
 /// Per-256 Q8_K activation quantization matching maya::ds4::par::quant bit-for-bit (for --lane-parity / --repeatable).
 void q8k_rows(const float* x, int rows, int k, int8_t* xq, float* xd, cudaStream_t s);
+
+/// Zero-CPU-sync mapped-PCIe direct signaling & AllReduce for --tp.
+void tp_bcast_pub(const float* src, float* mapped_sum, int n, uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s);
+void tp_bcast_wait(float* dst, const float* mapped_sum, int n, const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s);
+void tp_slave_allreduce(float* gp_out, float* mapped_part_gi, const float* mapped_sum, int n, uint32_t* mapped_flag_gi,
+                        const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s);
+void tp_master_allreduce(float* g0_out, const float* mapped_parts, int ngpu, int stride, int n, float* mapped_sum,
+                         uint32_t* mapped_flags, uint32_t seq, cudaStream_t s);
 
 /// Startup bit-for-bit self-check of fused kernels (add_rmsnorm_q8, add2_rmsnorm_q8, swiglu_clamp_out, kda_prep_full).
 /// Returns true on exact match; writes mismatch detail into `err` and returns false otherwise.

@@ -43,6 +43,21 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   while `pause` still cuts answers, which the engine keeps at the token it wrote; a binary predating both words
   keeps P125l's old name rule. Engine behaviour unchanged; serve/test_priority's word matrix and a never-cut
   keep-off read test pin it.
+- **ERNIE-5.5-Flash (new model): Baidu's ERNIE-5.5-Flash-Preview runs on the DeepSeek engine** (`saguaro-ds4`,
+  upstream PR #1360): peasantsmith's Maya GGUF quants - Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB), Maya-M IQ3_S
+  (127 GB of VRAM + RAM) - set up with `--model ERNIE-5.5-Flash` (the quant asked by this PC's memory), indexed in
+  place by `tools/ds4/pack_ernie55.py`, rendered by Baidu's own chat renderer (`serve/ernie55_encoding.py`) with the
+  ernie5 pre-tokenizer; its own think blocks, tool calls, kept conversations.  Text only, one request at a time.
+  **Contexts to 1M on elastic caches, the house rule like every engine:** the six MLA layers' latent rows and the
+  indexer's keys (1408 B a layer a position) and the compressed layers' rows are conversation 0's reservations of the
+  `DS4_ELASTIC_CONV` pool now - a `--max-context 1048576` costs a short chat nothing at the load, and a conversation
+  takes expert slots as it outgrows the pool (`DS4_ELASTIC_TAKE`) and gives them back when it ends; the setup offers
+  256K/512K/1M beside the measured 128K, and says plainly that past the model's trained reach the answer is
+  extrapolation (the compressed layers run the pack's YaRN, the MLA layers plain RoPE - [ERNIE55.md §4](docs/ERNIE55.md)).
+  Measured on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode 17.3-20.4 tokens/s,
+  prompts ~280-350; with an AMD card beside the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`:
+  an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
+  ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
 
 ### Saguaro 1.2.5 (2026-12-01)
 
@@ -301,6 +316,13 @@ the items marked as such.
   whether one or many chats run, the Conversations and Requests tables fixed with priority and flags columns, the
   GPUs as one table over a six-tile System strip, Context and Experts cards with legends and the explanations folded
   away, and a per-conversation priority you set from the page (the H/N/L badge is now a three-way control).
+- **A conversation's priority takes effect where it stands, and the chat has the control too:** the same H/N/L
+  control sits in the chat's header (keyed by the conversation the server names in its own answer stream, so the
+  chat shows what the server says), a turn that is still WAITING moves in the queue the moment its row is set - a
+  queued turn raised to `high` goes in front of the normals that arrived before it, and pushed to `low` falls back
+  behind them - an answer being written keeps its place and takes the new level at its next pause point, and a key
+  cannot raise a conversation above its own `max_priority`: the answer carries the level it was allowed with
+  `"capped": true` and both controls say why the badge did not move.
 - **`./saguaro.sh monitor` (alias `stats`) - the Monitor in your terminal:** the dashboard's Monitor figures - the speeds with their
   history graphs, what is running right now, the conversations, the GPUs, the experts tiers, the context - refreshed
   once a second from the server's own `/health` and `/metrics`, so it never wakes an unloaded model; truecolor / 256 /
