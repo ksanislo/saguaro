@@ -19,9 +19,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.8 (unreleased - draft)
+### Saguaro 1.2.9 (unreleased - draft)
 
-Based on 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + one fix).
+Based on 1.2.9. Draft of what is on dev since the 1.2.6 cut (1.2.7 and 1.2.9 are 1.2.6 + hotfixes).
 
 - **`./saguaro.sh monitor` shows the dashboard on a PC whose Saguaro runs as a service:** its library (Textual) went
   into Saguaro's .venv only when Saguaro was first started in a terminal, so a service-only PC got the plain "top"
