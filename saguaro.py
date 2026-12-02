@@ -4487,7 +4487,8 @@ def add_profile(cfg: dict) -> bool:
     would write it: an update restarts the installed config without setting up again.  Not a pruned model's (its
     experts are not the profile's).  True when `cfg` changed."""
     args = cfg.get("args")
-    if (not isinstance(args, list) or not any(f in args[:-1] for f in ("--glm-pack", "--gguf"))
+    if (not isinstance(args, list) or config_family(cfg) != "glm"   # (Ling's configs carry --gguf too: not GLM's)
+            or not any(f in args[:-1] for f in ("--glm-pack", "--gguf"))
             or "--expert-profile" in args or not PROFILE.exists()):
         return False
     pack = flag_value(args, "--glm-pack")              # (a Metal config has no pack: --gguf names the model file)
