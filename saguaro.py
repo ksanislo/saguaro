@@ -10633,8 +10633,10 @@ def set_up_ling(a, prev: dict) -> Path | None:
     """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
     or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (Pascal 6.1, second class) or under
     8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
-    (--model's, the one before, else the largest that fits this PC), the context and the fit (tools/ling_fit.py, the
-    planner the Models page reads too), the engine (build/saguaro-ling, or build-hip/saguaro-ling on AMD, where
+    (--model's, the one before, else the largest that fits this PC), the context (up to 1M: past the trained
+    262,144 the conversation rides the engine's elastic YaRN - extrapolation, said plainly, like ERNIE's menu)
+    and the fit (tools/ling_fit.py, the planner the Models page reads too), the engine
+    (build/saguaro-ling, or build-hip/saguaro-ling on AMD, where
     select_build_backend points BUILD at the HIP folder), the file (pinned and sha256-checked for a Maya size, or a
     GGUF of your own in --model-dir), the tokenizer with the model's own chat template, the pictures
     (its vision file, downloaded beside the model), the config.  What is faster on a PC is the engine's own to
@@ -10684,11 +10686,24 @@ def set_up_ling(a, prev: dict) -> Path | None:
     kv = LINGF.normalize_kv(getattr(a, "kv", None) or prev_kv)
     rec_ctx = LINGF.recommended_context(vrams, kv, quant_name)
     ctx = choose_context(a, prev_ctx, LINGF.CONTEXTS, rec_ctx)
+    # (524,288 and 1,048,576 the way ERNIE's menu offers its sizes past the trained reach (set_up_ernie): the
+    #  engine's elastic YaRN (SAGUARO_LING_YARN_ELASTIC, src/ling/ling_model.cu:1221) carries a conversation past
+    #  its trained 262,144 - extrapolation, said plainly; the CUDA engine's elastic K/V costs a start only its
+    #  span, the HIP one keeps the static caches and pays for the ceiling whole at the load)
+    ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec_ctx else "") +
+       (f" (the conversation rides the engine's elastic YaRN past the trained {LINGF.CTX_TRAINED:,} - past the "
+        "model's trained reach the answer is extrapolation" +
+        (f"; the elastic K/V costs a start only {LINGF.KV_START:,} positions' cache, a growing conversation "
+         "taking its room from the experts as it writes" if not amd else
+         "; the HIP engine's K/V is not elastic yet, so the ceiling's cache stands in VRAM from the start") +
+        " - docs/LING.md)" if ctx > LINGF.CTX_TRAINED else ""))
     label = Q.shown("ling", key)
-    word, line = LINGF.verdict(vrams, fit_ram, ctx, kv, quant_name, gguf_gib=gguf_gib)
+    word, line = LINGF.verdict(vrams, fit_ram, ctx, kv, quant_name, gguf_gib=gguf_gib, elastic=not amd)
     if word == "does not fit":
         fail(f"{label} does not fit at {context_label(ctx)}: {line}",
-             "pick a shorter --context, or a PC with more memory (--check shows this one's)")
+             ("pick a shorter --context, or a PC with more memory (--check shows this one's)" if amd else
+              "a PC with more memory: with the K/V elastic the ceiling costs a start nothing, so it is the "
+              "trunk and its start span that do not fit here (--check shows this one's)"))
     elif word == "runs slowly":
         warn(f"{label} at {context_label(ctx)} will run slowly: {line}")
     else:
