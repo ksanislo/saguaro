@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "maya/gpu_kernel.h"   // (MAYA_SHARED / MAYA_LAUNCH: a block's shared arrays and the launches)
+
 namespace ik2::k {
 
 /// The current GPU's class for the kernels that differ by architecture: 70 (Volta: its own attention and NVFP4
