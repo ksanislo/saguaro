@@ -123,6 +123,16 @@ class OtherBuildCmake(unittest.TestCase):
                     "-DCMAKE_HOME_DIRECTORY=/m/saguaro", "-Dprobe_BINARY_DIR=/m/build-hip"):
             self.assertNotIn(off, opts, off)
 
+    def test_bare_notfound_and_advanced_values_stay_out(self):
+        # the keep-everything parse carries nothing it cannot read: a bare NOTFOUND (a probe that failed without
+        # its own X-NOTFOUND prefix) and a value with an inline ADVANCED: marker - neither spelling is in these
+        # boxes' caches today (advancedness rides a skipped <KEY>-ADVANCED:INTERNAL line), so this guards tomorrow's
+        opts = MB.cmake_options("KEEP_ME:BOOL=ON\nNOPE:FILEPATH=NOTFOUND\nWEIRD:STRING=ADVANCED:ON\nTWIN:BOOL=ON\n")
+        self.assertIn("-DKEEP_ME=ON", opts)
+        self.assertIn("-DTWIN=ON", opts)
+        self.assertNotIn("-DNOPE=NOTFOUND", opts)
+        self.assertNotIn("-DWEIRD=ADVANCED:ON", opts)
+
     def test_renamed_options_get_their_old_spelling_for_a_pre_s11_ref(self):
         opts = MB.cmake_options(self.CACHE, old_engine_names=True)
         self.assertIn("-DSTRATA_PREFILL_MMQ=ON", opts)            # (MAYA_: the top project's older spelling, as ever)

@@ -1142,7 +1142,9 @@ def cmake_options(cache_text: str, old_engine_names: bool = False) -> list:
         if not m or m.group(2) in ("INTERNAL", "STATIC"):
             continue
         k, _, v = m.groups()
-        if not v or v.endswith("-NOTFOUND") or CMAKE_SKIP.match(k):
+        # empty, a probe that failed (X-NOTFOUND, or a bare NOTFOUND) and an inline ADVANCED: marker are no value
+        # to carry; neither spelling is in these boxes' caches, so this is future-proofing of the keep-everything parse
+        if not v or v == "NOTFOUND" or v.startswith("ADVANCED:") or v.endswith("-NOTFOUND") or CMAKE_SKIP.match(k):
             continue
         out.append(f"-D{k}={v}")
         if k.startswith("MAYA_"):
