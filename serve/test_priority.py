@@ -20,7 +20,12 @@ STOP lands between the prompt's chunk passes and (after the lost_read.sh fix) th
 boundary, snapshot and rows (ik2_main.cu:10860-10863,10881-10884, :10913-10936), while its --parallel line drops a
 cut read (:10516-10525), so only the solo driver is given it. The audit's shared/server gap (G2) closed that from the
 other side: mm3, ik2 and hy4 now say `keepread` in READY themselves, so the driver reads their words and keeps the
-engine_kind rules only as the fallback for a binary predating the word. Who steps aside
+engine_kind rules only as the fallback for a binary predating the word.  I3 (the G9 review's MEDIUM, a2 brief 7)
+tightened the ik2 line's PAIR: its solo READY says `pause` always but `keepread` only where its keep is real, and
+with the keep off (SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, a drafter without SAGUARO_IK2_DRAFT_SNAP) its stopped
+read rewinds to its snapshot instead of keeping - so for a SOLO ik2 `pause` alone no longer carries the read keep:
+`keepread` decides, P125l's rule stands only for a line predating BOTH words, and a keep-off solo read is never cut
+(it runs to its end; the engine still takes PAUSE for its ANSWERS, which are kept at the token written). Who steps aside
 (Ken's 11-25 block): a LOW answer gives its place up whenever a normal or high request runs or waits - even when
 a place is free, all running lows at once; a NORMAL one only for a waiting high one that does not fit; a HIGH one
 never.
@@ -312,6 +317,36 @@ class Ik2LostRead(Ik2Read):
     (ik2_main.cu:10807) - so the stopped read resets to 0 and the resume reads the prompt again from 0. Its PP
     line still reports its reuse: 0. (The keep that fixes the engine is Ik2Read's shape.)"""
     keeps_cut = False
+
+
+class Ik2KeepOffRead(Ik2Read):
+    """saguaro-ik2 SOLO with its keep OFF, as I3 sets the driver up from READY `stop pause` (no `keepread`:
+    SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP): can_pause True from
+    the word - a PAUSE cut lands on an ANSWER the engine DOES keep, at the token it wrote (its paused-answer
+    note, ik2_main.cu:15156-15165) - but the driver gives it no keeps_stopped_read, because a cut READ rewinds
+    to the latest snapshot or resets (:14906-14929).  The wire shape is Hy4Read's: pause() ends the stream at the
+    next step with a cancel DONE, the conversation kept live for the resume's re-ask."""
+    keeps_stopped_read = False
+    can_pause = True
+    multi = 0
+    info = {"engine_kind": "ik2"}
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.paused, self.pauses, self.last = False, 0, {}
+
+    def pause(self, keep=False):
+        self.paused = True
+        self.pauses += 1
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.paused = False
+        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+            if self.paused:                 # (the PAUSE, seen at the next step of the read or the answer)
+                self.last = {"finish": "cancel", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+                return
+            yield t
+        self.last = {"finish": "stop", "generated": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
 
 
 class QfnBatchRead(ReadEngine):
@@ -1020,6 +1055,29 @@ class ReadsPreempt(Env):
         self.assertIn("prompt read continued: 0 of", log)
         self.assertNotIn("prompt read continues from where the engine kept it", log)
 
+    def test_an_ik2_solo_read_with_the_keep_off_finishes_and_only_its_answer_pauses(self):
+        # I3 (the G9 review's MEDIUM): the driver read can_pause AND keeps_stopped_read from a solo `stop pause`
+        # line, so it cut this engine's prompt reads for priority - but the engine's keep is off (the word absent:
+        # SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP) and a cut read
+        # rewinds to its latest snapshot (ik2_main.cu:14906-14929), so every cut threw the whole read away.  The
+        # words now decide: `pause` gives can_pause (the ANSWER is kept at the token it wrote - the paused-answer
+        # note :15156-15165 - so it still steps aside over the PAUSE wire) and NO keeps_stopped_read: the read
+        # runs to its end, every chunk read exactly once, and the normal one goes first by the answer's pause
+        engine = Ik2KeepOffRead(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        out, log = self.race_read(engine, second=PRIORITY_NORMAL)
+        self.assertEqual(out["short one"][0], SHORT)
+        self.assertLess(out["short one"][1], out["long one"][1])   # the answer pause gave the normal its place
+        self.assertEqual(out["long one"][0], LONG)
+        self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)   # the read ran through in one
+        self.assertEqual(set(engine.chunk_reads[id(engine.bases[0])]), {1})      #  pass: every chunk read once,
+        #                                                    # nothing rewound and re-read (the lost-read shape)
+        self.assertEqual(engine.resumed_from, [])                  # no read was ever cut, so none was resumed
+        self.assertEqual(len([c for c in engine.calls if c[0][:len(engine.bases[0])] == engine.bases[0]]), 2)
+        #                              ... this engine's ONE call was the ANSWER's, cut once and re-asked intact
+        self.assertEqual(engine.pauses, 1)                         # the cut went over the PAUSE wire ...
+        self.assertIn("priority: a low answer paused", log)        # ... at the answer, never at the read:
+        self.assertNotIn("prompt read paused", log)                #  no read was ever cut or resumed
+
     def test_an_ik2_request_that_never_waits_is_unchanged(self):
         # alone on an idle server the read answers exactly as before: one engine call, every chunk read
         # exactly once, no pause line of any kind
@@ -1416,8 +1474,12 @@ class TheReadKeepDriver(Env):
     --parallel line slot_resets a stopped reader (:10516-10525), so the multi one is not given it.  The audit's
     shared/server gap (G2) closed it from the engines' side: mm3 (solo and --parallel), hy4 and ik2 SOLO now print
     the word, so the driver reads their words too and its engine_kind rules are only the fallback for a binary
-    predating the word - the READY lines with no word below are those older shapes.  An engine neither named nor
-    saying the word is not given it."""
+    predating the word - the READY lines with no word below are those older shapes.  I3 (the G9 review's MEDIUM)
+    tightened that for an ik2 whose line carries G9's `pause`: SOLO, the read keep is `keepread`'s alone - a
+    `stop pause` line with no keep word is the keep-OFF shape (SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a
+    drafter without SAGUARO_IK2_DRAFT_SNAP), whose stopped read rewinds to its snapshot - so the driver keeps
+    can_pause (an answer is kept at the token it wrote) but takes no read promise from `pause`; P125l's rule is
+    left for a line predating BOTH words.  An engine neither named nor saying the word is not given it."""
 
     def start(self, kind, ready="stop"):
         path = Path(tempfile.mkdtemp()) / "saguaro-x.py"
@@ -1510,23 +1572,39 @@ class TheReadKeepDriver(Env):
 
     def test_the_pause_word_gives_the_cut_and_the_keep(self):
         # G9: saguaro-ik2's READY says `stop pause` (solo, and `stop pause multi=n` with --parallel) as GLM's does -
-        # the driver gives can_pause from the word and can_pause carries the keep (server.py), so the fair slices
-        # and R122 preemptions cut this engine's requests with PAUSE: an answer keeps its conversation at the token
-        # reached, a multi read keeps what it read (ik2_main.cu takes PAUSE / PAUSE keep / PAUSE <rid>)
+        # the driver gives can_pause from the word, and the fair slices / R122 preemptions cut with PAUSE: an answer
+        # keeps its conversation at the token reached (both lines), a multi read keeps what it read at its last
+        # finished pass (ik2_main.cu takes PAUSE / PAUSE keep / PAUSE <rid>).  I3 (the G9 review's MEDIUM): for SOLO
+        # the pause word no longer carries the PROMPT-READ keep - a solo `stop pause` with no `keepread` is the
+        # keep-OFF shape (SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP) and
+        # its stopped read rewinds to its snapshot, so the driver keeps can_pause but takes no read promise from
+        # the word (the ReadsPreempt test never-cuts it); the multi flag stands, its cut gating on can_pause + multi
         eng = self.start("ik2", "stop pause")
         try:
             self.assertTrue(eng.can_pause)
-            self.assertTrue(eng.keeps_stopped_read)
+            self.assertFalse(eng.keeps_stopped_read)   # I3: `pause` without `keepread` says the keep is OFF
             self.assertEqual(eng.multi, 0)
         finally:
             eng.close()
-        eng = self.start("ik2", "stop pause multi=4")  # the read preemption there gates on can_pause and multi
-        try:
+        eng = self.start("ik2", "stop pause multi=4")  # the read preemption there gates on can_pause and multi,
+        try:                                           #   where the engine's PAUSE really does keep the read
             self.assertEqual(eng.multi, 4)
             self.assertTrue(eng.can_pause)
             self.assertTrue(eng.keeps_stopped_read)
         finally:
             eng.close()
+
+    def test_the_ik2_solo_read_keep_is_the_word_not_the_pause(self):
+        # I3's word matrix, the solo shapes side by side (the engine's gate keep_n > 0 && (!drafter ||
+        # draft_snap_on(), ik2_main.cu:13971-13973): keep ON says `keepread` (with G9's pause or before it) and
+        # the driver is given the flag; keep OFF says `pause` only and is NOT given it (above); only the bare
+        # `stop`, a line predating both words, keeps P125l's fallback (the class test below)
+        for ready, keeps in (("stop keepread", True), ("stop pause keepread", True), ("stop pause", False)):
+            eng = self.start("ik2", ready)
+            try:
+                self.assertEqual(eng.keeps_stopped_read, keeps, f"READY 4096 {ready}")
+            finally:
+                eng.close()
 
     def test_an_engine_without_the_word_is_not_given_it(self):
         eng = self.start("ds4")                        # SAGUARO_DS4_KEEP_READ=0 (P124k): its READY says no keepread,
@@ -1536,11 +1614,13 @@ class TheReadKeepDriver(Env):
             eng.close()
 
     def test_the_ik2_driver_is_given_it_solo_but_not_parallel(self):
-        # P125l's rule, the fallback for an ik2 binary predating the word: solo saguaro-ik2 keeps a cut read at its
-        # last snapshot (the STOP lands between chunk passes, ik2_main.cu:10860-10863,10881-10884,10913-10930) - its
-        # --parallel slot_resets a stopped reader (:10516-10525, audit 8.5), so ONLY the solo line gets the flag and
-        # its multi reads still run to their end; a new one says `keepread` on its solo READY instead, where its keep
-        # stands (:10187-10188 - the test above)
+        # P125l's rule, since I3 the fallback for an ik2 line predating BOTH words (a bare `stop`, no pause and no
+        # keep word: its keep had no switch to contradict): solo saguaro-ik2 keeps a cut read at its last snapshot
+        # (the STOP lands between chunk passes, ik2_main.cu:14815-14817,14837-14839,14855-14861) - its --parallel
+        # slot_resets a stopped reader (the act loop, audit 8.5), so ONLY this older solo line gets the flag and
+        # its multi reads still run to their end; a newer one says `keepread` on its solo READY where its keep
+        # stands, or `pause` alone where it is off and takes the flag from neither (:13971-13973 - the two tests
+        # above)
         eng = self.start("ik2")                        # READY ... stop: solo
         try:
             self.assertEqual(eng.multi, 0)
