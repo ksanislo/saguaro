@@ -19,6 +19,22 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.7 (unreleased - draft)
+
+Draft of what is on dev since 1.2.6.
+
+- **The HIP build takes gfx90a** (upstream #1449): AMD Instinct MI200 / MI210 (CDNA2) is a registered wave64 target -
+  it runs through the same logical-32-lane half-wavefront mapping as the MI100. Upstream validated it on one MI210;
+  no such card is in this fleet (ours is the gfx1201 RX 9070 XT), and the card check is owed.
+- **Setup and the Monitor survive a GPU whose `product_name` is not UTF-8** (upstream #1449): the read falls back to
+  the arch's "AMD Radeon" name instead of failing on the decode error.
+- **One line for the opt-ins, all off by default:** the GLM CPU lane's 1-socket 1-to-1 core pinning
+  `SAGUARO_GLM_CPU_PIN_1S` and the `SAGUARO_GLM_X3_OVERSUB` column-split oversubscription (upstream #1446), and the
+  DeepSeek decode-window one-launch fusions `SAGUARO_DS4_HC_MSN` (upstream #1461), `DS4_ROUTE_WARP`,
+  `SAGUARO_DS4_X_EARLY`, `DS4_PUB_FOLD` and `SAGUARO_DS4_KV_ONE`, `SAGUARO_DS4_FIN_FOLD` (upstream #1462, #1463) -
+  upstream claims the same bits, picks and bytes with them on; the RX 9070 XT A/B of every one is owed, and with
+  them off nothing changes.
+
 ### Saguaro 1.2.6 (unreleased - draft)
 
 Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
