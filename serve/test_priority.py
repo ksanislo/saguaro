@@ -1164,8 +1164,10 @@ class ReadsPreempt(Env):
         self.assertEqual(engine.ticks[id(engine.bases[0])], ReadEngine.CHUNKS)
 
     def test_an_mm3_solo_read_is_cut_for_a_normal_and_continues_kept(self):
-        # saguaro-mm3 solo (READY ... stop, no pause): the driver sets keeps_stopped_read for engine_kind mm3
-        # (P124j) - a cancelled read keeps what it fed (mm3_main.cpp's cancel paths) - so a STOP cuts it here.
+        # saguaro-mm3 solo (READY ... stop pause keepread since M1): the driver's engine_kind mm3 rule (P124j) or
+        # the word gives it keeps_stopped_read - a cancelled read keeps what it fed (mm3_main.cpp's cancel paths) -
+        # so a LOW read steps aside here.  The shipped engine's slices send PAUSE now; this fake (can_pause False)
+        # stands for a binary built before the word, whose reads the slices still cut with a plain STOP.
         engine = UnreportingRead(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
         engine.multi = 0
         out, log = self.race_read(engine, PRIORITY_NORMAL)     # a low read steps aside for a waiting normal too
@@ -1513,12 +1515,13 @@ class TheReadKeepDriver(Env):
         # G2 (the audit's shared/server gap): the READY lines saguaro-mm3 (solo and --parallel), saguaro-hy4 and
         # saguaro-ik2 SOLO print carry keepread, so these are those engines' shapes now - the word gives the flag,
         # with nothing else needed of the driver; the tests above, READY with no word, are the older binaries.
-        # G5 (the audit's Hy4 "PAUSE wire" gap): saguaro-hy4 says `pause` on its one READY line too, and the driver
-        # reads can_pause from that word - the only one of the three that cuts an answer or a read mid-way by PAUSE
-        for kind, ready, pauses in (("mm3", "stop keepread", False),            # mm3_main.cpp:605
-                                    ("mm3", "stop multi=2 keepread", False),    #  :1054 - STOP <rid> keeps its read
-                                    ("ik2", "stop keepread", False),            # ik2_main.cu:10187-10188, keep on
-                                    ("hy4", "stop pause keepread", True)):      # hy4_main.cpp:983 (G5)
+        # G5 (the audit's Hy4 "PAUSE wire" gap) and M1 (the a2 audit's MiniMax "no mid-answer pause" gap):
+        # saguaro-hy4 and saguaro-mm3 say `pause` on their lines too, and the driver reads can_pause from that
+        # word - those two cut an answer or a read mid-way by PAUSE, the state kept as their STOP always kept it
+        for kind, ready, pauses in (("mm3", "stop pause keepread", True),           # mm3_main.cpp's solo READY
+                                    ("mm3", "stop pause multi=2 keepread", True),   #  its --parallel one: PAUSE <rid>
+                                    ("ik2", "stop keepread", False),                # ik2_main.cu:10187-10188, keep on
+                                    ("hy4", "stop pause keepread", True)):          # hy4_main.cpp:983 (G5)
             eng = self.start(kind, ready)
             try:
                 self.assertTrue(eng.keeps_stopped_read, f"READY 4096 {ready}")
@@ -1538,10 +1541,14 @@ class TheReadKeepDriver(Env):
         # stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) - G9 gives that engine PAUSE, so both its
         # lines say `pause` as GLM's does; the --parallel one says no keepread, since a plain STOP there still
         # slot_resets a stopped reader (the read's keep there arms on PAUSE alone, the cut the pause word gives it).
-        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does
+        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does, and
+        # saguaro-mm3's two lines say it too since M1 (the a2 audit's MiniMax gap), through its own host-testable
+        # header the stdin reader calls - PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, WRAP's flag unchanged
         mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
-        self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
-        self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
+        self.assertIn('"READY %d stop pause keepread\\n"', mm3)                   # (its solo READY, the word from M1)
+        self.assertIn('"READY %d stop pause multi=%d keepread\\n"', mm3)          # (its --parallel READY)
+        self.assertIn('#include "mm3_serve_wire.hpp"', mm3)                       # (the wire, one pure rule)
+        self.assertIn('mm3::wire::classify_control_line', mm3)
         hy4 = (ROOT / "src/hy4/hy4_main.cpp").read_text(encoding="utf-8")
         self.assertIn('"READY %lld stop pause keepread\\n"', hy4)    # (hy4_main.cpp:983)
         self.assertIn('l == "PAUSE" || l == "PAUSE keep"', hy4)      # (its Lines reader takes the wire)

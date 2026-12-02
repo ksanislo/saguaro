@@ -929,5 +929,115 @@ console.log(JSON.stringify({ok: true}));""")
             self.assertNotIn("maya-ik2", text, f.name)
 
 
+# saguaro-mm3's start lines as src/mm3/mm3_main.cpp prints them (the a2 audit's MiniMax gap 1: the last engine
+# whose fair slices ended an answer with a plain STOP).  The READY words are the pause's contract, solo and
+# --parallel alike: `stop pause keepread` - the keep has no switch here, so all three words always ride together
+# (a STOP already keeps what it has: a cut read stands at the token it reached and says how far as its DONE's
+# reused (P124j), a cut answer at the token it wrote; the slot keep sets a displaced conversation aside).  The
+# READY line is handed in per case, so the driver's reading of each word set is pinned; the stand-in process
+# answers nothing but QUIT.
+MM3_ENGINE = r'''
+import os, sys, threading, time
+def out(s):
+    sys.stdout.write(s + "\n"); sys.stdout.flush()
+def reader():
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            os._exit(0)
+threading.Thread(target=reader, daemon=True).start()
+out("INFO engine=mm3 engine_kind=mm3 model=MiniMax-M3.1-Flash experts_vram=4096 experts=6144 expert_slots=6144 "
+    "ram_slots=0 dspark=1 kv=f16 cpu_threads=8 cpu_experts=0 ctx=262144")
+out("READY " + os.environ["MM3_READY_WORDS"])
+while True:
+    time.sleep(0.05)
+'''
+
+MM3_SRC = (ROOT / "src" / "mm3" / "mm3_main.cpp").read_text(encoding="utf-8")
+MM3_WIRE = (ROOT / "src" / "mm3" / "mm3_serve_wire.hpp").read_text(encoding="utf-8")
+
+
+class Mm3PauseWords(unittest.TestCase):
+    """M1 (parity audit a2's MiniMax gap 1): saguaro-mm3's READY says `stop pause keepread` (`stop pause multi=<n>
+    keepread` beside --parallel, where the server tags the lines: `PAUSE <rid> [keep]`), as Hy4, Inkling 2 and Ling
+    do, and the engine keeps every one of them: mm3_serve_wire.hpp parses PAUSE / PAUSE keep / PAUSE <rid> [keep]
+    into the flags the read's chunk gate and the decode's token checks already watch (a STOP's keep is the same
+    keep: the read stands with what it read, the answer at the token it wrote), the KV streaming and the slot keep
+    are untouched, and serve/server.py needed no change - it takes can_pause from the word."""
+
+    def start_engine(self, ready_words: str) -> server.StrataEngine:
+        d = Path(tempfile.mkdtemp())
+        try:
+            exe = d / "saguaro-mm3"
+            exe.write_text(f"#!{sys.executable}\n" + MM3_ENGINE, encoding="utf-8")
+            exe.chmod(0o755)
+            return server.StrataEngine(str(exe), [], env=dict(os.environ, MM3_READY_WORDS=ready_words))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_words_of_the_ready_line_are_the_ones_mm3_prints(self):
+        # the READY lines: `pause` and `keepread` always together (neither keep nor pause has a switch here - no
+        # word lies), solo and multi
+        self.assertIn('std::printf("READY %d stop pause keepread\\n", m.max_ctx());', MM3_SRC)
+        self.assertIn('std::printf("READY %d stop pause multi=%d keepread\\n", m.max_ctx(), N);', MM3_SRC)
+        # the usage lines learned the word
+        self.assertIn("STOP, PAUSE, QUIT\\n", MM3_SRC)
+        self.assertIn("(GEN, GENI, STOP, PAUSE and QUIT)\\n", MM3_SRC)
+        # the reader: PAUSE arms the cut through the stop flags (hy4_main.cpp:448's / ds4_serve_wire.hpp's shape),
+        # the parse living in the host-testable header the stdin reader calls, with the per-rid forms GLM's multi
+        # wire uses (serve/server.py's pause() tags them when READY said multi=)
+        self.assertIn('#include "mm3_serve_wire.hpp"', MM3_SRC)
+        self.assertIn('mm3::wire::classify_control_line', MM3_SRC)
+        self.assertIn('if (l == "PAUSE") return {Control::Pause, false, true, 0};', MM3_WIRE)
+        self.assertIn('if (l == "PAUSE keep") return {Control::Pause, true, true, 0};', MM3_WIRE)
+        self.assertIn('if (l.rfind("PAUSE ", 0) == 0) {', MM3_WIRE)      # (PAUSE <rid> [keep]: the multi forms)
+        # the notes of where a paused request stands: the read at its kept token, the answer at its written one,
+        # solo and multi (the multi's named by its rid)
+        self.assertIn("paused at %zu of %zu prompt tokens: the conversation is kept there\\n", MM3_SRC)
+        self.assertIn("paused at %lld answer tokens: the state is kept there\\n", MM3_SRC)
+        self.assertIn("request %d paused at %lld answer tokens", MM3_SRC)
+        self.assertIn("request %d paused at %zu of %zu prompt tokens", MM3_SRC)
+        # the KV streaming and the saved conversations ride on as today: the streamed rows' INFO fields, the slot
+        # dir read in both loops, and neither path gained a pause-dependent branch
+        self.assertIn('std::printf(" kv_resident=%d", st0.kv_ring);', MM3_SRC)
+        self.assertEqual(MM3_SRC.count('::mm3::env("MM3_SLOT_DIR")'), 2)   # (solo's and --parallel's)
+        self.assertIn("conversations are saved with KV streaming and one conversation at a time only", MM3_SRC)
+
+    def test_the_ready_words_drive_the_pause_the_slices_send(self):
+        eng = self.start_engine("262144 stop pause keepread")
+        try:
+            self.assertEqual(eng.info.get("engine_kind"), "mm3")
+            self.assertEqual(eng.max_context, 262144)
+            self.assertTrue(eng.can_stop)
+            self.assertTrue(eng.can_pause)              # (server.py: `"pause" in f[2:]`) - the slices send PAUSE
+            self.assertTrue(eng.keeps_stopped_read)     # (the `keepread` word: a cut read re-reads only the rest)
+            self.assertEqual(eng.multi, 0)              # (solo: the driver writes bare PAUSE / PAUSE keep)
+        finally:
+            eng.close()
+        # --parallel: the same words with multi= - the driver then tags them: PAUSE <rid> [keep]
+        eng = self.start_engine("262144 stop pause multi=4 keepread")
+        try:
+            self.assertTrue(eng.can_pause)
+            self.assertEqual(eng.multi, 4)
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+        # an older binary, keepread without pause (P124j's era): the read keep from the word, the answer still cut
+        # with STOP - the words stay the truth in both directions
+        eng = self.start_engine("262144 stop keepread")
+        try:
+            self.assertFalse(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+        # and predating BOTH words: the engine_kind=mm3 fallback (serve/server.py's rule for old binaries) still
+        # promises the read keep - the mm3 keep has no switch, so the fallback cannot contradict the engine
+        eng = self.start_engine("262144 stop")
+        try:
+            self.assertFalse(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)     # (the fallback's doing, not a word: said honestly)
+        finally:
+            eng.close()
+
+
 if __name__ == "__main__":
     unittest.main()
