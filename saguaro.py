@@ -4251,9 +4251,10 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         # the available prompt-memory budget; forcing 256 here severely slows HIP.
         gpus = pc["gpus"]
         hip_env = {"SAGUARO_GLM_RESERVE_MB": str(gpu_reserve_mib(gpus)), "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
-                   # elastic contexts/K-V (1.2.5) default ON and are CUDA-only (src/core/glm_multi.cu): an AMD config
-                   # says off explicitly, so the engine's static state is the config's choice rather than a fallback
-                   "SAGUARO_GLM_ELASTIC": "0",
+                   # (G20, 1.2.7: the elastic contexts and the elastic expert pool (src/core/glm_multi.cu) now grow
+                   # on ROCm's virtual memory too, so an AMD config says nothing: the engine's default - elastic on,
+                   # a context not in use costs nothing - rides here as it does on NVIDIA. SAGUARO_GLM_ELASTIC=0
+                   # still asks for the static carve.)
                    VRAM_RESERVE_SETUP: str(gpu_reserve_mib(gpus))}   # (the reserve is the setup's own: #1156)
         if "SAGUARO_GLM_RESERVE_MB" not in env and getattr(a, "vram_reserve_mib", None) is None:
             ok(f"VRAM kept free on each GPU: {hip_env['SAGUARO_GLM_RESERVE_MB']} MiB ({gpu_reserve_why(gpus)}; "
