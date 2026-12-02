@@ -20,6 +20,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
 - [Hy4-Flash](#hy4-flash)
+- [Ling-3.2-air](#ling-32-air) (its engine does not build with this version yet)
 - [Inkling 2 Mini](#inkling-2-mini)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
@@ -236,6 +237,36 @@ but keeps Hy4-Flash a choice rather than the recommendation it is on four equal 
 `HY4_AMD_RECOMMENDED` flips; four equal AMD cards are recommended GLM-5.3-Flash.
 What it needs, the install on four cards, the clock lock for Tesla T4s and the measurements:
 **[HY4-FLASH.md](HY4-FLASH.md)**; the figures: [SPEEDS.md](SPEEDS.md).
+
+## Ling-3.2-air
+
+> **Not installable with this version yet.** The setup, the Models page and the server read a `saguaro-ling` config
+> already, but the engine itself does not build against this tree's `src/ds4` yet (its five CMake targets are
+> `EXCLUDE_FROM_ALL` and its port is recorded in `FIX-REPORT-u84b.md`), so `--setup --model ling-3.2-air-maya-s`
+> stops in step 1 with that reason and nothing is built or downloaded. The section below is what it will run.
+
+**Ling-3.2-air** (inclusionAI; 512 experts a layer of which 8 run a token; MIT) on an engine of its own
+(`saguaro-ling`, upstream Maya v1.1.84's), in Project Maya's GGUF quants
+([peasantsmith/Ling-3.2-air-Maya-GGUF](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF),
+the files pinned to a commit in `tools/ling/download.json`): `./setup.sh --model ling-3.2-air-maya-s`.
+The GGUF is read in place (`--gguf`, the file or its first shard) - no pack.
+
+| Files | Size | Runs on |
+| --- | ---: | --- |
+| **Ling-3.2-air · Maya-S** (`ling-3.2-air-maya-s`): the experts in ~2 bits (IQ2_XXS) | 36.9 GB | NVIDIA sm_70+ (V100 / RTX 20 and newer, the Tesla T4 among them), Linux and Windows; one AMD RDNA 3 / 3.5 / 4 GPU (Radeon RX 7000 / 9000, a Ryzen AI Max APU) under Linux; about 48 GB of VRAM + RAM at its full 262K context |
+| Ling-3.2-air · Maya-M (`ling-3.2-air-maya-m`): IQ2_S | 46.0 GB | the same engine; ~56 GB of memory at 262K |
+| Ling-3.2-air · Maya-L (`ling-3.2-air-maya-l`): IQ3_S, two shards | 59.2 GB | the same engine; ~68 GB of memory at 262K |
+
+One GPU or several (the layers split across them); the experts a card does not hold are computed from RAM, the
+rest read from the SSD - the split is the engine's own to measure at its first start and keep
+(`--cal-file`). Tool calls, thinking on or off (its own template), up to a **256K** context; MTP drafting where the
+file has the model's draft block, measured once on this PC (`--drafting auto`); pictures through its vision file
+(the 0.9 GB mmproj, downloaded beside the model; the engine borrows VRAM only while a picture is read); one answer
+at a time. Its own sampling: temperature 1.0, top-p 0.95, top-k 20 (inclusionAI's `generation_config.json`).
+A GGUF of your own: `./setup.sh --model ling-3.2-air --model-dir <the folder with the .gguf>`; the config it writes
+is `saguaro-ling-3.2-air-<size>.json` (one `saguaro-ling-3.2-air.json` for your own file). On AMD it is Linux only
+(the setup refuses an AMD GPU on Windows in one line); on NVIDIA it needs compute capability 7.0 or newer and a CPU
+with AVX2 for its CPU expert lane.
 
 ## Inkling 2 Mini
 
