@@ -19,6 +19,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.7 (unreleased - draft)
+
+Based on Project Maya v1.1.90. Draft of what is on dev since 1.2.6.
+
 ### Saguaro 1.2.6 (unreleased - draft)
 
 Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
