@@ -1,4 +1,6 @@
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <unordered_map>
 #include <thread>
@@ -603,6 +605,60 @@ struct ServeLines {
     std::deque<std::string> q;
     std::atomic<bool> stop{false};
     std::atomic<bool> wrap{false};
+    // --parallel (L9, multi): `STOP <rid>` / `PAUSE <rid> [keep]` reach one request alone (serve/server.py:2628,
+    // :2744 route them per request); a bare STOP / PAUSE (rid 0) reaches every one. The solo fields above stay
+    // exactly what they were: with multi off the reader fills those and nothing else.
+    std::atomic<bool> multi{false};
+    std::vector<long long> stop_rids;
+    std::map<long long, bool> pause_rids;   // rid -> its keep bit (the slice's first cut)
+    bool stop_all = false;                  // (a bare `STOP`, multi: every request)
+    bool pause_all = false;
+    bool pause_all_keep = false;
+    // The per-request cut flag the act itself watches - a STOP / PAUSE arms it right here (the reader's thread),
+    // so a prompt piece mid-air aborts at its next block exactly as solo's &in.stop does, and a decode tick sees
+    // it at its next token.  armed while the request lives; forget() lets a late line of a finished one go by.
+    std::map<long long, std::atomic<bool>*> cut_flags;
+    void arm(long long rid, std::atomic<bool>* f) {
+        std::lock_guard<std::mutex> lk(mu);
+        cut_flags[rid] = f;
+    }
+    bool stopped(long long rid) {
+        std::lock_guard<std::mutex> lk(mu);
+        return stop_all || std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
+    }
+    bool paused(long long rid, bool& keep) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (pause_all) { keep = pause_all_keep; return true; }
+        const auto it = pause_rids.find(rid);
+        if (it == pause_rids.end()) return false;
+        keep = it->second;
+        return true;
+    }
+    void forget(long long rid) {   // (the request is over: a late STOP / PAUSE of it changes nothing)
+        std::lock_guard<std::mutex> lk(mu);
+        stop_rids.erase(std::remove(stop_rids.begin(), stop_rids.end(), rid), stop_rids.end());
+        pause_rids.erase(rid);
+        cut_flags.erase(rid);
+    }
+    // (QUIT, multi: stop every request now - serve/server.py's close() then reads each one's DONE before the
+    //  process ends.  The bare `STOP` it writes first has already armed the live ones; this catches the rest.)
+    void stop_all_and_arm() {
+        std::lock_guard<std::mutex> lk(mu);
+        stop_all = true;
+        for (auto& kv : cut_flags) kv.second->store(true);
+    }
+
+   private:
+    void arm_cut_locked(long long rid) {   // (the reader's STOP / PAUSE: arm the request's own cut, rid 0: every)
+        if (rid == 0) {
+            for (auto& kv : cut_flags) kv.second->store(true);
+            return;
+        }
+        const auto it = cut_flags.find(rid);
+        if (it != cut_flags.end()) it->second->store(true);
+    }
+
+   public:
     // PAUSE (the server's fair slices and priority preemptions, GLM's wire at src/program/generate.cpp:1320): the cut
     // of an in-flight request whose state STAYS - the answer side keeps the live conversation at the token reached
     // (the decode has fed every token it wrote), the read side stands at its deepest restore point, and the same
@@ -627,13 +683,27 @@ struct ServeLines {
                     if (!l.empty() && l.back() == '\r') l.pop_back();
                     const ling::wire::ControlHit hit = ling::wire::classify_control_line(l);
                     if (hit.kind == ling::wire::Control::Stop) {
-                        stop.store(true);
+                        if (multi.load()) {   // (--parallel: STOP <rid> ends that request alone; a bare STOP every one)
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (hit.rid == 0) stop_all = true;
+                            else stop_rids.push_back(hit.rid);
+                            arm_cut_locked(hit.rid);
+                        } else {
+                            stop.store(true);
+                        }
                         continue;
                     }
                     if (hit.kind == ling::wire::Control::Pause) {
-                        pause_keep.store(hit.keep);
-                        pause.store(true);
-                        stop.store(true);   // the cut lands as a STOP; `pause` says the state is kept with it
+                        if (multi.load()) {   // (--parallel: PAUSE <rid> [keep] pauses that one request; the state
+                            std::lock_guard<std::mutex> lk(mu);   //  rule is the bare PAUSE's, per request)
+                            if (hit.rid == 0) { pause_all = true; pause_all_keep = hit.keep; }
+                            else pause_rids[hit.rid] = hit.keep;
+                            arm_cut_locked(hit.rid);   // (the pause's cut lands as a STOP too, per request)
+                        } else {
+                            pause_keep.store(hit.keep);
+                            pause.store(true);
+                            stop.store(true);   // the cut lands as a STOP; `pause` says the state is kept with it
+                        }
                         continue;
                     }
                     if (hit.kind == ling::wire::Control::Wrap) {
@@ -661,9 +731,20 @@ struct ServeLines {
         q.pop_front();
         return true;
     }
+
+    // --parallel (L9): take a line that is ALREADY there (an idle multi loop waits on next() instead) - a
+    // queued STOP <rid> or GEN outranks another turn of the round.
+    bool next_now(std::string& out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (q.empty()) return false;
+        out = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
 };
 
 struct ServeReq {
+    long long rid = 0;         // (--parallel: the GEN's rid=<id>; the request's own lines carry it back)
     int max_new = 256;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -740,6 +821,8 @@ static bool parse_serve_gen(const std::string& line, ServeReq& r) {
             r.suffix_draft = std::atoi(v.c_str()) != 0 ? 1 : 0;
         } else if (k == "spec_cum") {
             r.spec_cum = std::strtof(v.c_str(), nullptr);
+        } else if (k == "rid") {
+            r.rid = std::strtoll(v.c_str(), nullptr, 10);   // (--parallel: which request this GEN is)
         } else if (k == "shared") {
             r.shared_mark = (size_t) std::max(0, std::atoi(v.c_str()));
         } else if (k == "tail") {
@@ -973,11 +1056,21 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // DS4 word), and it is said only where restore points exist at all (memory slots or the disk folder): without
     // them a cut read starts over, so the word would lie.  `PAUSE keep`'s set-the-prompt-aside ask is what the
     // snapshot at every full read's end already is, so it needs no extra state here.
-    std::printf("READY %d stop pause%s\n", model.max_ctx(), (max_snaps > 0 || !rdir.empty()) ? " keepread" : "");
+    // `multi=<n>` (--parallel, L9) says the engine answers n conversations at once: serve/server.py then sends
+    // every GEN with rid=<id>, reads the request's own lines (T / PP / DONE / ERR <rid>), cuts one request with
+    // STOP <rid> and pauses it with PAUSE <rid> [keep], and gives the FIFO n places (serve/server.py:1725).
+    const int nconv = model.conv_count();
+    std::string ready_word = "READY ";
+    ready_word += std::to_string(model.max_ctx()) + " stop pause";
+    if (nconv > 1) ready_word += " multi=" + std::to_string(nconv);
+    if (max_snaps > 0 || !rdir.empty()) ready_word += " keepread";   // (the words above name what the cut keeps;
+    std::printf("%s\n", ready_word.c_str());                         //  keepread only where restore points exist)
     std::fflush(stdout);
-    std::fprintf(stderr, "saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)\n");
+    std::fprintf(stderr, "saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)%s\n",
+                 nconv > 1 ? " --parallel: GEN needs rid=<id>, lines tag <rid>, STOP/PAUSE <rid>" : "");
 
     ServeLines& in = *new ServeLines;
+    in.multi.store(nconv > 1);   // (before start(): the reader routes control lines from its first line on)
     in.start();   // before the disk load: a first GEN must not wait for it (the reader only sets flags meanwhile)
 
     auto now_ms = []() -> double {
@@ -1040,6 +1133,713 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         snap_ram += nb;
         snaps.push_back(std::move(sp));
     };
+
+    // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>) ------------------------------
+    // (L9; maya-ds4's multi serve is the model, src/ds4/ds4_main.cpp:2213). GEN lines carry rid=<id> and every
+    // line a request causes carries it after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid>
+    // ...); STOP <rid> ends that request and PAUSE <rid> [keep] cuts it as a STOP does with the state kept; a
+    // bare STOP / PAUSE reaches every one. Each request runs in one of the n conversations the model holds: its
+    // own span of the elastic K/V reservation (its drafter pair too), its own KDA states and hidden ring, its
+    // own CUDA graphs and rope level - so switching is a pointer swap and a rope-level write, no cache row ever
+    // moves, and a conversation stands exactly where its last piece or token left it. The loop's turns: a piece
+    // of every reading prompt (a piece is one segment of the cut grid, ending where a prefill() segment ends -
+    // a committed state, the same boundary a kept cut read resumes at), then one decode step per answering
+    // request (its own drafter round, alone, exactly as the one-conversation path). A queued line outranks
+    // another turn, so a STOP or a short GEN lands between two pieces and no long read holds every answer.
+    // A waiting request binds the idle conversation whose state its prompt reuses the most, else an empty one,
+    // else the least recently used (whose conversation is set aside first, as a solo run's is when a new prompt
+    // shares no prefix). Solo (--parallel 1) never enters here; the loop after this block is what it ran before.
+    if (nconv > 1) {
+        const size_t read_piece = [] {
+            const char* v = std::getenv("SAGUARO_LING_READ_PIECE");
+            const int x = v != nullptr ? std::atoi(v) : 0;
+            return (size_t) (x > 0 ? x : 4096);
+        }();
+        std::fprintf(stderr, "saguaro ling serve --parallel: %d conversations at once, prompt reads cut every "
+                             "%zu tokens (SAGUARO_LING_READ_PIECE)\n", nconv, read_piece);
+
+        struct Act {
+            ServeReq r;
+            int conv = -1;
+            bool reading = true;
+            bool done = false;
+            size_t reused = 0, cur_pos = 0, cut_i = 0;
+            std::vector<size_t> cuts;
+            std::vector<std::pair<int64_t, uint64_t>> pics;
+            std::vector<CliPic> cli_pics;              // (read at admit, encoded once under its bind)
+            double t0 = 0, t1 = 0, read_ms = 0, pass_t0 = 0;
+            std::atomic<bool> cut{false};              // (armed by STOP <rid> / PAUSE <rid>, the reader's thread)
+            int produced = 0, pos = 0, max_new = 0, cur_tok = 0;
+            const char* finish = "length";
+            std::mt19937_64 rng{1};
+            bool in_think = false;
+            bool req_mtp = false, req_lookup = false, use_spec = false, auto_spec = false;
+            int base_k = 1, max_k_lim = 1;
+            float f0 = 0.25f, cum_cut = 0.0f;
+            int streak = 0, sp_pause = 0, wait_p = 16;
+            double acc_ema = 0.65;
+            unsigned long long d_off = 0, d_acc = 0, d_rounds = 0;
+            double draft_ms_tot = 0.0, verify_ms_tot = 0.0;
+            ling::TierStats st0;
+            std::vector<int> drafts;
+            std::vector<float> confs;
+        };
+        struct ConvSlot {
+            long long rid = -1;                        // (the request inside it now, -1: idle)
+            std::vector<int> tokens;                   // (what its state holds: the prompt read, + what it wrote)
+            std::vector<std::pair<int64_t, uint64_t>> pics;
+            unsigned long long used = 0;               // (the least-recently-used clock)
+        };
+        std::vector<ConvSlot> slots((size_t) nconv);
+        std::vector<std::unique_ptr<Act>> acts;
+        std::deque<std::string> waiting;               // (GEN lines no free conversation yet)
+        unsigned long long use_clock = 0;
+        uint64_t req_counter = 0;
+        std::vector<float> h_logits((size_t) c.vocab);
+        std::vector<float> h_wlogits((size_t) ling::Model::kMaxWin * (size_t) c.vocab);
+
+        auto emit_stat = [&](const Act& a) {           // (the solo STAT line: engine-wide counters, per-request figures)
+            const double dms = now_ms() - a.t1;
+            const ling::TierStats st = model.stats();
+            const unsigned long long dp = st.picks - a.st0.picks;
+            const unsigned long long dh = st.vram_hits - a.st0.vram_hits;
+            const unsigned long long dram = st.ram_fetch - a.st0.ram_fetch;
+            const unsigned long long dssd = st.ssd_fetch - a.st0.ssd_fetch;
+            const unsigned long long dpro = st.admitted - a.st0.admitted;
+            const double per_tok = a.produced > 0 ? 1.0 / (double) a.produced : 0.0;
+            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.2f disk=%.2f promo=%.2f "
+                        "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
+                        "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
+                        "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%.1f verify_ms=%.1f "
+                        "vision_room=%s graphs=%llu launches=%llu\n",
+                        dms > 0.0 ? 1000.0 * (double) a.produced / dms : 0.0,
+                        a.produced > 0 ? dms / (double) a.produced : 0.0,
+                        dp > 0 ? (double) dh / (double) dp : 1.0,
+                        (double) dram * per_tok, (double) dssd * per_tok, (double) dpro * per_tok,
+                        model.experts_vram(), model.experts_vram(), model.experts_ram(), model.experts_ram(),
+                        model.experts_ssd(), model.vram_gb(), model.ram_gb(), model.ssd_gb(), model.kv_gb(),
+                        a.d_rounds, a.d_acc, a.d_off, a.draft_ms_tot, a.verify_ms_tot,
+                        model.vision_room(), st.graph_captures, st.launches_per_tok);
+            std::fflush(stdout);
+        };
+        auto emit_token = [&](Act& a, int tok) -> bool {
+            std::printf("T %lld %d\n", a.r.rid, tok);
+            std::fflush(stdout);
+            ++a.produced;
+            beat("decode");
+            if (is_eos(tok)) { a.finish = "stop"; return false; }
+            if (a.in_think && tok == a.r.think_end) a.in_think = false;
+            if ((a.produced & 7) == 0) emit_stat(a);
+            if (a.cut.load() || g_sig_quit.load()) { a.finish = "cancel"; return false; }
+            return a.produced < a.max_new;
+        };
+        auto sample_one = [&](Act& a, const float* dev_lg, const std::vector<int>& hist) -> int {
+            const ServeReq& r = a.r;
+            if (r.temperature <= 0.0f && !has_penalties(r)) return model.argmax_logits(dev_lg);
+            cudaSetDevice(model.output_dev());
+            cudaMemcpyAsync(h_logits.data(), dev_lg, (size_t) c.vocab * sizeof(float), cudaMemcpyDeviceToHost,
+                            model.output_stream());
+            cudaStreamSynchronize(model.output_stream());
+            const auto dist = build_target_dist(h_logits.data(), c.vocab, r, hist);
+            return draw_from_dist(dist, a.rng);
+        };
+        auto release_conv = [&](Act& a) {              // (its conversation free for the next request)
+            slots[(size_t) a.conv].rid = -1;
+            slots[(size_t) a.conv].used = ++use_clock;
+            in.forget(a.r.rid);
+            a.done = true;
+        };
+        auto finish_act = [&](Act& a) {
+            const double t2 = now_ms();
+            if (a.produced > 0 && (a.produced & 7) != 0) emit_stat(a);
+            const ling::TierStats st1 = model.stats();
+            const unsigned long long dh = st1.vram_hits - a.st0.vram_hits;
+            const unsigned long long dp = st1.picks - a.st0.picks;
+            ConvSlot& cv = slots[(size_t) a.conv];
+            if (a.produced > 0) push_snap(cv.tokens, cv.pics, false);
+            std::printf("DONE %lld %d %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", a.r.rid, a.produced,
+                        a.r.ids.size(), a.read_ms, t2 - a.t1, a.finish, a.d_acc, a.d_off, a.reused, dh, dp);
+            std::fflush(stdout);
+            bool kp = false;
+            if (in.paused(a.r.rid, kp) && std::strcmp(a.finish, "cancel") == 0)
+                std::fprintf(stderr, "ling pause: request %lld: answer cut at %d written tokens; the conversation "
+                                     "stands at %zu\n", a.r.rid, a.produced, cv.tokens.size());
+            // (as solo's answer keeps its state: the conversation stands with everything the decode fed - the
+            //  next turn of this chat reuses it live, and where restore points exist it is a point too)
+            release_conv(a);
+        };
+        auto cancel_read = [&](Act& a) {
+            // (the read is cut where it stands: DONE first, as solo's keep branch says it)
+            std::printf("DONE %lld 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", a.r.rid, a.r.ids.size(),
+                        a.read_ms, a.reused);
+            std::fflush(stdout);
+            ConvSlot& cv = slots[(size_t) a.conv];
+            // keepread / PAUSE, per request: the conversation stands at the deepest restore point prefix-matching
+            // this prompt - the piece ends this read pushed, or an earlier turn's - so the same prompt next
+            // re-reads only the rest; a cut before the first point has nothing to stand on and goes back clean.
+            const int keep_si = ling::sys::deepest_prefix_snap(snaps, a.r.ids, a.pics);
+            bool kept = false;
+            if (keep_si >= 0) {
+                try {
+                    beat("restore");
+                    model.conv_bind(a.conv);           // (the restore writes the BOUND conversation's rows)
+                    model.restore_kda_snapshot(snaps[(size_t) keep_si]);
+                    cv.tokens = snaps[(size_t) keep_si].tokens;
+                    cv.pics = snaps[(size_t) keep_si].pics;
+                    kept = true;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "ling pause: request %lld: the restore point at %zu tokens did not "
+                                         "restore (%s); the read goes back\n", a.r.rid,
+                                 snaps[(size_t) keep_si].tokens.size(), e.what());
+                }
+            }
+            if (!kept) {
+                cv.tokens.clear();
+                cv.pics.clear();
+                model.conv_bind(a.conv);
+                model.reset();
+            }
+            bool kp = false;
+            if (in.paused(a.r.rid, kp) && kept)
+                std::fprintf(stderr, "ling pause: request %lld: read cut; the conversation stands at its %zu-of-%zu "
+                                     "restore point\n", a.r.rid, cv.tokens.size(), a.r.ids.size());
+            else if (in.paused(a.r.rid, kp) && keep_si < 0)
+                std::fprintf(stderr, "ling pause: request %lld: read cut before its first restore point; the read "
+                                     "goes back\n", a.r.rid);
+            release_conv(a);
+        };
+        auto start_answer = [&](Act& a, const float* logits) {
+            a.reading = false;
+            a.t1 = now_ms();
+            a.st0 = model.stats();
+            const ServeReq& r = a.r;
+            ConvSlot& cv = slots[(size_t) a.conv];
+            cv.tokens = r.ids;
+            cv.pics = a.pics;
+            push_snap(cv.tokens, cv.pics, !rdir.empty());
+            a.pos = (int) r.ids.size();
+            a.max_new = std::min(r.max_new > 0 ? r.max_new : model.max_ctx(),
+                                 std::max(0, model.max_ctx() - (int) r.ids.size() - 1));
+            const int eff_spec = (r.spec == -2) ? default_spec_k : r.spec;
+            a.req_mtp = has_mtp && !has_penalties(r) &&
+                        ((eff_spec > 0) || (eff_spec < 0 && cal_dec.use_mtp));
+            a.req_lookup = !has_penalties(r) && !model.opts().repeatable &&
+                           ((r.suffix_draft >= 0) ? (r.suffix_draft != 0) : (cal_dec.use_lookup && eff_spec != 0));
+            a.use_spec = a.req_mtp || a.req_lookup;
+            a.auto_spec = (eff_spec < 0);
+            a.base_k = a.auto_spec ? cal_dec.base_k : (eff_spec > 0 ? eff_spec : 2);
+            a.max_k_lim = a.auto_spec ? cal_dec.max_k : (eff_spec > 0 ? eff_spec : 3);
+            a.f0 = a.auto_spec ? 0.25f : 0.0f;
+            a.cum_cut = r.spec_cum >= 0.0f ? r.spec_cum : default_cum;
+            a.in_think = (r.think_budget > 0 && r.think_end >= 0);
+            if (a.max_new <= 0) { a.finish = "length"; finish_act(a); return; }
+            // (the first token is sampled NOW, under this conversation's bind: the logits buffer is the card's
+            //  one and the next conversation's step would overwrite it)
+            a.cur_tok = sample_one(a, logits, cv.tokens);
+            if (!emit_token(a, a.cur_tok)) finish_act(a);
+        };
+        auto read_turn = [&](Act& a) -> int {         // 0 its turn continues, 1 the request ended, 3 GPU fault
+            ConvSlot& cv = slots[(size_t) a.conv];
+            if (a.cut.load() || g_sig_quit.load()) { cancel_read(a); return 1; }
+            while (a.cut_i < a.cuts.size() && a.cuts[(size_t) a.cut_i] <= a.cur_pos) ++a.cut_i;
+            if (a.cut_i >= a.cuts.size()) { cancel_read(a); return 1; }   // (cannot stand: the last cut is the end)
+            const size_t seg_end = a.cuts[(size_t) a.cut_i];
+            const int seg_n = (int) (seg_end - a.cur_pos);
+            if (seg_n <= 0) { a.cut_i++; return 0; }
+            model.conv_bind(a.conv);
+            beat("prefill");
+            a.pass_t0 = now_ms();
+            const float* logits = nullptr;
+            try {
+                logits = model.prefill(
+                    a.r.ids.data() + a.cur_pos, seg_n, (int) a.cur_pos, nullptr,
+                    [&](int done_rel, int /*tot_rel*/) -> bool {
+                        beat("prefill");
+                        const double ms = a.read_ms + (now_ms() - a.pass_t0);
+                        const size_t done_abs = a.cur_pos + (size_t) done_rel;
+                        const size_t tot_new = done_abs - a.reused;
+                        // (new_read= / read_ms=, QFN's meaning: the read's own tokens from where it started and
+                        //  its own running time - the waits between its pieces are out, DS4's multi clock)
+                        std::printf("PP %lld %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", a.r.rid, done_abs,
+                                    a.r.ids.size(), ms, ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0,
+                                    a.reused, tot_new, ms);
+                        std::fflush(stdout);
+                        return !(a.cut.load() || g_sig_quit.load());
+                    },
+                    &a.cut);
+                a.read_ms += now_ms() - a.pass_t0;
+            } catch (const ling::GpuFaultError& e) {
+                std::printf("ERR %lld %s\nDONE %lld 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", a.r.rid, e.what(),
+                            a.r.rid, a.r.ids.size(), a.read_ms + (now_ms() - a.pass_t0), a.reused);
+                std::fflush(stdout);
+                a.done = true;
+                return 3;
+            } catch (const ling::RouteError& e) {
+                std::printf("ERR %lld route error: %s\nDONE %lld 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", a.r.rid,
+                            e.what(), a.r.rid, a.r.ids.size(), a.read_ms, a.reused);
+                std::fflush(stdout);
+                cv.tokens.clear();
+                cv.pics.clear();
+                model.conv_bind(a.conv);
+                model.reset();
+                release_conv(a);
+                return 1;
+            } catch (const std::exception& e) {
+                std::printf("ERR %lld prefill failed: %s\nDONE %lld 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", a.r.rid,
+                            e.what(), a.r.rid, a.r.ids.size(), a.read_ms, a.reused);
+                std::fflush(stdout);
+                cv.tokens.clear();
+                cv.pics.clear();
+                model.conv_bind(a.conv);
+                model.reset();
+                release_conv(a);
+                return 1;
+            }
+            if (a.cut.load() || g_sig_quit.load() || logits == nullptr) { cancel_read(a); return 1; }
+            a.cur_pos = seg_end;
+            ++a.cut_i;
+            if (seg_end < a.r.ids.size()) {
+                // the piece ends at a committed state (a prefill segment's end): save the restore point there,
+                // exactly as the solo cut marks do, and hand the card to the next conversation
+                std::vector<int> pref(a.r.ids.begin(), a.r.ids.begin() + (ptrdiff_t) seg_end);
+                std::vector<std::pair<int64_t, uint64_t>> pref_pics;
+                for (const auto& pp : a.pics) if ((size_t) pp.first < seg_end) pref_pics.push_back(pp);
+                const bool persist_it = (seg_end == a.r.shared_mark || seg_end == a.r.tail_mark ||
+                                         (seg_end % 16384 == 0) ||
+                                         std::find(a.r.marks.begin(), a.r.marks.end(), seg_end) != a.r.marks.end());
+                push_snap(pref, pref_pics, persist_it);
+                cv.tokens = std::move(pref);
+                cv.pics = std::move(pref_pics);
+                // (the final PP figure of this piece rides the next line; the read's last piece ends the read)
+                return 0;
+            }
+            start_answer(a, logits);
+            return a.done ? 1 : 0;
+        };
+        auto decode_round = [&](Act& a) -> int {       // one token or one drafter round: 0 / 1 ended / 3 GPU fault
+            ConvSlot& cv = slots[(size_t) a.conv];
+            const ServeReq& r = a.r;
+            model.conv_bind(a.conv);
+            if (a.pos >= model.max_ctx() - 1) { a.finish = "length"; finish_act(a); return 1; }
+            try {
+                if (a.in_think && (a.produced >= r.think_budget || in.wrap.load())) {
+                    a.cur_tok = r.think_end;
+                    a.in_think = false;
+                    in.wrap.store(false);
+                    if (!emit_token(a, a.cur_tok)) { finish_act(a); return 1; }
+                    if (a.pos >= model.max_ctx() - 1) { a.finish = "length"; finish_act(a); return 1; }
+                }
+                if (!a.use_spec) {
+                    const float* logits = model.step(a.cur_tok, a.pos++);
+                    cv.tokens.push_back(a.cur_tok);
+                    a.cur_tok = sample_one(a, logits, cv.tokens);
+                    if (!emit_token(a, a.cur_tok)) { finish_act(a); return 1; }
+                    return 0;
+                }
+                // (the drafter's round, this conversation alone: its own MTP state, ring and graph set - the
+                //  same answers as alone, DS4's per-request rounds in the multi loop)
+                const int rem = std::min(a.max_new - a.produced, model.max_ctx() - 1 - a.pos);
+                const int think_rem = a.in_think ? std::max(0, (int) (r.think_budget - a.produced)) : rem;
+                const int cap_k = std::min({ling::Model::kMaxWin - 1, rem - 1, std::max(0, think_rem - 1)});
+                a.drafts.clear();
+                const double td0 = now_ms();
+                if (cap_k > 0 && a.req_lookup) {
+                    std::vector<int> hist_plus = cv.tokens;
+                    hist_plus.push_back(a.cur_tok);
+                    suffix_draft(hist_plus, cap_k, a.drafts);
+                }
+                if (a.drafts.empty() && cap_k > 0 && a.req_mtp) {
+                    int want_k = a.base_k;
+                    if (a.auto_spec) {
+                        if (a.sp_pause > 0) { --a.sp_pause; want_k = 0; }
+                        else want_k = std::min(a.max_k_lim, a.base_k + (a.streak >= 2 ? 1 : 0));
+                    }
+                    want_k = std::min(want_k, cap_k);
+                    if (want_k > 0) {
+                        model.mtp_draft(a.cur_tok, a.pos, want_k, default_floor, a.drafts, a.confs, a.f0, a.cum_cut);
+                    }
+                }
+                a.draft_ms_tot += now_ms() - td0;
+                const int K = (int) a.drafts.size();
+                if (K == 0) {
+                    const float* logits = model.step(a.cur_tok, a.pos++);
+                    cv.tokens.push_back(a.cur_tok);
+                    a.cur_tok = sample_one(a, logits, cv.tokens);
+                    if (!emit_token(a, a.cur_tok)) { finish_act(a); return 1; }
+                    return 0;
+                }
+                int win_toks[ling::Model::kMaxWin];
+                win_toks[0] = a.cur_tok;
+                for (int i = 0; i < K; ++i) win_toks[1 + i] = a.drafts[(size_t) i];
+                const int W = 1 + K;
+                const double tv0 = now_ms();
+                const float* wlogits = model.step_window(win_toks, W, a.pos);
+                int kept = 0;
+                int bonus_tok = 0;
+                if (r.temperature <= 0.0f) {
+                    int pred[ling::Model::kMaxWin];
+                    model.argmax_rows(wlogits, W, pred);
+                    while (kept < K && pred[kept] == a.drafts[(size_t) kept]) ++kept;
+                    bonus_tok = pred[kept];
+                } else {
+                    cudaSetDevice(model.output_dev());
+                    cudaMemcpyAsync(h_wlogits.data(), wlogits, (size_t) W * (size_t) c.vocab * sizeof(float),
+                                    cudaMemcpyDeviceToHost, model.output_stream());
+                    cudaStreamSynchronize(model.output_stream());
+                    std::uniform_real_distribution<double> u01(0.0, 1.0);
+                    bool rejected = false;
+                    for (int i = 0; i < K; ++i) {
+                        const auto dist =
+                            build_target_dist(h_wlogits.data() + (size_t) i * c.vocab, c.vocab, r, cv.tokens);
+                        double pd = 0.0;
+                        for (const auto& kv : dist) {
+                            if (kv.first == a.drafts[(size_t) i]) { pd = kv.second; break; }
+                        }
+                        if (u01(a.rng) < pd) {
+                            ++kept;
+                        } else {
+                            bonus_tok = draw_from_dist(dist, a.rng, a.drafts[(size_t) i]);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        const auto dist =
+                            build_target_dist(h_wlogits.data() + (size_t) K * c.vocab, c.vocab, r, cv.tokens);
+                        bonus_tok = draw_from_dist(dist, a.rng);
+                    }
+                }
+                a.verify_ms_tot += now_ms() - tv0;
+                const int n_accept = 1 + kept;
+                model.commit_window(n_accept, W, a.pos, win_toks);
+                for (int t = 0; t < n_accept; ++t) cv.tokens.push_back(win_toks[t]);
+                a.pos += n_accept;
+                a.d_off += (unsigned long long) K;
+                a.d_acc += (unsigned long long) kept;
+                ++a.d_rounds;
+                if (a.auto_spec && a.req_mtp) {
+                    a.streak = (kept == K) ? (a.streak + 1) : 0;
+                    const double step_rate = (double) kept / (double) K;
+                    a.acc_ema = 0.85 * a.acc_ema + 0.15 * step_rate;
+                    if (a.acc_ema < 0.25) {
+                        a.sp_pause = a.wait_p;
+                        a.wait_p = std::min(a.wait_p * 2, 128);
+                        a.acc_ema = 0.55;
+                    } else if (kept > 0) {
+                        a.wait_p = 16;
+                    }
+                }
+                for (int i = 0; i < kept; ++i) {
+                    if (!emit_token(a, a.drafts[(size_t) i])) { finish_act(a); return 1; }
+                }
+                a.cur_tok = bonus_tok;
+                if (!emit_token(a, a.cur_tok)) { finish_act(a); return 1; }
+                return 0;
+            } catch (const ling::GpuFaultError& e) {
+                std::printf("ERR %lld %s\nDONE %lld %d %zu %.1f %.1f cancel %llu %llu %zu 0 0\n", a.r.rid, e.what(),
+                            a.r.rid, a.produced, a.r.ids.size(), a.read_ms, now_ms() - a.t1, a.d_acc, a.d_off,
+                            a.reused);
+                std::fflush(stdout);
+                a.done = true;
+                return 3;
+            } catch (const ling::RouteError& e) {
+                std::printf("ERR %lld route error: %s\nDONE %lld %d %zu %.1f %.1f cancel %llu %llu %zu 0 0\n",
+                            a.r.rid, e.what(), a.r.rid, a.produced, a.r.ids.size(), a.read_ms, now_ms() - a.t1,
+                            a.d_acc, a.d_off, a.reused);
+                std::fflush(stdout);
+                cv.tokens.clear();
+                cv.pics.clear();
+                model.conv_bind(a.conv);
+                model.reset();
+                release_conv(a);
+                return 1;
+            } catch (const std::exception& e) {
+                std::printf("ERR %lld decode failed: %s\nDONE %lld %d %zu %.1f %.1f cancel %llu %llu %zu 0 0\n",
+                            a.r.rid, e.what(), a.r.rid, a.produced, a.r.ids.size(), a.read_ms, now_ms() - a.t1,
+                            a.d_acc, a.d_off, a.reused);
+                std::fflush(stdout);
+                cv.tokens.clear();
+                cv.pics.clear();
+                model.conv_bind(a.conv);
+                model.reset();
+                release_conv(a);
+                return 1;
+            }
+        };
+        auto pick_conv = [&](const ServeReq& r, const std::vector<std::pair<int64_t, uint64_t>>& sig) -> int {
+            // (the idle conversation whose state the prompt reuses the most, else an empty one, else the least
+            //  recently used, whose conversation is set aside by the caller; -1: every one holds a live request)
+            int pick = -1;
+            size_t best = 0;
+            for (int s = 0; s < nconv; ++s) {
+                const ConvSlot& cv = slots[(size_t) s];
+                if (cv.rid >= 0 || cv.tokens.empty() || cv.tokens.size() >= r.ids.size()) continue;
+                if (!std::equal(cv.tokens.begin(), cv.tokens.end(), r.ids.begin())) continue;
+                if (!ling::sys::pics_match_prefix(cv.pics, sig, cv.tokens.size())) continue;
+                if (cv.tokens.size() > best) { best = cv.tokens.size(); pick = s; }
+            }
+            if (pick >= 0) return pick;
+            for (int s = 0; s < nconv; ++s)
+                if (slots[(size_t) s].rid < 0 && slots[(size_t) s].tokens.empty()) return s;
+            for (int s = 0; s < nconv; ++s)
+                if (slots[(size_t) s].rid < 0 && (pick < 0 || slots[(size_t) s].used < slots[(size_t) pick].used))
+                    pick = s;
+            return pick;
+        };
+        // 0: admitted or refused (the caller answered it), 1: no conversation free (the caller queues it),
+        // 3: a GPU fault - the engine ends and a fresh one starts, as solo's fault path
+        auto admit = [&](const std::string& line) -> int {
+            ServeReq r;
+            const bool geni = line.rfind("GENI ", 0) == 0;
+            if (!parse_serve_gen(line, r) || (geni && r.file.empty())) {
+                std::printf("ERR %lld bad GEN syntax\nDONE %lld 0 0 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.rid);
+                std::fflush(stdout);
+                return 0;
+            }
+            if (r.rid <= 0) {
+                std::fprintf(stderr, "ling parallel: a GEN without rid=<id> cannot join --parallel %d: refused\n",
+                             nconv);
+                std::printf("ERR 0 --parallel needs rid=<id> on every GEN\n");
+                std::fflush(stdout);
+                return 0;
+            }
+            auto refuse = [&](const std::string& msg) {
+                std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, msg.c_str(), r.rid,
+                            r.ids.size());
+                std::fflush(stdout);
+                return 0;
+            };
+            if ((int) r.ids.size() >= model.max_ctx())
+                return refuse("prompt length " + std::to_string(r.ids.size()) + " exceeds max context " +
+                              std::to_string(model.max_ctx()));
+            for (size_t idx = 0; idx < r.ids.size(); ++idx) {
+                if (r.ids[idx] < 0 || r.ids[idx] >= c.vocab)
+                    return refuse("token id " + std::to_string(r.ids[idx]) + " at index " + std::to_string(idx) +
+                                  " out of range [0, " + std::to_string(c.vocab) + ")");
+            }
+            std::vector<CliPic> cli_pics;
+            std::vector<std::pair<int64_t, uint64_t>> sig;
+            if (!r.file.empty()) {
+                beat("vision_read");
+                std::string err;
+                if (!read_mmi1_file(r.file, cli_pics, err, /*restrict_temp=*/true)) return refuse(err);
+                sig.reserve(cli_pics.size());
+                for (const auto& q : cli_pics) sig.push_back({q.start, q.hash});
+            }
+            int pick = pick_conv(r, sig);
+            if (pick < 0) return 1;                    // (every conversation holds a live request: wait a turn)
+            ConvSlot& cv = slots[(size_t) pick];
+            if (cv.rid < 0 && !cv.tokens.empty()) {
+                // the LRU conversation is set aside: its held turns stop being the live state the next prompt
+                // continues from (its restore points, where they exist, keep answering it)
+                std::fprintf(stderr, "ling parallel: conversation %d (request %lld's, %zu tokens) set aside for "
+                                     "rid %lld\n", pick, cv.rid, cv.tokens.size(), r.rid);
+                cv.tokens.clear();
+                cv.pics.clear();
+            }
+            auto up = std::make_unique<Act>();
+            Act& a = *up;
+            a.r = r;
+            a.conv = pick;
+            a.pics = sig;
+            a.t0 = now_ms();
+            const unsigned long long sd = r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * (++req_counter);
+            a.rng.seed(sd);
+            a.cli_pics = std::move(cli_pics);
+            cv.rid = r.rid;
+            cv.used = ++use_clock;
+            acts.push_back(std::move(up));
+            in.arm(r.rid, &a.cut);
+            {   // (a STOP / PAUSE that landed between the line's parse and the arm: the lists saw it, take it now)
+                bool kq = false;
+                if (in.stopped(r.rid) || in.paused(r.rid, kq)) a.cut.store(true);
+            }
+            beat("parse");
+            model.conv_bind(pick);
+            // reuse: the conversation's own state first (a chat's next turn landing back on its slot), then the
+            // shared restore points, then clean - solo's rule, per conversation (the one deepest-prefix rule,
+            // ling_restore.hpp)
+            if (!cv.tokens.empty() && cv.tokens.size() < r.ids.size() &&
+                std::equal(cv.tokens.begin(), cv.tokens.end(), r.ids.begin()) &&
+                ling::sys::pics_match_prefix(cv.pics, a.pics, cv.tokens.size())) {
+                a.reused = cv.tokens.size();           // (its state stands in its own buffers: nothing to restore)
+            } else {
+                const int best_snap = ling::sys::deepest_prefix_snap(snaps, r.ids, a.pics);
+                if (best_snap >= 0) {
+                    beat("restore");
+                    try {
+                        model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                    } catch (const ling::GpuFaultError& e) {
+                        std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, e.what(),
+                                    a.r.rid, a.r.ids.size());
+                        std::fflush(stdout);
+                        release_conv(a);
+                        return 3;
+                    } catch (const std::exception& e) {
+                        std::printf("ERR %lld restore failed: %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n",
+                                    a.r.rid, e.what(), a.r.rid, a.r.ids.size());
+                        std::fflush(stdout);
+                        cv.tokens.clear();
+                        cv.pics.clear();
+                        model.conv_bind(pick);
+                        model.reset();
+                        release_conv(a);
+                        return 0;
+                    }
+                    a.reused = snaps[(size_t) best_snap].tokens.size();
+                    cv.tokens = snaps[(size_t) best_snap].tokens;
+                    cv.pics = snaps[(size_t) best_snap].pics;
+                } else {
+                    model.reset();
+                    a.reused = 0;
+                }
+            }
+            if (!a.cli_pics.empty()) {
+                beat("vision_encode");
+                std::vector<ling::Model::Image> mimgs;
+                std::string err;
+                bool vis_ok = true;
+                for (const auto& q : a.cli_pics) {
+                    if ((size_t) q.start >= a.reused) {
+                        ling::Model::Image im;
+                        im.start = q.start;
+                        im.width = q.width;
+                        im.height = q.height;
+                        if (!model.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) {
+                            vis_ok = false;
+                            break;
+                        }
+                        mimgs.push_back(std::move(im));
+                    }
+                }
+                a.cli_pics.clear();
+                a.cli_pics.shrink_to_fit();            // (the raw RGB is done with once the rows are encoded)
+                if (!vis_ok) {
+                    std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, err.c_str(),
+                                a.r.rid, a.r.ids.size());
+                    std::fflush(stdout);
+                    cv.tokens.clear();
+                    cv.pics.clear();
+                    model.conv_bind(pick);
+                    model.reset();
+                    release_conv(a);
+                    return 0;
+                }
+                model.set_images(std::move(mimgs));    // (into the bound conversation's state)
+            }
+            a.cli_pics.clear();
+            a.cli_pics.shrink_to_fit();
+            // the cut grid: solo's restore marks (shared start / tail / every 16K) plus the read-piece line, so
+            // every piece ends at a committed state and between two of its pieces every other conversation gets
+            a.cuts.clear();
+            const size_t reused0 = a.reused;
+            auto add_cut = [&](size_t cpos) {
+                if (cpos > reused0 && cpos < r.ids.size()) a.cuts.push_back(cpos);
+            };
+            if (r.shared_mark > 0) add_cut(r.shared_mark);
+            if (r.tail_mark > 0) add_cut(r.tail_mark);
+            for (size_t mk : r.marks) add_cut(mk);
+            for (size_t ck = 16384; ck < r.ids.size(); ck += 16384) add_cut(ck);
+            for (size_t ck = read_piece; ck < r.ids.size(); ck += read_piece) add_cut(ck);
+            std::sort(a.cuts.begin(), a.cuts.end());
+            a.cuts.erase(std::unique(a.cuts.begin(), a.cuts.end()), a.cuts.end());
+            a.cuts.push_back(r.ids.size());
+            return 0;
+        };
+        auto erase_done = [&] {
+            size_t w = 0;
+            for (size_t i = 0; i < acts.size(); ++i) {
+                if (!acts[i]->done) {
+                    if (w != i) acts[w] = std::move(acts[i]);
+                    ++w;
+                }
+            }
+            acts.resize(w);
+        };
+        bool quit_seen = false;   // (QUIT: stop every request, drain their DONEs, then end - the server reads them)
+        auto handle_line = [&](const std::string& l) -> int {   // 0 ok, 3 GPU fault (admit's restore)
+            if (l == "QUIT") {
+                // (serve/server.py's close() writes a bare STOP then QUIT and reads the DONEs before it waits for
+                //  the process - so QUIT stops every request (the STOP already armed their cuts) and the loop keeps
+                //  turning until each has written its DONE, rather than leaving mid-air like a signal would)
+                quit_seen = true;
+                in.stop_all_and_arm();
+                return 0;
+            }
+            if (l == "VLEND") {
+                size_t mib = 0;
+                std::string verr;
+                if (model.vlend(mib, verr)) std::printf("VLENT %zu\n", mib);
+                else std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                return 0;
+            }
+            if (l == "VRECLAIM") {
+                std::string verr;
+                if (model.vreclaim(verr)) std::printf("VRECLAIMED\n");
+                else std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                return 0;
+            }
+            if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                if (!waiting.empty()) { waiting.push_back(l); return 0; }   // (arrival order behind the queue)
+                const int ar = admit(l);
+                if (ar == 1) waiting.push_back(l);
+                return ar == 3 ? 3 : 0;
+            }
+            std::printf("ERR unsupported command '%s'\n", l.substr(0, l.find(' ')).c_str());
+            std::fflush(stdout);
+            return 0;
+        };
+
+        int rc = 0;
+        std::string mline;
+        while (!g_sig_quit.load()) {
+            size_t guard = 0;
+            std::string l;
+            while (guard++ < 64 && in.next_now(l)) {   // (a queued STOP / PAUSE / GEN outranks another turn)
+                const int hr = handle_line(l);
+                if (hr == 3) { rc = 3; break; }
+                if (g_sig_quit.load()) break;
+            }
+            if (rc == 3 || g_sig_quit.load()) break;
+            if (quit_seen && acts.empty()) break;      // (every request had its turn and wrote its DONE)
+            bool progress = false;
+            for (size_t i = 0; i < acts.size(); ++i) { // answers: one step (its own round) every live request
+                Act& a = *acts[i];
+                if (a.done || a.reading) continue;
+                const int rr = decode_round(a);
+                progress = true;
+                if (rr == 3) { rc = 3; break; }
+            }
+            if (rc == 3) break;
+            erase_done();
+            for (size_t i = 0; i < acts.size(); ++i) { // reads: one piece each between the answers' steps
+                Act& a = *acts[i];
+                if (a.done || !a.reading) continue;
+                const int rr = read_turn(a);
+                progress = true;
+                if (rr == 3) { rc = 3; break; }
+            }
+            if (rc == 3) break;
+            erase_done();
+            while (!waiting.empty()) {                 // the conversations the finished left go to the queue
+                const int ar = admit(waiting.front());
+                if (ar == 3) { waiting.pop_front(); rc = 3; break; }
+                if (ar == 1) break;                    // (still none free: the queue waits, arrival order)
+                waiting.pop_front();
+                progress = true;
+            }
+            if (rc == 3) break;
+            g_wd_busy.store(!acts.empty());
+            if (progress) continue;
+            if (!in.next(mline)) break;                // (nothing running: wait for the next line, idle-cheap)
+            const int hr = handle_line(mline);
+            if (hr == 3) { rc = 3; break; }
+        }
+        g_wd_busy.store(false);
+        return rc;
+    }
 
     std::vector<float> h_logits((size_t) c.vocab);
     std::vector<float> h_wlogits((size_t) ling::Model::kMaxWin * (size_t) c.vocab);
@@ -1219,8 +2019,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         const double ms = now_ms() - t0;
                         const size_t done_abs = cur_pos + (size_t) done_rel;
                         const size_t tot_new = done_abs - reused;
-                        std::printf("PP %zu %zu %.1f %.1f %zu\n", done_abs, r.ids.size(), ms,
-                                    ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused);
+                        // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (its reused
+                        //  base never counts) and read_ms= the time it has actually run - appended key=value, an old
+                        //  server reads the positional fields exactly as before; the solo read runs in one pass from
+                        //  its t0, so its own clock is the line's ms, as maya-mm3's solo reads say it)
+                        std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done_abs, r.ids.size(), ms,
+                                    ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused, tot_new, ms);
                         std::fflush(stdout);
                         if (in.stop.load() || g_sig_quit.load()) {
                             cancelled = true;
@@ -1311,9 +2115,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             continue;
         }
 
-        // Emit guaranteed final PP line
-        std::printf("PP %zu %zu %.1f %.1f %zu\n", r.ids.size(), r.ids.size(), prompt_ms,
-                    prompt_ms > 0.0 ? 1000.0 * (double) (r.ids.size() - reused) / prompt_ms : 0.0, reused);
+        // Emit guaranteed final PP line (with the read's own new_read= / read_ms=, QFN's meaning: the solo read
+        // runs in one pass from its t0, so its own clock is the line's ms; appended key=value, the positional
+        // fields are what an old server reads)
+        std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", r.ids.size(), r.ids.size(), prompt_ms,
+                    prompt_ms > 0.0 ? 1000.0 * (double) (r.ids.size() - reused) / prompt_ms : 0.0, reused,
+                    r.ids.size() - reused, prompt_ms);
         std::fflush(stdout);
 
         live_tokens = r.ids;
@@ -1601,8 +2408,9 @@ static void print_usage(FILE* f) {
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
-                 "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
-                 "(docs/LING.md: setting it up and its options)\n");
+                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
+                  "          [--parallel N (--serve: N conversations at once on the elastic context cache)]\n"
+                  "(docs/LING.md: setting it up and its options)\n");
 }
 
 int main(int argc, char** argv) {
@@ -1704,6 +2512,8 @@ int main(int argc, char** argv) {
             vision_dump_emb = val("--vision-dump-emb");
         } else if (a == "--serve") {
             serve_mode = true;
+        } else if (a == "--parallel") {
+            opt.parallel = std::max(1, std::atoi(val("--parallel").c_str()));
         } else if (a == "--drafting") {
             const ling::drafting::Choice d = ling::drafting::parse(val("--drafting"));
             if (d.known) {
