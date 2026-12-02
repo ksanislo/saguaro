@@ -50,6 +50,7 @@
 #include "mm3_lane_plan.hpp"
 #include "mm3_link.cuh"
 #include "mm3_os.hpp"
+#include "mm3_state_gate.hpp"
 #include "mm3_tp.hpp"
 #include "mm3_vision.hpp"
 #include "mm3_vmm.hpp"
@@ -524,14 +525,15 @@ struct Model::Impl {
     // image is exactly what state_save() writes, in the same order, so a file is the same bytes either way.
     static constexpr int kParkJobs = 4;   // (a park in flight per conversation at most; more queue behind)
     struct ParkPlan {   // one layer's rows and where the image holds them
-        const uint8_t *kc = nullptr, *ks = nullptr, *vc = nullptr, *vs = nullptr;   // (the host streaming copy)
+        const uint8_t *kc = nullptr, *ks = nullptr, *vc = nullptr, *vs = nullptr;   // (the streamed layout: the host
         const uint16_t* ic_dev = nullptr;   // (the index-key rows still in VRAM: the first `rv)
         const uint16_t* ic_host = nullptr;  // ... and the tier's rows past it (null: none)
         uint8_t* dst = nullptr;
         size_t rows = 0, kcb = 0, ksb = 0, vcb = 0, vsb = 0, icb = 0;   // (icb: all n rows, 2 bytes a value)
         int rv = 0x7fffffff;   // (the index-key rows in VRAM: min(n, icr.rv))
         int dev = 0;
-    };
+        bool dev_rows = false;   // (M2, the resident layout: kc / ks / vc / vs above are the VRAM cache's device
+    };                           //  rows - the park copies them out on its stream behind the gate, not with a memcpy)
     struct ParkJob {
         // the slot's in-use flag, and the only word two threads touch about a job: park_begin (the serve thread)
         // claims it LAST, once the job is planned, and park_end (a park worker) clears it LAST, once every field
@@ -558,13 +560,17 @@ struct Model::Impl {
     std::vector<ParkJob> park_jobs;   // (sized at the first park, then never reallocated: no allocation per park)
     std::vector<uint16_t> ic_scratch;   // (state_save / state_load's index-key rows: grown, not allocated per call)
     std::vector<int> tag_scratch;       // ... and the ring's tags
-    // one layer's K / V array bytes a row (the formats in use, every head) and its index keys - the file's row
-    size_t kv_row_all() const {
+    std::vector<uint8_t> kv_scratch;    // (M2) the resident layout's K / V rows, position-chunked between the VRAM
+                                        //  cache and the file (state_save / state_load; a park stages into its pool)
+    // one layer's K / V array bytes a row (the formats in use, every head) and its index keys - the file's row.
+    // One rule with the park image's size and the .bin's, both cache layouts (mm3_state_gate.hpp): the streamed
+    // path reads these rows from the host copy the ring streams from, the resident path from the VRAM caches.
+    mm3::StateRows state_rows() const {
         const size_t H = (size_t) g.n_kv;
-        return (k::kv_code_bytes(o.kv_k) + k::kv_scale_bytes(o.kv_k) + k::kv_code_bytes(o.kv_v) +
-                k::kv_scale_bytes(o.kv_v)) *
-               H + (size_t) g.ix_dim * 2;
+        return {k::kv_code_bytes(o.kv_k) * H, k::kv_scale_bytes(o.kv_k) * H, k::kv_code_bytes(o.kv_v) * H,
+                k::kv_scale_bytes(o.kv_v) * H, (size_t) g.ix_dim * 2};
     }
+    size_t kv_row_all() const { return state_rows().per_pos(); }
     // dalloc's bytes by what they hold, a device id's (the dense weights: upload_mat's / upload_f32's tally)
     enum { kAW, kAKV, kAAct, kAPool, kADraft, kAN };
     int acat = kAAct;
@@ -4973,10 +4979,14 @@ bool Model::load(const Options& o_in, std::string& err) {
     return true;
 }
 bool Model::state_ok() const {
-    if (tpe || p->L.empty() || p->draftm) return false;   // (--parallel: the bound conversation's)
-    for (const auto& l : p->L)
-        if (l.kvh.ring <= 0) return false;
-    return true;
+    // (M2: the cache layout is not asked - the streamed rows are taken from the host copy the ring streams
+    //  from, the resident ones (--kv-streaming off, and every --parallel conversation) from the VRAM caches;
+    //  the .bin's rows are the same bytes either way.  What is asked: not the tensor-parallel engine, whose
+    //  caches live in mm3_tp.cu's body, and no DSpark drafter loaded (a file covers the target's caches alone))
+    return !p->L.empty() && mm3::state_ok_rule(tpe != nullptr, p->draftm != nullptr);
+}
+std::string Model::state_refusal() const {   // (asked where state_ok() said no: which of the two it was)
+    return mm3::state_refusal_note(tpe != nullptr, p->draftm != nullptr);
 }
 std::string Model::state_id() const {
     const auto& g = p->g;
@@ -4991,6 +5001,25 @@ bool rows_io(std::FILE* f, uint8_t* host, size_t n, size_t rb, bool save, size_t
     if (b == 0) return true;
     if (save) return std::fwrite(host, 1, b, f) == b;
     return std::fread(host, 1, b, f) == b && (skip == 0 || fseeko(f, (off_t) (skip * rb), SEEK_CUR) == 0);
+}
+// (M2, the resident layout) the same for a VRAM cache array, position-chunked through `scratch`: the file's
+// rows of one array stay contiguous, the bus carries one chunk at a time - a conversation of 262K positions
+// is never held whole in host RAM here (the streamed layout's host copy already lives there; this one does not)
+constexpr size_t kStateChunk = 4096;
+bool rows_io_dev(std::FILE* f, uint8_t* dev, size_t n, size_t rb, bool save, size_t skip, uint8_t* scratch) {
+    const size_t b = n * rb;
+    if (b == 0) return true;
+    for (size_t a = 0; a < n; a += kStateChunk) {
+        const size_t m = std::min(kStateChunk, n - a);
+        if (save) {
+            if (cudaMemcpy(scratch, dev + a * rb, m * rb, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            if (std::fwrite(scratch, 1, m * rb, f) != m * rb) return false;
+        } else {
+            if (std::fread(scratch, 1, m * rb, f) != m * rb) return false;
+            if (cudaMemcpy(dev + a * rb, scratch, m * rb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        }
+    }
+    return save || skip == 0 || fseeko(f, (off_t) (skip * rb), SEEK_CUR) == 0;
 }
 }  // namespace
 bool Model::state_save(int n, std::FILE* f, std::string& err) {
@@ -5007,16 +5036,35 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
     I.ic_scratch.resize((size_t) n * I.g.ix_dim);   // (grown once and kept: a park does not allocate it afresh)
     uint16_t* ic = I.ic_scratch.data();
     const size_t icn = I.ic_scratch.size();
+    const auto& rw = I.state_rows();
+    const size_t maxrb = std::max(std::max(rw.kcb, rw.ksb), std::max(rw.vcb, rw.vsb));
+    if (I.kv_scratch.size() < kStateChunk * maxrb) I.kv_scratch.resize(kStateChunk * maxrb);
     for (auto& l : I.L) {
-        const auto& q = l.kvh.q;
         const size_t kcb = k::kv_code_bytes(I.o.kv_k) * H, ksb = k::kv_scale_bytes(I.o.kv_k) * H;
         const size_t vcb = k::kv_code_bytes(I.o.kv_v) * H, vsb = k::kv_scale_bytes(I.o.kv_v) * H;
-        uint8_t* kc = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kvh.kc : q.kc;
-        uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.kvh.vc : q.vc;
-        if (!rows_io(f, kc, (size_t) n, kcb, true) || (ksb && !rows_io(f, q.ks, (size_t) n, ksb, true)) ||
-            !rows_io(f, vc, (size_t) n, vcb, true) || (vsb && !rows_io(f, q.vs, (size_t) n, vsb, true))) {
-            err = "saved conversations: a write failed";
-            return false;
+        if (l.kvh.ring > 0) {
+            // (the streamed layout: every position in the host copy the ring streams from - as the file's rows)
+            const auto& q = l.kvh.q;
+            uint8_t* kc = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kvh.kc : q.kc;
+            uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.kvh.vc : q.vc;
+            if (!rows_io(f, kc, (size_t) n, kcb, true) || (ksb && !rows_io(f, q.ks, (size_t) n, ksb, true)) ||
+                !rows_io(f, vc, (size_t) n, vcb, true) || (vsb && !rows_io(f, q.vs, (size_t) n, vsb, true))) {
+                err = "saved conversations: a write failed";
+                return false;
+            }
+        } else {
+            // (M2, the resident layout: the bound conversation's VRAM caches (bind() ran) - the same rows in
+            //  the same order, out of device memory; --parallel saves each sequence's own cache this way)
+            cudaSetDevice(I.D[(size_t) l.dev].id);
+            uint8_t* kc = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kc : l.kvq.kc;
+            uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.vc : l.kvq.vc;
+            if (!rows_io_dev(f, kc, (size_t) n, kcb, true, 0, I.kv_scratch.data()) ||
+                (ksb && !rows_io_dev(f, l.kvq.ks, (size_t) n, ksb, true, 0, I.kv_scratch.data())) ||
+                !rows_io_dev(f, vc, (size_t) n, vcb, true, 0, I.kv_scratch.data()) ||
+                (vsb && !rows_io_dev(f, l.kvq.vs, (size_t) n, vsb, true, 0, I.kv_scratch.data()))) {
+                err = "saved conversations: a cache row did not come out of VRAM";
+                return false;
+            }
         }
         cudaSetDevice(I.D[(size_t) l.dev].id);
         const size_t nv = (size_t) std::min(n, l.icr.rv) * I.g.ix_dim;   // (tiered: the rest from the host tier)
@@ -5046,15 +5094,39 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
     I.ic_scratch.resize((size_t) n * I.g.ix_dim);   // (the same grown-once scratch the park path uses)
     uint16_t* ic = I.ic_scratch.data();
     const size_t icn = I.ic_scratch.size();
+    const auto& rw = I.state_rows();
+    const size_t maxrb = std::max(std::max(rw.kcb, rw.ksb), std::max(rw.vcb, rw.vsb));
+    if (I.kv_scratch.size() < kStateChunk * maxrb) I.kv_scratch.resize(kStateChunk * maxrb);
     for (auto& l : I.L) {
-        auto& q = l.kvh.q;
         const size_t kcb = k::kv_code_bytes(I.o.kv_k) * H, ksb = k::kv_scale_bytes(I.o.kv_k) * H;
         const size_t vcb = k::kv_code_bytes(I.o.kv_v) * H, vsb = k::kv_scale_bytes(I.o.kv_v) * H;
-        uint8_t* kc = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kvh.kc : q.kc;
-        uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.kvh.vc : q.vc;
-        if (!rows_io(f, kc, (size_t) n, kcb, false, sk) || (ksb && !rows_io(f, q.ks, (size_t) n, ksb, false, sk)) ||
-            !rows_io(f, vc, (size_t) n, vcb, false, sk) || (vsb && !rows_io(f, q.vs, (size_t) n, vsb, false, sk)) ||
-            std::fread(ic, 2, icn, f) != icn ||
+        if (l.kvh.ring > 0) {
+            // (the streamed layout: the rows land in the host copy and the ring behind it; the file is read
+            //  in the same order and with the same bytes as the resident layout below reads it into VRAM)
+            auto& q = l.kvh.q;
+            uint8_t* kc = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kvh.kc : q.kc;
+            uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.kvh.vc : q.vc;
+            if (!rows_io(f, kc, (size_t) n, kcb, false, sk) || (ksb && !rows_io(f, q.ks, (size_t) n, ksb, false, sk)) ||
+                !rows_io(f, vc, (size_t) n, vcb, false, sk) || (vsb && !rows_io(f, q.vs, (size_t) n, vsb, false, sk))) {
+                err = "saved conversations: a read failed";
+                return false;
+            }
+        } else {
+            // (M2, the resident layout: straight into the bound conversation's VRAM caches - the rows land at
+            //  their positions and the forwards read them there.  Rows past n keep whatever an earlier
+            //  conversation left: no read reaches above the length the restored state says)
+            cudaSetDevice(I.D[(size_t) l.dev].id);
+            uint8_t* kc = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kc : l.kvq.kc;
+            uint8_t* vc = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.vc : l.kvq.vc;
+            if (!rows_io_dev(f, kc, (size_t) n, kcb, false, sk, I.kv_scratch.data()) ||
+                (ksb && !rows_io_dev(f, l.kvq.ks, (size_t) n, ksb, false, sk, I.kv_scratch.data())) ||
+                !rows_io_dev(f, vc, (size_t) n, vcb, false, sk, I.kv_scratch.data()) ||
+                (vsb && !rows_io_dev(f, l.kvq.vs, (size_t) n, vsb, false, sk, I.kv_scratch.data()))) {
+                err = "saved conversations: a read failed";
+                return false;
+            }
+        }
+        if (std::fread(ic, 2, icn, f) != icn ||
             (sk && fseeko(f, (off_t) (sk * (size_t) I.g.ix_dim * 2), SEEK_CUR) != 0)) {
             err = "saved conversations: a read failed";
             return false;
@@ -5069,6 +5141,8 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         }
         k::ic_bounds_all(l.icr, n, d.s);   // (tiered: the blocks' bounds from the rows read back)
         cudaStreamSynchronize(d.s);
+        if (l.kvh.ring <= 0) continue;   // (the resident layout has no ring to fill: the rows are where they live)
+        auto& q = l.kvh.q;
         // the VRAM ring: the last positions' rows, every other row's tag none
         const int R = l.kvh.ring;
         I.tag_scratch.assign((size_t) R, -1);   // (grown once and kept, like the index keys' scratch)
@@ -5076,10 +5150,12 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         const int p0 = std::max(0, n - R);
         uint8_t* vk = I.o.kv_k == k::kKvBf16 ? (uint8_t*) l.kc : l.kvq.kc;
         uint8_t* vv = I.o.kv_v == k::kKvBf16 ? (uint8_t*) l.vc : l.kvq.vc;
+        const uint8_t* hc = I.o.kv_k == k::kKvBf16 ? (const uint8_t*) l.kvh.kc : q.kc;
+        const uint8_t* hv = I.o.kv_v == k::kKvBf16 ? (const uint8_t*) l.kvh.vc : q.vc;
         for (int a = p0; a < n;) {
             const int r = a % R, m = std::min(n - a, R - r);   // (a run of positions to the ring's end)
             struct Arr { uint8_t* dst; const uint8_t* src; size_t rb; };
-            const Arr arrs[4] = {{vk, kc, kcb}, {l.kvq.ks, q.ks, ksb}, {vv, vc, vcb}, {l.kvq.vs, q.vs, vsb}};
+            const Arr arrs[4] = {{vk, hc, kcb}, {l.kvq.ks, q.ks, ksb}, {vv, hv, vcb}, {l.kvq.vs, q.vs, vsb}};
             for (const Arr& x : arrs)
                 if (x.rb && x.dst && cudaMemcpy(x.dst + (size_t) r * x.rb, x.src + (size_t) a * x.rb, (size_t) m * x.rb,
                                                 cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -5146,10 +5222,20 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
         pl.vcb = k::kv_code_bytes(I.o.kv_v) * H;
         pl.vsb = k::kv_scale_bytes(I.o.kv_v) * H;
         pl.icb = (size_t) n * (size_t) I.g.ix_dim * 2;
-        pl.kc = I.o.kv_k == k::kKvBf16 ? (const uint8_t*) l.kvh.kc : l.kvh.q.kc;
-        pl.ks = l.kvh.q.ks;
-        pl.vc = I.o.kv_v == k::kKvBf16 ? (const uint8_t*) l.kvh.vc : l.kvh.q.vc;
-        pl.vs = l.kvh.q.vs;
+        if (l.kvh.ring > 0) {   // (the streamed layout: a memcpy out of the host copy the ring streams from)
+            pl.kc = I.o.kv_k == k::kKvBf16 ? (const uint8_t*) l.kvh.kc : l.kvh.q.kc;
+            pl.ks = l.kvh.q.ks;
+            pl.vc = I.o.kv_v == k::kKvBf16 ? (const uint8_t*) l.kvh.vc : l.kvh.q.vc;
+            pl.vs = l.kvh.q.vs;
+        } else {
+            // (M2, the resident layout: the VRAM cache's device rows - the park copies them out on its own
+            //  stream behind the gate; under --parallel these are THIS sequence's arrays, bind() picked them)
+            pl.kc = I.o.kv_k == k::kKvBf16 ? (const uint8_t*) l.kc : l.kvq.kc;
+            pl.ks = l.kvq.ks;
+            pl.vc = I.o.kv_v == k::kKvBf16 ? (const uint8_t*) l.vc : l.kvq.vc;
+            pl.vs = l.kvq.vs;
+            pl.dev_rows = true;
+        }
         pl.ic_dev = l.ic;
         pl.ic_host = l.icr.h;
         pl.rv = std::min(n, l.icr.rv);   // (tiered index keys: the rows below rv are the GPU's, the rest host)
@@ -5215,7 +5301,8 @@ bool Model::park_capture(int id, std::string& err) {
             break;
         }
     }
-    // (2) every row: the K / V arrays out of the host streaming copy, the index keys' VRAM rows on the park's stream
+    // (2) every row: the streamed layout's K / V arrays out of the host copy, the resident layout's out of the
+    // VRAM caches on the park's stream behind the gate, and the index keys' VRAM rows on that stream too
     for (size_t li = 0; ok && li < j.plans.size(); ++li) {
         const Impl::ParkPlan& pl = j.plans[li];
         Dev& d = I.D[(size_t) pl.dev];
@@ -5225,26 +5312,50 @@ bool Model::park_capture(int id, std::string& err) {
             ok = false;
             break;
         }
-        uint8_t* at = pl.dst;
-        std::memcpy(at, pl.kc, pl.rows * pl.kcb);
-        at += pl.rows * pl.kcb;
-        if (pl.ksb != 0) {
-            std::memcpy(at, pl.ks, pl.rows * pl.ksb);
-            at += pl.rows * pl.ksb;
+        const size_t di = (size_t) pl.dev;
+        if (di >= j.park_s.size() || j.park_s[di] == nullptr ||
+            cudaStreamWaitEvent(j.park_s[di], j.gate[di], 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: the park stream did not follow the gate";
+            ok = false;
+            break;
         }
-        std::memcpy(at, pl.vc, pl.rows * pl.vcb);
-        at += pl.rows * pl.vcb;
-        if (pl.vsb != 0) {
-            std::memcpy(at, pl.vs, pl.rows * pl.vsb);
-            at += pl.rows * pl.vsb;
+        uint8_t* at = pl.dst;
+        if (!pl.dev_rows) {   // (the host rows: no device work to wait for - the gate is already synced above)
+            std::memcpy(at, pl.kc, pl.rows * pl.kcb);
+            at += pl.rows * pl.kcb;
+            if (pl.ksb != 0) {
+                std::memcpy(at, pl.ks, pl.rows * pl.ksb);
+                at += pl.rows * pl.ksb;
+            }
+            std::memcpy(at, pl.vc, pl.rows * pl.vcb);
+            at += pl.rows * pl.vcb;
+            if (pl.vsb != 0) {
+                std::memcpy(at, pl.vs, pl.rows * pl.vsb);
+                at += pl.rows * pl.vsb;
+            }
+        } else {
+            // (M2, the resident rows: they ride out on the park's stream, behind the gate this thread waited
+            //  for - the other conversations may already be queueing new work on the device streams beside)
+            const uint8_t* srcs[4] = {pl.kc, pl.ks, pl.vc, pl.vs};
+            const size_t rbs[4] = {pl.kcb, pl.ksb, pl.vcb, pl.vsb};
+            for (int ai = 0; ai < 4; ++ai) {
+                if (rbs[ai] == 0) continue;
+                if (cudaMemcpyAsync(at, srcs[ai], pl.rows * rbs[ai], cudaMemcpyDeviceToHost,
+                                    j.park_s[di]) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "park: a K / V cache row did not come out of VRAM";
+                    ok = false;
+                    break;
+                }
+                at += pl.rows * rbs[ai];
+            }
+            if (!ok) break;
         }
         uint16_t* ic = (uint16_t*) at;
         const size_t ixn = (size_t) I.g.ix_dim, nv = (size_t) pl.rv * ixn, all = pl.rows * ixn;
         if (nv < all && pl.ic_host != nullptr) std::memcpy(ic + nv, pl.ic_host + nv, (all - nv) * 2);
-        const size_t di = (size_t) pl.dev;
-        if (di >= j.park_s.size() || j.park_s[di] == nullptr ||
-            cudaStreamWaitEvent(j.park_s[di], j.gate[di], 0) != cudaSuccess ||
-            cudaMemcpyAsync(ic, pl.ic_dev, nv * 2, cudaMemcpyDeviceToHost, j.park_s[di]) != cudaSuccess ||
+        if (cudaMemcpyAsync(ic, pl.ic_dev, nv * 2, cudaMemcpyDeviceToHost, j.park_s[di]) != cudaSuccess ||
             cudaEventRecord(j.done[di], j.park_s[di]) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "park: the index keys did not copy";

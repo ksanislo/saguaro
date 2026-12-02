@@ -427,14 +427,18 @@ struct Lookup {
     Lookup(int min_match, size_t cap) : sfx(min_match, 64, cap), policy(kMaxT), buf((size_t) kMaxT) {}
 };
 
-// ---- saved conversations (SAGUARO_MM3_SLOT_DIR, one conversation at a time with KV streaming: Model::state_ok): the
-// conversation in the cache is written to the folder when a request that does not continue it would drop it (it is at
-// least SAGUARO_MM3_SLOT_MIN tokens, 1024) and when the engine ends (QUIT: the server's unload), and a request whose
-// prompt continues a saved one (all of its tokens, more than the cache shares with the request) reads it back instead
-// of reading those tokens again - across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save)
-// and .meta (this model's identity, the tokens), written under temporary names first; a newer save of a conversation
-// removes its older, shorter ones.  The folder's .bin files are kept under SAGUARO_MM3_SLOT_GB (64), least recently used
-// first out; older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
+// ---- saved conversations (SAGUARO_MM3_SLOT_DIR, every conversation the engine runs - streamed or resident, solo or
+// --parallel; Model::state_ok / mm3_state_gate.hpp): the conversation in a cache is written to the folder when a
+// request that does not continue it would drop it (it is at least SAGUARO_MM3_SLOT_MIN tokens, 1024) and when the
+// engine ends (QUIT: the server's unload), and a request whose prompt continues a saved one (all of its tokens, more
+// than the cache shares with the request) reads it back instead of reading those tokens again - across model swaps
+// and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and .meta (this model's identity, the tokens),
+// written under temporary names first; a newer save of a conversation removes its older, shorter ones.  The
+// streamed and the resident layout write the same bytes, so a conversation saved by --kv-streaming continues after a
+// start that runs it in VRAM (and under --parallel, where every conversation has its own cache, saved and read back
+// into the sequence that takes it).  The folder's .bin files are kept under SAGUARO_MM3_SLOT_GB (64), least recently
+// used first out; older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not
+// saved.
 struct SlotStore {
     struct Slot {
         std::string bin;
@@ -829,7 +833,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             slots.open(sd, m.state_id() + " pack=" + pack);
             slots.park_setup(m);   // (S7: the pool the parks are copied into, off this thread)
         } else
-            SlotStore::note("conversations are saved with KV streaming and one conversation at a time only (SAGUARO_MM3_SLOT_DIR ignored)");
+            SlotStore::note(m.state_refusal());
     }
     // (the prompt lookup: one policy over every request of this run)
     std::unique_ptr<Lookup> lk;
@@ -1329,7 +1333,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             slots.open(sd, m.state_id() + " pack=" + pack);
             slots.park_setup(m);   // (S7: the pool the parks are copied into, off this thread - one conversation's
         } else                     //  copy landing while the others decode is the whole point of --parallel here)
-            SlotStore::note("conversations are saved with KV streaming only (SAGUARO_MM3_SLOT_DIR ignored)");
+            SlotStore::note(m.state_refusal());
     }
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
     // (the same words as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the

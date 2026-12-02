@@ -114,6 +114,12 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.8. Draft of what is on dev since t
   `--backend intel` therefore refuses before anything is checked, built or downloaded, in one plain line:
   Intel Arc is not supported by this version's engines yet (the SYCL port of Inkling 2 Mini's engine is not in
   this build); the recognition and build side stays in place for the port to take the refusal out.
+- **MiniMax-M3.1 saves conversations everywhere the other engines do:** `SAGUARO_MM3_SLOT_DIR` was honoured only
+  with KV streaming and one conversation at a time; now the resident layout (no streaming, and every `--parallel`
+  conversation) saves and restores the same files - the rows go over the bus chunk by chunk, the background park
+  copies them on its own stream, and a conversation saved by one layout continues after a start run with the other
+  (the cache layout never changes a file's bytes). Refused with a note instead of silence for `--tp` and a DSpark
+  drafter loaded ([DIVERGENCE.md](docs/DIVERGENCE.md) item 6).
 
 ### Saguaro 1.2.7 (2026-12-02)
 

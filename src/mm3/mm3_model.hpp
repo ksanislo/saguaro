@@ -126,10 +126,14 @@ public:
     Model& operator=(const Model&) = delete;
 
     bool load(const Options& o, std::string& err);
-    /// Saved conversations (SAGUARO_MM3_SLOT_DIR): the cache of positions 0 .. n - 1 written to / read from f (KV streaming,
-    /// one sequence only - state_ok()): every layer's K / V rows from the host copy and its index keys; a load also
-    /// fills the VRAM ring with the last positions.  `id`: what makes a file this model's (the formats, the layers).
+    /// Saved conversations (SAGUARO_MM3_SLOT_DIR): the cache of positions 0 .. n - 1 written to / read from f - both
+    /// cache layouts (the streamed rows come from the host copy, the resident ones from the VRAM caches, --parallel
+    /// takes the bound conversation's: bind() first), every layer's K / V rows and its index keys; a streamed load
+    /// also fills the VRAM ring with the last positions.  `id`: what makes a file this model's (the formats, the
+    /// layers) - and nothing else: a file written under one layout restores under the other.  state_refusal(): the
+    /// engine's own words when state_ok() says no (--tp, or the DSpark drafter loaded; mm3_state_gate.hpp).
     bool state_ok() const;
+    std::string state_refusal() const;
     std::string state_id() const;
     bool state_save(int n, std::FILE* f, std::string& err);
     bool state_load(int n, std::FILE* f, std::string& err, int n_file = 0);   // (n_file: the file's rows, n of them read)

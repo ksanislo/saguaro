@@ -299,12 +299,17 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    context kept (ref/PERF-LEDGER.md:143-148). Batched decode is not bit-identical to solo (upstream's path behaves the
    same).
 6. **Saved conversations.** Why: llama-swap unloads the model between chats; a 25.7K read costs ~60 s of re-read.
-   Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584` (`Model::state_ok` in `mm3_model.hpp`).
+   Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584`, the rule in `src/mm3/mm3_state_gate.hpp`
+   (`Model::state_ok` / `state_refusal` in `mm3_model.hpp`), the rows of both layouts in `mm3_model.cu`.
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
-   `_MIN` / `_DAYS`; off when unset, and ignored without KV streaming or with several conversations.
+   `_MIN` / `_DAYS`; off when unset, and refused (a note, not silence) with `--tp` or a DSpark drafter loaded.
+   Both cache layouts and every conversation: the resident layout (no KV streaming, and `--parallel`'s per
+   sequence caches) writes and reads the same bytes as the streamed one, so files cross between them.
    Since S7 the set-aside runs off the serve thread (parity item 11): the state is copied into a block of a pool
-   sized once and its `.bin` / `.meta` written behind, while the loop keeps decoding - `SAGUARO_MM3_PARK_MB` sizes
-   that pool (a quarter of the pinned host K/V by default, clamped to [512 MiB, 4 GiB]; `0`: the inline write, and
+   sized once and its `.bin` / `.meta` written behind, while the loop keeps decoding - the resident rows ride out
+   on the park's own stream behind a recorded gate event, the other conversations' decode never waiting -
+   `SAGUARO_MM3_PARK_MB` sizes
+   that pool (a quarter of the pinned host K/V by default, clamped to [512 MiB, 32 GiB]; `0`: the inline write, and
    a conversation bigger than the free pool is written inline too). The same files, the same bytes, the same
    answers after a restore.
    Gain: 9.8K tokens saved 0.5 s, read back 0.3 s (vs ~60 s of reading); 25.7K saved 1.2 s / 2.0 GB
