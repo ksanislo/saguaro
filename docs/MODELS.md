@@ -252,7 +252,8 @@ What it needs, the install on four cards, the clock lock for Tesla T4s and the m
 (`saguaro-ling`, upstream Maya v1.1.84's), in Project Maya's GGUF quants
 ([peasantsmith/Ling-3.2-air-Maya-GGUF](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF),
 the files pinned to a commit in `tools/ling/download.json`): `./setup.sh --model ling-3.2-air-maya-s`.
-The GGUF is read in place (`--gguf`, the file or its first shard) - no pack.
+The GGUF is read in place (`--gguf`, the file or its first shard) - no pack. Its context menu: 8192 to 262144 tokens
+(the model's trained reach; the elastic K/V of [LING.md](LING.md) carries a conversation past it).
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
@@ -363,7 +364,9 @@ what it measured is on its own page, [ERNIE55.md](ERNIE55.md).
 | [ERNIE-5.5-Flash-Preview · Maya-S](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ2_XXS, FP8 dense) | 81 GB | the same, and the one measured: an RTX 5070 12 GB with 128 GB of RAM at 128K writes decode ~18-20 tok/s (~20.4-21.5 with an RX 6700 beside it) and prompts ~280-350 tok/s |
 | [ERNIE-5.5-Flash-Preview · Maya-M](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ3_S) | 127 GB | the same; for a PC with about 150 GB of VRAM + RAM |
 
-Text only, one request at a time; thinking on and off, tool calls, conversations kept.  The shards are listed in
+Text only, one request at a time; thinking on and off, tool calls, conversations kept.  Its context menu: 32768 to
+1048576 tokens - up to a 1M context on the elastic caches ([ERNIE55.md §4](ERNIE55.md)); past the trained reach the
+setup says plainly that the answer is extrapolation.  The shards are listed in
 `tools/ds4/download_ernie55.json` once they are pinned; until then the setup takes a folder of them you already have
 (`--model ERNIE-5.5-Flash --model-dir <their folder>`), which is also how the setup runs before those files are
 offered.
