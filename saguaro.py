@@ -10522,9 +10522,7 @@ def ling_drafting(a, prev_args: list) -> str:
     how = getattr(a, "drafting", None)
     if how is None and "--drafting" in prev_args[:-1]:
         how = prev_args[prev_args.index("--drafting") + 1]
-    # 1.2.6: off unless asked for - with the elastic K/V the drafter's context-cache span fell outside its card's
-    # reservation on a 4x T4 split and the load failed ("could not back the drafter's context-cache start span")
-    how = str(how or "off").lower()
+    how = str(how or "auto").lower()
     return "off" if how in ("off", "none", "0") else "mtp" if how in ("mtp", "on", "1") else "auto"
 
 

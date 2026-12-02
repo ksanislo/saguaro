@@ -23,25 +23,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
 
-- **Ling-3.2-air elastic K/V + drafter: the drafter's context cache now stands inside the reservation** (the 12-02
-  T4 smoke's load failure - 1.2.6 ships Ling with drafting off by default; the drafter returns with this fix):
-  the elastic K/V reserves the context's whole address space once at the load and backs it granule by granule as
-  the conversation grows, but the MTP drafter's own lat/k_pe regions
-  were registered at the trunk span's end - at/after the reserved bytes - so the driver refused the first granule
-  (`ling elastic: CUDA3 could not map a context-cache granule at +301989888`) and Ling would not start with
-  `--drafting auto` on the elastic caches (`SAGUARO_LING_ELASTIC_KV`, on by default where the driver has VMM).
-  The card that hosts the drafter now gets its pair reserved AND registered there in one place -
-  `src/ling/ling_elastic.hpp` lays out the card's whole span once (the trunk's pairs, then the drafter's) and the
-  reservation path registers those regions, so the drafter's granules cannot stand outside the reserved bytes even
-  when the layout is re-run - the 03:35 card rerun died at `+452984832`, the grown reservation's own end, exactly
-  because the drafter's pair had been laid out a second time off that grown size; pinned by a CPU test on the
-  smoke's numbers. The extra span is address space, physical backing still follows the conversation, so nothing
-  costs more until its rows are written. The 4x Tesla T4 smoke (Ling-3.2-air Maya-S IQ2_XXS, 131072 ctx) reruns
-  on the manager's cards.
+- **Ling-3.2-air drafts again by default:** with the growing K/V on several GPUs the drafter's own cache was laid
+  out past its card's reservation and the load stopped (`could not back the drafter's context-cache start span`),
+  so 1.2.6 shipped Ling with drafting off. The card that holds the drafter now reserves its span with the trunk's
+  (address space only - memory still follows the conversation), and `--drafting auto` is the default again: on a
+  4x Tesla T4 (Maya-S, 131072 context) the engine measured 25.2 tok/s without drafting and 32.0 with it (+27%) and
+  keeps it on.
 
-### Saguaro 1.2.6 (unreleased - draft)
+### Saguaro 1.2.6 (2026-12-02)
 
-Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
+Based on Project Maya v1.1.88.
 
 - **The API price fallback refreshes in one step:** `tools/refresh_prices.py` rewrites the shipped price file and the
   server's built-in prices together, and stops on an odd fetch (an output price under the input price, or a move
