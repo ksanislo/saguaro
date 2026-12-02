@@ -315,7 +315,7 @@ void* Model::host_alloc(Gpu& g, size_t bytes) {
 
 // ------------------------------ elastic state (growable K/V, give-way expert pool, elastic YaRN) ------------------------------
 
-static inline size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
+static inline size_t align_up(size_t n, size_t a) { return ling::elastic::align_up(n, a); }   // (one arithmetic, src/ling/ling_elastic.hpp)
 
 static bool ling_env_on(const char* name, bool dflt) {
     const char* e = std::getenv(name);
