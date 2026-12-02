@@ -7521,8 +7521,8 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
                      ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads",
                       "--expert-profile", "--mmap-experts", "--parallel", "--ssd-cache"))
     rmark = None
-    if hip and (old.get("env") or {}).get("SAGUARO_DS4_RESERVE_MIB"):
-        rmark = (mark_reserve, old["env"]["SAGUARO_DS4_RESERVE_MIB"])      # (kept from the config before)
+    if hip and (old.get("env") or {}).get(VRAM_RESERVE_SETUP):
+        rmark = (mark_reserve, old["env"][VRAM_RESERVE_SETUP])   # (kept from the config before: the setup's own mark)
     elif "--reserve-mib" not in args[:-1]:
         mib = gpu_reserve_mib(pc["gpus"])
         set_arg(args, "--reserve-mib", mib)
