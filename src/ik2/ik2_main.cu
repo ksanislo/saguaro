@@ -515,10 +515,18 @@ struct Prof {
     }
 } g_pf;
 
+// (SAGUARO_IK2_VRAM_TRACE=1: every device allocation of 1 MiB or more with its source line, as the load makes them)
 template <class T>
-T* dalloc(size_t n) {
+T* dalloc(size_t n, int line = __builtin_LINE()) {
+    static const int trace = getenv("SAGUARO_IK2_VRAM_TRACE") ? std::atoi(getenv("SAGUARO_IK2_VRAM_TRACE")) : 0;
     T* p = nullptr;
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
+    if (trace && (trace >= 2 || n * sizeof(T) >= ((size_t) 1 << 20))) {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        std::printf("vram trace: line %d, %.3f MiB (the card's free then %.1f MiB)\n", line, n * sizeof(T) / 1048576.0,
+                    f / 1048576.0);
+    }
     return p;
 }
 
@@ -765,8 +773,11 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
             std::memcpy(&q[b * 32], p + 2, 32);
         }
     }
-    m.q8 = dalloc<int8_t>(n);
-    m.q8d = dalloc<uint16_t>(n / 32);
+    // (the scales after the values in one allocation, on a 64-byte boundary: one rounding to the driver's granule a
+    //  matrix instead of two)
+    const size_t d_off = (n + 63) / 64 * 64;
+    m.q8 = dalloc<int8_t>(d_off + n / 32 * 2);
+    m.q8d = (uint16_t*) (m.q8 + d_off);
     CU(cudaMemcpy(m.q8, q.data(), n, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(m.q8d, d.data(), n / 32 * 2, cudaMemcpyHostToDevice));
     return true;
@@ -2829,6 +2840,10 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             const int nk_s = pos0 + ts + Tq - k0_s;
             const long long qn = (long long) Tq * nk_s;
             if (g_kv_fp8 || g_kv_q4) {
+                if (!W.kv_k16) {   // (never at the load's choice of path; kept so that this path cannot read nothing)
+                    W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+                    W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+                }
                 for (int k_off = 0; k_off < nk_s; k_off += W.kv_tmp_cap) {
                     const int nk_c = std::min(W.kv_tmp_cap, nk_s - k_off);
                     if (g_kv_q4) k::unpack_kv_q4_to_f16(Ly.kc4, Ly.vc4, attn_kv_cap, k0_s + k_off, nk_c, c.KV, W.kv_k16, W.kv_v16, g_s);
@@ -11833,11 +11848,15 @@ int main(int argc, char** argv) {
             else Vi.kc = (uint16_t*) r.k.ptr(), Vi.vc = (uint16_t*) r.v.ptr();
             g_kvvma.push_back(std::move(r));
         } else if (g_kv_fp8) {
-            Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
+            // (a visit's K and V in one allocation, V after K: the driver rounds every allocation up to its own
+            //  granule - 2 MiB on NVIDIA - and a sliding visit's 3 MiB twice was 8 MiB of VRAM, 80 MiB a model)
+            const size_t n = (size_t) Vi.kv_cap * KD;
+            Vi.kc8 = dalloc<uint8_t>(2 * n);
+            Vi.vc8 = Vi.kc8 + n;
         } else {
-            Vi.kc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
+            const size_t n = (size_t) Vi.kv_cap * KD;
+            Vi.kc = dalloc<uint16_t>(2 * n);
+            Vi.vc = Vi.kc + n;
         }
         if (g_depth > 0 && !Vi.kv_host) {   // (SAGUARO_IK2_DEPTH tests: the positions before the prompt read as zeros)
             const size_t b = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
@@ -12326,10 +12345,16 @@ int main(int argc, char** argv) {
         W.relb_rows = compact_work ? std::min<int>(rlim, (int) Tm) : Work::kRelbRows;
         W.relb = dalloc<float>((size_t) W.relb_rows * c.H * W.relb_ext);
     }
-    if ((g_kv_fp8 || g_kv_q4) && !(compact_work && g_flash && c.D == 128)) {
+    if (g_kv_fp8 || g_kv_q4) {
+        // (the FP16 copies of a visit's FP8 rows: read only by the prompt attention that goes through cuBLAS - Volta,
+        //  Turing, SAGUARO_IK2_FLASH=0, SAGUARO_IK2_RELB=0.  Where the fused attention reads the FP8 rows themselves -
+        //  every other card - they are not allocated: 2 x 64 MiB at 32K context or more go to the experts)
+        const bool fused = g_flash && c.D == 128 && W.relb;
         W.kv_tmp_cap = std::min(ctx, 32768);
-        W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
-        W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+        if (!fused) {
+            W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+            W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+        }
     }
     W.pos = dalloc<int>(T_buf);
     W.rlog = dalloc<float>(T_buf * c.E), W.route_d = dalloc<int>(S_buf * 2);
