@@ -14,6 +14,9 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   Inkling 2: prefill_chunk (--chunk), cpu_threads (--threads), kv ("f16" | "fp8": SAGUARO_IK2_KV), draft ("auto" |
              "dspark" | "none": --drafting), parallel (--parallel: one GPU holding every expert); one or two GPUs
              (--gpus kept with them); no reserve (saguaro-ik2 stops at a flag it does not know)
+  Ling:      kv ("f16" | "q8": --kv), draft ("auto" | "on" | "none": --drafting), prefill_chunk, cpu_threads and
+             parallel (--parallel, L9: conversations at once on the elastic context cache, one GPU for now;
+             saguaro-ling stops at a flag it does not know - only its own are written)
    QFN (saguaro-qfn, its own engine and family - CYBER-FROST's quant too; its server always loads the MTP drafter,
               and SAGUARO_EXPERT_RAM_GB does nothing here): draft ("mtp" | "none":
               off is --mtp-max-t 1 with --mtp kept), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0"),
@@ -100,12 +103,13 @@ QFN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
             "kv", "kv_resident", "ram_gib")
 IK2_KEYS = ("context", "images", "gpus", "env", "prefill_chunk", "cpu_threads", "kv", "draft", "parallel")
 HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
-LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads")   # saguaro-ling's own
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads",
+             "parallel")                                                           # saguaro-ling's own (--parallel, L9)
 HY4_KV = ("auto", "q8", "f16")                                    # saguaro-hy4 --kv (the latent cache's rows)
 LING_KV = ("f16", "q8")                                           # saguaro-ling --kv (fp16 / q8, its own two)
 # what the other engines have and these do not, said in plain words when a client asks for it
-ONE_AT_A_TIME = {"hy4": "Answers at once: Hy4-Flash answers one request at a time for now",
-                 "ling": "Answers at once: Ling-3.2-air answers one request at a time for now"}
+# (L9: ling left this list - saguaro-ling --parallel answers several conversations at once on the elastic cache)
+ONE_AT_A_TIME = {"hy4": "Answers at once: Hy4-Flash answers one request at a time for now"}
 IK2_KV = ("f16", "fp8")                                           # saguaro-ik2's SAGUARO_IK2_KV (f16: its own)
 IK2_OTHER_ENV = re.compile(r"^SAGUARO_(?:GLM|MM3|DS4)_")         # another engine's settings: not added to its configs
 import ik2_fit as IK2F  # noqa: E402  (tools/) where drafting runs: the setup's own rules
@@ -464,7 +468,8 @@ def settings_of(cfg: dict) -> dict:
         out.update(context=_int(flag(args, "--max-context") or flag(args, "--ctx"), 32768),
                    images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=LINGF.normalize_kv(flag(args, "--kv", LINGF.DEFAULT_KV)), draft=ling_draft_of(args),
-                   parallel=1, prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   # (L9: --parallel N on the config: N conversations at once on the elastic cache; none: solo)
+                   parallel=_int(flag(args, "--parallel"), 1), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "hy4":                           # (saguaro-hy4's own defaults where the config names none)
@@ -669,8 +674,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         elif can["images"] or "--vision" in args:
             args = set_flag(args, "--vision", "off")
     elif fam == "ling":
-        # (saguaro-ling stops at a flag it does not know: --gpus, --kv, --drafting, --vision, --prefill-chunk and
-        #  --cpu-threads are all it gets - and it answers one request at a time: ONE_AT_A_TIME above took "parallel")
+        # (saguaro-ling stops at a flag it does not know: --gpus, --kv, --drafting, --vision, --prefill-chunk,
+        #  --cpu-threads and --parallel are all it gets)
         n = len(set(gpus))
         if gpus != gpus_of(cfg) and ("--gpus" in args[:-1] or n > 1):
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
@@ -695,6 +700,14 @@ def apply(cfg: dict, settings: dict) -> dict:
                                         ("cpu_threads", "--cpu-threads", 1, 256, "CPU threads")):
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
+        # (L9 --parallel: n conversations at once on the elastic context cache, where one GPU holds every
+        #  conversation's span - the engine refuses it over a layer split or --tp, so more than one needs a
+        #  single-GPU config; the memory the caches take is what tools/ling_fit.py's max_parallel bounds)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        if par > 1 and len(set(gpus)) > 1:
+            raise ValueError("Answers at once: Ling-3.2-air runs --parallel on one GPU for now (the layer split "
+                             "is not bound per conversation) - pick one GPU or keep it at 1")
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
     elif fam == "ik2":
         # (saguaro-ik2 stops at a flag it does not know: --gpus, --chunk, --threads and SAGUARO_IK2_KV are all it gets)
         n = len(set(gpus))

@@ -56,8 +56,8 @@ class TestServeModelsParity(unittest.TestCase):
 
     def test_the_page_reads_the_config_the_setup_writes(self):
         """settings_of / shown_settings: its context (--max-context, and --ctx for a config that names it so), the
-        cache's row, the draft block (the setup's --drafting auto shows as on), one request at a time, and the
-        pictures from the --mmproj the setup downloaded."""
+        cache's row, the draft block (the setup's --drafting auto shows as on), one conversation by default
+        (--parallel, L9, when the config names it), and the pictures from the --mmproj the setup downloaded."""
         with tempfile.TemporaryDirectory() as d:
             cfg = ling_cfg(ling_files(Path(d)).parent)
             s = models.shown_settings(cfg)
@@ -88,7 +88,8 @@ class TestServeModelsParity(unittest.TestCase):
         every flag that leaves is one saguaro-ling knows."""
         known = {"--serve", "--gguf", "-m", "--max-context", "--ctx", "--kv", "--gpus", "--gpu", "--reserve-gb",
                  "--drafting", "--mmproj", "--vision", "--cal-file", "--profile", "--prefill-chunk",
-                 "--cpu-threads", "--restore-dir", "--port", "--host", "--api-key", "--mtp", "--spec-k"}
+                 "--cpu-threads", "--restore-dir", "--port", "--host", "--api-key", "--mtp", "--spec-k",
+                 "--parallel"}
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
             cfg = ling_cfg(ling_files(folder).parent)
@@ -112,16 +113,25 @@ class TestServeModelsParity(unittest.TestCase):
                 models.apply(cfg, {"tp": 2})
             self.assertIn("not a setting of this model", str(ctx.exception))
 
-    def test_it_answers_one_request_at_a_time(self):
-        """ONE_AT_A_TIME: the page cannot put a saguaro-ling config into parallel decoding (upstream's LING_OFF
-        rule, this tree's mechanism), and parallel 1 is taken without writing a flag it does not have."""
+    def test_it_answers_several_at_once(self):
+        """L9 --parallel: ling left ONE_AT_A_TIME, so the page reads the flag back and writes it where it changes;
+        parallel 1 stays unwritten, and more than one is refused on a multi-GPU config (the engine binds a
+        conversation's rows to one card's elastic reservation)."""
         with tempfile.TemporaryDirectory() as d:
-            cfg = ling_cfg(ling_files(Path(d)).parent)
-            self.assertIn("one request at a time", models.ONE_AT_A_TIME["ling"])
-            with self.assertRaises(ValueError) as ctx:
-                models.apply(cfg, {"parallel": 2})
-            self.assertIn("one request at a time", str(ctx.exception))
-            self.assertEqual(models.apply(cfg, {"parallel": 1})["args"], cfg["args"])
+            folder = Path(d)
+            cfg = ling_cfg(ling_files(folder).parent)
+            self.assertNotIn("ling", models.ONE_AT_A_TIME)
+            self.assertEqual(models.settings_of(cfg)["parallel"], 1)          # (no flag: solo)
+            self.assertEqual(models.apply(cfg, {"parallel": 1})["args"], cfg["args"])   # (1: nothing written)
+            two = models.apply(cfg, {"parallel": 2})
+            self.assertEqual(two["args"][two["args"].index("--parallel") + 1], "2")
+            self.assertEqual(models.settings_of(two)["parallel"], 2)
+            back = models.apply(two, {"parallel": 1})                         # (1: the flag stays, at one - the
+            self.assertEqual(back["args"][back["args"].index("--parallel") + 1], "1")   #  house rule, as ik2 / ds4)
+            with self.assertRaises(ValueError) as ctx:                         # (two GPUs, more than one: refused)
+                models.apply(dict(cfg, gpu=[0, 1],
+                                  args=cfg["args"] + ["--gpus", "0,1"]), {"parallel": 2})
+            self.assertIn("one GPU", str(ctx.exception))
 
     def test_the_models_page_row_says_what_it_shows(self):
         """describe: the card is a ling one, its context list is tools/ling_fit.py's CONTEXTS, and the Context
@@ -174,6 +184,28 @@ class TestLingFit(unittest.TestCase):
         self.assertTrue(p4["fits_trunk"])
         self.assertTrue(p4["resident"])
         self.assertEqual(p4["vram_slots"], LINGF.TOTAL_TRUNK_EXPERTS)
+
+    def test_parallel_room(self):
+        """L9: the conversations --parallel may offer - one conversation's full-context cost (MLA + drafter rows +
+        KDA state) out of a share of the single plan's expert-pool budget, on the engine's one-GPU shape only."""
+        self.assertAlmostEqual(LINGF.conv_gib(32768, "f16"),
+                               LINGF.kv_gib(32768, "f16", include_mtp=True) + LINGF.KDA_STATE_GIB, places=9)
+        # a 24 GB card: deep at short contexts (the caches are small), few at 262K, and q8 buys more
+        self.assertEqual(LINGF.max_parallel(24.0, 8192, "f16", gguf_gib=55.6), LINGF.PARALLEL_MAX)
+        self.assertEqual(LINGF.max_parallel(24.0, 32768, "f16", gguf_gib=55.6), LINGF.PARALLEL_MAX)
+        self.assertEqual(LINGF.max_parallel(24.0, 131072, "f16", gguf_gib=55.6), 5)
+        self.assertEqual(LINGF.max_parallel(24.0, 262144, "f16", gguf_gib=55.6), 3)
+        self.assertGreater(LINGF.max_parallel(24.0, 262144, "q8", gguf_gib=55.6),
+                           LINGF.max_parallel(24.0, 262144, "f16", gguf_gib=55.6))
+        # the engine refuses --parallel over a layer split: the menu never offers it there
+        self.assertEqual(LINGF.max_parallel([24.0, 24.0], 32768, "f16", gguf_gib=55.6), 1)
+        # an 8 GB class card at 131K: the trunk and one cache take it - no room for another conversation
+        self.assertEqual(LINGF.max_parallel(8.0, 131072, "f16", reserve_gb=1.2, gguf_gib=55.6), 1)
+        # a card the trunk does not even fit: 1 (verdict says "does not fit" separately)
+        self.assertEqual(LINGF.max_parallel(4.0, 32768, "f16", gguf_gib=55.6), 1)
+        # the expert pool keeps its floor whatever the share says
+        self.assertLessEqual(LINGF.max_parallel(16.0, 262144, "f16", gguf_gib=55.6), LINGF.PARALLEL_MAX)
+        self.assertGreaterEqual(LINGF.max_parallel(16.0, 262144, "f16", gguf_gib=55.6), 1)
 
     def test_emulated_small_cards_and_ram_cap_ssd(self):
         # Emulated 8 GB card: zero-expert VRAM pool must still fit trunk & say "runs slowly"
