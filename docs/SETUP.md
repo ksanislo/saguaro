@@ -20,8 +20,10 @@ The setup checks all of this, prints the exact command for anything missing, and
 
 ## Install notes
 
-- **Intel Arc:** not supported by Saguaro's engine; a community report of the Maya-XS DeepSeek GGUFs on llama.cpp's
-  SYCL backend: [docs/INTEL_ARC.md](INTEL_ARC.md).
+- **Intel Arc:** not supported by Saguaro's engines - the v1.1.90 preview's setup side is in (`--backend intel`
+  knows a discrete Arc card), but the SYCL port of the engine it would compile is not in this build, so the setup
+  refuses there in one plain line before building anything. A community report of the Maya-XS DeepSeek GGUFs on
+  llama.cpp's SYCL backend: [docs/INTEL_ARC.md](INTEL_ARC.md).
 - **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache):
   `./saguaro.sh --import-model FOLDER` finds Saguaro's files in FOLDER by size and checksum, whatever they are
   called, and moves them into place (`--copy` when FOLDER is on another drive; the originals stay). Files that do
