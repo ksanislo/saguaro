@@ -10977,6 +10977,11 @@ def monitor_view(argv: list) -> int:
     for flag in ("--monitor", "--stats"):
         while flag in args:
             args.remove(flag)
+    # Textual comes from third_party/wheels into .venv the first time Saguaro runs in a terminal - a PC whose Saguaro
+    # only ever starts as a service never got it: put it in here too (offline), so the monitor shows the dashboard
+    plain = any(f in args for f in ("--once", "--plain", "--vt100"))
+    from types import SimpleNamespace
+    setup_screen(SimpleNamespace(plain=plain, yes=False), asks=False)
     return top_main.main(args)
 
 

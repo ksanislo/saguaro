@@ -23,6 +23,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + one fix).
 
+- **`./saguaro.sh monitor` shows the dashboard on a PC whose Saguaro runs as a service:** its library (Textual) went
+  into Saguaro's .venv only when Saguaro was first started in a terminal, so a service-only PC got the plain "top"
+  frames; the monitor now puts it in itself from the bundled wheels (offline, as the setup does).
 - **AMD cards show their model name:** the page's GPU line read "AMD Radeon" on consumer cards (the driver fills its
   name file only on server cards); it now asks ROCm's own amd-smi (or rocm-smi) once at start, matched by PCI
   address - "AMD Radeon RX 9070 XT".
