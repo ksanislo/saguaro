@@ -453,8 +453,15 @@ class ScreenStops(unittest.TestCase):
             maya = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL)
             try:
                 self.assertTrue(listening(port), "the server did not start")
+                want = 2 if FAKE_ENGINE else 1
+                # (the port answers before the engine starts - issue #20: the bind is the first second of the load, the
+                #  engine process comes later; one sample right after listening() saw only the server about once in 3)
+                end = time.monotonic() + 30
                 tree = descendants(maya.pid)
-                self.assertGreaterEqual(len(tree), 2 if FAKE_ENGINE else 1, tree)
+                while len(tree) < want and time.monotonic() < end:   # (the server, then the engine)
+                    time.sleep(0.2)
+                    tree = descendants(maya.pid)
+                self.assertGreaterEqual(len(tree), want, tree)
                 maya.kill()
                 maya.wait(timeout=30)
                 self.assertEqual(gone(tree), [])
