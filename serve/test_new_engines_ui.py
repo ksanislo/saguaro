@@ -153,7 +153,7 @@ class Hy4Settings(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             M.turbo_enable(self.p)
         self.assertIn("Hy4-Flash's engine has none", str(e.exception))
-        self.assertEqual(server.NO_LIVE_TURBO, {"ik2": "Inkling 2", "hy4": "Hy4-Flash"})
+        self.assertEqual(server.NO_LIVE_TURBO, {"ik2": "Inkling 2", "hy4": "Hy4-Flash", "ling": "Ling-3.2-air"})
 
     def test_described(self):
         d = M.describe(self.p, None)
