@@ -47,6 +47,12 @@ Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
   the multi READY says `keepread` with the keep on (`SAGUARO_IK2_KEEP_READ=0` drops both the keep and the word;
   `PAUSE <rid>` keeps either way). The server already cut multi reads by the `pause` word alone; the word now says
   what both cut words do.
+- **Inkling 2 Mini: `new_read=` / `read_ms=` on its PP lines** (the a2 parity audit §4's "S" item, the fields QFN
+  prints and the page's read-rate rows prefer): behind the positional fields, both the solo and the `--parallel`
+  read now say this request's own tokens read from where its read started (the reused base never counts) over the
+  time its read has actually run - under `--parallel` the pass clock leaves out the waits between passes and the
+  other conversations' steps. serve/server.py's `_pp_read_fields` took these for GLM, DeepSeek and MiniMax; an old
+  server reads the positional fields exactly as before.
 
 ### Saguaro 1.2.6 (2026-12-02)
 

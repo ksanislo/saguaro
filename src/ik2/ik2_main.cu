@@ -14146,6 +14146,8 @@ int main(int argc, char** argv) {
                 size_t p0 = 0;
                 int cached = 0, n_out = 0, tok = -1;
                 double t0 = 0, t1 = 0;
+                double read_ms = 0.0;   // (the read's own running time: what its prompt passes took, the waits
+                                        //  between them and the other conversations' steps out - PP's read_ms=)
                 bool cancel = false;
                 bool pause = false;   // (PAUSE <rid>: the cancel that keeps its state - a reader keeps the rows it read)
             };
@@ -14443,14 +14445,20 @@ int main(int argc, char** argv) {
                     std::vector<float> lo;
                     beat("a prompt pass (--parallel)");
                     std::swap(g_img, r.img);
+                    const double f0 = now();   // (read_ms=: this pass alone - the PP parity fields, a2 §4 "S",
                     forward(M, r.ids.data() + r.p0, n, (int) r.p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
-                            std::string(), lo, nullptr, t_exp);
+                            std::string(), lo, nullptr, t_exp);   //  QFN's meaning: the read's own running time, the
+                    r.read_ms += (now() - f0) * 1e3;              //  waits between passes and the others' steps out)
                     std::swap(g_img, r.img);
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
                     const double ms = (now() - r.t0) * 1e3;
-                    std::printf("PP %d %zu %zu %.0f %.1f %d\n", r.rid, r.p0, r.ids.size(), ms,
-                                (r.p0 - r.cached) / std::max(1e-3, ms / 1e3), r.cached);
+                    std::printf("PP %d %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", r.rid, r.p0, r.ids.size(),
+                                ms, (r.p0 - r.cached) / std::max(1e-3, ms / 1e3), r.cached,
+                                r.p0 - (size_t) r.cached, r.read_ms);   // (new_read=: this read's own tokens from
+                                    //  where it started - the reused base never counts - as DS4/MM3 print them; an
+                                    //  old server reads the positional fields exactly as before, _pp_read_fields
+                                    //  (serve/server.py) takes the key=value pair after them)
                     if (last_c) prompt_done(r);
                     break;
                 }
@@ -14807,6 +14815,8 @@ int main(int argc, char** argv) {
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
             bool cancelled = false;
+            double read_ms = 0.0;   // (the read's own running time: its prompt passes, PP's read_ms= - on this
+                                    //  loop the read runs without waits, so it tracks ms; the field for parity)
             int read_pos = 0;   // (ONE read_pos for both words, P125l's type and meaning: where a read a STOP or a
             //  PAUSE ended stands - the chunk boundary its passes had run to, caught at the two g_cancel checks
             //  below (p0 there is exactly the end of the last pass run), 0 = nothing of this prompt was read.
@@ -14845,14 +14855,18 @@ int main(int argc, char** argv) {
                             const int n = (int) std::min<size_t>(T_pass, s1 - p0);
                             const bool last_c = p0 + n == ids.size();
                             std::vector<float> lo;
+                            const double f0 = now();   // (read_ms=: this pass alone, as in the --parallel loop)
                             forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
                                                 last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp, drafter,
                                                 last_c);   // (the drafter's context for these positions: their taps)
+                            read_ms += (now() - f0) * 1e3;
                             if (last_c) last = std::move(lo);
-                            if (serve_maya) {   // (read, total, ms, tok/s, reused)
-                                const double ms = (now() - t0) * 1e3;
-                                std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
-                                            (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
+                            if (serve_maya) {   // (read, total, ms, tok/s, reused; new_read= this read's own tokens
+                                const double ms = (now() - t0) * 1e3;   //  from its reused base, read_ms= its own
+                                // (a2 §4 "S": the fields DS4/MM3 print, the server's _pp_read_fields takes the pair)
+                                std::printf("PP %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", p0 + n, ids.size(),
+                                            ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
+                                            read_ms);
                                 std::fflush(stdout);
                             }
                         }
@@ -14867,13 +14881,16 @@ int main(int argc, char** argv) {
                             const int n = (int) std::min<size_t>(chunk, s1 - p0);
                             const bool last_c = p0 + n == ids.size();
                             std::vector<float> lo;
+                            const double f0 = now();   // (read_ms=: this pass alone)
                             forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                     std::string(), lo, nullptr, t_exp);
+                            read_ms += (now() - f0) * 1e3;
                             if (last_c) last = std::move(lo);
                             if (serve_maya) {
                                 const double ms = (now() - t0) * 1e3;
-                                std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
-                                            (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
+                                std::printf("PP %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", p0 + n, ids.size(),
+                                            ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
+                                            read_ms);
                                 std::fflush(stdout);
                             }
                         }

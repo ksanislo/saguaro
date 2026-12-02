@@ -1524,7 +1524,8 @@ class MayaOwnReadFields(unittest.TestCase):
     `new_read=<n> read_ms=<ms>` to their PP lines - this request's own tokens read from where its read
     started (never the reused / restored base) over the time that read has actually run.  The driver takes
     those as the request's own progress when a line carries them - and an engine before the fields keeps
-    the pos - reuse fallback, untouched."""
+    the pos - reuse fallback, untouched.  saguaro-ik2 joined with the 1.2.7 multi-keep pass (a2 §4 "S",
+    solo and --parallel - serve/test_priority pins its printfs)."""
 
     @staticmethod
     def harness(lines, multi=False):

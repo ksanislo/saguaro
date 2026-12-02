@@ -1535,14 +1535,15 @@ class TheReadKeepDriver(Env):
         finally:
             eng.close()
 
-    def test_the_three_engines_print_the_word_the_driver_reads(self):
+    def test_the_three_engines_print_the_words_and_fields_the_driver_reads(self):
         # the engines' side of the rule, pinned to what serve/server.py parses: saguaro-mm3 and saguaro-hy4 say
         # keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line where its keep stands
         # (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) and on the --parallel line with its read keep on
         # (SAGUARO_IK2_KEEP_READ, default - the 1.2.7 multi-keep, a2 §4: a STOP there keeps a reader's read at its
         # last finished pass as the PAUSE always did; off: the STOP slot_resets and no word is said).
         # G9 gives that engine PAUSE, so both its lines say `pause` as GLM's does.
-        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does
+        # saguaro-hy4's line says `pause` as well (G5): its serve loop takes PAUSE / PAUSE keep as GLM's does.
+        # The test ends with saguaro-ik2's PP lines carrying QFN's new_read= / read_ms= pair (a2 §4 "S", below).
         mm3 = (ROOT / "src/mm3/mm3_main.cpp").read_text(encoding="utf-8")
         self.assertIn('"READY %d stop keepread\\n"', mm3)            # (mm3_main.cpp:605)
         self.assertIn('"READY %d stop multi=%d keepread\\n"', mm3)   # (:1054)
@@ -1555,6 +1556,11 @@ class TheReadKeepDriver(Env):
         self.assertIn('"READY %d stop pause%s\\n"', ik2)             # (solo: keepread rides behind its keep's gate)
         self.assertIn('keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread"', ik2)
         self.assertIn('!getenv("SAGUARO_IK2_KEEP_READ") || std::atoi(getenv("SAGUARO_IK2_KEEP_READ")) != 0', ik2)
+        # and the PP lines say the read's own pair behind the positional fields (a2 §4 "S", QFN's fields as
+        # GLM/DS4/MM3 print them - what serve/server.py's _pp_read_fields takes off the tail, serve/test_server.py's
+        # MayaOwnReadFields drives): solo, and --parallel with the rid after PP
+        self.assertIn('"PP %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\\n"', ik2)
+        self.assertIn('"PP %d %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\\n"', ik2)
 
     def test_the_keepread_word_gives_it_to_any_engine(self):
         # P124u: the word is the truth, not the engine's name - READY ... stop keepread (any engine's, DS4's with
