@@ -23,6 +23,68 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on Project Maya v1.1.90. Draft of what is on dev since 1.2.6.
 
+- **GLM-5.3-Flash on AMD's data-centre cards: an opt-in matrix-core prompt attention** (upstream #1048):
+  `SAGUARO_GLM_PREFILL_ATTN=mfma` runs the sparse-attention prompt kernel as an MFMA wave64 twin of `wmma2` on
+  CDNA3 / CDNA4 (gfx942 / gfx950) - its contributor measured prompts about +28% at 25K tokens on an MI350P. Off
+  by default (the FP32 kernel stays), ignored off CDNA, and not bit-exact against the FP32 kernel (FP16 products,
+  F32 sums), so it can change answers when enabled. Our gfx1201 never takes it (inert on RDNA).
+- **Fix: the GLM DSA indexer compiles for Pascal (sm_60 / 61) again** (upstream #1431) - the HM 3 histogram's
+  `__match_any_sync` needs sm_70, and the engine only has to compile below compute capability 8, not run there.
+  Saguaro already carried its own fix (the same histogram by shuffles, 9917010d7) and that one stands, so the
+  Tesla P40 build of `saguaro-glm` and `saguaro-ling` is unchanged; nothing moves on any other card.
+- **Fix: Hy4-Flash compiles on Windows with an AMD card** (upstream #1368): the vision tower's BF16 packing used
+  `std::memcpy` in device code where that toolchain wants `__builtin_memcpy`; the Hy4 engine had not built on
+  Windows HIP since v1.1.84. NVIDIA and Linux compiles the same line as before; no answers move.
+- **Inkling 2 Mini's CPU lane: the NUMA placement covers every model the lane has rows for** (upstream
+  9f83b529e) - it used to place only Inkling 2 Small's experts over the nodes, and now a process kept to part
+  of the PC's CPUs (taskset, a container's CPU set) gets no placement at all, since its lane cannot sit on every
+  node anyway. On by itself on Linux hosts with two or more CPU-owning nodes; `SAGUARO_IK2_LANE_NUMA=0` turns it
+  off. The rows and the answers are the same bits either way. The lane's ISA detect grew the test switches of
+  the same change: `SAGUARO_IK2_LANE_ROWS=avx` / `scalar` runs the rows in a form below this CPU's best (the
+  same answers, a slower CPU's speed), and a Windows build now works the CPU's level out by `__cpuid`.
+- **Intel Arc (preview): the setup half** (upstream ca6337556): `--backend intel` on a discrete Arc card (A-series
+  or B-series, 8 GB or more; an integrated Intel GPU is refused in words), picked by itself on a first run whose
+  only usable GPU is one, the oneAPI compiler and optional oneMKL checks and apt offer, the engine compiled in
+  its own `build-sycl` folder, the Monitor's `--bench` and hardware lines naming the Arc card, and an Inkling 2
+  Mini Intel config that writes plain decoding and text only. Opt-in: on a PC with an NVIDIA or AMD card nothing
+  changes. **The Arc engine's own SYCL kernel port is not in this build yet** - it rides the two engine files the
+  merge held (see `REPORT-u90-merge.md`), so a first `--backend intel` setup reaches the compiler step and stops
+  there until that port lands; the inert build switches (`MAYA_ENABLE_SYCL`) and compat headers are in.
+- **The chat page's three.js starter idea is a full Neptune scene spec** (upstream b7e4747cf): both idea lists
+  share one text, so the shaders reach the model as written. Idea text only - no engine touched.
+
+**Known issues**
+
+- (none yet in this draft)
+
+### Upstream Project Maya v1.1.89 - v1.1.90 taken in (2026-12-02)
+
+- **Taken**: the GLM MFMA prompt attention (#1048, opt-in `SAGUARO_GLM_PREFILL_ATTN=mfma`, off; its
+  `tests/hip/glm_prefill_attention` growth came with it), the Pascal DSA-indexer compile fix (#1431 - dev's own
+  shuffles port from 1.2.6 stands as the fix, upstream's per-lane atomic left at dev), the Hy4 Windows-HIP
+  compile fix (#1368), the ik2 CPU-lane NUMA placement for every lane format and the taskset/container guard
+  (9f83b529e, under our `SAGUARO_IK2_LANE_NUMA`), its `SAGUARO_IK2_LANE_ROWS` test switch and MSVC ISA detect,
+  the `IK2_TIER_ORDER` "looped" comment line, the Intel Arc intake's inert half (the `MAYA_ENABLE_SYCL` CMake
+  block with `maya_sycl_runtime` / `maya-onemkl`, `include/maya/sycl_compat/`, `tests/sycl_compat_test.cpp`,
+  `tools/test_setup_intel.py`, setup.py's Intel detection, the Serve's Arc card naming, README / docs / INTEL_ARC
+  lines, and the setup's Arc refusal texts minus the engine build - see Known issues), and `docs/SPEEDS.md`'s
+  Arc B580 row.
+- **Not taken**: the Inkling 2 engine code as it stands stayed ours in full - upstream v1.1.90's ik2 kernel
+  work (`src/ik2/ik2_main.cu` and `src/ik2/ik2_kernels.cu`: the recent-experts staging, the work-buffer
+  lending, the Intel host-fetch path and the per-type kernel split of 714c47067) lands only as a whole,
+  card-checked re-port on top of this tree's engine (elastic pools, Pascal, lane parity, the serve's keep
+  words); taking half of it would build a saguaro-ik2 whose plans and kernels disagree. `tests/ik2_kernels_test.cu`
+  and `src/ik2/ik2_kernels.cuh` stay ours for the same reason. The upstream v1.1.89 / v1.1.90 CHANGELOG and
+  README release sections stay out (the intake notes here are the house way), and so do
+  `tests/ik2_mail_test.cu` and `tools/test_port_portability.py` (long deleted here).
+
+**Known issues**
+
+- **Intel Arc is a setup-side preview only in 1.2.7**: `--backend intel` recognises the card, says the plain
+  lines and refuses the unsupported shapes, but the engine it would compile is this tree's `saguaro-ik2`,
+  which does not build for SYCL yet (see Not taken). Until the ik2 kernel re-port lands, the Intel engine
+  build is expected to fail at the compile step.
+
 ### Saguaro 1.2.6 (unreleased - draft)
 
 Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.

@@ -18,6 +18,11 @@ pairing yet, not that it cannot run. With fewer cards than the model's weights n
 RAM: that is why one or two T4s write slower than four. T4 figures are taken with the GPU clocks locked, as the
 serving setup runs them.</sub>
 
+**Intel Arc B580 12 GB** (upstream Project Maya's own measurement, v1.1.90's Arc preview: Inkling 2 Mini Maya-L,
+32K context, FP8 KV, oneMKL installed): **34.2** writing / **1043** reading tokens/s (1119 at 2K). No Saguaro machine
+row yet: the Arc intake ships its build, setup and Monitor this round, and the engine's SYCL kernel port follows
+(REPORT-u90-merge); the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
+
 ## Several conversations at once
 
 On the 4x Tesla T4, Qwen3.8-Flash-Next UD-Q4_K_XL writes **37.3** tokens/s for one conversation, **61.1** for two and
