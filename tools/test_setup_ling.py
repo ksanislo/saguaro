@@ -206,31 +206,16 @@ class Picker(unittest.TestCase):
             self.assertIn("Ling-3.2-air-Maya-M (46 GB)", got["about"]["Ling-3.2-air"])
             self.assertIn("Ling-3.2-air-Maya-L (59 GB)", got["about"]["Ling-3.2-air"])
             self.assertEqual(got["mark"]["Ling-3.2-air"], "new")   # (no mark on NVIDIA: family_unavailable -> None)
-            self.assertNotIn(maya.LING_HIP_PENDING, got["about"]["Ling-3.2-air"])
             got, fam = self.rows({"exe": "/b/saguaro-ling", "installer": {"family": "ling"}})
             self.assertEqual((got["rows"][got["default"]], fam), ("Ling-3.2-air", "ling"))
 
-    def test_its_row_is_marked_and_refused_on_amd(self):
-        """The AMD hold that L0 left in place: on a hip backend the row carries the reason (the HIP compile of
-        src/ling has never been run) and picking it stops the setup in one line, before anything is built or
-        downloaded (NOT_HERE), as every family the backend has no engine for does."""
+    def test_its_row_is_offered_on_amd(self):
+        """1.2.7 (L6): the HIP build ran on an RX 9070 XT (setup, load, a 2K answer) - the AMD row is plain like NVIDIA's"""
         p1, p2 = with_manifest(manifest("0" * 40))
-        with p1, p2:
+        with p1, p2, mock.patch.object(maya, "WIN", False):
+            self.assertIsNone(maya.family_unavailable("ling", "hip"))
             got, _ = self.rows(backend="hip")
-            self.assertEqual(got["mark"]["Ling-3.2-air"], "not on this PC's GPU yet")
-            self.assertIn(maya.LING_HIP_PENDING, got["about"]["Ling-3.2-air"])
-
-        def pick(title, intro, opts, default, yes, *x):
-            return maya.FAMILIES.index("ling")
-        stop = []
-
-        def boom(msg, hint=None, end=None):
-            stop.append((msg, end))
-            raise SystemExit(1)
-        with mock.patch.object(maya, "choose", pick), mock.patch.object(maya.S, "gpus", return_value=[]), \
-                mock.patch.object(maya, "fail", boom), self.assertRaises(SystemExit):
-            maya.choose_family(args(model=None, backend="hip"), {})
-        self.assertEqual(stop[0], (maya.LING_HIP_PENDING, maya.NOT_HERE))
+            self.assertEqual(got["mark"]["Ling-3.2-air"], "new")
 
     def test_the_other_rows_are_as_before(self):
         p1, p2 = with_manifest(manifest(""))
@@ -467,7 +452,10 @@ class Steps(unittest.TestCase):
         self.assertEqual(hashlib.sha256(body[3]).hexdigest(),
                          "dbb08479531af61d736c16f92a8271f66eced23c8f4b403c808352e5b2631875")
 
-    def write(self, a, prev=None, key="maya-s", ctx=32768, drafting="auto", mmproj=True, gpus=1, meta=None, pc=None):
+    def write(self, a, prev=None, key="maya-s", ctx=32768, drafting="auto", mmproj=True, gpus=1, meta=None, pc=None,
+              backend=None):
+        """write_config_ling on a throwaway repo.  backend=None keeps the old shape (LING_EXE pinned to build/); with
+        a backend the real select_build_backend runs instead, so the config's "exe" is the path that backend gives."""
         td = self.root
         fake_root = td / "repo"
         (fake_root / "data").mkdir(parents=True, exist_ok=True)
@@ -479,12 +467,34 @@ class Steps(unittest.TestCase):
         tok.mkdir(exist_ok=True)
         pc = pc or {"backend": "cuda", "gpus": [{"index": 3 + i, "vram_gb": 24.0, "cc": 86} for i in range(gpus)]}
         with mock.patch.object(maya, "ROOT", fake_root), \
-                mock.patch.object(maya, "LING_EXE", fake_root / "build" / "saguaro-ling"), \
                 mock.patch.object(maya, "LING_PROFILE", fake_root / "data" / "none.bin"), \
                 mock.patch.object(maya, "write_run_script", return_value=fake_root / "run.sh"):
+            if backend is None:
+                p = mock.patch.object(maya, "LING_EXE", fake_root / "build" / "saguaro-ling")
+                p.start()
+                self.addCleanup(p.stop)
+            else:
+                self.select_backend(backend)
             p = maya.write_config_ling(a, pc, meta or {}, gguf, tok, ctx, "f16", drafting, td, td,
                                        mm if mmproj else None, maya.ling_table(key) or "local", prev or {}, key)
         return p, json.loads(p.read_text(encoding="utf-8"))
+
+    def select_backend(self, backend: str) -> Path:
+        """select_build_backend for real on a throwaway ROOT (every path it reassigns is put back after the test):
+        this is what the setup itself does in check_pc, and what an engine path is supposed to follow."""
+        saved = {n: getattr(maya, n) for n in ("BUILD", "EXE", "STAMP", "DS4_EXE", "MM3_EXE", "HY4_EXE", "IK2_EXE",
+                                              "LING_EXE")}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(maya, n, v)
+        self.addCleanup(restore)
+        (self.root / "repo").mkdir(parents=True, exist_ok=True)
+        p = mock.patch.object(maya, "ROOT", self.root / "repo")
+        p.start()
+        self.addCleanup(p.stop)
+        maya.select_build_backend(backend)
+        return self.root / "repo"
 
     def test_the_config(self):
         p1, c1 = self.write(args(port=8099), meta={"lib_dirs": ["/cuda/lib64"]})
@@ -590,6 +600,56 @@ class Steps(unittest.TestCase):
         p.unlink()
         _, c = self.write(args())                       # (NVIDIA: as before, the engine's own default)
         self.assertNotIn("--reserve-gb", c["args"])
+
+    def test_the_engine_path_follows_the_backend(self):
+        """The card fix: an AMD build lands in build-hip (as every other family's does), so Ling's engine path has to
+        follow the backend too - select_build_backend left LING_EXE on build/, which is the one file nothing wrote."""
+        root = self.select_backend("hip")
+        self.assertEqual(maya.LING_EXE, root / "build-hip" / "saguaro-ling")
+        self.assertEqual(maya.exe_for_target(maya.LING_TARGET), root / "build-hip" / "saguaro-ling")
+        maya.select_build_backend("cuda")               # (NVIDIA and the Mac keep the folders they had)
+        self.assertEqual(maya.LING_EXE, root / "build" / "saguaro-ling")
+        self.assertEqual(maya.exe_for_target(maya.LING_TARGET), root / "build" / "saguaro-ling")
+
+    def build_writes_the_engine(self, conf, build, *rest, **kw):
+        """cmake_steps's stand-in: the compiler writes the target's program into the folder it was configured with."""
+        exe = maya.BUILD / build[build.index("--target") + 1]
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("ELF")
+        return None
+
+    def test_the_amd_build_says_the_file_it_built(self):
+        """mortar 12-02: 'Compiling Saguaro for AMD gfx1201 ...', '[ok] engine compiled: build/saguaro-ling' - a file
+        the HIP build never wrote (it wrote build-hip/saguaro-ling) - and step 4's 'the engine was not built' on the
+        same wrong path.  One path now, and it is the file the build really produced."""
+        root = self.select_backend("hip")
+        rocm = root / "rocm"
+        pc = {"backend": "hip", "archs": ["gfx1201"], "rocm": str(rocm), "gpus": [{"index": 0}]}
+        with mock.patch.object(maya, "WIN", False), \
+                mock.patch.object(maya, "pick_cmake", return_value="cmake"), \
+                mock.patch.object(maya, "hip_toolchain", return_value=(rocm, rocm / "llvm/bin/clang++",
+                                                                       rocm / "bin", {})), \
+                mock.patch.object(maya, "cmake_steps", side_effect=self.build_writes_the_engine) as steps:
+            meta = maya.compile_engine_hip(pc, root / "llama", "source-sha", target=maya.LING_TARGET)
+        conf, build_cmd = steps.call_args.args[:2]
+        self.assertEqual(str(root / "build-hip"), conf[conf.index("-B") + 1])      # (configured into the HIP folder)
+        self.assertEqual(build_cmd[build_cmd.index("--target") + 1], maya.LING_TARGET)
+        self.assertEqual([s for s in self.said if s.startswith("engine compiled:")],
+                         [f"engine compiled: {root / 'build-hip' / 'saguaro-ling'}"])
+        self.assertTrue(maya.LING_EXE.is_file())                       # (step 4's exists() now finds it)
+        self.assertEqual(maya.exe_for_target(maya.LING_TARGET), maya.LING_EXE)
+        self.assertEqual((meta["backend"], meta["targets"]), ("hip", ["saguaro-ling"]))
+
+    def test_the_amd_config_names_the_hip_engine(self):
+        """And the config it writes starts that same file: a server started from a config pointing at build/ would
+        find no engine on an AMD PC."""
+        card = {"backend": "hip", "gpus": [{"index": 0, "name": "Radeon RX 9070 XT (gfx1201)", "arch": "gfx1201",
+                                           "vram_gb": 16.0, "vendor": "amd"}]}
+        p, c = self.write(args(backend="hip"), pc=card, backend="hip")
+        self.assertEqual(c["exe"], str(self.root / "repo" / "build-hip" / "saguaro-ling"))
+        p.unlink()
+        _, c = self.write(args())                   # (NVIDIA: unchanged - the engine in build/)
+        self.assertEqual(c["exe"], str(self.root / "repo" / "build" / "saguaro-ling"))
 
     def test_memory_for_the_fit(self):
         # NVIDIA: the cards' VRAM and the PC's RAM, as before

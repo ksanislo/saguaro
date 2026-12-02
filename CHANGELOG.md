@@ -29,6 +29,13 @@ Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
   (address space only - memory still follows the conversation), and `--drafting auto` is the default again: on a
   4x Tesla T4 (Maya-S, 131072 context) the engine measured 25.2 tok/s without drafting and 32.0 with it (+27%) and
   keeps it on.
+- **Ling-3.2-air on AMD:** `saguaro-ling` builds for ROCm (HIP) and the setup offers Ling on an RDNA 3 / 3.5 / 4 GPU
+  on Linux, as the other engines: on an RX 9070 XT (16 GB, 32K context offered) Maya-S read a 2K prompt at
+  ~1800 tokens/s and wrote at 37.5 tokens/s ([LING.md](docs/LING.md)).
+- **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** `saguaro-ling` builds for sm_61 - the last
+  Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
+  shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
+  the setup takes compute capability 6.1 again (6.0 stays refused).
 
 ### Saguaro 1.2.6 (2026-12-02)
 
@@ -69,19 +76,6 @@ Based on Project Maya v1.1.88.
   prompts ~280-350; with an AMD card beside the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`:
   an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
    ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
-- **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** saguaro-ling builds for sm_61 again - the last
-  sm_70+ device constructs its sources compile are guarded for a pre-Volta device pass: the two WMMA attention
-  kernels of `src/hy4/hy4_kernels.cu` (attn_tc, attn_flash) keep their bodies behind `__CUDA_ARCH__ >= 700` and
-  `__trap()` below it, where they are never launched (`attn_tc_on()` and `attn_flash()` want compute capability 7 -
-  the token windows take `attn2_kernel`'s F32 sums and the prompt path its two GEMMs), and its tensor-parallel
-  mailbox wait spins plainly without `__nanosleep`, as src/ik2's does; the DSA indexer's `__match_any_sync` had come
-  in by shuffles. L3's own kernels were per-device gated already (ds4_iq.cu's wg F32 kernels and DP4A rows,
-  ling_kernels.cu's mla_dec falling back to glmd::mla_dec, glmd_batch's mla_prompt_f32). `tools/check_pre75.py` reads
-  the tier as its build gate now - the scan set gained saguaro-ling, its three CUDA tests and the libraries they link
-  (86 files scanned, now 152) - and the setup takes compute capability 6.1 again (6.0, no DP4A, stays refused);
-  [LING.md](docs/LING.md) and the Models page say second-class Pascal again. The sm_61 build and a P40 smoke are the
-  card items (CUDA older than 13: CUDA 13 dropped Pascal).
-
 **Known issues**
 
 - Ling-3.2-air: drafting is off by default (`--drafting auto` or `mtp` turns it on by hand): with the growing K/V
