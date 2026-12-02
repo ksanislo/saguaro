@@ -168,9 +168,13 @@ together. What proves the batch path actually ran, in the engine log (`./saguaro
 ```
 INFO ... batch_slots=2 ...                                   the engine took the slots (no refusal line above it)
 strata metal: 2 batch slots answer from their own state sets  the window cut its per-slot state
-BADM 0 1 / BADM 1 1                                           each admission continues in the batch windows
-BT 0 <tok> / BT 1 <tok> alternating                           one token per step, from both slots, till BDONE
+saguaro batch: N windows, avg R rows, ...                     the batch windows stepped till both requests ended
 ```
+
+The BADM / BT protocol lines run too (`BADM 0 1`, then `BT 0 <tok>` / `BT 1 <tok>` alternating to BDONE), but
+they ride the engine-to-server control pipe: they are what the server reads, and they are in neither the engine
+log nor `./saguaro.sh --report` (the Mac card). What you can see is the three lines above and the two streams
+advancing.
 
 `./saguaro.sh --bench` prints the 2-chat row (with no slots it prints
 `(2, 4 not measured: this engine runs 1 answer at a time)`, `tools/maya_bench.py`). Fallback: drop `--parallel`
