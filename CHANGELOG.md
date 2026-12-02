@@ -51,6 +51,12 @@ Based on 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + o
   said on stderr. `PAUSE keep` (a slice's first cut) is the set-the-prompt-aside ask the default slot keep
   (`SAGUARO_DS4_SLOT_KEEP`) already is. `SAGUARO_DS4_KEEP_READ=0` drops both the read's keep and the words: no
   word promises a cut that would lose what it read, and reads stay uncut as before.
+- **Ling-3.2-air: `<|role_end|>` no longer prints into the answer:** a 12-02 card run (a 270K-token prompt, past the
+  trained length) ended its answer with the text of the model's own turn-end marker. The engine stops on that token -
+  but it sends it over the wire first, as every engine does, and the server's stop lists had never learned Ling's
+  marker. It joins them now: the id, and the text too (a model past its trained length can spell such a marker out
+  of ordinary pieces, the case GLM's `<|user|>` has) - the answer ends at the marker and finishes `stop`, and a `<|`
+  that is not the marker still reaches the client.
 
 ### Saguaro 1.2.7 (2026-12-02)
 

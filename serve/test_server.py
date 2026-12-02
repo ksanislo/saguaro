@@ -408,6 +408,48 @@ class SpelledStopMarker(unittest.TestCase):
         self.assertEqual(self.answer("a <|b|> and x<|use"), ("a <|b|> and x<|use", "length"))
 
 
+class LingRoleEnd(unittest.TestCase):
+    """Ling-3.2-air ends its turns with <|role_end|>.  Its engine stops on that token but sends it (the wire every
+    engine speaks), so the server must end the answer there and keep the marker out of the text - as one CONTROL
+    token and spelled out of ordinary bytes alike (the 12-02 270K run wrote it after a loop and it reached the
+    client); and a '<|' that is not the marker must still reach the client."""
+
+    class LingTok(ByteTokenizer):
+        SPECIALS = ByteTokenizer.SPECIALS + ["<|role_end|>"]
+        special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+        special_ids = {}          # (the pack's GGUF keys hold no "eos" word: the server's eos_ids is its stop_ids)
+
+    class Out(MockEngine):
+        def __init__(self, tok, ids):
+            super().__init__(tok, "", max_context=CTX)
+            self.script = list(ids)          # whatever the engine streamed, T by T, stop token included
+
+    def answer(self, ids):
+        tok = self.LingTok()
+        svc = Service(self.Out(tok, ids), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        out, done = "", None
+        for kind, v in svc.run(tok.encode("hi"), False, None, 200, {}, threading.Event()):
+            if kind == "event":
+                out += v.text
+            elif kind == "done":
+                done = v
+        return out, done["finish"]
+
+    def test_role_end_token_ends_the_answer(self):
+        tok = self.LingTok()
+        ids = list("... repeated endlessly in a loop.".encode("utf-8")) + [tok.special_tokens["<|role_end|>"]]
+        self.assertEqual(self.answer(ids), ("... repeated endlessly in a loop.", "stop"))
+
+    def test_spelled_role_end_ends_the_answer(self):
+        # no special id ever arrives: the marker stands there spelled out of bytes, and the answer ends there too
+        ids = list("... repeated endlessly in a loop.<|role_end|>and again".encode("utf-8"))
+        self.assertEqual(self.answer(ids), ("... repeated endlessly in a loop.", "stop"))
+
+    def test_lookalikes_pass(self):
+        ids = list("a <|role|> tag and a partial <|role_end".encode("utf-8"))
+        self.assertEqual(self.answer(ids), ("a <|role|> tag and a partial <|role_end", "length"))
+
+
 class LiteralSpecials(unittest.TestCase):
     """A special token's text inside a message (a quoted </think>, a file holding <|user|>, a tool result printing
     </tool_response>) is encoded as text; only what the template writes is a special token."""

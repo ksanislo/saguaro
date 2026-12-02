@@ -3747,6 +3747,9 @@ class Service:
                             # ERNIE-5.5-Flash with <|ernie:im_end|> (and would start the next turn with <|ernie:im_start|>)
                             (_special_ids("<|ernie:im_end|>") + _special_ids("<|ernie:im_start|>") + _special_ids("<|ERNIE_MASK|>")
                              if getattr(template, "ernie", False) else []) +
+                            # Ling-3.2-air with <|role_end|>: its engine stops on that token but sends it (the wire
+                            # every engine speaks), so the server ends the answer here - the marker's text is not it
+                            _special_ids("<|role_end|>") +
                             # Inkling 2 with <|content_model_end_sampling|>
                             _special_ids("<|content_model_end_sampling|>"))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (SAGUARO_DS4_RESTORE_POINTS)
@@ -3754,9 +3757,10 @@ class Service:
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
         self.ds_assistant_id = (_special_ids("<｜Assistant｜>") or [None])[0]
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
-        # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
+        # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.  Ling's
+        # <|role_end|> rides here too: past its trained length the 12-02 run let the marker through into the answer.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
-                                       "[e~[", "]~b]")
+                                       "[e~[", "]~b]", "<|role_end|>")
                            if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows - GLM at High can plan for 14k+ tokens
