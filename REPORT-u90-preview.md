@@ -55,3 +55,147 @@ change decode speed and tier layout, not the rows; the only answer-changing knob
 HIP-hy4) restore builds we care about. The biggest regression risk is `714c47067`'s kernel rebuild (claims
 instruction identity on sm_70 for the non-Q2_0/MXFP4 kernels - our T4/P40/V100/gfx1201 ik2 builds should be
 compared and benched).
+
+## 2. The trial merge: v1.1.90 into dev, hunk by hunk
+
+Done as the plan says, in this worktree: branch `u90-trial-merge` at dev's tip, `git merge --no-commit --no-ff
+v1.1.90`, analysed, then `git merge --abort`; the scratch branch was deleted and the worktree is back at
+`saguaro/q1-u90-preview` @ `3cc532d49` clean. (INFO: the repo has rerere on, and the trial run recorded preimages
+for the 23 conflicted paths in the shared rr-cache - new preimages, no cached resolution replayed; the real
+u90-merge will start from the same fresh conflicts. The full ours/theirs hunk dumps of the four big files are in
+`scratch/u90-preview/*.hunks.txt`, untracked.)
+
+Git saw the rename layer's `maya.py -> saguaro.py` move: upstream's `maya.py` hunks landed as conflicts in
+`saguaro.py` (14 hunks), not as a modify/delete. Result: **21 content conflicts + 2 modify/delete**, and a good
+part of the 46 touched files merged clean. The 150 conflict hunks are dominated by one mechanical cause: our tree
+renamed the very lines upstream edits (SAGUARO_* env names, "saguaro-ik2", "saguaro:" texts), so whole tables and
+headers collide as blocks even where the upstream change is one sentence.
+
+Clean auto-merges (new upstream files - they arrive under upstream names and need the rename pass - first):
+`include/maya/gpu_kernel.h`, `include/maya/sycl_compat/{cuda_runtime.h,cublas_v2.h,cuda_fp16.h,cuda_fp8.h,intrinsics.hpp}`,
+`src/platform/sycl_onemkl_shim.cpp`, `tests/sycl_compat_test.cpp`, `tools/test_setup_intel.py`;
+clean content merges: `include/maya/kernels/glm_batch.hpp`, `serve/server.py` (the 3-line `not in ("metal","intel")`
+gpu_list gate + telemetry intel flag), `serve/telemetry.py` (the `_WinIntelGpu`/`_IntelDrm` monitor classes),
+`serve/web/turbo-core.js` (the Neptune scene text), `setup.py` (the oneAPI/oneMKL checks),
+`src/hy4/hy4_vision.cu` (#1368 fix), `src/ik2/ik2_draft.cu`, `src/ik2/ik2_iq_tables.h`,
+`src/kernels/cuda/glm_batch.cu` (the MFMA twin + `mla_attn_path` hook), `src/kernels/cuda/glm_dsa_indexer.cuh`
+(#1431 fix), `tests/hip/glm_prefill_attention.cpp`, `tests/ik2_off_test.cu`, `tests/ik2_tier_test.cpp`,
+`tools/check_hip_compat.py`.
+
+### The 23 conflicts, per hunk
+
+House rule for every one: **keep ours where dev reworked the area, take theirs where it is pure upstream
+behaviour**, and re-run the rename layer over what lands (its settings pass rewrites MAYA_SYCL_* etc. in
+auto-merged files; --check is the gate).
+
+Small files, hunk by hunk:
+
+- `VERSION` (1 hunk): ours (`1.2.6-dev`); theirs' `1.1.90` never lands (house rule).
+- `CHANGELOG.md` (1): block conflict of the whole version section. Ours wins the structure (the Saguaro section,
+  the "kept for compatibility" notes); take theirs' new `## v1.1.89`/`## v1.1.90` blocks verbatim under the
+  upstream history heading like u87/u88 did (they quote Arc numbers; brand pass leaves "Project Maya" credits).
+- `README.md` (2): dev reworked the README around docs/SPEEDS.md and dropped upstream's Quality + Speeds-matrix
+  sections (the u84b merge set this precedent); ours wins both hunks. Upstream's new Arc B580 speed row belongs in
+  our `docs/SPEEDS.md` (manual, with the "Intel Arc preview" note), not back in the README table.
+- `docs/INTEL_ARC.md` (1): one line each side - ours says "This is outside Saguaro. Saguaro's engine has no Intel
+  backend", theirs updates it because that changed upstream. **Take theirs, brand-renamed**: Saguaro's own Intel
+  Arc preview (from this intake) runs Inkling 2 Mini only, not DeepSeek; keep our link sentence.
+- `docs/SETTINGS.md` (2): hunk 1 spans our renamed GLM settings table (dev added the expert-helper/ram-tier rows,
+  renamed MAYA_ -> SAGUARO_); hunk 2 is a 684-line upstream block (DS4 RDNA2 GEMMs, indexer TCs, ...) that dev
+  cut/restructured. Ours wins both; then hand-apply the v1.1.88..v1.1.90 SETTINGS delta: the IK2_* rows new or
+  re-worded (`IK2_VRAM_TRACE`, `IK2_RECENT` + `IK2_RECENT_PCT` with the auto-on default, `IK2_WLEND` +
+  `IK2_WLEND_CHECK`, `IK2_HEADROOM_MB`, `IK2_HOT_POOL`, `IK2_KEEP_EST`, `IK2_LANE_NUMA` re-worded, `IK2_LANE_ROWS`,
+  `IK2_AHEAD` (4 on Intel-hfetch), `IK2_HFETCH`, the Intel `IK2_HOT`/`IK2_HOT_PRIOR`/`IK2_HOT_CORE` sentence), the
+  `SAGUARO_GLM_PRESTAGE` re-wording, and the `SAGUARO_GLM_PREFILL_ATTN` row's new CDNA `mfma` value. The bare
+  IK2_* rows go in as-is (house rule: bare IK2_* stay bare unless dev already renamed them - `IK2_LANE_NUMA` did
+  on dev, see the ik2_lane.cpp hunk).
+- `serve/web/chat-view.js` (1): import lines. Ours wins (dev's turbo imports `CODING_IDEAS, TURBO_DROPS, ...,
+  turboToggle`, `MenuLabel`); theirs renamed the idea constant to `THREE_SCENE_PROMPT` - reconcile with the
+  auto-merged `turbo-core.js` (it now defines `THREE_SCENE_PROMPT`; dev's `turbo-core.js` carries its own TURBO_*
+  set): keep our imports, port the Neptune-text change into our turbo ideas surface; do not import a symbol our
+  chat-view does not use.
+- `src/core/glm_prefill.cu` (1): a comment block only (ours' SAGUARO_ names vs theirs' same comment + the mfma
+  sentence). Ours' text + append theirs' two mfma clauses, renamed `SAGUARO_GLM_PREFILL_ATTN=mfma`; the code hunks
+  (the MFMA twin's selection, `mla_mfma_supported()`) merged clean into this file.
+- `src/ik2/ik2_cpu.cpp` (1): ISA detect. Ours is dev's three-level `isa_level()` **with the AVX1 tier for our
+  Sandy/Ivy-Bridge Xeons** (no upstream equivalent); theirs is `9f83b529e`'s new `Form` enum + MSVC `__cpuid`
+  detection + `IK2_LANE_ROWS` override for Windows/Intel. Union: keep our AVX1 level, fold theirs' MSVC path and
+  the lower-form override into it; losing the AVX1 tier would strand our lane CPUs.
+- `src/ik2/ik2_kernels.cuh` (2): h1 our `experts_down(..., cls, want)` signature vs upstream's per-type split +
+  the `#ifdef MAYA_USE_SYCL` `xe_q8_rows_set`/`xe_attn_set` hooks - keep our signature, take the per-type
+  declarations and the SYCL hooks. h2 the ggml type-id constants: take theirs (adds `kMXFP4 = 39`, `kQ2_0 = 42`,
+  `kIQ3_S`, `kIQ2_S`) and keep our `kQ5_0 = 6`.
+- `src/ik2/ik2_lane.cpp` (1): `numa_parts()`. Take theirs' logic (placement computed once, and skipped for a
+  process confined by taskset/container CPU sets - exactly what our pr-eval notes asked to protect) but keep our
+  env name `SAGUARO_IK2_LANE_NUMA` (dev renamed this one knob; do not reintroduce the bare upstream spelling).
+- `src/ik2/ik2_off.cu` (1): theirs adds `off_fetch_plan_win()` (b8182120a hfetch planning); ours has nothing
+  there. Take theirs (rename the launch macro), guard it with the Intel block as upstream does.
+- `src/ik2/ik2_off.cuh` (1 whole-file block): the header diverged only by our renames/dev notes vs theirs' 9 new
+  hfetch lines. Ours wins; port theirs' declarations at the same places (the file is inside the CUDA/HIP
+  compile for all backends - the hfetch decls must not sit outside their guard for NVIDIA builds).
+- `src/ik2/ik2_tier.hpp` (1): the `IK2_TIER_ORDER` comment gains `"looped" 2` (95f7398b1) - take theirs' line,
+  keep our SAGUARO_ mention spelling.
+- `tools/ik2_fit.py` (1 whole-file block): dev rewrote the file (Inkling 2 Small + Strata packs, AMD reserve,
+  our wording); upstream's change here is ca6337556's 4-line Intel delta. Ours wins; the Arc fit delta is not
+  ported (no Arc card in the fleet; open question).
+- `tests/ik2_kernels_test.cu` (7): union. Take theirs' grown decode/reference/mixed/N tables (16 types incl.
+  Q2_0/MXFP4) and the `#ifdef MAYA_USE_SYCL test_xe_q8/test_xe_attn` calls; keep ours' Q5_0 coverage and the
+  `SAGUARO_IK2_PASCAL` block (hunk 7's tail) - our P40 test surface.
+- `CMakeLists.txt` (2): h1 (mm3 arch message + the whole ik2 arch block): ours' renamed message line wins, take
+  theirs' new SYCL/ik2 build block after the rename decisions of section 3 (our ik2 target is `saguaro-ik2`; the
+  new `maya_sycl_runtime`/`maya-onemkl` helper targets follow the kept-names convention, section 3). h2: our
+  `saguaro-qfn` external-project block stays untouched by the merge's intent; take theirs' union hunk (the
+  `cmake/glm_dsa.cmake` include + the MSVC+SYCL `/arch:AVX512` VNNI/VBMI fixup).
+- `tests/ik2_mail_test.cu` and `tools/test_port_portability.py` (modify/delete: deleted in HEAD, modified by
+  v1.1.90): dev's tree has never carried these two files (no path touched in first-parent history since the
+  merge-base); theirs' changes are one line each (`ik2_mail_test` bump, `__builtin_LINE` in the portability
+  check). **Keep them deleted** - u87/u88 did the same; the portability-check change is moot for us since the
+  check lives in our CI differently.
+
+The four files with real work:
+
+- `saguaro.py` (14 hunks; upstream's `maya.py` Intel + Ling-parity blocks vs dev's setup rework - qfn family,
+  T4/RDNA refusal wording from the review findings, drafting options, bench harness): per hunk - (1)
+  `select_build_backend`: ours, add the `"intel": "build-sycl"` entry under our exe names; (2) the 183-line
+  Intel block (`INTEL_MODELS_ONLY`, oneAPI lines, `check_intel_pc`): take theirs, hand-renamed, under our
+  `check_metal_pc`; (3) `check_pc` ik2 refusal: ours (review finding 2's Linux wording) plus theirs' hy4-on-
+  Windows clause is theirs' block - keep ours; (4) metal rebuild targets: ours; (5) the "loading takes" setup
+  texts: ours + theirs' one Intel line; (6) the bench harness: ours (our plan_prompts/plan_parallel work), port
+  the `S.intel_gpus()` selector where bench runs; (7) Intel model default + `INTEL_MODELS_ONLY` fail: take
+  theirs' port; (8) `write_config_ik2`: ours (our `ik2_drafting`/`ik2_default_drafting` shape), take the
+  `ngpu`/`--gpus` clause if our version lacks it; (9) the 35-line vram/amd/intel setup block: port into our
+  `setup_ik2`; (10) the not-built refusal texts: ours + the Intel clause; (11) the 435-line upstream setup
+  section (drafter/tokenizer/vision steps + Intel guards): ours wins (dev's drafter/vision step functions), port
+  the `if intel:` guards; (12) `--backend` choices: union - add `intel`; (13) `--check` model pick for
+  Intel-without-`--model`: take theirs' line; (14) the Metal line + new Intel "can run" line: both.
+- `serve/model_pull.py` (3): dev redesigned the catalog (fit notes, cards/ram_gb read here, our `Q.IK2_QUANTS`
+  with the Strata packs). Ours wins all three; port only the backend-gating shape (`backend not in ("hip",
+  "metal", "intel")` on the hy4 downloads, `_nvidia_ccs(backend)` parameter, the discrete-Arc filter) - not
+  theirs' `DS4_OTHER`/`GLM_EXL3`/cyber-frost listing block, which our catalog already covers its own way.
+- `serve/models.py` (2): h1 union: keep ours (the qfn family branch) and add theirs' new
+  `family == "ik2" and cfg.get("backend") == "intel"` branch (draft none, images False); theirs' hy4/ling
+  branches conflict with our diverged hy4 (elastic) state - ours stands for those families. h2: take theirs
+  (discrete `SU.intel_gpus()` for the models page), it layers over our line cleanly.
+- `src/ik2/ik2_main.cu` (51) and `src/ik2/ik2_kernels.cu` (65): the two hardest, and the bulk of the real merge
+  work. Theirs brings: the Windows pin-budget tier planning (fc8b16766, inside `_WIN32` guards), the
+  IK2_RECENT/WLEND/HOT_POOL/KEEP_EST tier + calibration machinery and the `"looped"` tier order (main.cu hunks
+  13/26/27/35/42/43/44/45/49/50), the `IK2_VRAM_TRACE`/allocation rework (392dd473b), the Intel guard blocks
+  (ca6337556 - prompt expert batching, hfetch, Q2_0/MXFP4 read paths), and in kernels.cu the whole
+  `714c47067` per-type kernel instantiation split. Ours brings: the elastic-ctx VMM pools and `kv_take`
+  (hunk 45's ours side), lane parity + `g_two` split work, `SAGUARO_IK2_HOST_STAGE`/`SAGUARO_IK2_ALLOC` host
+  staging, `SAGUARO_IK2_LT_STORE`, `SAGUARO_IK2_PF_GPU1=1` prompt experts on GPU 1 (hunk 17), the Pascal sm_6x
+  ik2 kernels, the keepread/P125l pause machinery's READY words (i3), Strata-pack quant types in the row dots
+  (kernels.cu hunks 3/4/6), and the renamed log lines. Per-hunk choice: **ours wins every hunk inside a reworked
+  area** (elastic pools, split/peer hand-offs, drafting estimates, setup/load lines, log texts); **theirs' new
+  feature blocks (recent staging, work-buffer lending, hot-pool, keep-est, vram-trace, per-type kernels) are
+  ported forward on top of our structure**, each kept inside its own platform guard so NVIDIA/AMD Linux code
+  paths stay byte-unchanged except where a default flips (recent/wlend/keep-est in the bus-fetch mode, which is
+  a deliberate upstream default and needs the card rows of section 5). kernels.cu: adopt theirs' per-type
+  kernel structure wholesale (it is the regression fix and the identity claim is verifiable by SASS compare),
+  then re-port our Strata-pack types and Pascal kernels into it - this single re-port is where a u90-merge
+  branch earns its keep; both files want a review pass that diffs our feature list (i3's keep gate, elastic
+  `kv_take`, `PF_GPU1`, Pascal) against the merged result before any build is trusted.
+
+Also worth the manager's note: none of the four pr-eval-3 take-now ports (#1412 #1413 #1417 #1428) is an
+ancestor of v1.1.90 either, so a pr-take branch landed before the u90-merge conflicts the same way u88's did;
+merging u90 first and re-landing pr-take-3 after (the u88 order) is the cheaper order.
