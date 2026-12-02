@@ -103,6 +103,9 @@ struct Options {
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
     int lookahead = -1;              // -1: auto (measure & keep if faster), 0: off, 1: on
+    int parallel = 1;                // --parallel N (serve): N conversations at once on the elastic K/V reservation
+                                     // (READY multi=<n>); 1 keeps every path exactly as a solo run; N>1 wants elastic
+                                     // KV, one GPU and no --tp (the load says where it refuses)
     bool direct_io = false;          // buffered SSD reads by default (wins on NVMe under cgroup caps); --direct opts in
     bool recalibrate = false;        // ignore cached per-PC calibration and re-measure
     bool no_profile = false;         // disable default expert placement profile
@@ -208,6 +211,17 @@ public:
 
     void reset();
 
+    // ---- conversations (--parallel N, L9) ----
+    // One serve request runs in one conversation; the bound conversation's state is the live state every call
+    // below acts on (its KDA states, its MLA rows inside its own span of the elastic reservation, its drafter
+    // cache and hidden ring, its rope level and drafter history).  conv_bind(s) parks the bound conversation's
+    // host-side parts in its slot and picks up s's, repointing the per-conversation device buffers - pointer
+    // swaps and one rope-level write, no row copies - so a conversation stands exactly where its last piece
+    // or token left it.  Solo (parallel 1) is conversation 0 bound at load and every path sees today's pointers.
+    int conv_count() const { return o_.parallel > 1 ? o_.parallel : 1; }
+    int conv_bound() const { return bound_conv_; }
+    void conv_bind(int s);   // (s in [0, conv_count()); s == bound: does nothing)
+
     const float* step(int token, int pos);
 
     const float* prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host = nullptr,
@@ -261,6 +275,12 @@ private:
         float* conv_bak = nullptr;
         float* state_tmp = nullptr;
         float* w_kda_buf = nullptr;
+        // --parallel (L9): one state / conv-history set a conversation (conv_init allocates and zeroes them;
+        // [0] is the two above, so a solo run reads and writes exactly the buffers it always had).  conv_bind
+        // repoints state / conv_state at the bound conversation's set; conv_bak / state_tmp stay shared scratch
+        // (a window's contents only ever matter inside the step that wrote them).
+        std::vector<float*> state_c;
+        std::vector<float*> conv_state_c;
         // MLA
         Mat wqm, wkva, wkb, wvb, wgate, wom;
         const float* kv_a_norm = nullptr;
@@ -336,21 +356,33 @@ private:
         // elastic state (src/ling/ling_vmm.hpp, CUDA only): one VA reservation for this GPU's MLA lat/k_pe caches
         // (backed token-by-token as conversations grow) and one for the expert pool (granules given back as the
         // context grows).  Region handles index by granule: 0 = not backed.  All zero with elastic off.
+        // --parallel (L9): the reservation holds one span a conversation (ling_elastic.hpp's reserve_span_multi):
+        // every KV region names its conversation and the backing follows it; the expert pool's regions are shared
+        // and carry conv 0 (never filtered).
         struct ElasticRegion {
             uint64_t off = 0;          // byte offset of the region inside the reservation (granule-aligned)
             uint64_t cap = 0;          // bytes the region may take
             uint64_t mapped = 0;       // bytes backed so far (a granule multiple; the pool shrinks from its top)
             uint64_t row = 0;          // bytes a position (KV regions; 0 for expert-pool regions)
+            int conv = 0;              // the conversation this KV region belongs to (pool regions: 0)
             std::vector<uint64_t> h;   // granule i -> physical handle (0: not backed)
         };
         uint64_t kv_base = 0, pool_base = 0;
         size_t kv_va = 0, pool_va = 0, gran = 0;
         size_t kv_lat_row = 0, kv_kpe_row = 0;    // bytes a position of lat / of k_pe
-        int kv_drafter_reg = -1;                  // kv_reg index of the drafter's lat region (kv_reserve_gpu
-                                                  //  registers it inside this GPU's reservation; -1: no drafter here)
-        int64_t kv_backed = 0;                    // tokens backed across every kv_reg region
+        int kv_drafter_reg = -1;                  // kv_reg index of conversation 0's drafter lat region
+                                                  //  (kv_reserve_gpu registers it inside this GPU's reservation;
+                                                  //  -1: no drafter here; conversation s's: + s * kv_rpc)
+        size_t kv_rpc = 0;                        // kv_reg regions one conversation spans (2 a MLA layer + the
+                                                  //  drafter's pair); the conversation-c regions sit at
+                                                  //  reg + s * kv_rpc (the spans concatenate in conversation order)
+        int el_tmp = -1;                          // (scratch: kv_reserve_gpu registers conversation s > 0's pairs
+                                                  //  through it - only conversation 0's indices live in the layers)
+        std::vector<int64_t> kv_backed;           // tokens backed across the conversation's kv_reg regions,
+                                                  //  a conversation (solo: one entry, exactly today's single count)
         std::vector<ElasticRegion> kv_reg;        // 2 regions per MLA layer on this GPU (lat, k_pe), in layer order,
-                                                  //  then the drafter's pair when this GPU hosts it
+                                                  //  then the drafter's pair when this GPU hosts it - once per
+                                                  //  conversation, conversation order (reserve_span_multi)
         std::vector<ElasticRegion> pool_reg;      // 1 region per trunk moe layer on this GPU (its VRAM slots)
         k::RopeLevel* d_rope = nullptr;           // device rope level the KV/q rope kernels read (elastic YaRN)
         std::vector<void*> dev_allocs;
@@ -433,13 +465,20 @@ private:
         int* d_max_rows = nullptr;
         int* h_max_rows = nullptr;
         uint8_t* h_pf_stage[2] = {nullptr, nullptr};
-        // CUDA graphs
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t graph_exec = nullptr;
-        bool graph_ready = false;
-        cudaGraph_t wgraph[kMaxWin] = {};
-        cudaGraphExec_t wgraph_exec[kMaxWin] = {};
-        bool wgraph_ready[kMaxWin] = {};
+        // CUDA graphs.  --parallel (L9): the graphs bake the bound conversation's state pointers, so they live
+        // a set a conversation - each one captured on its conversation's own steps and replayed only while that
+        // conversation is bound (the shared decode scratch is the same every set launches through; only one
+        // conversation is ever in flight on a card).  A pool give-way kills every set (n_res is baked too).
+        // Solo is set 0 and the whole thing behaves exactly as the single graph pair before.
+        struct GraphSet {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t graph_exec = nullptr;
+            bool graph_ready = false;
+            cudaGraph_t wgraph[kMaxWin] = {};
+            cudaGraphExec_t wgraph_exec[kMaxWin] = {};
+            bool wgraph_ready[kMaxWin] = {};
+        };
+        std::vector<GraphSet> gsets;   // one a conversation, always >= 1 (gsets[0]: today's graphs)
     };
 
     struct MtpWeights {
@@ -452,6 +491,8 @@ private:
         int8_t* eh_q = nullptr;
         float* eh_d = nullptr;
         float* hring = nullptr;
+        std::vector<float*> hring_c;   // --parallel (L9): one hidden ring a conversation ([0] = hring; conv_init
+                                       //  allocates the rest; conv_bind repoints hring at the bound one's)
         float* h_tmp = nullptr;
         static constexpr int kRing = 256;
     };
@@ -460,6 +501,22 @@ private:
         Layer* l = nullptr;
         std::vector<int> owners;
         int sl_first = 0;
+    };
+
+    // --parallel (L9): the host-side part of a parked conversation's state (the device parts are its own KDA
+    // state / conv-history buffers, its span of the elastic reservation and its drafter cache + hidden ring;
+    // its CUDA graphs live in every GPU's gsets[s]).  While a conversation is bound its values are the live
+    // fields below, and this slot waits; conv_bind swaps the two directions (moves, no copies of the pictures).
+    struct ConvState {
+        int rope_level = 0;
+        int rope_delta = 0;
+        int conv_hi = 0;
+        bool conv_mrope = false;
+        int mtp_done = 0;
+        std::vector<int> mtp_tokens;
+        std::vector<float> mtp_pf_h;
+        int mtp_pf_pos0 = 0;
+        std::vector<Image> images;
     };
 
     Config c_;
@@ -539,6 +596,12 @@ private:
     std::thread warmup_thread_;
     std::atomic<bool> warmup_done_{true};
     std::string last_kernel_;
+    // --parallel (L9): the conversations.  bound_conv_'s host-side state lives in the live fields above (the
+    // parked ones in convs_[s]); solo is conversation 0, convs_ one entry, and nothing ever swaps.
+    std::vector<ConvState> convs_;
+    int bound_conv_ = 0;
+    void conv_init();   // load: the extra conversations' KDA buffers / drafter rings (the reservation itself
+                        //  was laid out for them by kv_reserve_gpu)
 
     void* dev_alloc(Gpu& g, size_t bytes);
     void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)

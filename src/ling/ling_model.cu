@@ -331,53 +331,67 @@ static bool ling_env_on(const char* name, bool dflt) {
 // how the card rerun 12-02 03:35 parked it one pair past the reservation: +452984832 was the reservation's end).
 void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b, bool with_drafter) {
     const size_t gran = gp.gran;
+    const int n_conv = std::max(1, o_.parallel);   // (--parallel: one span a conversation; 1 = today's layout,
+                                                   //  pinned byte-identical by tests/ling_unit_test.cpp)
     gp.kv_lat_row = lat_row_b;
     gp.kv_kpe_row = kpe_row_b;
     int n_mla = 0;
     for (int il = gp.l0; il < gp.l1; ++il)
         if (!c_.kda[il]) ++n_mla;   // (c_.kda, not l.kda: the layer threads set that after this)
-    const elastic::Span sp = elastic::reserve_span((size_t) o_.ctx, lat_row_b, kpe_row_b, gran, n_mla, with_drafter);
+    const elastic::MultiSpan sp =
+        elastic::reserve_span_multi((size_t) o_.ctx, lat_row_b, kpe_row_b, gran, n_mla, with_drafter, n_conv);
+    gp.kv_rpc = sp.regions_per_conv;
     auto add = [&](const elastic::Region& r0, const elastic::Region& r1, int* slot) {
         Gpu::ElasticRegion e0;
         e0.off = r0.off;
         e0.cap = r0.cap;
         e0.row = lat_row_b;
+        e0.conv = (int) (gp.kv_reg.size() / gp.kv_rpc);
         e0.h.assign(r0.cap / gran, 0);
         Gpu::ElasticRegion e1;
         e1.off = r1.off;
         e1.cap = r1.cap;
         e1.row = kpe_row_b;
+        e1.conv = e0.conv;
         e1.h.assign(r1.cap / gran, 0);
         *slot = (int) gp.kv_reg.size();
         gp.kv_reg.push_back(std::move(e0));
         gp.kv_reg.push_back(std::move(e1));
     };
-    size_t k = 0;
-    for (int il = gp.l0; il < gp.l1; ++il) {
-        if (c_.kda[il]) continue;
-        add(sp.regions[k], sp.regions[k + 1], &layers_[(size_t) il].el_kv);
-        k += 2;
+    // Conversation 0's regions take the layer's el_kv (as ever); conversation s > 0's same-layer regions sit at
+    // el_kv + s * kv_rpc (the spans concatenate in conversation order - conv_bind repoints the layers there).
+    for (int c = 0; c < n_conv; ++c) {
+        size_t k = sp.base(c);
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            if (c_.kda[il]) continue;
+            add(sp.regions[k], sp.regions[k + 1], c == 0 ? &layers_[(size_t) il].el_kv : &gp.el_tmp);
+            k += 2;
+        }
+        if (with_drafter)
+            add(sp.regions[k], sp.regions[k + 1],
+                c == 0 ? &gp.kv_drafter_reg : &gp.el_tmp);   // (backed by the same start span as the trunk's)
     }
-    if (with_drafter)
-        add(sp.regions[k], sp.regions[k + 1], &gp.kv_drafter_reg);   // (backed by the same start span as the trunk's)
     if (!vmm::reserve(&gp.kv_base, sp.va, gran))
         throw std::runtime_error("saguaro ling: CUDA" + std::to_string(gp.dev) +
                                  ": could not reserve the context's address space for the elastic K/V");
     gp.kv_va = sp.va;
-    gp.kv_backed = 0;
+    gp.kv_backed.assign((size_t) n_conv, 0);
 }
 
-// Back tokens [cur, tok_end) in every KV region of this GPU: every chunk is taken from the driver and HELD before
-// any of it is mapped (strata's vmm_grow.hpp order), and the first refusal asks the expert pool for the whole
-// shortfall once before giving up.  false: the room never arrived (the caller fails only its request).
+// Back tokens [cur, tok_end) in every KV region of the BOUND conversation on this GPU (--parallel, L9: the other
+// conversations' spans stand untouched - what is not read is not backed; solo the bound one is conversation 0,
+// the only one, and this is today's exact loop).  Every chunk is taken from the driver and HELD before any of it
+// is mapped (strata's vmm_grow.hpp order), and the first refusal asks the expert pool for the whole shortfall
+// once before giving up.  false: the room never arrived (the caller fails only its request).
 bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
     if (!elastic_kv_ || gp.kv_reg.empty()) return true;
+    int64_t& kv_backed = gp.kv_backed[(size_t) bound_conv_];
     const int64_t cap = o_.ctx;
     if (tok_end > cap) tok_end = cap;
-    if (gp.kv_backed >= tok_end) return true;
+    if (kv_backed >= tok_end) return true;
     set_dev(gp.dev);
     const size_t gran = gp.gran;
-    const int64_t cur = gp.kv_backed;
+    const int64_t cur = kv_backed;
     int64_t target = std::max(tok_end, std::min(cap, std::max<int64_t>(cur * 2, cur + 1024)));
     target = std::min(cap, (target + 127) / 128 * 128);   // (tile-rounded: the MLA kernels read whole tiles of rows)
     for (int attempt = 0; attempt < 16; ++attempt) {
@@ -386,6 +400,7 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
         size_t bytes = 0;
         for (size_t r = 0; r < gp.kv_reg.size(); ++r) {
             const Gpu::ElasticRegion& rg = gp.kv_reg[r];
+            if (rg.conv != bound_conv_) continue;   // (--parallel: only the bound conversation's span grows)
             const uint64_t end_b = std::min<uint64_t>(rg.cap, align_up((uint64_t) target * rg.row, gran));
             for (uint64_t o = rg.mapped; o < end_b; o += gran) need.push_back({r, o});
             bytes += (size_t) (end_b - rg.mapped);
@@ -430,7 +445,7 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
                 rg.h[need[i].off / gran] = got[i];
                 rg.mapped = need[i].off + gran;
             }
-            gp.kv_backed = target;
+            kv_backed = target;
             return true;
         }
         for (size_t j = 0; j < got.size(); ++j) vmm::release(got[j]);   // (a granule the driver will not give:
@@ -446,10 +461,13 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
 // never exceeds what a successful advance backed) keeps its granule, and no kernel of an earlier call can be
 // writing rows above the line the roll-back restores - those rows were not backed when its work was launched.
 void Model::kv_unback_gpu(Gpu& gp, int64_t tok_end) {
-    if (!elastic_kv_ || gp.kv_reg.empty() || gp.kv_backed <= tok_end) return;
+    if (!elastic_kv_ || gp.kv_reg.empty()) return;
+    int64_t& kv_backed = gp.kv_backed[(size_t) bound_conv_];   // (--parallel: the bound conversation's line only)
+    if (kv_backed <= tok_end) return;
     set_dev(gp.dev);
     const size_t gran = gp.gran;
     for (auto& rg : gp.kv_reg) {
+        if (rg.conv != bound_conv_) continue;
         const uint64_t end_b =
             std::min<uint64_t>(rg.mapped, align_up((uint64_t) std::max<int64_t>(tok_end, 0) * rg.row, gran));
         while (rg.mapped > end_b) {
@@ -462,7 +480,7 @@ void Model::kv_unback_gpu(Gpu& gp, int64_t tok_end) {
             rg.mapped -= gran;
         }
     }
-    gp.kv_backed = tok_end;
+    kv_backed = tok_end;
 }
 
 // Give `need_b` of the expert pool back to the driver: the layer with the most giveable slots loses its top ones
@@ -574,13 +592,16 @@ bool Model::pool_back_gpu(Gpu& gp) {
 
 void Model::graphs_off(Gpu& gp) {
     set_dev(gp.dev);
-    if (gp.graph_exec != nullptr) { cudaGraphExecDestroy(gp.graph_exec); gp.graph_exec = nullptr; }
-    if (gp.graph != nullptr) { cudaGraphDestroy(gp.graph); gp.graph = nullptr; }
-    gp.graph_ready = false;
-    for (int wi = 0; wi < kMaxWin; ++wi) {
-        if (gp.wgraph_exec[wi] != nullptr) { cudaGraphExecDestroy(gp.wgraph_exec[wi]); gp.wgraph_exec[wi] = nullptr; }
-        if (gp.wgraph[wi] != nullptr) { cudaGraphDestroy(gp.wgraph[wi]); gp.wgraph[wi] = nullptr; }
-        gp.wgraph_ready[wi] = false;
+    // (--parallel, L9: every conversation's set goes - n_res and the pool's slot tables are baked into all of them)
+    for (Gpu::GraphSet& gs : gp.gsets) {
+        if (gs.graph_exec != nullptr) { cudaGraphExecDestroy(gs.graph_exec); gs.graph_exec = nullptr; }
+        if (gs.graph != nullptr) { cudaGraphDestroy(gs.graph); gs.graph = nullptr; }
+        gs.graph_ready = false;
+        for (int wi = 0; wi < kMaxWin; ++wi) {
+            if (gs.wgraph_exec[wi] != nullptr) { cudaGraphExecDestroy(gs.wgraph_exec[wi]); gs.wgraph_exec[wi] = nullptr; }
+            if (gs.wgraph[wi] != nullptr) { cudaGraphDestroy(gs.wgraph[wi]); gs.wgraph[wi] = nullptr; }
+            gs.wgraph_ready[wi] = false;
+        }
     }
 }
 
@@ -626,7 +647,7 @@ void Model::kv_conv_advance(int64_t tok_end) {
         std::vector<int64_t> was(gpus_.size());   // (what each card backed before this call: the roll-back line)
         for (size_t gi = 0; gi < gpus_.size(); ++gi) {
             Gpu& gp = gpus_[gi];
-            was[gi] = gp.kv_backed;
+            was[gi] = gp.kv_backed[(size_t) bound_conv_];   // (--parallel: the bound conversation's backing)
             if (kv_back_gpu(gp, tok_end)) continue;
             for (size_t rj = 0; rj <= gi; ++rj) kv_unback_gpu(gpus_[rj], was[rj]);
             throw RouteError("ling: out of VRAM growing the context cache past " + std::to_string(tok_end) +
@@ -1241,6 +1262,32 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 CK(cudaMemset(gp.d_rope, 0, sizeof(k::RopeLevel)));   // (level 0 = plain: a prefill before the
             }                                                          //  first reset/raise must not read garbage)
         }
+    }
+
+    // --parallel N (L9): N conversations at once.  Every conversation gets its own span of the elastic K/V
+    // reservation (its drafter pair too - ling_elastic.hpp), its own KDA state / conv-history buffers, its own
+    // drafter cache, hidden ring and rope level, and its own set of CUDA graphs (they bake the bound
+    // conversation's pointers).  The first cut stands on one card, without --tp and on the elastic caches: the
+    // static caches share one row space and the multi-GPU pipeline / tensor parallel bake cross-card launches
+    // that no per-conversation binding here re-points - the lines below say it, and serve never starts.
+    if (o_.parallel > 1) {
+        if (!elastic_kv_)
+            throw std::runtime_error("--parallel " + std::to_string(o_.parallel) +
+                                     " needs the elastic context cache (SAGUARO_LING_ELASTIC_KV=0 or this card "
+                                     "turns it off): one conversation's rows would stand in every one's way");
+        if (o_.tp)
+            throw std::runtime_error("--parallel " + std::to_string(o_.parallel) +
+                                     " with --tp: the tensor-parallel decode is not bound per conversation yet");
+        if (gpus_.size() > 1)
+            throw std::runtime_error("--parallel " + std::to_string(o_.parallel) +
+                                     " runs on one GPU for now (the layer split is not bound per conversation yet)");
+        for (auto& gp : gpus_) gp.gsets.assign((size_t) o_.parallel, Gpu::GraphSet{});
+        convs_.assign((size_t) o_.parallel, ConvState{});
+        std::fprintf(stderr, "ling parallel: %d conversations at once on the elastic context cache "
+                             "(a span and a drafter cache each)\n", o_.parallel);
+    } else {
+        for (auto& gp : gpus_) gp.gsets.assign(1, Gpu::GraphSet{});   // (solo: today's single set, index 0)
+        convs_.assign(1, ConvState{});
     }
 
     // Startup bit-for-bit self-check of fused kernels (refuses start on any mismatch)
@@ -2324,6 +2371,9 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
     }
 
+    // --parallel (L9): the conversations' own buffers (the reservation already holds their spans).
+    conv_init();
+
     // Launch background cuBLAS + kernel warm-up (first request waits cleanly for it)
     start_warmup_async();
 
@@ -2358,11 +2408,13 @@ Model::~Model() {
         set_dev(gp.dev);
         cudaStreamSynchronize(gp.s);
         cudaStreamSynchronize(gp.s_copy);
-        if (gp.graph_exec != nullptr) cudaGraphExecDestroy(gp.graph_exec);
-        if (gp.graph != nullptr) cudaGraphDestroy(gp.graph);
-        for (int wi = 0; wi < kMaxWin; ++wi) {
-            if (gp.wgraph_exec[wi] != nullptr) cudaGraphExecDestroy(gp.wgraph_exec[wi]);
-            if (gp.wgraph[wi] != nullptr) cudaGraphDestroy(gp.wgraph[wi]);
+        for (Gpu::GraphSet& gs : gp.gsets) {   // (--parallel: one set a conversation)
+            if (gs.graph_exec != nullptr) cudaGraphExecDestroy(gs.graph_exec);
+            if (gs.graph != nullptr) cudaGraphDestroy(gs.graph);
+            for (int wi = 0; wi < kMaxWin; ++wi) {
+                if (gs.wgraph_exec[wi] != nullptr) cudaGraphExecDestroy(gs.wgraph_exec[wi]);
+                if (gs.wgraph[wi] != nullptr) cudaGraphDestroy(gs.wgraph[wi]);
+            }
         }
     }
     auto free_layer_host = [&](Layer& l) {
@@ -2460,6 +2512,111 @@ void Model::reset() {
         set_dev(gp.dev);
         rope_apply_level(gp, gp.s);
         CK(cudaStreamSynchronize(gp.s));
+    }
+}
+
+// --parallel (L9), load: conversations 1..N-1 get their own KDA state / conv-history buffers (zeroed - the
+// state a fresh conversation starts from) and the drafter gets its own hidden ring; their MLA rows and
+// drafter-cache rows already have their spans (kv_reserve_gpu laid the reservation out with reserve_span_multi
+// and the layer's conv-s regions sit at el_kv + s * kv_rpc, which conv_bind repoints).  Solo returns at once:
+// nothing extra is allocated and no pointer ever moves.
+void Model::conv_init() {
+    if (o_.parallel <= 1) return;
+    const int n = o_.parallel;
+    const size_t st_elems = (size_t) c_.n_head * (size_t) c_.kda_head * (size_t) c_.kda_head;
+    const size_t cs_elems = (size_t) 3 * (size_t) c_.d_inner() * (size_t) (c_.d_conv - 1);
+    auto grow = [&](Layer& l) {
+        if (!l.kda || l.state == nullptr) return;
+        Gpu& g = gpus_[(size_t) l.dev_idx];
+        l.state_c.assign((size_t) n, nullptr);
+        l.conv_state_c.assign((size_t) n, nullptr);
+        l.state_c[0] = l.state;
+        l.conv_state_c[0] = l.conv_state;
+        for (int s = 1; s < n; ++s) {
+            l.state_c[(size_t) s] = (float*) dev_alloc(g, st_elems * sizeof(float));
+            CK(cudaMemsetAsync(l.state_c[(size_t) s], 0, st_elems * sizeof(float), g.s));
+            l.conv_state_c[(size_t) s] = (float*) dev_alloc(g, cs_elems * sizeof(float));
+            CK(cudaMemsetAsync(l.conv_state_c[(size_t) s], 0, cs_elems * sizeof(float), g.s));
+        }
+    };
+    for (auto& l : layers_) grow(l);
+    if (mtp_loaded_) {
+        grow(mtp_.layer);   // (the MTP block is an MLA layer: grows nothing today; a future KDA drafter is ready)
+        Gpu& gl = gpus_.back();
+        mtp_.hring_c.assign((size_t) n, nullptr);
+        mtp_.hring_c[0] = mtp_.hring;
+        const size_t hb = (size_t) MtpWeights::kRing * (size_t) c_.n_embd * sizeof(float);
+        for (int s = 1; s < n; ++s) {
+            mtp_.hring_c[(size_t) s] = (float*) dev_alloc(gl, hb);
+            CK(cudaMemsetAsync(mtp_.hring_c[(size_t) s], 0, hb, gl.s));
+        }
+    }
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+    }
+}
+
+// --parallel (L9): run conversation `s` as the live one.  The bound conversation's host-side state (rope level
+// and delta, its rows-high-water, the drafter's history and prompt-hidden ring, its pictures) is parked in its
+// slot and s's is picked up - moves, so a conversation's pictures never copy; the KDA layers' state / conv
+// history pointers, the MLA rows' region bases, the drafter's cache rows and hidden ring are repointed at s's
+// sets, and every GPU's rope level becomes s's (its rows stand as s left them: they were never touched while
+// s was away - that is what the per-conversation spans are for).  No cache row moves, ever; solo never calls
+// this (conversation 0 is bound from the load).
+void Model::conv_bind(int s) {
+    if (s == bound_conv_ || convs_.size() < 2 || s < 0 || s >= (int) convs_.size()) return;
+    ConvState& out = convs_[(size_t) bound_conv_];
+    out.rope_level = rope_level_;
+    out.rope_delta = rope_delta_;
+    out.conv_hi = conv_hi_;
+    out.conv_mrope = conv_mrope_;
+    out.mtp_done = mtp_done_;
+    out.mtp_pf_pos0 = mtp_pf_pos0_;
+    out.mtp_tokens = std::move(mtp_tokens_);
+    out.mtp_pf_h = std::move(mtp_pf_h_host_);
+    out.images = std::move(images_);
+    ConvState& in = convs_[(size_t) s];
+    rope_level_ = in.rope_level;
+    rope_delta_ = in.rope_delta;
+    conv_hi_ = in.conv_hi;
+    conv_mrope_ = in.conv_mrope;
+    mtp_done_ = in.mtp_done;
+    mtp_pf_pos0_ = in.mtp_pf_pos0;
+    mtp_tokens_ = std::move(in.mtp_tokens);
+    mtp_pf_h_host_ = std::move(in.mtp_pf_h);
+    images_ = std::move(in.images);
+    const size_t ns = (size_t) s;
+    for (auto& l : layers_) {
+        Gpu& gp = gpus_[(size_t) l.dev_idx];
+        if (l.kda && !l.state_c.empty()) {
+            l.state = l.state_c[ns];
+            l.conv_state = l.conv_state_c[ns];
+        }
+        if (l.el_kv >= 0) {
+            const size_t r = (size_t) l.el_kv + ns * gp.kv_rpc;   // (the spans concatenate in conversation order)
+            l.lat = (void*) (uintptr_t) (gp.kv_base + gp.kv_reg[r].off);
+            l.k_pe = (uint16_t*) (uintptr_t) (gp.kv_base + gp.kv_reg[r + 1].off);
+        }
+    }
+    if (mtp_loaded_) {
+        Gpu& gl = gpus_.back();
+        if (!mtp_.hring_c.empty()) mtp_.hring = mtp_.hring_c[ns];
+        if (mtp_.layer.kda && !mtp_.layer.state_c.empty()) {
+            mtp_.layer.state = mtp_.layer.state_c[ns];
+            mtp_.layer.conv_state = mtp_.layer.conv_state_c[ns];
+        }
+        if (gl.kv_drafter_reg >= 0) {
+            const size_t r = (size_t) gl.kv_drafter_reg + ns * gl.kv_rpc;
+            mtp_.layer.lat = (void*) (uintptr_t) (gl.kv_base + gl.kv_reg[r].off);
+            mtp_.layer.k_pe = (uint16_t*) (uintptr_t) (gl.kv_base + gl.kv_reg[r + 1].off);
+        }
+    }
+    bound_conv_ = s;
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));   // (the level describes the rows the queued work reads: switch it after)
+        rope_apply_level(gp, gp.s);        // (no-op without d_rope: a start below the trained context)
     }
 }
 
@@ -3481,20 +3638,23 @@ const float* Model::step(int token, int pos) {
         if (gi > 0) transfer_x(gi - 1, gi, 1, false);
 
         if (graph_ok) {
-            if (!gp.graph_ready) {
+            // (--parallel, L9: the graphs bake the bound conversation's state pointers - one set a conversation,
+            //  captured on that conversation's own steps and replayed only while it is bound)
+            Gpu::GraphSet& gs = gp.gsets[(size_t) bound_conv_];
+            if (!gs.graph_ready) {
                 if (pos == 0) {
                     decode_segment(gi, true);
                 } else {
                     CK(cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal));
                     decode_segment(gi, true);
-                    CK(cudaStreamEndCapture(gp.s, &gp.graph));
-                    CK(cudaGraphInstantiate(&gp.graph_exec, gp.graph, nullptr, nullptr, 0));
-                    gp.graph_ready = true;
+                    CK(cudaStreamEndCapture(gp.s, &gs.graph));
+                    CK(cudaGraphInstantiate(&gs.graph_exec, gs.graph, nullptr, nullptr, 0));
+                    gs.graph_ready = true;
                     ++graph_captures_;
-                    CK(cudaGraphLaunch(gp.graph_exec, gp.s));
+                    CK(cudaGraphLaunch(gs.graph_exec, gp.s));
                 }
             } else {
-                CK(cudaGraphLaunch(gp.graph_exec, gp.s));
+                CK(cudaGraphLaunch(gs.graph_exec, gp.s));
             }
         } else {
             decode_segment(gi, false);
@@ -5802,16 +5962,17 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
         if (gi > 0) transfer_x(gi - 1, gi, W, false);
 
         if (graph_ok) {
-            if (!gp.wgraph_ready[wi]) {
+            Gpu::GraphSet& gs = gp.gsets[(size_t) bound_conv_];   // (--parallel: the bound conversation's set)
+            if (!gs.wgraph_ready[wi]) {
                 CK(cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal));
                 decode_segment_win(gi, W, true);
-                CK(cudaStreamEndCapture(gp.s, &gp.wgraph[wi]));
-                CK(cudaGraphInstantiate(&gp.wgraph_exec[wi], gp.wgraph[wi], nullptr, nullptr, 0));
-                gp.wgraph_ready[wi] = true;
+                CK(cudaStreamEndCapture(gp.s, &gs.wgraph[wi]));
+                CK(cudaGraphInstantiate(&gs.wgraph_exec[wi], gs.wgraph[wi], nullptr, nullptr, 0));
+                gs.wgraph_ready[wi] = true;
                 ++graph_captures_;
-                CK(cudaGraphLaunch(gp.wgraph_exec[wi], gp.s));
+                CK(cudaGraphLaunch(gs.wgraph_exec[wi], gp.s));
             } else {
-                CK(cudaGraphLaunch(gp.wgraph_exec[wi], gp.s));
+                CK(cudaGraphLaunch(gs.wgraph_exec[wi], gp.s));
             }
         } else {
             decode_segment_win(gi, W, false);
@@ -6301,7 +6462,7 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
         std::vector<int64_t> was(gpus_.size());
         for (size_t gi = 0; gi < gpus_.size(); ++gi) {
             Gpu& gp = gpus_[gi];
-            was[gi] = gp.kv_backed;
+            was[gi] = gp.kv_backed[(size_t) bound_conv_];   // (--parallel: the bound conversation's backing)
             if (kv_back_gpu(gp, n_snap)) continue;
             for (size_t rj = 0; rj <= gi; ++rj) kv_unback_gpu(gpus_[rj], was[rj]);
             throw RouteError("ling: out of VRAM backing the context for a restore point of " +
