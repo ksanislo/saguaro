@@ -18,6 +18,8 @@
 #include "ling_sys.hpp"
 #include "ds4_watchdog.hpp"
 
+#include "maya/platform/fatal_trace.hpp"
+
 #include "hy4_kernels.cuh"
 
 #include <algorithm>
@@ -1550,6 +1552,10 @@ static void print_usage(FILE* f) {
 }
 
 int main(int argc, char** argv) {
+    // a fatal signal prints the stack to the engine log before the default action: the shared handler every other
+    // engine installs (include/maya/platform/fatal_trace.hpp), at main's start like src/ds4/ds4_main.cpp:4575,
+    // before the model loads; the serve loop's SIGINT/SIGTERM handler and the stall watchdog stay as they were
+    maya::platform::install_fatal_trace();
     std::string gguf, ids_file, prompt, tok_bin = "llama-tokenize";
     ling::Options opt;
     int n_predict = 0;
