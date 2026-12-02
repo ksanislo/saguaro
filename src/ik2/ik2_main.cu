@@ -13962,8 +13962,13 @@ int main(int argc, char** argv) {
             //  `keepread` (P125l, the parity audit's shared/server gap) - a read that a STOP *or* a PAUSE ends
             //  keeps what it read at read_pos (the cancelled branch below, ONE mechanism for both words), which
             //  needs the conversation keeping (keep_n > 0 - not with SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4)
-            //  and, with a drafter, SAGUARO_IK2_DRAFT_SNAP.  SOLO says both words where both are real; its
-            //  engine_kind=ik2 + solo rule in server.py is only the fallback for a binary predating the words.
+            //  and, with a drafter, SAGUARO_IK2_DRAFT_SNAP.  SOLO says both words where both are real, and
+            //  server.py (I3, the G9 review's MEDIUM) reads exactly that pair for its solo read keep: the word
+            //  gives it, and a line that says `pause` WITHOUT it says the keep is OFF - the rewind shape below,
+            //  where a cut read goes back to the latest snapshot or resets - so the driver does not preempt
+            //  such reads (they run to their end) while `pause` still cuts ANSWERS, which are kept here at the
+            //  token written; its engine_kind=ik2 + solo name rule is the fallback only for a line predating
+            //  both words.
             //  MULTI (G9's PAUSE <rid>, take() below): a PAUSE keeps a WRITER's conversation live at the token
             //  reached and a READER's read at its last finished pass - a plain STOP still slot_resets a stopped
             //  reader ("nothing of its prompt is kept", the act loop), so the multi line says `pause` and no

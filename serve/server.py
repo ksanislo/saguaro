@@ -1694,9 +1694,11 @@ class StrataEngine:
                 # --parallel), saguaro-ik2 (solo, where its keep stands) and saguaro-hy4 say it now, so the driver
                 # reads the words and not the exe's name.  The engine_kind rules (this one and the ik2 / hy4 ones after
                 # the loop) are the fallback for a binary built before the word: mm3 and hy4 have no switch for their
-                # keep, so it cannot contradict the word, and an ik2 whose keep is off (keep_n 0: SAGUARO_IK2_KEEP=0,
-                # KV-streaming, KV-Q4) prints no word and keeps what P125l's rule always gave it - unchanged results
-                # for today's engines either way, the words being what a new engine is read by.
+                # keep, so it cannot contradict the word, and an ik2 says its keep on its line: with it off (keep_n 0:
+                # SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP) its solo READY
+                # says `pause` but no `keepread`, and I3 (the G9 review's MEDIUM, a2 brief 7) reads that pair - a solo
+                # ik2 is given the flag by `keepread` alone, or by P125l's name rule only when its line predates BOTH
+                # words, for its keep-off cut read rewinds instead of keeping (the ik2 block after the loop).
                 keepread_said = "keepread" in f[2:]
                 if keepread_said:
                     self.keeps_stopped_read = True
@@ -1742,14 +1744,24 @@ class StrataEngine:
             for k, v in ik2_log_facts("".join(head), self.max_context).items():
                 self.info.setdefault(k, v)                # (an engine that says it itself, INFO: its own figure)
             self._ik2_log(head)
-            if not self.multi and not keepread_said:   # P125l's rule, now the fallback for an ik2 predating the word
-                self.keeps_stopped_read = True   #  (an ik2 that keeps it says so itself: solo READY ... stop keepread,
-                #  ik2_main.cu:10187-10188, printed only where the keep is real).  SOLO saguaro-ik2 honours a STOP only
-                #  between a prompt's chunk passes (the two checks at ik2_main.cu:10860-10863,10881-10884) and keeps
-                #  the read and its conversation at that boundary, snapshotting there (:10913-10930: the last turn's
-                #  end, or the last message's start), so a cut read continues from where the engine kept it;
-                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (:10516-10525) - so the
-                #  multi one is not given it and its reads run to their end.
+            if not self.multi and not keepread_said:   # (I3, the G9 review's MEDIUM: a SOLO ik2's read keep comes from
+                self.keeps_stopped_read = not self.can_pause   #  its WORDS - `keepread` above, and here the two no-word
+                #  shapes apart.  A line saying `pause` (G9) but no `keepread` is a G9-or-newer engine whose keep is
+                #  OFF (keep_n 0: SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP
+                #  - the same gate as the word, ik2_main.cu:13976-13978): its stopped read takes the rewind to the
+                #  latest snapshot, or the reset (the cancelled branch :14911-14934: "nothing is kept there ... the
+                #  cache rewinds"), so the pause word alone must NOT promise a continued read - a cut would throw the
+                #  read away - and such solo reads run to their end, like every engine that says no keep word.
+                #  can_pause itself stands: an ANSWER is kept at the token it wrote whatever the keep setting (the
+                #  paused-answer note :15161-15170), so the fair slices and R122 preemptions still cut its answers
+                #  with PAUSE, and a --parallel PAUSE keeps a reader's rows at its last finished pass (:13972-13975) -
+                #  the multi line keeps the flag from the pause rule above, its cut gating on can_pause + multi.  Only
+                #  a line predating BOTH words - a bare `stop`, P125l's era, whose keep had no switch to contradict -
+                #  still gets P125l's rule: SOLO honours a STOP only between a prompt's chunk passes (the two
+                #  g_cancel checks at :14820-14822,14842-14844) and keeps the read and its conversation at that
+                #  boundary, snapshotting there (:14860-14866), so a cut read continues from where the engine kept it;
+                #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (the act loop) - so the
+                #  multi one is not given it either way.)
         if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:983 says both words)
             self.keeps_stopped_read = True   # R122: a STOP between its prompt's chunks keeps the conversation live at the chunk reached (solo, hy4_main.cpp:1119-1122, :1133-1141); its READY says `pause` too (G5, the audit's Hy4 gap), so can_pause comes from the word and the fair slices send PAUSE / PAUSE keep - the same keep, said as its own wire
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)

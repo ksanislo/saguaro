@@ -32,6 +32,16 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   grow's `hipMemSetAccess` (invalid argument) for a range starting flush against the first allocation, a form no
   AMD card in the fleet has ever accepted. Still off by default on AMD: the card check of the 2K + 8K reads has
   to pass before the default goes back to on.
+- **Inkling 2 Mini: the keep-off solo pause word and the server's read promise now agree** (the G9 review's
+  MEDIUM, the a2 parity audit's brief 7): solo `saguaro-ik2` always says `pause` and says `keepread` only where
+  its keep is real, but the server read keeps_stopped_read from `pause` alone - so with the keep off
+  (`SAGUARO_IK2_KEEP=0`, KV-streaming, KV-Q4, or a drafter without `SAGUARO_IK2_DRAFT_SNAP`) a priority cut
+  promised a continued read the engine does not keep: its stopped read rewinds to its latest snapshot. Now the
+  solo READY words decide: `keepread` gives the read keep, a `stop pause` line without it does not - such solo
+  reads run to their end instead of losing what they read (the next request re-reads, as it always really did) -
+  while `pause` still cuts answers, which the engine keeps at the token it wrote; a binary predating both words
+  keeps P125l's old name rule. Engine behaviour unchanged; serve/test_priority's word matrix and a never-cut
+  keep-off read test pin it.
 
 ### Saguaro 1.2.5 (2026-12-01)
 
