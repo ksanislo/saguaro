@@ -1748,18 +1748,18 @@ class StrataEngine:
                 self.keeps_stopped_read = not self.can_pause   #  its WORDS - `keepread` above, and here the two no-word
                 #  shapes apart.  A line saying `pause` (G9) but no `keepread` is a G9-or-newer engine whose keep is
                 #  OFF (keep_n 0: SAGUARO_IK2_KEEP=0, KV-streaming or KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP
-                #  - the same gate as the word, ik2_main.cu:13971-13973): its stopped read takes the rewind to the
-                #  latest snapshot, or the reset (the cancelled branch :14906-14929: "nothing is kept there ... the
+                #  - the same gate as the word, ik2_main.cu:13976-13978): its stopped read takes the rewind to the
+                #  latest snapshot, or the reset (the cancelled branch :14911-14934: "nothing is kept there ... the
                 #  cache rewinds"), so the pause word alone must NOT promise a continued read - a cut would throw the
                 #  read away - and such solo reads run to their end, like every engine that says no keep word.
                 #  can_pause itself stands: an ANSWER is kept at the token it wrote whatever the keep setting (the
-                #  paused-answer note :15156-15165), so the fair slices and R122 preemptions still cut its answers
-                #  with PAUSE, and a --parallel PAUSE keeps a reader's rows at its last finished pass (:13967-13970) -
+                #  paused-answer note :15161-15170), so the fair slices and R122 preemptions still cut its answers
+                #  with PAUSE, and a --parallel PAUSE keeps a reader's rows at its last finished pass (:13972-13975) -
                 #  the multi line keeps the flag from the pause rule above, its cut gating on can_pause + multi.  Only
                 #  a line predating BOTH words - a bare `stop`, P125l's era, whose keep had no switch to contradict -
                 #  still gets P125l's rule: SOLO honours a STOP only between a prompt's chunk passes (the two
-                #  g_cancel checks at :14815-14817,14837-14839) and keeps the read and its conversation at that
-                #  boundary, snapshotting there (:14855-14861), so a cut read continues from where the engine kept it;
+                #  g_cancel checks at :14820-14822,14842-14844) and keeps the read and its conversation at that
+                #  boundary, snapshotting there (:14860-14866), so a cut read continues from where the engine kept it;
                 #  --parallel slot_resets a stopped READER - "nothing of its prompt is kept" (the act loop) - so the
                 #  multi one is not given it either way.)
         if self.info.get("engine_kind") == "hy4" and not keepread_said:   # (the fallback: hy4_main.cpp:983 says both words)

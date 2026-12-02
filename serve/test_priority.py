@@ -323,8 +323,8 @@ class Ik2KeepOffRead(Ik2Read):
     """saguaro-ik2 SOLO with its keep OFF, as I3 sets the driver up from READY `stop pause` (no `keepread`:
     SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP): can_pause True from
     the word - a PAUSE cut lands on an ANSWER the engine DOES keep, at the token it wrote (its paused-answer
-    note, ik2_main.cu:15156-15165) - but the driver gives it no keeps_stopped_read, because a cut READ rewinds
-    to the latest snapshot or resets (:14906-14929).  The wire shape is Hy4Read's: pause() ends the stream at the
+    note, ik2_main.cu:15161-15170) - but the driver gives it no keeps_stopped_read, because a cut READ rewinds
+    to the latest snapshot or resets (:14911-14934).  The wire shape is Hy4Read's: pause() ends the stream at the
     next step with a cancel DONE, the conversation kept live for the resume's re-ask."""
     keeps_stopped_read = False
     can_pause = True
@@ -1059,9 +1059,9 @@ class ReadsPreempt(Env):
         # I3 (the G9 review's MEDIUM): the driver read can_pause AND keeps_stopped_read from a solo `stop pause`
         # line, so it cut this engine's prompt reads for priority - but the engine's keep is off (the word absent:
         # SAGUARO_IK2_KEEP=0, KV-streaming, KV-Q4, or a drafter without SAGUARO_IK2_DRAFT_SNAP) and a cut read
-        # rewinds to its latest snapshot (ik2_main.cu:14906-14929), so every cut threw the whole read away.  The
+        # rewinds to its latest snapshot (ik2_main.cu:14911-14934), so every cut threw the whole read away.  The
         # words now decide: `pause` gives can_pause (the ANSWER is kept at the token it wrote - the paused-answer
-        # note :15156-15165 - so it still steps aside over the PAUSE wire) and NO keeps_stopped_read: the read
+        # note :15161-15170 - so it still steps aside over the PAUSE wire) and NO keeps_stopped_read: the read
         # runs to its end, every chunk read exactly once, and the normal one goes first by the answer's pause
         engine = Ik2KeepOffRead(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
         out, log = self.race_read(engine, second=PRIORITY_NORMAL)
@@ -1596,7 +1596,7 @@ class TheReadKeepDriver(Env):
 
     def test_the_ik2_solo_read_keep_is_the_word_not_the_pause(self):
         # I3's word matrix, the solo shapes side by side (the engine's gate keep_n > 0 && (!drafter ||
-        # draft_snap_on(), ik2_main.cu:13971-13973): keep ON says `keepread` (with G9's pause or before it) and
+        # draft_snap_on(), ik2_main.cu:13976-13978): keep ON says `keepread` (with G9's pause or before it) and
         # the driver is given the flag; keep OFF says `pause` only and is NOT given it (above); only the bare
         # `stop`, a line predating both words, keeps P125l's fallback (the class test below)
         for ready, keeps in (("stop keepread", True), ("stop pause keepread", True), ("stop pause", False)):
@@ -1616,10 +1616,10 @@ class TheReadKeepDriver(Env):
     def test_the_ik2_driver_is_given_it_solo_but_not_parallel(self):
         # P125l's rule, since I3 the fallback for an ik2 line predating BOTH words (a bare `stop`, no pause and no
         # keep word: its keep had no switch to contradict): solo saguaro-ik2 keeps a cut read at its last snapshot
-        # (the STOP lands between chunk passes, ik2_main.cu:14815-14817,14837-14839,14855-14861) - its --parallel
+        # (the STOP lands between chunk passes, ik2_main.cu:14820-14822,14842-14844,14860-14866) - its --parallel
         # slot_resets a stopped reader (the act loop, audit 8.5), so ONLY this older solo line gets the flag and
         # its multi reads still run to their end; a newer one says `keepread` on its solo READY where its keep
-        # stands, or `pause` alone where it is off and takes the flag from neither (:13971-13973 - the two tests
+        # stands, or `pause` alone where it is off and takes the flag from neither (:13976-13978 - the two tests
         # above)
         eng = self.start("ik2")                        # READY ... stop: solo
         try:
