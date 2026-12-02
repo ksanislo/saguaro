@@ -1231,6 +1231,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (keep_si >= 0) {
                 try {
                     const ling::Model::KdaSnapshot& sp = snaps[(size_t) keep_si];
+                    beat("restore");
                     model.restore_kda_snapshot(sp);
                     live_tokens = sp.tokens;
                     live_pics = sp.pics;
