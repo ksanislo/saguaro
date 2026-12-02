@@ -36,6 +36,14 @@ Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
   the setup takes compute capability 6.1 again (6.0 stays refused).
+- **Hy4-Flash saves conversations with KV streaming, KV spill and a drafter too:** the folder named by
+  `HY4_SLOT_DIR` no longer leaves the interesting layouts unsaved - an indexed layer's rows are written by
+  position wherever they stand (VRAM, the pinned rows, or the spill tier plus the drive) and read back into
+  whatever layout the new start runs, and the file carries the MTP block's rows and mark with the conversation:
+  a restored conversation drafts on from the row the save stopped at, and one saved without a drafter re-derives
+  what it lacks at the next draft step from the head ring the file carries. Its PP lines carry the other
+  engines' `new_read=` / `read_ms=` pair too, so the server takes Hy4's read rate from the engine's own figures
+  instead of inferring it.
 
 ### Saguaro 1.2.6 (2026-12-02)
 
