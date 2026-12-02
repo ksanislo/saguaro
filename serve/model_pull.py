@@ -240,7 +240,7 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
            "--plain", "--no-start"]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
-    if (cfg or {}).get("backend") in ("hip", "metal"):
+    if (cfg or {}).get("backend") in ("hip", "metal", "intel"):
         cmd += ["--backend", cfg["backend"]]
     return cmd
 

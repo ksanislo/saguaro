@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "maya/gpu_kernel.h"   // (MAYA_SHARED / MAYA_LAUNCH: a block's shared arrays and the launches)
+
 namespace ik2::k {
 
 constexpr int kOffMaxK = 64;   // routed experts a token (Mini: 8); the verify window's S = T K picks too (B4)
@@ -194,5 +196,12 @@ struct OffCache {
 /// cls (null: none) [K] gets 0 for a resident pick and 1 for a fetched one (the split's mask).
 void off_cache_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                     OffCache dc, OffFetch* fl, OffCount* cnt, uint32_t* heat, int* cls, cudaStream_t s);
+#ifdef MAYA_USE_SYCL
+/// Intel, the host's copies (SAGUARO_IK2_HFETCH): after off_fetch_plan, a visit's picks in two lists - held [K] the picks whose
+/// expert is in VRAM already (the fetched ones null: the experts' kernels skip them), got [K] the fetched ones alone -
+/// and the plan's list where the host reads it (hl: host memory).  One thread.
+void off_fetch_split(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** held, const uint8_t** got,
+                     OffFetch* hl, cudaStream_t s);
+#endif
 
 }  // namespace ik2::k

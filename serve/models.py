@@ -411,6 +411,8 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC."""
+    if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
+        return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: its "vision" entry, on or kept off)
         # (drafting: none where it does not run - Pascal, a streamed cache, no room, AMD's offload path; else auto,
         #  the drafter by hand where the setup downloaded it, none)
@@ -1071,7 +1073,10 @@ def machine_gpus(backend: str = "cuda") -> list:
     found = []
     try:
         import setup as SU                              # (the project's setup.py: nvidia-smi / the KFD topology)
-        raw = SU.amd_gpus() if backend == "hip" else SU.gpus()
+        raw = SU.amd_gpus() if backend == "hip" else \
+            [g for g in SU.intel_gpus() if g.get("discrete")] if backend == "intel" else SU.gpus()
+        # (an AMD card keeps what says so: saguaro.py's hy4_usable_gib counts its memory another way - a unified-memory
+        #  APU's is the PC's)
         found = [{"index": int(g["index"]), "name": g.get("name"), "vram_gb": g.get("vram_gb"),
                   **({"arch": g["arch"]} if g.get("arch") else {})} for g in raw or []]
     except (ImportError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):

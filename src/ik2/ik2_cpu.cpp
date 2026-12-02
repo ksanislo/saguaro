@@ -2,22 +2,58 @@
 #include "ik2_cpu.hpp"
 
 #include <immintrin.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace ik2::cpu {
 
 namespace {
-// 2: AVX-512 F / BW, 1: AVX (Sandy / Ivy Bridge: no AVX2, no FMA), 0: neither - the scalar rows
+// 2: AVX-512 F / BW, 1: AVX (Sandy / Ivy Bridge: no AVX2, no FMA), 0: neither - the scalar rows.
+// SAGUARO_IK2_LANE_ROWS (tests) runs the rows in a form below this CPU's best: the same answers, the
+// speed of a CPU without the better form, its own calibration.
 int isa_level() {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    static const int v = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 2
-                         : (__builtin_cpu_supports("avx") && __builtin_cpu_supports("ssse3")) ? 1 : 0;
-    return v;
+    static const int v = [] {
+        int d;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        int r[4];
+        __cpuid(r, 1);
+        const bool ssse3 = (r[2] >> 9) & 1, osx = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
+        if (!(osx && avx)) d = 0;
+        else {
+            const unsigned long long xcr = _xgetbv(0);
+            if ((xcr & 6) != 6) d = 0;
+            else {
+                __cpuid(r, 0);
+                const int max_leaf = r[0];
+                d = 1;
+                if (max_leaf >= 7) {
+                    __cpuidex(r, 7, 0);
+                    const bool f = (r[1] >> 16) & 1, bw = (r[1] >> 30) & 1;
+                    if (f && bw && (xcr & 0xE6) == 0xE6) d = 2;
+                }
+            }
+        }
+        if (!ssse3 && d == 1) d = 0;
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__)
+        __builtin_cpu_init();
+        d = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 2
+            : (__builtin_cpu_supports("avx") && __builtin_cpu_supports("ssse3")) ? 1 : 0;
 #else
-    return 0;
+        d = 0;
 #endif
+        if (const char* e = std::getenv("SAGUARO_IK2_LANE_ROWS"); e && *e) {
+            if (!std::strcmp(e, "scalar")) d = 0;
+            else if (!std::strcmp(e, "avx") || !std::strcmp(e, "avx2")) d = d < 1 ? d : 1;
+        }
+        return d;
+    }();
+    return v;
 }
 }  // namespace
 
