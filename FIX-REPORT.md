@@ -1,111 +1,138 @@
-# MP4 (Metal P1+P2, round 3) review-fixes — the findings of REVIEW-RESULT.md, worked one per commit
+# Mac card (FIX-FIRST, `8bfc37841`, plus its FINAL update `54d62399a`) — the findings, worked one per commit
 
-Branch `saguaro/q1-mp4-metal-parallel-p1p2`, on top of the round-3 review commit `1614793f7`.
-Every finding: what was changed (or why not), and how it was checked here (no Mac, no GPU, per the plan).
-Round 1's report (F1..F6) is unchanged in history at `176538227`, round 2's at `eeac70f0d`; this file now covers round 3.
+Branch `saguaro/q1-mp5-metal-yarn`. The card's opening instruction — merge dev first — is `11013ddb3`
+(`saguaro/saguaro/qfn-first` in; dev's Apple libc++ fix for `engines/qfn/src/core/expert_source.cpp:262`
+(the `std::atomic_ref<uint64_t>(const_cast<uint64_t&>(...))` form) arrives with it, which is also the first
+hunk of the Mac's `MAC-FIXES.patch` — taken from dev, exactly as the update says). The merge's only test
+failure was dev's own `MacContextG13` gate asserting the CLOSED menu that MP5 had already opened:
+`ddc359508` restates it in the opened state (the menu reaches `QF.CONTEXT_MAX`, the trained row stands, the
+elastic-stays-off rule holds). No GPU was run here: everything below is built-C++ or CPU-test; the GPU/Mac
+runs are listed at the end for the manager.
 
-## F-1 (high, Metal runtime) — a batch slot's PLE read ran on a session with no PLE table — FIXED (`f11058d16`)
+## Finding 1 — `./saguaro.sh --parallel 2` on a QFN config died at start: "unknown argument: --parallel" — FIXED (`3269fb89e`)
 
-What changed:
-- `engines/qfn/metal/src/engine/window.cpp` (`Window::init_slots`) — beside the registration it already does
-  (`conv_[ci]->ss = x; slot_ss_.push_back(x); register_owner(...)`), a new slot's session is now given the
-  window's shared PLE read side: `if (ss_ != nullptr && ss_->ple.ready()) { x->ple.table = ss_->ple.table;
-  x->ple.consts = ss_->ple.consts; }`.
+What changed (`saguaro.py`):
 
-Why this is the whole fix: `run()`'s PLE block (the MP4 P1 move to `cur_->ss`) reads exactly three things from
-the session — `ple_prev` (per conversation: the session has its own), `ple.consts` and `ple.table->gather_batch`
-(shared host code: now wired). The gather lands in the window's own `emb_`, and hist/scratch/emb never go
-through a session in the Metal window, so nothing else of the `PleRun` moves. This mirrors the review's
-suggested form and the slot-admit wiring it pointed at (`generate.cpp:18062`'s `s0.ple = ss.ple`, which
-rebinds only the per-session pointers on top of the same table/consts), and it is what CUDA's staging already
-does by construction: it reads the STAGE session's table/consts for all rows and takes only `ple_prev` from
-each slot (`verify.cpp:4251-4262`). Repeat inits skip the wiring with the slot's existing `conv_of_slot_`
-entry — the session keeps what it was given. The gate matches `ple_on_`'s own term (`window.cpp:696`); with
-PLE off nothing reads the two fields either way.
+- the start path no longer writes `--parallel` into a QFN config's engine args at all. New
+  `apply_start_parallel(cfg, parallel)`: `cfg["parallel"] = N` (popped at 1 — `serve/qfn_engine.py`'s
+  `parallel_args` then gives the engine no `--batch` and it answers one at a time), and a `--parallel` the
+  args still carry — written there by the start path before this fix, which is exactly how the Mac's config
+  got poisoned — is dropped, even at a start that gives no `--parallel`. The file is rewritten only when
+  something actually changed.
+- Not Metal-only, as the card says: the condition applies to every `is_qfn_config(cfg)`, and the pre-mp4 form
+  (`and cfg.get("backend") != "metal"`) shows the CUDA / HIP start read the same broken line. `maya-metal`
+  (GLM) keeps MP2's warn-and-refuse; glm / ds4 / mm3 keep `--parallel` in args — it is their engine's own flag.
 
-Checked here: `window.cpp` cannot be compiled in this worktree (no Metal-C++ headers — the standing list), so
-this is the review's own method for that file: a reading fix, and the added statement is two member
-assignments from the always-live main-session `PleRun` (`ss_` is set at `Window::init`, which the `init_slots`
-guard already implies has run). **The regression test is Ken's GPU run**: the two-curl check at `--parallel 2`
-— a segfault at the first `BT 1` says F-1 is not in; the review's "Ken's two-curl check is then also the
-regression test for this finding" stands as the acceptance criterion.
+The Mac's `MAC-FIXES.patch` reference for item 1 has the same semantics (pop the flag, set/pop the key); this
+form adds the stale-args cleanup on a plain start and the rewrite-only-on-change, and tests it.
 
-## F-2 (low, latent, Metal) — the Metal batch step never wrote `last_rows_` — FIXED, with its nit (`245e76539`)
+Tested (`tools/test_setup_qfn.py`, class `StartParallel`, 6 tests): the QFN start on **metal AND hip/cuda**
+keeps the number, never the flag (`--batch` never appears either); `--parallel 1` pops the key; a config
+poisoned by the old path is cleaned by a plain start, and the next `--parallel 2` lands clean; a plain start
+keeps a written key; maya-metal still refuses while a GLM CUDA config keeps the flag. Driven through the
+real `server_command` on a written config (build / calibration steps stepped around like `SetupFlow`'s).
 
-What changed:
-- `engines/qfn/src/core/verify.cpp` (`Verifier::run_slot_rows`, the Metal arm) — the success path now writes
-  `for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_pos_b_[t] = pos[t]; }` beside the `last_batch_`
-  / `last_t_` it already set — CUDA's staging's own shape (`verify.cpp:4285,4288`).
+## Finding 2 — `--parallel 2` at 262144 SEGFAULTED on the first two requests — FIXED (`07dede253`)
 
-This covers the F-2-adjacent nit in the same line: `last_pos_b_` was stale on Metal for the same reason, and
-the review said the same one-line habit covers it. `last_tokens_` was left alone deliberately: every reader of
-it (`verify.cpp:3802,5153,5375`) sits on the solo/pipelined paths that the Mac window runs through its own
-code, and the batch-path reader (`verify.cpp:4526`) is past the `return` of the Metal arm of
-`commit_slot_prefixes` — filling it on the batch step would have been bookkeeping no Metal path reads.
-With F-2's line the maps that DO read their arrays on Metal — `commit_slots`' `keep[]` (counted off the init-
-zeros before: every row into slot 0), `note_never_rang`, and the 20 s watchdog's `bwindow_note` — are true
-before anyone leans on them.
+(a) `engines/qfn/src/program/generate.cpp`, the adaptive tier's `adapt` lambda: it now returns like its other
+nothing-to-do cases when `host_res` is empty — no cache slots, no residency table, nothing to swap. That alone
+stops the read past `host_res.data() + l * n_expert` no matter how the cache came to be 0.
 
-Checked here: `verify.cpp` syntax-compiles clean in BOTH views after the commit (`g++ -std=c++20
--fsyntax-only`; Metal through `metal_compat` with `-DSAGUARO_GPU_METAL=1`, CUDA against the real
-`cuda_runtime.h` with `-DSTRATA_VERSION` as CMake sets it; logs under `scratch/fix3/`). The write lives inside
-the `#if defined(SAGUARO_GPU_METAL)` arm, so the CUDA view preprocesses it away — off Metal nothing moves.
-`S ≤ mac_slot_cap = 4 < 8 = last_rows_`'s extent (verify.hpp:441) by the gate the round-3 review re-derived.
+(b) the fit must not starve the cache: new header `engines/qfn/include/strata/program/slot_fit.hpp` — a slot
+session is carved only when, after its bytes, the card keeps the reserve floor (the 300 MiB `kSmallReserveMib`
+of #496, pinned equal by the test) AND a working expert cache (the #496 minimum: the 256-token chunk's buffers
+plus the 128 loan-kept slots, 1 otherwise). `generate.cpp` calls it **on Metal only** before each slot's
+`cudaMalloc`: refused like a failed malloc — fewer slots, and at fit < 2 the existing "not two slot sessions
+fit" line turns `--batch` off. Off Metal the loop is byte-identical (the clamp is `#if SAGUARO_GPU_METAL`; the
+whole non-Metal diff is the guard line and one include).
 
-## Nit — the shim's `cudaGetErrorName` said `cudaErrorUnknown` for 704 — FIXED (`455e47a5a`)
+The card's alternative ("on Metal the per-slot carve must not be the CUDA one — the window's own state sets are
+~122 MB with the lazy K/V") is written into the header as the follow-up: making the Mac's slot sessions lean
+means changing `session_bytes` / `session_init` carve semantics through code nothing in this worktree can
+compile; the clamp is the half that is unit-testable here, and it keeps the 32768 layout the card PASSED.
 
-What changed:
-- `engines/qfn/metal/include/metal_compat/cuda_runtime.h` — one `case` added to the switch: the 704 the header
-  itself aliases (line 32) now names itself. The review called it "fine to leave" (704 is neither sticky nor
-  reachable on one GPU, so no engine behaviour depends on it); it is one header-inline line, so it went.
+Unit test of the fit arithmetic (the card asked for it): `engines/qfn/tests/program/qfn_slot_fit_test.cpp`,
+registered in `engines/qfn/CMakeLists.txt` beside `qfn_metal_yarn_table_test`; 13 checks — Ken's own numbers
+(slot 1 fits at 262K, slot 2 refuses, 0.36 GiB carves nothing), the lean slot refusing too, the 32K pair of
+slots and a third still fitting, the `>=` boundary, `min_slots` 0 = one slot, unreadable sizes refuse, the
+300 MiB pairing. Ran here: `scratch/qfn_slot_fit_test`, `-Wall -Wextra -Werror`, 0 failures.
 
-`runtime.cpp`'s `error_string` is left as it was, on purpose: the nit named the NAME function, the string side
-keeps mirroring CUDA's wording as it always did, and that `.cpp` is Metal-C++-only — uncompilable here, and
-this round's whole method is "compile what you touch".
+## Finding 3 — YaRN 1M fails to start on the 32 GB Mac — FIXED via the card's second remedy (`bd24998bf`)
 
-Checked here (pure host code, no device call): a scratch driver through the shim over every alias prints
-`704 -> cudaErrorPeerAccessAlreadyEnabled` and the other seven names as before (`scratch/fix3/name704.cpp`);
-`device_error_test` — the name's real consumer — compiles and **passes in the Metal view** (and in the CUDA
-view, which never sees the shim).
+Chosen remedy: **the setup menu offers only contexts whose carve fits** (the card's alternative — making the
+carve grow with the conversation — is engine work on the same uncompilable surface as finding 2's lean carve;
+it stays open, said here rather than silent). What changed (`saguaro.py`):
 
-## Nit — YaRN-threshold conversations in slots (`slot_yarn` stubs in `batch_step`) — NOT A FIX, said
+- `QFN_METAL_CARVE_GIB_AT_256K = 6.56` + `qfn_metal_carve_gib(ctx)`: the measured line at 262144, linear in
+  the ceiling (x2 = 13.0 measured, x4 = ~26 — over the ~26 GiB Metal share of 32 GB, hence
+  "session state allocation failed"). `qfn_metal_context_fits(ctx, ram)`: at or below the trained 262144 always
+  true (the pre-MP5 menu, unchanged), past it only where the carve fits the Mac's share less a 6 GiB keep.
+- the menu offers only fitting sizes (a 32 GB Mac tops at 512K — the size the Mac session measured loads AND
+  answers: the FINAL update's 300K needle at 512K PASSED, `FOUND` at 299,013 prompt tokens); `--context` past
+  262144 is refused too — after the existing 64K-step guard — with the measured carve line, the engine's own
+  stop quoted, and the top the Mac carries; the chosen size gets a carve line in the setup's output.
+- `docs/METAL.md`: the intro and the MP5 section stop selling a flat 1M ("as far as the memory carries"); the
+  "the 1M ceiling costs nothing at load" bullet is replaced by what is actually lazy (K/V, the rotation and
+  M-RoPE tables — MP5 part 1 stands) versus what is not (the session carve); Ken's step is now 262144 /
+  512K / both refusals on the 32 GB Mac, with the 1M variant said for 64 GB and up.
 
-The review itself filed this as MP4-neutral: the solo path hits the same stubs past the threshold, the refused
-admission of an already-rotated conversation keeps the common case clean, and what remains is that a Mac
-batch run at 262K+ is untested territory. No code to change; it is re-stated below for Ken's run.
+Tests (`tools/test_setup_qfn.py`): `MacContextMP5.test_the_card_fitting_a_32gb_mac_tops_at_512k_and_refuses_the_1m`
+(fits 512K at 32 GB, 1M only at 128 GB; the 32 GB menu has no 1M row; the refusal names the engine's stop and
+`--context 524288`; 512K still writes factor 2); the 1M-writes-the-triple test moved to the 128 GB Mac;
+`MacContextG13`'s opened-gate test reads the fitting menu (32 GB: …512K; 128 GB: the 1M row).
 
-## What was run here (one at a time, per the plan; all CPU-only — no GPU was touched)
+## Finding 4 — METAL.md's BADM / BT "proof" is not in the engine log — FIXED, docs (`bb8b7fa5a`)
 
-- `engines/qfn/tests/program/batch_gate_test.cpp`: **16 checks OK**.
-- `engines/qfn/tests/program/batch_read_test.cpp`: **ok**.  `engines/qfn/tests/core/batch_rows_test.cpp`: **ok**.
-- `engines/qfn/metal/tests/arena_budget_test.cpp` (GPU-free, the P2 memory math): **all passed**.
-- `engines/qfn/tests/core/device_error_test.cpp` (the nit's consumer): CUDA view **ok**, Metal view through
-  `metal_compat` **ok**.
-- Syntax-only compiles of every shared file the header or a fix touches — `verify.cpp`, `generate.cpp`,
-  `session.cpp`, `conversation_state.cpp` — in BOTH views, no scratch prologue: **all clean** (the shim change
-  is seen by the Metal view of all four; the CUDA view is byte-for-byte the pre-round code by construction).
-- `py_compile` of `engines/qfn/serve/server.py` + `serve/qfn_engine.py`: OK; `tools/saguaro/extract_qfn_engine.py`
-  re-run afterwards leaves `serve/qfn_engine.py` **byte-identical** (153 definitions) — nothing here touched the server.
-- Binaries, logs and the scratch driver under `scratch/fix3/`.
+BADM / BT are the engine's `printf` control lines (read by `engines/qfn/serve/server.py`'s drain): neither the
+engine log nor `./saguaro.sh --report` holds them, as the card found. The proof block now names the three
+visible lines — `INFO ... batch_slots=2`, `strata metal: 2 batch slots answer from their own state sets`
+(`window.cpp:882`, stderr), `saguaro batch: N windows, avg R rows` (`generate.cpp:15733`, stderr) — plus the
+two streams advancing, and says plainly that BADM / BT run on the engine→server pipe and are the server's to read.
 
-## GPU tests left to the manager / Ken's Mac run (not runnable here — the cards serve other work)
+## Nits (the MP5 review's four, in `c5642ed0a` — fixed where cheap, said where not)
 
-1. **The F-1 regression test: the two-chat check itself.** Mac rebuild (`engines/qfn/metal/setup_mac.py` / the
-   documented command), `--parallel 2`, the two curl streams at once — METAL.md's steps: the four log lines
-   (`batch_slots=2`, the state-sets line, `BADM`, alternating `BT`), `--bench`'s 2-chat row, the
-   `--parallel 1` fallback. A SIGSEGV at the first `BT 1` means F-1's wiring is not in the built binary.
-2. `--spec` drafting beside the two slots (the F3 fold flush; and F-1's block runs on every slot row now).
-3. A picture request beside two busy chats: refusal line, patient drain, the answer IN FULL on the solo lane.
-4. A RAM-pressure park: the slot zeroes its own set (round 1's F2 routing).
-5. Still-untested territory (the carried nit): a slot conversation crossing the YaRN threshold at 262K+.
-6. The full `tools/qfn/build.sh` CUDA build + ctest, which no round has reproduced in this worktree (no
-   `third_party/llama.cpp` pin), and `engines/qfn/serve/test_parallel.py` (no `serve.turbo_live` at the base).
+- **mscale `%.6g` / `%.6f` drift — FIXED** (`ee3ad1edd`): the Metal window's load line now prints mscale as
+  `%.6f`, matching the engine's shared line (`generate.cpp:4355`, byte-identical still). One conversion
+  character in the line MP5 added; still uncompiled here (no Metal-C++ headers).
+- **prep-n_tok invariant** — said, not touched: it is an invariant *statement* about call order in the
+  uncompilable `window.cpp`; there is no code change that provably enforces it from here, and a comment edit
+  into that file buys nothing Ken's build cannot check.
+- **`--rope-freq-base` under none** — left as the review filed it ("pre-existing"): the note at
+  `generate.cpp:4302` names the knobs that are inert under none and the base genuinely survives there
+  (`:4298-4300` — it is the rotation, not a scaling knob); widening that CUDA-visible sentence is not a fix
+  round's business.
+- **elastic refuse under none** — left: the Metal line at `generate.cpp:4323` prints the same honest sentence
+  whether the resolved scaling is yarn ("stays in force") or none ("stays in force" = the plain table); a
+  none-specific variant would fork a message MP5's review itself accepted.
 
-## Still not compilable in this worktree (the standing list, unchanged)
+## What was run here (CPU only, one module at a time — no GPU, no engine, no Mac)
 
-`engines/qfn/metal/src/engine/window.cpp` and `prompt_chain.inc` (no Metal-C++ headers) — so F-1 carries the
-standing risk this host cannot retire, one this time sitting on a crash-level path: the two-assignment
-statement is checked by reading only, and the first compile of the file happens on the Mac, where the first
-`BT 1` is simultaneously its compile check and its runtime test (item 1 above). `metal/src/gpu/runtime.cpp`
-likewise (left untouched, see the nit above). None of it changes the CUDA-visible build, which stays clean in
-both views above.
+- `tools.test_setup_qfn`: **172 OK (skipped=1)** — the module the card names (its `StartParallel` 6 + the
+  fitting tests + the opened G13 gate). Then the other setup modules that touch the changed code paths, each
+  once: `tools.test_setup_ds4` OK, `tools.test_setup_mm3` OK, `tools.test_setup_hy4` OK,
+  `tools.test_setup_ik2` OK, `tools.test_setup_dash` OK (skipped=38), `tools.test_setup_tui` OK (skipped=14).
+- `scratch/qfn_slot_fit_test` (new, `-Wall -Wextra -Werror`): 13/13 OK. `scratch/qfn_metal_yarn_table_test`
+  rebuilt and rerun: 0 failures.
+- `generate.cpp` `-fsyntax-only` through `metal_compat` (`-DSAGUARO_GPU_METAL=1 -Wall -Wextra`): the same two
+  pre-existing warnings (the `w`, the shim's 704 case), none new. NOT compiled here: any `.metal` file,
+  `window.cpp` (the nit is a format character only), and the Metal arms in `generate.cpp` — Ken's first Metal
+  build gates them, as every MP round. `py_compile` clean (`saguaro.py`, `engines/qfn/serve/server.py`);
+  `serve/qfn_engine.py` untouched (no `server.py` change → no re-extract).
+
+## Left to the manager (GPU / Mac runs — none possible in this worktree)
+
+1. Rebuild the Metal engine; `./saguaro.sh --parallel 2` at `--max-context 32768`: starts (no
+   "unknown argument"), config carries `"parallel": 2` and NO `--parallel` in args, both streams advance, the
+   three visible proof lines (finding 4) — and Ken's poisoned config self-cleans at its first start.
+2. `--parallel 2` at 262144 on the 32 GB Mac: the engine says "slot 1's session would leave the expert cache
+   no room to work" (or the fewer-slots line), then `--batch is off`, and answers one at a time — no segfault
+   at any context. `--parallel 2` at 32768 still runs both slots.
+3. `--setup --context 1048576` on the 32 GB Mac: refused before the build with the carve line and
+   `--context 524288`; `--context 999999` still refused by the step guard; `--setup --context 524288` writes
+   the triple (factor 2) and starts; the needle bench (`tools/needle_bench.py --lengths 300k --depths 90`)
+   reproduces the PASSED result.
+4. On a 64 GB+ Mac: the menu's 1M row offered, `--context 1048576` accepted, 1M loads (carve ~26 GiB fits).
+5. CUDA / HIP QFN: `./saguaro.sh --parallel 2` (and `--parallel 1`) against a CUDA config — same rule, now
+   tested on CPU only here.
+6. Ken's first Metal build + `ctest --test-dir build-metal` (it compiles the findings 2 / nit edits;
+   `qfn_slot_fit_test` and `qfn_metal_yarn_table_test` ride the same CMake block).
