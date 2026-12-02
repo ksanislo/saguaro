@@ -4,10 +4,14 @@
 //   maya-ds4 --pack ... --ids ... --dump-logits out.f32                every position's logits (the oracle's check)
 //   maya-ds4 --pack ... --serve                                       Maya's engine protocol on stdin / stdout
 //
-// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
+// --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop pause
+// multi=<n> keepread` (the two last words where they hold); per request
 // `GEN <max_new> [key=value ...] <id,id,...>` answered by `T <id>` lines and `DONE <generated> <prompt> <prompt ms>
 // <decode ms> <stop|length|cancel> <accepted> <offered> <reused> <hits> <lookups>` (the drafts; the decode's routed
-// experts in VRAM / all); `STOP` ends a request early, `QUIT` the engine.  Right before a request's DONE, a
+// experts in VRAM / all); `STOP` ends a request early, `PAUSE` ends it the same way and keeps the conversation's
+// state with what it read or wrote (the server's fair slices; `PAUSE keep` is its first-slice form - the slot keep
+// sets the conversation aside either way - and beside --parallel both take a rid: `PAUSE <rid> [keep]`), `QUIT` the
+// engine.  Right before a request's DONE, a
 // `DP kept=<n> offered=<n> ds_kept=<n> ds_offered=<n> lk_kept=<n> lk_offered=<n> rounds=<n> [pos=1:k/r,...]` line
 // splits the same drafts by source (#590): DSpark's kept/offered (the sums less the prompt lookup's), the lookup's
 // own drafts and rounds, and per draft position kept/reached (the single-conversation path only - with several
@@ -32,6 +36,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_serve_wire.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
@@ -174,17 +179,31 @@ struct Lines {
     std::deque<std::string> q;
     bool eof = false;
     std::atomic<bool> stop{false};
-    // --parallel: `STOP <rid>` ends that request alone (stop_rids), a bare STOP, QUIT or the input's end all of them
-    std::vector<long long> stop_rids;
-    std::atomic<bool> stop_all{false};
+    // PAUSE (the server's fair slices and priority preemptions, as GLM's, hy4_main.cpp:448's and ling_main.cu:633's):
+    // the cut lands where a STOP lands - at the next token boundary - and the state stays with it (the read's keep
+    // points and restore points, the answer at the token it wrote: what a STOP already keeps here), so these flags
+    // only say that the pause ended the request, not a plain cut (the note after its DONE), and `keep` is GLM's
+    // first-slice form: the slot keep (SAGUARO_DS4_SLOT_KEEP, on by default) setting the conversation aside already
+    // is that ask, so nothing else changes (ds4_serve_wire.hpp).
+    std::atomic<bool> pause_req{false}, pause_keep{false};
+    // --parallel: `STOP <rid>` ends that request alone (stop_rids), a bare STOP, QUIT or the input's end all of them;
+    // PAUSE tags the requests the same way (the server sends PAUSE <rid> when READY said multi=)
+    std::vector<long long> stop_rids, pause_rids;
+    std::atomic<bool> stop_all{false}, pause_all{false};
     bool stopped(long long rid) {
         if (stop_all.load()) return true;
         std::lock_guard<std::mutex> lk(mu);
         return std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
     }
+    bool paused(long long rid) {   // (the same cuts, said as pauses: for the stderr note of where it stands)
+        if (pause_all.load()) return true;
+        std::lock_guard<std::mutex> lk(mu);
+        return std::find(pause_rids.begin(), pause_rids.end(), rid) != pause_rids.end();
+    }
     void forget(long long rid) {   // (the request is over: a late STOP of it changes nothing)
         std::lock_guard<std::mutex> lk(mu);
         stop_rids.erase(std::remove(stop_rids.begin(), stop_rids.end(), rid), stop_rids.end());
+        pause_rids.erase(std::remove(pause_rids.begin(), pause_rids.end(), rid), pause_rids.end());
     }
     void start() {
         std::thread([this] {
@@ -216,11 +235,23 @@ struct Lines {
             while (getline_fd(l)) {
                 maya::platform::idle_poke();   // (the service threads asleep after a long quiet wake for this line)
                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                const maya::ds4::wire::ControlHit hit = maya::ds4::wire::classify_control_line(l);
                 std::lock_guard<std::mutex> lk(mu);
-                if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
+                if (hit.kind == maya::ds4::wire::Control::Stop) {
                     stop.store(true);
-                    if (l == "STOP") stop_all.store(true);
-                    else stop_rids.push_back(std::atoll(l.c_str() + 5));
+                    if (hit.all) stop_all.store(true);
+                    else stop_rids.push_back(hit.rid);
+                    cv.notify_all();
+                    continue;
+                }
+                if (hit.kind == maya::ds4::wire::Control::Pause) {
+                    pause_keep.store(hit.keep);
+                    pause_req.store(true);
+                    if (hit.all) pause_all.store(true);
+                    else pause_rids.push_back(hit.rid);
+                    stop.store(true);   // (the same cut: the read's stop checks and the decode's round checks take it)
+                    if (hit.all) stop_all.store(true);
+                    else stop_rids.push_back(hit.rid);
                     cv.notify_all();
                     continue;
                 }
@@ -794,13 +825,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return n > 0 ? (size_t) n : (size_t) 0;
     }();
     const char* const keep_word = keep_read ? " keepread" : "";
+    // (the a2 parity audit's gap 1: `pause` too, as GLM's, hy4_main.cpp:996's and ling_main.cu:976's READY say it -
+    //  the server's fair slices and priority preemptions then send PAUSE / PAUSE keep (PAUSE <rid> beside multi=)
+    //  instead of a bare STOP, and the request ends at its next token boundary with the state kept (the STOP's keep
+    //  above is the same keep: the read's stop path keeps its deepest point, the decode's cancel clears nothing).
+    //  It rides the keep_read switch like `keepread`: SAGUARO_DS4_KEEP_READ=0 drops the whole keep machinery, and a
+    //  `pause` without the read's keep would promise cuts that lose what they read - so with the switch off neither
+    //  word is said and reads are not cut at all, exactly as before.  serve/server.py takes can_pause from the word
+    //  (its `"pause" in f[2:]`), solo as multi - no name list.)
+    const char* const pause_word = keep_read ? " pause" : "";
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
-        std::printf("READY %lld stop multi=%d%s\n", (long long) m.max_context(), m.seq_count(), keep_word);
+        std::printf("READY %lld stop%s multi=%d%s\n", (long long) m.max_context(), pause_word, m.seq_count(), keep_word);
     else
-        std::printf("READY %lld stop%s\n", (long long) m.max_context(), keep_word);
+        std::printf("READY %lld stop%s%s\n", (long long) m.max_context(), pause_word, keep_word);
     std::fflush(stdout);
     start_watchdog(m);
-    std::fprintf(stderr, "saguaro ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
+    std::fprintf(stderr,
+                 "saguaro ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, PAUSE, QUIT\n");
     Lines in;
     in.start();
     std::string line;
@@ -1769,8 +1810,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the prompt's next `piece` tokens (or the rest) in windows (PP <read> <total> <ms> <tok/s> <reuse> every 64
     // tokens), its last with a checkpoint before its last token and one after it: the next turn re-renders this one,
     // and shares its start up to one of them
-    const auto prompt_piece = [&](Req& r, const std::string& tag, const std::function<bool()>& stop_now, Prompt& P,
-                                  size_t piece) -> bool {
+    // paused_now: whether this request's cut was armed by a PAUSE (the server's fair slice) rather than a plain
+    // STOP - the same cut and the same keep, said as a pause in the stderr note of where the conversation stands
+    const auto prompt_piece = [&](Req& r, const std::string& tag, const std::function<bool()>& stop_now,
+                                  const std::function<bool()>& paused_now, Prompt& P, size_t piece) -> bool {
         const size_t total = r.ids.size();
         const size_t from = P.from;
         const size_t start = P.done;
@@ -1911,6 +1954,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_cancel(nullptr);
         m.set_progress(nullptr);
         if (stopped || (!ok && m.cancelled())) {
+            const bool paused = paused_now();   // (a PAUSE ended it: same cut, same keep - the note says the word)
             m.set_images({});
             // (keepread: the stopped read keeps its conversation live at the deepest state it already stores - the end
             //  of its last whole piece where the run that was going finished whole, else the deepest restore point at
@@ -1938,6 +1982,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                  "conversation is kept live at %zu tokens%s\n",
                                  total, now_ms() - P.t0, keep,
                                  keep > from ? " (its read of the prompt included)" : "; the conversation before it");
+                    if (paused)
+                        std::fprintf(stderr,
+                                     "saguaro ds4 serve: paused at %zu of %zu prompt tokens: the conversation is kept there\n",
+                                     keep, total);
                     end_note();
                     std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, P.read_ms, keep);
                     std::fflush(stdout);
@@ -1951,6 +1999,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             std::fprintf(stderr, "saguaro ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                          total, now_ms() - P.t0, back ? "; the conversation before it is kept" : "");
+            if (paused)
+                std::fprintf(stderr, "saguaro ds4 serve: paused at %zu of %zu prompt tokens: %s\n",
+                             back ? from : (size_t) 0, total,
+                             back ? "the conversation before the read is kept there" : "the read goes back");
             end_note();
             // (the read that partly happened: its own read ms and the reused base it read from, not 0)
             std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, P.read_ms, back ? from : (size_t) 0);
@@ -1992,8 +2044,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (!P.continued) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
-                               Prompt& P) -> bool {
-        if (!prompt_begin(r, geni, tag, P) || !prompt_piece(r, tag, stop_now, P, r.ids.size())) return false;
+                               const std::function<bool()>& paused_now, Prompt& P) -> bool {
+        if (!prompt_begin(r, geni, tag, P) || !prompt_piece(r, tag, stop_now, paused_now, P, r.ids.size())) return false;
         prompt_end(P);
         return true;
     };
@@ -2024,11 +2076,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         g_busy.store(true);
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE and QUIT)\n", line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
         }
         in.stop.store(false);
+        in.pause_req.store(false);
+        in.pause_keep.store(false);
         Req r;
         if (!parse_gen(line, r, geni)) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
@@ -2049,7 +2103,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             continue;
         }
         Prompt P;
-        if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
+        if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, [&in] { return in.pause_req.load(); }, P))
+            continue;
         const double t0 = P.t0;
         const maya::ds4::Stats s0 = P.s0;
         const size_t from = P.from;
@@ -2060,7 +2115,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
-        bool cool = false;
+        bool cool = false, cut_by_pause = false;   // (a PAUSE, not a STOP, ended the answer: the note says which)
         if (dump_prefix != nullptr) {
             if (dump_f != nullptr) std::fclose(dump_f);
             dump_f = std::fopen((std::string(dump_prefix) + "." + std::to_string(++n_req) + ".f32").c_str(), "wb");
@@ -2094,6 +2149,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         for (;;) {
             if (in.stop.load()) {
                 finish = "cancel";
+                cut_by_pause = in.pause_req.load();
                 break;
             }
             if (tok < 0) {   // (a sample's CUDA error, printed by the sampler: no T -1 to the client)
@@ -2157,6 +2213,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         m.set_logprobs(-1);
+        // PAUSE on the answer side: the request ended where the cut landed and the conversation stands with what it
+        // wrote (the round that was fed leaves the state at its verified end - the next prompt shares up to there),
+        // as hy4_main.cpp:1314 and ling_main.cu's cut note say it
+        if (cut_by_pause)
+            std::fprintf(stderr, "saguaro ds4 serve: paused at %lld answer tokens: the state is kept there\n", produced);
         if (dump_f != nullptr) std::fflush(dump_f);
         // (a stop within accepted drafts leaves the state past it: the next prompt shares less with it, and goes back to
         //  the checkpoint at this prompt's end)
@@ -2240,6 +2301,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
             const char* finish = "length";
             bool cool = false, in_think = false, done = false;
+            bool cut_paused = false;   // a PAUSE, not a STOP, ended its answer (finish_act's note says which)
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
@@ -2388,7 +2450,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         long long busy_n = 0, busy_io = -1;
         maya::ds4::Stats busy_s;
         std::string err;
-        std::fprintf(stderr, "saguaro ds4 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>\n",
+        std::fprintf(stderr,
+                     "saguaro ds4 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>, PAUSE <rid>\n",
                      nseq);
         const auto bind = [&](int s) {
             const int b = m.seq_bound();
@@ -2513,6 +2576,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         (long long) ((se.experts - a.sd.experts) - (se.cpu_experts - a.sd.cpu_experts)),
                         (long long) (se.experts - a.sd.experts));
             std::fflush(stdout);
+            // PAUSE on the answer side: its conversation keeps the written tokens in its slot - the next prompt that
+            // continues them reuses them as a finished turn's are (a STOP's cancel clears nothing either)
+            if (a.cut_paused)
+                std::fprintf(stderr, "saguaro ds4 serve: request %lld paused at %lld answer tokens: the state is kept there\n",
+                             a.r.rid, a.produced);
             std::fprintf(stderr,
                          "saguaro ds4 serve: request %lld: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), "
                          "%lld generated in %.0f ms (%.2f tok/s, %zu conversations running; drafts %lld of %lld kept, "
@@ -2550,8 +2618,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bind(a.seq);
             const long long rid = a.r.rid;
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
-            const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
-                                           piece);
+            const bool read =
+                prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); },
+                             [&in, rid] { return in.paused(rid); }, a.P, piece);
             m.set_yield(nullptr);
             if (!read) {
                 a.ended = a.done = true;
@@ -2892,6 +2961,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 for (;;) {
                     if (in.stopped(a.r.rid)) {
                         a.finish = "cancel";
+                        a.cut_paused = in.paused(a.r.rid);
                         a.done = true;
                         break;
                     }
@@ -3409,7 +3479,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 waiting.push_back(ln);
                 admit_waiting();
             } else {
-                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
+                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, PAUSE and QUIT)\n",
                             ln.substr(0, ln.find(' ')).c_str());
                 std::fflush(stdout);
             }
