@@ -243,6 +243,11 @@ EXC_TEXT = [
     ("saguaro.py", re.compile(UP + r"_[A-Z0-9_]+")),
     ("tools/qfn_fit.py", re.compile(UP + r"_[A-Z0-9_]+")),
     ("tools/test_setup_qfn.py", re.compile(UP + r"_[A-Z0-9_]+")),
+    # --compare carries the -D options of engines/qfn's own CMake project to a ref from before its S11 rename
+    # (cmake/saguaro_old_names.cmake, 1.2.5): these two are those options' docs and tests, kept as the 12-01
+    # merge check asked - the exception list, not a reword, the way test_setup_qfn.py above already does it
+    ("tools/maya_bench.py", re.compile(UP + r"_[A-Z0-9_]+")),
+    ("tools/test_maya_bench_compare.py", re.compile(UP + r"_[A-Z0-9_]+")),
     ("docs/SETTINGS.md", re.compile(UP + r"_MMQ_TAB")),
     ("tools/test_maya_hip.py", re.compile(r"\./maya\.sh\b")),
     ("src/hy4/hy4_model.cu", re.compile(r"(?<![\w-])maya\.py")),

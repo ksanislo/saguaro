@@ -9,7 +9,8 @@ drafting chose, the wall time of each phase, and one result line (machine, GPU, 
 release, date) appended to saguaro-bench-results.txt.  --compare: the same on this build and another one (a folder
 or a git ref), alternated A, B | B, A | A, B ... (the build that opens a
 round alternates: round_order) on the same model files, config and learned files (copied, never learned
-again): exactness first, then the speed medians and the difference.
+again) with empty kept conversations every session (throwaway_conversations): exactness first, then the speed
+medians and the difference.
 
 The pure parts (parsing, medians, the result line, the quiet-machine verdict, the comparison) have no GPU, network or
 engine dependency: tools/test_bench.py tests them.
@@ -232,6 +233,35 @@ def engine_start_fingerprint(lines) -> dict:
                 out[key] = int(m.group(1))
                 break
     return out
+
+
+# the expert arena may differ a little between two builds: they size their caches slightly differently (the 12-01
+# release sweep refused pairs like 4417 vs 4420, 4651 vs 4654 and 1949 vs 1931, a difference far below what a
+# prompt-read or decode median can tell apart).  The settings that change the command - the batch window above all
+# (its own number, like the config's "parallel", context and kv, what bench_start_command builds) - stay strict.
+EXPERT_SLOT_TOL_PCT = 0.01
+EXPERT_SLOT_TOL_SLOTS = 32
+
+
+def fingerprint_pair(a: dict, b: dict) -> tuple:
+    """(the disagreements that refuse an A/B, the expert_slots difference that is allowed and must be said): the two
+    sides must have started the same engine (11-30 mortar batch 19b: 2443 expert slots with --batch against 2886
+    without, and the A/B read -25.9 % decode for the harness's own difference) - so every number the pair's INFO
+    lines carry must agree, expert_slots within EXPERT_SLOT_TOL_PCT / EXPERT_SLOT_TOL_SLOTS of the other's."""
+    bad, note = [], ""
+    for key, _rx in INFO_START_KEYS:
+        x, y = a.get(key), b.get(key)
+        if x == y:
+            continue
+        said = lambda v: v if v is not None else "not said"     # noqa: E731
+        if key == "expert_slots" and x is not None and y is not None and \
+                abs(x - y) <= max(EXPERT_SLOT_TOL_SLOTS, EXPERT_SLOT_TOL_PCT * max(x, y)):
+            note = (f"expert_slots {x} vs {y} ({y - x:+d}): allowed within the {EXPERT_SLOT_TOL_PCT * 100:g} % / "
+                    f"{EXPERT_SLOT_TOL_SLOTS}-slot tolerance - the builds size their expert caches slightly "
+                    "differently")
+        else:
+            bad.append(f"{key}={said(x)} vs {said(y)}")
+    return bad, note
 
 
 def pct(new: float, base: float) -> str:
@@ -1026,8 +1056,14 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     """--compare's other build: a Saguaro folder (its engines built), or a git ref of this repository - checked out in
     .bench-builds/<commit> and its engine built there with this build's CMake settings (kept for the next time).  target:
     the CMake target (ours keep the maya / maya-ds4 / ... names; the program is saguaro-*), the program's name when None.
-    build_dir: this build's CMake build folder when it is not the exe's own folder (QFN: <build>/qfn holds the engine,
-    <build> the cache and the saguaro-qfn target - see other_build_paths)."""
+    build_dir: this build's CMake build folder when it is not the exe's own folder (QFN built by the TOP project:
+    <build>/qfn holds the engine, <build> the cache and the saguaro-qfn target - see other_build_paths); None covers
+    every other family and a standalone engines/qfn build (the P40's build-p40) - and what gets configured is whatever
+    project that build's own CMakeCache was written from: the checkout's top, or the same subproject of the other
+    checkout.  A standalone engines/qfn folder is that case: the top project never made it and has no target for it;
+    its cache names engines/qfn, whose `strata` target (OUTPUT_NAME saguaro-qfn, as in the P40's tools/qfn/build.sh)
+    builds the exe - the top project's saguaro-qfn custom target does not exist in that project (12-01: the P40's
+    --compare "cannot build at all", ninja: unknown target 'saguaro-qfn')."""
     p = Path(spec).expanduser()
     if p.is_dir() and (p / "saguaro.py").exists():
         return p.resolve()
@@ -1045,15 +1081,26 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     bdir = wt / rel_build
     if not (wt / rel_exe).exists():
         cache = (build_dir if build_dir is not None else exe.parent) / "CMakeCache.txt"
-        opts = cmake_options(cache.read_text(errors="replace") if cache.exists() else "")
+        cache_text = cache.read_text(errors="replace") if cache.exists() else ""
+        src, tgt = wt, target or exe.stem
+        home = cmake_home(cache_text)
+        try:      # (which CMake project this build folder was configured from: the checkout's top, or a subproject
+            rel = Path(home).resolve().relative_to(Path(here).resolve()) if home else Path(".")     #  of its own)
+        except ValueError:
+            rel = Path(".")                 # (a cache of some other checkout: the top project is all we can know)
+        if rel.parts[:2] == ("engines", "qfn") and Path(tgt).stem == "saguaro-qfn":
+            tgt = "strata"                  # (engines/qfn and its metal/ project both build the engine as `strata`)
+        opts = cmake_options(cache_text,
+                             old_engine_names=not (wt / "engines" / "qfn" / "cmake"
+                                                   / "saguaro_old_names.cmake").exists())
         t = time.time()
         say(f"  building {exe.name} of {sha[:8]} (once; kept in {bdir}) ...")
         bcache = bdir / "CMakeCache.txt"      # (a reused .bench-builds folder: -G must agree with the generator it
         m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.+)$", bcache.read_text(errors="replace"), re.M) \
             if bcache.exists() else None      #  was configured with the first time - a fresh one takes Ninja)
         gen = ["-G", m.group(1)] if m else (["-G", "Ninja"] if shutil.which("ninja") else [])
-        for cmd in (["cmake", *gen, "-S", str(wt), "-B", str(bdir), *opts],
-                    ["cmake", "--build", str(bdir), "--target", target or exe.stem, "-j", str(os.cpu_count() or 8)]):
+        for cmd in (["cmake", *gen, "-S", str(wt if rel == Path(".") else wt / rel), "-B", str(bdir), *opts],
+                    ["cmake", "--build", str(bdir), "--target", tgt, "-j", str(os.cpu_count() or 8)]):
             with open(wt / "bench-build.log", "a") as log:
                 if subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode:
                     raise RuntimeError(f"building {spec} failed: {wt / 'bench-build.log'}")
@@ -1061,23 +1108,57 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     return wt
 
 
-CMAKE_KEEP = re.compile(r"^((?:CMAKE_BUILD_TYPE|CMAKE_(?:CUDA|HIP)_ARCHITECTURES|CMAKE_(?:CUDA|HIP|CXX|C)_COMPILER|"
-                        r"CMAKE_CUDA_HOST_COMPILER|(?:MAYA|STRATA|SAGUARO|GGML)_[A-Z0-9_]+)):[A-Z]+=(.*)$")
+CMAKE_ENTRY = re.compile(r"^([A-Za-z0-9_.+-]+):([A-Z]+)=(.*)$")     # one KEY:TYPE=VALUE line of a CMakeCache.txt
+
+# what NOT to carry into another checkout's configure: CMake's own bookkeeping (its INTERNAL / STATIC entries carry
+# the folder it wrote them for), the tool programs it probes again itself (CMAKE_MAKE_PROGRAM among them - a make
+# program forced on a Ninja folder fails it), and the values it computes from this machine's compiler (forcing a
+# compiler's ID or version in rewrites the build's identity).  Everything else - options, flags, and the
+# UNINITIALIZED entries a -D left behind (CMAKE_PREFIX_PATH, CMAKE_MODULE_PATH ...) - is this build's own setting:
+# the 12-01 mortar A/B configured the other commit without its ROCm search path because the old keep-list had no
+# room for it, and built a HIP engine without MAYA_PREFILL_MMQ's companions likewise.
+CMAKE_SKIP = re.compile(r"^(?:CMAKE_(?:CACHEFILE_DIR|CACHE_\w+_VERSION|COMMAND|CPACK_COMMAND|CTEST_COMMAND|UNAME|"
+                        r"GENERATOR(?:_.*)?|HOME_DIRECTORY|ROOT|INSTALL_SO_NO_EXE|NUMBER_OF_MAKEFILES|"
+                        r"PLATFORM_INFO_INITIALIZED|EXECUTABLE_FORMAT|SYSTEM(?:_.*)?|HOST(?:_.*)?|"
+                        r"DETECT_TEST_COMPILER|CUDA_TOOLKIT_.*)|"
+                        r"CMAKE_(?:AR|RANLIB|STRIP|NM|OBJCOPY|OBJDUMP|READELF|ADDR2LINE|LINKER|DLLTOOL|TAPI|"
+                        r"MAKE_PROGRAM|RC|MT|DUMPBIN|CXXFILT|ELFINK)$|"
+                        r".*(?:_COMPILER_ID|_COMPILER_VERSION|_COMPILER_TARGET|_COMPILER_EXTERNAL_TOOLCHAIN|"
+                        r"_SIMULATE_ID|_SIMULATE_VERSION|_IGNORE_PATHS)$|"
+                        r"CMAKE_\w*_(?:AR|RANLIB)$)")      # (the compiler's binutils - and an option like
+                                                           #  DS4_CUDA_PEER_AR is no CMAKE_ tool, it stays)
 
 
-def cmake_options(cache_text: str) -> list:
-    """This build's CMake settings as -D options for another checkout (the older STRATA_ names given too, for a
-    ref from before the rename)."""
+def cmake_options(cache_text: str, old_engine_names: bool = False) -> list:
+    """This build's CMake settings as -D options for another checkout: every cache entry CMake did not write or
+    probe itself (the 12-01 mortar A/B lost CMAKE_PREFIX_PATH / MAYA_PREFILL_MMQ's build that way).  The old
+    STRATA_ spelling goes beside every MAYA_ (the top project's rename, and a pre-v1.1.75 checkout knows only
+    that one); with `old_engine_names`, beside every SAGUARO_ engine option too - a checkout from before
+    engines/qfn's S11 rename (cmake/saguaro_old_names.cmake, 1.2.5) knows those only as STRATA_, while one after
+    it FATALs on a STRATA_ name, so other_root decides the flag from the checkout it has."""
     out = []
     for line in cache_text.splitlines():
-        m = CMAKE_KEEP.match(line.strip())
-        if not m or m.group(2) == "" or m.group(1).endswith(("_AR", "_RANLIB")):
+        m = CMAKE_ENTRY.match(line.strip())
+        if not m or m.group(2) in ("INTERNAL", "STATIC"):
             continue
-        k, v = m.groups()
+        k, _, v = m.groups()
+        # empty, a probe that failed (X-NOTFOUND, or a bare NOTFOUND) and an inline ADVANCED: marker are no value
+        # to carry; neither spelling is in these boxes' caches, so this is future-proofing of the keep-everything parse
+        if not v or v == "NOTFOUND" or v.startswith("ADVANCED:") or v.endswith("-NOTFOUND") or CMAKE_SKIP.match(k):
+            continue
         out.append(f"-D{k}={v}")
         if k.startswith("MAYA_"):
             out.append(f"-DSTRATA_{k[5:]}={v}")
-    return out
+        elif old_engine_names and k.startswith("SAGUARO_") and not k.startswith("SAGUARO_QFN"):
+            out.append(f"-DSTRATA_{k[8:]}={v}")      # (the S11 table: every STRATA_X became SAGUARO_X except the
+    return out                                       #  six kept ones, which never appear as SAGUARO_, and the
+                                                     #  top's SAGUARO_QFN switch, which was never renamed)
+
+
+def cmake_home(cache_text: str) -> str:
+    """The source folder a CMakeCache.txt was configured from (its CMAKE_HOME_DIRECTORY line; "" without one)."""
+    m = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", cache_text, re.M)
+    return m.group(1).strip() if m else ""
 
 
 def map_cfg(cfg: dict, here: Path, there: Path) -> dict:
@@ -1087,6 +1168,42 @@ def map_cfg(cfg: dict, here: Path, there: Path) -> dict:
     c["exe"] = str(there / exe.relative_to(here)) if LearnedState._under(exe, here) else str(there / "build" / exe.name)
     if not c.get("cwd") or Path(c["cwd"]).resolve() == here.resolve():
         c["cwd"] = str(there)
+    return c
+
+
+SESSION_DIR_FLAG = "--session-dir"    # QFN's kept-conversation folder, a config argument (its INFO's session-dir)
+KEEP_BY_DEFAULT = ("glm", "deepseek")  # the families that keep conversations without the config naming a folder:
+#  GLM's slots (default <pack>/slots) and DeepSeek's (kept by default since 1.2.5) - both in the SHARED model folder,
+#  so an A/B must redirect them even when the config says nothing about them
+
+
+def throwaway_conversations(cfg: dict, folder: Path, family: str = "") -> dict:
+    """A copy of the config whose engine starts with its kept conversations in `folder`: every *_SLOT_DIR the
+    config's env names (GLM's, DeepSeek's, MiniMax's, Hy4's, Inkling's) and QFN's --session-dir are pointed there,
+    and the families that keep conversations without a word in the config (KEEP_BY_DEFAULT) get their folder set to
+    it too.  --compare gives every session its own fresh folder: the fixed bench prompts must never be read back as
+    the conversation the previous round kept (12-01 release sweep: every round after the first "read" a handful of
+    new tokens and printed ~7 tok/s), one side's slots must not answer the other's (both builds run on the same
+    pack), and the user's own conversations are neither written to nor wiped by a bench."""
+    c = json.loads(json.dumps(cfg))
+    folder.mkdir(parents=True, exist_ok=True)
+    env = dict(c.get("env") or {})
+    for k in list(env):
+        if str(k).endswith("_SLOT_DIR"):
+            env[k] = str(folder)
+    if family in KEEP_BY_DEFAULT:      # (their default folder is the shared pack's: redirect it when it is unnamed)
+        env.setdefault("SAGUARO_GLM_SLOT_DIR" if family == "glm" else "SAGUARO_DS4_SLOT_DIR", str(folder))
+    c["env"] = env
+    for key in ("args", "user_args"):  # (user_args win over args at the real start, so both get the redirect)
+        a = c.get(key)
+        if isinstance(a, list) and SESSION_DIR_FLAG in [str(x) for x in a]:
+            a = [str(x) for x in a]
+            # every occurrence, not just the first: the engine re-reads the flag per occurrence and keeps the
+            # LAST one (engines/qfn/src/program/generate.cpp, o.session_dir), so a second one would win
+            for i, x in enumerate(a):
+                if x == SESSION_DIR_FLAG:
+                    a[i + 1:i + 2] = [str(folder)]
+            c[key] = a
     return c
 
 
