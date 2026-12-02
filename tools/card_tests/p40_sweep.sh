@@ -103,7 +103,10 @@
 # an --out inside an install, a tree with a saguaro-*.json next to saguaro.py, is refused unless --out-inside: the
 # 12-02 run from Paul's install left 189 GB of session folders inside it).  Every arm's and every warm pass's
 # session folder is removed the moment that arm's server stops, and all of them on the EXIT path (Ctrl-C included):
-# only the logs, the test configs and runs.jsonl stay.  The live box's config, log and sessions are only read.
+# only the logs, the test configs and runs.jsonl stay.  Before the first server starts, the filesystem under --out
+# must be able to hold every arm's session folder at once (the config's own session folder sizes one arm, 20 GB when
+# the config does not say) - one STOP line otherwise; and the run ends by printing the bytes its folder holds.
+# The live box's config, log and sessions are only read.
 # The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
 # so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
 # call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
@@ -638,6 +641,59 @@ PY
     echo "llama-swap: nothing serving on the card"
 }
 
+session_size_estimate() {   # the bytes ONE arm's session folder can hold, read from the config's OWN session
+                            # folder: its biggest single file is one conversation's slot, the shape one arm
+                            # writes.  Nonzero exit (and no number) when the config names no session folder,
+                            # it cannot be read, or it holds nothing - the caller then uses 20 GB
+    "$PYTHON" - "$CFG_SRC" <<'PY'
+import json, os, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+args = list(cfg.get("args") or [])
+sess = args[args.index("--session-dir") + 1] if "--session-dir" in args else None
+if not sess:
+    for k, v in (cfg.get("env") or {}).items():
+        if str(k).endswith("_SLOT_DIR") and v:
+            sess = str(v)
+            break
+if not sess:
+    sys.exit(1)
+if not os.path.isabs(sess):                       # the config's paths are relative to its own folder (cwd ".")
+    sess = os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), sess)
+if not os.path.isdir(sess):
+    sys.exit(1)
+best = 0
+for root, _dirs, files in os.walk(sess):
+    for f in files:
+        try:
+            best = max(best, os.path.getsize(os.path.join(root, f)))
+        except OSError:
+            pass
+if best <= 0:
+    sys.exit(1)
+print(best)
+PY
+}
+
+space_gate() {   # space_gate <dir> <need-bytes> [why]: ONE line and a nonzero return when the filesystem
+                 # under <dir> cannot hold what the sweep's arms can write into it - the 12-02 run filled the
+                 # box to 99% with session folders; this stops it before the first server starts
+    local dir=$1 need=$2 why=${3:-} avail
+    avail=$(df -B1 --output=avail -- "$dir" 2>/dev/null | awk 'NR == 2 {print $1}')
+    [ -n "$avail" ] || { echo "STOP: cannot read the free space under $dir - the sweep refuses to start"; return 1; }
+    if [ "$avail" -lt "$need" ]; then
+        echo "STOP: $avail bytes free under $dir, the sweep needs $need ($why) - point --out at a filesystem with room"
+        return 1
+    fi
+    return 0
+}
+
+run_folder_bytes() {   # the bytes the run's folder holds (printed at the end: the sweep says what it cost)
+    du -sb "$1" 2>/dev/null | cut -f1
+}
+
 [ "$REPORT_ONLY" = 1 ] && { report; exit 0; }
 if [ "$CHECK_ONLY" = 1 ]; then      # the production gate alone: is the P40 free?  (nothing is started, nothing is read)
     busy_check
@@ -669,6 +725,19 @@ printf 'rough wall time: %.1f h (a run is the model load plus its reads; --only 
     "$(awk -v n="$TOTAL" -v s="$RUN_SECONDS" -v w="$EXTRA" -v ws="$WARM_SECONDS" 'BEGIN { printf "%.1f", (n*s + w*ws) / 3600 }')"
 for s in "${SW[@]}"; do printf '  %s\n' "$s"; done
 [ "$DRY" = 1 ] && exit 0          # the plan alone: no card, no llama-swap, nothing started
+
+# ---- the disk gate (12-02: the sweep filled an install and then the box to 99%): before anything starts, the ----
+# ---- filesystem under --out must be able to hold EVERY arm's session folder at once - the worst case the ----
+# ---- per-arm cleanup above is meant to never reach, so a box that cannot hold it never starts the sweep at all
+PER_SESSION=$(session_size_estimate) || PER_SESSION=""
+if [ -n "$PER_SESSION" ]; then
+    WHY="$TOTAL arms x $PER_SESSION bytes (the config's own session folder)"
+else
+    PER_SESSION=$(( 20 * 1024 * 1024 * 1024 ))
+    WHY="$TOTAL arms x 20 GB (the config's session size is unknown)"
+fi
+mkdir -p "$DIR" || fail "cannot write $DIR"
+space_gate "$DIR" "$(( TOTAL * PER_SESSION ))" "$WHY" || exit 1
 
 # ---- the card guard: the config's own gpu, exactly one card, and it is a P40 --------------------------------------
 CARD=$("$PYTHON" - "$CFG_SRC" <<'PY'
@@ -1139,4 +1208,7 @@ echo "number.  SIGN-SPLIT means the switch won on some same-state pairs and lost
 echo "its row is not a verdict, and --warm / --lock-clocks are the way to make the next one readable."
 echo "A switch joins nv_default_env()'s mj == 6 && mn == 1 entry only when it is faster AND identical on every pair"
 echo "(SAGUARO_PATTN_SM60 by qsa_pattn_parity, SAGUARO_GDN_CHUNK never: it changes bits and needs tools/qfn/kl.py)."
+echo
+echo "the run folder $DIR holds $(run_folder_bytes "$DIR") bytes (its sessions.* folders are gone; the logs, the"
+echo "test configs and runs.jsonl stay)"
 
