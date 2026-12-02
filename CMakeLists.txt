@@ -1203,9 +1203,12 @@ int main() {
   # carries the MAYA_LING_SWIGLU clamp) and of src/hy4/ds4's CPU lane (ds4_iq_cpu.cpp / ds4_gguf_cpu.cpp: the
   # iq_cpu_q4x_* rows and iq_cpu_row_hint that src/hy4/hy4_lane.cpp calls live only in that copy), plus saguaro-hy4's
   # small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_61+ on Linux and
-  # Windows (Pascal second class, L3: the tensor-core kernels are per-device gated at sm_70+ and a Pascal device pass
-  # compiles out of them - ds4_iq.cu's wg F32 kernels and the DP4A rows, ling_kernels.cu's mla_dec falling back to
-  # glmd::mla_dec, glmd_batch's mla_prompt_f32; an sm_61 build needs a CUDA older than 13, which dropped Pascal), AMD
+  # Windows (Pascal second class, L3, guarded for real for 1.2.7 (L5): the tensor-core kernels are per-device gated at
+  # sm_70+ and a Pascal device pass compiles out of them - ds4_iq.cu's wg F32 kernels and the DP4A rows,
+  # ling_kernels.cu's mla_dec falling back to glmd::mla_dec, glmd_batch's mla_prompt_f32, hy4_kernels.cu's attn_tc /
+  # attn_flash trapping in a Pascal device pass (never launched there: attn_tc_on / attn_flash want major >= 7, the
+  # windows take attn2_kernel's F32 sums and the prompt path its two GEMMs) and its TP wait spinning without
+  # __nanosleep; an sm_61 build needs a CUDA older than 13, which dropped Pascal), AMD
   # (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
   # kernel is CUDA's, AMD's decode attention is glmd::mla_dec) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp

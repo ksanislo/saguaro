@@ -1393,6 +1393,9 @@ __global__ void __launch_bounds__(256) attn_tc_kernel(const float* __restrict__ 
                                                       int ring, const int* __restrict__ keys, int ldk,
                                                       const int* __restrict__ lo, const int* __restrict__ nk, float scale,
                                                       int nchunk, float* __restrict__ ws, int rb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __trap();   // (Pascal's device pass: no WMMA - never launched there, attn_tc_on() wants major >= 7)
+#else
     namespace wm = nvcuda::wmma;
     extern __shared__ __align__(128) uint8_t smem[];
     __half* tile = (__half*) smem;                                    // [32][kTcLd] (first: Q hi [16][kTcLd], lo [16][kTcLd])
@@ -1526,6 +1529,7 @@ __global__ void __launch_bounds__(256) attn_tc_kernel(const float* __restrict__ 
         const int h = i >> 9, d = i & 511;
         ws[(((size_t) t * H + hb + h) * nchunk + c) * (512 + 2) + 2 + d] = outst[h * kTcLdO + d];
     }
+#endif
 }
 #endif
 #if !defined(MAYA_USE_HIP)
@@ -1548,6 +1552,9 @@ __global__ void __launch_bounds__(256) attn_flash_kernel(const float* __restrict
                                                          const int* __restrict__ nk, const int* __restrict__ pos,
                                                          int window, float scale, const float* __restrict__ sinks,
                                                          float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __trap();   // (Pascal's device pass: no WMMA - never launched there, attn_flash() wants major >= 7)
+#else
     namespace wm = nvcuda::wmma;
     extern __shared__ __align__(128) uint8_t smem[];
     __half* Qs = (__half*) smem;                     // [32][kFlLd]
@@ -1715,6 +1722,7 @@ __global__ void __launch_bounds__(256) attn_flash_kernel(const float* __restrict
             wm::store_matrix_sync(out + ((size_t) t * H + hb + mi * 16) * 512 + (wp * 4 + nj) * 16, ov[mi][nj], 512,
                                   wm::mem_row_major);
         }
+#endif
 }
 #endif
 // a block a (t, head): the chunks merged with the sink, 512 threads (a value dim each)
@@ -3961,7 +3969,9 @@ __device__ __forceinline__ void wait_for(const unsigned* flag, unsigned v) {
     if (threadIdx.x == 0) {
         const unsigned long long t0 = maya::kernels::clock_ns();
         while ((int) (*(volatile const unsigned*) flag - v) < 0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // (Pascal has no __nanosleep: a plain spin, as src/ik2)
             __nanosleep(64);
+#endif
             if (maya::kernels::clock_ns() - t0 > kWaitLimitNs) {
                 atomicAdd(&g_wait_timeouts, 1u);
                 break;
