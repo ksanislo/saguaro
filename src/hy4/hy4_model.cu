@@ -12778,7 +12778,9 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
         }
         tg.assign((size_t) l0.res, -1);
         for (int64_t p = v0; p < n; ++p) tg[(size_t) (p % l0.res)] = (int) p;
-        const int64_t krows = std::max<int64_t>(64, std::min<int64_t>(4096, (int64_t) (kStateChunk / rb)));
+        const int64_t krows = std::max<int64_t>(1, std::min<int64_t>(4096, (int64_t) (kStateChunk / rb)));
+        // (T * rb stands under buf for every row size: the old 64 floor broke that for an rb past 512 KiB; how
+        //  many rows an iteration carries is a pace choice, only the bound above is a correctness one)
         std::lock_guard<std::mutex> lk(x.sp_mu);
         if (sp) x.sp_done[(size_t) l0.region] = 0;   // (nothing of the region's file trusted while it is written)
         for (int64_t a = 0; a < n; a += krows) {
