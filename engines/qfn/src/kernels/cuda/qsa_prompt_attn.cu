@@ -2412,8 +2412,8 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         static const bool v2t = [] { const char* e = std::getenv("SAGUARO_PA_V2T"); return e != nullptr && e[0] == '1'; }();
         if (v1 || (turing && !v2t)) {
             // #1821 (xrip): v1 with the next chunk's rows prefetched in registers and K/V sharing one buffer (two blocks an
-            // SM), the same bits.  SAGUARO_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
-            // SAGUARO_SM75_PERF=1.
+            // SM), the same bits.  SAGUARO_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card by default
+            // since K1 (SAGUARO_SM75_PERF=0 puts it back).
             static const int pf_env = [] { const char* e = std::getenv("SAGUARO_PA_V1_PREFETCH"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
             if (pf_env == 1 || (pf_env < 0 && t75 && strata::sm75_series())) return launch<1, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
             return launch<1>(q, pools, ids, steps, cap, s, attn, n_q, st);

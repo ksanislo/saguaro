@@ -10,8 +10,9 @@
 // with.  A machine that is not a 2080 Ti cannot be moved onto them by an environment variable.
 // The kernels themselves are gated a second time, at compile time, by `__CUDA_ARCH__ == 750`.
 //
-// 0.1.45: the Turing paths are opt-in (nobody here has an sm_75 card to confirm them): SAGUARO_SM75_PERF=1
-// (sm75_series.hpp) turns them on, SAGUARO_TC_SM75=0 / 1 forces this one off / on (still only on a 7.5 card).
+// 0.1.45: the Turing paths were opt-in (nobody here had an sm_75 card to confirm them).  The live 4x Tesla T4 box
+// runs them, so K1 turns the default around: SAGUARO_SM75_PERF=0 (sm75_series.hpp) turns them off, SAGUARO_TC_SM75=0 /
+// 1 forces this one off / on (still only on a 7.5 card).
 #pragma once
 
 #include "strata/core/sm75_series.hpp"

@@ -321,7 +321,8 @@ bool head_mix_multi_enabled() {
 // copy_rows_from_mapped_after): same reads, same values, one kernel node fewer each.  A dependent kernel costs ~2.4 us in a
 // gfx1201 graph whatever it does; measured on gfx12 only, so it is on there by default.  SAGUARO_FUSE_WAIT=0 / 1 forces it
 // off / on (HIP builds; a CUDA build never fuses).
-// the Turing series (SAGUARO_SM75_PERF=1, sm75_series.hpp) defaults of the CUDA build's switches below, read per device
+// the Turing series (sm75_series.hpp, on by default on a 7.5 card since K1) defaults of the CUDA build's switches
+// below, read per device
 bool device_is_sm75() {
 #if defined(SAGUARO_USE_HIP)
     return false;
@@ -334,7 +335,7 @@ bool device_is_sm75() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::sm75_default(maj, mnr) ? 2 : 1;   // a Turing card with SAGUARO_SM75_PERF=1
+        per_dev[dev] = ok && strata::sm75_default(maj, mnr) ? 2 : 1;   // a Turing card, by default since K1 (SAGUARO_SM75_PERF=0 off)
     }
     return per_dev[dev] == 2;
 #endif

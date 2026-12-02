@@ -5,6 +5,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/sm75_series.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -846,26 +847,32 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // 64 SMs and more, 1.02-1.04x / 1.03-1.06x at 48 to 63 (two blocks against four: a draw, slower on neither),
 // 1.28-1.31x / 1.28-1.30x at 39 to 47, 1.53-1.57x / 1.54-1.55x at 32 to 38.  Per call, from the current device (a
 // layer split can mix cards).
-// SAGUARO_GDN_KEYHEAD=1 also takes it on sm_75 (plain copies instead of cp.async; same bits, A/B until measured).
+// SAGUARO_GDN_KEYHEAD=0 puts it back everywhere; =1 also takes it on sm_70 (plain copies instead of cp.async; same
+// bits, A/B). Unset since K1 it also runs on sm_75 by default - the live 4x T4 box has run GDN_KEYHEAD=1 through its
+// config's env (qfn_fit.py T4_ONLY_ENV) since 0.1.45.
 bool gdn_keyhead_ok() {
     static const int env = [] { const char* v = std::getenv("SAGUARO_GDN_KEYHEAD"); return v != nullptr ? std::atoi(v) : -1; }();
     if (env == 0) return false;
-    const int min_major = env == 1 ? 7 : 8;
+    const bool force7 = env == 1;   // explicit sm_7x opt-in (sm_70 included)
     static int known[64] = {};   // per device: 0 not asked yet, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (known[dev] == 0) {
-        int major = 0, sms = 0, per_sm = 0;
-        const bool yes = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && major >= min_major &&
+        int major = 0, minor = 0, sms = 0, per_sm = 0;
+        const bool cc_ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                           (major >= 8 || (force7 && major == 7) || strata::is_sm75(major, minor));   // sm_75 by default (K1)
+        const bool yes = cc_ok &&
+                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
                          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, gdn_rec_kh_kernel, CB * RG, 0) ==
                              cudaSuccess &&
                          (int64_t) per_sm * sms >= (int64_t) HK * NCB;
         if (!yes) cudaGetLastError();
         known[dev] = yes ? 1 : 2;
-        if (env == 1 && major < 8)   // the opt-in's verdict per card, for the A/B's log
-            std::fprintf(stderr, "saguaro: CUDA%d GDN prompt recurrence per key head (SAGUARO_GDN_KEYHEAD=1): %s "
-                                 "(%d blocks/SM x %d SMs)\n", dev, yes ? "on" : "off", per_sm, sms);
+        if ((force7 && major == 7) || strata::is_sm75(major, minor))   // the sm_75 default's / the opt-in's verdict per card, for the A/B's log
+            std::fprintf(stderr, "saguaro: CUDA%d GDN prompt recurrence per key head (%s): %s (%d blocks/SM x %d SMs)\n",
+                         dev, force7 ? "SAGUARO_GDN_KEYHEAD=1" : "sm_75 default, SAGUARO_GDN_KEYHEAD=0 off",
+                         yes ? "on" : "off", per_sm, sms);
     }
     return known[dev] == 1;
 }

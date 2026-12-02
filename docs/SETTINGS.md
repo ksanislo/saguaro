@@ -2271,19 +2271,20 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_LIFELINE` / `SAGUARO_RUNTIME_PROFILE` | unset | `watcher`: force the portable lifeline path (tests); the profile name goes into the process record of every child |
 
 **Turing (Tesla T4 / RTX 20, compute capability 7.5) tuning switches.** The Turing kernels of PRs #2069-#2223 were
-measured on an RTX 2080 Ti and a CMP 50HX; with no sm_75 card at the factory none of them turns itself on - a 4x-Turing
-setup switches them on through the config's `"env"`, and they change nothing on any other card. Each keeps its own
-switch even where another one covers it, and the own switch wins over the series in both directions. A row whose sums
+measured on an RTX 2080 Ti and a CMP 50HX; they are bitwise the same tokens, the live 4x-Turing box has run them
+through its config's `"env"` since 0.1.45, and since K1 they are ON BY DEFAULT on a compute-7.5 card - `SAGUARO_SM75_PERF=0`
+turns the whole series off and they still change nothing on any other card. Each keeps its own switch even where
+another one covers it, and the own switch wins over the series in both directions. A row whose sums
 change says so; the others give bitwise the same tokens.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SAGUARO_SM75_PERF` | off (the series waits to be asked for) | `1`: turn on the bitwise Turing kernel series on a compute-7.5 card (`SAGUARO_EMULATE_CC=75` lets a 75-virtual build on a newer card run it for tests). The same tokens |
-| `SAGUARO_SM75_STACK` | off | opt-in speed stack for sm_75 on Flash-Next's UD-Q4_K_XL / Q8_0 packs: sets `SAGUARO_ADAPT_NOWAIT=1`, `SAGUARO_ADAPT_LAG=2`, `SAGUARO_SIDE_MIXER=2`, `SAGUARO_ATTN_DAILY=1`, `SAGUARO_QSA_ROWS=1`, `SAGUARO_KQ_SPLIT=1`, `SAGUARO_EXPERT_V2K=1` and `SAGUARO_SM75_Q8ROWS1=1` unless you set one yourself (yours wins either way); drop a member with `NAME=0`. The start-up line names what was set. Exact switches, the same tokens |
-| `SAGUARO_SM75_Q8G` | off | Q8_0 GEMVs at 2-8 columns on the Turing row kernel (a workgroup stages the activations in shared memory once, a warp per R rows; lane l's chunk is pass m/4 of the exact kernel): bitwise, on a 7.5 card only. `SAGUARO_SM75_Q8G_ROWS` (2) and `SAGUARO_SM75_Q8G_MIN_OUT` (2048) are its rules |
-| `SAGUARO_KQL` | 0 | the K-quant and Q8_0 experts' rows staged into shared memory before the dots (a warp copies P consecutive rows with 16-byte loads, then runs the per-lane dots and the same butterfly sum): `1` gate/up, `2` down, `3` both; `SAGUARO_KQL_GU_P` / `SAGUARO_KQL_D_P` pick the rows a warp, `SAGUARO_KQL_WARPS` 4 or 8 warps a block. Bitwise the same outputs |
-| `SAGUARO_GDN_KEYHEAD` | off on sm_75 | take the GatedDeltaNet recurrence kernel that sm_80+ use (a chunk walked by 64 blocks, the key head staged) on sm_75 as well, with plain copies instead of `cp.async`; it follows the SM count otherwise. The same bits |
-| `SAGUARO_ARGMAX_ROWS_SM70` | off | a sm_7x card takes sm_8x's one-block greedy argmax in `sample_tokens` too (opt-in, measured on sm_70); sm_90+ have the cluster kernel anyway. The token picked is the same |
+| `SAGUARO_SM75_PERF` | on on a compute-7.5 card (K1; the series the live T4 box runs) | `0`: turn the bitwise Turing kernel series off on a compute-7.5 card (`SAGUARO_EMULATE_CC=75` lets a 75-virtual build on a newer card run it - that card takes the series by default too now, so a run that must not have it sets `=0`). The same tokens |
+| `SAGUARO_SM75_STACK` | on on sm_75 (K1; the live 4x T4 box has run it via its config's `"env"` since 0.1.45) | `0`: turn the exact speed table off on sm_75 (Flash-Next's UD-Q4_K_XL / Q8_0 packs). It sets `SAGUARO_ADAPT_NOWAIT=1`, `SAGUARO_ADAPT_LAG=2`, `SAGUARO_SIDE_MIXER=2`, `SAGUARO_ATTN_DAILY=1`, `SAGUARO_QSA_ROWS=1`, `SAGUARO_KQ_SPLIT=1`, `SAGUARO_EXPERT_V2K=1` and `SAGUARO_SM75_Q8ROWS1=1` unless you set one yourself (yours wins either way); drop a member with `NAME=0`, `=1` stays a no-op. The start-up line names what was set. Exact switches, the same tokens |
+| `SAGUARO_SM75_Q8G` | on on a 7.5 card (K1) | Q8_0 GEMVs at 2-8 columns on the Turing row kernel (a workgroup stages the activations in shared memory once, a warp per R rows; lane l's chunk is pass m/4 of the exact kernel): bitwise; `0` turns it off. `SAGUARO_SM75_Q8G_ROWS` (2) and `SAGUARO_SM75_Q8G_MIN_OUT` (2048) are its rules |
+| `SAGUARO_KQL` | `3` on sm_75 with the series (K1; the live T4 box runs 3), `0` elsewhere | the K-quant and Q8_0 experts' rows staged into shared memory before the dots (a warp copies P consecutive rows with 16-byte loads, then runs the per-lane dots and the same butterfly sum): `1` gate/up, `2` down, `3` both, `0` off on a Turing card too; `SAGUARO_KQL_GU_P` / `SAGUARO_KQL_D_P` pick the rows a warp, `SAGUARO_KQL_WARPS` 4 or 8 warps a block. Bitwise the same outputs |
+| `SAGUARO_GDN_KEYHEAD` | on on sm_75 (K1) and sm_80+ | take the GatedDeltaNet recurrence kernel that sm_80+ use (a chunk walked by 64 blocks, the key head staged) on sm_75 as well, with plain copies instead of `cp.async`; it follows the SM count otherwise. `0` off everywhere, `1` also sm_70 (measured there: no). The same bits |
+| `SAGUARO_ARGMAX_ROWS_SM70` | on on sm_7x (K1; measured on sm_70, live on the T4 box) | a sm_7x card takes sm_8x's one-block greedy argmax in `sample_tokens` too; `0` keeps the multi-block pick there; sm_90+ have the cluster kernel anyway. The token picked is the same |
 | `SAGUARO_BF16_TC` | the card's default: cuBLAS's BF16 GEMM from sm_75 on, the FP16 tensor-core path on Volta, FP32 below sm_70 | `1`: run the BF16 projections (SSM, router, indexer, HC mix, PLE) through the FP16 tensor cores on a card that would not do so by default - `2` forces the FP16 path anywhere for tests; the tensor-core sums round differently than cuBLAS's BF16 GEMM: it changes the answers |
 | `SAGUARO_BF16_TC_SKIP` | nothing skipped | under `SAGUARO_BF16_TC`, which of `indexer`, `router`, `ssm`, `hc`, `ple` (a comma list; `none`: nothing) keep cuBLAS's BF16 GEMM, so the selections they feed - which experts, which KV blocks - see the default path's sums; `SAGUARO_BF16_TC_SKIP_INDEXER=1` adds the indexer alone |
 | `SAGUARO_MMQ_KQ` | off | the K-quant experts' (Q4_K, Q5_K, Q6_K, Q5_1) prompt products through llama.cpp's MMQ int8 kernels instead of the FP16 dequant path: other rounding, it changes the answers; the kernels come from the `strata_kq` library beside the engine (without it the experts take the FP16 path and the log says so). `SAGUARO_MMQ_KQ_LAYERS=a-b,c` takes only those layers' experts |
@@ -2291,6 +2292,15 @@ change says so; the others give bitwise the same tokens.
 | `SAGUARO_MMQ_KTAIL` | off | the pointer-table MMQ skips a row's padded K tail of zeros (the launcher logs once, on the first product that has the skipped half); the zeros add nothing, the sums are the same |
 | `SAGUARO_MMQ_SWIGLU_Q8` | off | the prompt MMQ fuses SwiGLU into the down product's q8_1 quantize - the intermediate H is rounded per 32 values on its way into the down GEMM: faster, and it changes the answers |
 | `SAGUARO_SELECT_SM75` | off | `1`: compute the sparse-attention block scores with the tiled kernel on compute capability 7.5 and newer - not the warp kernel's bits: the blocks it keeps can differ, so it changes the answers; `SAGUARO_SELECT_SM75_TPC=n` fixes the key tiles per CTA (default: enough CTAs for eight tiles an SM, kept in 1..16; an `n` set by hand runs to 2^20) |
+
+**Volta (Tesla V100, compute capability 7.0) tuning switches.** PR 1401's three exact Volta paths - the expert rows'
+shared-memory layout (mode 8), the interleaved multi-column GEMVs (`mmvq_il_parity` bitwise) and the GR fast path
+("V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise") - are ON by default on a 7.0 card since K1, awaiting the
+manager's card confirmation (the card checks are on his list).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_SM70_TABLE` | on on sm_70 (K1; PR 1401, measured on a V100-SXM2) | `0`: keep the CUDA-layout kernels there (expert mode, interleaved GEMVs, GR fast path - one switch for all three); `1` forces them (a no-op now). Every other card is untouched; the same bits |
 
 **Pascal (Tesla P40 / P100, GTX 10; compute capability 6.0 and 6.1) tuning switches.** These are the exact
 (SIMT/`__dp4a`, no tensor cores) paths that exist for a Turing or newer card and got an sm_61 twin, so they are
@@ -2303,7 +2313,7 @@ described in `docs/DIVERGENCE.md` items 14 and 4.
 | Variable | Default | What it does |
 |---|---|---|
 | `SAGUARO_SM61_DEFAULTS` | on (its table is empty) | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `SAGUARO_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. Nothing is measured on a P40 yet, so the table is empty and this changes nothing either way; `tools/card_tests/p40_sweep.sh` fills it and the start-up line names what was set |
-| `SAGUARO_ATTN_V3` | Turing with `SAGUARO_SM75_PERF=1` | `1`: the INT8 decode attention on the reduced-shuffle kernel (`attn_chunk_q8_v3_kernel`), on any CUDA card including the pre-sm_75 ones, where it replaces PR #540's `attn_chunk_kernel_pre75`; `0` keeps the default kernel. The kernel is pure SIMT FP32 with the same operands in the same order, so the tokens are the same and the engine says `saguaro attn-v3:` when it took effect |
+| `SAGUARO_ATTN_V3` | Turing, on by default with the series (K1) | `1`: the INT8 decode attention on the reduced-shuffle kernel (`attn_chunk_q8_v3_kernel`), on any CUDA card including the pre-sm_75 ones, where it replaces PR #540's `attn_chunk_kernel_pre75`; `0` keeps the default kernel (on Turing, `0` wins over the series; `SAGUARO_SM75_PERF=0` turns it off there). The kernel is pure SIMT FP32 with the same operands in the same order, so the tokens are the same and the engine says `saguaro attn-v3:` when it took effect |
 | `SAGUARO_ARGMAX_ROWS_SM61` | off | a sm_6x card takes sm_8x's greedy row argmax in `sample_tokens` too (the pick over several blocks of one row, bitwise the one-block kernel's; the twin of `SAGUARO_ARGMAX_ROWS_SM70`, which does this for `major == 7`, and honoured for `major == 6` as that one is for `major == 7`). The token picked is the same, and the engine says `saguaro argmax-rows-sm61:` when it took effect |
 | `SAGUARO_SM61_Q8ROWS1` | off | sm_6x takes sm_86's dense Q8_0 GEMV rule of one row per block at `n_out >= 2048` (the twin of `SAGUARO_SM75_Q8ROWS1`; each row keeps its own partials and reduction, so every output is the same bits). It overlaps `SAGUARO_Q8_SM60=1`, which the setup writes for all-sm_6x PCs and which runs the packed Pascal kernel instead of these kernels: with the packed kernel on, this switch only covers the shapes it declines, so bench the two together. The engine says `saguaro q8rows1 sm61:` when it took effect |
 

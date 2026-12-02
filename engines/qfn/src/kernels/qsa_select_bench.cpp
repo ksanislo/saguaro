@@ -7,9 +7,9 @@
 //        qsa_select_bench --parity   accuracy at 32K / 64K / 128K / 256K (1024 queries): max error against FP64, selections
 //                                    differing from the warp kernel's per 1000 queries, and FP64's verdict on each flip
 // QSA_BENCH_VALUES=wide: every key and query row scaled by 2^U(-12, 12), one value in 16 exactly 0 (the fast scorers'
-// per-row scaling under stress).  The warp scorer is the thread kernel when it is on (SAGUARO_SCORES_THREAD=1 or
-// SAGUARO_SM75_PERF=1 on Turing), the same bits.  The fast scorer: sm_80+ 3xTF32, sm_75 SAGUARO_SELECT_SM75=1, else
-// SAGUARO_SELECT_SIMT=1.
+// per-row scaling under stress).  The warp scorer is the thread kernel when it is on (SAGUARO_SCORES_THREAD=1 or a
+// Turing card by default since K1, SAGUARO_SM75_PERF=0 off), the same bits.  The fast scorer: sm_80+ 3xTF32, sm_75
+// SAGUARO_SELECT_SM75=1, else SAGUARO_SELECT_SIMT=1.
 // capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
 // (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
 #include "strata/kernels/qsa.hpp"

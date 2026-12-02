@@ -8,7 +8,9 @@
 //
 //   SAGUARO_SM86_PERF=0   turns the sm_86 table off (cards of compute capability 8.6: RTX 3050-3090, RTX A2000-A6000)
 //   SAGUARO_SM60_PERF=0  turns the sm_60 table off (Pascal GP100: Tesla P100)
-//   SAGUARO_SM75_STACK=1  turns the sm_75 candidate table ON (Turing: Tesla T4, RTX 20; not measured yet, so opt-in)
+//   SAGUARO_SM75_STACK=0  turns the sm_75 table off (Turing: Tesla T4, RTX 20).  ON by default since K1: the live 4x T4
+//       box has run it through its config's env since 0.1.45 and every member is exact; its per-card A/B stays open
+//       (members dropped with NAME=0).
 //   SAGUARO_SM61_DEFAULTS=0  turns the sm_61 table off (Pascal GP102: Tesla P40, GTX 10).  That table is EMPTY for now -
 //       its key exists so the P40 sweep (tools/card_tests/p40_sweep.sh) has one switch to measure into and one to turn
 //       the result off with; while it is empty SAGUARO_SM61_DEFAULTS changes nothing either way.
