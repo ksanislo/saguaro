@@ -252,3 +252,96 @@ upstream's hunk and its SETTINGS row must land under our renamed name; check the
 Brand family: the v1.1.89/90 CHANGELOG and README prose ("Maya now runs on Intel Arc...", "the Maya-L model")
 stays Maya-branded under the existing rule (upstream history below the Saguaro section); the `maya.py` code
 comments' "Maya's Intel backend" ride in as plain comments - the brand pass is .md-only and that is fine.
+
+## 4. PR refs newer than pr-eval-3's (#1441): 22, none carried by v1.1.90
+
+Fetched per the plan from origin only: `git fetch origin 'refs/pull/*/head:refs/remotes/origin/pr/*'` (writes the
+shared object store; no other network, PR bodies not read - verdicts from commit messages, diffs, apply-checks).
+Refs exist up to #1470; newer than pr-eval-3's newest (#1441) they are **22: #1442, #1443, #1445, #1446, #1449,
+#1450, #1452-#1457, #1460-#1468, #1470** (#1444, #1447, #1448, #1451, #1458, #1459, #1469 have no refs). For all
+22: `merge-base --is-ancestor origin/pr/<n> v1.1.90` fails **and** `git cherry v1.1.90 origin/pr/<n>` shows no
+patch-identical commit - none of their content is in v1.1.90. Fork bases: #1442-#1449 at v1.1.88, #1450-#1464 at
+`c9f556014` (v1.1.89), #1465-#1470 at v1.1.90. 3-way apply-checks of every hunk against this dev tree: every
+source file merges without textual conflict except the two modify/delete-shaped files (their `maya.py` hunks -
+no such file here; `serve/ling_vision.py`/`test_ling_vision.py`/`test_prompt_memo.py`/`ds4_rhelper.inc` are new
+files whose *neighbours* diverge) and `docs/SETTINGS.md` (rename layer, noted once as in pr-eval-3). Diffs kept at
+`scratch/u90-preview/prs/pr<n>.diff`.
+
+| PR | Engine | Change | Default / exact | Verdict |
+|---|---|---|---|---|
+| 1442 | kernels (exl3 CUDA) | register K=6 decode, sm_100+ L1 prefetch, win_gu grid order, zero-spill/fence cuts | default on (gated by arch) | **later** - our cards run exl3 decode daily (T4/V100/P40 + GLM packs); no bit claim in the PR, needs a T4/V100 A/B (answers + tok/s) first; the sm_100 part is inert |
+| 1443 | glm (DFlash2) | fused draft kernels (`MAYA_GLM_DFLASH_FUSED=on`), three-part CUDA graph for draft_start (`MAYA_GLM_DFLASH_GRAPH=on`), vectorized attn_split loads | default on, CUDA; no exactness claim | **later** - our GLM box uses DFlash2 (#1403 came with u88); graph capture + fusion changes scheduling and rounding order: card A/B (draft acceptance + tok/s + greedy identity) owed |
+| 1445 | glm | small-row BF16 GEMV (`MAYA_GLM_MV_BF16_W1`), hc3 Sinkhorn overlap, streaming moe_fetch, DSA/window cleanups (`MAYA_GLM_FETCH_SMS`, `MAYA_GLM_WIN_DSA_PREP_BATCH`) | mixed opt-in/off | **later** - clean 3-way, but it is a mixed bag without per-card measurement; bundle with the GLM A/B round |
+| 1446 | glm (CPU lane) | `MAYA_GLM_CPU_PIN_1S=1` (1-socket hosts: pin lane workers 1-to-1 to physical cores first) and `MAYA_GLM_X3_OVERSUB=1..4` (x3_jobs column-run oversubscription) | both **off** | **take now (as opt-in off)** - +48 lines, clean, inert until the GLM box tries it; whether our GLM host is 1-socket is the old pr-eval-2 open question |
+| 1449 | hip build + installer | register gfx90a (MI200/210, CDNA2) as a wave64 target; installer tolerates a non-UTF-8 product_name | automatic | **take now (small)** - tiny, clean except its `maya.py` hunk which hand-lands in `saguaro.py`; gfx90a is not our card but harmless; the installer fix is robustness for every Windows box |
+| 1450 | ds4 (HIP TP2) | TP2 decode-window pool per-allocation grant (`MAYA_DS4_PEER_VMM` shape) + exact peer all-reduce for decode windows (`MAYA_DS4_HIP_PEER_AR_DECODE`, off) + host latency test | opt-in off | **later** - our served DS4 is one RX 9070 XT; no TP2 HIP pair to measure on |
+| 1452 | docs (DGX_SPARK) | Maya-S v2 pack carries an MTP block; off by default on CUDA | n/a | **no** - docs for a box we do not run |
+| 1453-1455 | ik2 (HIP) | peer mailbox `IK2_PEER_DIRECT_SIGNAL=1` on HIP; multi-GPU parallel + super-chunk prefill (`IK2_PFX`) on HIP; `IK2_LANE` allowed on multi-GPU HIP splits | opt-in | **later** - our ik2 AMD is the one 9070 XT (no HIP split); and all three sit in `ik2_main.cu`/`ik2_kernels.cu`, the two files the u90-merge reworks - only sensible after that merge |
+| 1456 | ik2 (HIP) | set `MPOL_LOCAL` on Linux (avoids AutoNUMA scanning + ROCm KFD userptr evictions of pinned experts), `IK2_NUMA_BALANCE` opt-out | on by itself | **later (after u90-merge, then 9070 XT row)** - small, directly about our KFD-eviction symptom class; needs the card to show it does not cost NUMA bandwidth |
+| 1457 | ling + serve | read videos as sampled frames; health reports videos for Ling | n/a | **later (Ling train)** - Ling itself is not merged into dev yet |
+| 1460 | ds4 (HIP TP2) | the pair takes part of the CPU lane's experts in decode (`MAYA_DS4_TPS`, opt-in; docs say +32% aggregate) | opt-in | **later** - TP2 again; no second AMD card |
+| 1461 | ds4 (HIP) | `DS4_HC_MSN=1`: decode window's hc_mix + hc_split_pre_norm in one launch each | opt-in, "the same bits" | **take now (as opt-in off)** - clean onto dev; v1.1.89/90 touch no ds4 file, so the v1.1.89 base costs nothing; 9070 XT A/B owed before any config turns it on |
+| 1462 | ds4 (HIP) | router tail fusions `DS4_ROUTE_WARP`, `DS4_X_EARLY`, `DS4_PUB_FOLD`; `DS4_ROUTER_ROWS=2` for the fused router pair | opt-in, "the same picks, bytes and writes" | **take now (as opt-in off)** - same family and reasoning as #1461 |
+| 1463 | ds4 (HIP) | `DS4_KV_ONE=1` (ring_to_ext + KV finish + ext_to_ring in one launch), `DS4_FIN_FOLD=1` (q rotation in kv_rows, attn-output finish in the sparse attention) | opt-in, "the same bits" | **take now (as opt-in off)** - same family |
+| 1464 | ds4 (HIP) | `DS4_ATTN_PF` read-ahead blocks **by default** on HIP (author measured on an XTX); late-answer wait reads the next layer's dense weights ahead | **default on** | **later** - a HIP default change measured on gfx11, not our gfx1201: needs a 9070 XT A/B; see open question 6 (port with default flipped off?) |
+| 1465 | ik2 (HIP) | Wave32-native IQ expert GEMV kernels for RDNA 2/3/4, claimed lossless, 2.2-3.1x over the emulated path; on unless `IK2_IQ_FAST=0` | default on (RDNA) | **later (first after u90-merge)** - it is based on v1.1.90 and edits the reworked `ik2_kernels.cu`; then a 9070 XT row: greedy identity + decode tok/s. Directly our card |
+| 1466 | serve | prompt memo set before the literal memo (a second request rendering during the first build 500'd on missing `_prompt_memo`) | bug fix | **later / N-A today** - dev's `serve/server.py` has no PromptMemo machinery at all (0 hits; upstream v1.1.90 has 6): the fix only ports with the memo feature it fixes; note it when that cluster is ever taken |
+| 1467 | ds4 | `MAYA_DS4_PIPE`: pipelined decode across a layer split for several conversations | opt-in | **later** - needs a layer-split DS4 serve; ours is one card |
+| 1468 | ds4 + serve | share the CUDA expert pool across multiple HIP heads; Monitor rows for the shared workers; two conversations on the pool | feature train (1.7k lines) | **later** - big, HIP+CUDA mixed box assumed; and its serve/monitor hunks will move under our diverged Monitor - after u90-merge, with a concurrency card row |
+| 1470 | ik2 (HIP) | single-stream peer look-ahead on T.s, GPU 0 ahead-block cap on HIP | opt-in/fix | **later** - split-path tuning, after u90-merge like the other ik2 HIP rows |
+
+Short list: **take now**: #1446, #1449, #1461, #1462, #1463 (all opt-in/off or tiny, clean 3-way onto dev, no
+answer risk before measurement). **Later**: the rest - the DS4 TP2/pipe/shared-pool train (#1450 #1460 #1467
+#1468), the ik2-HIP post-merge cluster (#1453-#1456 #1470 #1465), the default-on card-owed ones (#1442 #1443
+#1464), #1445 with the GLM round, #1457 with the Ling train, #1466 gated on a feature dev does not have; #1452 no.
+Context for the order: none of pr-eval-3's four take-nows (#1412 #1413 #1417 #1428) landed in v1.1.89/90, so the
+u88-style order (merge u90 first, re-land the pr-take ports after) still avoids re-conflicting them.
+
+## 5. No tests, no GPU here - the manager's list for the u90-merge
+
+The plan names no test module and no code changed, so this pass ran none (git, the scratch hunk printer and
+`git apply --check` were the tools). What the merge branch owes the cards, from this analysis:
+
+1. sm_61 (P40): `saguaro-glm` must compile with the #1431 fix (6e78dc064) - if dev's current sm_61 glm target
+   compiles today (it carries the HM==3 branch since v1.1.86), this is a no-op confirmation; if it does not, the
+   fix is the reason it starts to. Plus sm_75/sm_70/gfx1201 builds of the whole engine family and
+   `tools/check_hip_compat.py`.
+2. ik2 NVIDIA one-GPU bus-fetch mode (T4 box or wherever it runs): the v1.1.89 default flips - `IK2_RECENT`,
+   `IK2_WLEND`, `IK2_KEEP_EST` on by themselves from the second start (calibration `.keep` file) - decode tok/s
+   vs u88-dev, greedy answer identity, and confirm they stay off on the 2x T4 split, with KV streaming and with
+   drafting on the offload path.
+3. ik2 `714c47067` per-type kernel split: the instruction-identity claim was checked upstream on sm_70 only -
+   compare the T4/P40/V100/gfx1201 builds vs the v1.1.88 baseline (registers/SASS for the IQ/Q4_K kernels) and
+   bench Inkling 2 Small decode + prompt before/after.
+4. ik2 on the RX 9070 XT (HIP): the v1.1.89 VRAM rework rows (merged K/V allocs, conditional FP16 copies), the
+   first-start calibration-thread fix (was ~0.6x), NUMA placement guard on our two-socket host; then (as a PR,
+   post-merge) #1456 MPOL_LOCAL and #1465 Wave32 IQ kernels with greedy identity + tok/s.
+5. Windows rows are compile-only for us (#1368 hy4, fc8b16766 tier budget, c9f556014 defaults) - skip or build
+   only; Intel Arc rows (B580) need a card we do not have. MFMA: no CDNA card, inert.
+
+## 6. Open questions
+
+1. Does any live profile run ik2 on one NVIDIA GPU in the bus-fetch decode mode (where v1.1.89 auto-switches
+   recent/wlend/keep-est on)? If our only ik2 profile is the 2x T4 split, the default flips touch us only via
+   the single-GPU test box - worth a yes from the manager before the card round.
+2. New bare IK2_* names: house rule keeps them bare, but dev already renamed one (`SAGUARO_IK2_LANE_NUMA`).
+   Recommendation: keep the new ones bare, leave the one rename as-is, and say so in the merge; confirm.
+3. `maya_sycl_runtime` / `maya-onemkl`: keep (exception list, loader strings untouched - recommended) or rename
+   to saguaro- names consistently? Decide before the merge, not after.
+4. Do we carry the Intel Arc preview in 1.2.7 at all? It arrives with the merge (SYCL block behind
+   `MAYA_ENABLE_SYCL=OFF`, so inert), but do our README/SPEEDS/MODELS say anything about Arc, and do we run
+   `tools/test_setup_intel.py` (pure-host Python, mocks the cards) in the tools suite once it is renamed?
+5. #1465 (Wave32 IQ GEMV, RDNA, default-on) and #1456 (MPOL_LOCAL): 9070 XT rows scheduled right after u90-merge?
+   Both are the kind of change this fleet benefits from, and both claim losslessness/parity that only the card
+   can confirm.
+6. #1464 `DS4_ATTN_PF` arrives default-on upstream: port as-is after the 9070 XT A/B, or land it with the
+   default flipped off (our habit for unmeasured default-on changes) until measured?
+7. pr-take-3's four ports are still unlanded and not in v1.1.90: confirm the merge order u90-merge first,
+   pr-take re-land after (the u88 order), so #1412's serve adaptations are redone once, on the merged tree.
+8. The two modify/delete conflicts (`tests/ik2_mail_test.cu`, `tools/test_port_portability.py`): keeping them
+   deleted follows the u87/u88 precedent - confirm nothing in our CI references either path before the merge.
+
+REPORT-u90-preview.md is force-added past the shared `REPORT-*.md` exclude, the house way. Four commits, one per
+numbered step (steps 1-4), this file the only tracked change of the pass; the trial merge left the tree exactly
+as it was (verified clean). **No GPU was touched, nothing outside the worktree was read or written** (the PR-ref
+fetch is the planned origin fetch into the shared object store; scratch output lives in `./scratch/`).
