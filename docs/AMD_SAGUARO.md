@@ -13,7 +13,7 @@ measured figures of every machine, this one among them, are on one screen: [SPEE
 | MiniMax-M3.1-Flash | `saguaro-mm3` (`maya-mm3`) | runs on an RX 9070 XT (gfx1201, ROCm 7.1) with Saguaro's GGUF quants: Maya-S on 16 GB + 91 GB of RAM reads prompts at 69-118 tok/s (2K-8K) and writes ~5.5 tok/s (1.2.5-dev, 11-30), a third of its experts read from the SSD ([below](#minimax-m31-flash-on-amd)); the EXL3 quant has not run on AMD |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | builds and runs on an RX 9070 XT (gfx1201): Maya-S IQ2_S answers at 19.3 tok/s writing, 377 reading an 8K prompt, its K/V reserved whole at the load (the growing K/V refused prompts past ~6K tokens - HY4_KV_VRAM_ELASTIC=1 to try it); the setup offers it (`--model hy4-flash-maya-s`, the engine's own card split at a 32K context), the vision tower's FP16 fallback picked per card (BF16 GEMMs need matrix BF16: gfx906 and RDNA 1 / 2 run them in FP16); it stays offered as a choice, not the recommendation (`HY4_AMD_RECOMMENDED` in `saguaro.py`) |
 | Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card where no Qwen3.8-Flash-Next quant runs there (a 16 GB card with 96 GB of RAM gets Qwen3.8-Flash-Next in UD-Q4_K_XL); its files question offers unsloth's GGUF and Strata's SQ-20 / SQ-15 / SQ-10 packs |
-| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | does not build with this version yet (its port to our `src/ds4` is owed, `FIX-REPORT-u84b.md`): the setup does not offer it on AMD, nor on NVIDIA - [below](#ling-32-air) says what it runs on once the port lands |
+| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds for NVIDIA (its seven CMake targets are in the default CUDA build, `REPORT-l0-ling-build.md`), but its HIP compile has never been run: the setup does not offer it on AMD - [below](#ling-32-air) says what it runs on once that check (`tools/hip_syntax_check.py` for `src/ling`) lands |
 
 `./saguaro.sh --check` on an AMD PC lists the same. Report how a model runs on your card in an
 [issue](https://github.com/ksanislo/saguaro/issues).
@@ -311,8 +311,9 @@ bit-identical. Q8_0 (188 GB) on the same PC: KL 0.0050 against the T4's Q8_0, an
 
 ### Ling-3.2-air
 
-Not with this version: its engine does not build against our `src/ds4` yet, so the setup refuses it in step 1 on AMD and
-on NVIDIA alike (the port is recorded in `FIX-REPORT-u84b.md`). What it runs on when the port lands:
+Not on AMD with this version: its engine builds for NVIDIA, but its HIP compile has never been run anywhere, so the
+setup refuses it in step 1 here (the check owed is `tools/hip_syntax_check.py` for `src/ling`, gfx1100 / gfx1201;
+`REPORT-l0-ling-build.md` records the CUDA build). What it runs on when that check lands:
 
 `./saguaro.sh --setup --backend hip --model ling-3.2-air-maya-s` (Linux). Its engine (`maya-ling`) runs on one RDNA 3 /
 3.5 / 4 GPU (gfx11 / gfx12) of 8 GB or more - the experts the card does not hold are computed from RAM, as on NVIDIA -

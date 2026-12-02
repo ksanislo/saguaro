@@ -292,10 +292,10 @@ def recommended_context(vram_gbs: list[float] | float, kv: str = DEFAULT_KV, qua
 def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, avx2: bool = True) -> str | None:
     """Clear refusal message for unsupported machines (None = supported).  AMD (backend "hip"): the setup's amd_gpus
     entries ({"arch": "gfx1151", "vram_gb", "unified_memory": an APU whose memory is the RAM - no VRAM minimum}).
-    Windows: NVIDIA only (maya-ling is not built for AMD there)."""
+    Windows: NVIDIA only (saguaro-ling is not built for AMD there)."""
     if backend == "hip":
         if win:
-            return ("Ling-3.2-air on AMD runs on Linux only for now; on Windows maya-ling runs on NVIDIA GPUs only")
+            return ("Ling-3.2-air on AMD runs on Linux only for now; on Windows saguaro-ling runs on NVIDIA GPUs only")
         if len(gpus) > 1:
             return "Ling-3.2-air on AMD runs on one GPU for now: pick one (--gpu N)"
         if gpus and not str(gpus[0].get("arch") or "").startswith(AMD_ARCHS):
@@ -307,12 +307,12 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
             return (f"GPU {gpus[0].get('name', '?')} has {v:.1f} GB VRAM (minimum {MIN_VRAM_GIB:.1f} GB for "
                     "Ling-3.2-air trunk + KV)")
         if not avx2:
-            return "This CPU lacks AVX2; maya-ling's CPU expert lane requires AVX2"
+            return "This CPU lacks AVX2; saguaro-ling's CPU expert lane requires AVX2"
         return None
     if win and backend != "cuda":
-        return "Ling-3.2-air (maya-ling) on Windows runs on NVIDIA GPUs only; on an AMD GPU it needs Linux for now"
+        return "Ling-3.2-air (saguaro-ling) on Windows runs on NVIDIA GPUs only; on an AMD GPU it needs Linux for now"
     if backend == "metal":
-        return "Ling-3.2-air (maya-ling) requires an NVIDIA CUDA GPU (compute capability >= 7.0); Metal is not supported yet"
+        return "Ling-3.2-air (saguaro-ling) requires an NVIDIA CUDA GPU (compute capability >= 7.0); Metal is not supported yet"
     if not gpus:
         return "Ling-3.2-air requires at least one NVIDIA CUDA GPU with >= 8 GB VRAM"
     for g in gpus:
@@ -323,14 +323,14 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
                 if cc_num < 10:
                     cc_num *= 10
                 if cc_num < MIN_CC:
-                    return f"GPU {g.get('name', '?')} has compute capability {cc} (< 7.0); maya-ling requires Volta/Turing (sm_70) or newer"
+                    return f"GPU {g.get('name', '?')} has compute capability {cc} (< 7.0); saguaro-ling requires Volta/Turing (sm_70) or newer"
             except ValueError:
                 pass
         v = float(g.get("vram_gb") or 0)
         if v > 0 and v < MIN_VRAM_GIB:
             return f"GPU {g.get('name', '?')} has {v:.1f} GB VRAM (minimum {MIN_VRAM_GIB:.1f} GB for Ling-3.2-air trunk + KV)"
     if not avx2:
-        return "This CPU lacks AVX2; maya-ling's CPU expert lane requires AVX2"
+        return "This CPU lacks AVX2; saguaro-ling's CPU expert lane requires AVX2"
     return None
 
 

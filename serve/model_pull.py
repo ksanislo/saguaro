@@ -44,10 +44,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cards: list | None = None
         if fam == "ling":   # (Ling-3.2-air: a size is offered once its files are listed and pinned by
             if ling is None:                              #  tools/ling/download.json's commit - as new_engine_sizes
                 sys.path.insert(0, str(ROOT))             #  below and the fit notes do; the setup is read once for
-                import saguaro as maya                    #  the whole loop, not once a row, and never when the table
-                ling = maya                               #  has no ling row at all)
-            if ling.LING_PORT_PENDING:                    # (and no size while its engine does not build: its setup
-                continue                                  #  stops on that same reason)
+                import saguaro as ling                    #  the whole loop, not once a row, and never when the table
+                                                        #  has no ling row at all; its engine builds, so its sizes are
+                                                        #  offered (U84b's LING_PORT_PENDING gate is gone: L0))
             if not ling.ling_published(key):              # (a size the table does not publish yet: not offered)
                 continue
             size = round(ling.ling_entry(key)["download_gb"], 1)
