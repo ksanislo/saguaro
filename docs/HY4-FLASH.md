@@ -180,9 +180,8 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   allocation, where the card had accepted every grant that starts at the reservation's own base (and QFN proves
   one grant may cover several whole allocations on this driver) - so a grow now grants access to the whole
   backed prefix from the base and keeps the allocation handle until the grant accepted; a driver that wants the
-  old grow-span form is retried with it and remembered. The
-  rows stay off by default on AMD (`HY4_KV_VRAM_ELASTIC=1` opts in) until the card check of the 2K + 8K reads
-  passes with the fix; then the default goes back to on.
+  old grow-span form is retried with it and remembered. On by default on AMD again since 1.2.6 (RX 9070 XT: an 8K
+  and a 40K prompt read with no refused grow); `HY4_KV_VRAM_ELASTIC=0` pins the rows whole at the load.
 - **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
   the members' wire in 16 bits, and past 65536 pools it does not fit): the same picks and the same answers, a
   little more work per prompt chunk.

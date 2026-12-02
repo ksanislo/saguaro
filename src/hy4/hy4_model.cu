@@ -2068,15 +2068,11 @@ struct Model::Impl {
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
         return (double) nix * (double) o.max_ctx * (double) kv_rb();
     }
-    // HY4_KV_VRAM_ELASTIC: on by default on NVIDIA; on AMD off unless set to 1 for 1.2.5 - the 12-01 release sweep's
-    // RX 9070 XT refused an 8K prompt ("cannot back ... more of layer 0's cache at position 6144") with it on
+    // HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load).  AMD was off for 1.2.5; g15/g16's
+    // card check on the RX 9070 XT (12-01: 8K and 40K prompts read, no refused grow) put it back on
     static bool kv_elastic_wanted() {
         const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
-#if defined(MAYA_USE_HIP)
-        return e && *e && std::atoi(e) != 0;
-#else
         return !(e && *e && std::atoi(e) == 0);
-#endif
     }
     // (G4) whether the whole-context VRAM rows live as an elastic reservation this build and run: the plan then
     // charges one step of rows, not the context (el::charged_rows).  Where the rows really are one whole-context

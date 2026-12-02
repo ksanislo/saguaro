@@ -30,8 +30,9 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   mapped less than a page of the cache), a refused grow names the HIP call and its code, and a grow grants access
   to its reservation's whole backed prefix from the reservation's base - the RX 9070 XT then refused the second
   grow's `hipMemSetAccess` (invalid argument) for a range starting flush against the first allocation, a form no
-  AMD card in the fleet has ever accepted. Still off by default on AMD: the card check of the 2K + 8K reads has
-  to pass before the default goes back to on.
+  AMD card in the fleet has ever accepted. With both fixes the growing K/V is **on by default on AMD again** (1.2.5
+  kept it whole at the load): on the RX 9070 XT an 8K and a 40K prompt read with no refused grow, and the start no
+  longer reserves the whole context. `HY4_KV_VRAM_ELASTIC=0` pins it whole as before.
 - **Inkling 2 Mini: the keep-off solo pause word and the server's read promise now agree** (the G9 review's
   MEDIUM, the a2 parity audit's brief 7): solo `saguaro-ik2` always says `pause` and says `keepread` only where
   its keep is real, but the server read keeps_stopped_read from `pause` alone - so with the keep off
