@@ -801,7 +801,8 @@ IK2_DIR = "saguaro-ik2"                            # (in the model's folder: tok
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: SAGUARO_IK2_WARM)
 # Ling-3.2-air (inclusionAI's Ling-3.2-air: 512 experts a layer, 8 a token) on its own engine, build/saguaro-ling
-# (upstream Maya v1.1.84's): Project Maya's GGUF quants (tools/ling/download.json, a size's files pinned to the repo's
+# (build-hip/ on AMD, like every other family: select_build_backend re-reads LING_EXE for the backend) - upstream Maya
+# v1.1.84's: Project Maya's GGUF quants (tools/ling/download.json, a size's files pinned to the repo's
 # commit) read in place (--gguf, the file or its first shard); NVIDIA sm_61+ on Linux and Windows (L3: Pascal is second
 # class - the Tesla P40 / GTX 10 take the engine's FP32 / DP4A kernels, V100 / RTX 20 and newer, the Tesla T4 among
 # them, the tensor-core ones), one GPU or several (the layers split), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux
@@ -853,7 +854,9 @@ SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 def exe_for_target(target: str) -> Path:
     """The engine binary for a build target name ("maya" or "maya-ds4"; EXE's and DS4_EXE's own stems) - resolved
-    fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
+    fresh on every call since select_build_backend() reassigns every engine's path (EXE/DS4_EXE/.../LING_EXE) once the
+    backend (cuda/hip) is known: HIP's engines live in build-hip, so this is what makes the build's "engine compiled"
+    line and a config's "exe" name the file the compiler really wrote."""
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, HY4_TARGET: HY4_EXE, IK2_TARGET: IK2_EXE,
             LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe()}[target]
 
@@ -1166,13 +1169,17 @@ def fix_config_names(cfg: dict) -> bool:
 
 
 def select_build_backend(backend: str) -> None:
-    """Separate build folders and stamps prevent reusing a binary from the other backend."""
-    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE
+    """Separate build folders and stamps prevent reusing a binary from the other backend.  Every engine's path is
+    re-read here, so a family's setup, its "[ok] engine compiled" line and its config's "exe" all name the folder this
+    backend really built into (L6's card run: Ling's was the one engine left out - the HIP build of saguaro-ling landed
+    in build-hip while the setup still looked for build/saguaro-ling and stopped on "the engine was not built")."""
+    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
     BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(backend, "build")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "saguaro-glm.exe" if WIN else "saguaro-glm")
     DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
     MM3_EXE = BUILD / ("saguaro-mm3.exe" if WIN else "saguaro-mm3")
     HY4_EXE, IK2_EXE = BUILD / "saguaro-hy4", BUILD / "saguaro-ik2"
+    LING_EXE = BUILD / "saguaro-ling"
     STAMP = BUILD / "MAYA-BUILD.json"
 
 
@@ -10642,8 +10649,9 @@ def set_up_ling(a, prev: dict) -> Path | None:
     or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (Pascal 6.1, second class) or under
     8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
     (--model's, the one before, else the largest that fits this PC), the context and the fit (tools/ling_fit.py, the
-    planner the Models page reads too), the engine (build/saguaro-ling), the file (pinned and sha256-checked for a
-    Maya size, or a GGUF of your own in --model-dir), the tokenizer with the model's own chat template, the pictures
+    planner the Models page reads too), the engine (build/saguaro-ling, or build-hip/saguaro-ling on AMD, where
+    select_build_backend points BUILD at the HIP folder), the file (pinned and sha256-checked for a Maya size, or a
+    GGUF of your own in --model-dir), the tokenizer with the model's own chat template, the pictures
     (its vision file, downloaded beside the model), the config.  What is faster on a PC is the engine's own to
     measure at its first start and keep in its calibration file (--cal-file): the expert split over VRAM, CPU and
     SSD, and whether drafting pays (--drafting auto)."""
