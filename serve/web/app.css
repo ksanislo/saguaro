@@ -150,6 +150,11 @@
 .chat, .mon { position: relative; flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
 .chat-head { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px 0 14px; }
 .chat-head__left, .chat-head__right { display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* the chat header's queue-priority control (W3): the Monitor's .pctl badge and its H / N / L choices, in the
+   header's right-hand end - so its choices open to the LEFT, never out of the window. They show on hover, focus
+   or tap (monitor.css: .pctl:hover / :focus-within / .is-open), and they are three plain buttons, so Tab reaches
+   the badge and the three levels with the keyboard alone. */
+.chat-head .pctl__opts { left: auto; right: 100%; }
 .model-btn { display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 10px; border: 0; border-radius: var(--st-r-row);
              background: transparent; color: var(--st-ink); font-size: 17px; font-weight: 600; white-space: nowrap; }
 .model-btn .st-icon { color: var(--st-ink-muted); }

@@ -316,6 +316,13 @@ the items marked as such.
   whether one or many chats run, the Conversations and Requests tables fixed with priority and flags columns, the
   GPUs as one table over a six-tile System strip, Context and Experts cards with legends and the explanations folded
   away, and a per-conversation priority you set from the page (the H/N/L badge is now a three-way control).
+- **A conversation's priority takes effect where it stands, and the chat has the control too:** the same H/N/L
+  control sits in the chat's header (keyed by the conversation the server names in its own answer stream, so the
+  chat shows what the server says), a turn that is still WAITING moves in the queue the moment its row is set - a
+  queued turn raised to `high` goes in front of the normals that arrived before it, and pushed to `low` falls back
+  behind them - an answer being written keeps its place and takes the new level at its next pause point, and a key
+  cannot raise a conversation above its own `max_priority`: the answer carries the level it was allowed with
+  `"capped": true` and both controls say why the badge did not move.
 - **`./saguaro.sh monitor` (alias `stats`) - the Monitor in your terminal:** the dashboard's Monitor figures - the speeds with their
   history graphs, what is running right now, the conversations, the GPUs, the experts tiers, the context - refreshed
   once a second from the server's own `/health` and `/metrics`, so it never wakes an unloaded model; truecolor / 256 /

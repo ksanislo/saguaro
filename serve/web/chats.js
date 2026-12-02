@@ -491,6 +491,11 @@ export async function answer(resumeJob = null) {
         if (j.usage) usage = j.usage;
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
+        if (j.strata_conv != null && chat.conv !== j.strata_conv) {
+          chat.conv = j.strata_conv;                // (W3: the conversation these turns ride on - the header's
+          saveChat(chat);                           //  priority control is keyed by it, /metrics shows its level)
+          emit();
+        }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
