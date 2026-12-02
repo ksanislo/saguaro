@@ -123,6 +123,40 @@ int main() {
         CHECK(c <= 3840);
         CHECK(n <= (t + 3839) / 3840 + 1);
     }
+
+    // PF1: equal chunks instead of full chunks and a short tail (SAGUARO_QFN_EVEN_CHUNKS, default on) - the plan's sizes
+    const int64_t SM = 1024;   // stream_all_min (SAGUARO_PREFILL_STREAM_MIN's default)
+    CHECK(even_chunk(0, 14336, SM) == 0 && even_chunk(-5, 14336, SM) == 0 && even_chunk(100, 0, SM) == 0);
+    // a prompt that fits one chunk: min(cap, the tile-rounded length), as today's request_chunk
+    CHECK(even_chunk(2000, 14336, SM) == 2048 && even_chunk(2048, 14336, SM) == 2048);
+    CHECK(even_chunk(2048, 2048, SM) == 2048 && even_chunk(14336, 14336, SM) == 14336);
+    // the probe's read: 60,006 at the mortgage-auto 14,336 -> 5 equal chunks, no 2,662-token half-power tail
+    CHECK(even_chunk(60006, 14336, SM) == 12032);          // 4 x 12,032 + 11,878
+    CHECK(60006 - 4 * 12032 == 11878 && 11878 >= SM);
+    // a 1-token tail moves only its own experts: fixed chunks, unchanged
+    CHECK(even_chunk(14337, 14336, SM) == 14336 && even_chunk(14337, 2048, SM) == 2048);
+    CHECK(even_chunk(60006, 2048, SM) == 2048);            // 30 chunks of 2,048, a 614-token tail: light, kept
+    CHECK(even_chunk(60006, 4096, SM) == 4096);            // n = 15: ceil(60,006 / 15) rounds back up to the cap
+    CHECK(even_chunk(60006, 8192, SM) == 7680);            // 7 x 7,680 + 6,246 instead of 7 x 8,192 + 2,662
+    CHECK(even_chunk(14337, 8192, SM) == 7424 && even_chunk(14337, 4096, SM) == 3840);
+    CHECK(even_chunk(15361, 14336, SM) == 7936);           // 7,936 + 7,425 instead of 14,336 + 1,025
+    // 1M: at 14,336 and 8,192 the tile rounding lands back on the cap (2,048 / none of a tail: full-stream anyway)
+    CHECK(even_chunk(1048576, 14336, SM) == 14336 && even_chunk(1048576, 8192, SM) == 8192);
+    // the guard reads stream_all_min: at 4,096 the 2,662-token tail is light and 60,006 stays fixed
+    CHECK(even_chunk(60006, 14336, 4096) == 14336 && even_chunk(60006, 14336, 2048) == 12032);
+    // properties over every length past one chunk: the same chunk count, never above the cap, on the tile,
+    // and when the rule fires every chunk is a full-stream one (>= stream_all_min) - a light tail is never created
+    for (const int64_t cap : {14336, 8192, 4096, 2048, 1024, 14080}) {
+        for (int64_t t = cap + 1; t <= 300000; t += 37) {
+            const int64_t c = even_chunk(t, cap, SM);
+            const int64_t n = (t + c - 1) / c;
+            CHECK(c > 0 && c <= cap && (cap % 256 != 0 || c % 256 == 0));
+            CHECK(n == (t + cap - 1) / cap);   // same number of passes, same streamed experts
+            const int64_t plain = std::min(cap, (t + 255) / 256 * 256);
+            if (c < plain) CHECK(t - (n - 1) * c >= SM);
+            CHECK(n * c >= t && (n - 1) * c < t);
+        }
+    }
     std::printf("%s\n", failed ? "FAILED" : "prefill_plan_test: ok");
     return failed ? 1 : 0;
 }
