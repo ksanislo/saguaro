@@ -316,6 +316,14 @@ void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const 
                       cudaStream_t s, const int* cls = nullptr, int want = 0);
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s, const int* cls = nullptr, int want = 0);
+#ifdef MAYA_USE_SYCL
+/// Intel GPUs: the rows a sub-group owns in the Q8_0 experts' kernels (1, 2 or 4; 0: the portable kernels) - set at
+/// start from SAGUARO_IK2_XE_Q8 / SAGUARO_IK2_XE_Q8_ROWS; a test's switch between the two.  Returns the value before.
+int xe_q8_rows_set(int rows);
+/// Intel GPUs: the heads of a K / V group a thread carries in a decoded token's attention (1 to 4; 0: the
+/// portable kernel) - set at start from SAGUARO_IK2_XE_ATTN; a test's switch.  Returns the value before.
+int xe_attn_set(int heads);
+#endif
 
 /// y [N] = W [N][K] . x [K] for a dense matrix as the GGUF holds it (rows of `type` blocks: Q8_0, NVFP4, Q5_K, Q6_K),
 /// a warp a row in a fixed order - one token's products, half the bytes of an FP16 copy for Q8_0.  K <= 8192.
@@ -631,7 +639,8 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 /// ggml type ids of the blocks these decode.
 constexpr int kQ5_0 = 6, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
-               kIQ1_S = 19, kIQ4_NL = 20, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40;
+               kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kMXFP4 = 39,
+               kNVFP4 = 40, kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
