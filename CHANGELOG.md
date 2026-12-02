@@ -53,10 +53,6 @@ Based on Project Maya v1.1.90. Draft of what is on dev since 1.2.6.
 - **The chat page's three.js starter idea is a full Neptune scene spec** (upstream b7e4747cf): both idea lists
   share one text, so the shaders reach the model as written. Idea text only - no engine touched.
 
-**Known issues**
-
-- (none yet in this draft)
-
 ### Upstream Project Maya v1.1.89 - v1.1.90 taken in (2026-12-02)
 
 - **Taken**: the GLM MFMA prompt attention (#1048, opt-in `SAGUARO_GLM_PREFILL_ATTN=mfma`, off; its
@@ -74,7 +70,9 @@ Based on Project Maya v1.1.90. Draft of what is on dev since 1.2.6.
   lending, the Intel host-fetch path and the per-type kernel split of 714c47067) lands only as a whole,
   card-checked re-port on top of this tree's engine (elastic pools, Pascal, lane parity, the serve's keep
   words); taking half of it would build a saguaro-ik2 whose plans and kernels disagree. `tests/ik2_kernels_test.cu`
-  and `src/ik2/ik2_kernels.cuh` stay ours for the same reason. The upstream v1.1.89 / v1.1.90 CHANGELOG and
+  stays ours for the same reason; `src/ik2/ik2_kernels.cuh` carries the preview's two hunks (the new ggml type ids,
+  the MAYA_USE_SYCL `xe_*` hook declarations under our names) - unused by our .cu until the port, harmless for the
+  CUDA and HIP builds. The upstream v1.1.89 / v1.1.90 CHANGELOG and
   README release sections stay out (the intake notes here are the house way), and so do
   `tests/ik2_mail_test.cu` and `tools/test_port_portability.py` (long deleted here).
 
