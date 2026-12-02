@@ -1,0 +1,72 @@
+// src/ling/ling_elastic.hpp - the elastic K/V reservation's size arithmetic (the LF1 fix): one granule-aligned
+// pair of ctx-row regions per MLA layer inside Model::kv_reserve_gpu's address-space reservation, and the
+// drafter (MTP) block's own pair appended after the trunk's span.  Pure arithmetic - no CUDA - so
+// tests/ling_unit_test.cpp pins it on CPU: granules of a region that stands outside the reservation can never
+// be mapped (the 12-02 T4 smoke died exactly there, ling_model.cu's "could not map a context-cache granule").
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace ling::elastic {
+
+inline size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
+
+// One granule-aligned run inside a kv_reserve_gpu reservation.
+struct Region {
+    uint64_t off = 0;  // bytes from the reservation's base, on a granule bound
+    uint64_t cap = 0;  // bytes, granule-rounded
+    size_t row = 0;    // cache bytes of one token row
+};
+
+// Place an MLA layer's two ctx-row regions (lat, then k_pe) after the reservation's span has reached `va`,
+// and report the span's new end through `va_end`.  The drafter's cache is exactly one such pair appended
+// after the trunk's span - so the reservation must be sized through it when the GPU hosts the drafter:
+// the drafter's granules land at off .. va_end, and one mapped beyond the reserved bytes fails.
+inline void mla_pair(uint64_t va, size_t ctx, size_t lat_row, size_t kpe_row, size_t gran,
+                     Region out[2], uint64_t* va_end) {
+    out[0].off = align_up(va, gran);
+    out[0].cap = align_up(ctx * lat_row, gran);
+    out[0].row = lat_row;
+    out[1].off = align_up(out[0].off + out[0].cap, gran);
+    out[1].cap = align_up(ctx * kpe_row, gran);
+    out[1].row = kpe_row;
+    *va_end = out[1].off + out[1].cap;
+}
+
+// One GPU's whole kv reservation, laid out once: `n_mla` trunk pairs in layer order and - when this GPU hosts
+// the drafter - its pair appended as regions [drafter, drafter+1].  Every region's [off, off+cap) stands inside
+// [0, va), the size to hand vmm::reserve.  Card rerun 12-02 03:35 (the first LF1 fix's own failure): calling
+// mla_pair a second time, after the reservation had grown, took the GROWN va as the pair's base and parked the
+// drafter one pair past the reserved bytes - its first backing died at +452984832, the reservation's end.  One
+// layout, run once, is what makes that unrepeatable: kv_reserve_gpu registers these regions, and the MTP block
+// only picks them up through `drafter`.
+struct Span {
+    std::vector<Region> regions;  // 2 per MLA layer, then the drafter's 2 when it is here
+    uint64_t va = 0;              // bytes to reserve: every region's end at most this
+    int drafter = -1;             // regions index of the drafter's lat region; -1: no drafter on this GPU
+};
+
+inline Span reserve_span(size_t ctx, size_t lat_row, size_t kpe_row, size_t gran,
+                         int n_mla, bool with_drafter) {
+    Span s;
+    uint64_t va = 0;
+    for (int i = 0; i < n_mla; ++i) {
+        Region r[2];
+        mla_pair(va, ctx, lat_row, kpe_row, gran, r, &va);
+        s.regions.push_back(r[0]);
+        s.regions.push_back(r[1]);
+    }
+    if (with_drafter) {
+        Region r[2];
+        mla_pair(va, ctx, lat_row, kpe_row, gran, r, &va);
+        s.drafter = (int) s.regions.size();
+        s.regions.push_back(r[0]);
+        s.regions.push_back(r[1]);
+    }
+    s.va = va;
+    return s;
+}
+
+}  // namespace ling::elastic

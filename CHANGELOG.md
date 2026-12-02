@@ -19,6 +19,26 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.7 (unreleased - draft)
+
+Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
+
+- **Ling-3.2-air elastic K/V + drafter: the drafter's context cache now stands inside the reservation** (the 12-02
+  T4 smoke's load failure - 1.2.6 ships Ling with drafting off by default; the drafter returns with this fix):
+  the elastic K/V reserves the context's whole address space once at the load and backs it granule by granule as
+  the conversation grows, but the MTP drafter's own lat/k_pe regions
+  were registered at the trunk span's end - at/after the reserved bytes - so the driver refused the first granule
+  (`ling elastic: CUDA3 could not map a context-cache granule at +301989888`) and Ling would not start with
+  `--drafting auto` on the elastic caches (`SAGUARO_LING_ELASTIC_KV`, on by default where the driver has VMM).
+  The card that hosts the drafter now gets its pair reserved AND registered there in one place -
+  `src/ling/ling_elastic.hpp` lays out the card's whole span once (the trunk's pairs, then the drafter's) and the
+  reservation path registers those regions, so the drafter's granules cannot stand outside the reserved bytes even
+  when the layout is re-run - the 03:35 card rerun died at `+452984832`, the grown reservation's own end, exactly
+  because the drafter's pair had been laid out a second time off that grown size; pinned by a CPU test on the
+  smoke's numbers. The extra span is address space, physical backing still follows the conversation, so nothing
+  costs more until its rows are written. The 4x Tesla T4 smoke (Ling-3.2-air Maya-S IQ2_XXS, 131072 ctx) reruns
+  on the manager's cards.
+
 ### Saguaro 1.2.6 (unreleased - draft)
 
 Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.

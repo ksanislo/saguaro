@@ -3,6 +3,7 @@
 #include "ling_model.hpp"
 
 #include "ling_dense.hpp"
+#include "ling_elastic.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
@@ -314,7 +315,7 @@ void* Model::host_alloc(Gpu& g, size_t bytes) {
 
 // ------------------------------ elastic state (growable K/V, give-way expert pool, elastic YaRN) ------------------------------
 
-static inline size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
+static inline size_t align_up(size_t n, size_t a) { return ling::elastic::align_up(n, a); }   // (one arithmetic, src/ling/ling_elastic.hpp)
 
 static bool ling_env_on(const char* name, bool dflt) {
     const char* e = std::getenv(name);
@@ -324,36 +325,45 @@ static bool ling_env_on(const char* name, bool dflt) {
 // Lay out (and VA-reserve, costing nothing) the ctx-wide lat/k_pe regions of every MLA layer this GPU owns, plus
 // the MTP block's own when it will load.  load_layer_weights finds l.lat / l.k_pe here instead of cudaMalloc-ing
 // them per layer; backing follows the conversation (kv_back_gpu), so a context that is not in use costs nothing.
-void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b) {
+// with_drafter (LF1): this GPU hosts the drafter, so its pair is laid out AND registered here, at the trunk
+// span's end, inside the reserved bytes - the reservation is made once and the MTP block registers nothing of
+// its own (a granule standing outside the reserved span can never be mapped, and laying the pair out twice is
+// how the card rerun 12-02 03:35 parked it one pair past the reservation: +452984832 was the reservation's end).
+void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b, bool with_drafter) {
     const size_t gran = gp.gran;
     gp.kv_lat_row = lat_row_b;
     gp.kv_kpe_row = kpe_row_b;
-    size_t va = 0;
-    auto add = [&](Layer& l) {
-        const uint64_t o1 = align_up(va, gran);
-        va = (size_t) o1 + align_up((size_t) o_.ctx * lat_row_b, gran);
-        const uint64_t o2 = align_up(va, gran);
-        va = (size_t) o2 + align_up((size_t) o_.ctx * kpe_row_b, gran);
-        Gpu::ElasticRegion r1;
-        r1.off = o1;
-        r1.cap = o2 - o1;
-        r1.row = lat_row_b;
-        r1.h.assign(r1.cap / gran, 0);
-        Gpu::ElasticRegion r2;
-        r2.off = o2;
-        r2.cap = va - o2;
-        r2.row = kpe_row_b;
-        r2.h.assign(r2.cap / gran, 0);
-        l.el_kv = (int) gp.kv_reg.size();
-        gp.kv_reg.push_back(std::move(r1));
-        gp.kv_reg.push_back(std::move(r2));
-    };
+    int n_mla = 0;
     for (int il = gp.l0; il < gp.l1; ++il)
-        if (!c_.kda[il]) add(layers_[(size_t) il]);   // (c_.kda, not l.kda: the layer threads set that after this)
-    if (!vmm::reserve(&gp.kv_base, va, gran))
+        if (!c_.kda[il]) ++n_mla;   // (c_.kda, not l.kda: the layer threads set that after this)
+    const elastic::Span sp = elastic::reserve_span((size_t) o_.ctx, lat_row_b, kpe_row_b, gran, n_mla, with_drafter);
+    auto add = [&](const elastic::Region& r0, const elastic::Region& r1, int* slot) {
+        Gpu::ElasticRegion e0;
+        e0.off = r0.off;
+        e0.cap = r0.cap;
+        e0.row = lat_row_b;
+        e0.h.assign(r0.cap / gran, 0);
+        Gpu::ElasticRegion e1;
+        e1.off = r1.off;
+        e1.cap = r1.cap;
+        e1.row = kpe_row_b;
+        e1.h.assign(r1.cap / gran, 0);
+        *slot = (int) gp.kv_reg.size();
+        gp.kv_reg.push_back(std::move(e0));
+        gp.kv_reg.push_back(std::move(e1));
+    };
+    size_t k = 0;
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        if (c_.kda[il]) continue;
+        add(sp.regions[k], sp.regions[k + 1], &layers_[(size_t) il].el_kv);
+        k += 2;
+    }
+    if (with_drafter)
+        add(sp.regions[k], sp.regions[k + 1], &gp.kv_drafter_reg);   // (backed by the same start span as the trunk's)
+    if (!vmm::reserve(&gp.kv_base, sp.va, gran))
         throw std::runtime_error("saguaro ling: CUDA" + std::to_string(gp.dev) +
                                  ": could not reserve the context's address space for the elastic K/V");
-    gp.kv_va = va;
+    gp.kv_va = sp.va;
     gp.kv_backed = 0;
 }
 
@@ -394,8 +404,15 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
                 // (need[i].off counts from 0 inside the region: it maps at rg.off + off, as the layer pointers
                 //  (kv_base + rg.off), the pool path and the destructor's unback do; rg.h stays region-indexed)
                 if (!vmm::back(gp.dev, gp.kv_base, rg.off + need[i].off, gran, got[i])) {
-                    std::fprintf(stderr, "ling elastic: CUDA%d could not map a context-cache granule at +%llu\n",
-                                 gp.dev, (unsigned long long) (rg.off + need[i].off));
+                    // (LF1's trace ask: the reservation's size and the region's [start, end) with the offset -
+                    //  +301989888 / +452984832 alone left the smoke's log guessing which span was short)
+                    std::fprintf(stderr,
+                                 "ling elastic: CUDA%d could not map a context-cache granule at +%llu "
+                                 "(region +%llu..+%llu, reservation %llu B / %.2f GiB, this grow asked to %lld tokens)\n",
+                                 gp.dev, (unsigned long long) (rg.off + need[i].off),
+                                 (unsigned long long) rg.off, (unsigned long long) (rg.off + rg.cap),
+                                 (unsigned long long) gp.kv_va, (double) gp.kv_va / (double) (1ULL << 30),
+                                 (long long) target);
                     vmm::release(got[i]);   // (the chunk that would not map: held, never mapped - release it)
                     // the granules THIS call already mapped go back the way they came (unback + release, and the
                     // region's bookkeeping with them): releasing handles that rg.h/rg.mapped still record as
@@ -1288,14 +1305,21 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     } else {
         layers_.resize((size_t) c.n_layers);
     }
+    // The drafter (MTP) block loads onto ONE card further down (under tp the first, else the last); when it does,
+    // that card's elastic reservation is sized for the drafter's cache pair and registers it up front (LF1: a
+    // granule outside the reserved span cannot be mapped - the smoke died at the trunk span's end, and the card
+    // rerun at the grown reservation's end, because the MTP block laid its pair out a second time).
+    const bool mtp_here = o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty();
+    const int mtp_gi = (o_.tp && ngpu > 1) ? 0 : ngpu - 1;
     if (elastic_kv_) {
         // Assign the elastic regions before the (threaded) layer load reads l.el_kv, and back a start span so the
         // first prefill's cudaMemGetInfo-based plans see the VRAM it really costs.
         const size_t lat_row_b = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
         const size_t kpe_row_b = (size_t) R * sizeof(uint16_t);
-        for (auto& gp : gpus_) {
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
             set_dev(gp.dev);
-            kv_reserve_gpu(gp, lat_row_b, kpe_row_b);
+            kv_reserve_gpu(gp, lat_row_b, kpe_row_b, mtp_here && gi == mtp_gi);
             int64_t t0 = std::min<int64_t>(o_.ctx, 4096);
             for (;;) {
                 if (kv_back_gpu(gp, t0)) break;
@@ -1671,9 +1695,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             size_t kb = 0;
             for (const auto& rg : gp.kv_reg) kb += rg.mapped;
             std::fprintf(stderr,
-                         "ling elastic: CUDA%d state/KV reserved as address space (%.2f GiB at %d ctx), %.2f GiB "
+                         "ling elastic: CUDA%d state/KV reserved as address space (%.2f GiB at %d ctx%s), %.2f GiB "
                          "backed now and grown with the conversations; the expert pool gives way as they do\n",
-                         gp.dev, kv_gib, o_.ctx, (double) kb / (double) (1ULL << 30));
+                         gp.dev, (double) gp.kv_va / (double) (1ULL << 30), o_.ctx,
+                         gp.kv_drafter_reg >= 0 ? ", the drafter's cache included" : "",
+                         (double) kb / (double) (1ULL << 30));
         } else {
             gp.vram_pool_bytes = gpu_vram_used[(size_t) gi];
             if (gp.vram_pool_bytes > 0) {
@@ -1693,7 +1719,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     // ---- Load optional MTP block AFTER trunk pool planning (NEVER alters trunk kv or trunk n_res!) ----
     if (o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty()) {
-        Gpu& glast = (o_.tp && ngpu > 1) ? gpus_[0] : gpus_.back();
+        Gpu& glast = gpus_[(size_t) mtp_gi];   // (the same card the reservation above was sized for)
         set_dev(glast.dev);
         auto at = [&](const std::string& n) -> const maya::TensorInfo& { return *mtp_want.at(n); };
         auto dev_copy = [&](const maya::TensorInfo& t) -> const uint8_t* {
@@ -1718,31 +1744,19 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 throw std::runtime_error("GGUF: " + teh.name + ": type " + std::string(teh.type_name()) + " not supported");
             mtp_.eh_proj = {dev_copy(teh), (int) teh.type, 2 * E, E, iq::row_bytes((int) teh.type, 2 * E)};
         }
-        mtp_.layer.dev_idx = (o_.tp && ngpu > 1) ? 0 : (ngpu - 1);
+        mtp_.layer.dev_idx = mtp_gi;
         mtp_.layer.kda = false;
-        if (elastic_kv_) {   // (the drafter's own cache joins the last GPU's reservation: the same grow hooks cover it)
-            const uint64_t o1 = align_up(glast.kv_va, glast.gran);
-            const uint64_t c1 = align_up((uint64_t) o_.ctx * glast.kv_lat_row, glast.gran);
-            const uint64_t o2 = o1 + c1;   // (already granule-aligned: o1 and c1 both are)
-            const uint64_t c2 = align_up((uint64_t) o_.ctx * glast.kv_kpe_row, glast.gran);
-            Gpu::ElasticRegion r1;
-            r1.off = o1;
-            r1.cap = c1;
-            r1.row = glast.kv_lat_row;
-            r1.h.assign(c1 / glast.gran, 0);
-            Gpu::ElasticRegion r2;
-            r2.off = o2;
-            r2.cap = c2;
-            r2.row = glast.kv_kpe_row;
-            r2.h.assign(c2 / glast.gran, 0);
-            mtp_.layer.el_kv = (int) glast.kv_reg.size();
-            glast.kv_reg.push_back(std::move(r1));
-            glast.kv_reg.push_back(std::move(r2));
-            glast.kv_va = (size_t) (o2 + c2);
-            const int64_t had = glast.kv_backed;   // (back the drafter's two regions to the span the others hold)
-            glast.kv_backed = 0;
-            if (!kv_back_gpu(glast, had < 128 ? 128 : had))
-                throw std::runtime_error("saguaro ling: could not back the drafter's context-cache start span");
+        if (elastic_kv_) {   // (the drafter's own cache joins this card's reservation: kv_reserve_gpu laid the pair
+                             //  out at the trunk span's end and registered it with the trunk's regions before the
+                             //  start backing, so the same grow hooks cover it and every granule stands INSIDE the
+                             //  reserved bytes - LF1 died twice on pair arithmetic run a second time: at the
+                             //  trunk span's end (+301989888) before the reservation grew, then at its own end
+                             //  (+452984832) when the grown kv_va was mistaken for the pair's base)
+            if (glast.kv_drafter_reg < 0)
+                throw std::runtime_error("saguaro ling: could not back the drafter's context-cache start span: "
+                                         "CUDA" + std::to_string(glast.dev) + " hosts the MTP block but was not "
+                                         "given a drafter-sized elastic reservation (the two card choices differ)");
+            mtp_.layer.el_kv = glast.kv_drafter_reg;
         }
         load_layer_weights(mtp_.layer, c.n_layers, glast, gf, mtp_want);
         const maya::TensorInfo& tg = at(mtp_prefix + "ffn_gate_exps.weight");
