@@ -124,6 +124,19 @@ inline uint64_t vram_backed(uint64_t backed, uint64_t need, uint64_t cap, uint64
 // The bytes a grow must map now: the part of `to_back` that is not backed yet ([backed, to_back) of the region).
 inline uint64_t vram_map_bytes(uint64_t backed, uint64_t to_back) { return to_back > backed ? to_back - backed : 0; }
 
+// (G16) The range a HIP grow grants access over, as bytes from the reservation's base: the WHOLE BACKED PREFIX
+// [base, base + off + bytes) rather than the grow's own span.  The 12-02 card check refused the abutting form
+// ("hipMemSetAccess refused: hip 1 (invalid argument), 4096 KiB at 4.000 MiB": the second grow's
+// hipMemCreate / hipMemMap passed, the grant starting flush against the reservation's first allocation did
+// not), while this ROCm has never refused a grant that STARTS AT THE RESERVATION'S OWN BASE - the first grow
+// of every reservation grants [0, bytes) that way on every sweep since G12 - and QFN proved on this card that
+// ONE hipMemSetAccess may cover a run of mapped allocations made from separate handles (commit_run /
+// set_access, engines/qfn/src/core/vmm.cpp: the freshly mapped chunks are one allocation each and one grant
+// spans the run).  A prefix grant covers every mapping of the reservation whole and starts at the first
+// mapping's start (the rules the plan cites from ROCm's docs), re-granting the older mappings' access, which
+// both CUDA and HIP document as allowed.  For the first grow (off 0) the two forms are the same call.
+inline uint64_t vram_grant_bytes(uint64_t off, uint64_t bytes) { return off + bytes; }
+
 // The latent cache's bytes of ONE position, the whole model's (S4: the INFO line's kv_bytes_token, what serve
 // sizes every conversation's cache with - context x this: the "Right now" rows, the conversation table, the
 // Context panel).  `row_bytes` is the layout's own row - hy4_model.cu's kv_rb, the 8-bit or F16 row --kv picked,
