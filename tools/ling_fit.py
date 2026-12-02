@@ -13,11 +13,14 @@ Exact Ling-3.2-air (42 trunk layers = 35 KDA + 7 MLA, 40 MoE layers x 512 expert
                      7.875 GiB @ 1M - written full)
       q8  (opt-in):  7 * (512 + 32 + 128) = 4,704 B/tok (0.144 GiB @ 32K, 0.574 GiB @ 128K, 1.148 GiB @ 262K)
     The K/V is elastic by default where the card has VMM (SAGUARO_LING_ELASTIC_KV, src/ling/ling_model.cu
-    :1197-1220): the whole --ctx is reserved as address space and the start backs KV_START positions, deeper rows
+    :1219-1250): the whole --ctx is reserved as address space and the start backs KV_START positions, deeper rows
     mapping as a conversation writes them with the expert pool giving way granule by granule (pool_give_gpu).
+    CUDA has had it always; since 1.2.9 (L11) the HIP engine grows on ROCm's own virtual memory too where its
+    build has hipMemCreate / hipMemMap (src/ling/ling_vmm.hpp), in the shapes this card took for the other
+    engines, so an AMD card's start pays the span as an NVIDIA one's does.
     The plan therefore charges the load with the start span, not the ceiling (plan's elastic=True); where the K/V
-    is static - AMD/HIP has no VMM (src/ling/ling_vmm.hpp), SAGUARO_LING_ELASTIC_KV=0, an APU - the whole --ctx
-    stands in VRAM from the start and the plan counts it (elastic=False).
+    is static - SAGUARO_LING_ELASTIC_KV=0, an APU, or a HIP build whose ROCm has no hipMemCreate / hipMemMap -
+    the whole --ctx stands in VRAM from the start and the plan counts it (elastic=False).
   - MTP drafter (blk.42, optional): 0.055 GiB dense + 1 MLA layer KV (1,152 B/tok f16; 672 B/tok q8),
     loaded AFTER trunk expert-pool planning from headroom so loading the drafter NEVER changes the trunk plan.
   - Vision tower (mmproj-BF16): 0.00 GiB permanent VRAM (~1.21 GiB lent transiently while encoding a picture).
@@ -38,7 +41,7 @@ CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # the 
                                                                            #  (saguaro.py set_up_ling, docs/LING.md)
 CTX_TRAINED = 262144       # the model's trained context (its GGUF's bailingmoe.context_length; the engine reads it
                            #  as ctx_train, src/ling/ling_model.cu:202, default 262,144)
-KV_START = 4096            # the positions a start backs when the K/V is elastic (src/ling/ling_model.cu:1323
+KV_START = 4096            # the positions a start backs when the K/V is elastic (src/ling/ling_model.cu:1352
                            #  std::min(o_.ctx, 4096), halved only where the card has no room): a 1M ceiling costs a
                            #  short chat nothing more at the load than a 32K one - deeper rows arrive with the
                            #  conversation and take the expert pool's room as they do
@@ -159,7 +162,7 @@ def kv_gib(ctx: int, kv: str = DEFAULT_KV, include_mtp: bool = False) -> float:
 
 def kv_committed(ctx: int, kv_start: int = KV_START) -> int:
     """The positions of K/V the engine backs at the load when the K/V is elastic (SAGUARO_LING_ELASTIC_KV,
-    src/ling/ling_model.cu:1323): the start span, not the --max-context ceiling.  A kv_start of 0 would mean
+    src/ling/ling_model.cu:1352): the start span, not the --max-context ceiling.  A kv_start of 0 would mean
     "no elastic": every position the ceiling names."""
     return ctx if kv_start <= 0 or kv_start >= ctx else kv_start
 
@@ -194,9 +197,10 @@ def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: s
     """Compute exact per-GPU & host placement plan matching maya-ling's runtime planner.
 
     Invariant: trunk KV format and trunk_vram_slots do NOT depend on whether MTP drafting is loaded.
-    elastic (the engine's default where its cards have VMM): the load charges the KV of kv_committed(ctx) positions
-    and the expert pool keeps the rest (a conversation takes it back as it writes past the span); elastic=False
-    (AMD/HIP, SAGUARO_LING_ELASTIC_KV=0, an APU) charges the whole ceiling at the load, as the static caches do.
+    elastic (the engine's default where its cards have VMM - CUDA's, or ROCm's on a L11 HIP build): the load
+    charges the KV of kv_committed(ctx) positions and the expert pool keeps the rest (a conversation takes it
+    back as it writes past the span); elastic=False (SAGUARO_LING_ELASTIC_KV=0, an APU, or a ROCm without the
+    virtual-memory API) charges the whole ceiling at the load, as the static caches do.
     """
     kv = normalize_kv(kv)
     qs = quant_spec(quant, gguf_gib=gguf_gib, experts_gib=experts_gib)

@@ -68,8 +68,11 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
   setup says past its trained reach. The cache is small for this model: 8,064 bytes a token in FP16, 4,704 in
   8-bit rows - and it is elastic (`SAGUARO_LING_ELASTIC_KV`, on by default where the card has VMM): a 1M
   ceiling costs a fresh chat only 4,096 positions' rows at the load, deeper rows arrive as a conversation
-  writes them and the expert pool gives way as they do. On AMD the engine has no VMM, so its caches stay
-  static: there the ceiling's cache stands in VRAM from the start.
+  writes them and the expert pool gives way as they do. The HIP engine grows on ROCm's own virtual memory
+  since 1.2.9 where its build has `hipMemCreate` / `hipMemMap` (the same whole-2 MiB granules the RX 9070 XT
+  took for the other engines), so the same words hold on an RDNA 3 / 3.5 / 4 GPU; only an APU - or a ROCm
+  without the API, said once at the load - keeps the static caches, where the ceiling's cache stands in VRAM
+  from the start.
 - **The fit**: one planner (`tools/ling_fit.py`) for the setup and the Models page: what goes into VRAM on each
   GPU, what is computed from RAM, what is read from the SSD. "Runs slowly" and "does not fit" are said before
   anything is downloaded; `--force-fit` goes on anyway.
