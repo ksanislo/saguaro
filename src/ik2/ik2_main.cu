@@ -10538,6 +10538,18 @@ bool draft_snap_on() {
     return on;
 }
 
+// SAGUARO_IK2_KEEP_READ (a2 parity audit §4, the 1.2.7 multi-keep): under --parallel, a plain STOP keeps a reader's read the way
+// DS4 keeps its reads under multi (SAGUARO_DS4_KEEP_READ, ds4_main.cpp:787-790) - the slot's rows stand at the last
+// finished pass with a snapshot there, and the same prompt admitted again continues onto them and reads only the
+// rest (the PAUSE <rid> keep, G9, always did this; the STOP joins it, default on).  The multi READY's `keepread`
+// word says exactly this keep, and =0 drops both the keep and the word.  --parallel has no drafter (a drafter's
+// state is one conversation's) and slots have no SAGUARO_IK2_KEEP=0 to stand off, so unlike the solo keep this has
+// no second gate.
+bool keep_read_on() {
+    static const bool on = !getenv("SAGUARO_IK2_KEEP_READ") || std::atoi(getenv("SAGUARO_IK2_KEEP_READ")) != 0;
+    return on;
+}
+
 int main(int argc, char** argv) {
     // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
     maya::platform::install_fatal_trace();
@@ -13970,10 +13982,14 @@ int main(int argc, char** argv) {
             //  token written; its engine_kind=ik2 + solo name rule is the fallback only for a line predating
             //  both words.
             //  MULTI (G9's PAUSE <rid>, take() below): a PAUSE keeps a WRITER's conversation live at the token
-            //  reached and a READER's read at its last finished pass - a plain STOP still slot_resets a stopped
-            //  reader ("nothing of its prompt is kept", the act loop), so the multi line says `pause` and no
-            //  keepread: the server cuts a multi read by the pause word (can_pause + multi), never by keepread.)
-            if (g_par > 1) std::printf("READY %d stop pause multi=%d\n", ctx_s, g_par);
+            //  reached and a READER's read at its last finished pass, and so does a plain STOP since the 1.2.7 multi-keep (a2 §4) -
+            //  the DS4-style multi read keep (SAGUARO_IK2_KEEP_READ, keep_read_on() above, default on), so a cut
+            //  read continues from what it had read instead of losing it.  The multi line therefore says `pause`
+            //  AND `keepread` like saguaro-ds4's multi line does (the word off with the keep off); the server
+            //  cuts a multi read by the pause word (can_pause + multi), and with the keep on either word keeps
+            //  the rows the read had written.)
+            if (g_par > 1) std::printf("READY %d stop pause multi=%d%s\n", ctx_s, g_par,
+                                       keep_read_on() ? " keepread" : "");
             else std::printf("READY %d stop pause%s\n", g_kv_run,
                              (keep_n > 0 && (!drafter || draft_snap_on())) ? " keepread" : "");
         } else {
@@ -14000,8 +14016,9 @@ int main(int argc, char** argv) {
                 // so g_pause only tells the two apart in the log from there on.  "PAUSE keep" (a request's
                 // first slice): GLM sets its prompt's state aside for the chat's next turn, whose history drops
                 // the written answer; this engine's read already left that state in a snapshot at the prompt's
-                // end, so the cut and the kept state are the plain pause's.  --parallel is where the words
-                // differ: a paused reader keeps its read where the STOP there slot_resets it.  PAUSE carries a
+                // end, so the cut and the kept state are the plain pause's.  --parallel (the 1.2.7 multi-keep, a2 §4): the words
+                // agree there too - a STOP keeps a reader's read as the PAUSE does, while SAGUARO_IK2_KEEP_READ
+                // is on (off: the STOP slot_resets it, as before, and READY says no keepread).  PAUSE carries a
                 // rid and goes to the loop's take(), as its STOP <rid> lines do.
                 if (g_par == 1 && (l == "PAUSE" || l == "PAUSE keep")) {
                     if (busy) {
@@ -14129,6 +14146,8 @@ int main(int argc, char** argv) {
                 size_t p0 = 0;
                 int cached = 0, n_out = 0, tok = -1;
                 double t0 = 0, t1 = 0;
+                double read_ms = 0.0;   // (the read's own running time: what its prompt passes took, the waits
+                                        //  between them and the other conversations' steps out - PP's read_ms=)
                 bool cancel = false;
                 bool pause = false;   // (PAUSE <rid>: the cancel that keeps its state - a reader keeps the rows it read)
             };
@@ -14143,6 +14162,7 @@ int main(int argc, char** argv) {
             std::deque<Req> waiting;
             std::list<Req> act;
             std::mt19937_64 rng_g(1234);
+            const bool keep_read = keep_read_on();   // (SAGUARO_IK2_KEEP_READ, READY's multi `keepread` word said it)
             bool quit = false;
             auto slot_reset = [&](int s) {
                 bind_slot(M, s);
@@ -14370,22 +14390,25 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
-                // a reader stopped: a plain STOP drops its prompt (nothing of it is kept, as ever); a PAUSE
-                // keeps what its passes read (GLM's PAUSE on a read): the slot's state stands at r.p0 - the
-                // passes wrote the rows up to there - so its conversation takes those tokens and a snapshot
-                // holds the state, and the request that resumes this prompt is admitted onto them and reads
-                // only the rest (the same pass a conversation that finished its read gives its next turn).
+                // a reader stopped: both words keep what its passes read (the 1.2.7 multi-keep, a2 §4: the STOP joins the PAUSE):
+                // the slot's state stands at r.p0 - the passes wrote the rows up to there - so its conversation
+                // takes those tokens and a snapshot holds the state, and the request that resumes this prompt is
+                // admitted onto them and reads only the rest (the same pass a conversation that finished its read
+                // gives its next turn).  A plain STOP drops them only with SAGUARO_IK2_KEEP_READ=0 (the slot then
+                // slot_resets, as before the keep), which is also when the multi READY says no `keepread`.
                 // What each path keeps (G9 x P125l, one mechanism, said in READY's words): SOLO a STOP *or* a
                 // PAUSE that ends a read keeps it at read_pos under the keep's conditions (keep_n > 0, no
                 // drafter without SAGUARO_IK2_DRAFT_SNAP) and says `keepread` when those hold; here in
-                // --parallel the keep's conditions are the slots' own - the mechanism is always on (there is
+                // --parallel the keep's conditions are the slots' own - the mechanism is on by default (there is
                 // no SAGUARO_IK2_KEEP=0 for a slot) and drafting is off (a drafter's state is one
-                // conversation's), so the drafter gate never bites and only PAUSE arms the cut; its READY
-                // therefore says `pause` and no `keepread` - the server cuts a multi read on can_pause alone
-                // (Service._sliced: can_pause and multi).  A multi answer keeps on either word, as solo's does.
+                // conversation's), so the drafter gate never bites and SAGUARO_IK2_KEEP_READ is the only switch;
+                // the multi READY says `pause` AND `keepread` with it (like saguaro-ds4's multi line), the server
+                // cutting a multi read on can_pause + multi (Service._sliced).  A multi answer keeps on either
+                // word, as solo's does.
                 for (auto it = act.begin(); it != act.end();) {
                     if (it->phase == 1 && it->cancel) {
-                        if (it->pause && it->p0 > 0) {
+                        if (it->p0 > 0 && (it->pause || keep_read)) {   // (keep_read = keep_read_on(): the same
+                            //  switch READY's multi `keepread` word rode - PAUSE keeps either way, G9)
                             SlotH& S = sh[it->slot];
                             S.hist.assign(it->ids.begin(), it->ids.begin() + it->p0);
                             S.sig = it->sig;
@@ -14397,11 +14420,11 @@ int main(int argc, char** argv) {
                             sn.pos = (int) it->p0, sn.slot = it->slot;
                             sn.last.clear();
                             snap_copy(sn, true);
-                            std::fprintf(stderr, "ik2: paused rid %d in the read at %zu of %zu prompt tokens: the "
+                            std::fprintf(stderr, "ik2: %s rid %d in the read at %zu of %zu prompt tokens: the "
                                          "rows it wrote are kept there, the rest reads when the request comes back\n",
-                                         it->rid, it->p0, it->ids.size());
+                                         it->pause ? "paused" : "stopped", it->rid, it->p0, it->ids.size());
                         } else {
-                            slot_reset(it->slot);   // (STOP, or a PAUSE before its first pass: nothing to keep)
+                            slot_reset(it->slot);   // (nothing was read, or a STOP with SAGUARO_IK2_KEEP_READ=0)
                             if (it->pause)
                                 std::fprintf(stderr, "ik2: paused rid %d in the read at %zu of %zu prompt tokens: "
                                              "nothing was read, the slot holds nothing of it\n",
@@ -14422,14 +14445,20 @@ int main(int argc, char** argv) {
                     std::vector<float> lo;
                     beat("a prompt pass (--parallel)");
                     std::swap(g_img, r.img);
+                    const double f0 = now();   // (read_ms=: this pass alone - the PP parity fields, a2 §4 "S",
                     forward(M, r.ids.data() + r.p0, n, (int) r.p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
-                            std::string(), lo, nullptr, t_exp);
+                            std::string(), lo, nullptr, t_exp);   //  QFN's meaning: the read's own running time, the
+                    r.read_ms += (now() - f0) * 1e3;              //  waits between passes and the others' steps out)
                     std::swap(g_img, r.img);
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
                     const double ms = (now() - r.t0) * 1e3;
-                    std::printf("PP %d %zu %zu %.0f %.1f %d\n", r.rid, r.p0, r.ids.size(), ms,
-                                (r.p0 - r.cached) / std::max(1e-3, ms / 1e3), r.cached);
+                    std::printf("PP %d %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", r.rid, r.p0, r.ids.size(),
+                                ms, (r.p0 - r.cached) / std::max(1e-3, ms / 1e3), r.cached,
+                                r.p0 - (size_t) r.cached, r.read_ms);   // (new_read=: this read's own tokens from
+                                    //  where it started - the reused base never counts - as DS4/MM3 print them; an
+                                    //  old server reads the positional fields exactly as before, _pp_read_fields
+                                    //  (serve/server.py) takes the key=value pair after them)
                     if (last_c) prompt_done(r);
                     break;
                 }
@@ -14786,6 +14815,8 @@ int main(int argc, char** argv) {
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
             bool cancelled = false;
+            double read_ms = 0.0;   // (the read's own running time: its prompt passes, PP's read_ms= - on this
+                                    //  loop the read runs without waits, so it tracks ms; the field for parity)
             int read_pos = 0;   // (ONE read_pos for both words, P125l's type and meaning: where a read a STOP or a
             //  PAUSE ended stands - the chunk boundary its passes had run to, caught at the two g_cancel checks
             //  below (p0 there is exactly the end of the last pass run), 0 = nothing of this prompt was read.
@@ -14824,14 +14855,18 @@ int main(int argc, char** argv) {
                             const int n = (int) std::min<size_t>(T_pass, s1 - p0);
                             const bool last_c = p0 + n == ids.size();
                             std::vector<float> lo;
+                            const double f0 = now();   // (read_ms=: this pass alone, as in the --parallel loop)
                             forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
                                                 last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp, drafter,
                                                 last_c);   // (the drafter's context for these positions: their taps)
+                            read_ms += (now() - f0) * 1e3;
                             if (last_c) last = std::move(lo);
-                            if (serve_maya) {   // (read, total, ms, tok/s, reused)
-                                const double ms = (now() - t0) * 1e3;
-                                std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
-                                            (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
+                            if (serve_maya) {   // (read, total, ms, tok/s, reused; new_read= this read's own tokens
+                                const double ms = (now() - t0) * 1e3;   //  from its reused base, read_ms= its own
+                                // (a2 §4 "S": the fields DS4/MM3 print, the server's _pp_read_fields takes the pair)
+                                std::printf("PP %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", p0 + n, ids.size(),
+                                            ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
+                                            read_ms);
                                 std::fflush(stdout);
                             }
                         }
@@ -14846,13 +14881,16 @@ int main(int argc, char** argv) {
                             const int n = (int) std::min<size_t>(chunk, s1 - p0);
                             const bool last_c = p0 + n == ids.size();
                             std::vector<float> lo;
+                            const double f0 = now();   // (read_ms=: this pass alone)
                             forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                     std::string(), lo, nullptr, t_exp);
+                            read_ms += (now() - f0) * 1e3;
                             if (last_c) last = std::move(lo);
                             if (serve_maya) {
                                 const double ms = (now() - t0) * 1e3;
-                                std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
-                                            (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
+                                std::printf("PP %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", p0 + n, ids.size(),
+                                            ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
+                                            read_ms);
                                 std::fflush(stdout);
                             }
                         }

@@ -70,6 +70,20 @@ Based on Project Maya v1.1.88. 1.2.6 with one fix.
    and where it landed is said on stderr. `PAUSE keep` (a slice's first cut) is the set-the-prompt-aside ask the
    slot keep already is. Neither keep has a switch on this engine, so the words always ride together and none of
    them promises a cut that would lose what it read.
+- **Inkling 2 Mini: a multi-conversation read keeps its prompt** (the a2 parity audit §4's first Inkling gap): under
+  `--parallel` only `PAUSE <rid>` kept a half-read prompt - a plain `STOP <rid>` slot_reset the reader, nothing of its
+  prompt stood, and the multi READY said `pause` with no `keepread` on purpose. A stopped reader now keeps the rows
+  it wrote at its last finished pass, with a snapshot there - the multi read keep `saguaro-ds4` has
+  (`SAGUARO_DS4_KEEP_READ`) - so a resumed read of the same prompt is admitted onto them and reads only the rest, and
+  the multi READY says `keepread` with the keep on (`SAGUARO_IK2_KEEP_READ=0` drops both the keep and the word;
+  `PAUSE <rid>` keeps either way). The server already cut multi reads by the `pause` word alone; the word now says
+  what both cut words do.
+- **Inkling 2 Mini: `new_read=` / `read_ms=` on its PP lines** (the a2 parity audit §4's "S" item, the fields QFN
+  prints and the page's read-rate rows prefer): behind the positional fields, both the solo and the `--parallel`
+  read now say this request's own tokens read from where its read started (the reused base never counts) over the
+  time its read has actually run - under `--parallel` the pass clock leaves out the waits between passes and the
+  other conversations' steps. serve/server.py's `_pp_read_fields` took these for GLM, DeepSeek and MiniMax; an old
+  server reads the positional fields exactly as before.
 
 ### Saguaro 1.2.6 (2026-12-02)
 
