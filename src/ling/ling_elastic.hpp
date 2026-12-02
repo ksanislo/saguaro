@@ -13,6 +13,21 @@ namespace ling::elastic {
 
 inline size_t align_up(size_t n, size_t a) { return (n + a - 1) / a * a; }
 
+// (L11, the elastic K/V's HIP port) the allocation step a HIP grow asks the driver for, from the MINIMUM
+// granularity the driver reports: at least 2 MiB, rounded up to a whole number of the minimum.  The proven AMD
+// shape, hy4's G15 card fix (src/hy4/hy4_elastic.hpp's el::hip_alloc_step, GLM's glm_hip_alloc_step the same):
+// gfx1201 (the RX 9070 XT) reports a 4 KiB minimum, while the RDNA 4 driver's backing pages are coarser than
+// what it reports - the only AMD code that ever runs this API (QFN's chunks, ik2's units, hy4's and GLM's grows)
+// asks in 2 MiB steps or coarser, and the card refused the sub-megabyte grows that minimum produced.  A step of
+// at least 1 MiB also keeps a grow's message honest: grows map whole granules, so a grow that maps anything
+// maps at least 1 MiB - never "0 MiB".  Pure arithmetic, no card, so tests/ling_unit_test.cpp pins it beside
+// the span layout rows.
+inline uint64_t hip_alloc_step(uint64_t min_gran) {
+    constexpr uint64_t kStep = 2ull << 20;   // (2 MiB: the coarsest thing the sibling engines never go under)
+    if (min_gran == 0) return kStep;         // (no reported minimum: the step itself; the support test is elsewhere)
+    return min_gran >= kStep ? min_gran : align_up((size_t) kStep, (size_t) min_gran);
+}
+
 // One granule-aligned run inside a kv_reserve_gpu reservation.
 struct Region {
     uint64_t off = 0;  // bytes from the reservation's base, on a granule bound

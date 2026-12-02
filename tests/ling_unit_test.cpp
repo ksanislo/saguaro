@@ -1049,6 +1049,26 @@ static void test_elastic_kv_reservation_covers_drafter() {
     std::printf("PASS test_elastic_kv_reservation_covers_drafter\n");
 }
 
+static void test_hip_alloc_step() {
+    // (L11) the HIP grow's allocation step, the hy4 G15 / GLM G20 rule: at least 2 MiB, a whole number of the
+    // driver's MINIMUM granule.  The RX 9070 XT (gfx1201) reports 4 KiB and refused the tens-of-KiB grows that
+    // minimum produced (the 12-01 hy4 sweep died at position 6144); every AMD run since asks 2 MiB or coarser.
+    namespace X = ling::elastic;
+    EXPECT(X::hip_alloc_step(0) == (2ull << 20), "no reported minimum: the 2 MiB step itself");
+    EXPECT(X::hip_alloc_step(4096) == (2ull << 20), "gfx1201's 4 KiB minimum grows in 2 MiB steps");
+    EXPECT(X::hip_alloc_step(65536) == (2ull << 20), "a 64 KiB minimum still grows in 2 MiB steps");
+    EXPECT(X::hip_alloc_step(2ull << 20) == (2ull << 20), "a 2 MiB minimum is the step exactly");
+    EXPECT(X::hip_alloc_step(8ull << 20) == (8ull << 20), "a coarser minimum wins: 8 MiB stays 8 MiB");
+    EXPECT(X::hip_alloc_step(3ull << 20) == (3ull << 20), "a 3 MiB minimum stays a whole granule of it");
+    EXPECT(X::hip_alloc_step(1536) > (2ull << 20) && X::hip_alloc_step(1536) % 1536 == 0,
+           "an odd 1.5 KiB minimum: the step rounds up past 2 MiB to a whole number of it");
+    for (const uint64_t min : {4096ull, 65536ull, 1536ull, 3ull << 20, 8ull << 20})
+        EXPECT(X::hip_alloc_step(min) >= (2ull << 20) && X::hip_alloc_step(min) % min == 0,
+               "every answer is at least 2 MiB and a whole number of the minimum (min %llu)",
+               (unsigned long long) min);
+    std::printf("PASS test_hip_alloc_step\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
@@ -1064,6 +1084,7 @@ int main() {
     test_serve_wire_control_lines();
     test_deepest_prefix_snap_rule();
     test_elastic_kv_reservation_covers_drafter();
+    test_hip_alloc_step();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
