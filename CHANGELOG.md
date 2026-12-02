@@ -19,9 +19,20 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.5 (unreleased - draft)
+### Saguaro 1.2.6 (unreleased - draft)
 
-Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.4. Nothing here changes what a model answers, except
+Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
+
+- **The API price fallback refreshes in one step:** `tools/refresh_prices.py` rewrites the shipped price file and the
+  server's built-in prices together, and stops on an odd fetch (an output price under the input price, or a move
+  of more than 5x) unless `--force` - 1.2.5's release kept the 2026-11 prices because the 2026-12 fetch had one.
+- **Hy4-Flash on AMD: the growing K/V maps whole 2 MiB steps** (the RX 9070 XT reports a 4 KiB minimum, so a grow
+  mapped less than a page of the cache), and a refused grow names the HIP call and its code. Still off by default on
+  AMD: the 9070 XT then refused the mapping at position 8191 (`hipMemSetAccess`: invalid argument) - being fixed.
+
+### Saguaro 1.2.5 (2026-12-01)
+
+Based on Project Maya v1.1.88. Nothing here changes what a model answers, except
 the items marked as such.
 
 **Reliability (Qwen3.8-Flash-Next)**
