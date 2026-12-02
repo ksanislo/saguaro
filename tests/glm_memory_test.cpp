@@ -163,6 +163,26 @@ static void check_elastic_words() {
     assert(!glm_env_default_on(""));
 }
 
+// G20: the allocation step a HIP elastic grow asks the driver for (glmfast::glm_hip_alloc_step,
+// src/core/glm_memory.hpp; hy4's el::hip_alloc_step shape, 1.2.6's G15 card fix): whole 2 MiB steps or coarser,
+// never the 4 KiB minimum gfx1201 reports, and always a whole number of the minimum (one allocation is a whole
+// number of granules - the chunk == allocation identity the give-back's per-granule unmap stands on).
+static void check_hip_alloc_step() {
+    using maya::core::glmfast::glm_hip_alloc_step;
+    const uint64_t mib = 1ull << 20, k2 = 2ull << 20;
+    assert(glm_hip_alloc_step(0) == k2);            // (no reported minimum: the step itself)
+    assert(glm_hip_alloc_step(4096) == k2);         // (gfx1201's 4 KiB minimum: the 2 MiB step)
+    assert(glm_hip_alloc_step(1 * mib) == k2);
+    assert(glm_hip_alloc_step(k2) == k2);
+    assert(glm_hip_alloc_step(3 * mib) == 3 * mib);   // (a coarse minimum wins as it is)
+    assert(glm_hip_alloc_step(5ull * mib) == 5ull * mib);
+    assert(glm_hip_alloc_step(1536) == 2098176);   // round_up(2 MiB, 1536): the first whole 1536-byte step at or over 2 MiB
+    for (uint64_t g : {4096ull, 8192ull, 65536ull, 3ull * mib, 5ull * mib, 3ull << 20, 1536ull}) {
+        const uint64_t s = glm_hip_alloc_step(g);
+        assert(s >= k2 && s % g == 0 && s >= g);      // (a step, a whole number of granules, never under the minimum)
+    }
+}
+
 // P125w: how deep the prompt path may lend the pool's tail (glmfast::lend_keep_floor, src/core/glm_memory.hpp)
 static void check_lend_keep_floor() {
     using maya::core::glmfast::lend_keep_floor;
@@ -208,6 +228,7 @@ int main() {
     check_score_rows();
     check_pool_rows();
     check_elastic_words();
+    check_hip_alloc_step();
     check_lend_keep_floor();
     check_prompt_lend_keep();
     using maya::core::glmfast::expert_pool_budget;
