@@ -473,7 +473,7 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
    switch, which wins in both directions); under it `kql_bits()` in `src/kernels/cuda/iq_kernels.cu`, `q8g_on()` in
    `src/kernels/cuda/native_mmvq.cu`, `gdn_keyhead_ok()` and `argmax` rows in `src/prefill/kernels.cu` /
    `src/kernels/cuda/verify_kernels.cu`. `engines/qfn/src/core/nv_defaults.cpp:nv_default_env` is not the umbrella:
-   it only gates the separate `SAGUARO_SM75_STACK` opt-in table for sm_75 (`:37-40`).
+   it only gates the separate `SAGUARO_SM75_STACK` table for sm_75, on by default since K1 (`:36-53`).
    Switch and default: since K1 the family is ON by default on a compute-7.5 card (`SAGUARO_SM75_PERF=0` turns it off;
    `SAGUARO_KQL` then defaults 3, `SAGUARO_SM75_Q8G` / `SAGUARO_GDN_KEYHEAD` / `SAGUARO_ARGMAX_ROWS_SM70` on); the live
    configs keep setting them explicitly (ref/live-stack-notes.md:68 - harmless now, and `test_setup_qfn` pins them).
