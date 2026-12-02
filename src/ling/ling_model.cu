@@ -392,27 +392,34 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
         }
         std::vector<uint64_t> got(need.size(), 0);
         size_t made = 0;
+        std::string why;   // (L11: on HIP the driver's own answer rides the grow's messages - hy4's hip_why rule)
         for (size_t i = 0; i < need.size(); ++i) {
             uint64_t h = 0;
-            if (!vmm::make(gp.dev, gran, &h)) break;
+            if (!vmm::make(gp.dev, gran, &h, &why)) break;
             got[i] = h;
             ++made;
         }
+        if (made != need.size() && !why.empty())
+            std::fprintf(stderr, "ling elastic: CUDA%d the driver refused a context-cache granule: %s\n",
+                         gp.dev, why.c_str());
         if (made == need.size()) {
             for (size_t i = 0; i < need.size(); ++i) {
                 Gpu::ElasticRegion& rg = gp.kv_reg[need[i].reg];
                 // (need[i].off counts from 0 inside the region: it maps at rg.off + off, as the layer pointers
                 //  (kv_base + rg.off), the pool path and the destructor's unback do; rg.h stays region-indexed)
-                if (!vmm::back(gp.dev, gp.kv_base, rg.off + need[i].off, gran, got[i])) {
+                // (from_base, HIP's grant form: a region beginning at the reservation's base extends its
+                //  contiguous backed prefix from that base; regions behind gaps take the grow's own span -
+                //  the GLM pool's rule, a prefix grant there would name unmapped VA)
+                if (!vmm::back(gp.dev, gp.kv_base, rg.off + need[i].off, gran, got[i], rg.off == 0, &why)) {
                     // (LF1's trace ask: the reservation's size and the region's [start, end) with the offset -
                     //  +301989888 / +452984832 alone left the smoke's log guessing which span was short)
                     std::fprintf(stderr,
                                  "ling elastic: CUDA%d could not map a context-cache granule at +%llu "
-                                 "(region +%llu..+%llu, reservation %llu B / %.2f GiB, this grow asked to %lld tokens)\n",
+                                 "(region +%llu..+%llu, reservation %llu B / %.2f GiB, this grow asked to %lld tokens%s)\n",
                                  gp.dev, (unsigned long long) (rg.off + need[i].off),
                                  (unsigned long long) rg.off, (unsigned long long) (rg.off + rg.cap),
                                  (unsigned long long) gp.kv_va, (double) gp.kv_va / (double) (1ULL << 30),
-                                 (long long) target);
+                                 (long long) target, why.empty() ? "" : (", " + why).c_str());
                     vmm::release(got[i]);   // (the chunk that would not map: held, never mapped - release it)
                     // the granules THIS call already mapped go back the way they came (unback + release, and the
                     // region's bookkeeping with them): releasing handles that rg.h/rg.mapped still record as
@@ -549,10 +556,25 @@ bool Model::pool_back_gpu(Gpu& gp) {
         for (int l = gp.l0; l < gp.l1; ++l)
             if (layers_[(size_t) l].el_pool == (int) r) il = l;
         size_t i = 0;
+        std::string why;   // (L11: a refused pool granule names the HIP call + code, as the KV grow's do)
         while (i < rg.h.size()) {
             uint64_t h = 0;
-            if (!vmm::make(gp.dev, gran, &h)) break;
-            if (!vmm::back(gp.dev, gp.pool_base, rg.off + i * gran, gran, h)) { vmm::release(h); break; }
+            if (!vmm::make(gp.dev, gran, &h, &why)) {
+                if (!why.empty())
+                    std::fprintf(stderr, "ling elastic: CUDA%d the driver refused an expert-pool granule: %s\n",
+                                 gp.dev, why.c_str());
+                break;
+            }
+            // (from_base, HIP's grant form: the pool's first region extends the reservation's backed prefix
+            //  from its base; the layers behind it grow behind gaps other layers may not have filled and take
+            //  the grow's own span - the GLM ElPool's rule, glm_multi.cu's grow())
+            if (!vmm::back(gp.dev, gp.pool_base, rg.off + i * gran, gran, h, rg.off == 0, &why)) {
+                if (!why.empty())
+                    std::fprintf(stderr, "ling elastic: CUDA%d could not map an expert-pool granule at +%llu: %s\n",
+                                 gp.dev, (unsigned long long) (rg.off + i * gran), why.c_str());
+                vmm::release(h);
+                break;
+            }
             rg.h[i] = h;
             rg.mapped += gran;
             ++i;
@@ -1212,7 +1234,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 gp.gran = vmm::available(gp.dev) ? vmm::granule(gp.dev) : 0;
                 if (pr.integrated || gp.gran == 0) {
                     ekv = false;
+                    // (L11: on HIP the VMM is ROCm's own, and a build whose ROCm lacks hipMemCreate / hipMemMap
+                    //  says so by that name - the line the RX 9070 XT logged pre-L11 ("no CUDA virtual memory
+                    //  management") named the API a HIP run never had a chance of answering to)
+#if defined(MAYA_USE_HIP)
+                    why = pr.integrated ? "an APU's VRAM is RAM" : "no HIP virtual memory management";
+#else
                     why = pr.integrated ? "an APU's VRAM is RAM" : "no CUDA virtual memory management";
+#endif
                     break;
                 }
             }
