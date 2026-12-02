@@ -199,3 +199,56 @@ The four files with real work:
 Also worth the manager's note: none of the four pr-eval-3 take-now ports (#1412 #1413 #1417 #1428) is an
 ancestor of v1.1.90 either, so a pr-take branch landed before the u90-merge conflicts the same way u88's did;
 merging u90 first and re-landing pr-take-3 after (the u88 order) is the cheaper order.
+
+## 3. The rename layer: what v1.1.89/90 adds that tools/saguaro/rename_upstream.py must map
+
+The tool's five families (internal / settings / logprefix / names / brand, one table in `rename_rules.py`) catch
+most of it without being listed - the settings pass renames a NEW upstream `MAYA_FOO` by pattern once it proves
+the name reaches the environment. What the merge should expect, family by family:
+
+**Settings pass (automatic, verify with `--check` afterwards):** the three new environment names v1.1.90 reads -
+`MAYA_SYCL_PROF`, `MAYA_SYCL_GEMM` (its `mkl` value is documented in the Arc notes), `MAYA_SYCL_EVENTS` - become
+`SAGUARO_SYCL_*`, plus their proven mentions (the CMake comment naming `MAYA_SYCL_GEMM=mkl`, the docs). No
+collisions: no `SAGUARO_SYCL_*` exists in our tree. The `mfma` addition to `MAYA_GLM_PREFILL_ATTN` renames with
+the existing row. `MAYA_USE_SYCL`/`MAYA_USE_HIP`/`MAYA_LAUNCH` are compile-time macro names our tree already
+carries with the MAYA_ spelling (`MAYA_LAUNCH` is in our `ik2_off.cu` today) - not env names, not renamed, leave.
+
+**CMake option names (leave, on purpose):** `MAYA_ENABLE_SYCL` and `MAYA_SYCL_ONEMKL` (new `option()`s). Our
+CMakeLists deliberately keeps `MAYA_ENABLE_CUDA/HIP/METAL/...` (154 `MAYA_` sites today, `cmake/saguaro_old_names.cmake`
+carries the compatibility story), so the new switches follow the kept convention and get no `SAGUARO_` twin -
+say it in the merge commit so the rename gate does not flag them as collisions.
+
+**New helper target names (decision + exception-list entries):** `maya_sycl_runtime` (INTERFACE target) and
+`maya-onemkl` (SHARED shim, output `libmaya-onemkl.so` / the Windows delay-load names - the engine looks the shim
+up by that name). Our kept-names rule holds for `maya_kernels`/`maya_mmq` (already in `rename_rules.EXC_TEXT`)
+and for the engine binaries `maya`/`maya-ds4`/`maya-hy4`/`maya-mm3` (only `maya-ik2` became `saguaro-ik2`); the
+two new names fit the kept family. Recommend: add `maya_sycl_runtime` and `maya-onemkl` to the exception list as
+kept names; renaming them means renaming the loader strings too, for no user gain. (If the manager prefers the
+saguaro- prefix for everything new, it is one table entry plus the shim's name strings - flag before the merge,
+not after.)
+
+**Log prefixes:** the added `"maya-ik2:"` strings are covered by the existing rules (the v1.1.86 NOTE pattern and
+the engine-prefix table); the NEW prefix `"maya (Intel):"` (2 added sites, ca6337556's bench/monitor lines) has no
+rule today - either it trips `--check` after the merge (then add the rule) or it is a hole: verify on the merged
+tree, expected mapping `"saguaro ik2 (Intel):"` to match our `saguaro ik2:` prints.
+
+**Names family:** `maya.py`/`START-MAYA.bat` text mentions in the new files (test_setup_intel.py's docstring,
+model_pull comments) are rewritten by the existing rules; the path renames (`--paths`) add nothing new (no new
+root-level maya file; `docs/INTEL_ARC.md` has no MAYA_ prefix; `include/maya/sycl_compat/` stays under our kept
+`include/maya` path). **Manual, not in any rule: `tools/test_setup_intel.py` does `import maya` / `self.maya` /
+`maya.HIP_ARCHS`** - our module is `saguaro.py`; no NAMES rule rewrites a bare `import maya` (and it must not
+globally - the `maya.*` browser keys stay by exception). Hand-port the import in the merge, and consider a narrow
+rule for `^import maya$` under `tools/test_setup_*` so the next upstream setup test does not slip through.
+
+**Bare IK2_* names:** every new knob keeps its bare upstream spelling by house rule (the u88 sweep's convention):
+`IK2_HFETCH`, `IK2_RECENT`, `IK2_RECENT_PCT`, `IK2_WLEND`, `IK2_WLEND_CHECK`, `IK2_HEADROOM_MB`, `IK2_HOT_POOL`,
+`IK2_KEEP_EST`, `IK2_LANE_ROWS`, `IK2_VRAM_TRACE`, `IK2_TIER_CACHE_MIN`, `IK2_TIER_POOL_MIN`, `IK2_AHEAD_HOST`,
+`IK2_ATTN_MMA`, `IK2_XE_Q8(_ROWS)`, `IK2_XE_ATTN`, `IK2_XE_TILES(_AVG)`, `IK2_TEST_XE_*`, `IK2_MEM_LOG`,
+`IK2_HOT_PRIOR`, `IK2_HOT_CORE` - all absent from our tree today (collision sweep run: nothing). One dev
+exception to apply by hand: `IK2_LANE_NUMA` is `SAGUARO_IK2_LANE_NUMA` on dev (step 2's ik2_lane.cpp hunk), so
+upstream's hunk and its SETTINGS row must land under our renamed name; check the merged SETTINGS table for a bare
+`IK2_LANE_NUMA` row sneaking in.
+
+Brand family: the v1.1.89/90 CHANGELOG and README prose ("Maya now runs on Intel Arc...", "the Maya-L model")
+stays Maya-branded under the existing rule (upstream history below the Saguaro section); the `maya.py` code
+comments' "Maya's Intel backend" ride in as plain comments - the brand pass is .md-only and that is fine.
