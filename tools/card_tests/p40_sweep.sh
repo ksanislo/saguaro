@@ -9,6 +9,14 @@
 #   CFG=... ./tools/card_tests/p40_sweep.sh --dry-run                # the plan (switches, runs, wall estimate) only
 #   ./tools/card_tests/p40_sweep.sh --check-only                     # just the llama-swap gate: is the P40 free?
 #   CFG=... ./tools/card_tests/p40_sweep.sh --report-only            # the table from a finished or lost run's runs.jsonl
+#                                                                    # (name its folder: --out <that folder>)
+#   CFG=... ./tools/card_tests/p40_sweep.sh --out DIR                # the run's folder; the default is OUTSIDE the
+#                                                                    # tree the script runs from, under
+#                                                                    # ${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/<time>
+#                                                                    # (a sweep run from an install wrote 189 GB into
+#                                                                    # it on 12-02); an --out inside a tree that has a
+#                                                                    # saguaro-*.json next to saguaro.py is refused
+#                                                                    # unless --out-inside
 #   CFG=... ./tools/card_tests/p40_sweep.sh --warm                   # a throwaway FULL pass of the arm's own config
 #                                                                    # immediately before EVERY measured run: night 2
 #                                                                    # showed a run's speed state comes from what the
@@ -91,7 +99,14 @@
 # mapping at all, and bench the two together - they overlap.
 #
 # What it touches: a TEST COPY of the given config (its own session dir, its own engine log and server log, no
-# api_key, port 8091) under --out (default scratch/p40-sweep).  The live box's config, log and sessions are only read.
+# api_key, port 8091) under --out (default ${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/<time>, OUTSIDE the tree -
+# an --out inside an install, a tree with a saguaro-*.json next to saguaro.py, is refused unless --out-inside: the
+# 12-02 run from Paul's install left 189 GB of session folders inside it).  Every arm's and every warm pass's
+# session folder is removed the moment that arm's server stops, and all of them on the EXIT path (Ctrl-C included):
+# only the logs, the test configs and runs.jsonl stay.  Before the first server starts, the filesystem under --out
+# must be able to hold every arm's session folder at once (the config's own session folder sizes one arm, 20 GB when
+# the config does not say) - one STOP line otherwise; and the run ends by printing the bytes its folder holds.
+# The live box's config, log and sessions are only read.
 # The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
 # so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
 # call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
@@ -119,7 +134,11 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$ROOT_DIR" || exit 1
 . "$(dirname "${BASH_SOURCE[0]}")/health.sh"   # readiness: ready / loading / failed
 
-OUT=scratch/p40-sweep
+# the run's folder lives OUTSIDE the tree the script runs from: a sweep run from an install wrote 189 GB of
+# session folders into engines/qfn/p40-sweep and took the box to 99% (12-02).  --out moves it, --out-inside
+# allows an --out inside an install anyway; resume and --report-only then name the folder the plan printed.
+OUT=${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/$(date -u +%Y%m%d-%H%M%S)
+OUT_INSIDE=${OUT_INSIDE:-0}
 PAIRS=${PAIRS:-5}
 PORT=${PORT:-8091}
 PYTHON=${PYTHON:-/opt/llm/saguaro/.venv/bin/python}
@@ -144,6 +163,7 @@ ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=${2:?--out wants a folder}; shift 2 ;;
+        --out-inside) OUT_INSIDE=1; shift ;;
         --only) ONLY=${2:?--only wants NAME[=value](,NAME[=value]...)}; shift 2 ;;
         --pairs) PAIRS=${2:?--pairs wants a number}; shift 2 ;;
         --dry-run) DRY=1; shift ;;
@@ -155,6 +175,35 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$OUT" in ""|.|..) echo "--out wants a dedicated folder, not '$OUT'"; exit 1 ;; esac
+
+is_install_tree() {   # saguaro.py with a saguaro-*.json beside it: that is an install - the tree Paul's box
+                      # runs production from, and the one the 12-02 sweep filled with 189 GB of session folders
+    local d=$1
+    [ -f "$d/saguaro.py" ] || return 1
+    ls "$d"/saguaro-*.json >/dev/null 2>&1
+}
+out_in_install() {   # out_in_install <path>: the path itself or any parent an install?  prints that tree.
+                     # The path may not exist yet, so this walks the NAME, never the filesystem below it
+    local p=$1 d
+    case "$p" in /*) : ;; *) p=$ROOT_DIR/$p ;; esac
+    p=${p%/}
+    d=$p
+    while :; do
+        is_install_tree "$d" && { printf '%s\n' "$d"; return 0; }
+        [ "$d" = "/" ] && break
+        d=${d%/*}
+        [ -n "$d" ] || d=/
+    done
+    return 1
+}
+if [ "$OUT_INSIDE" != 1 ] && INSTALL=$(out_in_install "$OUT"); then
+    {
+        echo "--out $OUT is inside the install $INSTALL (saguaro.py with a saguaro-*.json beside it): the 12-02"
+        echo "sweep filled an install like that with 189 GB. Point --out outside the tree, or --out-inside if you"
+        echo "really mean to write there"
+    } >&2
+    exit 1
+fi
 
 DEFAULT_SWITCHES="SAGUARO_ADAPT_NOWAIT=1
 SAGUARO_ADAPT_LAG=2
@@ -594,6 +643,59 @@ PY
     echo "llama-swap: nothing serving on the card"
 }
 
+session_size_estimate() {   # the bytes ONE arm's session folder can hold, read from the config's OWN session
+                            # folder: its biggest single file is one conversation's slot, the shape one arm
+                            # writes.  Nonzero exit (and no number) when the config names no session folder,
+                            # it cannot be read, or it holds nothing - the caller then uses 20 GB
+    "$PYTHON" - "$CFG_SRC" <<'PY'
+import json, os, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+args = list(cfg.get("args") or [])
+sess = args[args.index("--session-dir") + 1] if "--session-dir" in args else None
+if not sess:
+    for k, v in (cfg.get("env") or {}).items():
+        if str(k).endswith("_SLOT_DIR") and v:
+            sess = str(v)
+            break
+if not sess:
+    sys.exit(1)
+if not os.path.isabs(sess):                       # the config's paths are relative to its own folder (cwd ".")
+    sess = os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), sess)
+if not os.path.isdir(sess):
+    sys.exit(1)
+best = 0
+for root, _dirs, files in os.walk(sess):
+    for f in files:
+        try:
+            best = max(best, os.path.getsize(os.path.join(root, f)))
+        except OSError:
+            pass
+if best <= 0:
+    sys.exit(1)
+print(best)
+PY
+}
+
+space_gate() {   # space_gate <dir> <need-bytes> [why]: ONE line and a nonzero return when the filesystem
+                 # under <dir> cannot hold what the sweep's arms can write into it - the 12-02 run filled the
+                 # box to 99% with session folders; this stops it before the first server starts
+    local dir=$1 need=$2 why=${3:-} avail
+    avail=$(df -B1 --output=avail -- "$dir" 2>/dev/null | awk 'NR == 2 {print $1}')
+    [ -n "$avail" ] || { echo "STOP: cannot read the free space under $dir - the sweep refuses to start"; return 1; }
+    if [ "$avail" -lt "$need" ]; then
+        echo "STOP: $avail bytes free under $dir, the sweep needs $need ($why) - point --out at a filesystem with room"
+        return 1
+    fi
+    return 0
+}
+
+run_folder_bytes() {   # the bytes the run's folder holds (printed at the end: the sweep says what it cost)
+    du -sb "$1" 2>/dev/null | cut -f1
+}
+
 [ "$REPORT_ONLY" = 1 ] && { report; exit 0; }
 if [ "$CHECK_ONLY" = 1 ]; then      # the production gate alone: is the P40 free?  (nothing is started, nothing is read)
     busy_check
@@ -625,6 +727,19 @@ printf 'rough wall time: %.1f h (a run is the model load plus its reads; --only 
     "$(awk -v n="$TOTAL" -v s="$RUN_SECONDS" -v w="$EXTRA" -v ws="$WARM_SECONDS" 'BEGIN { printf "%.1f", (n*s + w*ws) / 3600 }')"
 for s in "${SW[@]}"; do printf '  %s\n' "$s"; done
 [ "$DRY" = 1 ] && exit 0          # the plan alone: no card, no llama-swap, nothing started
+
+# ---- the disk gate (12-02: the sweep filled an install and then the box to 99%): before anything starts, the ----
+# ---- filesystem under --out must be able to hold EVERY arm's session folder at once - the worst case the ----
+# ---- per-arm cleanup above is meant to never reach, so a box that cannot hold it never starts the sweep at all
+PER_SESSION=$(session_size_estimate) || PER_SESSION=""
+if [ -n "$PER_SESSION" ]; then
+    WHY="$TOTAL arms x $PER_SESSION bytes (the config's own session folder)"
+else
+    PER_SESSION=$(( 20 * 1024 * 1024 * 1024 ))
+    WHY="$TOTAL arms x 20 GB (the config's session size is unknown)"
+fi
+mkdir -p "$DIR" || fail "cannot write $DIR"
+space_gate "$DIR" "$(( TOTAL * PER_SESSION ))" "$WHY" || exit 1
 
 # ---- the card guard: the config's own gpu, exactly one card, and it is a P40 --------------------------------------
 CARD=$("$PYTHON" - "$CFG_SRC" <<'PY'
@@ -671,6 +786,15 @@ cleanup() {   # the port is ours again: this run's server and whatever still hol
     # recorded pair=1.  That is also why the identity column said "no runs": on and off never shared a pair key.
     local p
     for p in $(port_pids); do kill "$p" 2>/dev/null; done
+    true
+}
+
+sessions_cleanup_all() {   # every sessions.* folder this sweep made: the engines are stopped and nothing reads
+                           # them again, so only the logs, the test configs and runs.jsonl stay.  The 12-02
+                           # incident: run_one removed only OTHER runs' folders older than 10 min, never its own
+                           # and never at the end, and ~74 folders of 1.5 GB stayed behind (189 GB)
+    [ -n "${DIR:-}" ] && [ -d "$DIR" ] || return 0
+    rm -rf "$DIR"/sessions.*
     true
 }
 
@@ -728,11 +852,16 @@ unlock_clocks() {   # give back whatever --lock-clocks took: this box serves pro
     LOCK_DONE=""
 }
 
-finish() {   # the EXIT path: the clocks this run took on, then the port
+finish() {   # the EXIT path: the clocks this run took on, then the port, then every session folder the sweep
+             # made - the 12-02 run left 189 GB of them behind, and an interrupted run left whatever its last
+             # arm had made.  finish is idempotent, so the INT/TERM traps and the EXIT trap can both run it
     [ -n "$LOCK_DONE" ] && unlock_clocks
     cleanup
+    sessions_cleanup_all
 }
 trap finish EXIT
+trap 'finish; exit 130' INT     # Ctrl-C: the server on the port dies and its session folder goes with it
+trap 'finish; exit 143' TERM
 
 # ---- the fixed prompts: the same text in every run, so each run reads fresh but stays comparable ------------------
 "$PYTHON" - "$DIR/probes" "$CONTEXTS" <<'PY' || fail "could not write the probe prompts"
@@ -994,9 +1123,10 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
-    # the finished runs' conversation folders - never this run's own: a cold load or 30K read can leave it
-    # untouched for well over 10 minutes, and a sweep must not delete the session dir the engine is using
-    find "$DIR" -maxdepth 1 -name 'sessions.*' ! -name "${sess##*/}" -mmin +10 -exec rm -rf {} + 2>/dev/null
+    # the arm's OWN session folder goes the moment the arm is done: its server is stopped (cleanup above) and
+    # nothing reads the folder after.  The old line removed only folders older than 10 min - never this arm's,
+    # never at the end - and the 12-02 sweep left ~74 of them, ~1.5 GB each, inside the tree it ran from
+    rm -rf "$sess"
 }
 
 warm_run() {   # warm_run <spec> <index> <pair> <arm>: --warm's predecessor of ONE measured run - the SAME config,
@@ -1029,6 +1159,8 @@ warm_run() {   # warm_run <spec> <index> <pair> <arm>: --warm's predecessor of O
     cleanup
     rm -f "$DIR/serve.pid"
     sleep 5
+    rm -rf "$sess"   # the warm pass is done and its server stopped: its throwaway session folder goes too
+                     # (night 2 ran --warm: every warm pass made one of these and nothing ever removed it)
 }
 
 if [ "$LOCK_CLOCKS" = 1 ]; then                  # opt-in only: the card is shared with production
@@ -1078,4 +1210,7 @@ echo "number.  SIGN-SPLIT means the switch won on some same-state pairs and lost
 echo "its row is not a verdict, and --warm / --lock-clocks are the way to make the next one readable."
 echo "A switch joins nv_default_env()'s mj == 6 && mn == 1 entry only when it is faster AND identical on every pair"
 echo "(SAGUARO_PATTN_SM60 by qsa_pattn_parity, SAGUARO_GDN_CHUNK never: it changes bits and needs tools/qfn/kl.py)."
+echo
+echo "the run folder $DIR holds $(run_folder_bytes "$DIR") bytes (its sessions.* folders are gone; the logs, the"
+echo "test configs and runs.jsonl stay)"
 
