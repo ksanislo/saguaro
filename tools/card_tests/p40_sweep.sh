@@ -197,9 +197,11 @@ out_in_install() {   # out_in_install <path>: the path itself or any parent an i
     return 1
 }
 if [ "$OUT_INSIDE" != 1 ] && INSTALL=$(out_in_install "$OUT"); then
-    echo "--out $OUT is inside the install $INSTALL (saguaro.py with a saguaro-*.json beside it): the 12-02"
-    echo "sweep filled an install like that with 189 GB. Point --out outside the tree, or --out-inside if you"
-    echo "really mean to write there" >&2
+    {
+        echo "--out $OUT is inside the install $INSTALL (saguaro.py with a saguaro-*.json beside it): the 12-02"
+        echo "sweep filled an install like that with 189 GB. Point --out outside the tree, or --out-inside if you"
+        echo "really mean to write there"
+    } >&2
     exit 1
 fi
 
