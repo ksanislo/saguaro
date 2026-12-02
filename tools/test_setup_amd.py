@@ -1,7 +1,8 @@
 """tools/test_setup_amd.py - the setup on an AMD PC: which models it offers and recommends (family_fit,
 family_unavailable, choose_family), the GLM quant it recommends for the PC's VRAM + RAM, the refusal for a model with
-no AMD engine, and the plain-text check line.  Also: no silent defaults without a terminal, the models folder and the
-calibration store under Saguaro's names with the old ones read as before.  No GPU, no network.
+no AMD engine, and the plain-text check line.  Also: every family's engine path following the backend (build-hip on
+AMD), no silent defaults without a terminal, the models folder and the calibration store under Saguaro's names with the
+old ones read as before.  No GPU, no network.
 
     python -m unittest tools.test_setup_amd -v
 """
@@ -125,6 +126,49 @@ class Picker(unittest.TestCase):
         self.assertIn("Linux only", text)
         self.assertIn("not supported on this PC's GPU yet", text)
         self.assertNotIn("Fix the item above", text)
+
+
+class EnginePaths(unittest.TestCase):
+    """Every family's engine path follows the backend: on AMD all of them are built into build-hip.  L6's card run
+    found Ling the one engine left behind - saguaro-ling compiled into build-hip while the setup looked for
+    build/saguaro-ling, said "[ok] engine compiled" about that file and then "the engine was not built" (and would
+    have written it into the config): select_build_backend did not re-read LING_EXE with BUILD."""
+
+    PATHS = ("BUILD", "EXE", "STAMP", "DS4_EXE", "MM3_EXE", "HY4_EXE", "IK2_EXE", "LING_EXE")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        saved = {n: getattr(maya, n) for n in self.PATHS}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(maya, n, v)
+        self.addCleanup(restore)              # (select_build_backend writes module globals: nothing leaks onward)
+
+    def test_every_engine_follows_the_backend(self):
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "WIN", False):
+            for backend, folder in (("hip", "build-hip"), ("cuda", "build")):
+                maya.select_build_backend(backend)
+                self.assertEqual(maya.BUILD, self.root / folder)
+                self.assertEqual(maya.STAMP, self.root / folder / "MAYA-BUILD.json")
+                for family in maya.FAMILIES:      # (glm, deepseek, minimax, qfn, hy4, ling, ik2, ernie)
+                    exe = maya.exe_for_target(maya.family_target(family))
+                    self.assertTrue(exe.is_relative_to(self.root / folder), f"{family} on {backend}: {exe}")
+                self.assertEqual(maya.exe_for_target(maya.LING_TARGET), self.root / folder / "saguaro-ling")
+
+    def test_the_amd_setup_verifies_the_folder_it_built(self):
+        """The step-4 check of the Ling setup looks for the engine where the HIP build put it (mortar's run stopped
+        two lines after a build that had rc=0)."""
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "WIN", False):
+            maya.select_build_backend("hip")
+            exe = maya.LING_EXE
+            self.assertEqual(exe, self.root / "build-hip" / "saguaro-ling")
+            self.assertFalse(exe.exists())        # (nothing built yet: the refusal is right here)
+            exe.parent.mkdir(parents=True)
+            exe.write_text("ELF")                 # (what cmake --build build-hip --target saguaro-ling leaves)
+            self.assertTrue(exe.exists())
 
 
 class GlmQuant(unittest.TestCase):
