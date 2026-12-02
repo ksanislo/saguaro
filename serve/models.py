@@ -68,8 +68,12 @@ HY4_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # ... Hy4
                                                                   #  at the load, G4 - untested past 131K so far)
 IK2_CONTEXTS = [32768, 65536, 131072, 262144]                     # ... and Inkling 2 Mini (tools/ik2_fit.py's)
 # (hy4, ik2: the largest context their measured Tesla T4 layouts ran at)
-LING_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]        # ... and Ling-3.2-air (tools/ling_fit.py's CONTEXTS,
-                                                                   #  the model's own trained reach: 262,144)
+LING_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]        # ... and Ling-3.2-air: the page offers its trained
+                                                                  #  reach (the GGUF's context_length is the slider's
+                                                                  #  top).  The setup's menu (tools/ling_fit.py's
+                                                                  #  CONTEXTS) grows past it to 524288 and 1048576 on
+                                                                  #  the engine's elastic YaRN - extrapolation, no
+                                                                  #  measured card run past 262,144 yet (1.2.8 L8)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 131072, "ik2": 131072,
                   "qfn": 1048576,
                   "ling": 262144}      # (QFN's 1M runs live on a 4 x T4 box: plain RoPE to 256K, YaRN past it;

@@ -152,6 +152,31 @@ class TestServeModelsParity(unittest.TestCase):
 
 
 class TestLingFit(unittest.TestCase):
+    def test_menu_offers_512k_and_1m_past_the_trained(self):
+        """L8 (Ken's rule: every engine offers 1M context with elastic memory): the menu grows past Ling's trained
+        262,144 with 524288 and 1048576 - the engine carries a conversation past its trained length on elastic
+        YaRN (SAGUARO_LING_YARN_ELASTIC, src/ling/ling_model.cu:1221), and a 1M ceiling costs a short chat
+        nothing at the load: the elastic K/V (SAGUARO_LING_ELASTIC_KV, on by default) backs only the start span's
+        KV (src/ling/ling_model.cu:1323) and the expert pool keeps the rest until a conversation writes deeper."""
+        self.assertEqual(LINGF.CONTEXTS, [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576])
+        self.assertEqual(LINGF.CTX_TRAINED, 262144)
+        self.assertEqual(LINGF.kv_committed(1048576), LINGF.KV_START)
+        self.assertEqual(LINGF.kv_committed(2048), 2048)               # (a ceiling under the span is all of it)
+        p32, p1m = (LINGF.plan(24.0, c, "f16", ram_gb=128.0, gguf_gib=55.6) for c in (32768, 1048576))
+        self.assertEqual(p1m["need_non_exp_gib"], p32["need_non_exp_gib"])   # (the same bytes at the load ...)
+        self.assertEqual(p1m["vram_slots"], p32["vram_slots"])               # (... and the same room for experts)
+        self.assertEqual(p1m["kv_start_gib"], round(4096 * 8064 / LINGF.GIB, 3))
+        self.assertAlmostEqual(p1m["kv_gib"], 1048576 * 8064 / LINGF.GIB, places=3)  # (worst case: written full)
+        word, line = LINGF.verdict(24.0, 128.0, 1048576, "f16", gguf_gib=55.6)
+        self.assertEqual(word, "fits")
+        self.assertIn("written full", line)                                # (the line says which number is which)
+        self.assertIn("taken from the experts' room", line)
+        # the HIP engine has no VMM (src/ling/ling_vmm.hpp): its static caches charge the whole ceiling at the
+        # load, and the plan says so - the 1M offer then fails honestly on a card that cannot hold it
+        hip = LINGF.plan(8.0, 1048576, "f16", ram_gb=128.0, gguf_gib=55.6, elastic=False)
+        self.assertFalse(hip["fits_trunk"])
+        self.assertTrue(LINGF.plan(24.0, 1048576, "f16", ram_gb=128.0, gguf_gib=55.6, elastic=False)["fits_trunk"])
+
     def test_exact_kv_and_kda_bytes(self):
         self.assertEqual(LINGF.KV_BYTES["f16"], 8064)
         self.assertEqual(LINGF.KV_BYTES["q8"], 4704)
@@ -176,13 +201,19 @@ class TestLingFit(unittest.TestCase):
         self.assertEqual(p4["vram_slots"], LINGF.TOTAL_TRUNK_EXPERTS)
 
     def test_emulated_small_cards_and_ram_cap_ssd(self):
-        # Emulated 8 GB card: zero-expert VRAM pool must still fit trunk & say "runs slowly"
-        p8 = LINGF.plan(8.0, 131072, "f16", ram_gb=128.0, reserve_gb=1.2, gguf_gib=55.6)
+        # Emulated 8 GB card with the static caches (AMD/HIP, SAGUARO_LING_ELASTIC_KV=0): the 131K ceiling is
+        # carved whole at the load, the zero-expert VRAM pool must still fit trunk & say "runs slowly"
+        p8 = LINGF.plan(8.0, 131072, "f16", ram_gb=128.0, reserve_gb=1.2, gguf_gib=55.6, elastic=False)
         self.assertTrue(p8["fits_trunk"])
         self.assertEqual(p8["vram_slots"], 0)
-        word, line = LINGF.verdict(8.0, 128.0, 131072, "f16", reserve_gb=1.2, gguf_gib=55.6)
+        word, line = LINGF.verdict(8.0, 128.0, 131072, "f16", reserve_gb=1.2, gguf_gib=55.6, elastic=False)
         self.assertEqual(word, "runs slowly")
         self.assertIn("zero-expert", line)
+        # the same card with the elastic K/V (its NVIDIA default): the ceiling costs the load only its start span
+        # and the pool keeps what room is left; a conversation writes into the span and takes slots back
+        p8e = LINGF.plan(8.0, 131072, "f16", ram_gb=128.0, reserve_gb=1.2, gguf_gib=55.6)
+        self.assertTrue(p8e["fits_trunk"])
+        self.assertGreater(p8e["vram_slots"], 0)
 
         # RAM below model size -> SSD streaming verdict
         word_ssd, line_ssd = LINGF.verdict(24.0, 32.0, 32768, "f16", gguf_gib=55.6)

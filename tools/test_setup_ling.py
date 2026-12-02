@@ -672,6 +672,53 @@ class Steps(unittest.TestCase):
         self.assertEqual(word, "fits")
         self.assertTrue(LINGF.plan(v, 32768, "f16", "Ling-3.2-air-Maya-S", ram_gb=ram)["resident"])
 
+    def test_the_context_offer_and_its_words(self):
+        """L8: the menu offers 524288 and 1048576 past Ling's trained 262,144 (tools/ling_fit.py's CONTEXTS), and
+        step 2 says plainly - the way ERNIE's setup says it (set_up_ernie) - that past the model's trained reach
+        the answer is extrapolation: on NVIDIA with the elastic K/V costing a start only its span, on AMD with
+        the HIP engine's static caches standing in VRAM from the start.  A size at or under the trained reach is
+        said as before, without the note."""
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0, "cc": 86}]}
+
+        class Step3(Exception):
+            pass
+
+        def tools(*a, **kw):
+            raise Step3
+
+        def run(ctx, pc_=pc):
+            self.said.clear()
+            p1, p2 = with_manifest(manifest("0" * 40))
+            with p1, p2, mock.patch.object(maya, "check_pc", lambda a, *x, **k: pc_), \
+                    mock.patch.object(maya, "mem_gb", lambda: (128.0, 120.0)), \
+                    mock.patch.object(maya, "tools_step", tools), self.assertRaises(Step3):
+                maya.set_up_ling(args(ling_quant="maya-s", context=ctx), {})
+
+        run(1048576)
+        said = " | ".join(self.said)
+        self.assertIn("context: 1048576 tokens", said)
+        self.assertIn("elastic YaRN past the trained 262,144", said)
+        self.assertIn("past the model's trained reach the answer is extrapolation", said)
+        self.assertIn("elastic K/V costs a start only 4,096 positions", said)
+        self.assertNotIn("not elastic yet", said)                        # (NVIDIA: the K/V is the elastic one)
+        run(524288, {"backend": "hip", "gpus": [{"index": 0, "name": "Radeon RX 7900 XT", "arch": "gfx1100",
+                                                 "vram_gb": 24.0, "vendor": "amd"}]})
+        said = " | ".join(self.said)
+        self.assertIn("context: 524288 tokens", said)
+        self.assertIn("past the model's trained reach the answer is extrapolation", said)
+        self.assertIn("the HIP engine's K/V is not elastic yet", said)
+        run(262144)
+        self.assertFalse(any("extrapolation" in s for s in self.said))
+        self.assertFalse(any("elastic" in s for s in self.said))
+        self.assertTrue(any("context: 262144 tokens" in s for s in self.said))
+
+    def test_the_config_takes_a_1m_ceiling(self):
+        """A past-trained context lands in the config as the engine's --max-context (nothing else about the
+        config changes: the YaRN rides elastic inside the engine, no flag is written)."""
+        _, c = self.write(args(), ctx=1048576)
+        ar = c["args"]
+        self.assertEqual(ar[ar.index("--max-context") + 1], "1048576")
+
     def test_drafting(self):
         self.assertEqual(maya.ling_drafting(args(), []), "auto")
         self.assertEqual(maya.ling_drafting(args(drafting="off"), ["--drafting", "auto"]), "off")

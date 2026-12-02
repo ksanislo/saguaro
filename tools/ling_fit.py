@@ -9,8 +9,15 @@ Exact Ling-3.2-air (42 trunk layers = 35 KDA + 7 MLA, 40 MoE layers x 512 expert
   - Non-expert trunk weights (Q8_0 dense + emb + lm_head): 3.73 GiB
   - KDA constant recurrent state (35 layers, context-independent): 74.92 MiB (0.073 GiB)
   - MLA KV cache across the 7 trunk MLA layers (kv_lora=512, n_rot=64):
-      f16 (default): 7 * (512*2 + 64*2) = 8,064 B/tok (0.246 GiB @ 32K, 0.984 GiB @ 128K, 1.969 GiB @ 262K)
+      f16 (default): 7 * (512*2 + 64*2) = 8,064 B/tok (0.246 GiB @ 32K, 0.984 GiB @ 128K, 1.969 GiB @ 262K,
+                     7.875 GiB @ 1M - written full)
       q8  (opt-in):  7 * (512 + 32 + 128) = 4,704 B/tok (0.144 GiB @ 32K, 0.574 GiB @ 128K, 1.148 GiB @ 262K)
+    The K/V is elastic by default where the card has VMM (SAGUARO_LING_ELASTIC_KV, src/ling/ling_model.cu
+    :1197-1220): the whole --ctx is reserved as address space and the start backs KV_START positions, deeper rows
+    mapping as a conversation writes them with the expert pool giving way granule by granule (pool_give_gpu).
+    The plan therefore charges the load with the start span, not the ceiling (plan's elastic=True); where the K/V
+    is static - AMD/HIP has no VMM (src/ling/ling_vmm.hpp), SAGUARO_LING_ELASTIC_KV=0, an APU - the whole --ctx
+    stands in VRAM from the start and the plan counts it (elastic=False).
   - MTP drafter (blk.42, optional): 0.055 GiB dense + 1 MLA layer KV (1,152 B/tok f16; 672 B/tok q8),
     loaded AFTER trunk expert-pool planning from headroom so loading the drafter NEVER changes the trunk plan.
   - Vision tower (mmproj-BF16): 0.00 GiB permanent VRAM (~1.21 GiB lent transiently while encoding a picture).
@@ -24,7 +31,17 @@ from pathlib import Path
 GIB = 1 << 30
 MIB = 1 << 20
 
-CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
+CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # the trained reach is 262,144 (CTX_TRAINED);
+                                                                           #  524288 and 1048576 ride the engine's
+                                                                           #  elastic YaRN past it - extrapolation,
+                                                                           #  said the way ERNIE's menu says it
+                                                                           #  (saguaro.py set_up_ling, docs/LING.md)
+CTX_TRAINED = 262144       # the model's trained context (its GGUF's bailingmoe.context_length; the engine reads it
+                           #  as ctx_train, src/ling/ling_model.cu:202, default 262,144)
+KV_START = 4096            # the positions a start backs when the K/V is elastic (src/ling/ling_model.cu:1323
+                           #  std::min(o_.ctx, 4096), halved only where the card has no room): a 1M ceiling costs a
+                           #  short chat nothing more at the load than a 32K one - deeper rows arrive with the
+                           #  conversation and take the expert pool's room as they do
 DEFAULT_KV = "f16"
 KV_FORMATS = ("f16", "q8")
 
@@ -133,9 +150,18 @@ def normalize_kv(kv: str | None) -> str:
 
 
 def kv_gib(ctx: int, kv: str = DEFAULT_KV, include_mtp: bool = False) -> float:
+    """GiB of trunk KV a conversation written to `ctx` ends with - the worst case, not the load: elastic, the start
+    backs kv_committed(ctx) positions and the rest arrives with the conversation (the expert pool gives way)."""
     k = normalize_kv(kv)
     b = int(ctx) * (KV_BYTES[k] + (MTP_KV_BYTES[k] if include_mtp else 0))
     return b / GIB
+
+
+def kv_committed(ctx: int, kv_start: int = KV_START) -> int:
+    """The positions of K/V the engine backs at the load when the K/V is elastic (SAGUARO_LING_ELASTIC_KV,
+    src/ling/ling_model.cu:1323): the start span, not the --max-context ceiling.  A kv_start of 0 would mean
+    "no elastic": every position the ceiling names."""
+    return ctx if kv_start <= 0 or kv_start >= ctx else kv_start
 
 
 def _prefill_chunk_for_free(free_after_weights_gib: float) -> tuple[int, float]:
@@ -164,10 +190,13 @@ def _layer_split(n_gpu: int) -> list[tuple[int, int]]:
 
 def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: str | None = None,
          ram_gb: float = 0.0, reserve_gb: float = 0.0, gguf_gib: float | None = None,
-         experts_gib: float | None = None) -> dict:
+         experts_gib: float | None = None, elastic: bool = True) -> dict:
     """Compute exact per-GPU & host placement plan matching maya-ling's runtime planner.
 
     Invariant: trunk KV format and trunk_vram_slots do NOT depend on whether MTP drafting is loaded.
+    elastic (the engine's default where its cards have VMM): the load charges the KV of kv_committed(ctx) positions
+    and the expert pool keeps the rest (a conversation takes it back as it writes past the span); elastic=False
+    (AMD/HIP, SAGUARO_LING_ELASTIC_KV=0, an APU) charges the whole ceiling at the load, as the static caches do.
     """
     kv = normalize_kv(kv)
     qs = quant_spec(quant, gguf_gib=gguf_gib, experts_gib=experts_gib)
@@ -176,7 +205,8 @@ def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: s
         gbs = [0.0]
     ngpu = len(gbs)
     splits = _layer_split(ngpu)
-    kv_per_mla_gib = (int(ctx) * (KV_BYTES[kv] / N_MLA_LAYERS)) / GIB
+    kv_ctx = kv_committed(int(ctx)) if elastic else int(ctx)
+    kv_per_mla_gib = (kv_ctx * (KV_BYTES[kv] / N_MLA_LAYERS)) / GIB
     kda_per_layer_gib = KDA_STATE_GIB / N_KDA_LAYERS
     exp_per_layer_gib = qs["experts_gib"] / N_MOE_LAYERS
     exp_blob_gib = exp_per_layer_gib / N_EXPERTS
@@ -257,7 +287,11 @@ def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: s
         "kv": kv,
         "ctx": int(ctx),
         "kv_bytes_per_tok": KV_BYTES[kv],
-        "kv_gib": round(kv_gib(ctx, kv), 3),
+        "kv_gib": round(kv_gib(ctx, kv), 3),          # the ceiling written full: what a long conversation costs
+        "kv_start_gib": round(kv_gib(kv_ctx, kv), 3),  # what the load really allocates (the elastic start span,
+                                                       #  or the whole ceiling when the caches are static)
+        "kv_committed": kv_ctx,
+        "elastic": bool(elastic),
         "kda_state_gib": round(KDA_STATE_GIB, 3),
         "dense_gib": round(qs["dense_gib"], 2),
         "experts_gib": round(qs["experts_gib"], 2),
@@ -280,7 +314,9 @@ def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: s
 
 
 def recommended_context(vram_gbs: list[float] | float, kv: str = DEFAULT_KV, quant: str | None = None) -> int:
-    """Choose default context that leaves healthy VRAM room for experts (full 262,144 stays available as an option)."""
+    """Choose default context that leaves healthy VRAM room for experts (524,288 and 1,048,576 - the elastic
+    ceiling, past the trained reach - stay available as options: with the K/V elastic none of them costs a start
+    more than a short one does, so this recommends room for experts, a ceiling a chat can grow into)."""
     gbs = [float(vram_gbs)] if isinstance(vram_gbs, (int, float)) else [float(x) for x in vram_gbs]
     tot = sum(gbs)
     min_g = min(gbs) if gbs else 0.0
@@ -339,49 +375,58 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) 
 
 
 def smaller_quant_hint(vram_gbs: list[float] | float, ram_gb: float, ctx: int, kv: str,
-                       current_quant: str | None = None, gguf_gib: float | None = None) -> str:
+                       current_quant: str | None = None, gguf_gib: float | None = None,
+                       elastic: bool = True) -> str:
     """Suggest a smaller published quant (when download.json lists any), shorter context, or --kv q8."""
     sizes = {q: quant_spec(q)["memory_gb"] for q in listed()}   # (only the sizes that exist)
     if sizes:
-        cur_p = plan(vram_gbs, ctx, kv, current_quant, ram_gb=ram_gb, gguf_gib=gguf_gib)
+        cur_p = plan(vram_gbs, ctx, kv, current_quant, ram_gb=ram_gb, gguf_gib=gguf_gib, elastic=elastic)
         cur_mem = quant_spec(current_quant, gguf_gib=gguf_gib)["memory_gb"]
         for q, mem in sorted(sizes.items(), key=lambda kvp: kvp[1]):
             if mem < cur_mem:
-                p = plan(vram_gbs, ctx, kv, q, ram_gb=ram_gb)
+                p = plan(vram_gbs, ctx, kv, q, ram_gb=ram_gb, elastic=elastic)
                 if p["fits_trunk"] and (p["ssd_slots"] == 0 or p["ssd_slots"] < cur_p["ssd_slots"]):
                     note = "fits RAM without SSD streaming" if p["ssd_slots"] == 0 else f"cuts SSD spill to {p['ssd_gib']:.1f} GiB"
                     return f"try {q} (~{mem:.0f} GB total, {note})"
+    if elastic and ctx > KV_START:
+        # (the K/V is elastic: a shorter --context costs the load nothing - the trunk is what does not fit here)
+        return "try a smaller quant or use --force-fit to proceed anyway"
     if ctx > 16384:
         return "try a smaller quant, a shorter context (--context 16384 or 32768), or --kv q8"
     return "try a smaller quant or use --force-fit to proceed anyway"
 
 
 def verdict(vram_gbs: list[float] | float, ram_gb: float, ctx: int, kv: str = DEFAULT_KV,
-            quant: str | None = None, reserve_gb: float = 0.0, gguf_gib: float | None = None) -> tuple[str, str]:
-    """Return (verdict, human_line): verdict in {'fits', 'runs slowly', 'does not fit'}."""
-    p = plan(vram_gbs, ctx, kv, quant, ram_gb=ram_gb, reserve_gb=reserve_gb, gguf_gib=gguf_gib)
+            quant: str | None = None, reserve_gb: float = 0.0, gguf_gib: float | None = None,
+            elastic: bool = True) -> tuple[str, str]:
+    """Return (verdict, human_line): verdict in {'fits', 'runs slowly', 'does not fit'}.  elastic: the K/V of
+    plan() - a ceiling past the start span costs a start only its span, so the fit is the load's fit."""
+    p = plan(vram_gbs, ctx, kv, quant, ram_gb=ram_gb, reserve_gb=reserve_gb, gguf_gib=gguf_gib, elastic=elastic)
+    kv_word = (f"{kv.upper()} KV {p['kv_gib']:.2f} GiB" if not elastic or ctx <= KV_START else
+               f"{kv.upper()} KV {p['kv_gib']:.2f} GiB written full - {p['kv_start_gib']:.2f} GiB of it at the "
+               "load, the rest taken from the experts' room as a conversation writes")
     if not p["fits_trunk"]:
-        hint = smaller_quant_hint(vram_gbs, ram_gb, ctx, kv, quant, gguf_gib=gguf_gib)
+        hint = smaller_quant_hint(vram_gbs, ram_gb, ctx, kv, quant, gguf_gib=gguf_gib, elastic=elastic)
         return "does not fit", (
             f"trunk + KV ({p['need_non_exp_gib']:.1f} GiB non-expert) does not fit available VRAM at {ctx} ctx ({kv}); {hint}"
         )
     if p["resident"]:
         return "fits", (
-            f"all {p['total_experts']} routed experts fit in VRAM ({p['vram_exp_gib']:.1f} GiB) at {ctx} ctx ({kv.upper()} KV {p['kv_gib']:.2f} GiB)"
+            f"all {p['total_experts']} routed experts fit in VRAM ({p['vram_exp_gib']:.1f} GiB) at {ctx} ctx ({kv_word})"
         )
     if p["vram_slots"] == 0:
-        hint = smaller_quant_hint(vram_gbs, ram_gb, ctx, kv, quant, gguf_gib=gguf_gib)
+        hint = smaller_quant_hint(vram_gbs, ram_gb, ctx, kv, quant, gguf_gib=gguf_gib, elastic=elastic)
         where = f"RAM + SSD ({p['ssd_gib']:.1f} GiB on NVMe)" if p["ssd_slots"] > 0 else f"host RAM ({p['ram_gib']:.1f} GiB)"
         return "runs slowly", (
             f"zero-expert VRAM pool (trunk + KV leave no room for expert slots); all routed experts run from {where}; {hint}"
         )
     if p["ssd_slots"] > 0:
-        hint = smaller_quant_hint(vram_gbs, ram_gb, ctx, kv, quant, gguf_gib=gguf_gib)
+        hint = smaller_quant_hint(vram_gbs, ram_gb, ctx, kv, quant, gguf_gib=gguf_gib, elastic=elastic)
         return "runs slowly", (
             f"{p['vram_pct']:.1f}% of experts in VRAM ({p['vram_exp_gib']:.1f} GiB), "
             f"{p['ram_gib']:.1f} GiB in RAM, {p['ssd_gib']:.1f} GiB streamed from NVMe SSD; {hint}"
         )
     return "fits", (
         f"{p['vram_pct']:.1f}% of experts in VRAM ({p['vram_slots']}/{p['total_experts']}, {p['vram_exp_gib']:.1f} GiB), "
-        f"rest in host RAM ({p['ram_gib']:.1f} GiB), {kv.upper()} KV {p['kv_gib']:.2f} GiB"
+        f"rest in host RAM ({p['ram_gib']:.1f} GiB), {kv_word}"
     )

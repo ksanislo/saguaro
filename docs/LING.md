@@ -13,7 +13,7 @@ alesha-pro contributed (PR #1224).
 | Experts | 40 of the layers route: 512 experts a layer, 8 a token |
 | Draft block | the model's own MTP block (block 42), where the file carries it |
 | Pictures | a vision tower, as a separate `mmproj` GGUF |
-| Context | up to 262,144 tokens |
+| Context | trained for 262,144; the setup offers 8,192 to 1,048,576 - past the trained reach on elastic YaRN (§4) |
 
 ## 2. Where it runs
 
@@ -62,8 +62,14 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
 
 - **The size**: the one you name; with none named, the largest downloadable size whose file and cache fit this PC's
   VRAM and RAM without reading experts from the SSD.
-- **The context**: recommended from the cards' VRAM (the full 262,144 stays on offer). The cache is small for this
-  model: 8,064 bytes a token in FP16, 4,704 in 8-bit rows.
+- **The context**: recommended from the cards' VRAM; the menu runs from 8,192 to 1,048,576. The model was
+  trained for 262,144; past it the conversation rides the engine's elastic YaRN (`SAGUARO_LING_YARN_ELASTIC`,
+  on by default), and the setup says plainly that the answer there is extrapolation - the same words ERNIE's
+  setup says past its trained reach. The cache is small for this model: 8,064 bytes a token in FP16, 4,704 in
+  8-bit rows - and it is elastic (`SAGUARO_LING_ELASTIC_KV`, on by default where the card has VMM): a 1M
+  ceiling costs a fresh chat only 4,096 positions' rows at the load, deeper rows arrive as a conversation
+  writes them and the expert pool gives way as they do. On AMD the engine has no VMM, so its caches stay
+  static: there the ceiling's cache stands in VRAM from the start.
 - **The fit**: one planner (`tools/ling_fit.py`) for the setup and the Models page: what goes into VRAM on each
   GPU, what is computed from RAM, what is read from the SSD. "Runs slowly" and "does not fit" are said before
   anything is downloaded; `--force-fit` goes on anyway.
@@ -109,6 +115,9 @@ oldest files go first). The files hold the conversation's tokens in plain form.
 ## 8. Not there yet
 
 - One answer at a time: no `--parallel`.
+- Past the trained 262,144: on offer since 1.2.8 on the elastic YaRN and the elastic K/V, but no conversation
+  that long has run on a card yet - the answers there are extrapolation, and a card run is owed (the menu and
+  the Models page stop the dashboard's slider at the trained reach until one has).
 - No tensor parallel.
 - AMD on Windows, Mac, and several AMD GPUs at once.
 - Windows: one node's CPU pinning only (a PC with several NUMA nodes runs as one); `--image` on the engine's own
