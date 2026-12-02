@@ -258,6 +258,9 @@ EXC_TEXT = [
     ("tools/config_names.py", re.compile(r"maya-<model>\.json")),
     ("serve/models.py", re.compile(r"maya-<model>\.json")),
     ("saguaro.py", re.compile(r"maya-<model>\.json")),
+    # P1369: a test docstring quoting the QFN engine's real header path - engines/qfn keeps include/strata,
+    # so the text is correct as it stands and the internal family must not rewrite it: kept, reported by --check
+    ("serve/test_read_rate_true.py", re.compile(r"engines/qfn/include/strata/")),
 ]
 
 
