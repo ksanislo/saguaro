@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""tools/hy4/slot_keep_test.py - Hy4-Flash's kept conversations (SAGUARO_HY4_SLOT_KEEP; DeepSeek's #356, ported): a prompt
-that does not continue the conversation in the model takes the kept one it does continue back, so A, B, A's next turn
-reads only the new tokens - and every answer is the one the conversation gives continued in place, with no switch.
+"""tools/hy4/slot_keep_test.py - Hy4-Flash's saved conversations (HY4_SLOT_DIR; maya-mm3's SlotStore): a prompt
+that does not continue the conversation in the model takes the saved one it does continue back, so A, B, A's next
+turn reads only the new tokens - and every answer is the one the conversation gives continued in place, with no
+switch.  Saved and taken back also under KV streaming (--kv-resident), KV spill (--kv-spill-res) and with the
+MTP drafter loaded: the file holds the rows by position and the drafter's mark, whatever layout wrote them (H5).
 
     python tools/hy4/slot_keep_test.py --pack /mnt/data/models/Hy4-flash/maya-hy4 [--exe build/maya-hy4] [--gpus 0,1]
-                                       [--tp 2]
+                                       [--tp 2] [--kv-resident 8192] [--kv-spill-res 65536]
 
 tools/ds4/slot_keep_test.py's engine client and prompts (real text through the pack's tokenizer; greedy, spec=0 so
 the state's position is the answer's), with HY4_HOT=0 (the experts in VRAM do not move between requests: a placement
@@ -12,17 +14,17 @@ moved by the answers before changes the last bits, switch or not) and HY4_ROUTE=
 prompt route of its own).  A continued turn is compared with the same turn continued in place - the same new tokens
 read in the same chunks - never with a read from token 0 (the chunks set a prompt's last bits).  Seven runs of
 `maya-hy4 --serve`:
-  in place  A, A's next turn, B, B's cut-back turn  the reference (SAGUARO_HY4_SLOT_KEEP=0): each turn continues its own
-                                                    conversation in the caches
+  in place  A, A's next turn, B, B's cut-back turn  the reference (no HY4_SLOT_DIR): each turn continues its own
+                                                     conversation in the caches
   in place  the same, a second process              the engine's run-to-run determinism (tensor parallel: a start's
-                                                    plan can move the last bits - then the checks across processes
-                                                    are reported, not claimed)
+                                                     plan can move the last bits - then the checks across processes
+                                                     are reported, not claimed)
   switched  A, B, A's next turn, B's cut-back turn  each turn after the other conversation took the model, its own back
-                                                    from a slot (B's at a position before its end: its rings' rows, a
-                                                    history whose last answer was rendered again) - the in-place answers
+                                                     from a slot (B's at a position before its end: its rings' rows, a
+                                                     history whose last answer was rendered again) - the in-place answers
   repeat    A, its turn, B, its turn, both again    one process (one plan, any layout): a turn sent again after the
-                                                    switch, its conversation back from a slot, gives the same answer
-  kept      A, B, then QUIT                         the folder holds both (2 .bin + 2 .meta)
+                                                     switch, its conversation back from a slot, gives the same answer
+  kept      A, B, then QUIT                         the folder holds both (2 conv-<hash>.bin + 2 .meta)
   restart   A's next turn alone, a new process      A's conversation back from the folder
   evict     A, B, C into a folder capped at A+B     the least recently used (A) is gone, B and C stay
 
@@ -46,27 +48,24 @@ _spec = importlib.util.spec_from_file_location("ds4_slot_keep_test", os.path.joi
 ds4t = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ds4t)   # (its Engine client and text_tokens: the same protocol and prompts)
 
-META_MAGIC = 0x3154454D34594855   # "UHY4MET1" (little endian): a slot's .meta, as src/hy4/hy4_main.cpp writes it
+META_MAGIC = 0x3154415453345948   # "HY4STAT1" (little endian): a conversation's .meta, as src/hy4/hy4_main.cpp writes it
 
 
 def meta_tokens(path: str) -> list[int] | None:
-    """A slot's .meta: the magic, its identity (length, bytes), the .bin's bytes, its tokens (count, int32 each), its
-    rings' rows, its pictures (count, (start, hash) each), the magic again.  None: not one, or damaged."""
+    """A conversation's .meta: the magic, this model's identity (length, bytes), the tokens' count, the tokens
+    (int32 each), the magic again.  None: not one, or damaged."""
     try:
         with open(path, "rb") as f:
             data = f.read()
         m0, il = struct.unpack_from("<QQ", data, 0)
         if m0 != META_MAGIC:
             return None
-        _, nt = struct.unpack_from("<QQ", data, 16 + il)
-        toks = list(struct.unpack_from("<%di" % nt, data, 32 + il))
-        off = 32 + il + 4 * nt
-        _, np = struct.unpack_from("<QQ", data, off)
-        off += 16 + 16 * np
-        (m1,) = struct.unpack_from("<Q", data, off)
+        (nt,) = struct.unpack_from("<Q", data, 16 + il)
+        toks = list(struct.unpack_from("<%di" % nt, data, 24 + il))
+        (m1,) = struct.unpack_from("<Q", data, 24 + il + 4 * nt)
     except (OSError, struct.error):
         return None
-    return toks if m1 == META_MAGIC and off + 8 == len(data) else None
+    return toks if m1 == META_MAGIC and 32 + il + 4 * nt == len(data) else None
 
 
 ENGINE_ARGS: list[str] = []   # (--tp N: the layout under test - tensor parallel writes every member's copy)
@@ -75,10 +74,11 @@ EXPECT: list[str] = []        # (lines the start must print: the layout under te
 
 
 def run(exe, gpus, pack, ctx, slots, keep, steps, max_new, slot_gb=None, extra_env=None):
-    env = {"SAGUARO_HY4_SLOT_KEEP": "1" if keep else "0", "SAGUARO_HY4_SLOT_DIR": slots, "HY4_HOT": "0",
-           "HY4_ROUTE": "lane"}   # (the route pinned: a start does not measure its own)
-    if slot_gb is not None:
-        env["SAGUARO_HY4_SLOT_GB"] = str(slot_gb)
+    env = {"HY4_HOT": "0", "HY4_ROUTE": "lane"}   # (the route pinned: a start does not measure its own)
+    if keep:
+        env["HY4_SLOT_DIR"] = slots   # (naming the folder is the switch: without it nothing is saved)
+        if slot_gb is not None:
+            env["HY4_SLOT_GB"] = str(slot_gb)
     env.update(ENGINE_ENV)
     env.update(extra_env or {})
     args = [*(("--gpus", ",".join(str(g) for g in gpus)) if gpus else ()), "--pack", pack, "--max-context", str(ctx),
@@ -103,9 +103,9 @@ def run(exe, gpus, pack, ctx, slots, keep, steps, max_new, slot_gb=None, extra_e
     for want in EXPECT:
         if want not in said:
             raise RuntimeError(f"the engine did not take the layout under test (no '{want}' at its start)")
-    for line in err:   # (a slot that failed to be set aside, taken back or written: this test's failure)
-        if line.startswith("hy4 slots:") and ("did not load" in line or "could not be written" in line
-                                             or "not saved" in line):
+    for line in err:   # (a conversation that failed to be written or taken back: this test's failure)
+        if line.startswith("saguaro hy4 sessions:") and ("not saved" in line or "not read" in line
+                                                         or "not usable" in line):
             raise RuntimeError("the engine: " + line)
     return answers, eng.notes, load_s
 
@@ -255,8 +255,8 @@ def main() -> int:
                             a_.max_new)
         plan("kept", notesk)
         same("kept", rk, "A")   # (the restart below continues this process's A: the reference's only if this is)
-        bins = [f for f in os.listdir(dir_kept) if f.startswith("slot-") and f.endswith(".bin")]
-        metas = [f for f in os.listdir(dir_kept) if f.startswith("slot-") and f.endswith(".meta")]
+        bins = [f for f in os.listdir(dir_kept) if f.startswith("conv-") and f.endswith(".bin")]
+        metas = [f for f in os.listdir(dir_kept) if f.startswith("conv-") and f.endswith(".meta")]
         check(f"kept: the folder holds A and B ({len(bins)} .bin, {len(metas)} .meta)", len(bins) == 2 and len(metas) == 2)
         heads = sorted(tuple((meta_tokens(os.path.join(dir_kept, f)) or [])[:8]) for f in metas)
         check("kept: the .meta files read back as A's and B's tokens",
@@ -284,7 +284,7 @@ def main() -> int:
         dir_ev = os.path.join(tmp, "evict")
         cap_gb = sum(sizes.values()) / 1e9
         run(a_.exe, gpus, a_.pack, a_.ctx, dir_ev, True, [("A", lambda _: a), ("B", lambda _: b), ("C", lambda _: c)],
-            a_.max_new, slot_gb=cap_gb, extra_env={"SAGUARO_HY4_SLOT_CAP": "1"})
+            a_.max_new, slot_gb=cap_gb)
         held = sorted(tuple((meta_tokens(os.path.join(dir_ev, f)) or [])[:8]) for f in os.listdir(dir_ev)
                       if f.endswith(".meta"))
         total = sum(os.path.getsize(os.path.join(dir_ev, f)) for f in os.listdir(dir_ev) if f.endswith(".bin"))
