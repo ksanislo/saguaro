@@ -6,13 +6,16 @@ it like src/ik2/ik2_off.cu); GitHub's runners cannot build CUDA for sm_61, so th
     python tools/check_pre75.py [repo]      # exit 1 and the file:line of each offender
 
 The scanned set is the CMakeLists.txt targets the Pascal builds compile - saguaro-ik2 (and the ik2_kernels library it
-links) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab (qfn_engine's build targets) from
-engines/qfn/CMakeLists.txt - each target's .cu sources and the .cu / .cuh files they pull in through #include "...".
+links) and saguaro-ling with its CUDA tests ling_kernels_test / ling_mixed_gu_test / ling_mv_heads_parity_test (and the
+maya_kernels / maya_kernels_cpu libraries they link) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab
+(qfn_engine's build targets) from engines/qfn/CMakeLists.txt - each target's .cu sources and the .cu / .cuh files they
+pull in through #include "...".
 
 Each file is read as the CUDA device pass of a Pascal card sees it: #if / #ifdef / #elif chains evaluated with
-__CUDA_ARCH__ = 610 and the build's own macros (SAGUARO_PRE75_BUILD for engines/qfn, SAGUARO_IK2_PASCAL for src/ik2 -
-each is what those builds define), the file's own #defines tracked, HIP-only blocks (#ifdef MAYA_USE_HIP) and
-host-only blocks (#ifndef __CUDA_ARCH__) not compiled.  An offender is a compiled line that calls __nanosleep,
+__CUDA_ARCH__ = 610 and the build's own macros (SAGUARO_PRE75_BUILD for engines/qfn, SAGUARO_IK2_PASCAL for src/ik2,
+MAYA_DS4_IQ_ONLY / DS4_IQ_MIN_FORMS / MAYA_LING_SWIGLU for the saguaro-ling targets - each is what those builds
+define), the file's own #defines tracked, HIP-only blocks (#ifdef MAYA_USE_HIP) and host-only blocks
+(#ifndef __CUDA_ARCH__) not compiled.  A file two tiers both compile is read under each of their worlds.  An offender is a compiled line that calls __nanosleep,
 a wmma tensor-core function, __reduce_*_sync (sm_80) or __match_*_sync (sm_70), uses cooperative-groups grid sync,
 or holds inline asm whose PTX contains mma.sync / wgmma / ldmatrix / cp.async.  A guard that stops the pre-700
 compile - #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 (the house form), a >= 750 / >= 800 branch, the
@@ -46,9 +49,13 @@ EXCEPTIONS = {
 # what each build's Pascal pass defines on the command line (cmake/hip_backend aside: this reads the CUDA pass)
 WORLD_IK2 = {"__CUDA_ARCH__": "610", "SAGUARO_IK2_PASCAL": "1"}   # (saguaro-ik2: CUDA archs 60 up)
 WORLD_QFN = {"__CUDA_ARCH__": "610", "SAGUARO_PRE75_BUILD": "1"}   # (strata's Pascal / Volta tier defines it)
+WORLD_LING = {"__CUDA_ARCH__": "610", "MAYA_DS4_IQ_ONLY": "1", "DS4_IQ_MIN_FORMS": "1",
+              "MAYA_LING_SWIGLU": "1"}   # (saguaro-ling and its CUDA tests' target_compile_definitions)
 
 QFN_TARGETS = ("strata", "strata_kq", "strata_kq_tab")   # (qfn_engine's BUILD_COMMAND target list)
 IK2_TARGETS = ("saguaro-ik2",)                            # (pulls ik2_kernels in through its link line)
+# (the engine and the three CUDA tests of its block, sm_61 included: each pulls its linked libraries' sources in too)
+LING_TARGETS = ("saguaro-ling", "ling_kernels_test", "ling_mixed_gu_test", "ling_mv_heads_parity_test")
 
 
 # -------------------------------------------------------------------------------------------- CMakeLists.txt
@@ -171,18 +178,27 @@ def include_closure(start: set, bases) -> set:
 
 
 def cuda_files(root: Path) -> dict:
-    """{file: the macro world that file's Pascal pass is compiled with}, both engine trees of `root`."""
+    """{file: the macro worlds that file's Pascal pass is compiled with}, both engine trees of `root`; a file two
+    tiers compile appears under both worlds and is read under each."""
     files = {}
+
+    def note(paths, world):
+        for rel in paths:
+            worlds = files.setdefault(rel, [])
+            if world not in worlds:
+                worlds.append(world)
+
     root_cm = root / "CMakeLists.txt"
     if root_cm.exists():
-        got = {rel for rel in cmake_target_sources(root_cm.read_text(encoding="utf-8", errors="replace"),
-                                                   IK2_TARGETS) if rel.endswith((".cu", ".cuh"))}
+        text = root_cm.read_text(encoding="utf-8", errors="replace")
         subdirs = sorted(p.as_posix() for p in (root / "src").glob("*") if p.is_dir()) if (root / "src").is_dir() else []
 
         def bases_root(rel):
             return [str(Path(rel).parent), (root / "include").as_posix(), (root / "src").as_posix(), *subdirs]
-        for rel in include_closure({(root / rel).as_posix() for rel in got}, bases_root):
-            files[Path(rel).resolve().relative_to(root.resolve()).as_posix()] = WORLD_IK2
+        for targets, world in ((IK2_TARGETS, WORLD_IK2), (LING_TARGETS, WORLD_LING)):
+            got = {rel for rel in cmake_target_sources(text, targets) if rel.endswith((".cu", ".cuh"))}
+            note((Path(rel).resolve().relative_to(root.resolve()).as_posix()
+                  for rel in include_closure({(root / rel).as_posix() for rel in got}, bases_root)), world)
     qfn = root / "engines" / "qfn"
     qfn_cm = qfn / "CMakeLists.txt"
     if qfn_cm.exists():
@@ -193,8 +209,8 @@ def cuda_files(root: Path) -> dict:
         def bases_qfn(rel):
             return [str(Path(rel).parent), (qfn / "include").as_posix(), (qfn / "src").as_posix(),
                     *subdirs, qfn.as_posix()]
-        for rel in include_closure({(qfn / rel).as_posix() for rel in got}, bases_qfn):
-            files[Path(rel).resolve().relative_to(root.resolve()).as_posix()] = WORLD_QFN
+        note((Path(rel).resolve().relative_to(root.resolve()).as_posix()
+              for rel in include_closure({(qfn / rel).as_posix() for rel in got}, bases_qfn)), WORLD_QFN)
     return files
 
 
@@ -315,11 +331,14 @@ def offenders(rel: str, text: str, world: dict) -> list:
 
 def check(root: Path) -> list:
     """[(file, line, name, what)] an sm_61 CUDA compile of the Pascal-tier engines would not get through."""
-    bad = []
-    for rel, world in sorted(cuda_files(root).items()):
-        for no, name, what in offenders(rel, (root / rel).read_text(encoding="utf-8", errors="replace"), world):
-            if (rel, name) not in EXCEPTIONS:
-                bad.append((rel, no, name, what))
+    bad, seen = [], set()
+    for rel, worlds in sorted(cuda_files(root).items()):
+        text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        for world in worlds:
+            for no, name, what in offenders(rel, text, world):
+                if (rel, name) not in EXCEPTIONS and (rel, no, name) not in seen:
+                    seen.add((rel, no, name))
+                    bad.append((rel, no, name, what))
     return bad
 
 
@@ -331,8 +350,8 @@ def main() -> int:
               f"#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700, as src/ik2/ik2_off.cu does")
     if not bad:
         files = cuda_files(root)
-        print(f"check_pre75: {len(files)} CUDA source(s) of the Pascal-tier engines (saguaro-ik2, engines/qfn) - "
-              f"every sm_70+ intrinsic sits in a guard the sm_61 pass does not compile")
+        print(f"check_pre75: {len(files)} CUDA source(s) of the Pascal-tier engines (saguaro-ik2, saguaro-ling and its "
+              f"CUDA tests, engines/qfn) - every sm_70+ intrinsic sits in a guard the sm_61 pass does not compile")
     return 1 if bad else 0
 
 

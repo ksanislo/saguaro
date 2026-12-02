@@ -68,13 +68,25 @@ Based on Project Maya v1.1.88.
   Measured on an RTX 5070 12 GB with 128 GB of RAM at 128K: decode 17.3-20.4 tokens/s,
   prompts ~280-350; with an AMD card beside the NVIDIA one reading the most-routed experts (opt-in `DS4_ERNIE_RX`:
   an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
-  ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
+   ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
+- **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** saguaro-ling builds for sm_61 again - the last
+  sm_70+ device constructs its sources compile are guarded for a pre-Volta device pass: the two WMMA attention
+  kernels of `src/hy4/hy4_kernels.cu` (attn_tc, attn_flash) keep their bodies behind `__CUDA_ARCH__ >= 700` and
+  `__trap()` below it, where they are never launched (`attn_tc_on()` and `attn_flash()` want compute capability 7 -
+  the token windows take `attn2_kernel`'s F32 sums and the prompt path its two GEMMs), and its tensor-parallel
+  mailbox wait spins plainly without `__nanosleep`, as src/ik2's does; the DSA indexer's `__match_any_sync` had come
+  in by shuffles. L3's own kernels were per-device gated already (ds4_iq.cu's wg F32 kernels and DP4A rows,
+  ling_kernels.cu's mla_dec falling back to glmd::mla_dec, glmd_batch's mla_prompt_f32). `tools/check_pre75.py` reads
+  the tier as its build gate now - the scan set gained saguaro-ling, its three CUDA tests and the libraries they link
+  (86 files scanned, now 152) - and the setup takes compute capability 6.1 again (6.0, no DP4A, stays refused);
+  [LING.md](docs/LING.md) and the Models page say second-class Pascal again. The sm_61 build and a P40 smoke are the
+  card items (CUDA older than 13: CUDA 13 dropped Pascal).
 
 **Known issues**
 
 - Ling-3.2-air: drafting is off by default (`--drafting auto` or `mtp` turns it on by hand): with the growing K/V
   on a multi-GPU split the drafter's cache could fall outside its card's reservation and the load stopped. Ling is
-  not offered on AMD or on Pascal yet; the setup says so.
+  not offered on AMD yet; the setup says so.
 
 ### Saguaro 1.2.5 (2026-12-01)
 

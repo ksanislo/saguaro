@@ -58,9 +58,11 @@ CUDA_CTX_GIB = 0.40
 HEADROOM_GIB = 1.25  # matches Model::Model headroom (absorbs optional MTP dense+KV so trunk plan is MTP-invariant)
 RAM_SPARE_GIB = 8.0
 MIN_VRAM_GIB = 7.5   # 8 GB class card minimum (zero-expert VRAM pool works)
-MIN_CC = 70          # 1.2.6: Volta on. Pascal (L3's sm_61 tier) does not build yet - saguaro-ling compiles Hy4's wmma kernels (l5, 1.2.7)
-                     # (L3's own kernels gate wmma / mma per device - ds4_iq.cu tc_ok, ling_kernels.cu
-                     # mla_dec_wmma_tile_ok - but the target also links src/hy4/hy4_kernels.cu, whose wmma is not)
+MIN_CC = 61          # 1.2.7 (l5): Pascal on again, second class - saguaro-ling builds for sm_61 now: L3's kernels gate
+                     # wmma / mma per device (ds4_iq.cu tc_ok, ling_kernels.cu mla_dec_wmma_tile_ok) and the Hy4 wmma
+                     # kernels it links trap in a pre-Volta device pass (src/hy4/hy4_kernels.cu, its TP wait spins
+                     # without __nanosleep) - sm_61 takes the FP32 / DP4A kernels and the portable decode attention;
+                     # 6.0 (no DP4A) stays refused. tools/check_pre75.py reads the sources as the build gate
 # AMD (HIP, Linux): wave32 RDNA 3 / 3.5 / 4 (gfx11 / gfx12), the HIP build's own family - run on a Gorgon Halo's
 # Radeon 8065S (gfx1151); one GPU for now (the layer split across AMD cards is not run yet)
 AMD_ARCHS = ("gfx11", "gfx12")
@@ -314,7 +316,7 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) 
     if win and backend != "cuda":
         return "Ling-3.2-air (saguaro-ling) on Windows runs on NVIDIA GPUs only; on an AMD GPU it needs Linux for now"
     if backend == "metal":
-        return "Ling-3.2-air (saguaro-ling) requires an NVIDIA CUDA GPU (compute capability >= 7.0); Metal is not supported yet"
+        return "Ling-3.2-air (saguaro-ling) requires an NVIDIA CUDA GPU (compute capability >= 6.1); Metal is not supported yet"
     if not gpus:
         return "Ling-3.2-air requires at least one NVIDIA CUDA GPU with >= 8 GB VRAM"
     for g in gpus:
@@ -326,8 +328,8 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) 
                     cc_num *= 10
                 if cc_num < MIN_CC:
                     return (f"GPU {g.get('name', '?')} has compute capability {cc} (< {MIN_CC / 10:.1f}); Ling-3.2-air runs "
-                            "on a V100 / RTX 20 / Tesla T4 or newer - Pascal (Tesla P40 / GTX 10) is not supported "
-                            "by its engine yet")
+                            "on a Tesla P40 / GTX 10 (Pascal 6.1, second class: no tensor cores - its FP32 / DP4A "
+                            "kernels) or newer, older cards are not supported by its engine")
             except ValueError:
                 pass
         v = float(g.get("vram_gb") or 0)
