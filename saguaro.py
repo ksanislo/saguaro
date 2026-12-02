@@ -5180,6 +5180,32 @@ def keep_drafting(cfg_path: Path, on: bool) -> None:
     say(f"       ({ME} --speed-calibration measures which is faster on this PC any time)")
 
 
+def apply_start_parallel(cfg: dict, parallel) -> bool:
+    """A start's --parallel for a QFN config, changed in place; True when the config must be rewritten.
+    saguaro-qfn takes no --parallel: the engine's flag is --batch, and serve/qfn_engine.py's parallel_args
+    derives it from the config's top-level "parallel" - the key the CUDA / HIP setup writes too.  Writing the
+    flag into a QFN config's args is the "unknown argument: --parallel" that stopped --parallel 2 from
+    starting (the Mac card), and it was never Metal-only: every backend reads this engine.  So the key gets
+    the number - popped at 1, one answer at a time - and a --parallel the args still carry from the start
+    path before this fix goes away (parallel None at a plain start: only that stale flag moves; the key
+    keeps what the setup wrote).  Other families: the flag IS their engine's own, said by the caller."""
+    changed = False
+    args = cfg.setdefault("args", [])
+    while "--parallel" in args[:-1]:
+        i = args.index("--parallel")
+        del args[i:i + 2]
+        changed = True
+    if parallel is not None:
+        want = parallel if parallel > 1 else None
+        if cfg.get("parallel") != want:
+            if want is None:
+                cfg.pop("parallel", None)
+            else:
+                cfg["parallel"] = want
+        changed = True
+    return changed
+
+
 def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
@@ -5209,14 +5235,21 @@ def server_command(cfg_path: Path, a) -> tuple:
             fail(f"{cfg_path.name}: its pack and MTP drafter are still the other engine's: saguaro-qfn reads a pack of "
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
-    if getattr(a, "parallel", None) and not (cfg.get("backend") == "metal" and not is_qfn_config(cfg)):
-        # --parallel given at a start: kept in the config.  QFN on Metal keeps it too (MP4 P1+P2: the Mac window
-        # runs one state set per conversation); the other Metal engine (maya-metal, GLM) has no slots, so it is
-        # refused as before (MP2 / audit B8).
+    if getattr(a, "parallel", None) and cfg.get("backend") == "metal" and not is_qfn_config(cfg):
+        # (a Metal build with no batch slots: maya-metal.  QFN on Metal keeps --parallel too - MP4 P1+P2: the Mac
+        # window runs one state set per conversation - but as the config's key, not the engine's flag: below.)
+        warn("--parallel is not in this Metal build: the engine answers one at a time (not kept in the config)")
+    elif is_qfn_config(cfg):
+        # saguaro-qfn reads --batch, never --parallel (serve/qfn_engine.py's parallel_args turns the config's
+        # "parallel" into it - the key the CUDA / HIP setup writes as well): the flag in its args was the
+        # "unknown argument" that stopped ./saguaro.sh --parallel 2 from starting, on Mac and on CUDA / HIP
+        # alike.  The key gets the number (popped at 1), and a stale flag the args carry from the start path
+        # before this fix is dropped; the file is rewritten only when something actually changed.
+        if apply_start_parallel(cfg, getattr(a, "parallel", None)):
+            cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    elif getattr(a, "parallel", None):                 # (glm / ds4 / mm3: --parallel is their engine's own flag)
         set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    elif getattr(a, "parallel", None):                 # (a Metal build with no batch slots: maya-metal)
-        warn("--parallel is not in this Metal build: the engine answers one at a time (not kept in the config)")
     select_build_backend(cfg.get("backend", "cuda"))
     args = cfg.get("args") or []
     ds4 = config_family(cfg) == "deepseek"

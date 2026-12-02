@@ -2421,6 +2421,108 @@ class Parallel(unittest.TestCase):
             self.assertEqual(written_cfg(Path(t), args(parallel=2))["parallel"], 2)
 
 
+class StartParallel(unittest.TestCase):
+    """The card's finding 1: ./saguaro.sh --parallel 2 must START a QFN config.  saguaro-qfn takes no --parallel
+    (serve/qfn_engine.py's parallel_args turns the config's top-level "parallel" into the engine's --batch - the
+    key the CUDA / HIP setup writes too), so the start path keeps the NUMBER, never the flag, in a QFN config -
+    on Metal as on CUDA / HIP (the flag was "unknown argument: --parallel": the Mac's --parallel 2 died before
+    the dashboard printed), a --parallel 1 pops the key, and a stale flag the args carry from the start path
+    before the fix goes away at the next start.  The other families keep the flag (it is their engine's own);
+    maya-metal still refuses it plainly (MP2).  server_command on a written config, its build / calibration
+    steps stepped around like SetupFlow's; no GPU, no network, no engine."""
+
+    def cfg(self, t: Path, family: str, backend: str) -> Path:
+        exe = t / "saguaro-qfn" if family == "qfn" else t / "maya"
+        exe.write_text("")
+        (t / "pack").mkdir()
+        tok = t / "tok"
+        (tok / "tokenizer").mkdir(parents=True)
+        (tok / "tokenizer" / "vocab.json").write_text("{}")
+        flag = {"qfn": "--pack", "glm": "--gguf" if backend == "metal" else "--glm-pack"}[family]
+        cfg = {"exe": str(exe), "args": [flag, str(t / "pack"), "--max-context", "262144"],
+               "tokenizer": str(tok / "tokenizer"), "installer": {"family": family}, "port": 8080}
+        if backend != "cuda":
+            cfg["backend"] = backend
+        p = t / "c.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        return p
+
+    def start(self, t: Path, cfg_path: Path, **kw):
+        said: list = []
+        with patch.object(maya, "rename_programs"), patch.object(maya, "select_build_backend"), \
+                patch.object(maya, "add_profile", return_value=False), \
+                patch.object(maya, "stale_tuning", return_value=None), patch.object(maya, "refresh_engine"), \
+                patch.object(maya, "unattended_start", return_value=None), \
+                patch.object(maya, "needs_prefill_calibration", return_value=False), \
+                patch.object(maya, "needs_speed_calibration", return_value=False), \
+                patch.object(maya, "warn", side_effect=lambda *x: said.append(" ".join(map(str, x)))), \
+                patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+            cmd, _env, _info = maya.server_command(cfg_path, args(**kw))
+        return json.loads(cfg_path.read_text()), cmd, said
+
+    def test_qfn_on_metal_keeps_the_number_not_the_flag(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, cmd, said = self.start(t, self.cfg(t, "qfn", "metal"), parallel=2)
+        self.assertEqual(cfg["parallel"], 2)                                # (the key the server turns into
+        self.assertNotIn("--parallel", cfg["args"])                         #  --batch; the flag would be the
+        self.assertNotIn("--batch", cfg["args"])                            #  engine's own unknown argument)
+        self.assertEqual(said, [])                                          # (no refusal: MP4 slots answer here)
+        self.assertIn("serve" + str(maya.os.sep) + "server.py", " ".join(cmd))
+
+    def test_qfn_on_hip_and_cuda_same_rule(self):
+        for backend in ("hip", "cuda"):                                     # (not Metal-only: the flag is unknown
+            with tempfile.TemporaryDirectory() as t:                        #  to every saguaro-qfn)
+                t = Path(t)
+                cfg, _cmd, said = self.start(t, self.cfg(t, "qfn", backend), parallel=3)
+            self.assertEqual(cfg.get("parallel"), 3, backend)
+            self.assertNotIn("--parallel", cfg["args"], backend)
+            self.assertEqual(said, [], backend)
+
+    def test_parallel_1_pops_the_key(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            p = self.cfg(t, "qfn", "metal")
+            self.start(t, p, parallel=2)
+            cfg, _cmd, _said = self.start(t, p, parallel=1)                  # (one answer at a time: parallel_args
+        self.assertNotIn("parallel", cfg)                                   #  gives no --batch without the key)
+
+    def test_a_stale_flag_in_the_args_goes_away(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            p = self.cfg(t, "qfn", "metal")                                 # (a config the start path before the
+            cfg = json.loads(p.read_text())                                 #  fix wrote: the flag survived into
+            cfg["args"] += ["--parallel", "2"]                              #  the file when the engine refused)
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            _cfg, _cmd, _said = self.start(t, p)                              # (a plain start: nothing given)
+            self.assertNotIn("--parallel", json.loads(p.read_text())["args"])
+            cfg2, _cmd, _said = self.start(t, p, parallel=2)                  # (--parallel 2 again: the key, clean)
+        self.assertEqual(cfg2.get("parallel"), 2)
+        self.assertNotIn("--parallel", cfg2["args"])
+
+    def test_a_plain_start_keeps_the_written_key(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            p = self.cfg(t, "qfn", "metal")
+            self.start(t, p, parallel=2)
+            cfg, _cmd, _said = self.start(t, p)                               # (no --parallel this time)
+        self.assertEqual(cfg.get("parallel"), 2)                            # (the setup's / the earlier start's
+        self.assertNotIn("--parallel", cfg["args"])                         #  answer-count stays in force)
+
+    def test_maya_metal_still_refuses_and_glm_keeps_the_flag(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, _cmd, said = self.start(t, self.cfg(t, "glm", "metal"), parallel=2)
+        self.assertIn("not in this Metal build", " ".join(said))            # (MP2 / audit B8: the Mac GLM build
+        self.assertNotIn("parallel", cfg)                                   #  has no slots: said, not kept)
+        self.assertNotIn("--parallel", cfg["args"])
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, _cmd, said = self.start(t, self.cfg(t, "glm", "cuda"), parallel=2)
+        self.assertNotIn("parallel", cfg)                                   # (maya --parallel: the engine's flag)
+        self.assertEqual(cfg["args"][cfg["args"].index("--parallel") + 1], "2")
+
+
 class ImportCatalog(unittest.TestCase):
     def test_the_qfn_entries(self):
         with patch("sys.stdout", new=io.StringIO()):
