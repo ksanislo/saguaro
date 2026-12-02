@@ -1222,9 +1222,9 @@ int main() {
   # guarded regions and byte-equal to it, so saguaro-hy4's objects are the code they were - and iq::mv_heads, which
   # src/ling/ling_ds4_compat.cu builds on src/ds4's mv()).
   # Nothing here is EXCLUDE_FROM_ALL; if a target breaks again, exclude it and say why here, the way U84b step 3 had
-  # to.  Owed, and it is not a build gate: the HIP path of src/ling has never been compiled in this tree -
-  # tools/hip_syntax_check.py for src/ling (gfx1100 / gfx1201) is that check, and saguaro.py still refuses a Ling
-  # setup on hip until it is done.
+  # to.  The HIP path of src/ling has been compiled and run since L6 (1.2.7): tools/hip_syntax_check.py covers the
+  # whole build's configs (gfx1100 / gfx1201), an RX 9070 XT built it in build-hip and ran the setup end to end, and
+  # saguaro.py offers a Ling setup on one AMD GPU under Linux (AMD Windows still refused).
   set(_ling_os OFF)
   if(NOT WIN32 OR SAGUARO_LING_WINDOWS)
     set(_ling_os ON)
