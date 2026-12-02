@@ -4479,10 +4479,11 @@ struct Model::Impl {
     // hipMemSetAccess - in the shape the sibling engines' AMD runs proved (src/ik2/ik2_vmm.hpp's HIP branch over
     // engines/qfn/src/core/vmm.cpp): ONE allocation per grow, mapped whole at its own offset (one mapping IS one
     // allocation on ROCm - a hipMemUnmap across two of them is refused whole, so the give-back unmaps exactly what one
-    // create mapped), the handle released at the map (the mapping holds the memory), one access grant for the freshly
-    // mapped span, and the reservation taken at alignment 0: a recommended-aligned reservation on this ROCm lands its
-    // offset-0 step and nothing past it (ik2_vmm.hpp's card row says so and its own fallback is alignment 0, which QFN
-    // has always asked).  Nothing documents a fresh page as zero, here any more than on CUDA, so a grow zeroes the
+    // create mapped), the handle released once the access grant accepted the mapping (the mapping holds the memory),
+    // one access grant over the whole backed prefix of the reservation (G16 - see kv_vmm_back), and the reservation
+    // taken at alignment 0: a recommended-aligned reservation on this ROCm lands its offset-0 step and nothing past
+    // it (ik2_vmm.hpp's card row says so and its own fallback is alignment 0, which QFN has always asked).  Nothing
+    // documents a fresh page as zero, here any more than on CUDA, so a grow zeroes the
     // span it mapped before anything names it: the pooled keys' whole-context cudaMemset (which `caches()` skips for
     // exactly the elastic path, `l.poolv == nullptr`) becomes a memset of what a conversation reached, and the rows
     // - which the eager path left uninitialized and the tags never name unwritten - read zero rather than the
@@ -4507,7 +4508,23 @@ struct Model::Impl {
                       (unsigned long long) (off >> 20), (unsigned long long) ((off % (1ull << 20)) / 1024));
         why = wb;
     }
-    // back [off, off + bytes) of the reservation (a whole number of granules) with one new allocation
+    // back [off, off + bytes) of the reservation (a whole number of granules) with one new allocation, and grant
+    // access to the reservation's whole backed prefix [base, off + bytes) with it (G16): the 12-02 card check
+    // refused the grow-span form at the SECOND grow of layer 0's rows - "hipMemSetAccess refused: hip 1 (invalid
+    // argument), 4096 KiB at 4.000 MiB", the create and map of that 4 MiB having passed - a grant range starting
+    // mid-reservation, flush against the reservation's first allocation, on a handle the driver had already seen
+    // released.  The forms this card has never refused: a grant that starts at the reservation's own base (the
+    // first grow of every reservation, every sweep since G12) and - per QFN's gfx1201 runs, whose commit_run
+    // grants one hipMemSetAccess over a run of freshly mapped chunks, one separate allocation each
+    // (engines/qfn/include/strata/core/vmm.hpp:95-118, engines/qfn/src/core/vmm.cpp:397-415) - a range
+    // covering several whole allocations.  The prefix
+    // grant is both: it covers every mapping of the reservation whole, starts at the first mapping's start, and
+    // re-grants the older mappings (documented as allowed on CUDA and HIP).  For the first grow (off 0) it is
+    // the very call G12 shipped.  The span form stays as the retry, so a driver that refused the multi-allocation
+    // range - the other half of the plan's ROCm rule - keeps growing exactly as it did; which form a driver
+    // takes is remembered per process (a grow is O(log) a conversation, and the retry bounds the cost wherever
+    // two AMD cards in one run ever disagree).  The handle is released only after the grant accepted, the way
+    // QFN keeps it and the way hy4's own CUDA branch keeps its handles until the give-back.
     static bool kv_vmm_back(KvVmm& r, uint64_t off, uint64_t bytes, std::string& why) {
         hipMemAllocationProp p{};
         p.type = hipMemAllocationTypePinned;
@@ -4527,18 +4544,54 @@ struct Model::Impl {
             if (hipMemRelease(h) != hipSuccess) hipGetLastError();
             return false;
         }
-        hipMemRelease(h);   // (the mapping holds the memory: the unmap is what gives it back)
         hipMemAccessDesc a{};
         a.location.type = hipMemLocationTypeDevice;
         a.location.id = r.dev;
         a.flags = hipMemAccessFlagsProtReadWrite;
-        rc = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
-        if (rc != hipSuccess) {
-            hip_why(why, "hipMemSetAccess", rc, bytes, off);
+        // (G16) the grant: prefix-first (form 0) or span-first (form 1, learned where a prefix grant was refused)
+        static std::atomic<int> g_form{0};
+        const uint64_t grant = el::vram_grant_bytes(off, bytes);
+        const bool prefix_first = g_form.load(std::memory_order_relaxed) == 0 || off == 0;
+        int rc1 = hipSuccess, rc2 = hipSuccess;
+        bool tried2 = false;
+        if (prefix_first) {
+            rc1 = hipMemSetAccess((hipDeviceptr_t) r.base, (size_t) grant, &a, 1);
+            if (rc1 != hipSuccess && off != 0) {
+                rc2 = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+                tried2 = true;
+            }
+        } else {
+            rc1 = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+            if (rc1 != hipSuccess) {
+                rc2 = hipMemSetAccess((hipDeviceptr_t) r.base, (size_t) grant, &a, 1);
+                tried2 = true;
+            }
+        }
+        const bool granted = rc1 == hipSuccess || (tried2 && rc2 == hipSuccess);
+        if (granted && rc1 != hipSuccess) {   // (the other form is the one this driver takes: remember, say once)
+            g_form.store(prefix_first ? 1 : 0, std::memory_order_relaxed);
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "saguaro hy4: HIP%d: hipMemSetAccess took the %s grant (the %s one said hip %d); "
+                             "later grows ask it first\n", r.dev, prefix_first ? "grow's span" : "whole backed prefix",
+                             prefix_first ? "whole backed prefix" : "grow's span", rc1);
+        }
+        if (!granted) {
+            hip_why(why, off == 0 ? "hipMemSetAccess" : (prefix_first ? "hipMemSetAccess on the whole backed prefix"
+                                                                       : "hipMemSetAccess on the grow's span"),
+                    rc1, prefix_first ? grant : bytes, prefix_first ? 0 : off);
+            if (tried2) {
+                std::string w2;
+                hip_why(w2, prefix_first ? "and on the grow's span" : "and on the whole backed prefix", rc2,
+                        prefix_first ? bytes : grant, prefix_first ? off : 0);
+                why += ", " + w2;
+            }
             hipGetLastError();
             if (hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes) != hipSuccess) hipGetLastError();
+            if (hipMemRelease(h) != hipSuccess) hipGetLastError();
             return false;
         }
+        if (hipMemRelease(h) != hipSuccess) hipGetLastError();   // (the mapping holds the memory: unmap gives it back)
         // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel can read it (the grow
         // runs ahead of every launch that names these positions, and nothing in flight can reach VA it never had).
         // The memset is a device call: take the reservation's own GPU, whatever the caller had current.

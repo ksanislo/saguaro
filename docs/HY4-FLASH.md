@@ -174,7 +174,13 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   refused a grow under 1 MiB ("cannot back 0 MiB more of layer 0's cache at position 6144") - the card reports a
   4 KiB minimum granularity and RDNA 4's driver wants the 2 MiB steps every proven AMD user asks in (QFN's chunks,
   ik2's units), so a grow's allocations now round to 2 MiB at least (a whole number of the reported minimum) and a
-  refused grow quotes the driver's answer and the card's free memory instead of guessing "the VRAM is full". The
+  refused grow quotes the driver's answer and the card's free memory instead of guessing "the VRAM is full".
+  **G16:** the 12-02 re-check passed 6144 and refused layer 0 at position 8191 - the second grow's
+  `hipMemSetAccess` answered invalid argument for a range starting mid-reservation, flush against the first
+  allocation, where the card had accepted every grant that starts at the reservation's own base (and QFN proves
+  one grant may cover several whole allocations on this driver) - so a grow now grants access to the whole
+  backed prefix from the base and keeps the allocation handle until the grant accepted; a driver that wants the
+  old grow-span form is retried with it and remembered. The
   rows stay off by default on AMD (`HY4_KV_VRAM_ELASTIC=1` opts in) until the card check of the 2K + 8K reads
   passes with the fix; then the default goes back to on.
 - **Contexts past 262144 on tensor parallel** skip the `ix_split` pick-sharing optimisation (a pool's number rides
