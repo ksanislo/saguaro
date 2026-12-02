@@ -613,7 +613,7 @@ class Steps(unittest.TestCase):
         self.assertTrue(LINGF.plan(v, 32768, "f16", "Ling-3.2-air-Maya-S", ram_gb=ram)["resident"])
 
     def test_drafting(self):
-        self.assertEqual(maya.ling_drafting(args(), []), "auto")
+        self.assertEqual(maya.ling_drafting(args(), []), "off")    # (1.2.6: off unless asked for)
         self.assertEqual(maya.ling_drafting(args(drafting="off"), ["--drafting", "auto"]), "off")
         self.assertEqual(maya.ling_drafting(args(drafting="on"), []), "mtp")
         self.assertEqual(maya.ling_drafting(args(drafting="measure"), []), "auto")

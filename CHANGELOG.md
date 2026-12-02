@@ -59,6 +59,12 @@ Based on Project Maya v1.1.88. Draft of what is on dev since 1.2.5.
   an RX 6700's 10 GB hold 2977 experts, 44% of the profile's picks), decode 20.4-21.5 tokens/s
   ([ERNIE55.md](docs/ERNIE55.md), [MODELS.md](docs/MODELS.md)).
 
+**Known issues**
+
+- Ling-3.2-air: drafting is off by default (`--drafting auto` or `mtp` turns it on by hand): with the growing K/V
+  on a multi-GPU split the drafter's cache could fall outside its card's reservation and the load stopped. Ling is
+  not offered on AMD or on Pascal yet; the setup says so.
+
 ### Saguaro 1.2.5 (2026-12-01)
 
 Based on Project Maya v1.1.88. Nothing here changes what a model answers, except
