@@ -1085,6 +1085,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 from = 0;
             }
         }
+        // (parity 2, as MiniMax's read clock: the read's own clock starts here - the conversation save and read-back
+        //  above are not charged to this read; the PP lines' new_read= / read_ms= below report it, the positional
+        //  fields keep their t0 base)
+        const double tr0 = now() * 1e3;
         state.resize(from);
         held.clear();
         {
@@ -1129,8 +1133,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             state.insert(state.end(), r.ids.begin() + (long) a, r.ids.begin() + (long) a + T);
             a += (size_t) T;
             const double ms = now() * 1e3 - t0;
-            std::printf("PP %zu %zu %.1f %.1f %zu\n", a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0,
-                        from);
+            // (parity 1, as QFN's PP lines and as GLM, DeepSeek and MiniMax print: new_read= this read's tokens from
+            //  where it started (its reused base never counts) and read_ms= the time it has actually run, parity 2's
+            //  clock - appended key=value, an old server reads the positional fields exactly as before; the parity
+            //  audit a2's Hy4 gap "no new_read= / read_ms= - the server infers its read progress")
+            std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", a, r.ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0, from, a - from, now() * 1e3 - tr0);
             std::fflush(stdout);
             if (in.stop.load() && !last) {
                 cancel = true;
