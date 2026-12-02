@@ -218,6 +218,69 @@ int run() {
     CHECK(charged_rows(131072, true, 0) == 32768);
     CHECK(8192ull * 1152ull <= (uint64_t) charged_rows(131072, true, 0) * 1152ull);
     CHECK((uint64_t) charged_rows(131072, true, 0) < 131072ull);   // (and never more than the context itself)
+
+    // (G16) the access-grant range of a HIP grow: the reservation's WHOLE BACKED PREFIX, [base, base + off +
+    // bytes), not the grow's own span.  The 12-02 card check refused the span form at the second grow of
+    // layer 0's rows ("hipMemSetAccess refused: hip 1 (invalid argument), 4096 KiB at 4.000 MiB" - create and
+    // map of that 4 MiB had passed): a range starting mid-reservation, flush against the reservation's first
+    // allocation.  The first grow (off 0) grants the same bytes either way - the form every AMD card in the
+    // fleet has always taken.
+    CHECK(vram_grant_bytes(0, g) == g);
+    CHECK(vram_grant_bytes(0, 1) == 1);
+    CHECK(vram_grant_bytes(g, g) == 2 * g);             // (the 12-02 refused grow's neighbour: a 2 MiB span at 2 MiB)
+    CHECK(vram_grant_bytes(2 * g, 2 * g) == 4 * g);     // (and the refused 4 MiB span at 4 MiB -> a 8 MiB prefix)
+    CHECK(vram_grant_bytes(3 * g, 5 * g) == 8 * g);     // (off + bytes, whatever the split)
+
+    // the card run's own grow sequence, replayed: Maya-S's 8-bit rows (672 bytes a position) of a 131072
+    // context on the FIXED 2 MiB step, the --bench reads' chunk lines 2048 / 4096 / 6144 / 8191.  The run is
+    // exactly three grows - 2 MiB at 0, 2 MiB at 2 MiB (both accepted on the card), and the 4 MiB at 4 MiB
+    // whose span-form grant the card refused; the fix grants [0, 8 MiB) for it.  Every grant: a whole number
+    // of granules, never past the reservation, and covering every mapping made so far whole.
+    const uint64_t sgran = 2ull << 20, srb = 672, scap = vram_reserve_bytes(131072ull * srb, sgran);
+    CHECK(scap == 84ull << 20);                         // (131072 x 672 = exactly 42 granules)
+    uint64_t sb = 0, cum = 0;
+    int sgrows = 0;
+    for (const int64_t pos : {2048, 4096, 6144, 8191}) {
+        const uint64_t to = vram_backed(sb, (uint64_t) pos * srb, scap, sgran);
+        const uint64_t len = vram_map_bytes(sb, to);
+        if (len != 0) {
+            const uint64_t grant = vram_grant_bytes(sb, len);
+            ++sgrows;
+            cum += len;
+            CHECK(grant == to);                         // (the prefix ends at the grow's region line ...)
+            CHECK(grant == cum);                        // (... and covers every mapping made so far, whole)
+            CHECK(grant % sgran == 0 && grant <= scap && grant >= len);
+            if (sgrows == 3) {                          // (the refused grow's geometry, pinned: the card's line)
+                CHECK(sb == 4ull << 20 && len == 4ull << 20 && grant == 8ull << 20);
+                CHECK(pos == 8191);
+            }
+        }
+        sb = to;
+    }
+    CHECK(sgrows == 3 && sb == 8ull << 20);             // (2, 4, 8 MiB backed after the three - as on the card)
+
+    // and generally: on the F16 rows' honesty walk (1152 bytes a position, one grow per 256-position chunk,
+    // granules 2 and 8 MiB) every grow's prefix grant is a whole number of granules reaching exactly the
+    // region line, never past the reservation - the retry's span stays inside it, and every earlier mapping
+    // is re-granted whole rather than half-covered (a grant starting or ending mid-mapping is what the plan
+    // cites ROCm as refusing on some versions; the prefix form starts at the reservation's base and ends on
+    // the grow's granule line, so both ends are mapping starts/ends by construction).
+    for (const uint64_t gran : {2ull << 20, 8ull << 20}) {
+        const uint64_t cap_row = vram_reserve_bytes(131072ull * 1152, gran);
+        uint64_t bb = 0, cc = 0;
+        for (int64_t pos = 256; pos <= 131072; pos += 256) {
+            const uint64_t to = vram_backed(bb, (uint64_t) pos * 1152, cap_row, gran);
+            const uint64_t len = vram_map_bytes(bb, to);
+            if (len != 0) {
+                const uint64_t grant = vram_grant_bytes(bb, len);
+                cc += len;
+                CHECK(grant == to && grant == cc);      // (base-started, granule whole, cumulative exact)
+                CHECK(grant % gran == 0 && grant <= cap_row && grant >= len);
+            }
+            bb = to;
+        }
+        CHECK(bb == cap_row);
+    }
     return 0;
 }
 
