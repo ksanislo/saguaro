@@ -38,10 +38,19 @@ Based on 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + o
 - **Ling-3.2-air on AMD:** `saguaro-ling` builds for ROCm (HIP) and the setup offers Ling on an RDNA 3 / 3.5 / 4 GPU
   on Linux, as the other engines: on an RX 9070 XT (16 GB, 32K context offered) Maya-S read a 2K prompt at
   ~1800 tokens/s and wrote at 37.5 tokens/s ([LING.md](docs/LING.md)).
-- **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** `saguaro-ling` builds for sm_61 - the last
+- **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** the last
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
   the setup takes compute capability 6.1 again (6.0 stays refused).
+- **DeepSeek-V4.1 and ERNIE-5.5-Flash take a real mid-answer pause:** `saguaro-ds4` was the last engine the
+  server's fair slices and priority preemptions had to cut with a plain STOP - its READY now says `stop pause
+  keepread` (`stop pause multi=<n> keepread` beside `--parallel`, where the server tags the lines: `PAUSE <rid>
+  [keep]`), as Hy4, Inkling 2 and Ling do. The cut lands at the next token boundary with the conversation kept
+  as a STOP already keeps it here - the read stands at its deepest keep point and says it as its DONE's reused,
+  the answer at the token it wrote, the restore points and the slot keep untouched - and where it landed is
+  said on stderr. `PAUSE keep` (a slice's first cut) is the set-the-prompt-aside ask the default slot keep
+  (`SAGUARO_DS4_SLOT_KEEP`) already is. `SAGUARO_DS4_KEEP_READ=0` drops both the read's keep and the words: no
+  word promises a cut that would lose what it read, and reads stay uncut as before.
 
 ### Saguaro 1.2.7 (2026-12-02)
 

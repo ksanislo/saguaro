@@ -3,8 +3,8 @@ page's settings for a Hy4 config (only flags saguaro-hy4 reads, both directions)
 "needs" line, the download catalog's sizes and its fit notes for one, two and four Tesla T4s, no Turbo for either
 engine, the Hy4 INFO line's kv_bytes_token reaching engine.info and /api/context through the real start loop (S4),
 and - under Node - the Monitor's experts card from each engine's own protocol lines, the thinking levels, the
-names and the page's helpers.  And the Ling pause wire (L4): the READY words serve/server.py reads for maya-ling
-and the fatal-handler wiring they stand on.  No GPU, no network.
+names and the page's helpers.  And the pause wires (L4, P2): the READY words serve/server.py reads for maya-ling
+and saguaro-ds4 / ERNIE and the fatal-handler wiring they stand on.  No GPU, no network.
 
     python -m unittest serve.test_new_engines_ui -v
 """
@@ -542,6 +542,115 @@ class LingPauseWords(unittest.TestCase):
         try:
             self.assertTrue(eng.can_pause)
             self.assertTrue(eng.keeps_stopped_read)     # (the fallback's doing, not Ling's word: said honestly)
+        finally:
+            eng.close()
+
+
+# saguaro-ds4's start lines as src/ds4/ds4_main.cpp prints them (the a2 audit's gap 1: the last engine whose fair
+# slices ended an answer with a plain STOP).  The READY words are the pause's contract, solo and --parallel alike:
+# `stop pause` always together, `keepread` with them (all three ride the SAGUARO_DS4_KEEP_READ switch: with the
+# read's keep off, a `pause` would promise cuts that lose what they read, so no word is said and reads are not
+# cut at all).  The READY line is handed in per case, so the driver's reading of each word set is pinned; the
+# stand-in process answers nothing but QUIT.
+DS4_ENGINE = r'''
+import os, sys, threading, time
+def out(s):
+    sys.stdout.write(s + "\n"); sys.stdout.flush()
+def reader():
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            os._exit(0)
+threading.Thread(target=reader, daemon=True).start()
+out("INFO engine=ds4 engine_kind=ds4 model=DeepSeek-V4.1-Flash ctx=131072 vram_gb=44.00 dspark=1 mtp=0 "
+    "experts=6144 vram_slots=9000 expert_slots=21504 logprobs=20 logit_bias=1")
+out("READY " + os.environ["DS4_READY_WORDS"])
+while True:
+    time.sleep(0.05)
+'''
+
+DS4_SRC = (ROOT / "src" / "ds4" / "ds4_main.cpp").read_text(encoding="utf-8")
+DS4_WIRE = (ROOT / "src" / "ds4" / "ds4_serve_wire.hpp").read_text(encoding="utf-8")
+
+
+class Ds4PauseWords(unittest.TestCase):
+    """P2 (parity audit a2's gap 1): saguaro-ds4's READY says `stop pause [keepread]` (multi= in the middle beside
+    --parallel), serve/server.py's start loop turns those words into can_stop / can_pause / keeps_stopped_read for
+    DS4 and ERNIE alike, and the engine keeps every one of them: ds4_serve_wire.hpp parses PAUSE / PAUSE keep /
+    PAUSE <rid> [keep] into the flags the read's stop checks and the decode's round checks already watch (a STOP's
+    keep is the same keep: the read stands at its deepest keep point and says it as its DONE's reused, the answer
+    at the token it wrote), and with SAGUARO_DS4_KEEP_READ=0 neither word is said - no word lies, and the reads
+    stay uncut as they were before the pause."""
+
+    def start_engine(self, ready_words: str) -> server.StrataEngine:
+        d = Path(tempfile.mkdtemp())
+        try:
+            exe = d / "saguaro-ds4"
+            exe.write_text(f"#!{sys.executable}\n" + DS4_ENGINE, encoding="utf-8")
+            exe.chmod(0o755)
+            return server.StrataEngine(str(exe), [], env=dict(os.environ, DS4_READY_WORDS=ready_words))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_words_of_the_ready_line_are_the_ones_ds4_prints(self):
+        # the READY lines: `pause` and `keepread` together, both on the keep_read switch, solo and multi
+        self.assertIn('const char* const pause_word = keep_read ? " pause" : "";', DS4_SRC)
+        self.assertIn('std::printf("READY %lld stop%s multi=%d%s\\n", (long long) m.max_context(), pause_word, '
+                      'm.seq_count(), keep_word);', DS4_SRC)
+        self.assertIn('std::printf("READY %lld stop%s%s\\n", (long long) m.max_context(), pause_word, keep_word);',
+                      DS4_SRC)
+        # the usage lines learned the word
+        self.assertIn("STOP, PAUSE, QUIT\\n", DS4_SRC)
+        self.assertIn("(GEN, GENI, STOP, PAUSE and QUIT)\\n", DS4_SRC)
+        # the reader: PAUSE arms the cut through the stop flags (hy4_main.cpp:448 / ling_serve_wire.hpp's shape),
+        # the parse living in the host-testable header the stdin reader calls, with the per-rid forms GLM's
+        # multi wire uses (serve/server.py's pause() tags them when READY said multi=)
+        self.assertIn('#include "ds4_serve_wire.hpp"', DS4_SRC)
+        self.assertIn('maya::ds4::wire::classify_control_line', DS4_SRC)
+        self.assertIn('if (l == "PAUSE") return {Control::Pause, false, true, 0};', DS4_WIRE)
+        self.assertIn('if (l == "PAUSE keep") return {Control::Pause, true, true, 0};', DS4_WIRE)
+        self.assertIn('if (l.rfind("PAUSE ", 0) == 0) {', DS4_WIRE)      # (PAUSE <rid> [keep]: the multi forms)
+        # the notes of where a paused request stands: the read at its kept point, the answer at its written token
+        self.assertIn("paused at %zu of %zu prompt tokens: the conversation is kept there\\n", DS4_SRC)
+        self.assertIn("paused at %lld answer tokens: the state is kept there\\n", DS4_SRC)
+        self.assertIn("request %lld paused at %lld answer tokens", DS4_SRC)   # (multi's, named by its rid)
+        # the slot keep / restore points the pause stands on are untouched: the keep-read machinery and its word
+        self.assertIn('const char* const keep_word = keep_read ? " keepread" : "";', DS4_SRC)
+        self.assertIn("read_stop_landing", DS4_SRC)
+
+    def test_the_ready_words_drive_the_pause_the_slices_send(self):
+        eng = self.start_engine("131072 stop pause keepread")
+        try:
+            self.assertEqual(eng.info.get("engine_kind"), "ds4")
+            self.assertEqual(eng.max_context, 131072)
+            self.assertTrue(eng.can_stop)
+            self.assertTrue(eng.can_pause)              # (server.py: `"pause" in f[2:]`) - the slices send PAUSE
+            self.assertTrue(eng.keeps_stopped_read)     # (the `keepread` word: a cut read re-reads only the rest)
+            self.assertEqual(eng.multi, 0)              # (solo: the driver writes bare PAUSE / PAUSE keep)
+        finally:
+            eng.close()
+        # --parallel: the same words with multi= - the driver then tags them: PAUSE <rid> [keep]
+        eng = self.start_engine("131072 stop pause multi=4 keepread")
+        try:
+            self.assertTrue(eng.can_pause)
+            self.assertEqual(eng.multi, 4)
+            self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+        # the kill switch (SAGUARO_DS4_KEEP_READ=0): no pause word, so reads are not cut at all - the server sends
+        # the plain STOPs it always did, and promises nothing about a kept read
+        eng = self.start_engine("131072 stop")
+        try:
+            self.assertTrue(eng.can_stop)
+            self.assertFalse(eng.can_pause)
+            self.assertFalse(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+        # an older binary, keepread without pause (P124k's era): the read keep from the word, the answer still cut
+        # with STOP - the words stay the truth in both directions
+        eng = self.start_engine("131072 stop keepread")
+        try:
+            self.assertFalse(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)
         finally:
             eng.close()
 

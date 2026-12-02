@@ -206,9 +206,11 @@ class UnreportingRead(ReadEngine):
 
 
 class Ds4Read(UnreportingRead):
-    """saguaro-ds4 as the line driver sets it up (P124u): READY ... stop keepread [multi=n] (P124k) - no PAUSE; a
+    """saguaro-ds4 as the line driver set it up (P124u): READY ... stop keepread [multi=n] (P124k) - no PAUSE; a
     STOP'd prompt read stays live at the deepest point it stored (ds4_main.cpp's stopped branch), so the READY word
-    gives the driver keeps_stopped_read and a LOW read steps aside for a waiting NORMAL one."""
+    gives the driver keeps_stopped_read and a LOW read steps aside for a waiting NORMAL one.  Since P2 the shipped
+    engine says `pause` with the same keep - this fake stands for one built before the word or run with
+    SAGUARO_DS4_KEEP_READ=0, where the slices still cut its reads with STOP."""
     can_pause = False
 
 

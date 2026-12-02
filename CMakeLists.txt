@@ -248,6 +248,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE maya_warnings)
   add_test(NAME ds4_marks_test COMMAND ds4_marks_test)
+  # maya-ds4 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep], the one pure
+  # rule the stdin reader calls (src/ds4/ds4_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's part 9)
+  add_executable(ds4_serve_wire_test tests/ds4_serve_wire_test.cpp)
+  target_link_libraries(ds4_serve_wire_test PRIVATE maya_warnings)
+  add_test(NAME ds4_serve_wire_test COMMAND ds4_serve_wire_test)
   # maya-ds4's log-probabilities (GEN logprobs=): the reference, the penalties, ties, the kernel's pieces, the LP line
   add_executable(ds4_logprobs_test tests/ds4_logprobs_test.cpp)
   target_link_libraries(ds4_logprobs_test PRIVATE maya_warnings)
