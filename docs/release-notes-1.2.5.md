@@ -12,7 +12,8 @@ MiniMax conversations in the background, and adds a terminal Monitor and per-key
 - **A conversation read that RAM refuses keeps its file** (it was deleted as "unreadable") and answers the request
   from the plain prompt instead of hanging; it is read back on the next turn with more RAM.
 - **The expert RAM tier gives way before a conversation is dropped** (1.2.4's known issue): the engine first
-  trims its own pinned experts - coldest first, in steps - and only then releases parked conversations.
+  trims its own pinned experts - coldest first, in steps - and only then releases parked conversations; the
+  free-RAM floor is 16 GiB or an eighth of the host's RAM, whichever is less.
 - **A fatal crash prints its stack to the engine's log on every engine now** (Linux), not only on Qwen3.8.
 - **Upstream fixes taken in:** GLM-5.3-Flash no longer restores a cancelled short prompt from another conversation
   as its own start (see the setup notes), and a gcc-13 build no longer crashes at load.
@@ -40,7 +41,7 @@ MiniMax conversations in the background, and adds a terminal Monitor and per-key
   1097 tok/s at 2K / 8K / 32K prompts and answers 14-31 tok/s, MiniMax reads 69 / 118 and answers 5.5 - no
   swapping.
 - **Hy4-Flash is offered on AMD - a choice, not the recommendation:** it ran on an RX 9070 XT (Maya-S IQ2_S) at
-  17.3 tok/s writing, 445 reading; Qwen3.8-Flash-Next and Inkling 2 Mini stay the AMD recommendation.
+  19.3 tok/s writing, 377 reading (an 8K prompt); Qwen3.8-Flash-Next and Inkling 2 Mini stay the AMD recommendation.
 - GLM-5.3's latent cache now starts empty at the load on AMD too (1.2.4 pinned it whole: 2.8 GB at 262K).
   Selected GPUs under ROCm: docs/ROCM-DEVICE-ALLOWLIST.md; speed figures: docs/SPEEDS.md.
 
@@ -79,3 +80,5 @@ MiniMax conversations in the background, and adds a terminal Monitor and per-key
   a give-away that trimmed deep the GPU-registered expert prefix waits for a restart to re-register.
 - Restoring a parked conversation can intermittently bring back the wrong pooled indexer rows.
 - GLM's elastic state is CUDA-only (AMD configs keep the old whole-context carve).
+- On AMD, Hy4-Flash reserves its K/V for the whole context at the load (its growing K/V refused prompts past
+  about 6K tokens on a 16 GB card; `HY4_KV_VRAM_ELASTIC=1` turns it on).

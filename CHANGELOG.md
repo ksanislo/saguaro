@@ -88,7 +88,9 @@ the items marked as such.
   releases parked conversations; never an unsaved one while there is a session folder (it is written first). When
   the RAM is calm the engine takes the hottest trimmed experts back, rate-limited. The swap check now reads
   movement, not the level: a pagefile full of an old storm's memory no longer talks a resident-RAM engine into
-  giving its tier away forever (a card run: a 68 GiB tier given away without the host ever improving).
+  giving its tier away forever (a card run: a 68 GiB tier given away without the host ever improving). The free-RAM
+  floor that counts as pressure is 16 GiB or an eighth of the host's RAM, whichever is less (`SAGUARO_PARK_FREE_MIB`
+  sets it): a fixed 16 GiB had a 32 GB host give its whole tier away right after the load (Tesla P40: decode -40 %).
 - **The memory-lock limit raises itself:** `./saguaro.sh` raises the soft `memlock` limit to the hard one at start,
   and when even the hard limit is under 8 GiB (the smallest fit tier) it says once what to do about it - the
   `limits.conf` line, or `LimitMEMLOCK=infinity`, now in the documented systemd unit too. The engine's lock-failure
@@ -177,7 +179,7 @@ the items marked as such.
   after the experts are placed - a card run loaded the model and answered a 20K and a 78K-token read at 445 tok/s
   reading and 17.3 writing.
 - **A choice on AMD, not the recommendation:** the setup's description, the Models-page catalog line and the docs
-  now say Hy4-Flash ran there (RX 9070 XT, Maya-S IQ2_S: 17.3 tok/s writing, 445 reading) and it can be picked;
+  now say Hy4-Flash ran there (RX 9070 XT, Maya-S IQ2_S: 19.3 tok/s writing, 377 reading an 8K prompt) and it can be picked;
   Qwen3.8-Flash-Next and Inkling 2 Mini stay the AMD recommendation.
 - **The elastic K/V works on AMD and on a single GPU too:** the context ceiling no longer takes VRAM or pins host
   RAM at the load - where the driver refuses the host-pointer attribute the rows' pin opens on a registration proof
@@ -449,6 +451,9 @@ the items marked as such.
 tier gives way first now); Apple Silicon "builds but is not ready" for Qwen3.8-Flash-Next (sessions keep on Metal
 now, as above - GLM's experimental `maya-metal` Mac build is unchanged); on AMD (HIP) GLM-5.3's latent cache was
 pinned whole at load (2.8 GB at 262K) - it starts empty now (0 MiB at 32K and 262K, RX 9070 XT).
+
+- On AMD, Hy4-Flash reserves its K/V for the whole context at the load: the growing K/V (`HY4_KV_VRAM_ELASTIC=1`)
+  refused prompts past about 6K tokens on a 16 GB RX 9070 XT, so it is off on AMD by default until that is fixed.
 
 *Still open from 1.2.4:*
 - A stop or restart during a long prompt read waits for the current chunk; on slower cards (Pascal) that can pass
