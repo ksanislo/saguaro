@@ -517,7 +517,19 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
     };
     int cc_maj = 8;
     VK(cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, p_->dev));
-    const bool use_bf16 = (cc_maj >= 8);
+    bool use_bf16 = (cc_maj >= 8);
+#ifdef MAYA_USE_HIP
+    // #1153's switch, as saguaro-hy4's vision tower (src/hy4/hy4_vision.cu): HIP reports a compute capability that
+    // says "BF16 ok" on every card, so the arch string decides here - hipBLAS has no BF16 GemmEx on gfx906 /
+    // gfx10xx, where the weights convert BF16 -> FP16 (cvt_if_f16) and the GEMMs read FP16; gfx1100 / gfx1151 /
+    // gfx1201 and CDNA keep BF16.  Unset, the old line read unconverted BF16 bits as FP16 on every AMD card.
+    {
+        cudaDeviceProp pr{};
+        if (cudaGetDeviceProperties(&pr, p_->dev) == cudaSuccess)
+            use_bf16 = std::strstr(pr.gcnArchName, "gfx906") == nullptr &&
+                       std::strstr(pr.gcnArchName, "gfx10") == nullptr;
+    }
+#endif
 #ifndef MAYA_USE_HIP
     const cudaDataType_t gemm_dt = use_bf16 ? CUDA_R_16BF : CUDA_R_16F;
     const cublasComputeType_t attn_compute = use_bf16 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
@@ -526,7 +538,7 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
     VB(cublasSetWorkspace(cl.blas, ws_ptr, kCublasWs));
     if (use_bf16) VB(cublasSetMathMode(cl.blas, CUBLAS_TF32_TENSOR_OP_MATH));
 #else
-    const auto gemm_dt = CUDA_R_16F;
+    const auto gemm_dt = use_bf16 ? CUDA_R_16BF : CUDA_R_16F;
     const cublasComputeType_t attn_compute = CUBLAS_COMPUTE_32F;
     uint8_t* ws_ptr = take(kCublasWs);
     VB(cublasSetWorkspace(cl.blas, ws_ptr, kCublasWs));

@@ -37,18 +37,25 @@ HY4_INC = ("src/hy4", "src/hy4/ds4", "src/ds4", "src/mm3")   # (saguaro-hy4's or
 
 def variants(rel: str) -> list:
     """The extra flags of each target that compiles the file (one entry a distinct compile)."""
+    # saguaro-ling's build (CMakeLists.txt's ling target): the IQ lane at its minimal forms, the post-SiLU clamp,
+    # its own headers first, then hy4's, ds4's, mm3's and the GLM kernel dir (ling compiles hy4's and the glmd
+    # kernels too, so those shared files are checked with this config as well as their home target's)
+    LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
     if rel.startswith("src/ik2/"):
         return [["-ffp-contract=on"] + (MIN_FORMS if rel.endswith(("ik2_draft.cu", "ik2_main.cu")) else []) +
                 inc(*HY4_INC, "src/ik2", "src/strata_fmt")]
-    if rel.startswith("src/ling/"):   # (saguaro-ling's build of its files: CMakeLists.txt's ling target - the IQ lane
-        return [MIN_FORMS + ["-DMAYA_LING_SWIGLU"] +       # at its minimal forms, the gate/up clamp, its own headers
-                inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")]   # first, then hy4's and ds4's)
+    if rel.startswith("src/ling/"):
+        return [LING]
+    if rel == "src/hy4/hy4_kernels.cu":   # (ling's order puts src/ling first: hy4_kernels.cu reaches ling's
+        return [MIN_FORMS + inc(*HY4_INC), LING]   #  ds4_iq.cuh routing header there, hy4's own build its copy)
     if rel.startswith("src/hy4/"):
         return [MIN_FORMS + inc(*HY4_INC)]
     if rel.startswith("src/mm3/"):
         return [IQ_ONLY + inc("src/mm3")]
-    if rel in ("src/ds4/ds4_iq.cu", "src/ds4/ds4_lt.cu"):   # saguaro-ds4's and saguaro-mm3's builds of them
-        return [[], IQ_ONLY]
+    if rel in ("src/ds4/ds4_iq.cu", "src/ds4/ds4_lt.cu"):   # saguaro-ds4's, saguaro-mm3's and saguaro-ling's builds
+        return [[], IQ_ONLY, LING]
+    if rel in ("src/kernels/cuda/glmd_dec.cu", "src/kernels/cuda/glmd_batch.cu"):   # saguaro-ling's only (never HIP-
+        return [LING]   #  built anywhere else; the first HIP compile of them is this check / that build)
     if rel in ("src/kernels/cuda/elementwise.cu", "src/kernels/cuda/quantize_act.cu"):
         return [["-ffp-contract=off"]]
     if rel == "src/kernels/cuda/exl3.cu":
