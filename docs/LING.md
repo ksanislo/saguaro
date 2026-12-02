@@ -115,7 +115,7 @@ oldest files go first). The files hold the conversation's tokens in plain form.
 ## 8. Not there yet
 
 - One answer at a time: no `--parallel`.
-- Past the trained 262,144: on offer since 1.2.8 on the elastic YaRN and the elastic K/V, but no conversation
+- Past the trained 262,144: on offer since 1.2.9 on the elastic YaRN and the elastic K/V, but no conversation
   that long has run on a card yet - the answers there are extrapolation, and a card run is owed (the menu and
   the Models page stop the dashboard's slider at the trained reach until one has).
 - No tensor parallel.
