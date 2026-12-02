@@ -839,7 +839,7 @@ NO_ENGINE = {
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
-# Ling-3.2-air on AMD since 1.2.7 (L6): saguaro-ling builds for HIP and the RX 9070 XT ran it (setup, load, answer).
+# Ling-3.2-air on AMD since 1.2.8 (L6): saguaro-ling builds for HIP and the RX 9070 XT ran it (setup, load, answer).
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 

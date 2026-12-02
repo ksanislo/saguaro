@@ -141,7 +141,7 @@ class CheckPre75(unittest.TestCase):
                 del C.EXCEPTIONS[key]
 
     def test_the_hy4_wmma_trap_guard_is_load_bearing(self):
-        # (1.2.7 l5: saguaro-ling links src/hy4/hy4_kernels.cu - the 12-02 P40 build died on its ungarded wmma)
+        # (1.2.8 l5: saguaro-ling links src/hy4/hy4_kernels.cu - the 12-02 P40 build died on its ungarded wmma)
         rel = "src/hy4/hy4_kernels.cu"
         text = (REPO / rel).read_text(encoding="utf-8")
         self.assertEqual([name for _, name, _ in C.offenders(rel, text, C.WORLD_LING)], [])

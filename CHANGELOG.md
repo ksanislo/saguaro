@@ -19,9 +19,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.7 (unreleased - draft)
+### Saguaro 1.2.8 (unreleased - draft)
 
-Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
+Based on 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + one fix).
 
 - **AMD cards show their model name:** the page's GPU line read "AMD Radeon" on consumer cards (the driver fills its
   name file only on server cards); it now asks ROCm's own amd-smi (or rocm-smi) once at start, matched by PCI
@@ -39,6 +39,16 @@ Based on 1.2.6. Draft of what is on dev since the 1.2.6 cut.
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;
   the setup takes compute capability 6.1 again (6.0 stays refused).
+
+### Saguaro 1.2.7 (2026-12-02)
+
+Based on Project Maya v1.1.88. 1.2.6 with one fix.
+
+- **Qwen3.8-Flash-Next no longer stalls under several conversations with drafting:** when one conversation's K/V
+  grew in host memory while another's step was still waiting to commit its drafted tokens, the waiting step lost
+  its commit and the engine logged `verify: a deferred window lost its commit graph`; on a 4x Tesla T4 serving
+  four coding agents that came 28 times in 40 minutes and the last one left the engine running on one card at
+  0.1-0.3 tokens/s until it was reloaded. The waiting step now prepares its commit again when it finds it gone.
 
 ### Saguaro 1.2.6 (2026-12-02)
 
