@@ -48,6 +48,8 @@ int load_ok_area() {
     CHECK(!load_ok(100, 100, 3, L, 0, 0, L, X, R));          // (ring rows more than the ring: 97 > 96)
     CHECK(load_ok(100, 100, 4, L, 0, 0, L, X, R));           // (exactly the ring)
     CHECK(!load_ok(100, 100, 40, L, 0, kFlagMtp << 4, L, X, R));   // (a flag this reader does not know)
+    CHECK(load_ok(100, 100, 40, L, 100, kFlagMtp | kFlagMtpSwa, L, X, R));   // (a sliding-window block: known)
+    CHECK(!load_ok(100, 100, 40, L, 0, kFlagMtpSwa, L, X, R));     // (the block's swa bit without the block)
     CHECK(!load_ok(100, 100, 40, L, 101, kFlagMtp, L, X, R));      // (md past the file's length: a damaged header)
     CHECK(load_ok(100, 100, 40, L, 100, kFlagMtp, L, X, R));       // (md at it: every row the drafter kept)
     CHECK(load_ok(64, 100, 40, L, 100, kFlagMtp, L, X, R));   // (md above a prefix's n: a file saved while the

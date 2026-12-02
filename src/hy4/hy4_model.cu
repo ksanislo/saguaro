@@ -12511,7 +12511,10 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
     }
     const int64_t lo = conv::save_lo(x.ring_lo, n, x.ring);
     const int64_t md = x.M.mtp ? conv::mtp_valid(x.mtp_done, n) : 0;
-    const int64_t hd[conv::kHeaderWords] = {n, lo, (int64_t) x.g.n_layer, x.M.mtp ? conv::kFlagMtp : 0, md};
+    // (the header says in its own words how the block was written, so a start without a drafter can skip it
+    //  without ever having loaded the block's Layer)
+    const int64_t fl = x.M.mtp ? (conv::kFlagMtp | (x.M.swa ? conv::kFlagMtpSwa : 0)) : 0;
+    const int64_t hd[conv::kHeaderWords] = {n, lo, (int64_t) x.g.n_layer, fl, md};
     if (std::fwrite(conv::kMagic, 1, 8, f) != 8 || std::fwrite(hd, sizeof hd, 1, f) != 1) {
         err = "the file";
         return false;
@@ -12653,6 +12656,14 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
         err = "its sliding-window rows do not reach back to that position";
         return false;
     }
+    // (the header's own bits say how the block was written and the drafter loaded here must be the layout they
+    //  describe - its Layer is what the rows are read into, and a pack that changed the block's swa-ness is as
+    //  foreign to the file as another model's; without a drafter the bits alone say the skip's span)
+    const bool f_mtp = (flags & conv::kFlagMtp) != 0, f_swa = (flags & conv::kFlagMtpSwa) != 0;
+    if (f_mtp && x.M.mtp && f_swa != x.M.swa) {
+        err = "not a conversation of this model and length";
+        return false;
+    }
     // (from here the caches are written: a failure leaves no conversation)
     x.end = 0;
     x.ring_lo = 0;
@@ -12668,7 +12679,6 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
         }
     const size_t rb = x.kv_rb(), D = (size_t) x.g.ix_dim, pb = x.pool_b();
     const int64_t KP = x.g.ix_kpool;
-    const bool f_mtp = (flags & conv::kFlagMtp) != 0;
     // (G3) the elastic whole-context rows back the range the file lands in before any copy names it; (G4) the
     // indexer's pooled keys the same way, on their group scale - a layer with no indexer reads nothing into its
     // pools (their file section is skipped below), so its reservation needs nothing backed; and (H5) the
@@ -12861,11 +12871,12 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
     }
     // (the drafter's block, between the trunk's layers and the head ring - a layer of one copy)
     if (f_mtp) {
-        if (!x.M.mtp) {   // (a drafter was saved that this start does not run: its rows passed over)
-            const size_t b = x.M.swa ? (size_t) (N - lo) * rb
-                                     : (size_t) N * rb + (size_t) (N / KP) * D * pb + (size_t) (N - lo) * 2 * D * pb;
+        if (!x.M.mtp) {   // (a drafter was saved that this start does not run: its rows passed over, their span
+                          //  read off the header - x.M was never load_layer'd, its swa says nothing of the file)
+            const size_t b = f_swa ? (size_t) (N - lo) * rb
+                                   : (size_t) N * rb + (size_t) (N / KP) * D * pb + (size_t) (N - lo) * 2 * D * pb;
             if (!skip(b)) return false;
-        } else if (x.M.swa) {
+        } else if (f_swa) {
             if (!get_ring1((uint8_t*) x.M.kv, x.M.gpu, rb, x.ring)) return false;
         } else {
             if (x.M.res > 0) {

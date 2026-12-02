@@ -31,7 +31,11 @@ constexpr char kMagic[8] = {'H', 'Y', '4', 'C', 'O', 'N', 'V', '2'};
 // The header words after the magic (int64 little endian as they are written): n_file, lo, n_layer, flags, md.
 constexpr int kHeaderWords = 5;
 constexpr int64_t kFlagMtp = 1;          // (the file carries the MTP block's rows, between the trunk and the ring)
-constexpr int64_t kKnownFlags = kFlagMtp;
+constexpr int64_t kFlagMtpSwa = 2;       // (that block was a sliding-window layer: ring rows [lo, n), not latent
+                                         //  rows [0, n) plus pools - the file says in its own words how the block
+                                         //  was written, so a start without a drafter skips the right span of a
+                                         //  pack that declares its MTP layer swa; the packs of today do not)
+constexpr int64_t kKnownFlags = kFlagMtp | kFlagMtpSwa;
 
 // The first position a save's ring rows start at: the lowest position the rings still hold of the conversation
 // [0, end) - ring_lo never drops below it across rewinds (#1091), and the ring itself covers end - rows.
@@ -53,6 +57,7 @@ inline bool load_ok(int64_t n, int64_t n_file, int64_t lo, int64_t n_layer, int6
     if (lo < 0 || lo > n_file) return false;
     if (n_file - lo > ring) return false;
     if ((flags & ~kKnownFlags) != 0) return false;
+    if ((flags & kFlagMtpSwa) != 0 && (flags & kFlagMtp) == 0) return false;   // (the block's swa bit rides it)
     return md >= 0 && md <= n_file;
 }
 
