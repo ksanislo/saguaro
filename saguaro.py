@@ -8860,6 +8860,34 @@ QFN_METAL_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]
 # (stubs_saguaro.cpp's missing() entry points), a 1M Mac conversation is YaRN from its FIRST token - a chat that
 # stays under 262K reads a little duller than a CUDA box's plain-below-262K behaviour, and SAGUARO_YARN_ELASTIC is
 # never written here (generate.cpp's Metal arm refuses it and the configured scaling stays in force anyway).
+# The Mac card's fix 3: the reach is what the Mac's memory carries, not a flat 1M.  The solo session's device
+# carve (the engine's "ring, state, tables" line) sizes its K/V arrays at the max-context ceiling, so the line
+# scales with the context - measured on the 32 GB M2 Max: 6.56 GiB at 262144, 13.00 at 524288, ~26 at 1M, while
+# Metal's share of 32 GB is ~26 GiB: "the load's line at 1M IS the line at 262144" holds only for the lazy
+# tables and the K/V (MP5 part 1), not for this carve, and the 1M start there died plainly ("session state
+# allocation failed").  Until the carve itself grows with the conversation, the menu offers (and --context
+# accepts) a past-262K size only when its carve fits: on a 32 GB Mac the top is 512K - which the card measured
+# loads and answers (YaRN factor 2).
+QFN_METAL_CARVE_GIB_AT_256K = 6.56   # the measured line at the trained context; linear in the ceiling: x2 -> 13.0, x4 -> ~26
+QFN_METAL_CARVE_KEEP_GIB = 6.0       # what the engine and macOS keep beside the carve at load (the card's Mac
+                                     #  had ~4 GiB of room left after the 512K line; 6 keeps the offer honest)
+
+
+def qfn_metal_carve_gib(ctx: int) -> float:
+    """The solo session's device carve at --max-context ctx: the measured 6.56 GiB at 262144, linear in the
+    ceiling (the QSA states size their K/V arrays at it; MP5's lazy tables took the rotation share out of the
+    line, the arrays stayed)."""
+    return QFN_METAL_CARVE_GIB_AT_256K * ctx / QF.YARN_ORIG_CTX
+
+
+def qfn_metal_context_fits(ctx: int, ram_gb: float) -> bool:
+    """Whether a context may be offered to this Mac: at or below the trained 262144 always (the pre-MP5 menu -
+    its line was measured to fit what the menu ever offered), past it only when the carve leaves room inside
+    Metal's share for what the engine keeps beside it.  The card's remedy for a Mac whose 1M start stops with
+    "session state allocation failed": offer what fits - a 32 GB Mac tops at 512K, the 512K line (13.0 GiB)
+    loads and answers there."""
+    return ctx <= QF.YARN_ORIG_CTX or qfn_metal_carve_gib(ctx) <= ram_gb * 1.073741824 * QFN_METAL_SHARE \
+        - QFN_METAL_CARVE_KEEP_GIB
 # A streaming Mac's expert arena, set by the setup: the engine's own sizing reads macOS's free memory at the start, which
 # on a 32 GB M2 Max with apps closed gave 3.8 GB (IQ3_S: 7.7 tok/s) where 12 GB ran at 15 and 15 GB at 13-19 tok/s with
 # no swapping while it answered.  Metal's share of the memory, less what the process holds beside the arena (measured
@@ -8925,11 +8953,16 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
            f"not fit Metal's share of this Mac's {ram:.0f} GB: the experts stream from the SSD (the most-used stay in "
            "an arena); the model's files must be on the internal SSD")
     dflt = 65536 if ram >= 96 else 32768
-    ctx = choose_context(a, prev_ctx, QFN_METAL_CONTEXTS, dflt,
-                         extra={c: "past 256K (YaRN)" for c in QFN_METAL_CONTEXTS if c > QF.YARN_ORIG_CTX},
+    # The Mac card's fix 3: the menu offers a past-262K size only when its session carve fits this Mac's share
+    # (qfn_metal_context_fits) - a 32 GB Mac tops at 512K, because the 1M line (~26 GiB) does not fit its ~26 GiB
+    # of Metal share and the start stops plainly ("session state allocation failed").
+    menus = [c for c in QFN_METAL_CONTEXTS if qfn_metal_context_fits(c, ram)]
+    ctx = choose_context(a, prev_ctx, menus, dflt,
+                         extra={c: "past 256K (YaRN)" for c in menus if c > QF.YARN_ORIG_CTX},
                          intro=["Context length = how much text the model sees at once. Measured on a Mac up to 32K;",
                                 "past that it runs, unmeasured. Past the trained 256K the Mac window rotates with",
-                                "YaRN (from the conversation's first token - the Mac has no elastic switch yet):"])
+                                "YaRN (from the conversation's first token - the Mac has no elastic switch yet),",
+                                "and a size is offered only where its session carve fits this Mac's memory:"])
     # MP5 (g13's item 4, the guard the CUDA path has at its C18 block and the Mac flow lacked): --context N is
     # trusted by choose_context, so a past-262K size the window can honor is checked here before anything is
     # said or written - whole 64K steps up to 1M, refused plainly otherwise, never fitted.
@@ -8939,7 +8972,22 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
              f"{context_label(QF.CONTEXT_MAX)}",
              "--context 524288 (512K) or --context 1048576 (1M), any other whole 64K step up to 1M, "
              "or 262144 or below")
+    # and the card's own guard (fix 3): a size that is a legal step but whose carve does not fit this Mac is
+    # refused too - the engine's stop ("session state allocation failed") is honest but comes after the whole
+    # build, so the setup says it first, with the measured line: the 1M carve is NOT the 262144 one.
+    if ctx > QF.YARN_ORIG_CTX and not qfn_metal_context_fits(ctx, ram):
+        top = max((c for c in QFN_METAL_CONTEXTS if qfn_metal_context_fits(c, ram)), default=QF.YARN_ORIG_CTX)
+        fail(f"{context_label(ctx)} is more context than this {ram:.0f} GB Mac carries: the session carve at "
+             f"--max-context {ctx} is about {qfn_metal_carve_gib(ctx):.0f} GiB of the "
+             f"{ram * 1.073741824 * QFN_METAL_SHARE:.0f} GiB Metal share (measured on a 32 GB Mac: 6.56 GiB at "
+             "262144, 13.00 at 524288, about 26 at 1M - the 1M start stops with 'session state allocation "
+             "failed')",
+             f"--context {top} ({context_label(top)}) or below: past 256K the window rotates with YaRN there "
+             "too, and the bigger Macs get their 1M from this same menu")
     ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == dflt else ""))
+    if ctx > QF.YARN_ORIG_CTX:
+        ok(f"the session's device carve at this ceiling: about {qfn_metal_carve_gib(ctx):.1f} GiB of this Mac's "
+           f"{ram * 1.073741824 * QFN_METAL_SHARE:.0f} GiB Metal share (the load prints its own line)")
     if ctx > QF.YARN_ORIG_CTX:
         ok(f"past {context_label(QF.YARN_ORIG_CTX)}: YaRN - the window's rotation table is built at "
            f"--rope-scale {QF.yarn_scale_text(ctx)} (= {ctx} / {QF.YARN_ORIG_CTX}), --yarn-orig-ctx "

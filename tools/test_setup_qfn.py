@@ -2240,22 +2240,28 @@ class MacContextG13(unittest.TestCase):
         seen = []
 
         def pick(q, intro, opts, idx, yes, *x):
+            seen.clear()
             seen.extend(opts)
             return idx
         with patch.object(maya, "choose", side_effect=pick):
             with tempfile.TemporaryDirectory() as t:
                 cfg = self.setup(Path(t))
-        self.assertEqual([o[0] for o in seen],
-                         [f"{maya.context_label(c)} tokens" for c in maya.QFN_METAL_CONTEXTS])   # (the menu IS the
-        self.assertEqual(max(maya.QFN_METAL_CONTEXTS), maya.QF.CONTEXT_MAX)   #  list, MP5's gate open: 16K ... 1M)
-        self.assertIn(maya.QF.YARN_ORIG_CTX, maya.QFN_METAL_CONTEXTS)         # (the trained context still stands)
-        self.assertEqual(seen[maya.QFN_METAL_CONTEXTS.index(32768)][1], "recommended")  # (a 32 GB Mac: where it
-        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "32768")   #  is today, and stays)
+        self.assertEqual([o[0] for o in seen],   # (the menu IS the fitting list: on the mocked 32 GB Mac the
+                         [f"{maya.context_label(c)} tokens" for c in maya.QFN_METAL_CONTEXTS[:-1]])   #  gate
+        self.assertEqual(seen[-1][0], "512K tokens")                     #  opens 16K ... 512K; no 1M there
+        self.assertEqual(max(maya.QFN_METAL_CONTEXTS), maya.QF.CONTEXT_MAX)   # (the list itself tops at the
+        self.assertIn(maya.QF.YARN_ORIG_CTX, maya.QFN_METAL_CONTEXTS)    #  1M a bigger Mac offers: the same
+        self.assertEqual(seen[maya.QFN_METAL_CONTEXTS.index(32768)][1], "recommended")  # (a 32 GB Mac: where
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "32768")  #  it is today, stays)
+        with patch.object(maya, "choose", side_effect=pick):
+            with tempfile.TemporaryDirectory() as t:
+                self.setup(Path(t), _mem=(128.0, 100.0))
+        self.assertEqual(seen[-1][0], f"{maya.context_label(maya.QF.CONTEXT_MAX)} tokens")   # (128 GB: the 1M)
 
     def test_the_mac_menu_reaches_1m_only_when_the_yarn_args_are_written(self):
-        ctx = max(maya.QFN_METAL_CONTEXTS)
-        with tempfile.TemporaryDirectory() as t:
-            cfg = self.setup(Path(t), context=ctx)
+        ctx = max(maya.QFN_METAL_CONTEXTS)      # (the 1M on a Mac whose share carries its carve - the 32 GB
+        with tempfile.TemporaryDirectory() as t:   #  refusal is MacContextMP5's fitting test)
+            cfg = self.setup(Path(t), context=ctx, _mem=(128.0, 100.0))
         a = cfg["args"]
         self.assertEqual(a[a.index("--max-context") + 1], str(ctx))
         if ctx > maya.QF.YARN_ORIG_CTX:      # (the day the menu grows, the writer has to keep up: the factor
@@ -2577,7 +2583,7 @@ class MacContextMP5(unittest.TestCase):
     config (generate.cpp's Metal arm refuses it: one table for the whole process).  And g13's item 4: --context is
     trusted by choose_context, so a past-262K size must be a whole 64K step up to 1M - refused, not fitted."""
 
-    def run_metal_setup(self, t, ctx, capture=True):
+    def run_metal_setup(self, t, ctx, capture=True, ram=32.0):
         exe, models = t / "build-metal" / "qfn" / "strata", t / "models"
         exe.parent.mkdir(parents=True, exist_ok=True)
         exe.write_bytes(b"x")
@@ -2586,7 +2592,7 @@ class MacContextMP5(unittest.TestCase):
         quiet = [patch("sys.stdout", new=io.StringIO())] if capture else []   # (capture=False: refusal() is
         with contextlib.ExitStack() as stack, patch.object(maya, "ROOT", t), \
                 patch.object(maya, "QFN_PROFILE", t / "no-profile.bin"), \
-                patch.object(maya, "mem_gb", return_value=(32.0, 20.0)), \
+                patch.object(maya, "mem_gb", return_value=(ram, ram * 0.6)), \
                 patch.object(maya, "qfn_metal_streams", return_value=False), \
                 patch.object(maya, "qfn_exe", return_value=exe), \
                 patch.object(maya, "tools_step", return_value=t / "tools"), \
@@ -2608,8 +2614,8 @@ class MacContextMP5(unittest.TestCase):
 
     def test_a_1m_mac_config_writes_the_yarn_triple_and_no_elastic(self):
         with tempfile.TemporaryDirectory() as t:
-            p = self.run_metal_setup(Path(t), 1048576)
-            cfg = json.loads(p.read_text())
+            p = self.run_metal_setup(Path(t), 1048576, ram=128.0)   # (the 1M on a Mac that carries its carve:
+            cfg = json.loads(p.read_text())                         #  the 32 GB refusal is the fitting test)
         self.assertEqual(cfg["backend"], "metal")
         self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "1048576")
         self.assertEqual(cfg["args"][cfg["args"].index("--rope-scaling") + 1], "yarn")
@@ -2646,8 +2652,29 @@ class MacContextMP5(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 with patch.object(maya, "choose_context", return_value=32768) as cc:
                     run_metal_setup_ctx(Path(t), ram)
-                self.assertEqual(cc.call_args.args[2], maya.QFN_METAL_CONTEXTS)
+                self.assertEqual(cc.call_args.args[2],
+                                 [c for c in maya.QFN_METAL_CONTEXTS if maya.qfn_metal_context_fits(c, ram)])
                 self.assertEqual(cc.call_args.args[3], want)   # (the 32K / 64K recommendation, unchanged by MP5)
+
+    def test_the_card_fitting_a_32gb_mac_tops_at_512k_and_refuses_the_1m(self):
+        # fix 3: the load's line scales with --max-context (measured 6.56 GiB at 262144, 13.00 at 524288,
+        # ~26 at 1M against a ~26 GiB Metal share), so the menu and --context follow the memory.
+        self.assertTrue(maya.qfn_metal_context_fits(262144, 32.0))         # (the pre-MP5 menu always stands)
+        self.assertTrue(maya.qfn_metal_context_fits(524288, 32.0))         # (the card measured 512K loading
+        self.assertFalse(maya.qfn_metal_context_fits(1048576, 32.0))       #  and answering: offered; 1M: not)
+        self.assertTrue(maya.qfn_metal_context_fits(1048576, 128.0))       # (the big Macs keep the 1M)
+        with tempfile.TemporaryDirectory() as t:
+            with patch.object(maya, "choose_context", return_value=32768) as cc:
+                run_metal_setup_ctx(Path(t), 32.0)
+            self.assertEqual(cc.call_args.args[2],
+                             [16384, 32768, 65536, 131072, 262144, 524288])   # (the menu: no 1M row on 32 GB)
+            out = refusal(lambda: self.run_metal_setup(Path(t), 1048576, capture=False))
+            self.assertIn("session state allocation failed", out)             # (the measured engine stop, said
+            self.assertIn("--context 524288", out)                            #  before the build, with the top)
+            p = self.run_metal_setup(Path(t), 524288)                         # (512K still writes the triple)
+            a = json.loads(p.read_text())["args"]
+        self.assertEqual(a[a.index("--max-context") + 1], "524288")
+        self.assertEqual(a[a.index("--rope-scale") + 1], "2")
 
 
 def run_metal_setup_ctx(t, ram):

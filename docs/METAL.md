@@ -12,11 +12,12 @@ for now, and picking one stops the setup with that reason.
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
 two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower
-and no draft layer there yet; its Mac figures are on [SPEEDS.md](SPEEDS.md). **Context:** the menu goes from 16384 up to
-the 1M the CUDA / HIP configs reach: at or below the trained 262144 the window rotates with the plain table, past it the
-Mac config writes the YaRN triple and the window rotates with YaRN (static - the per-conversation elastic switch stays
-NVIDIA / AMD). Since MP4 the engine answers two chats at once; the last two sections have both. The window's K/V is
-backed lazily as a conversation grows, so a longer context costs only what a conversation reads.
+and no draft layer there yet; its Mac figures are on [SPEEDS.md](SPEEDS.md). **Context:** the menu goes from 16384 to
+the trained 262144 everywhere, and past it - with YaRN, and as far as this Mac's memory carries the session (512K on a
+32 GB one, the 1M the CUDA / HIP configs reach on the big Macs): at or below 262144 the window rotates with the plain
+table, past it the Mac config writes the YaRN triple and the window rotates with YaRN (static - the per-conversation
+elastic switch stays NVIDIA / AMD). Since MP4 the engine answers two chats at once; the last two sections have both.
+The window's K/V is backed lazily as a conversation grows, so a conversation pays only what it reads.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
@@ -185,18 +186,19 @@ The wait is patient by design - under continuous load a new request can be admit
 the drain re-arms and the refusal repeats, one token per cycle, until the chats quiet; a picture request that sits
 a while beside two busy chats is that, not a hang (it returns what streamed if cancelled).
 
-### A 1M context on the Mac: the window rotates with YaRN (MP5, 1.2.6)
+### Past 256K on the Mac: the window rotates with YaRN, as far as the memory carries (MP5, 1.2.6)
 
-The setup's Mac context menu now reaches the 1M every other engine offers: 512K and 1M sit beside the trained
-262144. Past it the config writes the same YaRN triple the CUDA setup writes - `--rope-scaling yarn`,
-`--rope-scale` (`context / 262144`: 512K writes 2, 1M writes 4), `--yarn-orig-ctx 262144` - and the decode
-window builds its rotation table from that config (`window.cpp` fills `cs_` through `rope_table_rows.hpp`, the
-same angles, correction window and mscale `build_rope_table_range` computes on CUDA; the CPU test
-`qfn_metal_yarn_table_test` holds the Mac's values to CUDA's formula on any machine). At or below 262144 the
-writer says nothing about scaling and the table stays the plain one, exactly as before MP5. `--context N` past
-262144 must be a whole 64K step up to 1M, refused plainly otherwise (the CUDA rule).
+The setup's Mac context menu reaches past the trained 262144: 512K and 1M sit on the list beside it, and the setup
+offers a past-262K size where its session carve fits the Mac's memory (below). Past 262144 the config writes the same
+YaRN triple the CUDA setup writes - `--rope-scaling yarn`, `--rope-scale` (`context / 262144`: 512K writes 2, 1M
+writes 4), `--yarn-orig-ctx 262144` - and the decode window builds its rotation table from that config (`window.cpp`
+fills `cs_` through `rope_table_rows.hpp`, the same angles, correction window and mscale `build_rope_table_range`
+computes on CUDA; the CPU test `qfn_metal_yarn_table_test` holds the Mac's values to CUDA's formula on any machine).
+At or below 262144 the writer says nothing about scaling and the table stays the plain one, exactly as before MP5.
+`--context N` past 262144 must be a whole 64K step up to 1M, refused plainly otherwise (the CUDA rule) - and a size
+whose carve does not fit this Mac is refused too, with the measured line, before the build starts.
 
-Two things to know, both said by the engine at load (`strata metal: the rotation table follows the config's
+Two things to know, the first said by the engine at load (`strata metal: the rotation table follows the config's
 rope scaling: ...`):
 
 - **Static, not elastic.** CUDA's `SAGUARO_YARN_ELASTIC` moves a conversation from plain RoPE to YaRN the moment
@@ -205,20 +207,29 @@ rope scaling: ...`):
   whole process: a 1M Mac is YaRN from the first token, and a chat that stays under 262K reads slightly duller
   than the same chat on a CUDA box. Setting `SAGUARO_YARN_ELASTIC=1` by hand on a Mac changes nothing - the
   engine says so and the configured scaling stays in force.
-- **The 1M ceiling costs nothing at load.** The K/V was already backed lazily as a conversation grows; the
-  rotation table and the M-RoPE table now are too (filled in 32K-row steps as positions are reached), so the
-  load's memory line at `--max-context 1048576` is the line at 262144 - g13's card check, which is Ken's step:
+- **The ceiling costs what the ceiling is.** The K/V, the rotation table and the M-RoPE table are all backed
+  lazily (MP5 part 1: the tables fill in 32K-row steps as positions are reached), so a CONVERSATION pays only
+  what it reads. The session's device carve (the load's "ring, state, tables" line) does scale with
+  `--max-context` - its K/V arrays are sized at the ceiling: measured on the 32 GB M2 Max, 6.56 GiB at 262144,
+  13.00 at 524288, about 26 at 1M, while Metal's share of 32 GB is about 26. So "the load's line at 1M is the
+  line at 262144" is false on a small Mac (its 1M start stops with "session state allocation failed"), and the
+  setup no longer offers what cannot load: a 32 GB Mac tops at 512K - the card measured 512K loads and answers
+  there (YaRN factor 2, a short Q&A and an 11.4K-token recall right); 64 GB and up reach the 1M.
+
+Ken's step, on the 32 GB M2 Max:
 
 ```sh
 ./saguaro.sh --setup --context 262144 && ./saguaro.sh --bench    # note the load's memory line
-./saguaro.sh --setup --context 1048576                           # --context 999999 must be refused
-./saguaro.sh                                                     # the same memory line, plus the
-                                                                 # "rotation table ... yarn" line
-# then one long read: a document past 300K tokens with a needle near its end - the bench sends its own
+./saguaro.sh --setup --context 1048576                           # must be refused with the carve line
+./saguaro.sh --setup --context 524288                            # --context 999999 must be refused too
+./saguaro.sh                                                     # the yarn-table load line; the memory line
+                                                                 # about 2x the 262144 one (the measured 13.00)
+# then one long read inside the 512K: a document with a needle near its end - the bench sends its own
 # (tools/needle_bench.py --lengths 300k --depths 90) - the needle must be found and the answer stay coherent
-# past the 262144 line, and decoding must still stream (a stall-free BT rate at 300K).
+# past the 262144 line, and decoding must still stream (the batch lines at 300K).
 ```
 
-If the answer degrades exactly past 262144 or the needle is lost there, the Mac is rotating with a table the
-config did not set - report the engine log's rotation-table line with it.
+On a Mac of 64 GB or more, run the same with `--context 1048576` instead of 524288: the menu offers the 1M row and
+the carve (about 26 GiB) fits. If the answer degrades exactly past 262144 or the needle is lost there, the Mac is
+rotating with a table the config did not set - report the engine log's rotation-table line with it.
 
