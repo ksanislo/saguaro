@@ -86,6 +86,30 @@ int main() {
         expect(o.chunk == 1, "a one-token chunk stays one token in a gap");
     }
 
+    // the min share (SAGUARO_PRIORITY_LOW_MIN_SHARE): a low read never starves behind a busy high - at least the
+    // floor of a full chunk every turn it runs.  Only for low; a normal read keeps the plain gap scale.
+    {
+        Cfg c;                       // defaults: gap_chunk_scale 0.5, low_min_share 0.25
+        c.gap_chunk_scale = 0.02;    // a hard squeeze: the plain gap chunk would be 41 tokens of a 2048 chunk
+        const pr::Out low = pr::decide({kLow, true, false, 2048}, c);
+        expect(low.chunk == 512, "a low read is floored to 25% of the chunk when the gap scale squeezes harder");
+        const pr::Out norm = pr::decide({kNormal, true, false, 2048}, c);
+        expect(norm.chunk == 41, "a normal read keeps the plain gap scale (the floor is only for low)");
+        c.low_min_share = 0.0;       // off: a low read's gap chunk is the plain scale, floor and all
+        expect(pr::decide({kLow, true, false, 2048}, c).chunk == 41, "low_min_share 0: the floor is off");
+        // the floor is at least one token, so a low read never reads nothing in its turn
+        expect(pr::decide({kLow, true, false, 4}, kDefault).chunk >= 1, "a tiny chunk still advances by at least one");
+    }
+
+    // low_floor() itself: 25% of 2048, the one-token minimum, and 0 when off
+    {
+        Cfg c;
+        expect(pr::low_floor(2048, c) == 512, "low_floor default: 25% of 2048");
+        expect(pr::low_floor(1, c) == 1, "low_floor never drops below one token");
+        c.low_min_share = 0.0;
+        expect(pr::low_floor(2048, c) == 0, "low_floor 0 when the rule is off");
+    }
+
     if (fails == 0) std::printf("priority_reads_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

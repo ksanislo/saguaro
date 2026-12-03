@@ -35,6 +35,11 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
    today's rule (the FIFO's).  The decision is the new header-only `priority_reads.hpp` (pure: no GPU, clock or
    environment), CPU-tested by `priority_reads_test` (registered by construction with the other header-only tests);
    `SAGUARO_PRIORITY_READS` reaches the engine through the inherited environment, and off it is never called.
+- **A minimum share so low reads never starve (P4 step 3, same flag):** while a high stays active a low prompt read
+   still advances by at least `SAGUARO_PRIORITY_LOW_MIN_SHARE` (default 0.25) of a full chunk every turn it runs - a
+   floor on its gap chunk, never below one token - so a high that keeps the cards slows a low read but never freezes
+   it.  0 turns the floor off (a low read takes the plain gap scale); it applies to low only, a normal read keeps the
+   plain gap scale.  `priority_reads_test` pins the floor, its one-token minimum and its off switch.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
