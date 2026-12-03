@@ -6981,7 +6981,8 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
 // averaged over a window: a trial waits - one line says so - while they use kLtBusy CPUs or more over 2 s, goes on
 // (a line again) once they are under kLtQuiet over 3 s, and a round they took a CPU of is measured again; the
 // rounds before stay.  Outside a trial the lane gives back the CPUs they need beyond the free ones (by the last
-// half second: at once), half of its size at most, and takes them again when 1.5 s were quiet.  A process kept to
+// half second: at once), half of its size at most and never under the load's own size, and takes them again when
+// 1.5 s were quiet.  A process kept to
 // part of the CPUs (taskset, a container, an affinity mask) counts its share of the others' work: where they run
 // is not known.  A PC that is never quiet for kLtWaitMax decoded tokens is measured as it is.
 constexpr int kLtTok = 6, kLtAfterBreak = 2, kLtWarm = 32, kLtMinR = 4, kLtMaxR = 40, kLtCheckR = 16;
@@ -7254,7 +7255,8 @@ void lane_tune_token(bool decode) {
             // (free: the logical CPUs past the lane and the waiting thread - the others' first)
             const double o = std::max(lane_tune_others(0.5), lane_tune_others(1.5));
             const int need = o >= 1.0 ? (int) (o - (T.logi - T.pick - 1) + 0.5) : 0;
-            lane_tune_size(std::max((T.pick + 1) / 2, T.pick - std::max(0, need)));
+            // (never under the load's own size where the size kept is above it: no slower than without the trial)
+            lane_tune_size(std::max(std::max((T.pick + 1) / 2, std::min(T.pick, T.load_pick)), T.pick - std::max(0, need)));
             if ((T.active < T.pick) != T.reduced) {
                 T.reduced = T.active < T.pick;
                 if (T.reduced)
