@@ -43,8 +43,9 @@ What is pinned here:
 
   RealStaticPage - the check against serve/'s static page served from a throwaway http.server on localhost:
                    with no API behind it the app stands on its loading screen - the idle state - and the run
-                   must PASS with exit 0. Runs only when this PC has a chromium (and that chromium can reach
-                   a local server: a sandboxed browser that cannot skips, it is not a page break).
+                    must PASS with exit 0. Runs only when this PC has a chromium (and that chromium can reach
+                    a local server: a sandboxed browser that cannot skips, it is not a page break - and so
+                    does one whose preflight probe hangs instead of answering).
 
 Run: /opt/llm/saguaro/.venv/bin/python tools/card_tests/test_page_load.py
 """
@@ -448,12 +449,20 @@ class RealStaticPage(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/web/app.js", timeout=5) as r:
             self.assertEqual(r.status, 200)                    # (the server itself is up: that much needs no browser)
         # a browser this sandboxed that it cannot reach a local server is not a page break - and the check
-        # would report it as one, so probe the route first and skip when nothing arrives
-        probe = subprocess.run([browser, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
-                                f"--user-data-dir={Path(tempfile.gettempdir()) / 'page-load-preflight'}",
-                                "--virtual-time-budget=5000", "--timeout=9000", "--dump-dom", self.base + "/"],
-                               capture_output=True, text=True, timeout=60)
-        shutil.rmtree(Path(tempfile.gettempdir()) / "page-load-preflight", ignore_errors=True)
+        # would report it as one, so probe the route first and skip when nothing arrives. A chromium that
+        # hangs past the probe's timeout is precisely the pathological browser this probe exists to
+        # tolerate, so it skips too (REVIEW-RESULT finding 3) - it must not escape as a test error.
+        preflight = Path(tempfile.gettempdir()) / "page-load-preflight"
+        try:
+            probe = subprocess.run([browser, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
+                                    f"--user-data-dir={preflight}",
+                                    "--virtual-time-budget=5000", "--timeout=9000", "--dump-dom", self.base + "/"],
+                                   capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.skipTest("the chromium preflight hung: it did not finish within 60 s - the check itself "
+                          "cannot run on this box")
+        finally:
+            shutil.rmtree(preflight, ignore_errors=True)
         if 'id="app"' not in probe.stdout:
             self.skipTest(f"the chromium here cannot reach a local http server "
                           f"(sandboxed browser: {len(probe.stdout)} DOM bytes) - the check itself cannot run")
