@@ -585,8 +585,19 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     ref/PERF-LEDGER.md:337-344, 359-379). Two more exact ports live on branches that never merged: the fused
     up+mix hyper-connection kernel (pr/qfn-upmix-sm75: -0.80 % reads, +0.55 % J/read, ref/PERF-LEDGER.md:764-768) and
     the PCIe fetch-overlap port (pr/qfn-fetch-overlap: exact, solo behind in 3/3 rotated pairs,
-    ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
-    n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+     ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
+     n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+ 17. **q36 driver: honest refusals for the not-yet features.** Why: the Qwen3.6-35B-A3B / Ornith-1.5-35B driver
+     (`src/qwen35/q36_engine.cu`, arch `qwen35moe`) is a separate engine path of its own beside Flash-Next's, so
+     Flash-Next's bits cannot move. In 1.3 it is text-only; the save/restore + park verbs, mid-answer pause and
+     elastic context grow land in their own phases (roadmap P2/P3/P4). Until then the serve loop says the plain
+     reason for those control lines instead of the misleading "expected GEN" error, so a server or harness that
+     sends one gets the honest "this engine does not run it yet" rather than a parse complaint.
+     Where: the command dispatch in `Serve::run()` (`src/qwen35/q36_engine.cu`). Switch and default: none (the
+     whole path is already behind `SAGUARO_HAVE_QWEN35` and off on gfx906); the refused lines are PAUSE/RESUME,
+     SAVE/RESTORE/PARK/UNPARK and ELASTIC, each answered with an `ERR <verb>: ...` line so the request fails fast.
+     Gain: none - it is a refusal, not a feature; text answers, the engine protocol and the identity gate are
+     untouched.
 
 ## serve + web
 
