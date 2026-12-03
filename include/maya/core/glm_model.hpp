@@ -258,7 +258,7 @@ public:
     /// the OPEN conversations besides the running ones, the preload counters (issued up, issued down, landed up, landed bytes)
     static void conv_publish(const std::vector<uint8_t>& flags);
     static void conv_others_set(int n);
-    static void conv_reading_set(int n);   // prompts being read now (a computed target's preload waits for them)
+    static void conv_reading_set(int n);   // prompts being read now (the computed targets' preload and the idle pass wait)
     /// CONV_SHADOW: the running sequences (a bit each); a sequence's lru clocks out (a conversation's frozen set) / in
     static void shadow_running_set(uint32_t mask);
     static void shadow_token();   // (CONV_SHADOW_WARM: a decoded token while no prompt is read)
@@ -269,7 +269,7 @@ public:
     static void conv_prefetch_counts(uint64_t out[4]);
     static bool conv_preload_on();
     static uint32_t conv_level_of(int il, int e);   // 0 outside the allocation, else 1..65 (the floor highest)
-    void conv_preload_sync();   // this part: its preload copies landed (before lending)
+    void conv_preload_sync();   // this part: its preload / idle-pass copies landed (before lending)
     void conv_preload_locked(int mode);   // F->mu held; 0 a boundary, 1 beside a prompt read, 2 a read's start
     /// SAGUARO_GLM_IDLE_PREFETCH=1 (X8, F->mu held, the service thread's quiet ring): the published target's
     /// RAM-resident experts into FREE slots over the idle link - the boundary preload's free-slot half, never a

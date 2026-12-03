@@ -279,7 +279,10 @@ void Glm5Model::conv_publish(const std::vector<uint8_t>& flags) {
 bool Glm5Model::conv_preload_on() { return conv_pf_on(); }
 uint32_t Glm5Model::conv_level_of(int il, int e) { return conv_evict_level(il, e); }
 void Glm5Model::conv_preload_sync() {
-    if (conv_pf_on() && dev_ >= 0 && dev_ < 64 && g_conv_pf_stream[dev_] != nullptr)
+    // (the lending calls this before it retires F->bg: the IDLE pass rides the SAME stream, and its stream is set by
+    //  the idle arm alone when CONV_PREFETCH is off - without this test its move in flight at a read's start would
+    //  outlive the sync, stay in F->bg and abort the read.  Both switches off: the stream stays null, nothing syncs)
+    if ((conv_pf_on() || idle_pf_on()) && dev_ >= 0 && dev_ < 64 && g_conv_pf_stream[dev_] != nullptr)
         cudaStreamSynchronize(g_conv_pf_stream[dev_]);
 }
 void Glm5Model::conv_others_set(int n) { g_conv_others.store(n, std::memory_order_relaxed); }
