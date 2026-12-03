@@ -3766,8 +3766,6 @@ static int glm_pack_generate(const Options& o) {
                     GwPart p;
                     p.m = m;
                     gwns::Config cf = base;
-                    cf.reserve_b = (int64_t) (m == &model ? r_env : r_later) << 20;
-                    p.pol = gwns::Policy(cf);
                     char bus[32] = "";
                     std::string why;
                     if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, m->dev_) != cudaSuccess) {
@@ -3775,10 +3773,17 @@ static int glm_pack_generate(const Options& o) {
                         bus[0] = '\0';
                     }
                     p.smp_ok = p.smp->open(bus, self_pid, why);
+                    // the desktop's reserve: a card that drives a display (or one we cannot tell) keeps the setup's
+                    // display rule (3072) at least; SAGUARO_VRAM_GIVEWAY_RESERVE_MIB wins (as QFN's)
+                    const int disp = p.smp_ok ? p.smp->drives_display() : -1;
+                    const double load = m == &model ? r_env : r_later;
+                    const bool given = std::getenv("SAGUARO_VRAM_GIVEWAY_RESERVE_MIB") != nullptr;
+                    cf.reserve_b = (int64_t) (given || disp == 0 ? load : std::max(load, 3072.0)) << 20;
+                    p.pol = gwns::Policy(cf);
                     std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY on CUDA%d (%s): keeps %lld MiB free for the "
                                          "desktop; the elastic expert pool gives way at once and takes back after %.0f s; "
                                          "reads the card through %s\n", m->dev_, bus[0] ? bus : "-",
-                                 (long long) (cf.reserve_b >> 20), cf.hold_s,
+                                 (long long) (p.pol.reserve_now() >> 20), cf.hold_s,
                                  p.smp_ok ? why.c_str() : ("the runtime's free figure (" + why + ")").c_str());
                     gw.push_back(std::move(p));
                 }

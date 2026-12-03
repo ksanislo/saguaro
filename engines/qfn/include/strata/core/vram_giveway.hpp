@@ -4,9 +4,10 @@
 //
 // THE RULE.  The card keeps `reserve` bytes free for the desktop (the engine's --vram-reserve-mib, the setup's
 // display rule).  When other programs grow into that space the cache gives the difference back AT ONCE, in whole
-// segments, never below its floor (the prompt path's buffers).  The reserve it keeps is what the card had free at the
-// first full-size reading, when that is less (the engine's own late allocations - graphs, workspaces - came out of the
-// load's reserve; they are no other program's growth), never below `min_reserve` (the paging floor, vram_policy.hpp).  It takes VRAM back only after the card has had room
+// segments, never below its floor.  The reserve is the configured one (fix 1: the first-reading rule kept only what
+// the start left - 512 MiB on mortar's display card); a shortfall the first reading already shows is the start's own
+// (the engine's late allocations, a load sized for a smaller reserve) and is given back as `start_short`, never blamed
+// on the other programs - only growth past the first reading's others is `others_grew`.  It takes VRAM back only after the card has had room
 // past reserve + margin for `hold` seconds in a row with the others not growing, at most `take_max` a round.  A give
 // that comes soon after a take (the other program wanted that VRAM after all) doubles the hold, up to `hold_max`; a
 // long quiet stretch halves it again.  No driver on either vendor pushes a signal, hence the sampling.
@@ -21,7 +22,6 @@ inline constexpr int64_t kMiB = int64_t(1) << 20;
 
 struct Config {
     int64_t reserve_b = 3072 * kMiB;        ///< free VRAM kept for the desktop
-    int64_t min_reserve_b = 512 * kMiB;     ///< ...at least, whatever the first reading found
     int64_t margin_b = 512 * kMiB;          ///< a take-back only maps VRAM free past reserve + margin (hysteresis)
     double hold_s = 45.0;                   ///< room must last this long before a take-back
     double hold_max_s = 600.0;              ///< the hold's ceiling after repeated give/take
@@ -54,6 +54,7 @@ enum class Why : int {
     Full,        ///< full size
     Give,        ///< free VRAM under the reserve: give the shortfall back
     GiveAtMin,   ///< the same, stopped at the floor
+    StartShort,  ///< the start itself left less free than the reserve: given back, no other program blamed
     AtMin,       ///< short, but the cache is at its floor already
     Settling,    ///< short, but the last give has not shown in the driver's count yet
     Hold,        ///< room past the margin, waiting out the hold
@@ -68,6 +69,7 @@ inline const char* why_name(Why w) {
         case Why::Full: return "full";
         case Why::Give: return "others_grew";
         case Why::GiveAtMin: return "others_grew_at_floor";
+        case Why::StartShort: return "start_short";
         case Why::AtMin: return "at_floor";
         case Why::Settling: return "settling";
         case Why::Hold: return "holding";
@@ -92,7 +94,7 @@ public:
     const Config& config() const { return c_; }
     double hold_now_s() const { return hold_; }
     /// The reserve in force: the configured one, or the first full-size reading's free VRAM when that was less.
-    int64_t reserve_now() const { return reserve_ >= 0 ? reserve_ : c_.reserve_b; }
+    int64_t reserve_now() const { return c_.reserve_b; }
     int64_t gives() const { return gives_; }
     int64_t takes() const { return takes_; }
 
@@ -114,9 +116,15 @@ public:
             if (last_others_ >= 0 && s.others_b - last_others_ >= c_.others_jump_b) calm_since_ = -1.0;
             last_others_ = s.others_b;
         }
-        if (reserve_ < 0 && k.now_b >= k.max_b)
-            reserve_ = std::max(std::min(c_.min_reserve_b, c_.reserve_b), std::min(free_b, c_.reserve_b));
         const int64_t reserve = reserve_now();
+        if (!seen_) {   // the first reading: the others it shows are the baseline, a shortfall then is the start's
+            seen_ = true;
+            base_others_ = s.others_b;
+            start_short_ = reserve > free_b;
+        }
+        // others' growth since the first reading decides the blame (unknown others: a shortfall after a give is theirs)
+        const bool others_grew = s.others_b >= 0 && base_others_ >= 0 ? s.others_b - base_others_ >= c_.others_jump_b
+                                                                       : !start_short_ || gives_ > 0;
         int64_t short_b = reserve - free_b;
         if (short_b > 0) {
             calm_since_ = -1.0;
@@ -134,7 +142,8 @@ public:
             const int64_t give = (short_b + step - 1) / step * step;
             d.act = Act::Give;
             d.target_b = std::max(k.min_b, k.now_b - give);
-            d.why = k.now_b - give < k.min_b ? Why::GiveAtMin : Why::Give;
+            d.why = !others_grew && start_short_ ? Why::StartShort
+                  : k.now_b - give < k.min_b ? Why::GiveAtMin : Why::Give;
             return d;
         }
         if (k.now_b >= k.max_b) {
@@ -184,7 +193,8 @@ public:
 private:
     Config c_;
     double hold_;
-    int64_t reserve_ = -1;   // (set at the first full-size reading)
+    bool seen_ = false, start_short_ = false;
+    int64_t base_others_ = -1;   // (the first reading's others)
     double calm_since_ = -1.0;
     double last_give_t_ = -1.0;
     double last_take_t_ = -1.0;

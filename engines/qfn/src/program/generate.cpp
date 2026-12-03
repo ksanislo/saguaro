@@ -7419,10 +7419,20 @@ int main(int argc, char** argv) {
     }
     // SAGUARO_VRAM_GIVEWAY: one GPU whose cache gives through no VMM range of its own (no VRAM follow, no --kv-grow, no
     // elastic slots) gets the segments, so the give-way has something to resize; elsewhere the give path does it
-    if (giveway_env() && !o.vram_elastic && o.serve && !multi_gpu && o.batch == 0 && !vram_follow_on &&
-        !strata::core::ExpertCache::vmm_requested() && o.peer_device < 0) {
-        std::fprintf(stderr, "saguaro generate: SAGUARO_VRAM_GIVEWAY: the expert cache in segments (--vram-elastic)\n");
-        o.vram_elastic = true;
+    // (fix 1, item 4: every condition that keeps it from the segments is said, so a card log shows which one)
+    if (giveway_env() && !o.vram_elastic) {
+        const char* no = !o.serve ? "not --serve"
+                       : vram_follow_on ? nullptr   // (the give path: no segments needed)
+                       : multi_gpu ? "a layer split (one cache per GPU)"
+                       : o.batch > 0 ? "--batch (the batch slots' give path only)"
+                       : strata::core::ExpertCache::vmm_requested() ? "the cache is in --kv-grow's VMM range"
+                       : o.peer_device >= 0 ? "--peer-device" : "";
+        if (no != nullptr && no[0] == '\0') {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_VRAM_GIVEWAY: the expert cache in segments (--vram-elastic)\n");
+            o.vram_elastic = true;
+        } else if (no != nullptr) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_VRAM_GIVEWAY: no segments for the expert cache: %s\n", no);
+        }
     }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.  NVIDIA and HIP (ROCm 6+ VMM;
@@ -7558,6 +7568,16 @@ int main(int argc, char** argv) {
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "saguaro generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
+        // the ONE line that says how the cache can be resized live (the VRAM give-way's card test reads it)
+        std::string seg_no;
+        std::fprintf(stderr, "saguaro generate: expert cache mode: %s\n",
+                     xcache.segmented() ? ("segments of " + std::to_string(xcache.segment_bytes() >> 20) +
+                                           " MiB (--vram-elastic: resizable live)").c_str()
+                     : xcache.vmm_range() != nullptr ? "VMM arena (the give path / --kv-grow: resizable live)"
+                     : (std::string("static, one allocation (") +
+                        (o.vram_elastic && !strata::core::ExpertCache::segments_available(seg_no) ? seg_no
+                         : o.vram_elastic ? std::string("--vram-elastic asked, segments not opened")
+                         : std::string("no --vram-elastic, no VMM arena")) + ")").c_str());
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
@@ -15248,6 +15268,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             gwns::Decision d;
             std::string said, refused;     // the last GIVEWAY state said, the last refusal said
             int64_t gave_b = 0, took_b = 0, moved = 0;
+            bool clamp_said = false;
+            int64_t top0 = -1;                           // the give path's loan line before the give-way moved it up
+            std::vector<std::pair<PfPart*, int32_t>> first0;   // ...and each loan's start then
         };
         std::vector<GwCard> gw;
         const bool gw_seg = !give_on && xcache.segmented();   // (the give path wins where both exist)
@@ -15281,10 +15304,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                     c.k = k;
                     c.dev = gw_seg ? 0 : eslot_dev(k);
                     gwns::Config cf = base;
-                    const int64_t later = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
-                    cf.reserve_b = (reserve_env > 0 ? reserve_env : (k == 0 ? (int64_t) o.vram_reserve_mib : later)) << 20;
-                    cf.min_reserve_b = (int64_t) strata::core::vram::safe_floor_mib() << 20;   // (the paging floor)
-                    c.pol = gwns::Policy(cf);
                     char bus[32] = "";
                     std::string why;
                     if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, c.dev) != cudaSuccess) {
@@ -15292,17 +15311,97 @@ vs.d_skip_usage = gs.d_skip_usage;
                         bus[0] = '\0';
                     }
                     c.smp_ok = c.smp->open(bus, self_pid, why);
+                    // the desktop's reserve (fix 1): the load's reserve is what the CACHE was sized against (the HIP floor
+                    // made mortar's 1024) - a card that drives a display, or one we cannot tell, keeps the setup's
+                    // display rule (saguaro.py gpu_reserve_mib: 3072) free for the desktop; a headless card the load's
+                    const int disp = c.smp_ok ? c.smp->drives_display() : -1;
+                    const int64_t later = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
+                    const int64_t load_mib = k == 0 ? (int64_t) o.vram_reserve_mib : later;
+                    const int64_t desk_mib = reserve_env > 0 ? reserve_env : disp == 0 ? load_mib : std::max<int64_t>(load_mib, 3072);
+                    cf.reserve_b = desk_mib << 20;
+                    c.pol = gwns::Policy(cf);
                     std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY on CUDA%d (%s): keeps %lld MiB free for the "
-                                         "desktop (less if the start left less, never under %lld); gives the expert cache back at once as other "
-                                         "programs grow, takes it back after %.0f s of room past %lld MiB more; resizes through %s; reads the card "
-                                         "through %s\n", c.dev, bus[0] ? bus : "-", (long long) (cf.reserve_b >> 20),
-                                 (long long) (cf.min_reserve_b >> 20), cf.hold_s, (long long) (cf.margin_b >> 20),
+                                         "desktop (%s; the cache was sized at load for %lld); gives the expert cache back at "
+                                         "once as other programs grow, takes it back after %.0f s of room past %lld MiB more; "
+                                         "resizes through %s; reads the card through %s\n", c.dev, bus[0] ? bus : "-",
+                                 (long long) desk_mib,
+                                 reserve_env > 0 ? "SAGUARO_VRAM_GIVEWAY_RESERVE_MIB"
+                                 : disp == 1 ? "the card drives a display" : disp == 0 ? "no display: the load's reserve"
+                                 : "display not known: the desktop rule",
+                                 (long long) load_mib, cf.hold_s, (long long) (cf.margin_b >> 20),
                                  gw_seg ? "--vram-elastic's segments" : "the give path's VMM arena",
                                  c.smp_ok ? why.c_str() : ("the runtime's free figure (" + why + ")").c_str());
                     gw.push_back(std::move(c));
                 }
             }
         }
+        // fix 1 (mortar 12-03: the give path stopped 800 MiB into a 7.3 GiB cache): on the give path the prompt loan sits
+        // at the cache's top and never gives - with a 16384-token chunk it was 2045 slots, ~85% of the cache.  A squeezed
+        // card moves the loan line up instead: the loan's lower slots give their experts and VRAM, and the next read lends
+        // a smaller chunk (the lend halves it until it fits, #2090) - down to SAGUARO_VRAM_GIVEWAY_MIN_CHUNK tokens (1024).
+        // The trade: a long prompt reads in smaller chunks, so the streamed experts are read more often (slower reads)
+        // while the other program holds the VRAM; decode loses only the experts.  The take-back fills the loan's slots
+        // last and then puts the line back.
+        static const int64_t gw_min_chunk = std::max<int64_t>(256, elastic_slots_env("SAGUARO_VRAM_GIVEWAY_MIN_CHUNK", 1024));
+        auto gw_loan_cap = [&](const Give& v) -> int64_t {   // the highest the loan line may go on v's cache (v.top: none)
+            int64_t cap = -1;
+            for (PfPart& p : pf_parts)
+                if (p.cache == v.cache && p.first >= 0) {
+                    const int64_t c1 = v.cache->slots() - part_slots(p, gw_min_chunk);
+                    cap = cap < 0 ? c1 : std::min(cap, c1);
+                }
+            return cap > v.top ? cap : v.top;
+        };
+        auto gw_loan_give = [&](GwCard& c, int64_t need) -> int64_t {   // chunks released to the driver
+            Give& v = gv[c.k];
+            strata::core::ExpertCache& xc = *v.cache;
+            strata::core::VmmRange& r = *xc.vmm_range();
+            const int64_t G = (int64_t) r.granularity();
+            if (G <= 0 || need <= 0 || !lazy_fly.empty()) return 0;
+            for (const PfPart& p : pf_parts) if (p.cache == v.cache && !p.lent.empty()) return 0;
+            const int64_t cap = gw_loan_cap(v);
+            if (cap <= v.top) return 0;
+            auto chunks_in = [&](int64_t a, int64_t b) {   // mapped chunks wholly inside slots [a, b)
+                int64_t n = 0;
+                for (int64_t q = (int64_t) ((xc.slot_offset(a) + G - 1) / G); q < (int64_t) (xc.slot_offset(b) / G); ++q)
+                    n += r.mapped(q) ? 1 : 0;
+                return n;
+            };
+            const int64_t had = chunks_in(v.lo, v.top);
+            int64_t nt = v.top;
+            while (nt < cap && chunks_in(v.lo, nt) - had < need) nt = std::min(cap, nt + 16);
+            const strata::core::OnDevice on(v.dev);
+            apply_pending(true);
+            if (strata::core::device_sync() != cudaSuccess) return 0;
+            if (c.top0 < 0) {
+                c.top0 = v.top;
+                c.first0.clear();
+                for (PfPart& p : pf_parts) if (p.cache == v.cache && p.first >= 0) c.first0.emplace_back(&p, p.first);
+            }
+            std::vector<int32_t> out;   // the loan's lower slots' experts become misses (the lend would evict them too)
+            for (size_t i = (size_t) v.lb * (size_t) g.n_expert; i < (size_t) v.le * (size_t) g.n_expert; ++i)
+                if (host_res[i] >= v.top && host_res[i] < nt) {
+                    host_res[i] = strata::core::kNotResident;
+                    out.push_back((int32_t) i);
+                }
+            if (!out.empty() && !give_upload(v)) return 0;
+            v.top = nt;
+            for (PfPart& p : pf_parts)
+                if (p.cache == v.cache && p.first >= 0 && p.first < nt) { p.first = (int32_t) nt; p.first_now = -1; }
+            (void) give(c.k, need);   // (enough mapped chunks in [lo, top) now: it only unmaps them into the budget)
+            const int64_t freed = strata::core::qsa_slot_budget_release(v.dev, need);
+            if (freed > 0) strata::core::device_sync();
+            for (const int32_t i : out) srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+            return freed;
+        };
+        auto gw_loan_back = [&](GwCard& c) {   // the hole is filled again: the loan line goes back down
+            Give& v = gv[c.k];
+            if (c.top0 < 0 || v.lo < v.top) return;
+            v.lo = v.top = c.top0;
+            for (auto& [p, f] : c.first0) { p->first = f; p->first_now = -1; }
+            c.top0 = -1;
+            c.first0.clear();
+        };
         // card c's cache: mapped bytes, its full size, its floor and its resize unit, and the slots that hold experts
         auto gw_cache = [&](const GwCard& c, int64_t& live_slots, int64_t& full_slots) -> gwns::Cache {
             gwns::Cache k;
@@ -15322,7 +15421,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int64_t c_floor = (int64_t) ((xc.slot_offset(give_floor) + G - 1) / G), c_lo = (int64_t) (xc.slot_offset(v.lo) / G);
             const int64_t c_top = (int64_t) (xc.slot_offset(v.top) / G);
             int64_t givable = 0, holes = 0;
-            for (int64_t q = std::min(c_floor, c_top); q < c_top; ++q) givable += r.mapped(q) ? 1 : 0;
+            const int64_t c_cap = (int64_t) (xc.slot_offset(gw_loan_cap(v)) / G);   // (the loan's givable part too)
+            for (int64_t q = std::min(c_floor, c_top); q < std::max(c_top, c_cap); ++q) givable += r.mapped(q) ? 1 : 0;
             for (int64_t q = c_lo; q < c_top; ++q) holes += r.mapped(q) ? 0 : 1;
             k.now_b = r.mapped_count() * G;
             k.max_b = k.now_b + holes * G;
@@ -15352,9 +15452,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (scan) {
                 c.scan_next = now + std::chrono::milliseconds(gw_scan_ms);
                 if (r.others_b >= 0) c.r.top = r.top;
+                if (r.others_raw_b > r.others_b && !c.clamp_said) {   // (vram_others.hpp bound_others: said once)
+                    c.clamp_said = true;
+                    std::fprintf(stderr, "saguaro serve: VRAM give-way on CUDA%d: the per-process counters sum to %lld MiB, "
+                                         "more than the card's %lld MiB in use less this engine's %lld: they are clamped "
+                                         "to that (the card figure decides; process names are a hint)\n", c.dev,
+                                 (long long) (r.others_raw_b >> 20), (long long) (r.used_b >> 20),
+                                 (long long) (std::max<int64_t>(0, r.self_b) >> 20));
+                }
             }
             c.r.ok = r.ok; c.r.total_b = r.total_b; c.r.used_b = r.used_b;
             if (r.others_b >= 0) c.r.others_b = r.others_b;
+            if (!gw_seg) gw_loan_back(c);   // (a batch settle's take_back may have filled the hole meanwhile)
             int64_t live = 0, full = 0;
             gwns::Sample sm;
             sm.t_s = t;
@@ -15387,7 +15496,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (d.act == gwns::Act::Give) {
                         const int64_t n = (ck.now_b - d.target_b + G - 1) / G;
                         const int64_t moved_before = v.moved;
-                        const int64_t freed = free_to_driver(c.k, n, true);
+                        int64_t freed = free_to_driver(c.k, n, true);
+                        if (freed < n) freed += gw_loan_give(c, n - freed);   // (below the loan line was not enough)
                         moved = v.moved - moved_before;
                         after = ck.now_b - freed * G;   // (budget spare counts: that VRAM reached the driver too)
                         ok = freed > 0;
@@ -15402,6 +15512,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             gw_take_fresh = true;   // (new chunks straight from the driver: the slots' budget is not grown)
                             (void) take_back(c.k, (d.target_b - ck.now_b) / G);
                             gw_take_fresh = false;
+                            gw_loan_back(c);
                             after = rg.mapped_count() * G;
                             ok = after > ck.now_b;
                             if (!ok) e = std::string("the driver gave no VRAM: ") + strata::core::vmm_last_error();

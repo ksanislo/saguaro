@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -36,7 +37,23 @@ struct Reading {
     int64_t others_b = -1;   ///< the other processes (-1: not known this round)
     int64_t self_b = -1;     ///< this process, as the driver counts it (-1: not known)
     std::vector<ProcUse> top;   ///< the other processes, largest first (at most 4)
+    int64_t others_raw_b = -1;  ///< the per-process sum before bound_others (> others_b: it was clamped)
 };
+
+/// The invariant the per-process figures must keep: the others hold at most what the card has in use less this
+/// process (sysfs / NVML's card figure is the truth; per-process counters double-count shared buffers on some
+/// kernels).  Clamps others_b to it and scales `top` down by the same factor; true when it had to.
+inline bool bound_others(Reading& r) {
+    if (r.others_b < 0 || r.used_b < 0) return false;
+    r.others_raw_b = r.others_b;
+    const int64_t self = r.self_b >= 0 && r.self_b <= r.used_b ? r.self_b : 0;
+    const int64_t cap = r.used_b - self;
+    if (r.others_b <= cap) return false;
+    const double f = r.others_b > 0 ? (double) cap / (double) r.others_b : 0.0;
+    for (ProcUse& p : r.top) p.bytes = (int64_t) ((double) p.bytes * f);
+    r.others_b = cap;
+    return true;
+}
 
 /// "0000:03:00.0", lower case, a 4-digit domain - CUDA, HIP, NVML and sysfs spell the same bus id differently
 /// ("00000000:03:00.0", upper case hex).  "" for something that is not a bus id.
@@ -59,7 +76,8 @@ struct FdInfo {
     std::string pdev;
     uint64_t client_id = 0;
     bool has_client = false;
-    int64_t vram_b = -1;
+    int64_t vram_b = -1;     ///< what this client holds in VRAM of its own (resolved by parse_fdinfo)
+    int64_t memory_b = -1, resident_b = -1, total_b = -1, shared_b = -1;   ///< the raw drm-*-vram fields
 };
 
 /// "123 KiB" / "4 MiB" / "5 GiB" / "77" (bytes) -> bytes; -1 when it is not a number.
@@ -100,12 +118,19 @@ inline bool parse_fdinfo(const std::string& text, FdInfo& out) {
             out.client_id = std::strtoull(val, nullptr, 10);
             out.has_client = true;
             drm = true;
-        } else if (key == "drm-memory-vram") {   // (older kernels; 6.9+ also print drm-resident-vram, the same figure)
-            out.vram_b = parse_size(val);
-        } else if (key == "drm-resident-vram" && out.vram_b < 0) {
-            out.vram_b = parse_size(val);
+        } else if (key == "drm-memory-vram") {   // (the legacy field: resident, shared buffers included)
+            out.memory_b = parse_size(val);
+        } else if (key == "drm-resident-vram") {
+            out.resident_b = parse_size(val);
+        } else if (key == "drm-total-vram") {
+            out.total_b = parse_size(val);
+        } else if (key == "drm-shared-vram") {   // (buffers shared with other clients - a compositor imports every
+            out.shared_b = parse_size(val);       //  window's: counting them per client multiplies them)
         }
     }
+    // resident VRAM, never the GTT / system regions, less what it shares with other clients (counted with none)
+    out.vram_b = out.resident_b >= 0 ? out.resident_b : out.memory_b >= 0 ? out.memory_b : out.total_b;
+    if (out.vram_b >= 0 && out.shared_b > 0) out.vram_b = std::max<int64_t>(0, out.vram_b - out.shared_b);
     return drm;
 }
 
@@ -122,12 +147,13 @@ inline void sum_clients(std::vector<FdSeen> seen, const std::string& pci, int se
     self_b = 0;
     others_b = 0;
     per_pid.clear();
-    std::map<uint64_t, bool> counted;
+    std::map<std::pair<std::string, uint64_t>, bool> counted;   // (client ids are per DRM device)
     for (const FdSeen& f : seen) {
         if (f.info.vram_b < 0 || !f.info.has_client) continue;
-        if (!f.info.pdev.empty() && f.info.pdev != pci) continue;
-        if (counted.count(f.info.client_id)) continue;
-        counted[f.info.client_id] = true;
+        if (f.info.pdev != pci) continue;   // (another card, or a file that does not say: an iGPU's must not count)
+        const auto key = std::make_pair(f.info.pdev, f.info.client_id);
+        if (counted.count(key)) continue;
+        counted[key] = true;
         if (f.pid == self_pid) {
             self_b += f.info.vram_b;
         } else {
@@ -209,6 +235,41 @@ public:
     Kind kind() const { return kind_; }
     const char* kind_name() const { return kind_ == Kind::Amd ? "amdgpu" : kind_ == Kind::Nvml ? "nvml" : "none"; }
 
+    /// Whether the card drives a display: 1 yes, 0 no, -1 not known.  AMD: any connector of its DRM card node
+    /// "connected" in sysfs; NVIDIA: NVML's display mode / active.
+    int drives_display() const {
+#if defined(__linux__)
+        if (kind_ == Kind::Amd) {
+            DIR* d = opendir((dev_ + "/drm").c_str());
+            if (d == nullptr) return -1;
+            int any = 0;
+            while (dirent* e = readdir(d)) {
+                if (std::strncmp(e->d_name, "card", 4) != 0) continue;
+                const std::string card = dev_ + "/drm/" + e->d_name;
+                DIR* c = opendir(card.c_str());
+                if (c == nullptr) continue;
+                while (dirent* k = readdir(c)) {
+                    std::string st;
+                    if (std::strncmp(k->d_name, e->d_name, std::strlen(e->d_name)) == 0 && k->d_name[std::strlen(e->d_name)] == '-' &&
+                        read_text(card + "/" + k->d_name + "/status", st, 32) && st.rfind("connected", 0) == 0)
+                        any = 1;
+                }
+                closedir(c);
+            }
+            closedir(d);
+            return any;
+        }
+        if (kind_ == Kind::Nvml) {
+            int on = 0, mode = 0;
+            const bool a = disp_active_ != nullptr && disp_active_(dev_h_, &on) == 0;
+            const bool m = disp_mode_ != nullptr && disp_mode_(dev_h_, &mode) == 0;
+            if (!a && !m) return -1;
+            return (a && on) || (m && mode) ? 1 : 0;
+        }
+#endif
+        return -1;
+    }
+
     /// One reading.  `scan` also walks the processes (AMD: /proc/*/fd -> /dev/dri, then fdinfo; NVML: the running
     /// processes); without it `others_b` stays -1.  The whole-card figures are cheap (two small files, one call).
     Reading read(bool scan) {
@@ -219,6 +280,7 @@ public:
                 return Reading();
             r.ok = true;
             if (scan) scan_amd(r);
+            (void) bound_others(r);
         } else if (kind_ == Kind::Nvml) {
             struct Mem { unsigned long long total, free, used; } m{};
             if (mem_info_(dev_h_, &m) != 0) return Reading();
@@ -226,6 +288,7 @@ public:
             r.used_b = (int64_t) m.used;
             r.ok = true;
             if (scan) scan_nvml(r);
+            (void) bound_others(r);
         }
 #else
         (void) scan;
@@ -304,6 +367,8 @@ private:
         shutdown_ = (Ret (*)()) sym("nvmlShutdown");
         auto by_pci = (Ret (*)(const char*, void**)) sym("nvmlDeviceGetHandleByPciBusId_v2");
         mem_info_ = (Ret (*)(void*, void*)) sym("nvmlDeviceGetMemoryInfo");
+        disp_active_ = (Ret (*)(void*, int*)) sym("nvmlDeviceGetDisplayActive");
+        disp_mode_ = (Ret (*)(void*, int*)) sym("nvmlDeviceGetDisplayMode");
         compute_ = (Ret (*)(void*, unsigned int*, ProcInfo*)) sym("nvmlDeviceGetComputeRunningProcesses_v3");
         if (compute_ == nullptr) compute_ = (Ret (*)(void*, unsigned int*, ProcInfo*)) sym("nvmlDeviceGetComputeRunningProcesses_v2");
         graphics_ = (Ret (*)(void*, unsigned int*, ProcInfo*)) sym("nvmlDeviceGetGraphicsRunningProcesses_v3");
@@ -354,6 +419,8 @@ private:
 #if defined(__linux__)
     Ret (*shutdown_)() = nullptr;
     Ret (*mem_info_)(void*, void*) = nullptr;
+    Ret (*disp_active_)(void*, int*) = nullptr;
+    Ret (*disp_mode_)(void*, int*) = nullptr;
     Ret (*compute_)(void*, unsigned int*, ProcInfo*) = nullptr;
     Ret (*graphics_)(void*, unsigned int*, ProcInfo*) = nullptr;
 #endif

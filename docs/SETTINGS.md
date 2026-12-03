@@ -492,16 +492,20 @@ held: a game or a browser started on the same card later finds it full (AMD's dr
 and both stall; NVIDIA's refuses the other program's allocation). With the give-way on, the engine reads the card about
 once a second - AMD through the kernel's counters (`mem_info_vram_used`, and each process's `drm-memory-vram` in
 `/proc/<pid>/fdinfo`: the HIP runtime's own free figure does not count a game's graphics buffers), NVIDIA through NVML
-(opened at run time; without it the runtime's free figure) - and keeps the reserve (`--vram-reserve-mib`, the setup's
-3072 MiB where a desktop may run) free for the other programs. Where the start itself left less free (the engine's
-own graphs and workspaces come out of the load's reserve), what it left is the reserve from then on - never under
-512 MiB (1024 on Windows), the paging floor:
+(opened at run time; without it the runtime's free figure; per-process counters are clamped to what the card has in
+use less the engine, since some kernels count shared buffers in every process) - and keeps the desktop's reserve free
+for the other programs: 3072 MiB on a card that drives a display (or one it cannot tell - the setup's display rule),
+`--vram-reserve-mib` on a headless one, `SAGUARO_VRAM_GIVEWAY_RESERVE_MIB` wins. When the start itself left less free
+(the cache was sized for a smaller load reserve, or the engine's own late allocations took some), that shortfall is
+given back at once too, logged as `start_short` - never blamed on other programs:
 
 - **Give, at once:** when they grow into the reserve the cache gives the shortfall back in whole pieces (512 MiB
   segments, or 256 MiB on the give path) - the hottest experts of what it gives up first move into the slots of the
   coldest it keeps, the rest compute from their RAM (or file) bytes like any expert outside the cache: slower, never
-  different. Never below the prompt path's floor. Solo, at the next decode window; with `--batch`, at the card's next
-  quiet moment; a prompt being read finishes first (its buffers are on loan from the cache).
+  different. Solo, at the next decode window; with `--batch`, at the card's next quiet moment; a prompt being read
+  finishes first (its buffers are on loan from the cache). Past the slots below the prompt loan, the loan line itself
+  moves up: the next reads lend a smaller chunk, down to `SAGUARO_VRAM_GIVEWAY_MIN_CHUNK` tokens (1024) - long
+  prompts then read slower (each chunk streams the experts again) while the other program holds the VRAM.
 - **Take back, later:** once the card has had room past the reserve + 512 MiB for 45 s with the other programs not
   growing, 2 GiB a round, refilled with the hottest experts it lacks; between answers and while idle, never inside one.
   A give soon after a take doubles the wait (up to 600 s), a long quiet stretch halves it again.
@@ -2263,7 +2267,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_ELASTIC_IDLE` | off (needs `ELASTIC_SLOTS` + `_GIVE`, CUDA) | each slot starts at its first cells plus `SAGUARO_ELASTIC_IDLE_SPARE_MIB` (64) and takes the rest from the expert cache as it grows; a slot idle for `SAGUARO_ELASTIC_IDLE_S` seconds parks its conversation and hands its VRAM back (the engine's `BIDLE` line; the server routes it). The same tokens |
 | `SAGUARO_ELASTIC_IDLE_S` | 120 | the seconds a slot may sit idle before `ELASTIC_IDLE` parks it (the T4 setups run 300) |
 | `SAGUARO_VRAM_GIVEWAY` | off (opt-in until card-tested) | the expert cache gives VRAM to the other programs on its card as they grow and takes it back once they have left it free a while - see "The expert pool gives way to the desktop" above. The same tokens (a given-up expert computes from its RAM / file bytes, as any miss) |
-| `SAGUARO_VRAM_GIVEWAY_RESERVE_MIB` | `--vram-reserve-mib` | the free VRAM the give-way keeps for the desktop on each card (a split's later cards: `--vram-reserve-later-mib`) |
+| `SAGUARO_VRAM_GIVEWAY_RESERVE_MIB` | 3072 on a card that drives a display (or cannot tell), else `--vram-reserve-mib` (`--vram-reserve-later-mib` on a split's later cards) | the free VRAM the give-way keeps for the desktop on each card. `SAGUARO_VRAM_GIVEWAY_MIN_CHUNK` (1024): the smallest prompt chunk the loan line may move up to |
 | `SAGUARO_VRAM_GIVEWAY_HOLD_S` | 45 | the seconds the card must have room past the reserve + `SAGUARO_VRAM_GIVEWAY_MARGIN_MIB` (512) before the cache takes VRAM back; a give soon after a take doubles it (up to 600 s). `SAGUARO_VRAM_GIVEWAY_TAKE_MIB` (2048): the most one take-back round maps; `SAGUARO_VRAM_GIVEWAY_POLL_MS` (1000) / `_SCAN_MS` (5000): how often the card and its processes are read |
 | `SAGUARO_KV_VRAM_ELASTIC` | on | the solo session's VRAM pools and pooled keys grow with its context (`session_vram_fit`) instead of being carved for `--max-context` at load; `0`: off. The same tokens |
 | `SAGUARO_NUMA_PLACE` | off (opt-in) | multi-socket PCs: place the experts' RAM copies and the prompt buffers on the GPU's NUMA node; `bind` also pins the reading threads there. The same tokens |

@@ -73,7 +73,7 @@ int main() {
     {
         Policy p;
         Decision d = p.decide(at(-1, 10 * G, 0), cache(10 * G));      // the first reading: 4 GiB free
-        check(d.act == Act::None && p.reserve_now() == 3 * G, "the configured reserve when the start left more");
+        check(d.act == Act::None && p.reserve_now() == 3 * G, "the configured reserve");
         d = p.decide(at(0, 10 * G, 3 * G), cache(10 * G));             // 1 GiB free: give 2 GiB
         check(d.act == Act::Give && d.target_b == 8 * G, "give 2 GiB");
         p.applied(d, 0, 10 * G, 8 * G);
@@ -103,16 +103,16 @@ int main() {
         check(p.hold_now_s() == 45.0, "a long quiet stretch halves the hold");
     }
     {
-        // the engine's own late allocations took 600 MiB of the load's reserve: the first full-size reading's free
-        // VRAM is the reserve from then on - nothing given at the start, the others' growth past it is
+        // the start left only 2472 MiB free (late allocations, a load sized for a smaller reserve): the configured
+        // reserve still holds - the shortfall goes back as start_short, the others' later growth as others_grew
         Policy p;
         Decision d = p.decide(at(0, 10 * G, 0, 3672 * M), cache(10 * G));
-        check(d.act == Act::None && p.reserve_now() == 2472 * M, "the first reading's free VRAM is the reserve");
-        d = p.decide(at(1, 10 * G, 1 * G, 3672 * M), cache(10 * G));
-        check(d.act == Act::Give && d.target_b == 9 * G, "others' 1 GiB is given back, the start's 600 MiB is not");
-        Policy q;   // never below the floor reserve
-        d = q.decide(at(0, 10 * G, 0, 5900 * M), cache(10 * G));
-        check(q.reserve_now() == 512 * M && d.act == Act::Give, "a first reading under the floor keeps the floor");
+        check(d.act == Act::Give && d.why == Why::StartShort && d.target_b == 10 * G - 1024 * M,
+              "the start's own shortfall is given back, nobody blamed");
+        p.applied(d, 0, 10 * G, d.target_b);
+        check(p.reserve_now() == 3 * G, "the configured reserve stays");
+        d = p.decide(at(5, 9 * G, 1 * G, 3672 * M), cache(9 * G));
+        check(d.act == Act::Give && d.why == Why::Give, "the others' growth past the first reading is theirs");
     }
     {
         Policy p;
@@ -146,6 +146,25 @@ int main() {
         check(f.driver == "amdgpu" && f.pdev == "0000:03:00.0" && f.client_id == 17 && f.vram_b == 2 * M, "fields");
         check(parse_fdinfo("drm-driver:\tamdgpu\ndrm-client-id:\t5\ndrm-resident-vram:\t3 MiB\n", f) && f.vram_b == 3 * M,
               "drm-resident-vram");
+        // kernel 6.9+'s memory stats: resident VRAM less what is shared with other clients; GTT never counts
+        check(parse_fdinfo("drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t9\n"
+                           "drm-total-vram:\t900 MiB\ndrm-shared-vram:\t600 MiB\ndrm-resident-vram:\t800 MiB\n"
+                           "drm-memory-vram:\t800 MiB\ndrm-total-gtt:\t5 GiB\ndrm-memory-gtt:\t5 GiB\n", f) &&
+              f.vram_b == 200 * M, "resident less shared, GTT ignored");
+        {   // the invariant: others never above what the card has in use less this process; top scaled with it
+            Reading r;
+            r.used_b = 12 * G;
+            r.self_b = 9 * G;
+            r.others_b = 240 * G;
+            r.top = {{1, "gnome-shell", 120 * G}, {2, "Xwayland", 108 * G}};
+            check(bound_others(r) && r.others_b == 3 * G && r.others_raw_b == 240 * G, "others clamped to used - self");
+            check(r.top[0].bytes == (int64_t) (120.0 * G * (3.0 / 240.0)), "top scaled with the clamp");
+            Reading ok;
+            ok.used_b = 12 * G;
+            ok.self_b = 9 * G;
+            ok.others_b = 2 * G;
+            check(!bound_others(ok) && ok.others_b == 2 * G, "a sane figure is left alone");
+        }
         check(norm_pci("00000000:0A:00.0") == "0000:0a:00.0", "NVML bus id");
         check(norm_pci("0000:03:00.0\n") == "0000:03:00.0", "sysfs bus id");
         check(norm_pci("nonsense").empty(), "not a bus id");
@@ -159,7 +178,7 @@ int main() {
         fs::remove_all(root);
         const std::string pci = "0000:03:00.0";
         write(root / "sys/bus/pci/devices" / pci / "mem_info_vram_total", "17163091968\n");
-        write(root / "sys/bus/pci/devices" / pci / "mem_info_vram_used", "12884901888\n");
+        write(root / "sys/bus/pci/devices" / pci / "mem_info_vram_used", "15032385536\n");
         auto client = [&](int pid, int fd, const char* name, uint64_t id, int64_t kib, const char* pdev, bool drm = true) {
             const fs::path pd = root / "proc" / std::to_string(pid);
             write(pd / "comm", std::string(name) + "\n");
@@ -175,17 +194,24 @@ int main() {
         client(201, 3, "game-child", 2, 3 * 1024 * 1024, pci.c_str());      // ...and inherited by a child: once
         client(300, 4, "firefox", 3, 512 * 1024, pci.c_str());              // a browser: 512 MiB
         client(400, 9, "other-card", 4, 1024 * 1024, "0000:04:00.0");       // another card: not counted
+        client(300, 6, "firefox", 3, 900 * 1024, "0000:7c:00.0");           // the iGPU's client 3 (ids are per device)
+        client(300, 7, "firefox", 3, 512 * 1024, pci.c_str());              // the same client dup'ed: once
+        client(600, 3, "nopdev", 8, 1024 * 1024, "");                       // a file that names no device: not counted
         client(500, 2, "notdrm", 5, 1024 * 1024, pci.c_str(), false);       // not a /dev/dri file: not read
         Sampler s;
         std::string why;
         check(s.open("0000:03:00.0", 100, why, root.string()) && s.kind() == Sampler::Kind::Amd, "open the fake card");
         Reading r = s.read(false);
-        check(r.ok && r.total_b == 17163091968LL && r.used_b == 12 * G && r.others_b == -1, "whole-card figures");
+        check(r.ok && r.total_b == 17163091968LL && r.used_b == 14 * G && r.others_b == -1, "whole-card figures");
         r = s.read(true);
         check(r.others_b == 3 * G + 512 * M, "others: each client once, this card only");
         check(r.self_b == 10 * G, "self");
         check(r.top.size() == 2 && r.top[0].pid == 200 && r.top[0].name == "game_bin" && r.top[1].name == "firefox",
               "top processes, largest first");
+        check(s.drives_display() == -1, "no DRM node in sysfs: not known");
+        write(root / "sys/bus/pci/devices" / pci / "drm/card0/card0-DP-1/status", "disconnected\n");
+        write(root / "sys/bus/pci/devices" / pci / "drm/card0/card0-HDMI-A-1/status", "connected\n");
+        check(s.drives_display() == 1, "a connected connector: drives a display");
         Sampler none;
         check(!none.open("0000:09:00.0", 100, why, root.string()), "no such card");
         fs::remove_all(root);
