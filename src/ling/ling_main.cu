@@ -2562,6 +2562,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // (--parallel is a serve option, as the usage line says: a one-shot run would allocate the extra
+    //  conversations' state and KV spans and use conversation 0 only - refuse it instead of paying for that)
+    if (!serve_mode && opt.parallel > 1) {
+        std::fprintf(stderr, "saguaro ling: --parallel N answers N conversations at once in --serve; "
+                             "a one-shot run has one conversation (drop --parallel, or add --serve)\n");
+        print_usage(stderr);
+        return 2;
+    }
+
     if (bench_lane) {
         const bool ok = ling::par::bench_lane_verify(300);
         return ok ? 0 : 1;
