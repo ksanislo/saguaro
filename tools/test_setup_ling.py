@@ -210,7 +210,7 @@ class Picker(unittest.TestCase):
             self.assertEqual((got["rows"][got["default"]], fam), ("Ling-3.2-air", "ling"))
 
     def test_its_row_is_offered_on_amd(self):
-        """1.2.9 (L6): the HIP build ran on an RX 9070 XT (setup, load, a 2K answer) - the AMD row is plain like NVIDIA's"""
+        """1.2.8 (L6): the HIP build ran on an RX 9070 XT (setup, load, a 2K answer) - the AMD row is plain like NVIDIA's"""
         p1, p2 = with_manifest(manifest("0" * 40))
         with p1, p2, mock.patch.object(maya, "WIN", False):
             self.assertIsNone(maya.family_unavailable("ling", "hip"))

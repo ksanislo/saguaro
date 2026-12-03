@@ -74,7 +74,7 @@ class Picker(unittest.TestCase):
         # (G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines - nothing is engine-less on AMD now;
         #  its row stays "new", not a stop: offered and run on the 9070 XT (Maya-S IQ2_S, 17.3 writing / 445 reading),
         #  the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED.
-        #  1.2.9 (L6): Ling too - saguaro-ling builds for HIP and ran on the 9070 XT)
+        #  1.2.8 (L6): Ling too - saguaro-ling builds for HIP and ran on the 9070 XT)
         _, got = self.pick([rx9070()])
         for fam in maya.FAMILIES:
             self.assertNotEqual(got["rows"][maya.FAMILIES.index(fam)][1], "not on this PC's GPU yet")

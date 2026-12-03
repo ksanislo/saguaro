@@ -73,7 +73,7 @@ LING_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]        # ... and Lin
                                                                   #  top).  The setup's menu (tools/ling_fit.py's
                                                                   #  CONTEXTS) grows past it to 524288 and 1048576 on
                                                                   #  the engine's elastic YaRN - extrapolation, no
-                                                                  #  measured card run past 262,144 yet (1.2.9 L8)
+                                                                  #  measured card run past 262,144 yet (1.2.8 L8)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 131072, "ik2": 131072,
                   "qfn": 1048576,
                   "ling": 262144}      # (QFN's 1M runs live on a 4 x T4 box: plain RoPE to 256K, YaRN past it;

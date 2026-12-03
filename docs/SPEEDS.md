@@ -18,7 +18,7 @@ pairing yet, not that it cannot run. With fewer cards than the model's weights n
 RAM: that is why one or two T4s write slower than four. T4 figures are taken with the GPU clocks locked, as the
 serving setup runs them. Ling-3.2-air's two cells are its own first runs: the RX 9070 XT one read a 2K prompt (not 8K)
 at the 32K context its setup offered; the T4 one is Maya-S at 131072 with drafting on - `--drafting auto` (the default
-again in 1.2.9) measured 25.2 with drafting off on the same cards and keeps it on.</sub>
+again in 1.2.8) measured 25.2 with drafting off on the same cards and keeps it on.</sub>
 
 **Intel Arc B580 12 GB** (upstream Project Maya's own measurement, v1.1.90's Arc preview: Inkling 2 Mini Maya-L,
 32K context, FP8 KV, oneMKL installed): **34.2** writing / **1043** reading tokens/s (1119 at 2K). No Saguaro machine
