@@ -21,7 +21,58 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.9 (unreleased - draft)
 
-Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
+Based on Project Maya v1.1.92 and Saguaro 1.2.8. Draft of what is on dev since the 1.2.8 cut.
+
+- **GLM: an answer that ends inside a speculative window commits its state right** (upstream c30fa1da3):
+  a read that stops at `--max-new`, a cancel or a stop mid-window left the MTP / dflash decode committing the
+  round's last token as if it had been emitted, and the conversation's next request read on from a state one
+  token off. The kept rows, the token left to read (`last_tok_`) and the no-pick of an unfinished round are
+  committed consistently now, pinned by a CPU test (`tests/glm_dsa/glm_verify_commit_test.cpp`).
+- **Ling-3.2-air: drafting on a model with big draft experts no longer crashes mid-answer** (upstream 2a3e9681d,
+  #1398): the fetch staging is sized by the trunk's largest expert before the draft block is read, and Maya-S's
+  draft experts (Q4_K beside the trunk's IQ2_XXS) are over twice its size - a draft step staging eight of them
+  wrote past the stage, an illegal memory access a few hundred to ~1,600 tokens into an answer with
+  `--drafting auto` and the experts in RAM. Each fetch now takes only as many staging slots as its layer's blobs
+  fit, and reads the misses past them in place from pinned RAM, the same bits; the trunk's layers keep every
+  slot, so their launches and answers are unchanged.
+- **Hy4-Flash: the drafter's first draft no longer stops AMD cards** (upstream 1e163b3cb, #1384): the DFly2 key
+  build's eight-lane scan asked for a partial-mask shuffle, which the HIP compat layer refuses with a trap -
+  the first DFly2 draft on any AMD card ended the engine (HSA 0x1016). AMD takes the plain 8-wide shuffle now,
+  the CUDA path is unchanged, and the kernel test gained the model-sized case that reproduces it.
+- **Inkling 2, thinking off: the answer streams from its first token again** (upstream f2667d08f): since 1.2.5's
+  intake the answer's first text segment was held - up to a line break or 1024 characters - in case it was the
+  model's English note about the request ("The user is asking ..."); a segment that opens any other way is the
+  answer's own text and goes out with its first piece. The words of every answer and note are the same; only
+  when the first piece goes out differs (a client timing the first token saw it a second later on small cards).
+- **Windows with an NVIDIA card: GLM's automatic RAM tier holds under the pinning budget** (upstream c19311d54,
+  #1366 follow-up): the automatic tier sized itself to the whole budget Windows left and its pin was refused -
+  a tier 0.5 GB smaller, set by hand, started. It keeps max(1.5 GB, 3%) of the budget unpinned, never probes
+  the budget, and after a refused pin steps 1/32 down a try (1/8 after four) while the card still takes an
+  allocation; a card that takes none after the refusal ends the start in one line naming `SAGUARO_GLM_RAM_GB`.
+  The rule is `include/maya/core/win_pin_plan.hpp`, tested on CPU with a pretended budget
+  (`tests/win_pin_plan_test.cpp`). Not run on our cards - the fleet is Linux; upstream's reporter's RTX 3090.
+- **Three Inkling 2 Mini user speed reports** from upstream v1.1.91 / v1.1.92 (4x V100 + RTX 3060 split #1484,
+  RTX 4090 #1430, Arc A770 on Arch Linux #1481) added to `docs/SPEEDS.md`.
+
+- **Not taken (the engine half)**: upstream v1.1.91 / v1.1.92's Inkling 2 engine work stayed ours in full -
+  the drafting window by the drafter's own probability with its learned takeover, the draft vocabulary, draft
+  blocks used to their end and rests, `IK2_DRAFT_TRUST` / `IK2_PFX_WIN` / `IK2_WIN_PROF`, the lane-parity size
+  trial, the Windows pinning margin and early split, the Intel A-series tuning, `--gpus 2` and the forced
+  `IK2_TIER_ORDER` decode mode all live in `src/ik2/ik2_main.cu`, which this merge holds at our state exactly
+  as u90 held it (`REPORT-u90-merge.md`); `ik2_kernels.cu` / `.cuh` (the drafter's probability partials, the
+  AMD row-kernel launchers) and `ik2_draft.cu` / `.hpp` (whose draft-conf / draft-vocab calls need the new
+  kernel signature) hold with them - taking half would ship a saguaro-ik2 whose callers and kernels disagree.
+  **No v1.1.91 / v1.1.92 engine default or knob reaches the fleet in this merge**: they belong to the u92b
+  re-port onto this tree's engine. Landed anyway as dead material for that port: the four new
+  `src/ik2/ik2_rdna_{pf,iq,rg,at}.inc` AMD kernels (nothing includes them yet - our `ik2_kernels.cu` includes
+  only our slim `ik2_rdna.inc`), the lane helpers of the parity round (`set_active` / `cpus` / `cpu_times_own`
+  in `hy4_lane` / `ik2_lane`, called only by the held main.cu), and the Intel compat layer's split of refused
+  large allocations (`SAGUARO_SYCL_MAX_ALLOC_MB`). Their tests and CMake blocks (`ik2_rdna_{pf,iq,at}_test`)
+  stay out - they link `ik2_kernels` and cannot build against the held engine, u90's rule for
+  `ik2_kernels_test.cu`; so do the settings rows that describe the held engine (`IK2_SPLIT_EARLY`,
+  `IK2_ARC_TUNE`) and `docs/INKLING2.md`'s paragraph about the AMD kernels. The serve prompt-memo ordering fix
+  (743a4c09c) has nothing to fix here (this server carries no prompt memo), and the README badges, the
+  localized READMEs and the upstream CHANGELOG / README release sections stay out as always.
 
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
