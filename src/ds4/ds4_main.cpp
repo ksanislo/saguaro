@@ -88,7 +88,7 @@ bool module_warm_on() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_DS4_MODULE_WARM");
         if (v == nullptr) v = std::getenv("DS4_MODULE_WARM");
-        const char* ep = std::getenv("STRATA_DS4_EP");
+        const char* ep = std::getenv("SAGUARO_DS4_EP");
         if (ep == nullptr) ep = std::getenv("DS4_EP");
         const char* ml = std::getenv("CUDA_MODULE_LOADING");
         // (DS4_EP=1 always: a kernel's first load waits for the device's running work, and EP's spinning takes and
