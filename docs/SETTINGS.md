@@ -485,6 +485,32 @@ close other programs that use the GPU. A drafter's verify windows allocate on fi
 with DFlash2 at 32K had 431 MiB free at start and 77 MiB after the first request - fine on Linux, where a full card
 fails an allocation instead of paging, but on Windows a reason to raise the reserve.
 
+## The expert pool gives way to the desktop (`SAGUARO_VRAM_GIVEWAY`, QFN)
+
+Opt-in (`SAGUARO_VRAM_GIVEWAY=1` in the config's `"env"`) until it is card-tested. The expert pool is sized at load and
+held: a game or a browser started on the same card later finds it full (AMD's driver then moves buffers to system RAM
+and both stall; NVIDIA's refuses the other program's allocation). With the give-way on, the engine reads the card about
+once a second - AMD through the kernel's counters (`mem_info_vram_used`, and each process's `drm-memory-vram` in
+`/proc/<pid>/fdinfo`: the HIP runtime's own free figure does not count a game's graphics buffers), NVIDIA through NVML
+(opened at run time; without it the runtime's free figure) - and keeps the reserve (`--vram-reserve-mib`, the setup's
+3072 MiB where a desktop may run) free for the other programs:
+
+- **Give, at once:** when they grow into the reserve the cache gives the shortfall back in whole pieces (512 MiB
+  segments, or 256 MiB on the give path) - the hottest experts of what it gives up first move into the slots of the
+  coldest it keeps, the rest compute from their RAM (or file) bytes like any expert outside the cache: slower, never
+  different. Never below the prompt path's floor. Solo, at the next decode window; with `--batch`, at the card's next
+  quiet moment; a prompt being read finishes first (its buffers are on loan from the cache).
+- **Take back, later:** once the card has had room past the reserve + 512 MiB for 45 s with the other programs not
+  growing, 2 GiB a round, refilled with the hottest experts it lacks; between answers and while idle, never inside one.
+  A give soon after a take doubles the wait (up to 600 s), a long quiet stretch halves it again.
+
+How it resizes: an engine whose cache already lives in the give path's virtual memory (the VRAM-follow rule, on by
+default on one card; the elastic `--batch` slots) uses that; otherwise, on one GPU, the cache is opened in segments
+(`--vram-elastic`, now on AMD too). The start says which in one line per card (`SAGUARO_VRAM_GIVEWAY on CUDA0 ...`),
+each move in one line (`VRAM give-way on CUDA0: other programs grew: ...`, with the largest other processes), and the
+Monitor's Experts card shows the cache's size now against its full size and why (`/metrics`: `engine.vram_giveway`;
+`/metrics/prometheus`: `maya:vram_giveway_*`). The knobs are in the QFN table below.
+
 ## Repeatable answers
 
 A greedy request (`temperature` 0) returns the same tokens after a restart only if every expert is computed by the same
@@ -2227,6 +2253,9 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_DEBUG_VA` | off | debug (P124e round 12): one stderr line for every address-space op - every VMM `reserve` / `map` / `unmap` / `release` (cuMemAddressReserve/hipMemAddressReserve, cuMemMap/hipMemMap and their unmap/free) and every pinned host `pin` / `unpin` (the K/V copies' whole runs, pieces and prefixes) - naming the range `[base, +size)`, the device and the owner (`rope cos`, `yarn sin`, `follow pool`, `slot pool`, `scores scratch`, `expert cache arena`, `kv host piece`, ...), plus the slot budget's chunk handouts (`budget+` / `budget-` / `budget-free`, by handle - a chunk gets its VA where a pool maps it). A GPU page-fault address then falls in exactly one logged range, and the log says who reserved it and whether anything unmapped it while a kernel could still read it. Off: every hook is one test of a static bool |
 | `SAGUARO_ELASTIC_IDLE` | off (needs `ELASTIC_SLOTS` + `_GIVE`, CUDA) | each slot starts at its first cells plus `SAGUARO_ELASTIC_IDLE_SPARE_MIB` (64) and takes the rest from the expert cache as it grows; a slot idle for `SAGUARO_ELASTIC_IDLE_S` seconds parks its conversation and hands its VRAM back (the engine's `BIDLE` line; the server routes it). The same tokens |
 | `SAGUARO_ELASTIC_IDLE_S` | 120 | the seconds a slot may sit idle before `ELASTIC_IDLE` parks it (the T4 setups run 300) |
+| `SAGUARO_VRAM_GIVEWAY` | off (opt-in until card-tested) | the expert cache gives VRAM to the other programs on its card as they grow and takes it back once they have left it free a while - see "The expert pool gives way to the desktop" above. The same tokens (a given-up expert computes from its RAM / file bytes, as any miss) |
+| `SAGUARO_VRAM_GIVEWAY_RESERVE_MIB` | `--vram-reserve-mib` | the free VRAM the give-way keeps for the desktop on each card (a split's later cards: `--vram-reserve-later-mib`) |
+| `SAGUARO_VRAM_GIVEWAY_HOLD_S` | 45 | the seconds the card must have room past the reserve + `SAGUARO_VRAM_GIVEWAY_MARGIN_MIB` (512) before the cache takes VRAM back; a give soon after a take doubles it (up to 600 s). `SAGUARO_VRAM_GIVEWAY_TAKE_MIB` (2048): the most one take-back round maps; `SAGUARO_VRAM_GIVEWAY_POLL_MS` (1000) / `_SCAN_MS` (5000): how often the card and its processes are read |
 | `SAGUARO_KV_VRAM_ELASTIC` | on | the solo session's VRAM pools and pooled keys grow with its context (`session_vram_fit`) instead of being carved for `--max-context` at load; `0`: off. The same tokens |
 | `SAGUARO_NUMA_PLACE` | off (opt-in) | multi-socket PCs: place the experts' RAM copies and the prompt buffers on the GPU's NUMA node; `bind` also pins the reading threads there. The same tokens |
 | `SAGUARO_NUMA_POOL` | tried where there are 2+ nodes | the CPU expert pool splits its workers across the NUMA nodes; `0` turns the default split-try off (one node: nothing to do). The same tokens |
@@ -2373,7 +2402,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--memory-limit-mib N` | 0: none | the RAM this engine's container may use when it cannot see its cgroup limit (parking keeps its floor under it) |
 | `--session-dir DIR` | unset | keep the parked conversations on disk too, one file each, written in the background 2 s after parking and appended to as the conversation grows; read back when a request continues one |
 | `--batch N` / `--slots N` | 0: off (the server writes `"parallel"` as `--batch`) | up to N requests decode together in batch slots, each slot a full session on its own; `--batch-mtp`: each slot also verifies one MTP proposal per window; `--batch-groups G`: the slots in G groups pipelined through the split's GPUs |
-| `--vram-elastic` | off (the server writes `"vram_elastic"`) | the expert cache in segments (`--vram-segment-mib`, 512), so `POST /v1/vram` can give VRAM to other programs between requests and take it back |
+| `--vram-elastic` | off (the server writes `"vram_elastic"`) | the expert cache in segments (`--vram-segment-mib`, 512), so `POST /v1/vram` can give VRAM to other programs between requests and take it back. NVIDIA (the driver's cuMem*) and, since 1.2.9, AMD (ROCm 6+'s hipMemAddressReserve / hipMemCreate / hipMemMap, one allocation a 2 MiB chunk); where the card or driver has no virtual memory the cache says so in one line and stays one allocation |
 | `--peer-device N` | unset | a second GPU as an adaptive expert-cache tier over P2P (it also computes its experts' prompt rows); not with `--layer-split` |
 | `--vision` | the server writes it when `"vision"` names an encoder | take images: the engine answers GENI requests whose embeddings come from the picture encoder |
 
