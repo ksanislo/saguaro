@@ -110,6 +110,21 @@ int main() {
         expect(pr::low_floor(2048, c) == 0, "low_floor 0 when the rule is off");
     }
 
+    // the knob-misuse edges (review F4): a gap chunk never rounds down to zero, and the min-share floor never
+    // rises above a full chunk (a share > 1 is read as "just read what you had", never more)
+    {
+        Cfg c;
+        c.gap_chunk_scale = 0.02;                        // 0.02 x 10 rounds to 0 without the guard
+        expect(pr::decide({kNormal, true, false, 10}, c).chunk == 1, "a tiny gap chunk is one token, not zero");
+        c.low_min_share = 0.0;                           // floor off: low takes the plain scale - same floor of one
+        expect(pr::decide({kLow, true, false, 10}, c).chunk == 1, "and so does a low read with the floor off");
+        expect(pr::decide({kNormal, true, false, 0}, c).chunk == 0, "nothing to read stays nothing to read");
+        c.low_min_share = 4.0;                           // a share above 1: the floor caps at the whole chunk
+        expect(pr::low_floor(2048, c) == 2048, "low_min_share > 1: the floor caps at the full chunk");
+        expect(pr::low_floor(0, c) == 0, "no chunk to read: no floor on top of it");
+        expect(pr::decide({kLow, true, false, 100}, c).chunk == 100, "a low read never reads past its full chunk");
+    }
+
     if (fails == 0) std::printf("priority_reads_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

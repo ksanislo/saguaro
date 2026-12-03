@@ -25,7 +25,7 @@ enum Level { kLow = 0, kNormal = 1, kHigh = 2 };
 struct Cfg {
     double gap_chunk_scale = 0.5;   ///< SAGUARO_PRIORITY_READ_CHUNK: the fraction of a full chunk a lower read takes in a gap (<= 0: 1, no shrink; > 1 clamps to 1)
     double high_decode_share = 1.0; ///< SAGUARO_PRIORITY_READ_DECODE_SHARE: the multiplier on the slots' decode share while a high runs (> 1 gives the high rows a longer window; clamped to [0, 4])
-    double low_min_share = 0.25;    ///< SAGUARO_PRIORITY_LOW_MIN_SHARE: the least fraction of a full chunk a low read still advances by while a high is active, so it never starves (0: off - a low read's gap chunk is the plain gap_chunk_scale)
+    double low_min_share = 0.25;    ///< SAGUARO_PRIORITY_LOW_MIN_SHARE: the least fraction of a full chunk a low read still advances by while a high is active, so it never starves (0: off - a low read's gap chunk is the plain gap_chunk_scale; > 1 reads at most a full chunk - the floor never exceeds one)
 };
 
 /// What the scheduler knows about one read at one decision point.
@@ -40,18 +40,20 @@ struct In {
 struct Out {
     bool pause = false;   ///< stop the read now, keeping what it has read (a high arrived) - the slot-keepread cut
     bool gap = false;     ///< this read is running in a gap (chunk and decode share lowered), for the metrics
-    int64_t chunk = 0;    ///< tokens to read in this piece (== full_chunk when nothing is lowered)
+    int64_t chunk = 0;    ///< tokens to read in this piece (== full_chunk when nothing is lowered; 0 only when there is nothing to read - a gap read is never rounded down to zero)
     double decode_share_scale = 1.0;   ///< multiply the read's usual decode share (SAGUARO_BATCH_DECODE_SHARE) by this
 };
 
 /// The min-share floor for a low read (SAGUARO_PRIORITY_LOW_MIN_SHARE): the least tokens it advances by in one turn
-/// while a high is active - at least `low_min_share` of a full chunk, never below one token so it always progresses,
-/// and 0 when the rule is off.  A high that stays busy still slows a low read but, with the floor on, never freezes
-/// it: the low read makes at least this much headroom every turn it runs.
+/// while a high is active - at least `low_min_share` of a full chunk, never below one token so it always progresses
+/// and never above a full chunk (a share > 1 is a knob slip: the read still just reads what it had), and 0 when the
+/// rule is off or there is nothing to read.  A high that stays busy still slows a low read but, with the floor on,
+/// never freezes it: the low read makes at least this much headroom every turn it runs.
 inline int64_t low_floor(int64_t full_chunk, const Cfg& c) {
-    if (c.low_min_share <= 0.0) return 0;   // off: a low read's gap chunk is the plain gap scale
+    if (c.low_min_share <= 0.0 || full_chunk <= 0) return 0;   // off, or nothing to read
     double f = c.low_min_share * (double) full_chunk;
-    if (f < 1.0) f = 1.0;                   // a low read never reads zero tokens in its turn
+    if (f > (double) full_chunk) f = (double) full_chunk;       // a floor is never more than the whole chunk
+    if (f < 1.0) f = 1.0;                                       // a low read never reads zero tokens in its turn
     return (int64_t) (f + 0.5);
 }
 
@@ -69,6 +71,8 @@ inline Out decide(const In& s, const Cfg& c) {
         int64_t floor_tok = low_floor(s.full_chunk, c);
         if (ch < floor_tok) ch = floor_tok;
     }
+    if (ch < 1 && s.full_chunk > 0) ch = 1;   // a gap read never rounds down to nothing (tiny scale x tiny chunk):
+    //  a normal read with the plain scale, and any low read with the min-share off, would otherwise stall on it
     o.chunk = ch;
     o.decode_share_scale = std::clamp(c.high_decode_share, 0.0, 4.0);
     return o;
