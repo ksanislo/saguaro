@@ -1037,7 +1037,7 @@ void bench(int64_t T) {
 }
 
 // gdn_rec_kh_kernel against the chunked recurrence on short chunks (the chunked one's launches, host side included:
-// the GPU is idle at each start), where kernels.cu's kGdnChunkedMin comes from
+// the GPU is idle at each start), where kGdnChunkedMin (strata/prefill/gdn_chunk_sm75.hpp) comes from
 void chunked_sweep() {
     std::printf("  short chunks, gdn_rec_kh_kernel -> chunked (medians of 21 alternating runs):\n");
     for (const int64_t T : {32, 64, 96, 128, 192, 256, 512, 1024}) {
