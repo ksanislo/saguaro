@@ -5,7 +5,9 @@
 // vram_ring_start / host_tier_start, whole or as a prefix, every row back where a read of the restored start
 // will find it.  The engine's own invariants hold by construction (sp_plan rounds the tier to 64 positions, a
 // conversation's rows are stored before its end saves, ring >= window + chunk); the test drives the header's
-// arithmetic against a slot-by-slot model, as hy4_ring_test.cpp drives hy4_ring.hpp.
+// arithmetic against a slot-by-slot model, as hy4_ring_test.cpp drives hy4_ring.hpp - and the serve loop's
+// displacement decision (save_on_displace: the conversation a new chat drops gets its file even when a loaded
+// drafter left rejected drafts' rows in the caches past it).
 #include "../src/hy4/hy4_conv.hpp"
 
 #include <cstdint>
@@ -205,6 +207,42 @@ int mtp_area() {
     return 0;
 }
 
+// save_on_displace: the serve loop's displacement decision (the card's gap - with a drafter loaded an answer that
+// ends on a step with a rejected draft leaves those drafts' rows in the caches, so end runs past the conversation,
+// and the save of exactly that conversation must go through; without a drafter end tracks it exactly).
+int displace_area() {
+    // the card's two runs: 3,005 prompt + 45 answer tokens, the short chat sharing the first 3
+    CHECK(save_on_displace(3, 3050, 3050, 256, false));    // (control: no drafter, end at the conversation)
+    CHECK(save_on_displace(3, 3050, 3052, 256, false));    // (the card's run: two rejected drafts' rows past it)
+    CHECK(save_on_displace(3, 3050, 3072, 256, false));    // (a step's worth of stale rows - still the save)
+    CHECK(!save_on_displace(3, 3050, 3049, 256, false));   // (the caches hold less than the list claims: nothing)
+    CHECK(!save_on_displace(3, 3050, 3050, 256, true));    // (a picture in the caches: never saved)
+    // worth a file: at least min_tokens long, and the request leaves more than half that behind unused
+    CHECK(save_on_displace(0, 256, 256, 256, false));
+    CHECK(!save_on_displace(0, 255, 255, 256, false));
+    CHECK(!save_on_displace(0, 53, 53, 256, false));       // (the displacing short chat itself: not saved)
+    CHECK(save_on_displace(2921, 3050, 3052, 256, false));   // (from + 128 = 3049 < 3050: worth it)
+    CHECK(!save_on_displace(2922, 3050, 3052, 256, false));  // (from + 128 = 3050: the request continues it - no save)
+    CHECK(!save_on_displace(0, 0, 0, 256, false));           // (nothing in the caches)
+    CHECK(save_on_displace(0, 300, 300, 1, false));          // (HY4_SLOT_MIN=1: slot_keep_test's small folders)
+    // against the serve loop's condition straight, over the card's shapes and random ones: equality held where
+    // it holds, and the drafter's stale rows (end ahead) are taken while an end behind is still refused
+    std::mt19937 rng(1802);
+    long long saved = 0, kept = 0;
+    for (int run = 0; run < 5000; ++run) {
+        const int64_t from = (int64_t) (rng() % 400);
+        const int64_t state = (int64_t) (rng() % 600);
+        const int64_t end = state + (int64_t) (rng() % 65) - 32;   // (stale rows ahead, or an end behind)
+        const int64_t min = 1 + (int64_t) (rng() % 3) * 128;
+        const bool pics = rng() % 4 == 0;
+        const bool want = !pics && from + min / 2 < state && state >= min && state <= end;
+        CHECK(save_on_displace(from, state, end, min, pics) == want);
+        want ? ++saved : ++kept;
+    }
+    CHECK(saved > 0 && kept > 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -214,7 +252,8 @@ int main() {
     CHECK(row_src_area() == 0);
     CHECK(streamed_area() == 0);
     CHECK(mtp_area() == 0);
+    CHECK(displace_area() == 0);
     std::printf("hy4_conv_test: ok (save_lo, the header gate, the resume window, the streamed gather and scatter, "
-                "the drafter's rows)\n");
+                "the drafter's rows, the displacement decision)\n");
     return 0;
 }
