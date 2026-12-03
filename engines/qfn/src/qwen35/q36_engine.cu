@@ -61,6 +61,12 @@
 #include <type_traits>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
+
 namespace {
 
 namespace K = strata::kernels;
@@ -3262,6 +3268,9 @@ struct Serve {
     CacheOpts cache;
     std::vector<Parked> parked;
     uint64_t parked_bytes = 0, park_evictions = 0, park_clock_ = 0;
+    // --session-dir: the folder's conversations, headers only until one is read back (the index a restart starts from)
+    std::vector<Q36::Q36SessionHeader> saved;
+    std::vector<std::string> saved_paths;
 
     explicit Serve(Engine& e, const CacheOpts& co = {}) : E(e), slots((size_t) e.n_sess), cache(co) {
         if (const char* v = std::getenv("SAGUARO_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
@@ -3610,6 +3619,13 @@ struct Serve {
                 unpark_session(pk, s);
                 reuse = pl;
             }
+            // and a conversation that is only on disk (--session-dir): read back before anything is read, the
+            // restart case - the next turn pays only for what is new
+            const int sv = best_saved(ids, ir.imgs);
+            if (sv >= 0 && saved[(size_t) sv].tokens.size() > reuse) {
+                const size_t sl = saved[(size_t) sv].tokens.size();
+                if (read_back_saved(sv, s)) reuse = sl;
+            }
         }
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
             int src = -1;
@@ -3764,6 +3780,7 @@ struct Serve {
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
+        save_turn(s);   // --session-dir: the completed turn on disk (QFN's turn save), after the answer is delivered
         std::fprintf(stderr, "saguaro serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
@@ -3876,15 +3893,16 @@ struct Serve {
                     ss.live.size(), pb, ms);
         std::fflush(stdout);
     }
-    void unpark_session(int pk, int s) {
-        const auto t0 = Clock::now();
-        Parked& p = parked[(size_t) pk];
+    /// a captured state (session_file.hpp's payload order) into session s's device buffers, with the header's
+    /// position, rotary offset, tokens and pictures; the session ends complete (a snapshot of a completed turn).
+    /// The same copy backs a RAM unpark and a session-dir read-back.
+    void load_state(int s, const std::vector<uint8_t>& payload, const Q36::Q36SessionHeader& h) {
         const Q36::Q36Geom geom = E.q36_geom();
         const Q36::Q36StateSizes z = Q36::q36_state_sizes(geom);
         Engine::Sess& ss = E.sess[(size_t) s];
         size_t off = 0;
         auto in = [&](float* d, size_t n) {
-            CK(cudaMemcpyAsync(d, p.payload.data() + off, n, cudaMemcpyHostToDevice, E.st));
+            CK(cudaMemcpyAsync(d, payload.data() + off, n, cudaMemcpyHostToDevice, E.st));
             off += n;
         };
         in(ss.hlast, z.hlast);
@@ -3893,11 +3911,11 @@ struct Serve {
                 in(ss.conv[li], z.conv_row);
                 in(ss.S[li], z.s_row);
             } else {
-                const size_t row_file = (size_t) p.h.pos * geom.head_dim * 4;
+                const size_t row_file = (size_t) h.pos * geom.head_dim * 4;
                 for (int part = 0; part < 2; ++part) {
                     float* d = part ? ss.vc[li] : ss.kc[li];
                     for (size_t hh = 0; hh < (size_t) geom.n_head_kv; ++hh) {
-                        CK(cudaMemcpyAsync(d + hh * (size_t) geom.ctx * geom.head_dim, p.payload.data() + off,
+                        CK(cudaMemcpyAsync(d + hh * (size_t) geom.ctx * geom.head_dim, payload.data() + off,
                                            row_file, cudaMemcpyHostToDevice, E.st));
                         off += row_file;
                     }
@@ -3905,13 +3923,19 @@ struct Serve {
             }
         }
         CK(cudaStreamSynchronize(E.st));
-        ss.pos = p.h.pos;
-        ss.rdelta = p.h.rdelta;
-        ss.live = p.h.tokens;
+        ss.pos = h.pos;
+        ss.rdelta = h.rdelta;
+        ss.live = h.tokens;
         ss.imgs.clear();
-        for (const Q36::Q36ImgKey& k : p.h.imgs) ss.imgs.push_back({k.cell, k.n, k.hash});
+        for (const Q36::Q36ImgKey& k : h.imgs) ss.imgs.push_back({k.cell, k.n, k.hash});
         ss.complete = true;
         if (s == E.cur) E.load_cur();
+    }
+    void unpark_session(int pk, int s) {
+        const auto t0 = Clock::now();
+        Parked& p = parked[(size_t) pk];
+        load_state(s, p.payload, p.h);
+        Engine::Sess& ss = E.sess[(size_t) s];
         const size_t n_tok = ss.live.size();
         const size_t n_bytes = p.payload.size();
         parked_bytes -= n_bytes;
@@ -3922,6 +3946,166 @@ struct Serve {
         std::printf("INFO sess_event=restored sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=ram\n",
                     n_tok, n_bytes, ms);
         std::fflush(stdout);
+    }
+
+    // ---- --session-dir (Q36-P2): the conversations on disk as well, one file each - QFN's turn save.  Every
+    // completed turn writes its state to the folder (the same format SAVE writes); the folder is indexed at
+    // startup by header only, and a prompt that continues a saved conversation reads it back before anything is
+    // read: the restart case save_restore.py drives.  The file's name is a hash of its tokens and pictures, so
+    // the same conversation always saves under the same name (an atomic replace, never a second copy).
+    static std::string session_file_name(const Q36::Q36SessionHeader& h) {
+        uint64_t seed = 0x5136464Eull;   // "Q36FN"
+        if (!h.tokens.empty()) seed = Q36::q36_hash64(h.tokens.data(), h.tokens.size() * 4, seed);
+        for (const Q36::Q36ImgKey& k : h.imgs) {
+            seed = Q36::q36_hash64(&k.cell, 8, seed);
+            seed = Q36::q36_hash64(&k.n, 8, seed);
+            seed = Q36::q36_hash64(&k.hash, 8, seed);
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "sess-%016llx.q36s", (unsigned long long) seed);
+        return buf;
+    }
+    /// the model fingerprint, sampled once (the SAVE path and the session folder share it); false + `err` without a model file
+    bool ensure_model_fp(std::string& err) {
+        if (E.model_fp) return true;
+        E.model_fp = Q36::q36_model_fingerprint(E.model_path, err);
+        return E.model_fp != 0;
+    }
+    Q36::Q36Identity session_id() const {
+        const Q36::Q36Geom geom = E.q36_geom();
+        return {E.model_fp, Q36::q36_config_fingerprint(geom, q36_backend_name(), q36_engine_version())};
+    }
+    Q36::Q36ReadLimits session_limits() const {
+        Q36::Q36ReadLimits lim;
+        lim.max_tokens = (uint64_t) E.ctx;
+        lim.max_imgs = 1u << 20;
+        return lim;
+    }
+    void index_session_dir() {
+        if (cache.session_dir.empty()) return;
+#if !defined(_WIN32)
+        ::mkdir(cache.session_dir.c_str(), 0755);   // already there: fine
+#endif
+        std::string ferr;
+        if (!ensure_model_fp(ferr)) {
+            std::fprintf(stderr, "saguaro serve: session dir: no model fingerprint (%s)\n", ferr.c_str());
+            return;
+        }
+        DIR* d = opendir(cache.session_dir.c_str());
+        if (!d) {
+            std::fprintf(stderr, "saguaro serve: session dir: cannot read %s\n", cache.session_dir.c_str());
+            return;
+        }
+        const Q36::Q36Identity id = session_id();
+        const Q36::Q36Geom geom = E.q36_geom();
+        size_t refused = 0;
+        while (const dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() < 6 || n.compare(n.size() - 5, 5, ".q36s") != 0) continue;
+            Q36::Q36SessionHeader h;
+            std::string err;
+            if (!Q36::q36_session_read_header(cache.session_dir + "/" + n, id, geom, h, err, session_limits())) {
+                std::fprintf(stderr, "saguaro serve: session dir: %s skipped (%s)\n", n.c_str(), err.c_str());
+                ++refused;
+                continue;
+            }
+            saved.push_back(std::move(h));
+            saved_paths.push_back(n);
+        }
+        closedir(d);
+        std::fprintf(stderr, "saguaro serve: session dir: %zu saved conversations in %s (%zu skipped)\n",
+                     saved.size(), cache.session_dir.c_str(), refused);
+        std::fflush(stderr);
+    }
+    void index_saved(const std::string& name, const Q36::Q36SessionHeader& h) {
+        for (size_t i = 0; i < saved.size(); ++i)
+            if (saved_paths[i] == name) { saved[i] = h; return; }
+        saved.push_back(h);
+        saved_paths.push_back(name);
+    }
+    /// the completed turn's state to the folder (QFN's turn save): after the answer is delivered, before the next request
+    void save_turn(int s) {
+        if (cache.session_dir.empty()) return;
+        Engine::Sess& ss = E.sess[(size_t) s];
+        if (ss.live.empty() || !ss.complete) return;
+        std::string ferr;
+        if (!ensure_model_fp(ferr)) {
+            std::fprintf(stderr, "saguaro serve: session dir: turn save skipped (%s)\n", ferr.c_str());
+            return;
+        }
+        const auto t0 = Clock::now();
+        const Q36::Q36Geom geom = E.q36_geom();
+        const Q36::Q36StateSizes z = Q36::q36_state_sizes(geom);
+        Q36::Q36SessionHeader h;
+        h.id = session_id();
+        h.geom = geom; h.pos = ss.pos; h.rdelta = ss.rdelta; h.tokens = ss.live; h.imgs = q36_imgs_of(ss.imgs);
+        const std::string name = session_file_name(h);
+        const std::string path = cache.session_dir + "/" + name;
+        auto source = [&](const std::function<bool(const void*, size_t)>& sink) {
+            std::vector<uint8_t> stage;
+            if (!stream_out(ss.hlast, z.hlast, sink, stage)) return false;
+            for (size_t li = 0; li < ss.conv.size(); ++li) {
+                if (ss.conv[li]) {
+                    if (!stream_out(ss.conv[li], z.conv_row, sink, stage)) return false;
+                    if (!stream_out(ss.S[li], z.s_row, sink, stage)) return false;
+                } else {
+                    if (!stream_kv_out(ss.kc[li], (size_t) geom.n_head_kv, ss.pos, (size_t) geom.head_dim,
+                                       (size_t) geom.ctx, sink, stage)) return false;
+                    if (!stream_kv_out(ss.vc[li], (size_t) geom.n_head_kv, ss.pos, (size_t) geom.head_dim,
+                                       (size_t) geom.ctx, sink, stage)) return false;
+                }
+            }
+            return true;
+        };
+        size_t bytes = 0;
+        std::string err;
+        if (!Q36::q36_session_write(path, h, source, bytes, err)) {
+            std::fprintf(stderr, "saguaro serve: session dir: turn save skipped (%s)\n", err.c_str());
+            return;
+        }
+        index_saved(name, h);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "saguaro serve: session dir: wrote %s (%zu tokens, %zu bytes)\n", name.c_str(),
+                     ss.live.size(), bytes);
+        std::printf("INFO sess_event=written sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=disk\n",
+                    ss.live.size(), bytes, ms);
+        std::fflush(stdout);
+    }
+    /// the saved conversation this prompt continues the most (headers only), or -1
+    int best_saved(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) const {
+        const std::vector<Q36::Q36ImgKey> qi = q36_imgs_of(imgs);
+        int best = -1;
+        size_t bl = 0;
+        for (size_t i = 0; i < saved.size(); ++i) {
+            const size_t l = Q36::q36_session_match(saved[i], ids, qi);
+            if (l > bl) { bl = l; best = (int) i; }
+        }
+        return best;
+    }
+    /// read the saved conversation back: full validation (payload hash included), then the same H2D copy as an
+    /// unpark.  A file that fails is dropped from the index and named in the log; the request reads normally.
+    bool read_back_saved(int idx, int s) {
+        const auto t0 = Clock::now();
+        const std::string name = saved_paths[(size_t) idx];
+        const std::string path = cache.session_dir + "/" + name;
+        Q36::Q36SessionFile sf;
+        size_t bytes = 0;
+        std::string err;
+        if (!Q36::q36_session_read(path, session_id(), E.q36_geom(), sf, bytes, err, session_limits())) {
+            std::fprintf(stderr, "saguaro serve: session dir: %s refused (%s)\n", name.c_str(), err.c_str());
+            saved.erase(saved.begin() + idx);
+            saved_paths.erase(saved_paths.begin() + idx);
+            return false;
+        }
+        load_state(s, sf.payload, sf.h);
+        index_saved(name, sf.h);   // the index now carries the validated header
+        const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+        std::fprintf(stderr, "saguaro serve: read back a saved conversation of %zu tokens in %.1f s\n",
+                     sf.h.tokens.size(), sec);
+        std::printf("INFO sess_event=restored sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=disk\n",
+                    sf.h.tokens.size(), bytes, sec * 1000.0);
+        std::fflush(stdout);
+        return true;
     }
 
     // ---- Disk sessions (Q36-P2): `SAVE <path>` / `RESTORE <path>` between requests, in QFN's protocol shape (the
@@ -4102,6 +4286,7 @@ struct Serve {
 
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        index_session_dir();   // --session-dir: what the folder carries, before the first request can continue it
         if (cache.cache_mib != 0) {   // the conversation cache's facts (the Monitor's park lines read these keys)
             std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", cache.cache_slots,
                         (long long) cache.cache_mib, (long long) cache.cache_min_free_mib);

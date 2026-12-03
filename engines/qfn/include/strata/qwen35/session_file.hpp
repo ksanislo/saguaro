@@ -366,9 +366,76 @@ struct Q36SessionFile {
     std::vector<uint8_t> payload;   // q36_payload_bytes(geom, pos) bytes, the engine's state order
 };
 
+namespace detail {
+// The shared header path of every read: the two size checks, the fixed part, magic, version, header hash,
+// identity, shape, counts against the limits, tokens and pictures.  On success the file is positioned just after
+// the images and the payload's size and hash come back; on failure `*kind` says what kind it was.  One set of
+// rules for the full read and for the cheap folder-index read alike.
+inline bool read_validated_header(std::FILE* f, uint64_t size, const Q36Identity& id, const Q36Geom& geom,
+                                  const Q36ReadLimits& limits, Q36SessionHeader& h, uint64_t& payload_bytes,
+                                  uint64_t& payload_hash, std::string& error, Q36SessionError* kind) {
+    auto fail = [&](Q36SessionError k, const std::string& why) {
+        if (kind) *kind = k;
+        error = why;
+        return false;
+    };
+    if (size < (uint64_t) kFixedHeader) return fail(Q36SessionError::invalid, "too small to be a q36 session file");
+    if (size > limits.max_file_bytes)
+        return fail(Q36SessionError::invalid, "the file is over this engine's session limit");
+    std::vector<uint8_t> fixed(kFixedHeader);
+    if (std::fread(fixed.data(), 1, fixed.size(), f) != fixed.size())
+        return fail(Q36SessionError::invalid, "truncated header");
+    if (std::memcmp(fixed.data(), kQ36SessionMagic, 8) != 0)
+        return fail(Q36SessionError::invalid, "not a q36 session file (magic)");
+    if (get32(fixed.data() + 8) != kQ36SessionVersion)
+        return fail(Q36SessionError::invalid, "unsupported q36 session file version");
+    {   // header hash: over every fixed byte before the last 8
+        const uint64_t want = get64(fixed.data() + kFixedHeader - 8);
+        const uint64_t got = q36_hash64(fixed.data(), kFixedHeader - 8, 0x51364853ull);
+        if (want != got) return fail(Q36SessionError::invalid, "the header hash does not match");
+    }
+    h.id.model = get64(fixed.data() + 12);
+    h.id.config = get64(fixed.data() + 20);
+    if (h.id != id) return fail(Q36SessionError::invalid, "this file was saved with another model or engine");
+    geom_get(fixed.data() + 28, h.geom);
+    if (h.geom != geom)
+        return fail(Q36SessionError::invalid, "this file is of another shape (context, layers or state size)");
+    h.pos = (int64_t) get64(fixed.data() + 28 + 52);
+    h.rdelta = (int32_t) get32(fixed.data() + 28 + 60);
+    const uint64_t n_tokens = get64(fixed.data() + 28 + 64);
+    const uint64_t n_imgs = get64(fixed.data() + 36 + 64);
+    payload_bytes = get64(fixed.data() + 44 + 64);
+    payload_hash = get64(fixed.data() + 52 + 64);
+    if (n_tokens > limits.max_tokens || n_imgs > limits.max_imgs)
+        return fail(Q36SessionError::invalid, "the file's counts are over this engine's limits");
+    if (h.pos < 0 || (uint64_t) h.pos != n_tokens || (uint64_t) h.pos > (uint64_t) geom.ctx)
+        return fail(Q36SessionError::invalid, "the file's position does not match its tokens or context");
+    if (payload_bytes != q36_payload_bytes(geom, (uint64_t) h.pos))
+        return fail(Q36SessionError::invalid, "the file's payload size does not match its shape and position");
+    if (size != kFixedHeader + 4ull * n_tokens + kQ36ImgBytes * n_imgs + payload_bytes)
+        return fail(Q36SessionError::invalid, "the file size does not match its header");
+    h.tokens.resize((size_t) n_tokens);
+    if (n_tokens && std::fread(h.tokens.data(), 4, (size_t) n_tokens, f) != n_tokens)
+        return fail(Q36SessionError::invalid, "truncated tokens");
+    h.imgs.resize((size_t) n_imgs);
+    for (uint64_t i = 0; i < n_imgs; ++i) {
+        uint8_t b24[kQ36ImgBytes];
+        if (std::fread(b24, 1, kQ36ImgBytes, f) != kQ36ImgBytes)
+            return fail(Q36SessionError::invalid, "truncated images");
+        h.imgs[(size_t) i].cell = (int64_t) get64(b24);
+        h.imgs[(size_t) i].n = (int64_t) get64(b24 + 8);
+        h.imgs[(size_t) i].hash = get64(b24 + 16);
+        if (h.imgs[(size_t) i].cell < 0 || h.imgs[(size_t) i].n <= 0 ||
+            h.imgs[(size_t) i].cell + h.imgs[(size_t) i].n > h.pos)
+            return fail(Q36SessionError::invalid, "an image lies outside the file's tokens");
+    }
+    return true;
+}
+}  // namespace detail
+
 // Full validation before `out` is replaced: magic, version, header hash, identity, shape, counts against the
 // limits and the file size, payload size and hash.  On failure `out` is unchanged and `*kind` says what kind of
-// failure it was.  One validation path for the whole read (a peek pays the payload read too: the folder is small).
+// failure it was.
 inline bool q36_session_read(const std::string& path, const Q36Identity& id, const Q36Geom& geom,
                              Q36SessionFile& out, size_t& bytes, std::string& error,
                              const Q36ReadLimits& limits = {}, Q36SessionError* kind = nullptr) {
@@ -382,89 +449,14 @@ inline bool q36_session_read(const std::string& path, const Q36Identity& id, con
     if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return fail(Q36SessionError::io, "cannot size " + path); }
     const long long size = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    if (size < (long long) detail::kFixedHeader) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "too small to be a q36 session file");
-    }
-    if ((uint64_t) size > limits.max_file_bytes) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "the file is over this engine's session limit");
-    }
-    std::vector<uint8_t> fixed(detail::kFixedHeader);
-    if (std::fread(fixed.data(), 1, fixed.size(), f) != fixed.size()) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "truncated header");
-    }
-    if (std::memcmp(fixed.data(), kQ36SessionMagic, 8) != 0) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "not a q36 session file (magic)");
-    }
-    if (detail::get32(fixed.data() + 8) != kQ36SessionVersion) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "unsupported q36 session file version");
-    }
-    {   // header hash: over every fixed byte before the last 8
-        const uint64_t want = detail::get64(fixed.data() + detail::kFixedHeader - 8);
-        const uint64_t got = q36_hash64(fixed.data(), detail::kFixedHeader - 8, 0x51364853ull);
-        if (want != got) { std::fclose(f); return fail(Q36SessionError::invalid, "the header hash does not match"); }
-    }
-    Q36SessionHeader h;
-    h.id.model = detail::get64(fixed.data() + 12);
-    h.id.config = detail::get64(fixed.data() + 20);
-    if (h.id != id) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "this file was saved with another model or engine");
-    }
-    detail::geom_get(fixed.data() + 28, h.geom);
-    if (h.geom != geom) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "this file is of another shape (context, layers or state size)");
-    }
-    h.pos = (int64_t) detail::get64(fixed.data() + 28 + 52);
-    h.rdelta = (int32_t) detail::get32(fixed.data() + 28 + 60);
-    const uint64_t n_tokens = detail::get64(fixed.data() + 28 + 64);
-    const uint64_t n_imgs = detail::get64(fixed.data() + 36 + 64);
-    const uint64_t payload_bytes = detail::get64(fixed.data() + 44 + 64);
-    const uint64_t payload_hash = detail::get64(fixed.data() + 52 + 64);
-    if (n_tokens > limits.max_tokens || n_imgs > limits.max_imgs) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "the file's counts are over this engine's limits");
-    }
-    if (h.pos < 0 || (uint64_t) h.pos != n_tokens || (uint64_t) h.pos > (uint64_t) geom.ctx) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "the file's position does not match its tokens or context");
-    }
-    if (payload_bytes != q36_payload_bytes(geom, (uint64_t) h.pos)) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "the file's payload size does not match its shape and position");
-    }
-    if ((uint64_t) size != detail::kFixedHeader + 4ull * n_tokens + kQ36ImgBytes * n_imgs + payload_bytes) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "the file size does not match its header");
-    }
-    h.tokens.resize((size_t) n_tokens);
-    if (n_tokens && std::fread(h.tokens.data(), 4, (size_t) n_tokens, f) != n_tokens) {
-        std::fclose(f);
-        return fail(Q36SessionError::invalid, "truncated tokens");
-    }
-    h.imgs.resize((size_t) n_imgs);
-    for (uint64_t i = 0; i < n_imgs; ++i) {
-        uint8_t b24[kQ36ImgBytes];
-        if (std::fread(b24, 1, kQ36ImgBytes, f) != kQ36ImgBytes) {
-            std::fclose(f);
-            return fail(Q36SessionError::invalid, "truncated images");
-        }
-        h.imgs[(size_t) i].cell = (int64_t) detail::get64(b24);
-        h.imgs[(size_t) i].n = (int64_t) detail::get64(b24 + 8);
-        h.imgs[(size_t) i].hash = detail::get64(b24 + 16);
-        if (h.imgs[(size_t) i].cell < 0 || h.imgs[(size_t) i].n <= 0 ||
-            h.imgs[(size_t) i].cell + h.imgs[(size_t) i].n > h.pos) {
-            std::fclose(f);
-            return fail(Q36SessionError::invalid, "an image lies outside the file's tokens");
-        }
-    }
+    if (size < 0) { std::fclose(f); return fail(Q36SessionError::io, "cannot size " + path); }
     Q36SessionFile next;
-    next.h = std::move(h);
+    uint64_t payload_bytes = 0, payload_hash = 0;
+    if (!detail::read_validated_header(f, (uint64_t) size, id, geom, limits, next.h, payload_bytes, payload_hash,
+                                       error, kind)) {
+        std::fclose(f);
+        return false;
+    }
     next.payload.resize((size_t) payload_bytes);
     Q36Hasher ph(0x51365059ull);
     {   // read the payload in 16 MiB blocks, hashing and reporting progress as it comes
@@ -502,6 +494,33 @@ inline bool q36_session_peek(const std::string& path, const Q36Identity& id, con
     if (!q36_session_read(path, id, geom, f, bytes, error, {}, kind)) return false;
     out.h = std::move(f.h);
     out.bytes = bytes;
+    return true;
+}
+
+// The folder-index read: everything a match needs (identity, shape, tokens, pictures) validated exactly as a full
+// read validates it, but the payload stays on disk - its hash is checked when the conversation is actually read
+// back.  A folder of many files is indexed cheaply this way; only the one a prompt continues pays the payload.
+inline bool q36_session_read_header(const std::string& path, const Q36Identity& id, const Q36Geom& geom,
+                                    Q36SessionHeader& h, std::string& error,
+                                    const Q36ReadLimits& limits = {}, Q36SessionError* kind = nullptr) {
+    auto fail = [&](Q36SessionError k, const std::string& why) {
+        if (kind) *kind = k;
+        error = why;
+        return false;
+    };
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail(Q36SessionError::io, "cannot open " + path);
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return fail(Q36SessionError::io, "cannot size " + path); }
+    const long long size = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (size < 0) { std::fclose(f); return fail(Q36SessionError::io, "cannot size " + path); }
+    Q36SessionHeader g;
+    uint64_t payload_bytes = 0, payload_hash = 0;
+    const bool ok = detail::read_validated_header(f, (uint64_t) size, id, geom, limits, g, payload_bytes,
+                                                  payload_hash, error, kind);
+    std::fclose(f);
+    if (!ok) return false;
+    h = std::move(g);
     return true;
 }
 

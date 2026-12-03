@@ -140,6 +140,25 @@ int main() {
     check(q36::q36_session_peek(path, h.id, g, pk, err, &kind) && pk.h.tokens == h.tokens && pk.bytes == bytes,
           "the peek answers the same identity and tokens");
 
+    // ---- the cheap index read (--session-dir at startup): the same header rules, the payload left on disk
+    q36::Q36SessionHeader ih;
+    check(q36::q36_session_read_header(path, h.id, g, ih, err, {}, &kind) && ih.tokens == h.tokens &&
+          ih.imgs == h.imgs && ih.pos == h.pos && ih.rdelta == h.rdelta,
+          "the index read answers the header, the tokens and the pictures");
+    check(!q36::q36_session_read_header(path, other, g, ih, err, {}, &kind) &&
+          kind == q36::Q36SessionError::invalid, "the index read refuses another model's file");
+    {   // a corrupted payload: the index read passes it by (it never reads the payload), the full read refuses it
+        const std::string bad2 = "scratch/q36_session_test/bad2.sess";
+        std::vector<uint8_t> all = slurp(path);
+        all[all.size() - 1] ^= 0x40;
+        std::FILE* bf = std::fopen(bad2.c_str(), "wb");
+        if (bf) { std::fwrite(all.data(), 1, all.size(), bf); std::fclose(bf); }
+        check(q36::q36_session_read_header(bad2, h.id, g, ih, err, {}, &kind),
+              "the index read does not pay the payload: a corrupted payload passes it by");
+        check(!q36::q36_session_read(bad2, h.id, g, f2, bytes, err, {}, &kind) &&
+              kind == q36::Q36SessionError::invalid, "the full read still refuses the corrupted payload");
+    }
+
     // ---- the match rule (the engine's match_len, host side): a proper start with the same pictures
     const std::vector<int32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8};
     const std::vector<q36::Q36ImgKey> imgs = {{1, 2, 0xdeadbeefull}};
