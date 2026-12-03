@@ -4331,7 +4331,7 @@ struct Model::Impl {
                 const double t0 = now_ms();
                 const auto [n, bad] = module_warm_current();
                 CK(mem_info(&f1, &tot));
-                std::fprintf(stderr, "ds4: CUDA%d DS4_MODULE_WARM: %d kernels loaded (%d not) in %.0f ms, %.0f MiB; the "
+                std::fprintf(stderr, "saguaro ds4: CUDA%d DS4_MODULE_WARM: %d kernels loaded (%d not) in %.0f ms, %.0f MiB; the "
                                      "rest (cuBLAS's) load lazily\n",
                              d.id, n, bad, now_ms() - t0, ((double) f0 - (double) f1) / 1048576.0);
             }
@@ -17436,7 +17436,7 @@ struct Model::Impl {
         }
         ep_on = true;
         xfer_wait1(true);   // (a partner's 64-block hand-off spin kept its EP kernels off the card: the hang of 11-15)
-        std::fprintf(stderr, "ds4: DS4_EP on: %s; each card's pool for its partner's experts (share %.2f of its expert "
+        std::fprintf(stderr, "saguaro ds4: DS4_EP on: %s; each card's pool for its partner's experts (share %.2f of its expert "
                              "room):%s; decode only (the expert cache, prefetch, borrow, reader, read help and elastic "
                              "take are off)\n", said.c_str(), share, pools.c_str());
         return true;
@@ -17480,7 +17480,7 @@ struct Model::Impl {
                 ++P.n;
                 took += x.share;
             }
-            std::fprintf(stderr, "ds4: DS4_EP: CUDA%d holds %d experts of CUDA%d's layers (%.2f of %.2f GB): of a token's "
+            std::fprintf(stderr, "saguaro ds4: DS4_EP: CUDA%d holds %d experts of CUDA%d's layers (%.2f of %.2f GB): of a token's "
                                  "picks there (by the profile) %.2f in CUDA%d's VRAM, %.2f on CUDA%d, %.2f left on the CPU "
                                  "lane\n", devs[di].id, P.n, devs[(size_t) P.owner].id, P.used / 1e9, P.cap / 1e9, own,
                          devs[(size_t) P.owner].id, took, devs[di].id, cpu - took);
@@ -17539,7 +17539,7 @@ struct Model::Impl {
         const char* dv = ds4_env("DS4_EP_DEBUG");
         ep_debug = dv != nullptr && std::atoi(dv) != 0;
         if (ep_debug) ep_wd = std::thread([this] { ep_watch(); });
-        std::fprintf(stderr, "ds4: DS4_EP: %d layers split; check passed\n", layers);
+        std::fprintf(stderr, "saguaro ds4: DS4_EP: %d layers split; check passed\n", layers);
         return true;
     }
     // (ep_loop, or the load check) the partner's share of request seq of layer l on its stream: the take (its picks
@@ -17613,7 +17613,7 @@ struct Model::Impl {
             }
             const Layer& l = L[(size_t) j.il];
             if (!ep_enqueue(l, reqs + j.seq % kRing, (int) (j.seq % kRing), j.seq, j.T) && !ep_dead.exchange(true))
-                std::fprintf(stderr, "ds4: DS4_EP: a launch for layer %d failed on CUDA%d - restart the engine\n", l.il,
+                std::fprintf(stderr, "saguaro ds4: DS4_EP: a launch for layer %d failed on CUDA%d - restart the engine\n", l.il,
                              devs[(size_t) l.ep_dev].id);
         }
     }
@@ -17651,7 +17651,7 @@ struct Model::Impl {
         size_t left = 0;
         for (unsigned sq : open_) left += *(volatile unsigned*) (ep_flags + kRing + sq % kRing) != sq;
         if (!open_.empty())
-            std::fprintf(stderr, "ds4: DS4_EP: a failed window: %zu partner takes released%s\n", open_.size(),
+            std::fprintf(stderr, "saguaro ds4: DS4_EP: a failed window: %zu partner takes released%s\n", open_.size(),
                          left ? (", " + std::to_string(left) + " did not answer - restart the engine").c_str() : "");
     }
     // (DS4_EP_DEBUG=1) a queued job unanswered for 10 s: every unanswered job's state, once a stall (all host-mapped)
@@ -17670,14 +17670,14 @@ struct Model::Impl {
             front = ep_live.front().seq;
             if (said || now_ms() - ep_live.front().t < 10000.0) continue;
             said = true;
-            std::fprintf(stderr, "ds4: DS4_EP_DEBUG: stalled %.1f s; %zu jobs not answered, %zu not yet enqueued:\n",
+            std::fprintf(stderr, "saguaro ds4: DS4_EP_DEBUG: stalled %.1f s; %zu jobs not answered, %zu not yet enqueued:\n",
                          (now_ms() - ep_live.front().t) / 1000.0, ep_live.size(), ep_q.size());
             int n = 0;
             for (const EpLive& j : ep_live) {
                 if (++n > 16) break;
                 const int sl = (int) (j.seq % kRing);
                 const Layer& l = L[(size_t) j.il];
-                std::fprintf(stderr, "ds4: DS4_EP_DEBUG:   layer %d CUDA%d -> CUDA%d seq %u slot %d: reqs.seq %u T %d, took %u, "
+                std::fprintf(stderr, "saguaro ds4: DS4_EP_DEBUG:   layer %d CUDA%d -> CUDA%d seq %u slot %d: reqs.seq %u T %d, took %u, "
                                      "answered %u, abort %u, resps.seq %u\n", j.il, devs[(size_t) l.dev].id,
                              devs[(size_t) l.ep_dev].id, j.seq, sl, *(volatile unsigned*) &reqs[sl].seq,
                              *(volatile int*) &reqs[sl].T, *(volatile unsigned*) (ep_flags + sl),
@@ -17763,7 +17763,7 @@ struct Model::Impl {
         }
         *(volatile unsigned*) (ep_flags + kRing) = 0u;
         std::memset((void*) ep_flags, 0, (size_t) 2 * kRing * 4);
-        std::fprintf(stderr, "ds4: DS4_EP check: %d layers, token and window paths alike on the partners, ep_add exact\n", n);
+        std::fprintf(stderr, "saguaro ds4: DS4_EP check: %d layers, token and window paths alike on the partners, ep_add exact\n", n);
         return true;
     }
     // the routed check (after ep_check, before any request): a split layer's real token path end to end - the owner's
@@ -17897,7 +17897,7 @@ struct Model::Impl {
         std::memset((void*) resps, 0, sizeof(Resp) * kRing);
         std::memset((void*) ep_flags, 0, ((size_t) 2 * kRing + 32) * 4);
         std::memset((void*) ep_abort, 0, (size_t) kRing * 4);
-        std::fprintf(stderr, "ds4: DS4_EP routed check: %d layers, %d tagged picks through the owners' routing, the partners' "
+        std::fprintf(stderr, "saguaro ds4: DS4_EP routed check: %d layers, %d tagged picks through the owners' routing, the partners' "
                              "takes beside a waiting hand-off, ep_add = the partial\n", n, tagged);
         return true;
     }
@@ -18113,7 +18113,7 @@ struct Model::Impl {
                     ep_all += (long long) T * l.k_exp;
                     if (++ep_reqs % 16384 == 0) {
                         const double all = (double) std::max(1LL, ep_all.load());
-                        std::fprintf(stderr, "ds4: DS4_EP: %lld requests of the split layers: of their picks %.1f%% on the "
+                        std::fprintf(stderr, "saguaro ds4: DS4_EP: %lld requests of the split layers: of their picks %.1f%% on the "
                                              "partner, %.1f%% on the CPU lane, the rest in the owner's VRAM\n",
                                      ep_reqs.load(), 100.0 * ep_part.load() / all, 100.0 * ep_cpu.load() / all);
                     }
