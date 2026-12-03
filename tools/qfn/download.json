@@ -84,8 +84,19 @@
    "mmproj-Qwen3.8-Flash-Next-BF16.gguf": "mmproj-BF16.gguf"
   }
  },
- "mtp": {
-  "_": "The draft layer: Qwen3.8-Flash-Next's MTP layer in Lamina's runtime format (eddoursul), trained further on UD-Q4_K_XL's and IQ3_S's output; Qwen Community License 1.0 (its LICENSE). --mtp <folder>.",
+  "qwen36_vision": {
+   "_": "Pictures for Qwen3.6-35B-A3B (arch qwen35moe, roadmap P5): the model's vision tower as llama.cpp's mmproj, from unsloth's MTP GGUF repo - mmproj-F16.gguf (the setup downloads it as mmproj-Qwen3.6-35B-A3B-F16.gguf): a 27-layer ViT with a 2x2 merger, the qwen3vl_merger projector family of the Flash-Next tower with its output width at 2048 (the model's embedding width) instead of 2560. The same model-agnostic reader reads it: vision-qfn (mtmd) with the q36 GGUF opened for its vocabulary only, the width taken from the file's projection_dim. Pictures on by default, one reader rule: the CPU reader under 24 GB of VRAM, the card's reader from 24 GB (vision_reader.py); no elastic lending entry - the q36 engine has no VLEND / vram-elastic give-back, its caches size from the free VRAM the server leaves by starting the reader first. Pinned revision, sha256 and size restored from the pruned vendored setup (f5ec61040~1:engines/qfn/setup.py, its QWEN36_FILES / repo-revision table).",
+   "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
+   "revision": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",
+   "files": {
+    "mmproj-Qwen3.6-35B-A3B-F16.gguf": [899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"]
+   },
+   "hub_names": {
+    "mmproj-Qwen3.6-35B-A3B-F16.gguf": "mmproj-F16.gguf"
+   }
+  },
+  "mtp": {
+   "_": "The draft layer: Qwen3.8-Flash-Next's MTP layer in Lamina's runtime format (eddoursul), trained further on UD-Q4_K_XL's and IQ3_S's output; Qwen Community License 1.0 (its LICENSE). --mtp <folder>.",
   "repo": "eddoursul/Lamina-Qwen3.8-Flash-Next-MTP",
   "revision": "422b99f133835157d7b508134dc943033f33b6e5",
   "folder_name": "Qwen3.8-Flash-Next-MTP-Lamina",

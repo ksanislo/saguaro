@@ -8944,6 +8944,121 @@ def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) 
     return {"exe": str(vexe), "mmproj": str(got[0]), "model": str(files[0]), "gpu": True, **QFN_VISION}
 
 
+# Qwen3.6-35B-A3B (arch qwen35moe, saguaro-qfn's second family) reads pictures through the same model-agnostic
+# reader as Flash-Next: vision-qfn (llama.cpp's mtmd) with the model's mmproj (engines/qfn/src/qwen35: the encoder's
+# rows replace the embeddings of the prompt's <|image_pad|> cells and every row gets its 2-D M-RoPE position,
+# interleaved sections 11 / 11 / 10 as llama.cpp does - the --vision / GENI path).  Its tower is the manifest's
+# "qwen36_vision" (unsloth's mmproj-F16.gguf: a 27-layer ViT with a 2x2 merger, the qwen3vl_merger family of the
+# Flash-Next tower with its output width at the model's 2048 instead of 2560; the width is read from the file's
+# projection_dim, so the reader needs no q36 build).  The install flow of this family lands with the P1 catalog
+# (its FAMILIES entry is the manager's, gated on the 0.2.24 intake - REPORT-q36-p01-text); these are its picture
+# steps, ready for that wiring and checked by tools/test_setup_q36.py.
+
+def _vision_reader():
+    """strata_control/vision_reader.py - the one reader rule for every engine (setup and serve read the same module):
+    pictures ON by default, the CPU reader under 24 GB of VRAM, the card's reader from 24 GB, an explicit ask kept."""
+    qfn = str(ROOT / "engines" / "qfn")
+    if qfn not in sys.path:
+        sys.path.append(qfn)   # (as serve/qfn_engine.py does: appended, so the repo's own tools/ win)
+    from strata_control import vision_reader
+    return vision_reader
+
+
+def q36_vision_model() -> dict | None:
+    """The q36 tower as offer_download's form (tools/qfn/download.json's "qwen36_vision"), or None when the manifest
+    names none.  The setup downloads mmproj-F16.gguf under the name mmproj-Qwen3.6-35B-A3B-F16.gguf and checks its
+    published size and sha256, the way it does for every qfn file."""
+    man = read_json(QFN_MANIFEST).get("qwen36_vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": "Qwen3.6-35B-A3B's vision tower (it lets the model read pictures): llama.cpp's mmproj from "
+                     "unsloth's MTP GGUF repo, the tower in its own F16", "format": "mmproj",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "hub_names": dict(man.get("hub_names") or {}),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def q36_vision_mode(asked: str | None, vram_gb: float) -> str:
+    """"gpu", "cpu" or "none" for this card: the one rule (vision_reader.wanted) - nothing asked or "yes" is the
+    default for the card (CPU under 24 GB, GPU from 24 GB, unknown memory: GPU), "gpu" / "cpu" are kept as asked,
+    "no" / "none" / "off" turn pictures off.  What a GPU ask on a smaller card costs is said where the mode is
+    used (q36_vision_step): kept as chosen, recommend and never force."""
+    return _vision_reader().wanted(asked, vram_gb)
+
+
+def q36_vision_section(mode: str, exe: Path, mmproj: Path, model: Path) -> dict:
+    """The config's "vision" entry for a q36 model: the reader with the tower and the model's GGUF (opened for its
+    vocabulary only), "gpu" for the card's reader - and no "elastic" key.  That is the written exception P5 allows
+    instead of the encoder lending: the q36 engine has no VLEND / VRECLAIM and no --vram-elastic segments (those are
+    the Flash-Next driver's give-back paths), so it cannot hand room to a reader that starts later.  It needs none:
+    the reader is resident - the server starts it BEFORE the engine, which then sizes its caches from what is left
+    (serve/server.py Service.load), and the engine's GPU reader holds ~1.2 GB at up to 1,024 image tokens on exactly
+    the 24 GB-and-up cards this rule gives it.  max_tokens names the kind's default out loud (GPU 1024, CPU 300):
+    a CPU reader on a small card stays at 300 tokens a picture."""
+    gpu = mode == "gpu"
+    return {"exe": str(exe), "mmproj": str(mmproj), "model": str(model), "gpu": gpu,
+            "max_tokens": 1024 if gpu else 300}
+
+
+def q36_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) -> dict | None:
+    """The "vision" entry of a Qwen3.6-35B-A3B config (step 7, as in the Flash-Next flow), or None (text only, said
+    why).  The tower comes from the manifest "qwen36_vision": offered, its published size and sha256 checked,
+    re-offered nowhere else needed.  The reader program is QFN's - build-vision-qfn's vision-qfn (CUDA: one program,
+    --gpu picks the card, its absence the CPU) or vision-qfn-hip on AMD - mtmd being model-agnostic, so a PC that
+    installed a Flash-Next model has it compiled already and the QFN_VSTAMP check sees to the rest.  AMD's CPU mode
+    takes the runtime-free vision-qfn when the folder has one, and the hip program without --gpu when it does not
+    (this PC's ROCm just loaded for the engine; the runtime-free CPU build of the reader on AMD is the installer's
+    to add with the catalog, listed in REPORT-q36-p5-pictures).  Pictures are ON by default (owner rule
+    2026-10-18): --no-vision is the refusal, a --vision yes|no|gpu|cpu ask (when the installer carries the flag) is
+    kept, the default reader following the card's memory.  No question asked - the same rule every engine ships."""
+    step(7, "images (the picture reader)")
+    if a.no_vision:
+        ok("skipped (--no-vision): the model reads text only")
+        return None
+    m = q36_vision_model()
+    if m is None:
+        warn(f"{QFN_MANIFEST} names no q36 vision tower: the model reads text only")
+        return None
+    hip = pc.get("backend") == "hip"
+    vram = max((float(g.get("vram_gb") or 0.0) for g in pc.get("gpus") or []), default=0.0)
+    mode = q36_vision_mode(getattr(a, "vision", None), vram)
+    if mode == "none":
+        ok("skipped (--vision no): the model reads text only")
+        return None
+    if mode == "gpu" and 0 < vram < _vision_reader().GPU_MIN_VRAM_GB:
+        warn(f"the GPU picture reader keeps ~1.2 GB of VRAM, which on a {vram:.0f} GB card is room the experts would "
+             "use: --vision cpu reads pictures on the CPU instead (a few seconds each); kept as you chose")
+    vd = d / "vision"
+    got = [vd / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in got) and not offer_download(a, "the vision tower", vd, got, m):
+        warn("the vision tower was not downloaded: the model reads text only (--yes answers the download "
+             f"question no; --download-model answers it yes - {ME} --setup --download-model asks again)")
+        return None
+    for f in got:                                      # (offer_download checked the ones it fetched; these too)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    vexe = qfn_vision_exe(hip and mode == "gpu")
+    if hip and mode == "cpu" and not vexe.exists():
+        vexe = qfn_vision_exe(True)   # (the runtime-free CPU reader is not built here yet: the card's program reads
+                                      #  on the CPU without --gpu - this PC's ROCm loaded for the engine anyway)
+    src = S.source_hash(QFN_VISION_SRC)
+    vmeta = read_json(QFN_VSTAMP)
+    if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
+            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
+        if not compile_vision_qfn(pc, meta, llama, src):
+            warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
+                 f"{ME} --setup --rebuild tries again")
+            return None
+    if not vexe.exists():
+        warn("QFN's picture reader is not there after the build: the model reads text only")
+        return None
+    ok(f"pictures: ON ({mode} reader) - {vexe} with {got[0].name} ({m['download_gb']:.1f} GB on the SSD); it starts "
+       "with the server, before the engine sizes its caches")
+    return q36_vision_section(mode, vexe, got[0], files[0])
+
+
 def qfn_drafter_step(a, pack: Path, files: list, llama: Path) -> Path:
     """CYBER-FROST's drafter, built from the NextN block inside its own file (tools/mtp_from_gguf.py): experts.bin,
     dense.bin and dense.txt in <pack>/mtp - the layout saguaro-qfn's --mtp loader reads (engines/qfn/src/core/mtp.cpp).
