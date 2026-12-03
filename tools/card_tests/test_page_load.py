@@ -29,6 +29,11 @@ What is pinned here:
                    loaded), a raising playwright is the fallback signal, and main() over the real check_page
                    prints its one line.
 
+  PlaywrightBrowserLeak - load_playwright over a stubbed playwright.sync_api: a launch that succeeded but a
+                   new_page that throws still CLOSES the browser (the try/finally once started after the
+                   launch, leaking the process), a failing launch closes nothing, and a clean load returns
+                   the (dom, [], [], "") tuple.
+
   Panels         - the three panel markers against what serve/web really writes today (a renamed root class
                    or link must trip here, not turn the smoke green over a page it no longer reads), the
                    near-miss class names that are not the panels, and the clean_shell recording drawing them.
@@ -54,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -230,6 +236,60 @@ class BrowserChoice(unittest.TestCase):
     def test_the_browsers_are_the_ones_page_check_knows(self):
         # one shared browser list for both page tools: chromium, chromium-browser, google-chrome
         self.assertEqual(PC.BROWSERS, ("chromium", "chromium-browser", "google-chrome"))
+
+
+class PlaywrightBrowserLeak(unittest.TestCase):
+    """load_playwright over a stubbed playwright.sync_api (this box has no playwright, so the real one is
+    never importable here): a launch() that succeeded but a new_page() that throws must still close the
+    launched browser - the try/finally used to start after the launch (REVIEW-RESULT finding 2), and the
+    exception still reaches check_page's fallback catch."""
+
+    @contextlib.contextmanager
+    def _stubbed_playwright(self, browser=None, launch_error=None):
+        """install a fake playwright.sync_api whose chromium.launch() hands back `browser` (or throws)."""
+        pw = mock.MagicMock()
+        pw.__enter__.return_value = pw
+        if launch_error is not None:
+            pw.chromium.launch.side_effect = launch_error
+        else:
+            pw.chromium.launch.return_value = browser
+        mod = types.ModuleType("playwright.sync_api")
+        mod.sync_playwright = mock.Mock(return_value=pw)
+        pkg = types.ModuleType("playwright")
+        pkg.sync_api = mod
+        names = ("playwright", "playwright.sync_api")
+        saved = {n: sys.modules.get(n) for n in names}
+        sys.modules.update({names[0]: pkg, names[1]: mod})
+        try:
+            yield
+        finally:
+            for n, old in saved.items():
+                if old is None:
+                    sys.modules.pop(n, None)
+                else:
+                    sys.modules[n] = old
+
+    def test_a_throwing_new_page_still_closes_the_browser(self):
+        browser = mock.MagicMock()
+        browser.new_page.side_effect = RuntimeError("new_page exploded")
+        with self._stubbed_playwright(browser), self.assertRaises(RuntimeError):
+            PL.load_playwright("http://h:1", 1)
+        browser.close.assert_called_once()
+
+    def test_a_failing_launch_has_nothing_to_close(self):
+        browser = mock.MagicMock()
+        with self._stubbed_playwright(launch_error=RuntimeError("no browser installed")), \
+             self.assertRaises(RuntimeError):
+            PL.load_playwright("http://h:1", 1)
+        browser.close.assert_not_called()
+
+    def test_launch_success_returns_the_clean_load(self):
+        browser = mock.MagicMock()
+        browser.new_page.return_value.content.return_value = '<div class="start"></div>'
+        with self._stubbed_playwright(browser):
+            dom, errors, failed, problem = PL.load_playwright("http://h:1", 1)
+        self.assertEqual((dom, errors, failed, problem), ('<div class="start"></div>', [], [], ""))
+        browser.close.assert_called_once()
 
 
 class CheckPage(unittest.TestCase):
