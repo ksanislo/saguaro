@@ -85,6 +85,10 @@ def commit_info(src: Path, want: str) -> tuple[str, str]:
 def relist(text: str, commit: str, date: str) -> str:
     """The VERSION.txt with its pin line and date line rewritten and the rest - the rule text and the Files:
     list - kept as it is."""
+    if "\n\n" not in text:   # (a VERSION.txt whose first paragraph was edited away: say it before any copy runs,
+                             #  so the folder is never left half re-vendored with an IndexError)
+        sys.exit(f"VERSION.txt's first paragraph (the pin line, its date and the blank line after them) is gone: "
+                 "put it back and run this again")
     head = (f"ggml vendored from ggml-org/llama.cpp at commit\n{commit} ({date}).\n\n"
             + text.split("\n\n", 1)[1])
     return head if head.endswith("\n") else head + "\n"
@@ -128,6 +132,8 @@ def main() -> int:
                      "third_party/llama.cpp with saguaro.py's setup first)")
 
     commit, date = commit_info(src, want)
+    new_version = relist(version.read_text(encoding="utf-8"), commit, date)   # (its shape checked before the first
+                                                                              #  file is copied - see relist)
     n, missing = 0, []
     for p in pats:
         if p == "VERSION.txt" or p.endswith(".patch"):
@@ -142,7 +148,7 @@ def main() -> int:
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(base / h, d)
             n += 1
-    version.write_text(relist(version.read_text(encoding="utf-8"), commit, date), encoding="utf-8")
+    version.write_text(new_version, encoding="utf-8")
     print(f"vendor_ggml: {n} files copied from {src} at {commit[:10]} ({date}) into {dest}")
     for p in missing:
         print(f"  {p}: the checkout holds none - dropped from the list? (the test will say if it is still on it)")
