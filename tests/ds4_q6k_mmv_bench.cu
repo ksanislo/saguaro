@@ -7,7 +7,7 @@
 //   ninja -C build ds4_q6k_mmv_bench   (a CMake target, EXCLUDE_FROM_ALL)
 //   CUDA_VISIBLE_DEVICES=0 build/ds4_q6k_mmv_bench [k] [n] [reps]
 //   (defaults k 7168 n 2048 - a shared w1/w3; also run k 2048 n 7168 for a w2, and the attention's k = n)
-#include "ds4_iq.cuh"
+#include "../src/ds4/ds4_iq.cuh"
 
 #include <cstdio>
 #include <cstdlib>

@@ -998,7 +998,10 @@ int main() {
     # card: the outputs bit for bit and each arm's time at the DS4 dense shapes (needs a GPU, no model; built by
     # name - the manager's T4 / P40 check for the plan)
     add_executable(ds4_q6k_mmv_bench EXCLUDE_FROM_ALL tests/ds4_q6k_mmv_bench.cu src/ds4/ds4_iq.cu)
-    target_include_directories(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    # include/ for ds4_iq.cu's and ds4_q6k_mmv.hpp's maya/ headers (lane_xor, f16_bits, the HIP arm's moe_mmq -
+    # nothing linked supplies them: maya_mmq's include dirs are PRIVATE), src/ds4 for the ds4 headers by name
+    target_include_directories(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                               include src/ds4)
     target_link_libraries(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_q6k_mmv_bench PRIVATE maya_mmq)
