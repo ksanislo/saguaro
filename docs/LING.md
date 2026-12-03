@@ -81,6 +81,18 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
 - **Expert placement**: at its first start the engine measures how to split the experts between GPU, CPU and SSD on
   this PC and keeps the result in its calibration file, beside the model (`maya-ling/ling-calibration.txt`).
   `./saguaro.sh --calibrate` clears it, and the next start measures again.
+- **Decoding with graphs**: where the experts all fit on the card a token is one CUDA graph - two driver launches
+  for the whole step. A card too small for the experts cannot run that single graph, because its CPU lane answers
+  some of every layer's experts between the layers; `SAGUARO_LING_DECODE_GRAPH` graphs the lane decode layer by
+  layer instead: each layer's device side - norm, attention, router, the resolver (which now writes the route's
+  pack itself, in its own launch), the card's own experts and the shared expert - replays as one CUDA graph per
+  conversation, and only the host lane's part launches directly around it; the router's fault word is read one
+  step late instead of a full stream drain every token. Same answers either way - the same kernels with the same
+  arguments in the same order, one driver call where there were ~14 a layer; the CPU lane's own wait stays, since
+  reading the route on the host is what the lane *is*. A capture that fails says so once and the engine decodes
+  directly for its life; the expert pool giving way to a long context throws the graphs out with the slot tables
+  they baked (the P40's survey measured 51% card busy solo - the graphs are for the gaps). Off until a card test
+  names its arch.
 - **Drafting**: `--drafting auto` by default. Where the file has the model's draft block, the engine measures once
   whether drafting makes answers faster on this PC and keeps the faster. `--drafting off` turns it off;
   `--drafting on` turns it on without measuring. A file without the draft block runs without it. The Models page

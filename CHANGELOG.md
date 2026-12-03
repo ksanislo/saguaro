@@ -43,6 +43,19 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
   recorded console and network logs and runs the check against the shipped static page where a browser
   exists.
+- **Ling's CPU-lane decode replays each layer as a CUDA graph (`SAGUARO_LING_DECODE_GRAPH`, off until the card
+  test names the arch):** the P40 survey found Ling solo at 51% card busy - the 24 GB card runs the lane (its
+  experts split between the card and RAM), and a lane token pays ~700 driver calls and ~40 host waits a token on
+  a ~0.12 GB/s PCIe link. A whole-step graph is impossible there (the lane answers its experts on the host
+  between the layers), so the step graphs the lane layer by layer instead: each layer's device side - norm,
+  attention, router, resolver, the card's experts, the shared expert - is captured once per shape a conversation
+  and replayed, the route pack is written inside the resolver's own launch instead of a kernel of its own, and
+  the router's fault word is read one step late instead of a full stream drain every token. The lane's host tail
+  (its expert rows, the promotion bookkeeping, the residual add) launches direct around the replay; answers are
+  unchanged - same kernels, same arguments, same order. `--tp`, `--repeatable` and seam dumps keep the old path;
+  a failed capture says so once and decodes direct for the engine's life; a long context making the expert pool
+  give way destroys the graphs with the slot tables they baked. `tests/ling_lane_graph_test.cpp` checks the key
+  bookkeeping with no GPU; `docs/LING.md` carries the words.
 
 ### Saguaro 1.2.8 (2026-12-02)
 
