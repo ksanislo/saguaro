@@ -6,8 +6,8 @@ running request is doing, with its priority), the Conversations and Recent reque
 live / parked / on disk, context used, reused %, took m:ss), the Context card (used against the ceiling, the K/V
 split VRAM / RAM, parked), the Experts card (where the tiers live, per engine), the GPUs and the system strip.
 Fixed-width slots, nothing jumps; in binsider's boxes and the dashboard's desert colours (setup_look.py).  The graphs
-draw btop-style braille where the terminal carries UTF-8 - two samples a character, graphs.braille() reused from the
-plain monitor - and the blocks they always showed elsewhere; b cycles the two.  While the model loads, a box of its
+draw blocks; b switches them to btop-style braille (two samples a character, graphs.braille() reused from the plain
+monitor) and back.  While the model loads, a box of its
 own instead: how far the start is (the engine log's warm-up of each GPU's experts), which GPU, how long."""
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
 from saguaro_top import graphs as top_graphs
-from saguaro_top.caps import utf8_output
 from setup_bridge import LoadWatch
 from setup_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INFO_TEXT, INK, INK_SOFT, LINE, MUTED, OK,
                         QUADRANTS, SCREEN_VARS, THEME, WARN, Card, bar, clock, gradient, hints, serving_card, title)
@@ -213,20 +212,18 @@ def big(s: str) -> list:
     return rows
 
 
-# T1: the graphs draw btop-style braille when the terminal can show it - one cell carries 2 sample columns x 4 dot
-# rows (graphs.braille(), reused from the plain monitor, not copied), so the same width holds twice the history.
-# b cycles braille / block the way the plain monitor's g cycles its graph modes; the detection is caps' own rule
-# (a UTF-8 output shows braille, a plain one keeps the blocks it always showed).
-GRAPH_MODES = ("braille", "block")
+# The graphs draw blocks by default (Ken 12-02); b cycles to btop-style braille (graphs.braille(): 2 sample columns
+# x 4 dot rows a cell) and back, as the plain monitor's g cycles its modes.
+GRAPH_MODES = ("block", "braille")
 _graph_mode = None
 
 
 def graph_mode() -> str:
-    """The graphs' drawing mode: braille where stdout carries UTF-8 (the caps rule), block where it does not;
-    b in the dashboard cycles the two (and --graph pins it from the monitor's command line)."""
+    """The graphs' drawing mode: the blocks by default; b in the dashboard cycles block / braille (and --graph pins
+    it from the monitor's command line)."""
     global _graph_mode
     if _graph_mode is None:
-        _graph_mode = "braille" if utf8_output() else "block"
+        _graph_mode = "block"   # (Ken 12-02: the bars by default; b switches to braille)
     return _graph_mode
 
 

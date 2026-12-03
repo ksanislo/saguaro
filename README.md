@@ -44,7 +44,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | GLM-5.3-Flash | ✓ | ✓ | | |
 | DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash | ✓ | ✓ | | |
 | Hy4-Flash | ✓ | ✓ | | |
-| Ling-3.2-air | ✓ | ✓ | | |
+| Ling-3.2-air | ✓ | ✓ | ✓ | |
 | ERNIE-5.5-Flash | | ✓ | | |
 
 <sub>Our test machines, run before every release - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -

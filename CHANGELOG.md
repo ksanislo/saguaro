@@ -23,6 +23,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
+  (`b`); the plain `top`-style monitor keeps its braille.
+
 ### Saguaro 1.2.8 (2026-12-02)
 
 Based on Project Maya v1.1.90 and Saguaro 1.2.7.

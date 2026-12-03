@@ -786,15 +786,10 @@ class GraphModes(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.set_graph_mode("dots")
 
-    def test_the_default_follows_the_caps_rule(self):
-        """braille where stdout carries UTF-8 (caps.utf8_output - the plain monitor's own rule), the blocks where
-        it does not; the detection happens once, and b's cycle starts from what showed."""
+    def test_the_default_is_the_blocks(self):
+        """the dashboard draws its bars by default, UTF-8 or not (Ken 12-02); braille only when b asks for it."""
         D._graph_mode = None
-        with patch.object(D, "utf8_output", lambda *a: True):
-            self.assertEqual(D.graph_mode(), "braille")
-        D._graph_mode = None
-        with patch.object(D, "utf8_output", lambda *a: False):
-            self.assertEqual(D.graph_mode(), "block")
+        self.assertEqual(D.graph_mode(), "block")
 
     def test_the_throughput_takes_the_second_row_for_its_hero(self):
         """The card's tok/s graph grows one line in braille (the 2-row form); everything else the card holds -
