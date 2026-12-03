@@ -27,6 +27,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
+#include "strata/qwen35/session_file.hpp"
 #include "q36_kernels.cuh"
 #if defined(SAGUARO_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -64,6 +65,29 @@ namespace {
 
 namespace K = strata::kernels;
 namespace MMQ = strata::prefill::mmq;
+namespace Q36 = strata::qwen35;
+
+// the session files' engine stamp: a file is bound to one engine build (core's rule), and no cross-backend restore
+inline const char* q36_backend_name() {
+#if defined(__HIPCC__)
+    return "hip";
+#else
+    return "cuda";
+#endif
+}
+inline const char* q36_engine_version() {
+#ifdef STRATA_VERSION
+    return STRATA_VERSION;
+#else
+    return "unknown";
+#endif
+}
+// QFN's bound for one blocking session step (core's session_phase_limit_s): 60 s plus one second per 4 MiB, an hour
+// at most - the same number the server's session_file exchange allows (SESSION_WAIT_MAX_S).
+inline int64_t q36_session_phase_limit_s(uint64_t bytes) {
+    const int64_t s = 60 + (int64_t) (bytes >> 22);
+    return s > 3600 ? 3600 : s;
+}
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -1204,10 +1228,32 @@ struct Engine {
         std::vector<ImgKey> imgs;           // the pictures among them
         bool active = false;                // a batch slot is decoding in it
         uint64_t used = 0;                  // when it was last used (the LRU pick)
+        // the last request that touched it ended at a completed turn (stop / length, not a cancel): the live
+        // tokens end at a message boundary, the only point a GDN state can be saved from and restored to
+        // (it cannot be rewound) - QFN's "no complete session to save" rule
+        bool complete = false;
     };
     std::vector<Sess> sess;
     int n_sess = 1, cur = 0;
     uint64_t use_clock = 0;
+    // the session files' identity: the GGUF this engine loaded, sampled once (size + first and last MiB)
+    std::string model_path;
+    uint64_t model_fp = 0;
+    /// this engine's shape, as a session file records it (alloc_session's sizes, so file and session agree)
+    Q36::Q36Geom q36_geom() const {
+        const auto& g = m->g;
+        Q36::Q36Geom gm;
+        gm.ctx = ctx; gm.n_layers = (int32_t) m->layers.size();
+        int32_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
+        for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
+        gm.n_attn = n_attn; gm.n_gdn = n_gdn;
+        gm.n_head_kv = (int32_t) g.n_head_kv; gm.head_dim = (int32_t) g.head_dim;
+        gm.conv_channels = (int32_t) g.ssm_conv_channels; gm.conv_len = (int32_t) g.ssm_d_conv;
+        gm.v_heads = (int32_t) g.ssm_v_heads; gm.state_size = (int32_t) g.ssm_state_size;
+        gm.n_embd = (int32_t) g.n_embd; gm.n_vocab = (int32_t) g.n_vocab;
+        gm.has_mtp = m->has_mtp ? 1 : 0;
+        return gm;
+    }
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr, **d_kc_tab = nullptr, **d_vc_tab = nullptr;
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
@@ -3285,6 +3331,7 @@ struct Serve {
                                      sl.offered);
                     sl.active = false;
                     ss.active = false;
+                    ss.complete = std::strcmp(fin, "cancel") != 0;
                     --n_active;
                     done = true;
                     break;
@@ -3379,6 +3426,7 @@ struct Serve {
                 std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
                 sl.active = false;
                 ss.active = false;
+                ss.complete = std::strcmp(fin, "cancel") != 0;
                 --n_active;
             } else {
                 sl.x = y;
@@ -3525,6 +3573,7 @@ struct Serve {
             E.reset();
             ss.live.clear();
             ss.imgs.clear();
+            ss.complete = false;
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
@@ -3556,6 +3605,7 @@ struct Serve {
             ss.live.clear();
             ss.imgs.clear();
         }
+        if (cancelled) ss.complete = false;   // a read cut short is not a completed turn: nothing to save from it
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
         if (cancelled) {
@@ -3586,6 +3636,7 @@ struct Serve {
             const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
                               : E.pos + 1 > E.ctx ? "length" : nullptr;
             const bool cont = fin == nullptr;
+            ss.complete = !cont && std::strcmp(fin, "cancel") != 0;   // (a continuing slot: its BDONE restamps it)
             std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                         ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
             if (cont) {
@@ -3652,6 +3703,7 @@ struct Serve {
             if (!smp.needs_logits()) nx = E.greedy();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        ss.complete = std::strcmp(finish, "cancel") != 0;   // a completed turn: the state can be saved from here
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
@@ -3660,6 +3712,182 @@ struct Serve {
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
+    }
+
+    // ---- Disk sessions (Q36-P2): `SAVE <path>` / `RESTORE <path>` between requests, in QFN's protocol shape (the
+    // server's session_file exchange: SAVED / RESTORED <tokens> <bytes> <ms>; SERR <kind> <published> <reason> for a
+    // refusal that leaves the engine in step; SESSION <done> <total> after every block of the file moved; SWAIT
+    // <phase> <seconds> before a step that blocks in one call).  The file holds the current session's whole state at
+    // a completed turn (strata/qwen35/session_file.hpp): the GDN state cannot be rewound, so one snapshot per file
+    // and only a completed turn can be saved - the checkpoint sits at the message boundary the next prompt starts at.
+    bool stream_out(const float* d, size_t bytes, const std::function<bool(const void*, size_t)>& sink,
+                    std::vector<uint8_t>& stage) {
+        const size_t CH = (size_t) 1 << 24;
+        for (size_t o = 0; o < bytes; o += CH) {
+            const size_t take = std::min(CH, bytes - o);
+            if (stage.size() < take) stage.resize(take);
+            CK(cudaMemcpyAsync(stage.data(), (const uint8_t*) d + o, take, cudaMemcpyDeviceToHost, E.st));
+            CK(cudaStreamSynchronize(E.st));
+            if (!sink(stage.data(), take)) return false;
+        }
+        return true;
+    }
+    /// one attention layer's K (or V) cells [0, pos): the device rows are ctx*dim wide, the file's pos*dim
+    bool stream_kv_out(const float* d, size_t heads, int64_t pos, size_t dim, size_t ctx_cells,
+                       const std::function<bool(const void*, size_t)>& sink, std::vector<uint8_t>& stage) {
+        const size_t row_dev = ctx_cells * dim * 4, row_file = (size_t) pos * dim * 4, CH = (size_t) 1 << 24;
+        for (size_t h = 0; h < heads; ++h)
+            for (size_t o = 0; o < row_file; o += CH) {
+                const size_t take = std::min(CH, row_file - o);
+                if (stage.size() < take) stage.resize(take);
+                CK(cudaMemcpyAsync(stage.data(), (const uint8_t*) d + h * row_dev + o, take, cudaMemcpyDeviceToHost, E.st));
+                CK(cudaStreamSynchronize(E.st));
+                if (!sink(stage.data(), take)) return false;
+            }
+        return true;
+    }
+    void session_cmd(const std::string& line) {
+        const bool save = line.rfind("SAVE", 0) == 0;
+        std::string path = line.substr(save ? 4 : 7);
+        while (!path.empty() && (path.front() == ' ' || path.front() == '\t')) path.erase(path.begin());
+        while (!path.empty() && (path.back() == '\r' || path.back() == '\n')) path.pop_back();
+        const auto t0 = Clock::now();
+        auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+        auto refuse = [&](Q36::Q36SessionError kind, const std::string& why, bool published = false) {
+            std::fprintf(stderr, "saguaro serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(), why.c_str());
+            std::string one = why;
+            for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
+            std::printf("SERR %s %d %s\n", Q36::q36_session_error_name(kind), published ? 1 : 0, one.c_str());
+            std::fflush(stdout);
+        };
+        auto moving = [&](uint64_t done, uint64_t total) {
+            std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+            std::fflush(stdout);
+        };
+        auto blocking = [&](const char* phase, uint64_t bytes) {
+            std::printf("SWAIT %s %lld\n", phase, (long long) q36_session_phase_limit_s(bytes));
+            std::fflush(stdout);
+        };
+        if (path.empty()) { refuse(Q36::Q36SessionError::invalid, "missing path"); return; }
+        if (E.n_sess > 1) {
+            refuse(Q36::Q36SessionError::invalid, "session files do not support --batch (parallel requests)");
+            return;
+        }
+        if (!E.model_fp) {   // the model file's sampled fingerprint, once (size + first and last MiB)
+            blocking("fingerprint", (uint64_t) 2 << 20);
+            std::string ferr;
+            E.model_fp = Q36::q36_model_fingerprint(E.model_path, ferr);
+            if (!E.model_fp) { refuse(Q36::Q36SessionError::io, ferr); return; }
+        }
+        const Q36::Q36Geom geom = E.q36_geom();
+        const Q36::Q36Identity id{E.model_fp, Q36::q36_config_fingerprint(geom, q36_backend_name(), q36_engine_version())};
+        Engine::Sess& ss = E.sess[(size_t) E.cur];
+        const Q36::Q36StateSizes z = Q36::q36_state_sizes(geom);
+        if (save) {
+            if (ss.live.empty() || ss.pos <= 0) { refuse(Q36::Q36SessionError::invalid, "no complete session to save"); return; }
+            if (!ss.complete) {
+                refuse(Q36::Q36SessionError::invalid,
+                       "the live conversation did not end at a completed turn: a GDN state cannot be rewound");
+                return;
+            }
+            Q36::Q36SessionHeader h;
+            h.id = id; h.geom = geom; h.pos = ss.pos; h.rdelta = ss.rdelta;
+            h.tokens = ss.live;
+            for (const ImgKey& k : ss.imgs) h.imgs.push_back({k.cell, k.n, k.hash});
+            std::vector<uint8_t> stage;
+            const int64_t pos = ss.pos;
+            auto source = [&](const std::function<bool(const void*, size_t)>& sink) -> bool {
+                if (!stream_out(ss.hlast, z.hlast, sink, stage)) return false;
+                for (size_t li = 0; li < ss.conv.size(); ++li) {
+                    if (ss.conv[li]) {
+                        if (!stream_out(ss.conv[li], z.conv_row, sink, stage)) return false;
+                        if (!stream_out(ss.S[li], z.s_row, sink, stage)) return false;
+                    } else {
+                        if (!stream_kv_out(ss.kc[li], (size_t) geom.n_head_kv, pos, (size_t) geom.head_dim,
+                                           (size_t) geom.ctx, sink, stage)) return false;
+                        if (!stream_kv_out(ss.vc[li], (size_t) geom.n_head_kv, pos, (size_t) geom.head_dim,
+                                           (size_t) geom.ctx, sink, stage)) return false;
+                    }
+                }
+                return true;
+            };
+            Q36::Q36WriteOptions wo;
+            wo.progress = moving;
+            wo.phase = blocking;
+            size_t bytes = 0;
+            std::string err;
+            bool published = false;
+            bool ok = false;
+            try {
+                ok = Q36::q36_session_write(path, h, source, bytes, err, wo, &published);
+            } catch (const std::bad_alloc&) {
+                refuse(Q36::Q36SessionError::memory, "out of memory writing the session file");
+                return;
+            }
+            if (!ok) { refuse(Q36::Q36SessionError::io, err.empty() ? "the write failed" : err, published); return; }
+            std::printf("SAVED %zu %zu %.1f\n", ss.live.size(), bytes, ms());
+            std::fflush(stdout);
+            std::fprintf(stderr, "saguaro serve: session saved %zu tokens, %zu bytes to %s in %.0f ms\n",
+                         ss.live.size(), bytes, path.c_str(), ms());
+            return;
+        }
+        Q36::Q36SessionFile f;
+        size_t bytes = 0;
+        std::string err;
+        Q36::Q36SessionError kind = Q36::Q36SessionError::none;
+        Q36::Q36ReadLimits lim;
+        lim.max_tokens = (uint64_t) geom.ctx;
+        lim.max_imgs = 1u << 20;
+        lim.progress = moving;
+        bool ok = false;
+        try {
+            ok = Q36::q36_session_read(path, id, geom, f, bytes, err, lim, &kind);
+        } catch (const std::bad_alloc&) {
+            refuse(Q36::Q36SessionError::memory, "out of memory reading the session file");
+            return;
+        }
+        if (!ok) { refuse(kind, err.empty() ? "the read failed" : err); return; }
+        blocking("transfer", f.payload.size());
+        // the state back into the current session's buffers (the same device buffers the graphs hold), in the
+        // payload's order: hlast, then per state index the GDN rows or the K cells then the V cells
+        size_t off = 0;
+        auto in = [&](float* d, size_t n) {
+            CK(cudaMemcpyAsync(d, f.payload.data() + off, n, cudaMemcpyHostToDevice, E.st));
+            off += n;
+        };
+        in(ss.hlast, z.hlast);
+        for (size_t li = 0; li < ss.conv.size(); ++li) {
+            if (ss.conv[li]) {
+                in(ss.conv[li], z.conv_row);
+                in(ss.S[li], z.s_row);
+            } else {
+                const size_t row_file = (size_t) f.h.pos * geom.head_dim * 4;
+                for (int part = 0; part < 2; ++part) {
+                    float* d = part ? ss.vc[li] : ss.kc[li];
+                    for (size_t hh = 0; hh < (size_t) geom.n_head_kv; ++hh) {
+                        CK(cudaMemcpyAsync(d + hh * (size_t) geom.ctx * geom.head_dim, f.payload.data() + off,
+                                           row_file, cudaMemcpyHostToDevice, E.st));
+                        off += row_file;
+                    }
+                }
+            }
+        }
+        CK(cudaStreamSynchronize(E.st));
+        if (off != f.payload.size()) {
+            refuse(Q36::Q36SessionError::io, "internal: the payload did not fit the session");
+            return;
+        }
+        ss.pos = f.h.pos;
+        ss.rdelta = f.h.rdelta;
+        ss.live = std::move(f.h.tokens);
+        ss.imgs.clear();
+        for (const Q36::Q36ImgKey& k : f.h.imgs) ss.imgs.push_back({k.cell, k.n, k.hash});
+        ss.complete = true;   // a file is a completed turn by construction
+        E.load_cur();         // the engine's pos / state pointers / the decode graphs' rotary offset
+        std::printf("RESTORED %zu %zu %.1f\n", ss.live.size(), bytes, ms());
+        std::fflush(stdout);
+        std::fprintf(stderr, "saguaro serve: session restored %zu tokens, %zu bytes from %s in %.0f ms\n",
+                     ss.live.size(), bytes, path.c_str(), ms());
     }
 
     int run() {
@@ -3707,14 +3935,19 @@ struct Serve {
                        line.rfind("RESUME ", 0) == 0) {
                 // SAGUARO: pause mid-answer is scheduled by the server for the other engines and lands here in P3;
                 // this 1.3 text-only build says so rather than pretending (it already yields between windows).
-                std::printf("ERR PAUSE: this engine does not pause an answer yet (text-only in 1.3)\n");
-                std::fflush(stdout);
-            } else if (line.rfind("SAVE", 0) == 0 || line.rfind("RESTORE", 0) == 0 || line.rfind("PARK", 0) == 0 ||
-                       line.rfind("UNPARK", 0) == 0) {
-                // SAGUARO: saved/parked conversations arrive in P2; until then say the plain reason, not "expected GEN".
                 const std::string verb = line.substr(0, line.find_first_of(" \n"));
-                std::printf("ERR %s: this engine does not run it yet (saved conversations are planned, 1.3 is text-only)\n",
-                            verb.c_str());
+                std::printf("ERR %s: this engine does not pause an answer yet (text-only in 1.3)\n", verb.c_str());
+                std::fflush(stdout);
+            } else if (line.rfind("SAVE", 0) == 0 || line.rfind("RESTORE", 0) == 0) {
+                // SAGUARO: disk sessions (P2): SAVE <path> / RESTORE <path> between requests, QFN's session
+                // protocol (SAVED / RESTORED / SERR / SESSION / SWAIT) - an in-step refusal, never a bare ERR
+                session_cmd(line);
+            } else if (line.rfind("PARK", 0) == 0 || line.rfind("UNPARK", 0) == 0) {
+                // SAGUARO: parking is the engine's own RAM cache (P2), driven by memory pressure, not a command:
+                // the server never sends these lines; say what does park them.
+                const std::string verb = line.substr(0, line.find_first_of(" \n"));
+                std::printf("ERR %s: conversations park themselves in RAM under memory pressure "
+                            "(--conversation-cache-mib)\n", verb.c_str());
                 std::fflush(stdout);
             } else if (line.rfind("ELASTIC", 0) == 0) {
                 // SAGUARO: growing the context past the loaded one (YaRN past the trained length) is P4.
@@ -3819,6 +4052,7 @@ int strata::qwen35::run(int argc, char** argv) {
         return 1;
     }
     Engine E;
+    E.model_path = model;   // the session files' model fingerprint samples this file (once, on first use)
     E.use_graph = graph;
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
