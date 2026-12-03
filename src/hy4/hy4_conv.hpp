@@ -38,7 +38,10 @@ constexpr int64_t kFlagMtpSwa = 2;       // (that block was a sliding-window lay
 constexpr int64_t kKnownFlags = kFlagMtp | kFlagMtpSwa;
 
 // The first position a save's ring rows start at: the lowest position the rings still hold of the conversation
-// [0, end) - ring_lo never drops below it across rewinds (#1091), and the ring itself covers end - rows.
+// [0, end) - ring_lo never drops below it across rewinds (#1091), and the ring itself covers end - rows.  `end`
+// is the end the caches run to, which is what the rings physically hold: a save of a shorter prefix (a drafter
+// left its rejected drafts' rows past the conversation, end runs past its n) takes its ring rows from save_lo of
+// that end - the rows below it are the ones those drafts wrote over.
 inline int64_t save_lo(int64_t ring_lo, int64_t end, int64_t rows) {
     return std::max<int64_t>(ring_lo, std::max<int64_t>(0, end - rows));
 }
@@ -86,6 +89,20 @@ inline RowSrc row_src(int64_t tag, int64_t p, int64_t done) {
 // The MTP block's rows a save may take of a conversation of n positions: the ones its cache really holds.  Past
 // the drafter's mark the rows were never written: the file says zeros, the next draft step re-derives its own.
 inline int64_t mtp_valid(int64_t mtp_done, int64_t n) { return std::min<int64_t>(mtp_done, n); }
+
+// The serve loop's displacement decision (hy4_main.cpp: a request whose prompt does not continue the cached
+// conversation is about to drop it past `from`): write that conversation (n_state tokens) out first, when it is
+// worth a file (at least min_tokens long, and the request leaves more than half that behind unused), holds no
+// pictures, and the caches still hold its rows.  The rows condition is n_state <= end, not equality: a loaded
+// drafter leaves its REJECTED drafts' rows in the caches at positions [n_state, end) - end tracks the rows the
+// last verification forward read, the conversation ends at its last real token - and a conversation is exactly
+// as restorable from its first n_state rows with those stale ones past them as without them (state_save saves
+// [0, n_state) rows, mtp_valid cuts the block to the same span, and the file's rows are positions, so streaming,
+// the spill tier and the drafter's layout all ride it either way).  end below n_state: the caches hold less than
+// the serve loop's token list claims - nothing trustworthy to save.
+inline bool save_on_displace(int64_t from, int64_t n_state, int64_t end, int64_t min_tokens, bool pics) {
+    return from + min_tokens / 2 < n_state && n_state >= min_tokens && !pics && n_state <= end;
+}
 
 }  // namespace conv
 }  // namespace hy4

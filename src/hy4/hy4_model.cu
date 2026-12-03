@@ -12497,7 +12497,11 @@ std::string Model::state_id() const {
 
 bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
     Impl& x = *m;
-    if (n <= 0 || n != x.end) {
+    // (n below x.end: the drafter's rejected drafts' rows stand in the caches past the conversation - end tracks
+    //  the rows the last verification forward read, the conversation ends at its last real token - and the file
+    //  takes the conversation's rows: [0, n) of the positions, mtp_valid cutting the block to the same span.
+    //  n above x.end: the caches hold less than the caller counts - nothing trustworthy to save)
+    if (n <= 0 || n > x.end) {
         err = "the caches hold no conversation of that length to save";
         return false;
     }
@@ -12509,7 +12513,11 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
             return false;
         }
     }
-    const int64_t lo = conv::save_lo(x.ring_lo, n, x.ring);
+    // (the ring rows the rings still physically hold, counted off the caches' end, not the conversation's: with
+    //  the drafter drafting, its rejected rows past n have written over the oldest conversation rows below that
+    //  point.  The min() is the impossible edge where they have wrapped a whole ring: the file then carries no
+    //  ring rows and every resume face refuses it rather than mis-reading a stale one)
+    const int64_t lo = std::min(n, conv::save_lo(x.ring_lo, x.end, x.ring));
     const int64_t md = x.M.mtp ? conv::mtp_valid(x.mtp_done, n) : 0;
     // (the header says in its own words how the block was written, so a start without a drafter can skip it
     //  without ever having loaded the block's Layer)

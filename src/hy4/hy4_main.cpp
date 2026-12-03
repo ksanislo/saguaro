@@ -113,6 +113,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_conv.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 #include "maya/platform/fatal_trace.hpp"
@@ -768,7 +769,9 @@ struct Held {
 // removes its older, shorter ones.  The folder's .bin files are kept under HY4_SLOT_GB (64), least recently used
 // first out; older than HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
 // KV streaming, KV spill and a loaded drafter save too (H5): the file holds the rows by position and the drafter's
-// mark; a start of either layout reads the other's file.  (maya-mm3's SlotStore.)
+// mark; a start of either layout reads the other's file.  A drafter that ends an answer with rejected drafts' rows
+// left in the caches does not refuse the save either: the conversation is its rows up to its own length
+// (conv::save_on_displace, Model::state_save).  (maya-mm3's SlotStore.)
 struct SlotStore {
     struct Slot {
         std::string bin;
@@ -1072,8 +1075,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         if (from > 0 && !m.resumable((int64_t) from)) from = 0;   // (the windows before it gone: read it all again)
         if (slots.on && pics.empty()) {
             // the conversation in the caches, about to be dropped past `from`: saved first; then a saved one the
-            // request continues further than the caches do, read back
-            if (from + slots.min_tokens / 2 < state.size() && held.empty() && (int64_t) state.size() == m.end())
+            // request continues further than the caches do, read back.  (The card's gap: the rows condition is
+            // <=, not == - a loaded drafter leaves its rejected drafts' rows in the caches past the conversation,
+            // end ahead of its token count, and that used to refuse the save of every answer that ended on a
+            // step with a rejected draft; the file takes the conversation's rows either way, conv::save_on_displace)
+            if (hy4::conv::save_on_displace((int64_t) from, (int64_t) state.size(), m.end(),
+                                            (int64_t) slots.min_tokens, !held.empty()))
                 slots.save(m, state);
             std::vector<int> got;
             const int lr = slots.load(m, r.ids, from, got);
