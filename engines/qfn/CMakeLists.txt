@@ -400,6 +400,12 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
 
+  # SAGUARO_DECODE_WORK_STEAL: a waiting stage card taking the busy stage's expert rows - the gate, the
+  # (layer, expert) share and the off-card cost model (the fleet capture's bandwidths): header-only, no GPU
+  add_executable(work_steal_test tests/core/work_steal_test.cpp)
+  target_include_directories(work_steal_test PRIVATE include)
+  add_test(NAME work_steal_test COMMAND work_steal_test)
+
   # G14: the SAGUARO_GDN_CHUNK arch gate (gdn_chunk_path_of) - the launch bytes tested against the card's
   # own opt-in ceiling (cudaDevAttrMaxSharedMemoryPerBlockOptin, 49152 on sm_6x): both the 66048 B kkt tile
   # and the 86016 B wmma tile are past it, so Pascal and every non-Volta cc refuse the switch):
