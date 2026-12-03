@@ -64,9 +64,16 @@ Q8_0 cases pin the real kernel, and the engine's own A/B gate (greedy identity) 
 - `python tools/check_pre75.py` (the tool the plan names): **clean** - 167 Pascal-tier sources, the modified
   native_mmvq.cu among them (the kernel adds `__dp4a` only, sm_61's own; run before the last commit and again
   after - docs-only in between).
-- Not run (plan does not name them; on the manager's list): `tools/test_settings_doc`-style SETTINGS checks,
-  `tools/check_hip_compat.py` (the new header guards its device branch like f16_bits'; HIP compiles only the
-  stubs), any ctest/CMake build.
+- Not run here (plan does not name them; on the manager's list): `tools/test_settings_doc`-style SETTINGS checks,
+  any ctest/CMake build.
+- Correction after the review, in place of this report's first claim about the new header's guard: it did *not*
+  guard its device branch like f16_bits' - taking f16_bits' `|| __HIP_DEVICE_COMPILE__` handed hipcc's device pass
+  dp4a.hpp's `__dp4a` before hip_compat declares it (q8il.hpp is included at native_mmvq.cu:28, the shimmed
+  `cuda_fp16.h`/`cuda_runtime.h` only at :39-40), and `q8il_dot` was plain `inline`, i.e. host-only in every CUDA
+  device pass: both builds of native_mmvq.cu failed. Fixed in the review-fix commits - `afbacc28f` (the
+  `STRATA_HD` qualifier) and `f59701e32` (the branch is CUDA's `__CUDA_ARCH__` alone, the byte-wise fallback
+  `STRATA_HD` so a HIP device pass can compile it); HIP compiles only the IL stubs, as it always did.
+  `tools/check_hip_compat.py` was run after the fix (it reads sources and needs no ROCm): clean.
 
 ## The manager's list (no nvcc in this sandbox - all GPU work stays with the manager)
 
@@ -82,7 +89,8 @@ Card tests on the P40 (the plan's: solo / 2 chats / MTP):
    build), `=1`/unset (greedy identity + tok/s, solo / 2 chats / MTP), and with `SAGUARO_Q8_SM60=1` kept on - the
    window's Q8_0 calls then run IL while single-column decode rides the packed kernel, which is the shipped
    combination; also the IL-off/`Q8_SM60`-off arm for reference. `native_mmvq_sm61_q8il_taken() > 0` and the
-   `saguaro q8 rows sm61:` line prove the kernel ran.
+   `saguaro q8 rows sm61:` line prove the kernel ran (since the review's nit fix `9ba927231` the line names the card
+   that took it, so a test forcing type-8 rows on another card prints `cc86`-style instead of `sm61`).
 3. `tools/test_settings_doc`, `tools/check_hip_compat.py` on a box with ROCm.
 
 ## Open questions
