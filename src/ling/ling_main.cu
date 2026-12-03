@@ -1691,9 +1691,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     a.reused = 0;
                 }
             }
+            std::vector<ling::Model::Image> mimgs;
             if (!a.cli_pics.empty()) {
                 beat("vision_encode");
-                std::vector<ling::Model::Image> mimgs;
                 std::string err;
                 bool vis_ok = true;
                 for (const auto& q : a.cli_pics) {
@@ -1709,8 +1709,6 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         mimgs.push_back(std::move(im));
                     }
                 }
-                a.cli_pics.clear();
-                a.cli_pics.shrink_to_fit();            // (the raw RGB is done with once the rows are encoded)
                 if (!vis_ok) {
                     std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, err.c_str(),
                                 a.r.rid, a.r.ids.size());
@@ -1722,10 +1720,13 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     release_conv(a);
                     return 0;
                 }
-                model.set_images(std::move(mimgs));    // (into the bound conversation's state)
             }
             a.cli_pics.clear();
-            a.cli_pics.shrink_to_fit();
+            a.cli_pics.shrink_to_fit();                // (the raw RGB is done with once the rows are encoded)
+            // (REPLACES the bound conversation's picture list with this request's, empty included, exactly as
+            //  solo does every request: a plain GEN landing on a conversation whose earlier turn carried
+            //  pictures must not keep those rows standing in its bound state)
+            model.set_images(std::move(mimgs));
             // the cut grid: solo's restore marks (shared start / tail / every 16K) plus the read-piece line, so
             // every piece ends at a committed state and between two of its pieces every other conversation gets
             a.cuts.clear();
