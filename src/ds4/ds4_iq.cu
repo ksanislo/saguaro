@@ -1519,8 +1519,11 @@ bool q6k_mmv_on() {
     return on;
 }
 std::atomic<unsigned long long> g_q6k_mmv_launches{0}, g_q6k_mmv_jobs{0};
-bool q6k_mmv_take(int nj) {
-    if (!q6k_mmv_on()) return false;
+// (note() runs after the launch is issued, not before: a launch that failed to start does not count itself into
+//  the INFO lines and the taken() proof - on() alone decides the kernel choice, so the off path is still one
+//  relaxed load and a static bool, and the INFO cadence (once, then every 8192) and the fetch_add-unique n are
+//  exactly as before)
+void q6k_mmv_note(int nj) {
     const unsigned long long n = g_q6k_mmv_launches.fetch_add(1, std::memory_order_relaxed) + 1;
     g_q6k_mmv_jobs.fetch_add((unsigned long long) nj, std::memory_order_relaxed);
     if (n == 1)
@@ -1529,7 +1532,6 @@ bool q6k_mmv_take(int nj) {
     else if (n % 8192 == 0)
         std::fprintf(stderr, "saguaro ds4: Q6_K mmv: %llu GEMV launches, %llu jobs\n", n,
                      g_q6k_mmv_jobs.load(std::memory_order_relaxed));
-    return true;
 }
 
 // ---------------------------------------------------------------- the prompt sets' light experts
@@ -2050,8 +2052,9 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
 #define MVL_(NC, RR, P)                                                        \
     do {                                                                       \
         if constexpr (T == kQ6_K) {                                            \
-            if (RR <= 2 && q6k_mmv_take(nj)) {                                 \
+            if (RR <= 2 && q6k_mmv_on()) {                                     \
                 pdl_launch(q6k_mmv_kernel<NC, RR, P>, grid, kThreads, 0, s, J); \
+                q6k_mmv_note(nj);                                              \
                 break;                                                         \
             }                                                                  \
         }                                                                      \
