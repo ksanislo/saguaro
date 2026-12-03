@@ -83,7 +83,9 @@ plan expected A "unless the diff shows a real blocker"; the diff does:
   `q36` configs; later `pause.py`, `save_restore.py`, `park.sh`, `elastic_start.py`,
   `p40_sweep.sh` per the roadmap's phase table.
 - CPU-only ones the manager may also want run: `model_family_test`,
-  `python -m unittest serve.test_q36_config` (Strata server side), `qwen35_sampling_test`.
+  `python -m unittest serve.test_q36_config` run with cwd `engines/qfn` (the module lives
+  at `engines/qfn/serve/test_q36_config.py`, so the dotted name only resolves from there;
+  Strata server side), `qwen35_sampling_test`.
 
 ## Open questions
 
