@@ -107,6 +107,11 @@ class Template(unittest.TestCase):
             self.assertTrue(out.startswith(f"<|im_start|>system\nReasoning effort is set to {want}."), (word, out[:60]))
             self.assertEqual(out.endswith("<think></think>"), want == "off", word)
 
+    def test_its_own_words_in_template_kwargs(self):
+        t = template()
+        self.assertTrue(t.render(USER, reasoning_effort="off").endswith("<think></think>"))
+        self.assertIn("set to xhigh.", t.render(USER, reasoning_effort="xhigh"))
+
     def test_no_generation_prompt_off_with_level(self):
         """Thinking off and a level never both reach it (it raises on the pair)."""
         out = template().render(USER, add_generation_prompt=False, enable_thinking=False, reasoning_effort="high")

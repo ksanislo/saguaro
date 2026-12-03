@@ -223,6 +223,8 @@ class ChatTemplate:
         if self.qwen4:
             # its template refuses a level beside thinking off, and knows xhigh / high / low by name
             level = kwargs.pop("reasoning_effort", None)
+            if level in ("off", "none"):               # (its own word for off, sent straight in chat_template_kwargs)
+                kwargs["enable_thinking"] = False
             if kwargs.get("enable_thinking") is not False and (name or level):
                 effort = QWEN4_EFFORT.get(name) or QWEN4_EFFORT.get(level)
                 if effort:
