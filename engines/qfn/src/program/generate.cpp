@@ -17937,6 +17937,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
             }
+            // Q11: `j.resume` is final.  A prompt of 50K+ that reuses less than half of the conversation this slot
+            // holds says where it diverged from it (conv_cache::history_rewrite_note) - the returning prompt that
+            // re-reads from 0 while its own slot holds its history is the signature of a rewritten history
+            // (ref/diag-1529-1533.log, slot 4 at 15:32: 208,407 vs the slot's 208,038, resume 0, no line said why)
+            if (n >= 50000 && o.prompt_cache > 0 && !j.src_copy && sl.cached && !sl.tainted && !sl.img &&
+                sl.cvec == cvec_cached)
+                strata::program::conv_cache::history_rewrite_note(
+                    ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
             if (yarn_rows) {   // the level it reads on at (a move runs at the set-up, with the slot's state restored)
                 const int from = j.resume == 0 ? 0 : j.ck != nullptr ? j.ck->rope_level : bslot_ss[0][(size_t) b]->rope_level;
@@ -21323,6 +21331,28 @@ vs.d_skip_usage = gs.d_skip_usage;
                                       from_disk, &fetched_ram);
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec, yarn_plain);
+            // Q11: the deepest conversation this prompt is being matched against - the live one, the main chain's,
+            // a slot's, the parked cache's, a session file's - copied aside while every source still stands (they
+            // move into the restore below).  When the read's `resume` is final, a prompt of 50K+ that reuses less
+            // than half of it gets ONE line naming the longest common prefix and the first differing tokens
+            // (conv_cache::history_rewrite_note): the point where a client that rewrote its history diverged, which
+            // a plain "0 reused" never showed (ref/diag-1529-1533.log: 208,407 re-read from 0 over its slot's
+            // 208,038 tokens).
+            std::vector<int32_t> deepest_conv;
+            if (n >= 50000 && o.prompt_cache > 0) {
+                const std::vector<int32_t>* deep = nullptr;
+                auto consider_deep = [&](const std::vector<int32_t>& v) {
+                    if (!v.empty() && (deep == nullptr || v.size() > deep->size())) deep = &v;
+                };
+                if (live_ok) consider_deep(live);
+                for (const ConvCheckpoint& c : checks) consider_deep(c.ids);
+                if (o.prompt_cache > 0 && req_imgs.empty())
+                    for (const BSlot& sl : bs)
+                        if (sl.cvec == want_cvec && !sl.tainted) consider_deep(sl.ids);
+                if (const auto* p = conversations.longest_cvec(want_cvec)) consider_deep(*p);
+                if (fetched) consider_deep(fetched->live.ids);
+                if (deep != nullptr) deepest_conv = *deep;
+            }
             std::optional<strata::core::SavedConversation> incoming;
             int64_t incoming_tokens = 0;
             bool incoming_live = false;
@@ -21998,6 +22028,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
             }
+            // Q11: `resume` is final here - if this long prompt reuses less than half of the deepest conversation
+            // it was matched against, name the divergence (no line when the snapshot is empty or the reuse stands)
+            strata::program::conv_cache::history_rewrite_note("the main session's read", ids, deepest_conv, resume);
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing.
             // (P125j: below the pause decision, so a clamped `resume` restores the ring to the trusted depth)

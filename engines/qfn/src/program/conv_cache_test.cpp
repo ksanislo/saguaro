@@ -433,6 +433,34 @@ int main() {
         const int64_t zero[] = {0, 16384};
         check(cut_read_landing(zero, 2, 40000, all_on) == 1, "an empty checkpoint is not a landing point");
     }
+    {   // Q11: the rewrite note's helpers - the longest common prefix, and when a line is due
+        using strata::program::conv_cache::token_lcp;
+        using strata::program::conv_cache::history_rewrite_note;
+        const std::vector<int64_t> a{1, 2, 3, 400, 5};
+        const std::vector<int32_t> b{1, 2, 3, 4, 5, 6};
+        int64_t ia = -1, ib = -1;
+        check(token_lcp(a, b, ia, ib) == 3 && ia == 400 && ib == 4, "the common prefix stops where the ids differ");
+        check(token_lcp(a, a, ia, ib) == 5 && ia == -1 && ib == -1, "identical lists: the prefix is the whole, no next id");
+        const std::vector<int64_t> empty;
+        check(token_lcp(empty, b, ia, ib) == 0 && ia == -1 && ib == 1, "an empty prompt: nothing in common");
+        const std::vector<int32_t> shorter{1, 2};
+        check(token_lcp(a, shorter, ia, ib) == 2 && ia == 3 && ib == -1, "one ends first: the prefix is its whole");
+        // 50,000 prompt tokens, a 200,000-token conversation, reused less than half of it: a line is due (printed
+        // to stderr, seen by hand in the card test); every other combination stays quiet
+        std::vector<int64_t> prompt(60000, 7);
+        std::vector<int32_t> conv(200000, 7);
+        conv[50000] = 9;
+        check(history_rewrite_note("test", prompt, conv, 99999), "a long prompt under half the conversation logs");
+        check(history_rewrite_note("test", prompt, conv, 0), "the logged case, the far one: resume 0 (Q11's report)");
+        check(token_lcp(prompt, conv, ia, ib) == 50000 && ia == 7 && ib == 9, "the divergence the line names");
+        check(!history_rewrite_note("test", prompt, conv, 100000), "reusing exactly half of it is not a rewrite");
+        check(!history_rewrite_note("test", prompt, conv, 199999), "nor is reusing nearly all of it");
+        std::vector<int64_t> tiny(49999, 7);
+        check(!history_rewrite_note("test", tiny, conv, 0), "49,999 tokens: below the 50K floor, no line");
+        std::vector<int32_t> half(25000, 7);
+        check(!history_rewrite_note("test", prompt, half, 13000), "more than half of a shallower conversation: no line");
+        check(!history_rewrite_note("test", prompt, std::vector<int32_t>{}, 0), "nothing matched: no line");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
