@@ -162,8 +162,9 @@ re-extracted with `tools/saguaro/extract_qfn_engine.py` - never edit
   Card test: `pause.py --mode answer` and `--mode read`.
 - **P4 - elastic context to 1M (YaRN past the trained length).** Add
   `--rope-scaling/--rope-scale/--yarn-*` reading the shared YaRN math (the one
-  `rope_scaling()` contract Flash-Next and the Metal engine already share - MP5's
-  `rope_table_rows.hpp` line), the elastic grow of the KV + a GDN-state grow policy, and
+  `rope_scaling()` contract Flash-Next and the Metal engine already share:
+  `include/strata/kernels/rope_scaling.hpp`, included by the Metal engine at
+  `engines/qfn/metal/src/engine/setup_host.cpp:17`), the elastic grow of the KV + a GDN-state grow policy, and
   the trained-length read from the file. q36 today is plain sincos with the GGUF base.
   Card test: `elastic_start.py`.
 - **P5 - pictures on by default.** The mtmd reader (`vision-qfn`) is model-agnostic and
