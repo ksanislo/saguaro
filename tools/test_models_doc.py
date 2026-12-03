@@ -79,16 +79,19 @@ OFFERED = {
     "ik2": [("ik2", k) for k in Q.IK2_QUANTS if maya.ik2_published(k)],
     "ling": [("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"],
     "ernie": [("ernie", k) for k in maya.ERNIE_QUANTS],
+    "qwen4": [("qwen4", f"{m}-{q}") for m in maya.Q4F.released() for q in maya.Q4F.model(m)["quants"]],
 }
+DOC_NAMES.update({("qwen4", f"{m}-{q}"): e["quants"][q]["type"] for m, e in maya.Q4F.models().items()
+                  for q in e["quants"]})
 MODEL_NAMES = {"glm": "GLM-5.3", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1", "qfn": "Qwen3.8-Flash-Next",
                "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
-               "ernie": "ERNIE-5.5-Flash-Preview"}
+               "ernie": "ERNIE-5.5-Flash-Preview", "qwen4": "Qwen4-35B-A3B"}
 HEADINGS = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
             "qfn": "Qwen3.8-Flash-Next (saguaro-qfn)", "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini",
-            "ling": "Ling-3.2-air", "ernie": "ERNIE-5.5-Flash"}
+            "ling": "Ling-3.2-air", "ernie": "ERNIE-5.5-Flash", "qwen4": "Qwen4 (saguaro-qfn)"}
 CONTEXTS = {"glm": maya.CONTEXTS, "deepseek": maya.DS4_CONTEXTS, "minimax": maya.MM3_CONTEXTS,
             "qfn": maya.QFN_CONTEXTS, "hy4": maya.HY4F.CONTEXTS, "ik2": maya.IK2F.CONTEXTS,
-            "ling": LINGF.CONTEXTS, "ernie": maya.ERNIE_CONTEXTS}
+            "ling": LINGF.CONTEXTS, "ernie": maya.ERNIE_CONTEXTS, "qwen4": maya.Q4F.catalog()["contexts"]}
 MENU = re.compile(r"its context menu: (\d+) to (\d+) tokens", re.I)
 
 

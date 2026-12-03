@@ -46,6 +46,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | Hy4-Flash | ✓ | ✓ | | |
 | Ling-3.2-air | ✓ | ✓ | ✓ | |
 | ERNIE-5.5-Flash | | ✓ | | |
+| Qwen4 (35B-A3B · 27B, on release) | | | | |
 
 <sub>Our test machines, run before every release - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>

@@ -24,6 +24,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [Inkling 2 Mini](#inkling-2-mini)
 - [ERNIE-5.5-Flash](#ernie-55-flash)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
+- [Qwen4 (saguaro-qfn)](#qwen4-saguaro-qfn) (not released yet: the entries wait for the weights)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## All models at a glance
@@ -354,6 +355,45 @@ read at 524-1,079 tokens/s, a 45 s load. The same PC on Q8_0: answers at 14-15 t
 
 Its settings: [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); the install:
 [SETUP.md](SETUP.md#what-the-first-run-does).
+
+## Qwen4 (saguaro-qfn)
+
+**Qwen4** (Qwen; the qwen4exp graph that Qwen3.8-Flash-Next first showed, llama.cpp PR 33626) on the same engine,
+`saguaro-qfn`. Not released yet: the setup lists the family and offers a model once `tools/qwen4/models.json` names
+its repo (`"repo"`, `"released": true` - the one change release day needs per model). No GGUF is published, so the
+setup makes the files on your PC from Qwen's own repo with `tools/qwen4_dayone.py` - download (`HF_TOKEN` for a gated
+repo), convert with llama.cpp's `convert_hf_to_gguf` at PR 33626 (pinned there), quantize - or takes a GGUF of yours
+in place (`--gguf-dir`).
+
+| Model | Kind | Quants (default first) | --model id |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | MoE: 40 layers, 512 experts (10 a token), hidden 2048 | Q4_K_M · Q8_0 | `qwen4-35b-a3b` / `-q8_0` |
+| Qwen4-27B | dense: FF 12288, every weight on the cards | Q4_K_M · Q6_K · Q8_0 | `qwen4-27b` / `-q6_k` / `-q8_0` |
+| Qwen4-Flash (placeholder name) | MoE, Flash-Next sized: 48 layers, 512 experts, hidden 2560 | Q4_K_M · Q8_0 | `qwen4-flash` |
+
+Where each one fits (`python tools/qwen4_fit.py --table`; estimated from the parameter count until the files exist,
+then from their size - VRAM: all of it on the cards; VRAM + RAM: the experts that do not fit in a pinned RAM tier;
+slow (SSD): some experts read from the SSD as they route; -: does not fit):
+
+| | 1x T4 | 2x T4 | 4x T4 | RX 9070 XT | Tesla P40 | M2 Max 32 GB |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: |
+| Qwen4-35B-A3B Q4_K_M (~20 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B Q8_0 (~35 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
+| Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
+| Qwen4-27B Q8_0 (~27 GB) | - | - | VRAM | - | - | no engine |
+| Qwen4-Flash Q4_K_M (~71 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
+
+- **What it needs:** a MoE model keeps its dense weights and a K/V window on the cards and its experts where they
+  fit (VRAM, then RAM, then the SSD), as Qwen3.8-Flash-Next does; the dense 27B has no experts to stream - all of it
+  must fit in VRAM, its layers split across up to four NVIDIA cards. Its context menu: 32768 to 262144 tokens, 65536
+  by default. Linux only (NVIDIA up to four cards, or one AMD GPU); no Mac engine for it yet.
+- **Thinking and tools:** Qwen4's template writes `<think>` + reasoning + `</think>` with no separators; the levels
+  are xhigh / high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high,
+  `none` / `off` thinking off). Tool calls are Qwen's `<function=...>` form; tool results are a `tool` turn of their own.
+- **Text only:** Qwen4's vision tower (27 layers, 1152 wide, patch 16, axial RoPE) is not in llama.cpp yet, so the
+  setup converts the text model and says so; no drafter yet either.
 
 ## ERNIE-5.5-Flash
 

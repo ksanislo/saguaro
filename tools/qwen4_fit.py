@@ -144,6 +144,27 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
             "why": f"{name}: {experts - room - tier:.0f} GB of experts read from the SSD as they route (slow)"}
 
 
+def layers(key: str) -> int:
+    return int((model(key).get("geometry") or {}).get("num_hidden_layers", QF.LAYERS))
+
+
+def layer_split(key: str, cards: list) -> str | None:
+    """The config's "layer_split" (the first layer of each later card) over this model's layers, in proportion to
+    each card's VRAM; None for one card."""
+    n, total = len(cards), layers(key)
+    if n <= 1:
+        return None
+    vram = [float(g.get("vram_gb") or 0) for g in cards]
+    if any(v <= 0 for v in vram):
+        vram = [1.0] * n
+    out, cum = [], 0.0
+    for i, v in enumerate(vram[:-1]):
+        cum += v
+        b = round(total * cum / sum(vram))
+        out.append(min(max(b, (out[-1] if out else 0) + 1), total - (n - 1 - i)))
+    return ",".join(str(b) for b in out)
+
+
 def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     """The largest offered quant that runs without the SSD, else the smallest that runs at all, else None."""
     qs = sorted(model(key)["quants"], key=lambda q: model(key)["quants"][q]["bpw"], reverse=True)

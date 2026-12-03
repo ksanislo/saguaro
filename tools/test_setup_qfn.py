@@ -670,7 +670,7 @@ class Offered(unittest.TestCase):
         labels = [r[0] for r in got["rows"]]
         self.assertEqual(len(got["rows"]), len(maya.FAMILIES))   # (the old CYBER-FROST row is gone: one Qwen row)
         self.assertIn(maya.QFN_SHOWN, labels)
-        self.assertEqual(sum("Qwen" in l for l in labels), 1)
+        self.assertEqual(sum("Qwen3.8" in l for l in labels), 1)   # (Qwen4 has a row of its own)
         about = got["rows"][maya.FAMILIES.index("qfn")][2]
         self.assertIn("saguaro-qfn", about)
         self.assertIn("Not CYBER-FROST", about)                  # (the quant list is where it is offered)
