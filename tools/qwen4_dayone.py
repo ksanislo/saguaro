@@ -32,7 +32,7 @@ sys.path.insert(0, str(HERE))
 import qwen4_fit as F  # noqa: E402
 import strata_tokenizer as ST  # noqa: E402
 
-DEFAULT_LLAMA = Path("/data/llm/llama.cpp-latest")
+DEFAULT_LLAMA = ROOT.parent / "llama.cpp-qwen4"   # (a checkout of its own: never the one a live build was made from)
 HF = "https://huggingface.co"
 WANT = (".safetensors", ".json", ".jinja", ".txt", ".model", ".tiktoken", ".py")   # (weights, configs, tokenizer)
 SKIP_DIRS = ("original/",)
@@ -177,7 +177,8 @@ def llama_head(llama: Path) -> str | None:
 
 def fetch_commands(llama: Path) -> list:
     pin = F.catalog()["llama_cpp"]
-    return [["git", "-C", str(llama), "fetch", pin["repo"], pin["fetch"]],
+    clone = [] if (llama / ".git").exists() else [["git", "clone", "--filter=blob:none", pin["repo"], str(llama)]]
+    return clone + [["git", "-C", str(llama), "fetch", pin["repo"], pin["fetch"]],
             ["git", "-C", str(llama), "checkout", "--detach", pin["commit"]],
             ["cmake", "-S", str(llama), "-B", str(llama / "build-qwen4"), "-DGGML_CUDA=OFF", "-DLLAMA_CURL=OFF"],
             ["cmake", "--build", str(llama / "build-qwen4"), "--target", "llama-quantize", "-j"]]
@@ -206,7 +207,10 @@ def main(argv=None) -> int:
     ap.add_argument("--quants", help="comma list of the catalog's quant keys (default: every one it offers)")
     ap.add_argument("--revision", default="main", help="the repo revision to download (default main)")
     ap.add_argument("--out", help="the model folder (default: <SAGUARO_MODELS_DIR or ../Saguaro-data/models>/<Name>)")
-    ap.add_argument("--llama-cpp", default=str(DEFAULT_LLAMA), help="a llama.cpp checkout at PR 33626 or later")
+    ap.add_argument("--llama-cpp", default=str(DEFAULT_LLAMA),
+                    help=f"a llama.cpp checkout at PR 33626 (default {DEFAULT_LLAMA}; --prepare-llama makes it)")
+    ap.add_argument("--prepare-llama", action="store_true",
+                    help="clone / fetch / check out the pinned commit there and build llama-quantize (CPU only)")
     ap.add_argument("--any-llama", action="store_true", help="convert with a checkout other than the pinned commit")
     ap.add_argument("--python", default=sys.executable, help="the Python with llama.cpp's converter requirements")
     ap.add_argument("--keep-bf16", action="store_true", help="keep the BF16 GGUF the quants are made from")
@@ -235,11 +239,15 @@ def main(argv=None) -> int:
     head = llama_head(llama)
     if why or (head and head != pin["commit"] and not a.any_llama):
         plan.say("  [!] " + (why or f"{llama} is at {head[:12]}, the pin is {pin['commit'][:12]}"))
-        plan.say("  to pin it (or pass --any-llama to use this checkout as it is):")
-        for c in fetch_commands(llama):
-            plan.say("    " + " ".join(shlex.quote(str(x)) for x in c))
-        if not a.dry_run:
-            raise SystemExit("llama.cpp is not at PR 33626: run the commands above first")
+        if a.prepare_llama:
+            for c in fetch_commands(llama):
+                plan.run(c)
+        else:
+            plan.say("  to pin it (--prepare-llama runs these; --any-llama uses this checkout as it is):")
+            for c in fetch_commands(llama):
+                plan.say("    " + " ".join(shlex.quote(str(x)) for x in c))
+            if not a.dry_run:
+                raise SystemExit("llama.cpp is not at PR 33626: run the commands above first")
     else:
         plan.say(f"  {llama} at {(head or '?')[:12]}: ok")
 
@@ -257,6 +265,11 @@ def main(argv=None) -> int:
         raise SystemExit("the folder has no tokenizer the converter can read")
 
     plan.say("3. convert (BF16, the text model)")
+    if not a.dry_run and subprocess.run([a.python, "-c", "import torch, safetensors, numpy"],
+                                        capture_output=True).returncode != 0:
+        raise SystemExit(f"{a.python} cannot import torch / safetensors / numpy (the converter's needs): "
+                         f"pip install -r {llama / 'requirements' / 'requirements-convert_hf_to_gguf.txt'}, "
+                         "or --python a Python that has them")
     bf16 = out / f"{m['name']}-BF16.gguf"
     plan.run([a.python, llama / "convert_hf_to_gguf.py", src, "--outtype", "bf16", "--outfile", bf16])
 

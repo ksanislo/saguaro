@@ -9517,7 +9517,8 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
         f"{Q4F.catalog()['llama_cpp']['pr']} and quantizes it ({e['params_b'] * 2:.0f} GB of BF16 on the way)")
     if not a.yes and ask("Make it now? (y/n)", ["y", "n"], "y", False) == "n":
         return None
-    run([sys.executable, str(QWEN4_DAYONE), e["repo"], "--model", m, "--quants", q, "--out", str(d)])
+    run([sys.executable, str(QWEN4_DAYONE), e["repo"], "--model", m, "--quants", q, "--out", str(d),
+         "--prepare-llama"])
     f = d / name
     if not f.is_file():
         fail(f"tools/qwen4_dayone.py did not write {f}", "the reason is in its messages above")
