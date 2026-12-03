@@ -1,106 +1,107 @@
-# H5 fix round - the review's findings 1-5 (Hy4 saved conversations, Saguaro 1.2.7)
+# H5 fix round (card) - the manager card's FIX-FIRST + the open round-2 nits (Hy4 saved conversations, Saguaro 1.2.7)
 
-Plan: `./PLAN-h5-hy4-stream-saves.md`. Reviewed change: `git diff 473e4818c..2e3a422be`; verdict
-`REVIEW-RESULT.md` (FIX-FIRST). Branch `saguaro/q1-h5-hy4-stream-saves`, fixing on top of the review
-commit f693eb38f. Five findings, five fixes, five commits (60caed26a 086fd242d 546b14638 f527afd7c
-765915cd9). Engine rebuilt with nvcc 13.1 after every commit (**compile only - no GPU was ever
-touched, no server started, no nvidia-smi**); every test run CPU-only, one module at a time. Only
-`src/hy4/hy4_conv.hpp`, `src/hy4/hy4_model.cu` and `tests/hy4_conv_test.cpp` changed;
-`serve/qfn_engine.py` and `serve/server.py` are untouched (nothing they read or generate moved), so
-the serve and tools suites were not re-run - they were green at f693eb38f and no commit since
-touches a Python or serve file.
+Plan: `./PLAN-h5-hy4-stream-saves.md`. Review: `REVIEW-RESULT.md` (manager card, RX 9070 XT,
+FIX-FIRST). Branch `saguaro/q1-h5-hy4-stream-saves`, fixing on top of the card commit 86f5d7663.
+One FIX-FIRST finding, two cheap round-2 nits fixed, one left with its reason; commits
+70668444f (the fix), 4c75f604e (its CPU test), 7e8c1e9e7 (nit 2), 514e3685e (nit 3). Engine rebuilt
+with nvcc after every change that touched it (**compile only - no GPU was ever touched, no server
+started, no nvidia-smi**); every test run CPU-only, one module at a time. The previous round's
+report (the review's findings 1-5) stands in git at commit c76f28934.
 
-## Finding 1 (HIGH, FIX-FIRST) - drafter files refused every prefix restore, and the refusal deleted the file. **Fixed** (60caed26a).
+## Finding (card, FIX-FIRST) - displacement saved nothing with `--kv-streaming on --mtp`. **Fixed** (70668444f 4c75f604e). The drafter blocked it; streaming did not.
 
-Exactly as the review diagnosed: `conv::load_ok`'s `md <= n` ran against the *read-back* length while
-`md` came from the saving end (`mtp_valid(mtp_done, n_save)`, and `mtp_done` tracks the end while the
-drafter drafts), so a regenerate / edited turn / B-cut against a file saved mid-draft took the fatal
-face and `SlotStore::load` removed the good file. Changed:
+**Which of the two blocks it, and why.** The displacement call (hy4_main.cpp, where the short chat's
+GEN finds `from` past the shared start and drops the cached conversation) was guarded by
+`state.size() == m.end()`, mirroring `Model::state_save`'s `n != x.end` refusal. With a drafter
+loaded, an answer that ends on a step **with a rejected draft** leaves those rejected drafts' rows
+in the caches at positions `[state.size(), end)`: `end` tracks the rows the last verification
+forward read (`window()`: `end = pos0 + done`; the draft step reads `k + 1` rows at
+`pos .. pos + k`, hy4_model.cu:12983) while the serve loop's token list ends at the conversation's
+last real token - the card's turn 1 "kept 27 of 40 drafts" is exactly that population, and the
+answer ended on `stop`. So the equality was false, no save was attempted (no `not saved` note in
+the log - the guard fires before `save`), and the QUIT save of such a state would have met the same
+refusal inside `state_save`. The card's first shutdown then correctly saved nothing anyway (the
+cache held the 53-token short chat, below `HY4_SLOT_MIN`), and its second one saved 3073 tokens
+because that turn happened to end with `end == state` - matching the card's read of the traces.
+Streaming is innocent: it decides *where* a row stands (VRAM / pinned / spill tier / drive), never
+how far `end` runs - without a drafter `end` tracks the tokens read one-for-one and the guard holds
+for every step, which is why the control (`--kv-streaming off --drafting off`) saved 3,049 tokens
+on displacement and read 3,005 back.
 
-- `src/hy4/hy4_conv.hpp`: the gate is `md <= n_file` now - the save's own `mtp_valid` guarantees it,
-  so the face stays reserved for damaged headers. The header comments say so.
-- `src/hy4/hy4_model.cu` (state_load): `x.mtp_done = f_mtp ? std::min(md, n) : 0` - the block's rows
-  below the clamp are the file's real rows (`put_stream` gathered `[0, md)`), and what the cut leaves
-  out re-derives at the next draft step by the blockless file's own route (`mtp_catch_up`/`draft`'s
-  `c0` clamps, fed by the head ring the file carries). The loaders already skipped/read the prefix's
-  bytes correctly for all three block shapes - only the gate and the mark were wrong.
-- `tests/hy4_conv_test.cpp`: md past the *file's* length still refused (damaged header), md at it
-  taken, and the case the review said nothing caught - `md = 100` and `md = 90` over a 64-token read
-  of a 100-token file - now expected-OK.
-- The card gap the review named (spec=0 caps md at the prompt end, so no run ever set `md > n`) joins
-  the owed matrix below; nothing on this box could catch it by construction.
+**Both covered.** The fix removes the layout- and drafter-sensitivity from the decision, so any
+combination of the two flags saves:
 
-## Finding 2 (LOW) - the blockless skip sized off a drafter Layer that was never loaded. **Fixed** (086fd242d), via the header bit.
+- `src/hy4/hy4_conv.hpp`: `save_on_displace(from, n_state, end, min_tokens, pics)` - the serve
+  loop's decision, pure and CPU-tested: worth a file (`min_tokens`, the `from + min / 2` margin),
+  no pictures, and `n_state <= end` instead of equality - the rows `[0, n_state)` are the
+  conversation's real ones whatever sits past them, and the file's rows are positions, so the
+  streamed layout, the spill tier and the drafter's rows all ride it either way. `save_lo`'s doc
+  now says plainly that its `end` is the end the *caches* run to.
+- `src/hy4/hy4_main.cpp`: the displacement call routes through `conv::save_on_displace` (the old
+  worth/pictures terms unchanged); the QUIT save needed no guard change - `state_save` was the
+  blocker there, and no longer is.
+- `src/hy4/hy4_model.cu` (`state_save`): takes `n <= x.end` (the comment says whose rows the range
+  is); the ring rows start at `save_lo` of **`x.end`**, where the stale drafts have written over
+  the oldest conversation rows below it (`min()`-clamped at the whole-ring-wrap edge no drafter
+  bound reaches - such a file carries no ring rows and every resume face refuses it rather than
+  mis-reading a stale one); `mtp_valid` cuts the block to `[0, n)` as always. A file saved
+  mid-draft reads back by the prefix route fix 1 of the last round cleared (`md <= n_file`, the
+  mark comes back clamped to the read length, the rest re-derives at the next draft step), so the
+  restore side needed no change.
+- `tests/hy4_conv_test.cpp`: the decision's area (4c75f604e) - the card's two runs (end at the
+  conversation; two and a step's worth of stale rows ahead of it), `end` *behind* the list still
+  refused, the short chat itself not saved, the `min`/`from + min/2`/picture edges,
+  `HY4_SLOT_MIN=1`, and 5,000 random shapes.
 
-`load_layer` takes `swa` from the pack's per-layer table (`hy4_model.cu:3987`, and the table covers
-the MTP index - nothing forbids an swa drafter layer), but the blockless skip read `x.M.swa` of a
-`Layer` that no start without a drafter ever loads: such a file's block span mis-sized, the head-ring
-read behind it misaligned, and a good file was refused and removed. Of the review's two remedies I
-took the header bit, not the assert: an assert would refuse to *save* (or read) exactly the packs the
-file format can carry, and the file should describe itself anyway. Changed:
+## Round-2 nit 1 - `krows`' floor of 1 outruns `buf` for a latent row past 32 MiB. **Not taken - not cheap.**
 
-- `hy4_conv.hpp`: `kFlagMtpSwa = 2` joins the flags word; `load_ok` knows it and refuses the bit
-  without `kFlagMtp` it describes.
-- `state_save` sets the bit off the block's loaded layer; `state_load` sizes the blockless skip and
-  picks the loaded-drafter branch from the file's own bit, and a loaded drafter whose `swa` disagrees
-  with the file's is met with the nothing-touched "not a conversation of this model and length" (a
-  pack that changed the block's swa-ness is foreign to the file, and the `.meta` identity cannot see
-  it).
-- Files of today's indexed-MTP packs set no new bit and read exactly as before - conv2's word count
-  and every existing section are unchanged, so no conv1-style retirement is needed.
-- The test's flags matrix gained both sides of the bit.
+A single row bigger than the 32 MiB `buf` cannot pass through `get_stream`'s row-chunked copy *at
+all* at any floor value - removing the floor would just move the overflow from a stall to a
+zero-row spin, and making it truly safe means re-structuring the buffer (or refusing formats the
+file scheme does not need - `kv_rb()` is a few KB for any pack that can exist). The `min()` alone
+is the bound that holds for every real row size; the round-2 review itself graded this latent and
+harmless. Left as fixed in 546b14638, with the comment saying which part is the correctness bound.
 
-## Finding 3 (LOW) - krows' 64-floor could outrun the chunk buffer. **Fixed** (546b14638).
+## Round-2 nit 2 - `mtp_done` came back clamped even for a drafter-less load. **Fixed** (7e8c1e9e7).
 
-`max(64, min(4096, kStateChunk / rb))` then reads `T * rb` into the 32 MiB `buf`, and the floor
-breaks `T * rb <= kStateChunk` for `rb > 512 KiB` (impossible for today's `kv_rb()`, but the bound
-that holds for every pack is the `min()` alone). Now `max(1, min(4096, kStateChunk / rb))`: the
-`min()` is the bound, the 1 only keeps the row loop moving should the `min()` ever reach 0. For every
-row size that fit the buffer before, the chunking - hence behaviour - is unchanged. Engine-side only;
-the CPU test drives the header's arithmetic, not this loop.
+`state_load`'s restore is now `(f_mtp && x.M.mtp) ? std::min(md, n) : 0` - the mark is the
+drafter's own state and a start that runs no drafter keeps 0, gated like the block's reads, the
+header bit and every consumer already are. Behavioural no-op (nothing consumed it; the forward's
+anchor needs `mtp_apos`, which only `draft()` sets), but the mark now cannot come back at all where
+no block will draft.
 
-## Finding 4 (INFO) - put_stream read the spill mark outside the lock. **Fixed** (f527afd7c).
+## Round-2 nit 3 - "three engine lists" were two. **Fixed** (514e3685e).
 
-The `x.sp_done[l.region]` read moved inside the existing `sp_mu` guard in `put_stream`, where
-`get_stream` writes the marks (now :12785 / :12831). Behavioural no-op where it runs today (serve
-thread, engine idle; `spill_flush` reads the marks unlocked too, :2041) - the read now sits behind
-the guard its write holds. No nesting introduced: `SpillFile` is lock-free positioned I/O.
-
-## Finding 5 (NIT) - the load's grow order was not a forward's. **Fixed** (765915cd9).
-
-`grow` runs host arena -> elastic rows -> pools, `attn_core`'s order (:6445), where it was rows ->
-pools -> host. Nothing behaves differently (all three finish before any copy names a byte), but the
-state_load header's "backing / pinning the elastic ranges first exactly as a forward would" is now
-true of the order and not just the *before*.
-
-## Accepted as designed - left alone, as the review left them
-
-conv2 always carrying the head ring (report Q2), the dead upstream blob interface (report Q1), HIP
-not compiled here (no hipcc on this box - fleet item below).
+`serve/server.py` names engines in two comments (`_pp_read_fields`' docstring :2121, the solo-path
+comment :2414 - `git show 0825e2e63` touched exactly those two lines); the tagged-path comment
+names none. REPORT-h5-hy4-stream-saves.md's section 4 and its file table now say two.
 
 ## Re-ran here (all CPU, one module at a time; engine built, never run)
 
-- `cmake --build build --target maya-hy4` after each commit: clean, 0 errors; the only warnings are
-  the pre-existing untouched-file pair the review names (`hy4_model.cu:8761`/`:8833` et al).
-- The 8 hy4 CPU ctest set after all five fixes: `hy4_conv_test`, `hy4_ring_test`, `hy4_elastic_test`,
-  `hy4_snap_test`, `hy4_plan_test`, `hy4_pstream_test`, `hy4_populate_test`,
-  `hy4_tp_summer_test` - 8/8 ok.
+- `cmake --build build --target maya-hy4` after each commit touching C++/CUDA: clean, 0 errors;
+  the only warnings are the pre-existing pair the reviews name (`hy4_model.cu:8761`/`:8833`,
+  `mm3_os.hpp:159`).
+- The 8 hy4 CPU ctest set, rebuilt and run one module at a time: `hy4_conv_test` (with the new
+  displacement area), `hy4_ring_test`, `hy4_elastic_test`, `hy4_snap_test`, `hy4_plan_test`,
+  `hy4_pstream_test`, `hy4_populate_test`, `hy4_tp_summer_test` - 8/8 ok.
+- The serve and tools suites were not re-run: no commit this round touches a Python, serve or
+  tools file (`serve/server.py` and `serve/qfn_engine.py` unchanged, so its generator was not run
+  either); they were green under the round-2 review at c06899fcf.
 
 ## Left to the manager (cards - nothing here was run on a GPU)
 
-The report's list 1-7 stands unchanged (slot_keep's seven scenarios plain / `--tp 2` /
-`--kv-resident` / `--kv-resident --kv-spill-res`; the layout-conversion and drafter matrices; the
-spec-on A,B,A exactness run; tp 2 with streaming; live-server `new_read=`/`read_ms=`; conv1
-retirement; the HIP build + RX 9070 XT run and the sm_70/75 builds), and these fixes extend it:
-
-1. **The spec-on prefix continuation** (review's matrix extension, and the one run that exercises
-   fix 1): with drafting running, save a conversation, then resume it from a shorter point - B's
-   cut-back or a regenerate - and check the file survives (no `not read ... removed` note), the
-   answer matches the continued-in-place run, and the drafts go on from the last kept row (the
-   acceptance rate is the tell that `mtp_done` came back clamped, not lost). Run it on a build that
-   includes these five commits; the earlier H5 builds delete the file the run is testing.
-2. Fix 2's card angle is a config audit, not a run (the review's item 3): does any pack declare its
-   MTP layer swa? None does today, so the new bit reads as before everywhere; if one ever does, the
-   file now round-trips it and disagrees-with-the-file starts refuse cleanly.
-3. A plain save-with-drafter / load-without-drafter read-back on these commits (the bit's OFF path:
-   blockless skip sized off the header) rides report item 2's drafter matrix.
+1. **The card's own scenario on these commits** (`--kv-streaming on --mtp`): 3,000-token turn,
+   displacement by a short chat, restart, continue - expect a `saved a conversation of ~3050
+   tokens` note at the displacement (the drafter's stale rows no longer block it), `read back a
+   saved conversation` after the restart with the continuation reusing it (no full re-read), and
+   the answers matching the displaced-in-place run. Repeat with `--mtp` alone and
+   `--kv-streaming on --drafting off` to close "cover both" on the card; the OFF/OFF control should
+   read as before. A displacement landing on an all-accepted last step saves the whole thing -
+   several displacement cycles make the rejected-draft shape near-certain.
+2. The spec-on prefix continuation owed since round 1 fix 1 (regenerate / cut-back into a file
+   saved mid-draft) - run it on a build that includes these commits.
+3. The previous report's list 1-7 stands unchanged (slot_keep's seven scenarios plain / `--tp 2` /
+   `--kv-resident` / `--kv-resident --kv-spill-res`; the layout-conversion and drafter matrices;
+   the spec-on A,B,A exactness run; tp 2 with streaming; live-server `new_read=`/`read_ms=`; conv1
+   retirement; the HIP build + RX 9070 XT run and the sm_70/75 builds), and round 1 fix 2's swa-MTP
+   pack audit (a config audit, not a run).
