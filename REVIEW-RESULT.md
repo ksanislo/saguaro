@@ -1,165 +1,131 @@
-# REVIEW-RESULT — u90 merge (v1.1.89+v1.1.90 → 1.2.7-dev), review of `git diff 5aca8d37d..HEAD`
+# Review u90b-ik2-port (local agent, no GPU) - MERGE-WITH-NITS
 
-**MERGE-WITH-NITS**
+Verdict: **MERGE-WITH-NITS**. The eight ported features are faithful to upstream v1.1.89/90
+(`git diff v1.1.88 v1.1.90 -- src/ik2/` compared hunk by hunk); with every new knob off the code paths
+are unchanged; no correctness bug found. One gate/doc mismatch (finding 1) should be decided before the
+manager's fleet A/B, because the combination it permits is exactly the one the new docs forbid.
 
-Reviewed 2026-12-02, CPU-only (no GPU binary run; the card items are listed under "Owed to the manager").
-Base claims verified: `merge-base 5aca8d37d v1.1.90` = `3ab51d48c` = tag **v1.1.88** exactly, and
-`git rev-list --count v1.1.88..v1.1.90` = **20** — the merge carries precisely the preview's 20 commits.
-`7d1742ce2` is a real merge (parent2 = `aad6b12c5` = v1.1.90). No conflict markers, no unmerged index
-entries, no Co-Authored-By / Claude-Session / Assisted-by lines in any commit, no secrets in the diff
-(the only "password" hit is the sudo prompt text at saguaro.py:1697).
+Reviewed: `git diff 976543f2f..HEAD` - 10 commits, 6 files (`src/ik2/ik2_main.cu`,
+`src/ik2/ik2_kernels.cu`, `tests/ik2_kernels_test.cu`, `tests/ik2_tier_test.cpp`, `docs/SETTINGS.md`,
+REPORT added). Nothing under `serve/` or `engines/` is touched, so the generated
+`serve/qfn_engine.py` question does not arise (no `engines/qfn/serve/server.py` change to extract).
+No paths outside the repo, no secrets (the keep factor rides the existing lane-calibration file,
+`~/.maya/ik2-offload-calib.txt.keep`, src/ik2/ik2_main.cu:6857-6884).
 
-## Findings
+## Medium
 
-### 1. Medium — docs/SETTINGS.md documents eight ik2 knobs the shipped engine never reads
+1. **RECENT's gate does not exclude the dynamic GPU cache, but its docs row says it does.**
+   The sizing block's gate is `g_off_want && d == 0 && !g_offs.stage.empty() && !g_two.want && !dual()
+   && !g_kv_streaming && !g_off_draft && !M.V.empty()` (src/ik2/ik2_main.cu:13387-13388) - no
+   `!g_off_dynamic` - yet docs/SETTINGS.md:265 tells the fleet RECENT is "not with the dynamic GPU
+   cache". The branch's own sibling gates do exclude it: `wl_init` (ik2_main.cu:6545) and `hfetch_want`
+   (ik2_main.cu:4125), and REPORT delta 3 gives the reason ("this tree's dynamic GPU cache moves the
+   tier behind `EC.loc` and plans its own copies"). Upstream's dropped term was `g_off_measure`
+   (v1.1.90 ik2_main.cu:2332) - a drafting-measure variant, not this tree's dynamic cache - so nothing
+   upstream forces the exclusion; the mismatch is this branch's own. It matters because the dynamic
+   cache is ON by default for one-GPU offload (ik2_main.cu:12004): the planned T4/P40 run
+   `SAGUARO_IK2_RECENT=1` will exercise keep slots on top of the dynamic cache, contrary to the doc
+   row (and no card smoke was listed for that pair). Fix by adding `!g_off_dynamic` to the gate (the
+   WLEND way), or state in the report which is meant and smoke-test the pair; do not leave doc and
+   code disagreeing for the A/B.
 
-docs/SETTINGS.md:264-272 adds rows for `SAGUARO_IK2_VRAM_TRACE`, `SAGUARO_IK2_RECENT`,
-`SAGUARO_IK2_RECENT_PCT`, `SAGUARO_IK2_WLEND`/`_CHECK`, `SAGUARO_IK2_HEADROOM_MB`,
-`SAGUARO_IK2_HOT_POOL`, `SAGUARO_IK2_KEEP_EST`, `SAGUARO_IK2_HFETCH` — several stating default-on
-behavior ("on where the engine picks the bus-fetch decode mode", "on (Linux + NVIDIA, one GPU)",
-"on by default on Intel GPUs on Windows"). The engine is held at 1.2.6's state: `grep` of
-src/ik2/ik2_main.cu for all eight names is empty, and what did land is dead or guarded —
-`off_fetch_split_kernel` only under `#ifdef MAYA_USE_SYCL` (src/ik2/ik2_off.cu:153-166,778-783, called
-by nothing in this tree), `looped_order` used only by its test (src/ik2/ik2_tier.hpp:72,
-tests/ik2_tier_test.cpp:82-100), the `xe_*` hooks declarations only (src/ik2/ik2_kernels.cuh:319-325).
-A user who reads the page and sets `SAGUARO_IK2_RECENT=0` changes nothing. No gate catches this
-direction: tools/test_settings_doc.py:131 only checks settings *read* by saguaro.py/serve for a row,
-never a row without a reader. The CHANGELOG is honest about the held engine (CHANGELOG.md "Not
-taken", "Known issues") — the report's claim (REPORT-u90-merge.md:66) that "the CHANGELOG/SETTINGS
-already phrase everything so the flips are not claimed here" is true of the CHANGELOG only. Fix:
-give the eight rows the same "the port follows in 1.2.8" caveat the CHANGELOG carries, or hold the
-rows with the port. (The `SAGUARO_GLM_PREFILL_ATTN=mfma` row at docs/SETTINGS.md:192 and the
-`SAGUARO_IK2_LANE_ROWS` / `_LANE_NUMA` rows *are* live — src/core/glm_prefill.cu:186-190,
-src/ik2/ik2_cpu.cpp:50, src/ik2/ik2_lane.cpp:643 — no caveat owed for those.)
+## Low
 
-### 2. Low — the report's merge-commit file list names files the merge commit does not touch
+2. **"Windows code is compiled-not-run here" (REPORT "Deltas" 7) overstates: it is not compiled
+   at all in this tree.** Every Windows hunk sits under `#if defined(_WIN32) && !defined(MAYA_USE_HIP)`
+   (ik2_main.cu:66-68 dxgi include, 761 `win_pin_budget`, 800 `win_keep_fits`, 6580-6593 wl_init
+   refused-stream, 13336-13363 `cache_min` planning, 13410-13427 staging make-before-break, 13846-13850
+   keep-off note); this worktree builds Linux CUDA/HIP only and has no MSVC cross-compile, and the
+   Python gates read the text but do not compile `_WIN32` passes (`check_hip_compat` evaluates only
+   the HIP-device `#if` chain; `check_pre75` covers sm_61). The hunks are text-identical to upstream,
+   so the risk is small - but the compile check belongs to the manager's Windows CI, and the REPORT
+   line should say "not compiled here". `win_keep_fits` standing unused (`[[maybe_unused]]`, :800)
+   is expected per delta 7.
 
-REPORT-u90-merge.md:170-176 lists the merge commit as 36 files including `src/ik2/ik2_main.cu`,
-`src/ik2/ik2_kernels.cu`, `tests/ik2_kernels_test.cu`, `src/kernels/cuda/glm_dsa_indexer.cuh`,
-`VERSION`, `CHANGELOG.md`. `git diff --name-only 5aca8d37d..7d1742ce2` (38 paths) contains none of
-those: the held files are byte-identical to dev (empty diff to HEAD — confirmed), glm_dsa_indexer.cuh
-was resolved to dev's side with no change, and VERSION/CHANGELOG came in `63cffabb1`. The "36 files
-(+3453/−122)" figure is the diff against the *first parent* (`63cffabb1`), not against the base. The
-list is the conflicted paths, not the changed ones — worth one clarifying word, since the same
-section's "Held at dev's state" (line 57) says the opposite of listing them as landed.
+3. **REPORT step-1 line "off_keep_sync before the KV lending check" has the order backwards.**
+   Both prompt entries call `lend_check` first and `off_keep_sync` after: forward() ik2_main.cu:9459 vs
+   :9473; forward_prefill_sup() :10235 vs :10238. So `lend_grow`'s kept-expert exclusion (:6453)
+   consults the previous pass's host snapshot of the keep tags (`keep_dirty` is set by every token at
+   :6522). Bounded consequence: an expert the tokens just kept in staging may also be given a lend slot
+   (double copy, same bytes, the table keeps one - no wrong answers), and prefill keep-hits then use the
+   refreshed `keep_loc`. Upstream orders it the same way (its `forward_prefill_sup` hunk), so the port
+   is faithful; the report sentence is wrong, not the code.
 
-### 3. Low — the two new rename rules have no test cases
+4. **The NUMA-placement default flip landed default-ON and is not in the held-flips table.**
+   `lane_numa_wanted` now returns `lane_formats(M)` (ik2_main.cu:6889-6892) where the base placed only
+   IQ-format models by default. It is upstream 9f83b529e's rule, but the plan says upstream's default
+   flips go in default-OFF first and get listed for the manager's A/B; this one is neither. Results
+   are byte-identical (placement only), but the lane-calibration key gains a `|numaN` suffix (:6919),
+   so two-socket PCs re-time their lane on the first start after the upgrade - worth one line in the
+   REPORT's flips table (or an `SAGUARO_IK2_LANE_NUMA=0` default for the A/B).
 
-tools/saguaro/rename_rules.py:150,164 (`"maya (Intel):"` → `"saguaro ik2 (Intel):"`) and :204
-(`^import maya$` → `import saguaro as maya`) are new, but tools/test_rename_upstream.py gained no
-cases (37 tests, none mention `Intel` or `import maya`; the file is absent from the diff). The rules
-work today — the compat print is renamed (include/maya/sycl_compat/cuda_runtime.h:232),
-tools/test_setup_intel.py:92 uses the aliased import, `rename_upstream.py --check` exits 0 — but a
-future upstream line of either shape can regress silently. The report's "37 ok with the new rules"
-(line 84) is accurate but thin.
+5. **The ggml references in the new kernel tests are transcriptions of the ported formula, not
+   independent sources.** `ggml_q2_0` / `ggml_mxfp4` (tests/ik2_kernels_test.cu:747-763)
+   mirror the kernel's own bit arithmetic (the MXFP4 `e < 2` denormal bits are copied verbatim from
+   `e8m0_half`, ik2_kernels.cu:2927), so a shared transcription error would pass. Same pattern as
+   the tree's existing IQ references; flagging, not blocking. The Q2_0 `(code-1)*d` and MXFP4 e8m0
+   times twice-the-value decode match ggml's block layout (18/64 and 17/32, ik2_kernels.cu:2941-2962,
+   8601, 8609) by inspection.
 
-### 4. Low — new user-facing strings in setup.py say "Maya's Intel engine"
+6. **Plan items with deliberate deviations - manager sign-off.** The per-type kernel split
+   (714c47067) was not ported (REPORT delta 5 argues this tree has no shared `sub32_type()` switch;
+   the out-of-line `q2f4_decode_value`, ik2_kernels.cu:2967-2976, 9489, 9498, is this tree's register
+   pattern - sound, but it is a plan item answered with a "say if" question). And RECENT/WLEND/HR have
+   no CPU test of their host state machines (the plan asks for "a CPU test where the logic is
+   testable"; upstream ships none for these either - `ik2_tier_test` covers only the keep-factor
+   arithmetic, and the state machines ride the `SAGUARO_IK2_WLEND_CHECK` engine smokes below).
+   The MAYA_LAUNCH/XE deferral (delta 6) is consistent with the SYCL guard.
 
-setup.py:1103,1106. dev's setup.py carried zero "Maya" mentions; the house precedent for this
-phrasing is saguaro.py's engine-refresh failures ("Maya's NVIDIA engine changed with this update",
-saguaro.py:2715 etc.). Not a rename-gate miss (it is prose, not a name), but a brand-new file
-choosing the upstream product name in setup messages is inconsistent with the rest of setup.py
-("Saguaro's tools", "Tuning Saguaro for this PC"). Cosmetic; the same wording appears in the
-CHANGELOG's own Intel line, so it may be deliberate — say so once.
+## Info / verified clean
 
-### 5. Low — the Monitor's Intel card index and the setup's Intel card index can differ
+- **OFF-path unchanged.** RECENT off: `ring_n == st.n` makes the ring rewrite identical - same
+  `% ring_n` modulus (:3419), same issue count and order as the old `min(n_miss, st.n)` (:3493,
+  :3508), same `st.tag` memset spans (:3488, :3511), and the in-place keep read is inert at :3264.
+  HOT_POOL inert without the knob (:11167; the non-pool branch keeps the old per-layer order, and
+  `touched[cd/E]` at :11128 is a no-op when plans are layer-local). The dropped upstream
+  `g_off_measure` terms have no counterpart to drop. `!no_min` (ik2_main.cu:1566) reduces to the old
+  `!tier_only` while `cache_min` stays false (only the `_WIN32` block sets it, :13353).
+  hfetch/ahead-host live only inside `#ifdef MAYA_USE_SYCL`; VRAM_TRACE costs a static getenv.
+- **Merged allocations are layout-only.** `upload_planar` puts `q8d` inside the `q8` allocation at a
+  64-byte offset (:853-856); a visit's K/V are one allocation (:12490-12499). No code cudaFrees
+  `q8d`/`vc8`/`vc` individually (checked every `cudaFree` in ik2_main.cu); the VMM/elastic K/V branch
+  is untouched; reads overrunning a region land inside the same allocation. The on-demand
+  `W.kv_k16` fallback (:2921-2923) covers exactly the flash/RELB combinations the load stopped
+  allocating for (`kv_tmp_cap` is still set unconditionally at :12993).
+- **Locks.** No new mutex. The keep-measure block runs in `next_line` while holding `in_m`
+  (:14947-14960) but no lock is nested (the hot block unlocks at :14964 and re-locks at :14969; the
+  stdin reader holds `in_m` only to push, :14938). `lane_time_experts` (:6942) spawns and joins
+  inline at load, before any token.
+- **Threads/stdout.** Every new stdout line is at load time and `fflush`ed (`work lending:`,
+  `keep estimate:`, hfetch, recent-experts, NOTE lines); the mid-request `headroom:` lines go to
+  stderr (:6690, :6715, :6730) from the decode thread; the exit summary is one line (:16569).
+- **Tests exercise the change.** `ik2_tier_test.cpp:216-225` checks the keep factor's arithmetic and
+  a lane decision that flips by it; the engine applies the same formula (ik2_main.cu:13979).
+  `ik2_kernels_test.cu` adds Q2_0/MXFP4 to decode-vs-`decode_host`, the ggml reference, the experts
+  matrix (Q2_0; IQ3_XXS/MXFP4; Q2_0/MXFP4/NVFP4) and `mv_blocks`, appended after the existing cases
+  so older draws are unchanged.
 
-serve/telemetry.py:817-833: `_WinIntelGpu` numbers the card by *DXGI order among discrete Intel
-adapters* (`cards[index]`, telemetry.py:831), while saguaro.py's `check_intel_pc` and the config's
-`"gpu"` use setup.py's `intel_gpus()` enumeration (Windows registry `\0*` order, setup.py:1064-1078;
-Linux DRM name order). On a Windows PC with two discrete Arc cards the two orders can disagree and
-the Monitor reads the wrong card. The preview supports one card, so this is latent; worth a comment
-at telemetry.py:820 or a bus-based match like `_WinGpu` does (telemetry.py:785-797).
+## Run here (CPU only)
 
-### 6. Low — the NUMA taskset guard rests on an untested first-caller assumption
+- `ik2_tier_test` - ok. `ik2_plan_test` - ok. `ik2_cpu_test` (+ `ik2_cpu.cpp`) - all passed.
+- `tools/check_pre75.py` exit 0; `tools/check_hip_compat.py` exit 0 (its `<string>:1: SyntaxWarning`
+  predates this branch - reproduced on a checkout of 976543f2f); `tools/config_names.py --check` exit 0.
+- `python -m unittest discover -s tools`: 1657 tests, 1 failure -
+  `test_maya_metal.test_server_environment_for_metal`, because this session exports
+  `CUDA_VISIBLE_DEVICES=""`; with the three `*_VISIBLE_DEVICES` vars unset the module is green
+  (26 ok). Matches the REPORT's environmental note; not a code failure.
+- No CUDA toolkit on PATH in this session (and probing toolchains outside the worktree is out of
+  scope here), so the per-commit "built sm_75" claim could not be re-verified; treat as manager-side.
 
-src/ik2/ik2_lane.cpp:642-661: `numa_parts()` computes the affinity check once in a function-local
-static via `sched_getaffinity(0)` — the calling thread's mask. The comment says the first caller is
-the load thread before any pinning; the call sites in the held engine agree (ik2_main.cu:6225,
-10494, 12769 — all load-time). If a later refactor ever makes a pinned lane thread the first caller,
-placement silently turns itself off. No CPU test covers the guard (the only test that links
-ik2_lane.cpp, tests/ik2_off_test.cu, is a GPU binary). Static init itself is thread-safe (C++11);
-no lock is involved.
+## GPU tests left to the manager (all from the REPORT, endorsed)
 
-### 7. Info — what this CPU-only review could not exercise (owed to the manager, matches the report's list)
-
-- The NVFP4 lane-row rewrite (src/ik2/ik2_lane.cpp:112-160 AVX-512, :180-235 AVX2 — the
-  "same bits" claim: LUT products exact in F32, `-0` argument at :180-184) is exercised only by
-  tests/ik2_off_test.cu (GPU; `cudaMalloc` ×42). ik2_cpu_test covers ik2_cpu.cpp's rows, not the
-  lane's. Run `ik2_off_test` on a card.
-- The MFMA kernel (src/kernels/cuda/glm_batch.cu:1914-2036, dispatch :2792) is CDNA3/4-only
-  (`__builtin_trap()` elsewhere, :2034); its test tests/hip/glm_prefill_attention.cpp:183-199 needs
-  a gfx942/950 nobody here has. The opt-in wiring itself I checked by reading:
-  `mla_wmma2_arch()` returns 5 for gfx942/950 (glm_batch.cu:2056) but `mla_wmma2_supported()`/
-  `_default()` exclude 5 (:2781-2782), so the CDNA default path is byte-identical to 1.2.6's (F32),
-  and `mla_attn_path` with `mfma` unset is the old chain exactly (src/core/glm_prefill.cu:186-193).
-- `sycl_compat_test.cpp` and the whole `MAYA_ENABLE_SYCL` block need oneAPI — not buildable here;
-  the block is `option(... OFF)` (CMakeLists.txt:69) with a FATAL_ERROR guard against mixing backends
-  (:71-73), so CUDA/HIP builds are untouched.
-- `qfn_engine`: not buildable in this worktree (`third_party/llama.cpp` absent — confirmed); the
-  merge touched no `engines/qfn` or `third_party` path (empty diff), and **serve/qfn_engine.py is
-  unchanged** (empty diff) — the generated-file rule holds trivially.
-
-### 8. Info — review-run observation, not a merge finding
-
-With `TMPDIR` pointed at this worktree (ZFS), tools/test_setup_ling.py:313
-`test_model_step_checks_the_sha256` fails: saguaro.py:3390-3407 `sha256_checked` remembers a checked
-file by (size, mtime_ns), and two writes land in one timestamp tick on that filesystem, so the
-second `ling_model_step` accepts the swapped bytes. Pre-existing (neither file touched by the merge);
-CI's default TMPDIR and the coder's run both pass. A future hardening could add the inode or a
-content hash to the cache key.
-
-## What I verified green (CPU-only, one module at a time)
-
-| Check | Result |
-|---|---|
-| `tools/check_hip_compat.py` | exit 0 (and the dev version run against this tree *fails* on sycl_compat — the skip at tools/check_hip_compat.py:104-106 is required, the HIP build never compiles that layer) |
-| `tools/check_pre75.py` | exit 0 |
-| `tools/saguaro/rename_upstream.py --check` | exit 0 (exceptions list as before; `MAYA_USE_SYCL`/`MAYA_LAUNCH`/`MAYA_ENABLE_SYCL`/`MAYA_SYCL_ONEMKL`/`maya_sycl_runtime`/`maya-onemkl` kept by design, said in the merge commit) |
-| `ninja -C scratch/build-sm75` (sm_75, Release, tests ON) | up to date and green — all six engines (`saguaro-glm/ds4/mm3/hy4/ik2/ling`) + `ik2_kernels_test`, `ik2_off_test`, `glm_pack_graph_test` present; the always-dirty `build_id` step relinks 5 executables, no errors |
-| `ik2_tier_test` (incl. the new `looped_order` block), `ik2_plan_test`, `ik2_cpu_test` (`CUDA_VISIBLE_DEVICES=""`) | ok / ok / all passed |
-| tests.yml's five `c++` steps, its exact commands | `glm_memory_test`, `ds4_cpu_prepare_rows_test`, `ds4_cpu_prepare_stub_test`, `ling_unit_test`, `hy4_tp_summer_test` — all pass |
-| tools suite (`-m unittest discover -s tools`) | 1657 tests, OK (84 skipped) — matches the report |
-| serve suite (CI's discover + faulthandler) | 1388 tests, OK (16 skipped) — the "4 known one-process errors" did not appear, as reported |
-| `tools/test_rename_upstream.py` / `tools/test_setup_intel.py` | 37 OK / 13 OK |
-
-## Behaviour OFF / unchanged-path checks (all by reading the diff, file:line)
-
-- `mla_attn_path` with `mfma` unset: identical chain (glm_prefill.cu:186-193); CDNA default stays
-  F32 (glm_batch.cu:2781-2782).
-- `serve/server.py:3335` `child_env`: `not in ("metal","intel")` — cuda/hip/metal unchanged;
-  `serve/model_pull.py:243` tuple gains `"intel"` only; `serve/models.py:414` branch gated on
-  `backend == "intel"`; `serve/telemetry.py:1014,1038` `intel=False` default keeps the old NVML path.
-- `saguaro.py:1412-1421` `first_run_backend`: no-Arc PCs fall through to `"cuda"` exactly as before
-  (and the test pins it, tools/test_setup_intel.py:112-118).
-- `MAYA_LAUNCH*` on CUDA/HIP expand to the exact original `<<<...>>>` spellings
-  (include/maya/gpu_kernel.h:27-33); `MAYA_GPU_PORTABLE` is defined for HIP too, so ik2_draft.cu's
-  two `MAYA_USE_HIP`→`MAYA_GPU_PORTABLE` swaps keep HIP's old behavior and CUDA's untouched
-  (ik2_draft.cu:762,1128).
-- `lane_estimate`'s new `keep` defaults to 1.0f and short-circuits — bit-identical for existing
-  callers (src/ik2/ik2_tier.hpp:126-131).
-- CMake: the SYCL block is OFF by default; the CUDA/HIP ik2_kernels target only gains the `include`
-  dir (CMakeLists.txt:1241) needed by the new `maya/gpu_kernel.h` includes (ik2_kernels.cuh:15,
-  ik2_off.cuh:15); the MSVC `/arch:AVX512` fixup is gated on `MAYA_ENABLE_SYCL` (:2333-2347);
-  `include(cmake/glm_dsa.cmake OPTIONAL)` is a no-op (the file stays deleted — confirmed).
-- Locks/threads/stdout: no new mutexes anywhere in the diff; the telemetry sampler's lock and thread
-  structure are untouched (the Intel readers are built in `__init__` and their `read()` returns
-  pre-computed data); `offer_intel_onemkl` (saguaro.py:1683-1706) prompts only on a tty and never
-  under `--yes`/`--check`, and its apt subprocess inherits stdout sequentially — no interleaving
-  with the setup's own `say()`; no new threads.
-- The two modify/delete files stay deleted (tests/ik2_mail_test.cu, tools/test_port_portability.py —
-  absent, CI references neither).
-
-## Open questions for the manager (the report's, restated with a review opinion)
-
-1. The ik2 port (REPORT-u90-merge.md:148-151): the deviation is the right call for a merge that may
-   not touch cards, but then finding 1 must be fixed before 1.2.7 ships — the SETTINGS rows currently
-   sell the port's features as this build's defaults.
-2. `--backend intel` as shipped (recognise, stop at the compiler): consistent with the CHANGELOG's
-   Known-issues; keep.
-3. Bare `IK2_*` → `SAGUARO_IK2_*` by rename: consistent with DIVERGENCE (docs/DIVERGENCE.md:769-773);
-   keep.
-4. `maya_sycl_runtime` / `maya-onemkl` kept upstream's names: fine — the loader looks the shim up by
-   library name (CMakeLists.txt:135) and the rename gate passes.
-5. The ctest incident (REPORT-u90-merge.md:108-120): disclosed, and nothing in the tree depends on
-   that run; the serving-window check is the manager's.
+- `ik2_kernels_test` - the new Q2_0/MXFP4 cases - one card per family.
+- `ik2_off_test` - regression for the offload path the RECENT/WLEND hunks sit in.
+- Engine smokes: looped Mini on the offload path; then `SAGUARO_IK2_RECENT=1` (decide finding 1
+  first: pair with `SAGUARO_IK2_OFF_DYNAMIC=0` or gate it), `SAGUARO_IK2_WLEND=1` with
+  `SAGUARO_IK2_WLEND_CHECK=1` (must read `0 differ`), `SAGUARO_IK2_HEADROOM_MB` with
+  `SAGUARO_IK2_HOT=1 SAGUARO_IK2_HOT_POOL=1`, `SAGUARO_IK2_KEEP_EST=1` (needs RECENT) - the
+  `work lending:` / `keep estimate:` summary lines must appear; plus the held-flips A/B on
+  T4 / P40 / 9070 XT. Windows: `SAGUARO_IK2_TIER_CACHE_MIN` / `win_pin_budget` paths on a real
+  Windows card (they are not even compiled in Linux builds). SYCL build + hfetch when the SYCL engine
+  lands (all of it guarded and dead until then).
