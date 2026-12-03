@@ -1,5 +1,6 @@
 #include "strata/core/conversation_cache.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,6 +8,16 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace {
+void test_setenv(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+} // namespace
 
 using namespace strata::core;
 
@@ -767,6 +778,69 @@ int main() {
         check(cache.retained_bytes() > 0 && cache.retained_tokens() == 16, "owned K/V is still retained as before");
         const auto taken = cache.take_reuse();
         check(taken.kv.size() == 1 && !taken.kv[0].k.external(), "the reused K/V handed to the park is owned");
+    }
+    {   // Q11 (SAGUARO_CKPT_SPREAD): the spread retention rule - the newest `tail`, one point every `spacing`
+        // tokens anchored at the START (so deep points stay kept as the conversation grows), the pins and the root
+        test_setenv("SAGUARO_CKPT_SPREAD", "32768");
+        constexpr int64_t S = 32768;
+        check(checkpoint_spread_tokens() == S, "SAGUARO_CKPT_SPREAD read (the test set it before the first use)");
+        check(spread_keep(nullptr, 0, S, 2).empty(), "an empty chain keeps nothing");
+        {   // the newest two, alone: below the first target there is nothing else to keep
+            const int64_t lens[] = {1000, 2500};
+            const auto keep = spread_keep(lens, 2, S, 2);
+            check((keep == std::vector<size_t>{0, 1}), "two short checkpoints: the newest two are all");
+        }
+        {   // a fresh 229,376-token read: every 16,384 tokens saved; the rule thins to one every 32,768 + the newest
+            std::vector<int64_t> lens;
+            for (int64_t p = 16384; p <= 229376; p += 16384) lens.push_back(p);   // 14 points
+            const auto keep = spread_keep(lens.data(), lens.size(), S, 2);
+            std::vector<int64_t> kept;
+            for (const size_t i : keep) kept.push_back(lens[i]);
+            check((kept == std::vector<int64_t>{32768, 65536, 98304, 131072, 163840, 196608, 212992, 229376}),
+                  "229K of 16K grid points keeps 8: one every 32,768 back to the start and the newest two");
+            size_t worst = 0;
+            for (size_t i = 1; i < kept.size(); ++i) worst = std::max(worst, (size_t) (kept[i] - kept[i - 1]));
+            check(worst <= (size_t) S, "no gap between kept points exceeds the spacing");
+            check(keep.size() <= (size_t) spread_max_checkpoints(lens.back()), "within the session files' bound");
+            // the next turn adds a checkpoint: the deep points a re-read needs stay exactly where they were
+            lens.push_back(245760);
+            const auto keep2 = spread_keep(lens.data(), lens.size(), S, 2);
+            for (const size_t i : {1u, 3u, 5u, 7u, 9u, 11u})
+                check(std::find(keep2.begin(), keep2.end(), i) != keep2.end(),
+                      "a kept deep point survives the next turn (anchored at the start, not the end)");
+            check(std::find(keep2.begin(), keep2.end(), lens.size() - 1) != keep2.end(),
+                  "the newest checkpoint is kept as one of the newest two");
+        }
+        {   // a conversation grown in 5K turns: candidates only where the turns ended; the kept set covers it
+            std::vector<int64_t> lens;
+            for (int64_t p = 5000; p <= 208407; p += 5000) lens.push_back(p);
+            const auto keep = spread_keep(lens.data(), lens.size(), S, 2);
+            check(keep.size() >= 2, "the newest two always stay");
+            size_t worst = 0;
+            for (size_t i = 1; i < keep.size(); ++i)
+                worst = std::max(worst, (size_t) (lens[keep[i]] - lens[keep[i - 1]]));
+            check(worst <= (size_t) S + 5000,
+                  "a divergence anywhere re-reads at most the spacing (plus one turn's worth of candidates)");
+            check(lens[keep.front()] > 0 && (uint64_t) lens[keep.front()] <= (uint64_t) S,
+                  "the walk comes back within one spacing of the start (below it a re-read is shorter than one)");
+        }
+        {   // a pinned prefix and the root are kept wherever the walk would drop them
+            const int64_t lens[] = {2000, 4000, 70000, 90000};
+            const bool pins[] = {true, false, false, false};
+            const auto keep = spread_keep(lens, 4, S, 2, pins, 0);
+            check(std::find(keep.begin(), keep.end(), 0) != keep.end(), "a pinned prefix below the first target stays");
+            const auto keep_r = spread_keep(lens, 4, S, 2, nullptr, 1);
+            check(std::find(keep_r.begin(), keep_r.end(), 1) != keep_r.end(), "the named root index is kept");
+        }
+        {   // the rule off: only the newest `tail` (and the pins/root) - tail 1 is the session file's old choice
+            const int64_t lens[] = {1000, 40000, 80000};
+            const auto off = spread_keep(lens, 3, 0, 1);
+            check((off == std::vector<size_t>{2}), "spacing 0, tail 1: the newest alone (the file's old rule)");
+            const bool pins[] = {true, false, false};
+            const auto off_p = spread_keep(lens, 3, 0, 1, pins, 0);
+            check((off_p == std::vector<size_t>{0, 2}), "spacing 0: the pin joins the newest");
+        }
+        check(spread_max_checkpoints(229376) >= 7 + 2, "the bound holds the targets, the newest two and pins");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

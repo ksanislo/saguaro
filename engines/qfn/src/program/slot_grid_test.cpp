@@ -50,6 +50,29 @@ int main() {
     // equal lengths in one bucket keep one of them
     ++checks;
     if (slot_grid_keep({163840, 163840}, 424000, E, 6).size() != 1) { ++bad; std::printf("FAIL duplicates\n"); }
+    {   // Q11 (SAGUARO_CKPT_SPREAD): the spread rule's saves - the multiples of `every` that hold a target.
+        // With the default 32,768 = 2 steps every second grid point is a target point; a fresh read saves them.
+        const std::vector<int64_t> fresh = spread_grid_new(0, 200000, E, 32768);
+        eq(fresh, {32768, 65536, 98304, 131072, 163840, 196608}, "spread saves: one every 32,768, none past the end");
+        // a turn that crosses no target point adds nothing; one that reaches the next target point saves it
+        const std::vector<int64_t> inc = spread_grid_new(200000, 223000, E, 32768, fresh);
+        eq(inc, {}, "spread saves: a short turn between two target points adds none");
+        const std::vector<int64_t> inc2 = spread_grid_new(200000, 240000, E, 32768, fresh);
+        eq(inc2, {229376}, "spread saves: the turn that reaches the next target point saves it");
+        // a spacing that is not a multiple of `every` still puts one point in every spacing window: the window
+        // [p, p + every) holding a multiple of 40,000 is saved
+        const std::vector<int64_t> odd = spread_grid_new(0, 170000, E, 40000);
+        for (int64_t t = 40000; t < 170000; t += 40000) {
+            ++checks;
+            bool holds = false;
+            for (const int64_t p : odd)
+                if (p <= t && t < p + E) holds = true;
+            if (!holds) { ++bad; std::printf("FAIL spread: target %lld falls between saves\n", (long long) t); }
+        }
+        eq(spread_grid_new(0, 40000, E, 0), {}, "spacing 0 (the rule off): none");
+        eq(spread_grid_new(0, 16000, E, 32768), {}, "shorter than the first target: none");
+        eq(spread_grid_new(32768, 100000, E, 32768, {65536}), {98304}, "a held point is not offered twice");
+    }
     if (bad) return 1;
     std::printf("slot_grid_test OK (%d checks)\n", checks);
 }

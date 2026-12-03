@@ -64,4 +64,20 @@ inline std::vector<int64_t> slot_grid_new(int64_t from, int64_t end, int64_t eve
     return out;
 }
 
+// Q11 (SAGUARO_CKPT_SPREAD): the grid positions a read of [from, end) should save for the SPREAD retention rule
+// (core::spread_keep keeps the chain's points one every `spacing` tokens, anchored at the start).  A saved point is
+// a multiple of `every` that holds a target: one whose window [p, p + every) contains a multiple of `spacing`, so
+// the keeper's "deepest point at or below k * spacing" finds one for every k.  Positions are multiples of `every`
+// again, so they recur turn after turn like slot_grid_new's; `held` (the slot's lengths) are not offered twice.
+inline std::vector<int64_t> spread_grid_new(int64_t from, int64_t end, int64_t every, int64_t spacing,
+                                            const std::vector<int64_t>& held = {}) {
+    std::vector<int64_t> out;
+    if (every <= 0 || spacing <= 0 || end <= 0) return out;
+    for (int64_t p = (std::max<int64_t>(from, 0) / every + 1) * every; p < end; p += every)
+        if (((p + spacing - 1) / spacing) * spacing < p + every &&
+            std::find(held.begin(), held.end(), p) == held.end()) out.push_back(p);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 }  // namespace strata::program

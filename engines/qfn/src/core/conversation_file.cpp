@@ -731,22 +731,18 @@ void put_all(Out& o, const SavedConversation& s, const std::vector<SessionKvSour
         put_payload(o, s.stage_images[k], stage_sources ? &(*stage_sources)[k] : nullptr, pick);
 }
 
-// SessionWriteOptions::deepest_checkpoint_only: the deepest checkpoint's index, written for every stage (the
+// SessionWriteOptions::deepest_checkpoint_only: the checkpoints a file carries - the deepest one, or with
+// SAGUARO_CKPT_SPREAD on (the default) the spread set (session_checkpoint_indexes) - written for every stage (the
 // stages' lists are parallel: conversation_checkpoints_split); none when they do not line up
 std::vector<size_t> deepest_pick(const SavedConversation& s) {
     if (s.checkpoints.empty()) return {};
     for (const auto& st : s.stage_images)
         if (st.checkpoints.size() != s.checkpoints.size()) return {};
-    // as session_deepest_checkpoint: with a pinned shared prefix in the chain, the deepest PINNED one
-    bool any_pinned = false;
-    for (const auto& c : s.checkpoints) any_pinned = any_pinned || c.pinned;
-    size_t best = s.checkpoints.size();
-    for (size_t i = 0; i < s.checkpoints.size(); ++i)
-        if ((!any_pinned || s.checkpoints[i].pinned) &&
-            (best == s.checkpoints.size() || s.checkpoints[i].ids.size() > s.checkpoints[best].ids.size())) best = i;
-    for (const auto& st : s.stage_images)
-        if (st.checkpoints[best].ids != s.checkpoints[best].ids) return {};
-    return {best};
+    const std::vector<size_t> pick = session_checkpoint_indexes(s.checkpoints);
+    for (const size_t i : pick)
+        for (const auto& st : s.stage_images)
+            if (st.checkpoints[i].ids != s.checkpoints[i].ids) return {};
+    return pick;
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -1226,10 +1222,42 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
 }
 } // namespace
 
+std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain, int64_t spacing) {
+    std::vector<size_t> out;
+    if (chain.empty()) return out;
+    bool ascending = true;
+    for (size_t i = 1; i < chain.size(); ++i)
+        ascending = ascending && chain[i - 1].ids.size() < chain[i].ids.size();
+    if (spacing > 0 && ascending) {
+        // Q11: the file carries the spread set too (the newest two, one every `spacing` tokens back to the start,
+        // the pins): a conversation restored from disk on another day re-reads at most ~spacing wherever its
+        // client diverged (ref/diag-1529-1533.log: the returning 208K prompt whose file and slot held checkpoints
+        // only at 204,093 and 208,029 started its read at 0).
+        std::vector<int64_t> lens;
+        lens.reserve(chain.size());
+        std::unique_ptr<bool[]> pins;
+        for (const auto& c : chain) lens.push_back((int64_t) c.ids.size());
+        for (const auto& c : chain)
+            if (c.pinned) {
+                pins.reset(new bool[chain.size()]);
+                for (size_t i = 0; i < chain.size(); ++i) pins[i] = chain[i].pinned;
+                break;
+            }
+        return spread_keep(lens.data(), lens.size(), spacing, 2, pins.get(), 0);
+    }
+    if (const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain))
+        out.push_back((size_t) (deepest - chain.data()));
+    return out;
+}
+
+std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain) {
+    return session_checkpoint_indexes(chain, checkpoint_spread_tokens());
+}
+
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
-    const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (!deepest) return {};
-    return {*deepest};
+    std::vector<ConversationCheckpoint> out;
+    for (const size_t i : session_checkpoint_indexes(chain)) out.push_back(chain[i]);
+    return out;
 }
 
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
@@ -1244,9 +1272,9 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
     return deepest;
 }
 
-uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {
+uint64_t session_save_peak_bytes_total(uint64_t checkpoints_bytes, const SessionSaveLive& live) {
     uint64_t n = sat_add(kBlock, uint64_t(1) << 20);                          // write buffer, small vectors
-    if (deepest) n = sat_add(n, sat_mul(2, deepest->bytes()));                // the list and the image's copy
+    n = sat_add(n, sat_mul(2, checkpoints_bytes));                            // the list and the image's copy
     n = sat_add(n, live.state_bytes);                                         // the live running state
     n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
     n = sat_add(n, sat_mul(live.images, sizeof(ConversationImageKey)));       // its images
@@ -1254,13 +1282,28 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
     return n;
 }
 
+uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {
+    return session_save_peak_bytes_total(deepest != nullptr ? (uint64_t) deepest->bytes() : 0, live);
+}
+
+uint64_t session_save_peak_bytes(const std::vector<const ConversationCheckpoint*>& checkpoints,
+                                 const SessionSaveLive& live) {
+    uint64_t bytes = 0;
+    for (const ConversationCheckpoint* c : checkpoints)
+        if (c != nullptr) bytes = sat_add(bytes, (uint64_t) c->bytes());
+    return session_save_peak_bytes_total(bytes, live);
+}
+
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
-    const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
-    if (deepest) out.push_back(*deepest);
+    const std::vector<size_t> save = session_checkpoint_indexes(chain);
+    std::vector<const ConversationCheckpoint*> sel;
+    sel.reserve(save.size());
+    for (const size_t i : save) sel.push_back(&chain[i]);
+    if (admit && !admit(session_save_peak_bytes(sel, live), why)) return false;
+    for (const ConversationCheckpoint* c : sel) out.push_back(*c);
     return true;
 }
 

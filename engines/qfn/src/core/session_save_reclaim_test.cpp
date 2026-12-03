@@ -39,6 +39,8 @@ static void park(ConversationCache& cache, int tokens, bool pin = false) {
     check(cache.put(std::move(c)), "fixture parked");
 }
 int main() {
+    // Q11: SAGUARO_CKPT_SPREAD (on by default) widens what a file carries; this suite pins the OFF rule for its
+    // scenarios (the reclaim calls pass the spacing explicitly), and one block at the end runs the spread rule.
     SessionSaveLive live; live.state_bytes = 1000; live.tokens = 100; live.images = 1; live.kv_layers = 2;
     const uint64_t floor = 1u << 20;
     // Every selected position, first-tie preference, and explicit pins (a pin can be shallower).
@@ -54,7 +56,7 @@ int main() {
         const size_t bytes_before = cache.bytes();
         size_t chain_bytes = 0; for (const auto& c : chain) chain_bytes += c.bytes();
         deny_alloc = true;
-        auto freed = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });
+        auto freed = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 0);
         deny_alloc = false;
         check(chain.size() == 1 && same(chain[0], before), "selected checkpoint unchanged under pressure");
         check(chain[0].gdn.data() == storage, "checkpoint moved without copying storage");
@@ -62,7 +64,7 @@ int main() {
         check(cache.evictions() == 2 && cache.retained_bytes() == 0, "cache accounting and retained buffers");
         check(freed.bytes == bytes_before - cache.bytes() + chain_bytes - chain[0].bytes(), "released byte accounting");
         check(session_deepest_checkpoint(chain)->ids == before.ids, "same file selection after reclaim");
-        auto again = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });
+        auto again = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 0);
         check(again.bytes == 0 && again.checkpoints == 0 && again.parked == 0, "exhausted reclaim is idempotent");
     }
     // No-pressure path, unknown telemetry, overflowed estimate: no cache mutation.
@@ -76,7 +78,7 @@ int main() {
         auto r = session_save_reclaim(chain, cache, sl, floor, [&]() -> std::optional<uint64_t> {
             if (mode == 1) return std::nullopt;
             return mode == 2 ? 0 : need + floor + (mode == 3 ? 1 : 0);
-        });
+        }, 0);
         check(!r.bytes && !r.parked && !r.checkpoints && cache.bytes() == bytes, "no eviction without known pressure");
         check(chain.size() == 2 && same(chain[0], before[0]) && same(chain[1], before[1]), "unchanged order/content");
     }
@@ -90,7 +92,7 @@ int main() {
         int probes = 0;
         auto r = session_save_reclaim(chain, cache, live, floor, [&]() -> std::optional<uint64_t> {
             return probes++ >= sufficient_after ? need + floor : 0;
-        });
+        }, 0);
         check(probes == sufficient_after + 1, "stop immediately once RAM meets unchanged floor");
         check(r.parked == size_t(std::min(sufficient_after - 1, 2)), "one-at-a-time parked eviction");
         check(r.checkpoints == size_t(sufficient_after == 4), "checkpoint eviction only after parked cache");
@@ -99,7 +101,7 @@ int main() {
     {
         std::vector<ConversationCheckpoint> chain{checkpoint(100, true), checkpoint(300, true), checkpoint(500)};
         ConversationCache cache(0, 0);
-        auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });
+        auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 0);
         check(r.checkpoints == 1 && chain.size() == 2 && chain[0].pinned && chain[1].pinned, "all pins survive in original order");
         std::vector<ConversationCheckpoint> out; std::string why;
         check(!session_save_checkpoints(chain, live, [](uint64_t, std::string& w) { w = "low RAM"; return false; }, out, why)
@@ -108,8 +110,33 @@ int main() {
     {
         std::vector<ConversationCheckpoint> chain;
         ConversationCache cache(0, 0);
-        auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });
+        auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 0);
         check(!r.bytes && !r.checkpoints && !r.parked, "empty chain and disabled cache");
+    }
+    {   // Q11 (SAGUARO_CKPT_SPREAD on): under the same hopeless pressure the SPREAD points and the newest two stay -
+        // they are what a conversation restored from this file re-reads from wherever its client diverged
+        std::vector<ConversationCheckpoint> chain;
+        for (size_t p = 16384; p <= 229376; p += 16384) chain.push_back(checkpoint(p));   // a 229K read's 14 grid points
+        ConversationCache cache(0, 0);
+        auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 32768);
+        std::vector<size_t> lens;
+        for (const auto& c : chain) lens.push_back(c.ids.size());
+        check((lens == std::vector<size_t>{32768, 65536, 98304, 131072, 163840, 196608, 212992, 229376}),
+              "Q11: the spread points and the newest two survive, the points between them are reclaimed");
+        check(r.checkpoints == 6, "Q11: the reclaimed count is exactly what the file would not carry");
+        const auto again = session_save_reclaim(chain, cache, live, floor,
+                                                [] { return std::optional<uint64_t>(0); }, 32768);
+        check(again.checkpoints == 0 && again.bytes == 0, "Q11: the surviving set is exactly what the file carries");
+        // the pinned system-prompt root rides along below the last target (where the walk never reaches)
+        std::vector<ConversationCheckpoint> rooted{checkpoint(5000, true)};
+        for (size_t p = 16384; p <= 229376; p += 16384) rooted.push_back(checkpoint(p));   // 15 items
+        const auto rr = session_save_reclaim(rooted, cache, live, floor,
+                                             [] { return std::optional<uint64_t>(0); }, 32768);
+        std::vector<size_t> rlens;
+        for (const auto& c : rooted) rlens.push_back(c.ids.size());
+        check((rlens == std::vector<size_t>{5000, 32768, 65536, 98304, 131072, 163840, 196608, 212992, 229376}),
+              "Q11: the pinned root stays below the last target; the other points thin to the spread");
+        check(rr.checkpoints == 6, "Q11: the points between the targets are what goes");
     }
     std::printf("session_save_reclaim: %d checks passed\n", checks_run);
 }

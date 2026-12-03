@@ -4,6 +4,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -151,6 +152,10 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
 } // namespace
 
 int main() {
+    // Q11: SAGUARO_CKPT_SPREAD decides which checkpoints a file carries (on by default). This run pins the OFF rule
+    // for the assertions below (before the knob's first read, so the static takes it); the spread rule's pick is
+    // checked through the explicit-spacing overload, and the rule itself in conversation_cache_test.
+    set_env("SAGUARO_CKPT_SPREAD", "0");
     const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
@@ -329,6 +334,47 @@ int main() {
         chain.push_back(checkpoint(500, 4));
         const auto kept = session_checkpoints_to_save(chain);
         check(kept.size() == 1 && same_checkpoint(kept[0], chain[1]), "deepest checkpoint kept, alone");
+    }
+    // Q11 (SAGUARO_CKPT_SPREAD on): the file carries the SPREAD set - the newest two, one every `spacing` tokens
+    // back to the start, and every pinned prefix - so a restored conversation re-reads at most ~spacing
+    {
+        std::vector<ConversationCheckpoint> chain;
+        for (size_t p = 16384; p <= 229376; p += 16384) chain.push_back(checkpoint(p, 7));   // 14 grid points
+        const auto idx = session_checkpoint_indexes(chain, 32768);
+        check((idx == std::vector<size_t>{1, 3, 5, 7, 9, 11, 12, 13}), "the file's pick: one every 32,768 and the newest two");
+        std::vector<ConversationCheckpoint> file_items;
+        for (const size_t i : idx) file_items.push_back(chain[i]);
+        bool ascending = file_items.size() == idx.size();
+        for (size_t i = 1; i < file_items.size(); ++i)
+            ascending = ascending && file_items[i - 1].ids.size() < file_items[i].ids.size();
+        check(ascending, "the saved checkpoints are in the chain's order");
+        // the pinned system-prompt prefix below the first target rides along (the file's old pin rule, widened)
+        auto pinned_chain = chain;
+        pinned_chain[0].pinned = true;
+        const auto pidx = session_checkpoint_indexes(pinned_chain, 32768);
+        check(std::find(pidx.begin(), pidx.end(), 0u) != pidx.end(), "a pinned prefix is written wherever it sits");
+        // spacing 0 is the off rule: the deepest alone (the newest when none is pinned)
+        const auto off = session_checkpoint_indexes(chain, 0);
+        check((off == std::vector<size_t>{13}), "spacing 0: the deepest checkpoint alone");
+        // the RAM preflight counts every checkpoint twice (the list and the image's copy)
+        SessionSaveLive live;
+        live.state_bytes = 5000; live.tokens = 1000; live.images = 1; live.kv_layers = 13;
+        std::vector<const ConversationCheckpoint*> sel;
+        for (const size_t i : idx) sel.push_back(&chain[i]);
+        uint64_t twice = 0;
+        for (const ConversationCheckpoint* c : sel) twice += 2 * (uint64_t) c->bytes();
+        const uint64_t one = session_save_peak_bytes(&chain[13], live);
+        const uint64_t all = session_save_peak_bytes(sel, live);
+        check(all > one && all - one >= twice - 2 * (uint64_t) chain[13].bytes() &&
+                  all - one <= twice - 2 * (uint64_t) chain[13].bytes() + 4096,
+              "the peak of the spread list is the peak of one plus the others' two copies");
+        // an unsorted chain falls back to the deepest-only choice (the spread walk needs the order)
+        std::vector<ConversationCheckpoint> unordered;
+        unordered.push_back(checkpoint(10, 2));
+        unordered.push_back(checkpoint(700, 3));
+        unordered.push_back(checkpoint(500, 4));
+        const auto uidx = session_checkpoint_indexes(unordered, 32768);
+        check((uidx == std::vector<size_t>{1}), "an unsorted chain keeps the old deepest-only choice");
     }
     // K/V streamed from its owner (no host copy): the same bytes as writing the captured image
     {

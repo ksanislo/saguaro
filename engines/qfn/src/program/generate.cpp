@@ -325,6 +325,13 @@ int slot_grid_buckets_env() {
     }();
     return v;
 }
+// Q11: the most checkpoints one conversation's session file can hold - --prompt-cache's cap when SAGUARO_CKPT_SPREAD
+// is off, the spread set's bound when it is on.  The session read limits must accept what the writer writes.
+uint64_t session_max_ckpt_count(int64_t prompt_cache, int64_t max_context) {
+    return (uint64_t) std::max<int64_t>(prompt_cache,
+                                        (int64_t) strata::core::spread_max_checkpoints(
+                                            (uint64_t) std::max<int64_t>(0, max_context)));
+}
 // SAGUARO_SLOT_CKPT_MOVE=1 (read once; off by default): a batch admission MOVES its own turn checkpoint into the slot
 // instead of copying it (~112 MB of host vectors).  The main session's chain no longer holds it, so the request path
 // looks for it in the slots' checkpoints too: while the main session's cells still hold its tokens it is restored there
@@ -1022,7 +1029,10 @@ void usage() {
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
-                 "                       of RAM each; 0 = read every prompt from the start)\n"
+                 "                       of RAM each; 0 = read every prompt from the start).  SAGUARO_CKPT_SPREAD (on\n"
+                 "                       by default, 32768 tokens) keeps them SPREAD instead - the newest two message\n"
+                 "                       starts and one every N tokens back to the start - so a prompt that diverges\n"
+                 "                       anywhere re-reads ~N tokens; 0 restores the newest-N rule\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
                  "                       auto (also SAGUARO_PARK_MIB=auto, which wins): they share the live K/V's pool of\n"
                  "                       --max-context x batch slots positions - what the live conversations do not hold -\n"
@@ -12037,6 +12047,35 @@ vs.d_skip_usage = gs.d_skip_usage;
             // #3090).  Its length comes from the conversation itself (conv_cache.hpp), scanned once, and only
             // when something must leave
             int64_t root_len = -1;
+            // SAGUARO_CKPT_SPREAD (on by default): Q11 - keep the chain SPREAD (the newest two message starts, one
+            // checkpoint every N tokens back to the start, the pins and the root) instead of the newest few, so a
+            // prompt that diverges anywhere re-reads ~N tokens, not the conversation.  Off: the cap + victim rules.
+            if (const int64_t spread = strata::core::checkpoint_spread_tokens(); spread > 0) {
+                std::vector<int64_t> lens;
+                for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
+                std::unique_ptr<bool[]> pin_flags;
+                for (const ConvCheckpoint& k : checks)
+                    if (k.pinned) {
+                        pin_flags.reset(new bool[checks.size()]);
+                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        break;
+                    }
+                const int64_t chain_root = strata::program::conv_cache::root_length(cur.data(), cur.size(),
+                                                                                     o.turn_token, o.prompt_cache_root);
+                const size_t root_i = strata::program::conv_cache::root_index(lens.data(), lens.size(), chain_root);
+                const std::vector<size_t> keep =
+                    strata::core::spread_keep(lens.data(), lens.size(), spread, 2, pin_flags.get(), root_i);
+                size_t w = 0;
+                for (size_t i = 0; i < checks.size(); ++i) {
+                    if (std::binary_search(keep.begin(), keep.end(), i)) {
+                        if (w != i) checks[w] = std::move(checks[i]);
+                        ++w;
+                    } else if (ckpt_pool.on()) {
+                        ckpt_pool.give(std::move(checks[i]));
+                    }
+                }
+                checks.resize(w);
+            } else
             while ((int) checks.size() > o.prompt_cache) {
                 std::vector<uint64_t> stamps;
                 std::vector<char> is_tail;
@@ -16766,12 +16805,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             const size_t n_st = stages.size();
             if (why.empty() && !strata::core::conversation_session_read_limits(
                     so.limits, ss, g, use_mtp && n_st == 0 ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
-                    (uint64_t) std::max(o.prompt_cache, 1), why)) why = "read limits: " + why;
+                    session_max_ckpt_count(o.prompt_cache, o.max_context), why)) why = "read limits: " + why;
             for (size_t k = 0; why.empty() && k < n_st; ++k) {
                 strata::core::SessionReadLimits sl;
                 if (!strata::core::conversation_session_read_limits(
                         sl, stages[k]->ss, g, use_mtp && k + 1 == n_st ? &mtp.kv_state() : nullptr,
-                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) {
+                        (uint64_t) o.max_context, session_max_ckpt_count(o.prompt_cache, o.max_context), why)) {
                     why = "read limits (stage CUDA" + std::to_string(stages[k]->dev) + "): " + why;
                     break;
                 }
@@ -17570,15 +17609,19 @@ vs.d_skip_usage = gs.d_skip_usage;
         // only a prefix of it (an agent's compaction summary, an older turn rewritten) resumes near its cut.  An
         // admission keeps the slot's earlier checkpoints that the new prompt still starts with (at or below where it
         // resumes) beside the new ones; the solo path's hand-off to a slot copies the chain's kept ones.
+        // SAGUARO_CKPT_SPREAD (on by default) replaces the bucket thinning with the SPREAD rule (core::spread_keep:
+        // the newest two and one checkpoint every N tokens back to the START, Q11), which keeps a point near any cut.
         const int slot_grid_buckets = slot_grid_buckets_env();
+        const int64_t ckpt_spread = strata::core::checkpoint_spread_tokens();
         // the slot's checkpoints after an admission: its old ones the prompt still starts with (at or below `resume`)
-        // and the new grid ones, thinned; the rest go back to the pool (SAGUARO_SLOT_GRID off: none are kept)
+        // and the new grid ones, thinned; the rest go back to the pool (both knobs off: none are kept)
         auto slot_grid_settle = [&](std::vector<ConvCheckpoint>& old, int64_t resume, const std::vector<int64_t>& ids,
                                     std::vector<ConvCheckpoint>& fresh) -> std::vector<ConvCheckpoint> {
             std::vector<ConvCheckpoint> cand, out;
             for (ConvCheckpoint& c : old) {
                 const int64_t L = (int64_t) c.ids.size();
-                bool ok = slot_grid_buckets >= 2 && L > 0 && L <= resume && L <= (int64_t) ids.size() && c.imgs.empty() &&
+                bool ok = (ckpt_spread > 0 || slot_grid_buckets >= 2) && L > 0 && L <= resume &&
+                          L <= (int64_t) ids.size() && c.imgs.empty() &&
                           c.stage_parts.size() == stages.size();
                 for (int64_t i = 0; ok && i < L; ++i) ok = c.ids[(size_t) i] == (int32_t) ids[(size_t) i];
                 if (ok) {
@@ -17593,8 +17636,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             fresh.clear();
             std::vector<int64_t> lens;
             for (const ConvCheckpoint& c : cand) lens.push_back((int64_t) c.ids.size());
-            const std::vector<size_t> keep =
-                strata::program::slot_grid_keep(lens, (int64_t) ids.size(), o.prompt_cache_every, slot_grid_buckets);
+            const std::vector<size_t> keep = ckpt_spread > 0
+                ? strata::core::spread_keep(lens.data(), lens.size(), ckpt_spread, 2)
+                : strata::program::slot_grid_keep(lens, (int64_t) ids.size(), o.prompt_cache_every, slot_grid_buckets);
             for (size_t i = 0; i < cand.size(); ++i) {
                 if (std::binary_search(keep.begin(), keep.end(), i)) out.push_back(std::move(cand[i]));
                 else if (ckpt_pool.on()) ckpt_pool.give(std::move(cand[i]));
@@ -17920,12 +17964,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.msg_at = msg_on && j.turn_at > 0
                     ? strata::program::message_checkpoint_boundary(j.r.ids, j.resume, j.turn_at, o.turn_token) : -1;
             }
-            j.grid_at.clear();   // SAGUARO_SLOT_GRID: where this read saves grid checkpoints
-            if (slot_grid_buckets >= 2 && o.prompt_cache > 0 && o.prompt_cache_every > 0 && j.r.ckpt && !j.r.img) {
+            j.grid_at.clear();   // SAGUARO_SLOT_GRID / SAGUARO_CKPT_SPREAD: where this read saves grid checkpoints
+            if ((ckpt_spread > 0 || slot_grid_buckets >= 2) && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
+                j.r.ckpt && !j.r.img) {
                 std::vector<int64_t> held;   // the slot's checkpoints the admission keeps (slot_grid_settle's rule)
                 for (const ConvCheckpoint& c : sl.checks)
                     if ((int64_t) c.ids.size() <= j.resume && c.imgs.empty() && pre(c.ids)) held.push_back((int64_t) c.ids.size());
-                for (const int64_t gp : strata::program::slot_grid_new(j.at, n, o.prompt_cache_every, slot_grid_buckets, held))
+                const auto gnew = ckpt_spread > 0
+                    ? strata::program::spread_grid_new(j.at, n, o.prompt_cache_every, ckpt_spread, held)
+                    : strata::program::slot_grid_new(j.at, n, o.prompt_cache_every, slot_grid_buckets, held);
+                for (const int64_t gp : gnew)
                     if (gp != j.msg_at && gp != j.turn_at && gp < n - 1) j.grid_at.push_back(gp);
             }
             sl.cached = false;
@@ -20667,10 +20715,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         };
                         if (!(n_st > 0 ? strata::core::conversation_session_read_limits(
                                              limits, ss, g, (const strata::core::QsaState*) nullptr,
-                                             (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), err)
+                                             (uint64_t) o.max_context, session_max_ckpt_count(o.prompt_cache, o.max_context), err)
                                        : strata::core::conversation_session_read_limits(
                                              limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
-                                             (uint64_t) std::max(o.prompt_cache, 1), err))) {
+                                             session_max_ckpt_count(o.prompt_cache, o.max_context), err))) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -20679,7 +20727,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             strata::core::SessionReadLimits sl;
                             if (!strata::core::conversation_session_read_limits(
                                     sl, stages[k]->ss, g, draft_of(k), (uint64_t) o.max_context,
-                                    (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                                    session_max_ckpt_count(o.prompt_cache, o.max_context), err)) {
                                 err = "stage CUDA" + std::to_string(stages[k]->dev) + ": " + err;
                                 stage_failed = true;
                                 break;
@@ -25023,12 +25071,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                             sl.checks.push_back(*best);
                         }
                     }
-                    // SAGUARO_SLOT_GRID: the chain's checkpoints of this conversation that the slot's thinning keeps go
-                    // with it (copies: the solo session still holds the conversation), so a request that keeps only a
-                    // prefix of it finds one near its cut while the conversation lives in the slot
+                    // SAGUARO_SLOT_GRID / SAGUARO_CKPT_SPREAD: the chain's checkpoints of this conversation that the slot's
+                    // thinning keeps go with it (copies: the solo session still holds the conversation), so a request
+                    // that keeps only a prefix of it finds one near its cut while the conversation lives in the slot
                     size_t grid_copied = 0;
                     const int slot_grid_buckets = slot_grid_buckets_env();
-                    if (slot_grid_buckets >= 2 && !sl.img && o.prompt_cache_every > 0) {
+                    const int64_t handoff_spread = strata::core::checkpoint_spread_tokens();
+                    if ((handoff_spread > 0 || slot_grid_buckets >= 2) && !sl.img && o.prompt_cache_every > 0) {
                         std::vector<int64_t> lens;
                         for (const ConvCheckpoint& c : sl.checks) lens.push_back((int64_t) c.ids.size());
                         const size_t own = lens.size();
@@ -25040,8 +25089,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 cand.push_back(&c);
                                 lens.push_back((int64_t) c.ids.size());
                             }
-                        for (const size_t i : strata::program::slot_grid_keep(lens, (int64_t) live.size(), o.prompt_cache_every,
-                                                                               slot_grid_buckets)) {
+                        std::vector<size_t> keep;
+                        if (handoff_spread > 0) {
+                            // spread_keep wants the lengths ascending: order them, remembering which are the slot's own
+                            std::vector<size_t> ord(lens.size());
+                            for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+                            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return lens[a] < lens[b]; });
+                            std::vector<int64_t> sorted(lens.size());
+                            for (size_t k = 0; k < ord.size(); ++k) sorted[k] = lens[ord[k]];
+                            for (const size_t k : strata::core::spread_keep(sorted.data(), sorted.size(),
+                                                                            handoff_spread, 2))
+                                if (ord[k] >= own) keep.push_back(ord[k]);
+                            std::sort(keep.begin(), keep.end());
+                        } else {
+                            keep = strata::program::slot_grid_keep(lens, (int64_t) live.size(), o.prompt_cache_every,
+                                                                   slot_grid_buckets);
+                        }
+                        for (const size_t i : keep) {
                             if (i < own) continue;
                             if (ckpt_pool.on()) {
                                 ConvCheckpoint c = ckpt_pool.take();
@@ -25063,7 +25127,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const auto tc4 = Clock::now();
                     std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms)%s\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count(),
-                                 grid_copied > 0 ? (" with " + std::to_string(grid_copied) + " grid checkpoint(s) (SAGUARO_SLOT_GRID)").c_str() : "");
+                                 grid_copied > 0
+                                     ? (" with " + std::to_string(grid_copied) + " grid checkpoint(s) (" +
+                                        (strata::core::checkpoint_spread_tokens() > 0 ? "SAGUARO_CKPT_SPREAD"
+                                                                                      : "SAGUARO_SLOT_GRID") +
+                                        ")")
+                                           .c_str()
+                                     : "");
                     if (trace) {   // SAGUARO_TRACE: the admission's phases (ms), from the drain before BGEN to this copy
                         auto span = [](Clock::time_point a, Clock::time_point b) {
                             return std::chrono::duration<double, std::milli>(b - a).count();
