@@ -260,6 +260,13 @@ public:
     /// blob of (layers[i], experts[i]).  A source that reads a drive may merge neighbouring blobs into one request.
     /// Default: copy_blob one by one.
     virtual bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n);
+    /// X13: copy_blobs where `dst[i]` is an upload-only staging buffer - the DMA reads it once the copy returns,
+    /// the CPU never does: with SAGUARO_STREAM_STAGE a source whose copies are host memcpys may take them
+    /// through streaming stores (strata/core/stage_copy.hpp; PolyStrata's same rule for its staging copies).
+    /// Same bytes.  Default: copy_blobs.
+    virtual bool copy_blobs_upload(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
+        return copy_blobs(layers, experts, dst, n);
+    }
     /// The `n` experts of `layer` the CPU is about to ask `blob` for, all at once: a source that reads a file may
     /// fetch them in parallel.  The bytes `blob` then returns are the same.  Default: nothing.
     virtual void prefetch(int64_t layer, const int64_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
@@ -952,6 +959,9 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// pp-opt, unbuffered: the file-tier blobs of the run in one read_direct batch (neighbours merged into one request)
     bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override;
+    /// X13: the same with the blob copies aimed at upload-only staging buffers taken through
+    /// SAGUARO_STREAM_STAGE's streaming stores where the switch is on (strata/core/stage_copy.hpp).
+    bool copy_blobs_upload(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override;
     /// CS-T: advances the assembled blobs' age (see staged_blob).
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     /// CS-T: the GGUF in place assembles the missed experts on `fetch_threads_` threads.
@@ -1022,7 +1032,12 @@ private:
     const uint8_t* resident_blob(size_t index) const;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
-    bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// `upload` (X13): `dst` is an upload-only staging buffer, so the host memcpys may stream (SAGUARO_STREAM_STAGE).
+    bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst, bool upload = false) const;
+    /// copy_blob with the same `upload` answer; `copy_blob` is it with false.
+    bool copy_blob_impl(int64_t layer, int64_t expert, uint8_t* dst, bool upload);
+    /// copy_blobs / copy_blobs_upload on one body; the batch path merges neighbours either way.
+    bool copy_blobs_impl(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n, bool upload);
     bool open_gguf(std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);

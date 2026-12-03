@@ -15,6 +15,7 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/stage_copy.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
@@ -1778,7 +1779,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
     return true;
 }
 
-bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
+bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst, bool upload) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     if (!direct_.empty()) {   // #286: from the drive; a failed read falls back to the mapping below
         const Fill f{0, layer, expert, dst};
@@ -1809,7 +1810,9 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
                     continue;
                 }
             }
-            std::memcpy(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
+            // X13: with the switch on and an upload-only destination, the copy streams (same bytes)
+            if (upload) strata::core::stage_copy_to(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
+            else std::memcpy(dst + sp[i].at, sp[i].p, (size_t) sp[i].n);
         }
         if (ns > 0) return true;
     }
@@ -1820,14 +1823,16 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
             const uint64_t per = role_bytes_[i];
-            std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
+            if (upload) strata::core::stage_copy_to(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
+            else std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
             at += per;
         }
         return true;
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
-    std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
+    if (upload) strata::core::stage_copy_to(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
+    else std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
     return true;
 }
 
@@ -3382,6 +3387,12 @@ double FileExpertSource::cached_share(int64_t samples) const {
 }
 
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    return copy_blob_impl(layer, expert, dst, false);
+}
+
+// X13: `upload` says `dst` is an upload-only staging buffer (the prompt stager's ring): with
+// SAGUARO_STREAM_STAGE the host memcpys into it stream (strata/core/stage_copy.hpp), same bytes.
+bool FileExpertSource::copy_blob_impl(int64_t layer, int64_t expert, uint8_t* dst, bool upload) {
     if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -3391,12 +3402,13 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
             resident_blob(index);
         if (held == nullptr && !override_.empty()) held = override_[index];
         if (held != nullptr) {
-            std::memcpy(dst, held, (size_t) bytes);
+            if (upload) strata::core::stage_copy_to(dst, held, (size_t) bytes);
+            else std::memcpy(dst, held, (size_t) bytes);
             return true;
         }
     }
     const auto t0 = std::chrono::steady_clock::now();
-    if (!copy_from_files(layer, expert, dst)) return false;
+    if (!copy_from_files(layer, expert, dst, upload)) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -3408,7 +3420,23 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 // copy_blob made one ~2 MB request each - and NTFS serves the unbuffered reads of a mapped file one at a time, so the
 // request size is what sets the rate (see read_direct).  The blobs the RAM copy holds are copied as before.
 bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
-    if ((direct_.empty() && pdirect_.empty()) || n <= 1) return ExpertSource::copy_blobs(layers, experts, dst, n);
+    return copy_blobs_impl(layers, experts, dst, n, false);
+}
+
+// X13: the stager's run into its upload-only ring slots: same batches, same bytes, host memcpys stream with
+// SAGUARO_STREAM_STAGE (strata/core/stage_copy.hpp).  The unbuffered read_direct batch needs no answer: pread
+// writes the destination itself, the CPU never copies through a cache the copy would evict.
+bool FileExpertSource::copy_blobs_upload(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
+    return copy_blobs_impl(layers, experts, dst, n, true);
+}
+
+bool FileExpertSource::copy_blobs_impl(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n,
+                                       bool upload) {
+    if ((direct_.empty() && pdirect_.empty()) || n <= 1) {   // one by one, the base copy_blobs' loop with the
+        for (size_t i = 0; i < n; ++i)                       // upload answer carried down
+            if (!copy_blob_impl(layers[i], experts[i], dst[i], upload)) return false;
+        return true;
+    }
     thread_local std::vector<Fill> fills;
     fills.clear();
     uint64_t bytes = 0;
@@ -3418,7 +3446,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
         const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
         if (complement_ready_ &&
             (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) {
-            if (!copy_blob(l, e, dst[i])) return false;
+            if (!copy_blob_impl(l, e, dst[i], upload)) return false;
             continue;
         }
         fills.push_back({0, l, e, dst[i]});
@@ -3428,7 +3456,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     const auto t0 = std::chrono::steady_clock::now();
     if (!read_direct(fills.data(), fills.size()))
         for (const Fill& f : fills)   // a failed batch: each blob on its own (copy_from_files falls back to the mapping)
-            if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+            if (!copy_from_files(f.layer, f.e, f.dst, upload)) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);

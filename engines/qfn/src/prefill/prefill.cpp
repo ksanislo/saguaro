@@ -7,6 +7,7 @@
 #endif
 #include "strata/prefill/warm_policy.hpp"
 #include "strata/prefill/kv_prefix_keep.hpp"
+#include "strata/core/stage_copy.hpp"
 #include "strata/core/read_backing.hpp"
 #include "strata/program/layer_pause.hpp"
 #include <atomic>
@@ -682,11 +683,15 @@ struct Stager {
                 core::ExpertSource* from = nullptr;
                 for (int i = j; i < j + k; ++i) {
                     const Job& jb = jobs[(size_t) i];
-                    if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
+                    // the ring slot is upload-only (the DMA reads it, the CPU does not): SAGUARO_STREAM_STAGE
+                    // takes these copies through streaming stores (strata/core/stage_copy.hpp, PolyStrata's
+                    // stage_copy_streaming, MIT); off, plain memcpy as before - the same bytes
+                    if (jb.from == nullptr) { strata::core::stage_copy_to(buf[i % kRing], jb.src, jb.bytes); continue; }
                     from = jb.from;
                     rl[nr] = jb.l; re[nr] = jb.e; rd[nr] = buf[i % kRing]; ++nr;
                 }
-                if (nr > 0 && !from->copy_blobs(rl, re, rd, nr)) {
+                // the upload-only destinations go through the same switch inside the source
+                if (nr > 0 && !from->copy_blobs_upload(rl, re, rd, nr)) {
                     std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
                     std::abort();
                 }
@@ -736,6 +741,17 @@ struct Stager {
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
+        // the one proof line that SAGUARO_STREAM_STAGE ran on this box: this thread only, once, after copies of
+        // both kinds have been counted (the gate's own line was said when the switch was first read)
+        static std::atomic<bool> stage_said{false};
+        if (!stage_said.load(std::memory_order_relaxed) &&
+            strata::core::stream_stage_jobs().load(std::memory_order_relaxed) > 0 &&
+            !stage_said.exchange(true))
+            std::fprintf(stderr, "saguaro prefill: INFO stream_stage=1 streamed %llu of %llu blob copies, %llu bytes\n",
+                         (unsigned long long) strata::core::stream_stage_jobs().load(std::memory_order_relaxed),
+                         (unsigned long long) (strata::core::stream_stage_jobs().load(std::memory_order_relaxed) +
+                                               strata::core::stream_stage_plain_jobs().load(std::memory_order_relaxed)),
+                         (unsigned long long) strata::core::stream_stage_bytes().load(std::memory_order_relaxed));
         head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
         issued.store(1 << 30, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)

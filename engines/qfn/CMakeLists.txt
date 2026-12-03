@@ -408,11 +408,14 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(gdn_chunk_arch_gate_test PRIVATE include)
   add_test(NAME gdn_chunk_arch_gate_test COMMAND gdn_chunk_arch_gate_test)
 
-  # X13 (PolyStrata shared-path gains): the SAGUARO_Q36_STAGED_TILES class rules (mmq_staged_tiles.hpp):
-  # header-only, no GPU
+  # X13 (PolyStrata shared-path gains): the SAGUARO_Q36_STAGED_TILES class rules (mmq_staged_tiles.hpp) and the
+  # SAGUARO_STREAM_STAGE staging copy (stage_copy.hpp): header-only, no GPU
   add_executable(mmq_staged_tiles_test tests/prefill/mmq_staged_tiles_test.cpp)
   target_include_directories(mmq_staged_tiles_test PRIVATE include)
   add_test(NAME mmq_staged_tiles_test COMMAND mmq_staged_tiles_test)
+  add_executable(stage_copy_test tests/prefill/stage_copy_test.cpp)
+  target_include_directories(stage_copy_test PRIVATE include)
+  add_test(NAME stage_copy_test COMMAND stage_copy_test)
 
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
