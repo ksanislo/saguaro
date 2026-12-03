@@ -3,6 +3,10 @@
 // Included by src/prefill/kernels.cu and src/prefill/gdn_rec_parity.cu (the test runs this very code), after
 // their S, HK, HV, C, VPK, GCH, GDV, GTP, kChunkPrepSmem and gdn_chunk_prep_kernel's math.
 //
+// The host-side rules - which compute capability takes these kernels and which prompt lengths ask for them -
+// live in include/strata/prefill/gdn_chunk_sm75.hpp, ONE definition for the gate below, the dispatch in
+// kernels.cu and the CPU test tests/prefill/gdn_chunk_sm75_gate_test.cpp (the G14 gdn_chunk.hpp precedent).
+//
 // The same math as gdn_rec_chunked (chunks of GCH = 32 tokens, T = (I + A)^-1, D = T Y, o = e^g Q S0 + P D,
 // S = e^gL S0 + K^T (decayed D)), but the products on FP16 tensor cores (mma.m16n8k8, FP32 accumulate) with every
 // operand split in two halves, x = hi + lo (hi = fp16(x), lo = fp16(x - hi)): hi.hi + hi.lo + lo.hi, the lo.lo term
@@ -18,8 +22,10 @@
 // products the q rows' space takes the chunk's T, P (non-zero tiles only), gamma and beta of the block's three heads.
 // gdn_chunk_prep_hl_kernel = gdn_chunk_prep_kernel's math with T and P written as scaled hi/lo tiles (+ their scales).
 // The scan is bound by its registers (the state slice is 64 of 168 a thread): every extra live value spills, so the
-// next chunk's rows are not loaded ahead.  T4, T = 8192, one layer (bench/gdn-turing/gdn_t_bench.cu): prep 1.8 ms +
-// scan 8.5 ms against gdn_rec_kh_kernel's 17-18 ms.
+// next chunk's rows are not loaded ahead.  T4, T = 8192, one layer: prep 1.8 ms + scan 8.5 ms against
+// gdn_rec_kh_kernel's 17-18 ms (strata's gdn_t_bench; the shipped timing harness is gdn_rec_parity --bench).
+
+#include "strata/prefill/gdn_chunk_sm75.hpp"   // the host rules: kGdnChunkedMin, the cc gate, the take rule
 
 #if !defined(__HIPCC__)
 constexpr int GT_NSL = 2;                                     // 16-column slices per scan block
@@ -496,7 +502,7 @@ bool gdn_chunked_sm75_ok() {
         bool yes = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                   major * 10 + minor >= 75;
+                   strata::prefill::gdn_chunked_sm75_takes_cc(major * 10 + minor);
         if (yes) {
             cudaFuncSetAttribute(gdn_chunk_scan_t_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                  (int) cudaSharedmemCarveoutMaxShared);
