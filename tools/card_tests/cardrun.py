@@ -367,6 +367,17 @@ class CardServer:
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+        try:                                   # reap the launcher WE Popen'd: no zombie until the tool
+            self.proc.wait(timeout=10)         # exits; the engine child is already gone by port owner
+        except subprocess.TimeoutExpired:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         self.proc = None
 
     def restart(self, wait_s: float = 8.0) -> None:
