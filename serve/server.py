@@ -471,6 +471,50 @@ def priority_reads_on(env=None) -> bool:
     return str(v or "").strip().lower() in ("1", "on", "true", "yes")
 
 
+# P4 step 4: per-priority metrics, so the 8-agent test can split the night's tally (written / read tokens, tok/s,
+# read time, queue waits) by queue level.  One bucket per level, read off its SUMS (tokens / seconds), never an
+# average of per-request rates; exposed at GET /metrics as totals.by_priority and logged as a one-line INFO.
+def prio_bucket() -> dict:
+    """One level's running metrics: requests, its output tokens and decode time (-> decode tok/s), its prompt read
+    and read time (-> read tok/s), and its queue waits."""
+    return {"requests": 0, "output_tokens": 0, "decode_ms": 0.0,
+            "read_tokens": 0, "read_ms": 0.0, "wait_ms": 0.0, "waits": 0}
+
+
+def prio_note(b: dict, out_tokens, decode_ms, read_tokens, read_ms, wait_ms=None) -> None:
+    """Book one finished request into its level's bucket `b`.  None figures count as zero; a None `wait_ms` is not a
+    wait (not counted)."""
+    b["requests"] += 1
+    b["output_tokens"] += out_tokens or 0
+    b["decode_ms"] += decode_ms or 0.0
+    b["read_tokens"] += read_tokens or 0
+    b["read_ms"] += read_ms or 0.0
+    if wait_ms is not None:
+        b["waits"] += 1
+        b["wait_ms"] += wait_ms
+
+
+def prio_rate(b: dict) -> dict:
+    """The bucket with its tok/s added (None where there is no time to divide by)."""
+    out = dict(b)
+    out["decode_tok_s"] = round(b["output_tokens"] / (b["decode_ms"] / 1000.0), 1) if b["decode_ms"] > 0 else None
+    out["read_tok_s"] = round(b["read_tokens"] / (b["read_ms"] / 1000.0), 1) if b["read_ms"] > 0 else None
+    out["wait_ms_mean"] = round(b["wait_ms"] / b["waits"], 0) if b["waits"] else None
+    return out
+
+
+def prio_log(by: dict) -> str:
+    """One INFO line splitting the running tally by priority, for the 8-agent test to read out of the log."""
+    parts = []
+    for name in ("high", "normal", "low"):
+        r = prio_rate(by.get(name) or prio_bucket())
+        parts.append(f"{name}: {r['requests']} req "
+                     f"{('%.1f tok/s' % r['decode_tok_s']) if r['decode_tok_s'] is not None else '-'} dec "
+                     f"{r['read_tokens']} read{(' in %.0f ms' % r['read_ms']) if r['read_ms'] else ''}"
+                     f"{(' (wait %.0f ms mean)' % r['wait_ms_mean']) if r['wait_ms_mean'] else ''}")
+    return "priority tally - " + "  |  ".join(parts)
+
+
 class FairLock:
     """The service's FIFO: waiters get the engine in the order they asked (threading.Lock promises no order), and the
     holder can see that someone is waiting (`waiting()`, the fair slices).  acquire/release/with as threading.Lock.
@@ -3727,6 +3771,11 @@ class Service:
                        # P124v: the engine-total figures are kept SEPARATE and labelled as such (the summed rate
                        #  of several chats at once is not one answer's or one read's speed - mangonel's peaks were)
                        "peak_decode_engine": None, "peak_prefill_engine": None}
+        # P4 step 4: the same tallies split by queue level (high / normal / low) - written and read tok/s, read time
+        # and waits, so the 8-agent test can split the night's tally by priority.  Updated on every finished
+        # request (the done hook) and reported at GET /metrics as totals.by_priority.
+        self.prio_stats = {name: prio_bucket() for name in PRIORITY_NAMES.values()}
+        self._prio_log_t = 0.0       # the last time the per-priority INFO tally line was written (throttle)
         # every prompt read as its own INTERVAL [stat, t_start, t_end, tokens, steps] (the drivers' read hooks fill
         # it): the window's count = in-progress reads' steps inside it + finished reads' tokens spread over their
         # overlap with it - a top-up lands ACROSS the read it belongs to, not in the window it happens to end in,
@@ -3929,6 +3978,15 @@ class Service:
         self._cap_said.add(label)
         print(f"[saguaro] key '{label}': {what} {PRIORITY_NAMES[asked]} asked, {PRIORITY_NAMES[cap]} allowed",
               flush=True)
+
+    def _note_prio(self, level: int, out_tokens, decode_ms, read_tokens, read_ms, wait_ms=None) -> None:
+        """P4 step 4: book a finished request into its queue level's tally (written/decode tok/s, read tok/s and read
+        time, and its queue wait), so the 8-agent test can split the night's tally by priority.  `level` is the
+        request's effective queue level (serve.request_priority, which carries the model-id suffix too); a level
+        outside the three (a caller that never resolved one) is booked as normal."""
+        name = PRIORITY_NAMES.get(level, "normal")
+        prio_note(self.prio_stats.setdefault(name, prio_bucket()),
+                  out_tokens, decode_ms, read_tokens, read_ms, wait_ms)
 
     def capabilities(self) -> dict:
         """What this engine does, for the web app and clients (the same keys for every engine): logprobs (how many
@@ -5701,7 +5759,10 @@ class Service:
             reading_n = sum(1 for r in self.running if r.at_engine and r.first_token is None)
             read_s, decode_s = self._wall_seconds()     # (the totals line divides by these, not by summed prompt_ms)
             hist = list(self.history)
-            totals = dict(self.totals, read_s=read_s, decode_s=decode_s)
+            totals = dict(self.totals, read_s=read_s, decode_s=decode_s,
+                          # P4 step 4: the same tallies by queue level (written / read tok/s, read time, waits), so
+                          # the 8-agent test can split the night's tally by priority (GET /metrics totals.by_priority)
+                          by_priority={k: prio_rate(v) for k, v in self.prio_stats.items()})
             guard = dict(self.loop_guard_counts, on=bool(self.loop_guard))   # (what the loop guard did since start)
             active = self.active
             writing = len(self.current_requests)        # (of the active ones, those past their prompt)
@@ -7586,6 +7647,14 @@ class Service:
                     book = (len(ids), last.get("reused") or 0, n)
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
+                    # P4 step 4: the same figures by queue level - the request's effective level (request_priority
+                    # carries a "glm:high" model id too), its decode ms and read tokens over the read's own time, and
+                    # its queue wait (from the request's start to the engine taking it).
+                    _p_read_ms = eng_read[1] if eng_read and eng_read[1] > 0 else (last.get("prompt_ms") or 0.0)
+                    _p_wait = (stat.engine_t0 - my_started) * 1000.0 \
+                        if stat.engine_t0 and stat.engine_t0 > my_started else None
+                    self._note_prio(request_priority(sampling), n, last.get("decode_ms"), read_n,
+                                    _p_read_ms, _p_wait)
                     fresh = getattr(self.engine, "last", None)
                     if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                         timings = request_timings(len(ids), n, last)
@@ -7601,8 +7670,12 @@ class Service:
                     rate = last["generated"] / (last["decode_ms"] / 1000) if n and last.get("generated") and \
                         last.get("decode_ms") else (n - 1) / (now - ft) if ft and n > 1 and now > ft else 0.0
                     hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
+                    _p_name = PRIORITY_NAMES[request_priority(sampling)]
                     print(f"[saguaro] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
-                          f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                          f"({finish}, cancel={cancel.is_set()}){hit_msg} prio={_p_name}", flush=True)
+                    if priority_reads_on() and now - self._prio_log_t >= 30.0:   # (P4: the tally split by priority,
+                        print(f"[saguaro] {prio_log(self.prio_stats)}", flush=True)   #  at most one line per 30 s)
+                        self._prio_log_t = now
                     if os.environ.get("SAGUARO_DEBUG") and raw_ids:
                         print(f"[saguaro] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                     if stat.conv is not None:

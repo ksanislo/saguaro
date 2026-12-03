@@ -1,10 +1,12 @@
-"""serve/test_priority_reads.py - P4 step 1: a third level "high" end to end.
+"""serve/test_priority_reads.py - P4 steps 1 and 4: a third level "high" end to end, and per-priority metrics.
 
 The queue's three levels (high / normal / low) and their API field, header and per-key map already existed
 (R122, 1.2.5); what step 1 adds is the model-id suffix an agent can set when it cannot set a request field:
 "<model>:high" / ":normal" / ":low" carries the queue level on the model id (opencode's provider config, an
 OpenAI-compatible client pointed at a model id).  These are the CPU tests for that: the suffix parse, the request
-rewrite, and where the level it names sits in the precedence body > header > model-id > key > config.
+rewrite, and where the level it names sits in the precedence body > header > model-id > key > config.  Step 4 adds
+the per-priority metrics (the bucket reads tok/s / read time / waits off its sums) so the 8-agent test can split
+the night's tally by priority.
 
     /opt/llm/saguaro/.venv/bin/python -m unittest serve.test_priority_reads -v
 """
@@ -22,6 +24,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (  # noqa: E402
     ByteTokenizer, MockEngine, Service,
     apply_model_priority, model_priority_suffix, priority_reads_on,
+    prio_bucket, prio_log, prio_note, prio_rate,
     PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW,
 )
 
@@ -133,6 +136,65 @@ class PriorityReadsFlag(unittest.TestCase):
     def test_off_words(self):
         for v in ("0", "off", "false", "no", "", "  "):
             self.assertFalse(priority_reads_on({"SAGUARO_PRIORITY_READS": v}), v)
+
+
+class PrioMetrics(unittest.TestCase):
+    """P4 step 4: per-priority tok/s, read time and waits, read off the bucket's SUMS."""
+
+    def test_rates_off_the_sums(self):
+        b = prio_bucket()
+        prio_note(b, 100, 2000.0, 600, 400.0, 120.0)      # 100 out over 2 s decode, 600 read over 0.4 s, one wait
+        r = prio_rate(b)
+        self.assertEqual(r["decode_tok_s"], 50.0)         # 100 / 2.0 s
+        self.assertEqual(r["read_tok_s"], 1500.0)         # 600 / 0.4 s
+        self.assertEqual(r["wait_ms_mean"], 120)
+
+    def test_two_requests_sum(self):
+        b = prio_bucket()
+        prio_note(b, 100, 1000.0, 200, 100.0, None)       # no wait recorded
+        prio_note(b, 100, 1000.0, 200, 100.0, None)
+        r = prio_rate(b)
+        self.assertEqual((r["requests"], r["output_tokens"], r["decode_tok_s"]), (2, 200, 100.0))
+        self.assertIsNone(r["wait_ms_mean"])              # nothing waited: no mean
+
+    def test_none_figures_count_as_zero(self):
+        b = prio_bucket()
+        prio_note(b, None, None, None, None, None)        # a request that reported nothing
+        self.assertEqual(b["requests"], 1)
+        self.assertIsNone(prio_rate(b)["decode_tok_s"])   # no time to divide by
+
+    def test_wait_none_is_not_a_wait(self):
+        b = prio_bucket()
+        prio_note(b, 1, 1.0, 1, 1.0, None)
+        self.assertEqual(b["waits"], 0)
+        prio_note(b, 1, 1.0, 1, 1.0, 50.0)
+        self.assertEqual((b["waits"], b["wait_ms"]), (1, 50.0))
+
+    def test_log_splits_three_levels(self):
+        by = {"high": prio_bucket(), "normal": prio_bucket(), "low": prio_bucket()}
+        prio_note(by["high"], 90, 3000.0, 10, 100.0, None)
+        prio_note(by["low"], 9, 3000.0, 10, 100.0, None)
+        line = prio_log(by)
+        self.assertTrue(line.startswith("priority tally - high:"))
+        self.assertIn("high:", line) and self.assertIn("normal:", line) and self.assertIn("low:", line)
+        self.assertIn("30.0 tok/s", line)                 # 90/3.0 s for high; 3.0 for low
+
+    def test_service_note_prio_buckets_by_level(self):
+        s = svc()
+        self.assertEqual(set(s.prio_stats), {"high", "normal", "low"})
+        s._note_prio(PRIORITY_HIGH, 100, 2000.0, 600, 400.0, 120.0)
+        s._note_prio(PRIORITY_LOW, 50, 1000.0, 100, 200.0)          # no wait
+        self.assertEqual(prio_rate(s.prio_stats["high"])["decode_tok_s"], 50.0)
+        self.assertEqual(s.prio_stats["high"]["requests"], 1)
+        self.assertEqual(s.prio_stats["low"]["requests"], 1)
+        self.assertEqual(s.prio_stats["high"]["waits"], 1)
+        self.assertEqual(s.prio_stats["low"]["waits"], 0)
+
+    def test_note_prio_unknown_level_is_normal(self):
+        s = svc()
+        s._note_prio(99, 10, 100.0, 5, 50.0)              # a level outside the three (never resolved)
+        self.assertEqual(s.prio_stats["normal"]["requests"], 1)
+        self.assertEqual(s.prio_stats["high"]["requests"], 0)
 
 
 if __name__ == "__main__":

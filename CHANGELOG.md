@@ -40,6 +40,10 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
    floor on its gap chunk, never below one token - so a high that keeps the cards slows a low read but never freezes
    it.  0 turns the floor off (a low read takes the plain gap scale); it applies to low only, a normal read keeps the
    plain gap scale.  `priority_reads_test` pins the floor, its one-token minimum and its off switch.
+- **Per-priority metrics (P4 step 4):** the server books every finished request into a per-level tally - written and
+   read **tok/s** (off the sums), **read time**, and **queue waits** - reported at `GET /metrics` as
+   `totals.by_priority`, tagged on each `done:` log line (`prio=high`), and summarised in one throttled INFO line
+   while `SAGUARO_PRIORITY_READS=1` is on, so the 8-agent test can split the night's tally by priority.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
