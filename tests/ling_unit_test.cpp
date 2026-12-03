@@ -12,6 +12,9 @@
 //  10. the one deepest-prefix restore rule: reuse and a cut read's keep point alike (ling_restore.hpp)
 //  11. default_restore_dir: the folder a serve run keeps its points in when nothing named --restore-dir
 //  12. the prefix rule's tie and pictures filter again + restore_snapshot_ram_bytes (the byte-budgeted cache)
+//  13. the --parallel conversation pick: which idle conversation a waiting prompt binds, and whether its state
+//      continues the prompt or stands set aside (ling_conv_pick.hpp, the multi serve loop's admit)
+#include "ling_conv_pick.hpp"
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_elastic.hpp"
@@ -945,6 +948,54 @@ static void test_serve_wire_control_lines() {
     std::printf("PASS test_serve_wire_control_lines\n");
 }
 
+static void test_conv_pick_rule() {
+    namespace P = ling::pick;
+    using Pics = std::vector<std::pair<int64_t, uint64_t>>;
+    const std::vector<int> ids{1, 2, 3, 4, 5, 6, 7};   // (the waiting prompt)
+    const std::vector<int> none;                       // (an idle conversation holding nothing)
+    const Pics no_pics;
+    std::vector<int> s1a{1, 2}, s1b{1, 2, 3, 4}, s2{9, 9}, whole(ids);
+    const Pics pic_a{{0, 7}}, pic_b{{0, 8}};
+    // every conversation holds a live request: no slot to bind, the caller queues the GEN a turn
+    std::vector<P::Slot> busy_all{P::Slot{true, &s1a, &no_pics, 1}, P::Slot{true, &none, &no_pics, 2}};
+    const P::Choice nb = P::pick_conv(busy_all, ids, no_pics);
+    EXPECT(nb.slot == -1 && !nb.reuse, "all busy: nothing to bind, no reuse either");
+    // the deepest strict prefix wins - and the choice says REUSE: that state STAYS (the caller's set-aside gate
+    // clears an idle non-empty slot on every other pick; clearing a reuse pick is what killed live reuse)
+    std::vector<P::Slot> two{P::Slot{false, &s1a, &no_pics, 1}, P::Slot{false, &s1b, &no_pics, 2}};
+    const P::Choice c = P::pick_conv(two, ids, no_pics);
+    EXPECT(c.slot == 1 && c.reuse, "the idle conversation whose state the prompt reuses the most, said as a reuse");
+    std::vector<P::Slot> same{P::Slot{false, &s1a, &no_pics, 5}, P::Slot{false, &s1a, &no_pics, 4}};
+    const P::Choice tie = P::pick_conv(same, ids, no_pics);
+    EXPECT(tie.slot == 0 && tie.reuse, "an equal-depth tie goes to the first slot, reuse too");
+    // a state covering the WHOLE prompt is no strict prefix: there is nothing to continue, and the slot's own
+    // turns go set aside for it (the LRU rule, reuse off)
+    std::vector<P::Slot> full{P::Slot{false, &whole, &no_pics, 1}};
+    const P::Choice wf = P::pick_conv(full, ids, no_pics);
+    EXPECT(wf.slot == 0 && !wf.reuse, "the whole prompt is no reuse: that slot is set aside instead");
+    // the pictures must agree over the kept part or the state is a different chat's
+    std::vector<P::Slot> pics{P::Slot{false, &s1a, &pic_a, 1}, P::Slot{false, &s1a, &pic_b, 2}};
+    const P::Choice pc = P::pick_conv(pics, ids, pic_b);
+    EXPECT(pc.slot == 1 && pc.reuse, "the slot whose pictures match over the kept part");
+    const P::Choice pm = P::pick_conv(pics, ids, Pics{{0, 6}});
+    EXPECT(pm.slot == 0 && !pm.reuse, "under other pictures no state continues: the LRU slot goes instead");
+    // a prefix match beats the LRU rule however fresh the other slot is
+    std::vector<P::Slot> pre{P::Slot{false, &s1b, &no_pics, 50}, P::Slot{false, &s2, &no_pics, 1}};
+    EXPECT(P::pick_conv(pre, ids, no_pics).slot == 0, "the prefix match wins over the fresher empty-of-prefix slot");
+    // no prefix anywhere: an empty idle conversation goes first (busy ones skipped), and the choice is NO reuse -
+    // its held turns (none here) would stand set aside for the new prompt
+    std::vector<P::Slot> mix{P::Slot{true, &none, &no_pics, 1}, P::Slot{false, &s2, &no_pics, 2},
+                             P::Slot{false, &none, &no_pics, 3}};
+    const P::Choice e = P::pick_conv(mix, ids, no_pics);
+    EXPECT(e.slot == 2 && !e.reuse, "the empty idle conversation (the busy one skipped), not a reuse");
+    // and with every idle slot full and none matching, the least recently used goes, set aside by the caller
+    std::vector<P::Slot> full2{P::Slot{true, &s2, &no_pics, 1}, P::Slot{false, &s2, &no_pics, 9},
+                               P::Slot{false, &s2, &no_pics, 3}};
+    const P::Choice l = P::pick_conv(full2, ids, no_pics);
+    EXPECT(l.slot == 2 && !l.reuse, "all full: the least recently used idle slot (the busy one skipped), not a reuse");
+    std::printf("PASS test_conv_pick_rule\n");
+}
+
 static void test_deepest_prefix_snap_rule() {
     namespace R = ling::sys;
     using Snap = R::RestoreSnapshotData;
@@ -1119,6 +1170,7 @@ int main() {
     test_drafting_values();
     test_kv_reuse_plan();
     test_serve_wire_control_lines();
+    test_conv_pick_rule();
     test_deepest_prefix_snap_rule();
     test_elastic_kv_reservation_covers_drafter();
     test_elastic_kv_reservation_per_conversation();

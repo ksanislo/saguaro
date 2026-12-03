@@ -12,6 +12,7 @@
 #include <fstream>
 #include <cstring>
 // src/ling/ling_main.cu - maya-ling CLI for Ling-3.2-air (bailingmoe3).
+#include "ling_conv_pick.hpp"
 #include "ling_drafting.hpp"
 #include "ling_model.hpp"
 #include "ling_parity.hpp"
@@ -1566,25 +1567,17 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 return 1;
             }
         };
-        auto pick_conv = [&](const ServeReq& r, const std::vector<std::pair<int64_t, uint64_t>>& sig) -> int {
-            // (the idle conversation whose state the prompt reuses the most, else an empty one, else the least
-            //  recently used, whose conversation is set aside by the caller; -1: every one holds a live request)
-            int pick = -1;
-            size_t best = 0;
+        // (the rule lives in ling_conv_pick.hpp, unit-tested by tests/ling_unit_test.cpp: the idle conversation
+        //  whose state the prompt reuses the most, else an empty one, else the least recently used; the choice
+        //  says WHY it picked - a reuse keeps the slot's state, an empty/LRU slot is set aside by the caller)
+        auto pick_conv = [&](const ServeReq& r,
+                             const std::vector<std::pair<int64_t, uint64_t>>& sig) -> ling::pick::Choice {
+            std::vector<ling::pick::Slot> views((size_t) nconv);
             for (int s = 0; s < nconv; ++s) {
                 const ConvSlot& cv = slots[(size_t) s];
-                if (cv.rid >= 0 || cv.tokens.empty() || cv.tokens.size() >= r.ids.size()) continue;
-                if (!std::equal(cv.tokens.begin(), cv.tokens.end(), r.ids.begin())) continue;
-                if (!ling::sys::pics_match_prefix(cv.pics, sig, cv.tokens.size())) continue;
-                if (cv.tokens.size() > best) { best = cv.tokens.size(); pick = s; }
+                views[(size_t) s] = ling::pick::Slot{cv.rid >= 0, &cv.tokens, &cv.pics, cv.used};
             }
-            if (pick >= 0) return pick;
-            for (int s = 0; s < nconv; ++s)
-                if (slots[(size_t) s].rid < 0 && slots[(size_t) s].tokens.empty()) return s;
-            for (int s = 0; s < nconv; ++s)
-                if (slots[(size_t) s].rid < 0 && (pick < 0 || slots[(size_t) s].used < slots[(size_t) pick].used))
-                    pick = s;
-            return pick;
+            return ling::pick::pick_conv(views, r.ids, sig);
         };
         // 0: admitted or refused (the caller answered it), 1: no conversation free (the caller queues it),
         // 3: a GPU fault - the engine ends and a fresh one starts, as solo's fault path
@@ -1626,14 +1619,18 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 sig.reserve(cli_pics.size());
                 for (const auto& q : cli_pics) sig.push_back({q.start, q.hash});
             }
-            int pick = pick_conv(r, sig);
+            const ling::pick::Choice pk = pick_conv(r, sig);
+            const int pick = pk.slot;
             if (pick < 0) return 1;                    // (every conversation holds a live request: wait a turn)
             ConvSlot& cv = slots[(size_t) pick];
-            if (cv.rid < 0 && !cv.tokens.empty()) {
+            // (the set-aside depends on WHY the slot was picked, not merely on it being idle and non-empty: a slot
+            //  the rule chose as a REUSE keeps its state - that is this chat's next turn reading on from its own
+            //  conversation - and only the empty / least-recently-used picks stand their turns aside)
+            if (!pk.reuse && !cv.tokens.empty()) {
                 // the LRU conversation is set aside: its held turns stop being the live state the next prompt
                 // continues from (its restore points, where they exist, keep answering it)
-                std::fprintf(stderr, "ling parallel: conversation %d (request %lld's, %zu tokens) set aside for "
-                                     "rid %lld\n", pick, cv.rid, cv.tokens.size(), r.rid);
+                std::fprintf(stderr, "ling parallel: conversation %d (%zu tokens of its last chat) set aside for "
+                                     "rid %lld\n", pick, cv.tokens.size(), r.rid);
                 cv.tokens.clear();
                 cv.pics.clear();
             }
