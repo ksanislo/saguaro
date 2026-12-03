@@ -1,119 +1,136 @@
-# REVIEW-RESULT - X6 QFN GDN chunked sm_75 (diff c13dfb561..737a0ce1f)
+# REVIEW-RESULT - X6 QFN GDN chunked sm_75 (round 2, diff c13dfb561..fc04cbf86)
 
-**Verdict: FIX-FIRST** - one build-breaking finding (F1): the branch's `.cuh` include of the new
-header cannot resolve on the CUDA-only `gdn_rec_parity` target, which every CUDA build compiles;
-the manager's step-1 build (the gate for all card tests) fails. Everything else reviewed clean,
-including the extraction's OFF-identity and the CPU test's real coupling to the changed rule.
+**Verdict: FIX-FIRST** - one build-blocking finding (F1): the new host-rules header has no
+include guard, and `kernels.cu` includes it twice in one TU (directly at `:4` and through
+`gdn_chunk_sm75.cuh:28`), so **every CUDA build of the engine now dies compiling
+`strata_prefill` itself** - one step earlier than the (correctly fixed) round-1 F1. One-line
+fix: `#pragma once`, the rule of every sibling header. Everything else re-reviewed clean at
+HEAD, and round 1's fix + all three nits are properly landed.
 
-Scope reviewed: `git diff c13dfb56108862064c95b5e97d7993a464574da8..HEAD` (7 files:
-`docs/DIVERGENCE.md`, `engines/qfn/CMakeLists.txt`, the new
-`engines/qfn/include/strata/prefill/gdn_chunk_sm75.hpp`, `engines/qfn/src/prefill/gdn_chunk_sm75.cuh`,
-`engines/qfn/src/prefill/kernels.cu`, the new `engines/qfn/tests/prefill/gdn_chunk_sm75_gate_test.cpp`,
-the report) against `PLAN-x6-qfn-gdn-chunk-sm75.md` and `REPORT-x6-qfn-gdn-chunk-sm75.md`.
+Scope: `git diff c13dfb56108862064c95b5e97d7993a464574da8..HEAD` (9 files - the 7 of round 1
+plus `REVIEW-RESULT.md` and `FIX-REPORT.md`) against `PLAN-x6-qfn-gdn-chunk-sm75.md`,
+`REPORT-x6-qfn-gdn-chunk-sm75.md` and `FIX-REPORT.md`.
 
 ## High (blocking)
 
-**F1. `gdn_rec_parity` cannot resolve the new include - every CUDA build of the engine breaks.**
-`engines/qfn/src/prefill/gdn_chunk_sm75.cuh:28` adds `#include "strata/prefill/gdn_chunk_sm75.hpp"`.
-The `.cuh` has two includers: `engines/qfn/src/prefill/kernels.cu:1229` (target `strata_prefill`,
-PUBLIC include dir at `engines/qfn/CMakeLists.txt:834` - fine) and
-`engines/qfn/src/prefill/gdn_rec_parity.cu:594` on target `gdn_rec_parity`
-(`engines/qfn/CMakeLists.txt:1282-1284`), which has **no** `target_include_directories` for
-`include/` and links only `${_strata_gpu_runtime_target}` = `CUDA::cudart` - the imported toolkit
-target from `find_package(CUDAToolkit)` (`engines/qfn/CMakeLists.txt:263`), whose interface dirs are
-the toolkit's, never `engines/qfn/include`. Quoted-include search starts at the `.cuh`'s own
-directory (`src/prefill/`, no `strata/` subtree there), so the compile fails at `gdn_chunk_sm75.cuh:28`
-with "No such file or directory". Reproduced faithfully with `g++ -fsyntax-only`: a probe including
-the `.cuh` as `gdn_rec_parity.cu` does, with no extra `-I`, dies at exactly that line
-(`scratch/probe2.cpp`), and a header-only probe (`scratch/probe.cpp`) fails without `-I` and passes
-with `-I engines/qfn/include`.
-Why this reaches every build, not just a test: the `gdn_rec_parity` block is guarded by
-`if(SAGUARO_ENABLE_CUDA AND NOT SAGUARO_HIP_GFX906)` (`engines/qfn/CMakeLists.txt:1271`) inside the
-GPU region opened at `:444` - **not** inside the `SAGUARO_BUILD_TESTS` region (that one ends at `:430`) -
-so `tools/qfn/build.sh` (plain `-DSAGUARO_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`,
-`tools/qfn/build.sh:14-17`) compiles this target and dies; the PRE75 build likewise. The report's
-CPU runs cannot catch it (`kernels.cu`/`.cuh` are not compiled with CUDA off) and it hands the exact
-build that fails to the manager as step 1 (`REPORT-x6-qfn-gdn-chunk-sm75.md:127-131`), making every
-card test in that list unreachable. House precedents for the one-line fix, all nearby:
-`dma_batch_parity` adds `target_include_directories(... PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)`
-(`engines/qfn/CMakeLists.txt:1273-1274`); `gdn_chunk_parity`/`gdn_chunk_bench` link `strata_prefill`
-whose PUBLIC dir supplies it (`engines/qfn/CMakeLists.txt:1369-1371`, `:1376-1378`). HIP is unaffected (`gdn_rec_parity` is
-CUDA-only; the HIP-side includer `kernels.cu` sits in `strata_prefill`, and the HIP runtime interface
-carries the dir too, `engines/qfn/cmake/hip_backend.cmake:104-106`); Metal is unaffected (no file
-under `engines/qfn/metal/` references `gdn_chunk_sm75`).
+**F1. `gdn_chunk_sm75.hpp` has no `#pragma once` / include guard - the double include in
+`kernels.cu` breaks every CUDA build.** `engines/qfn/include/strata/prefill/gdn_chunk_sm75.hpp`
+(lines 1-47: comments, `#include <cstdint>`, then the namespace) carries no guard. It is
+included twice into the same translation unit on the CUDA path: `engines/qfn/src/prefill/kernels.cu:4`
+includes it directly, and `engines/qfn/src/prefill/kernels.cu:1229` includes
+`gdn_chunk_sm75.cuh`, which includes the same header at `engines/qfn/src/prefill/gdn_chunk_sm75.cuh:28`
+(outside the `#if !defined(__HIPCC__)` at `:30`, and reachable in CUDA builds at all times -
+the whole `kernels.cu:1229` include sits inside the `#if !defined(__HIPCC__)` opened at
+`kernels.cu:709`). Reproduced on this box: `g++ -std=c++17 -fsyntax-only` on a probe that
+includes the header twice dies with three redefinitions -
+`strata::prefill::kGdnChunkedMin` (`hpp:29`), `gdn_chunked_sm75_takes_cc` (`hpp:39`),
+`gdn_chunked_take` (`hpp:45`) - `scratch/review/double_include.cpp`, log
+`scratch/review/double_include.log` (rc 1). Impact: `kernels.cu` is a source of `strata_prefill`
+(`engines/qfn/CMakeLists.txt:830`), the engine's own prefill library, so `tools/qfn/build.sh`
+(sm_75), the sm_90/PRE75 TU spot-checks and every CUDA build die before ever reaching
+`gdn_rec_parity`; the whole manager GPU list is unreachable until this is fixed.
+Blast radius is CUDA-only: a HIP build includes the header exactly once (`kernels.cu:4`; the
+`.cuh` include at `:1229` is compiled out), and `gdn_rec_parity.cu` includes it once through the
+`.cuh` - which is why every CPU run stays green. Fix: add `#pragma once` - house rule, every
+other header in that directory has it (e.g. `gdn_chunk.hpp:59`, `kernels.hpp:6`,
+`share_rules.hpp:7`; 13/13 incl. this one's missing copy). Why the branch missed it: no CUDA
+toolkit here, and neither round's probes ever compiled the double-include pattern -
+`FIX-REPORT.md:19-21` probed the header alone (single include) and the `.cuh` without `-I`;
+`check_hip_compat.py`/`check_pre75.py` are static scans, not compilers. Recommend the fix round
+keep a CPU probe like `scratch/review/double_include.cpp` (hpp included twice) as its
+before/after gate, since the manager's build will otherwise be the first to find it again.
+
+## Round-1 findings: all properly closed
+
+- **F1 (round 1, fixed):** `target_include_directories(gdn_rec_parity PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include)` at `engines/qfn/CMakeLists.txt:1286` - exactly the
+  `dma_batch_parity` precedent at `:1274`, correctly placed after the `add_executable` (`:1282`)
+  and before the link (`:1287`). Still needed (independent of this round's F1) and still right.
+- **Nit 1 (fixed):** `REPORT-x6-qfn-gdn-chunk-sm75.md:44` now states the HIP guarding
+  accurately - the one thing outside the `__HIPCC__` guard is the host-header include, "which
+  names no CUDA in code (comments only)"; verified true against `.cuh:28`/`:30` and
+  `check_hip_compat.py` rc 0.
+- **Nit 2 (fixed):** the stale `bench/gdn-turing/gdn_t_bench.cu` path is gone from
+  `gdn_chunk_sm75.cuh:25-26`; times kept, provenance attributed to strata's bench, shipped
+  harness (`gdn_rec_parity --bench`) named. REPORT open question 4 marked resolved.
+- **Nit 3 (fixed):** `REPORT-x6-qfn-gdn-chunk-sm75.md:131-133` now writes the card-box full-ctest
+  / `pool_*`-green requirement into the manager build gate.
 
 ## Checks that passed (file:line)
 
-- **Extraction is semantics-preserving.** Dispatch `engines/qfn/src/prefill/kernels.cu:2773-2774`:
-  `gdn_chunked_take(on, T)` = `on && T >= kGdnChunkedMin` (`hpp:45`), the identical short-circuit -
-  `gdn_rec_chunked*` is still not reached when the switch is off or `T < 128`. Gate
-  `gdn_chunk_sm75.cuh:505`: `takes_cc(major*10+minor)` = `cc >= 75` (`hpp:39`), still evaluated only
-  after all three `cudaDeviceGetAttribute` calls succeed, so a failed query still yields cc 0 and
-  refuses. `kGdnChunkedMin` moved unchanged (name, `int64_t`, 128: `hpp:29`), its only consumers the
-  two dispatch sites and the test - no other definition or reader anywhere (`gdn_rec_parity.cu:1040`
-  mentions it in a comment only). Namespace resolves: `kernels.cu:23` opens `strata::prefill` for the
-  unqualified calls; the `.cuh` call is fully qualified so it is safe from either context.
-- **OFF is the unchanged path.** Env unset: both `gdn_chunked_take` calls are false and the `else if`
-  falls through to today's `gdn_rec_kh_kernel`/pipe kernels (`kernels.cu:2775-2781`);
-  `gdn_recurrence_reserve()` returns at its env test before touching CUDA (`kernels.cu:2787-2790`,
-  called at `prefill.cpp:1545`). The new header is constexpr-only - zero code added to the binary's
-  default path.
-- **Locks/threads/stdout.** Nothing in the touched paths takes a mutex: the ran/refused counters are
-  `std::atomic` arrays with `exchange`/`fetch_add` (`kernels.cu:2629-2646`), the gate memo is a
-  constant-initialized `static int known[64]` (`gdn_chunk_sm75.cuh:497`), and every INFO line is one
-  whole-line `fprintf(stderr, ...)` - no new interleaving surface. (Diff adds no locks; nothing to
-  nest.)
-- **Generated file rule respected.** `engines/qfn/serve/server.py` and `serve/qfn_engine.py` are not
-  in the diff (`git diff --name-only c13dfb561..HEAD`: 7 files, neither), and
-  `tools/saguaro/extract_qfn_engine.py` is untouched - the report's "no re-extraction owed" is correct.
-- **The CPU test really exercises the change.** `gdn_chunk_sm75_gate_test.cpp` includes the one header
-  (`:13`) that the gate and dispatch call, pins the floor and its edges (127 false / 128 true), the cc
-  edges (75/80/.../121 take; 0/-1/60/61/62/70/72/74 refuse) and the OFF-never-asks rule, several
-  `static_assert`-tight - a move of the real rule in the header breaks the test. Limitation (same as
-  the G14 precedent it copies): the test cannot pin that `kernels.cu` keeps *calling* the predicates.
-  CMake registration follows the neighbour exactly (`engines/qfn/CMakeLists.txt:411-416`, inside the
-  `SAGUARO_BUILD_TESTS` region opened at `:336`).
-- **HIP/Metal claims hold.** The new include sits outside the `#if !defined(__HIPCC__)` guard
-  (`gdn_chunk_sm75.cuh:28` before the guard at `:30`), but the header names no CUDA in code
-  (comments only) and every HIP-path consumer carries the include dir - `check_hip_compat.py` rc 0.
-- **Commit hygiene / secrets / paths.** No `Co-Authored-By`, `Claude-Session` or `Assisted-by` lines
-  in the four commits; no secrets; no path outside the repo in the diff. `docs/DIVERGENCE.md:537-544`
-  item 11 is accurate (counters `gdn_rec_chunked_sm75_logged` at `kernels.cu:2627`, dispatch
-  `gdn_recurrence_variant` at `kernels.cu:2650`), recorded numbers untouched.
+- **Extraction stays semantics-preserving.** Dispatch `kernels.cu:2773-2774`:
+  `gdn_chunked_take(on, T)` = `on && T >= kGdnChunkedMin` (`hpp:45`) - same operands, same
+  short-circuit order as the old inline test; `gdn_rec_chunked`/`gdn_rec_chunked_sm75_logged`
+  are still never reached with the switch off or `T < 128`. Gate `gdn_chunk_sm75.cuh:505`:
+  `takes_cc(major*10+minor)` = `cc >= 75` (`hpp:39`), still the last operand after all three
+  `cudaDeviceGetAttribute` calls, so a failed query still gives cc 0 and refuses.
+  `kGdnChunkedMin` moved unchanged (`constexpr int64_t`, 128, `hpp:29`); its only readers are
+  the two dispatch sites and the test. Namespace resolves both ways: `kernels.cu:23` opens
+  `strata::prefill` for the unqualified calls; the `.cuh` call is fully qualified.
+- **OFF is the unchanged path.** Env unset: both `gdn_chunked_take` calls are false, the
+  `else if` falls through to today's `gdn_rec_kh_kernel`/pipe kernels (`kernels.cu:2775-2781`);
+  `gdn_recurrence_reserve()` returns at its env test before touching CUDA
+  (`kernels.cu:2787-2793`, called at `prefill.cpp:1545`). The header is constexpr-only - zero
+  added runtime surface on the default path; no new `getenv` anywhere in the diff.
+- **Locks/threads/stdout.** The diff adds no mutex and no thread; nothing nests. The
+  ran/refused counters are `std::atomic` arrays with `exchange`/`fetch_add`
+  (`kernels.cu:2627-2648`, unchanged), the gate memo a plain `static int known[64]`
+  (`gdn_chunk_sm75.cuh:497`, unchanged), and every INFO line remains one whole-line
+  `fprintf(stderr, ...)` - no new interleaving surface.
+- **Generated-file rule respected.** `engines/qfn/serve/server.py` and `serve/qfn_engine.py`
+  are not in `git diff --name-only c13dfb561..HEAD` (9 files, neither),
+  `tools/saguaro/extract_qfn_engine.py` untouched - no re-extraction owed, correctly.
+- **The CPU test really exercises the rule.** `gdn_chunk_sm75_gate_test.cpp:13` includes the
+  one header the gate and dispatch call, and pins the floor edges (127 false / 128 true, `:81-82`),
+  the cc edges (75..121 take, 0/-1/60/61/62/70/72/74 refuse, `:32-58`) and the OFF-never-asks
+  rule (`:66-72`), much `static_assert`-tight - moving the real rule breaks it. Gap (subsumed
+  in F1's recommendation): like the G14 precedent it copies, no CPU TU compiles the real
+  `kernels.cu` include chain, which is precisely how F1 survived two green CPU rounds.
+- **HIP/Metal claims hold.** `check_hip_compat.py` rc 0; `check_pre75.py` rc 0 (167 Pascal-tier
+  sources); a repo grep shows no file outside `engines/qfn/{src,tests,include}` references
+  `gdn_chunk_sm75`, and there is no Metal consumer - plan's "Metal untouched" satisfied.
+- **DIVERGENCE item 11 (`docs/DIVERGENCE.md:538-547`) is accurate** - dispatch
+  `gdn_recurrence_variant` at `kernels.cu:2650`, counters `gdn_rec_chunked_sm75_logged` at
+  `kernels.cu:2627`, gate `gdn_chunked_sm75_ok` at `gdn_chunk_sm75.cuh:496`; recorded numbers
+  untouched.
+- **Hygiene.** No `Co-Authored-By`/`Claude-Session`/`Assisted-by` lines in any commit
+  (`git log --format=%B` scan, no hits); no secrets and no absolute paths outside the repo in
+  the code diff; docs-only references to other repos are prose (as elsewhere in `docs/`).
 
 ## Nits (non-blocking)
 
-- `REPORT-x6-qfn-gdn-chunk-sm75.md:44`: "every byte of the .cuh and its wiring sits in
-  `#if !defined(__HIPCC__)`" is slightly over-claimed since this branch - the new `hpp` include is
-  deliberately outside that guard (fine functionally, see above; worth a reword next touch).
-- The stale `bench/gdn-turing/gdn_t_bench.cu` citation at `gdn_chunk_sm75.cuh:20-25` (report open
-  question 4) - agreed, drop it when the file is next touched.
-- The report's `pool_tasks_test`/`pool_cores_test` failures: not reproducible by inspection from this
-  diff (those link `strata_kernels_cpu` only, and `kernels.cu` is not even compiled with CUDA off) -
-  accepted as environment, but the card-box ctest must still show them green.
+- `REPORT-x6-qfn-gdn-chunk-sm75.md:41`: "gdn_recurrence_reserve() returns at the env test
+  (`prefill.cpp:1545`)" - `:1545` is the *call* site; the env-test return is
+  `kernels.cu:2788-2790`. Reword next touch.
+- `engines/qfn/src/prefill/gdn_rec_parity.cu:1040`: the comment still says "where
+  kernels.cu's kGdnChunkedMin comes from" - since X6 step 1 the constant lives in the header
+  (`hpp:29`). Comment-only; fold into the F1 fix round if the file is touched anyway.
+- `tools/check_hip_compat.py` prints a `SyntaxWarning` from its internal `exec` (tool not
+  touched by this branch; rc 0 regardless). Recorded as box noise, not a branch finding.
 
-## CPU runs I did (all rc 0, logs under `scratch/`)
+## CPU runs I did (one at a time, all under `scratch/review/`, no GPU)
 
-- `g++ -std=c++20` and `-std=c++17`, both `-Wall -Wextra -Werror`, on
-  `engines/qfn/tests/prefill/gdn_chunk_sm75_gate_test.cpp` - prints ok.
-- `g++ -std=c++20 -Wall -Wextra -Werror` on the neighbour
-  `engines/qfn/tests/prefill/gdn_chunk_arch_gate_test.cpp` - ok (`scratch/review_arch_gate.log`).
-- `tools/check_hip_compat.py` rc 0; `tools/check_pre75.py` rc 0 (167 Pascal-tier sources) - matches
-  the report.
-- CPU-only configure `scratch/b-review` (`-DSAGUARO_BUILD_TESTS=ON`), build of both gate tests, and
-  `ctest -R gdn_chunk` - 2/2 Passed, as the report claims.
-- No CUDA/HIP binary, no engine, no GPU touch; everything under the worktree, output under
-  `scratch/` (`review-*.log`, `probe*.cpp`, `review-diff.txt`).
+- `g++ -std=c++20` and `-std=c++17`, `-Wall -Wextra -Werror`,
+  `engines/qfn/tests/prefill/gdn_chunk_sm75_gate_test.cpp` - both print ok
+  (`build_c20.log`, `build_c17.log`).
+- neighbour `gdn_chunk_arch_gate_test.cpp` same flags - ok (`build_arch.log`).
+- `tools/check_hip_compat.py` rc 0; `tools/check_pre75.py` rc 0 (167 sources) - as reported.
+- CPU-only configure `scratch/review/b` (`-DSAGUARO_BUILD_TESTS=ON`) rc 0; both gate targets
+  build; `ctest -R gdn_chunk` 2/2 Passed.
+- F1 probe: header included twice, `g++ -std=c++17 -fsyntax-only -I engines/qfn/include` -
+  rc 1, three redefinition errors at `hpp:29/39/45` (`double_include.log`).
+- No CUDA/HIP binary, no engine, no nvidia-smi; everything inside the worktree.
 
-## GPU tests for the manager (unchanged from the report's list, endorsed - none run here, none run by me)
+## GPU tests for the manager (report section 5 list, endorsed, with F1 re-added as the caveat)
 
-1. Builds: `tools/qfn/build.sh` sm_75 CUDA build (and the PRE75/sm_90 TU spot-check) - **currently
-   broken by F1 until `gdn_rec_parity` gets the include dir**; HIP build (`build_hip.sh`) - expected
-   fine; P40/sm_61 build needs CUDA 12.x.
-2. `gdn_rec_parity` on a T4: bit checks T = 1..4099, sm75 chunked at 2048/8192/32768 within 1e-4 of
-   `gdn_rec_kh_kernel` (output + state + non-finite poison), `--bench` per-token times.
-3. OFF identity: default vs `SAGUARO_GDN_CHUNKED_SM75=0` vs unset - byte-identical logits/tokens.
-4. ON card test on the T4: gate "on" line, "GDN sm75 recurrence ran" counters, answer quality vs the
-   recorded bar (KL 0.0061, top-1 96.78 %), speed A/B vs the parked 70 W-cap verdict.
+1. Builds - **blocked by F1 until the header gets `#pragma once`**: `tools/qfn/build.sh`
+   (sm_75), `build_hip.sh` (HIP: expected fine - single include), sm_90/PRE75 TU spot-checks of
+   `kernels.cu` + `gdn_rec_parity.cu`, P40/sm_61 under CUDA 12.x, plus the full card-box ctest
+   with `pool_tasks_test`/`pool_cores_test` green.
+2. `gdn_rec_parity` on a T4: bit checks T = 1..4099, sm75 chunked at 2048/8192/32768 within
+   1e-4 of `gdn_rec_kh_kernel` (output + state + non-finite poison), `--bench` times.
+3. OFF identity: default vs `SAGUARO_GDN_CHUNKED_SM75=0` vs unset - byte-identical.
+4. ON card test on the T4: gate "on" line, "GDN sm75 recurrence ran" counters, answer quality
+   vs the recorded bar (KL 0.0061, top-1 96.78 %), speed A/B vs the parked 70 W-cap verdict.
 5. P40 forced-switch smoke: gate "off" line + one refusal line, tokens identical to default.
 6. Optional Volta (sm_70) refusal smoke.
