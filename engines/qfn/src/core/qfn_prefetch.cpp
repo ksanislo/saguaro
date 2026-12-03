@@ -53,8 +53,13 @@ void QfnPrefetch::list_locked(int64_t layer, uint64_t win, std::vector<int32_t>&
         if (a.first != b.first) return a.first > b.first;   // newest pick first
         return a.second < b.second;                          // then by index: deterministic
     });
-    for (const auto& r : rec_) out.push_back(r.second);
+    // each list capped at `rank`: a chatty layer's recents cannot push the heat (or the next layer) out of the hands
+    for (const auto& r : rec_) {
+        if ((int) out.size() >= rank) break;
+        out.push_back(r.second);
+    }
     for (const int32_t e : heat[(size_t) layer]) {
+        if ((int) out.size() >= 2 * rank) break;
         if (std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
     }
 }
