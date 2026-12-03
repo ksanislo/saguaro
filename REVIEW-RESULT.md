@@ -1,191 +1,210 @@
 # REVIEW-RESULT.md - L9 (maya-ling `--parallel`) reviewed against PLAN-l9-ling-parallel.md / PLAN-l9.md / REPORT-l9-ling-parallel.md
 
-Range: `git diff 9032fa041ab95c275affe33ec9bb2142b52f870b..HEAD` (8 commits, 20 files, +1994/-134).
+Range: `git diff 9032fa041ab95c275affe33ec9bb2142b52f870b..HEAD` (23 files, +2583/-135) - the L9 feature
+commits **and** the F1-F8 fix round that the previous review of this range (verdict FIX-FIRST, kept at
+commit 8429fb4b5) asked for. This document replaces that file as the current review; findings F1..F8 below
+are its numbering, kept so FIX-REPORT.md stays readable.
 
 ## Verdict: FIX-FIRST
 
-One bug (F1) makes the headline behaviour of the plan - "a GEN binds the idle conversation whose state its
-prompt reuses the most" (PLAN-l9.md step 5) - never happen, and prints a false log line while doing it. It is a
-three-line fix, is confined to `--parallel > 1` (nothing with the feature off is touched), and does not corrupt
-state: the request still answers, only its reuse is lost. Everything else below is a nit that can ride along or
-follow. Nothing in the diff touches another repo, a secret, or `serve/qfn_engine.py`.
+The previous round's blocking bug (F1) is fixed and pinned, and its seven notes were all worked through
+(verified line by line below; the CPU suite is green here). But the round did not catch a second bug in the
+same admit path, present since the loop's first commit and now *reachable by exactly the reuse that F1
+enabled*: the multi loop's first read piece starts from token 0 instead of the request's `reused` base, so
+any admitted request with `reused > 0` feeds its already-processed prefix a second time through the
+recurrent KDA state. A chat's next turn - the headline case - answers from a corrupted state, and
+`finish_act` then snapshots that corrupted state into the shared restore points. Nothing off the
+`--parallel` path is touched; the fix is one line plus a card check.
 
 ## Findings
 
-### F1 (high) - the conversation pick is thrown away: per-conversation live reuse is dead
-`src/ling/ling_main.cu:1569-1581` - `pick_conv`'s first pass returns the idle conversation whose `tokens` are the
-longest prefix of the new prompt (that is the whole point of the per-conversation spans, and the comment at
-:1570-1571 says the *caller* only sets aside the conversation picked as LRU). `admit` then runs, at
-`src/ling/ling_main.cu:1632`, an unconditional guard for that set-aside:
+### RF1 (high) - the multi read's start position is never moved to the reused base: reuse corrupts the KDA state
+`src/ling/ling_main.cu:1208` creates each request with `size_t reused = 0, cur_pos = 0, cut_i = 0;`.
+`admit` sets the base - live-slot reuse at :1703 (`a.reused = cv.tokens.size()`), restore-point reuse at
+:1727, clean at :1732 - and then builds the cut grid against `reused0` (:1774-1785), but **never assigns
+`a.cur_pos`**; grep shows `a.cur_pos` written only at :1441 (`a.cur_pos = seg_end`) and read at
+:1386/:1389/:1397/:1401. So the first `read_turn` (:1383-1411) runs
+`model.prefill(a.r.ids.data() + a.cur_pos, seg_end - a.cur_pos, (int) a.cur_pos, ...)` with `a.cur_pos == 0`
+even though `a.reused > 0`.
 
-```cpp
-if (cv.rid < 0 && !cv.tokens.empty()) {   // :1632  fires for the prefix match too
-```
+Why that is wrong, not merely wasteful: `prefill` never resets the KDA state for its `pos0`
+(`src/ling/ling_model.cu:4608` - it only advances it by the `n` tokens it is handed, `kv_conv_advance` at
+:4614), and the engine's contract is that the caller stands the state at `pos0` first - solo does exactly
+that: `cur_pos = reused` at :2106 and the matching prefill at :2113, clean reads preceded by
+`model.reset()` (:2055, and `reset()` zeroes every KDA `state`/`conv_state` at :2487-2498), restored reads
+preceded by `restore_kda_snapshot` (:2037). The multi admit does the same preparation
+(`restore_kda_snapshot` at :1709; live reuse means the bound slot's state is already at its `cv.tokens`
+length), and then re-feeds `ids[0 .. reused)` through it: the delta-rule state ends as
+f(prefix + prompt) instead of f(prompt). The MLA rows are re-written with identical tokens (harmless), but
+the answer samples off the wrong state; and `finish_act` -> `push_snap(cv.tokens, ...)` (:1301) stores that
+state against the correct token list, so a later restore of the snapshot inherits the corruption. Every
+path that admits with `reused > 0` takes it: the F1 live-slot reuse (:1703), the shared restore points
+(:1727 - disk restore dirs are ON by default, :2689), and a `PAUSE <rid> keep` conversation standing at its
+keep point being re-bound (:1329 -> next admit's :1700). A fresh conversation (`reused == 0`) is correct.
+With the feature off nothing changes: the solo loop keeps its own `cur_pos = reused` (:2106) and `--parallel
+1` never enters the block (:1194).
 
-A slot returned by pass 1 is by construction idle (`cv.rid < 0`) and non-empty, so the guard clears
-`cv.tokens`/`cv.pics` (:1637-1638) and the reuse test at :1662-1665 (`a.reused = cv.tokens.size()`) can never be
-taken. Consequences with `--parallel N`:
+Visible companion symptom on the same path: the PP progress computes
+`tot_new = done_abs - a.reused` at :1402 with `done_abs = a.cur_pos + done_rel` starting at 0, so while
+`done_rel < reused` the `size_t` difference wraps and the line's rate and `new_read=` fields print garbage.
 
-* a chat's next turn that lands back on its own conversation re-reads its prompt from scratch (from a restore
-  point at best; with `max_snaps == 0` and no `--restore-dir`, from zero, after `model.reset()` at :1693);
-* `DONE <rid>`'s `reused` field and the PP `reused` column report 0 in exactly the case they exist for;
-* every admit onto a non-empty conversation logs `ling parallel: conversation S (request -1's, ...)`
-  (`src/ling/ling_main.cu:1635-1636` - `cv.rid` is always -1 here, since `pick_conv` only ever returns idle
-  slots: the line names a request that does not exist, and during the manager's card pass it will read as if the
-  engine threw a live conversation away).
+Fix: set `a.cur_pos = a.reused;` in `admit` right after the base is decided (before the cut grid at :1774) -
+which is also what :1386 (`while (a.cut_i < ... && a.cuts[cut_i] <= a.cur_pos)`) and the `seg_n <= 0` guard
+at :1390 are written to expect. This is CPU-invisible by construction (the loop needs the model) and the
+card script as written would not catch it either - section 10 checks `reused > 0` and the no-set-aside line,
+section 6 greps `reused>0` on the resumed read, and the parity check (section 3) uses fresh prompts where
+`reused == 0`; none compares a *reused* turn's answer against the same chat run solo. See the manager list.
 
-Fix: make the set-aside depend on *why* the slot was picked, e.g. have `pick_conv` return the pass it chose
-(`-pick-1` for a prefix match, or a `bool reused` out-parameter) and gate :1632 on it; or re-test the prefix
-condition (`cv.tokens` is still intact at that point) before clearing. F8 is the test that would have caught it.
+History note: this predates the fix round (`a.cur_pos` was never assigned in f1d5c0d81 either) and the
+previous review of this same range missed it; F1 hid it from nobody, since the restore-point reuse at
+:1727 already reached it.
 
-### F2 (medium) - `stop_rids` / `pause_rids` entries of a finished request are never dropped
-`src/ling/ling_main.cu:689` (`stop_rids.push_back(hit.rid)`) / `:700` (`pause_rids[hit.rid]`), `:637-642`
-(`forget` is the only remover, called from `release_conv` at :1246-1250 when a request ends). A `STOP <rid>` /
-`PAUSE <rid>` that lands *after* its request was released (`serve/server.py:2695-2700` writes exactly such a
-late STOP when a consumer stops early) stays in the lists for the engine's life: a slow unbounded growth, and
-`admit`'s check at :1653-1655 would arm the cut of a later request that happens to reuse the rid. Cheap fix:
-have the reader drop rid lines it cannot match to a live `cut_flags` entry (it already looks that up in
-`arm_cut_locked`, :652-658) instead of queueing them, or expire them in `forget`.
+### RF2 (low) - `rid_known_locked` matches the rid token by substring
+`src/ling/ling_main.cu:648-651`: the still-unread-`q` half of F2's existence test is
+`l.find(" rid=" + std::to_string(rid))`, and `" rid=5"` is a substring of a queued `" rid=50"`. A late
+`STOP 5` (request 5 already released) therefore survives in `stop_rids` while a GEN with `rid=50` happens
+to sit unread in the reader's queue - the exact dead-name retention F2 set out to end (benign beyond that:
+the server's rids never repeat - `serve/server.py` `itertools.count` carried across restarts, :1687/:2059 -
+so a stale name can arm nothing). The parse in `rid_of_line` (:1801-1806) is position-based and fine. Cheap
+fix: after the find, require the next character to be a non-digit (line end or space).
 
-### F3 (medium) - QUIT drops queued requests without their DONE lines
-`src/ling/ling_main.cu:1765-1766` (QUIT arms every *live* cut), `:1806` (the loop ends when `acts` is empty).
-GEN lines sitting in `waiting` (the queue filled at :1785 when no conversation was free) are never admitted and
-never answered, yet `serve/server.py:2694-2717` drains each caller's queue for `DRAIN_S` waiting for that
-`DONE <rid>`, and only then says "the engine did not say it had ended". A QUIT should answer every queued line
-with the refusal pair it already has (`ERR <rid> ... / DONE <rid> 0 ... cancel`, as `refuse` does at :1606-1611)
-before the loop breaks.
+### RF3 (note, accepted) - the documented stop-loss window
+The F2 race it documents (:627-630, FIX-REPORT F2) is real as described: a GEN line popped at :1886 /
+:1933 (`next_now`/`next`, :765-785) is only marked pending at :1868-1869, and `unmark_pending` runs after
+the admit's arm (:1873, :1926) - a `STOP <rid>` landing inside those few instructions is dropped like an
+unhonoured stop, which `serve/server.py:2701`'s bounded drain absorbs. Fine as taken; naming it here so
+the window's existence is not mistaken for an oversight.
 
-### F4 (low) - `set_images` is skipped for plain GENs in the multi loop (solo does not skip)
-`src/ling/ling_main.cu:1723-1728` calls `model.set_images(...)` only inside `if (!a.cli_pics.empty())`; solo calls
-it for every request (`src/ling/ling_main.cu:1991`), so solo's image list is replaced per turn. A text turn
-landing on a conversation whose earlier turn carried pictures therefore keeps those pictures in the bound state
-(`src/ling/ling_model.cu:6230-6231`). Harmless today - a stale `im.start` stands below the read position, so its
-rows clip out at `src/ling/ling_model.cu:4851-4864`, and the mrope table it triggers (`:4677`) degenerates to the
-diagonal positions the same conversation already uses because `rope_delta_ != 0` (`:4711-4718`) - but it is a
-path solo does not take. Call `set_images` unconditionally (empty vector when the request has no pictures).
+### RF4 (note) - the GPU TUs could not be compile-checked here either
+`command -v nvcc hipcc` is empty in this session (rc=1), as in both previous rounds: the CUDA compiles of
+`ling_main.cu` / `ling_model.cu` remain the manager's gate (REPORT item 1). What CPU *did* cover here: the
+CI `c++ -std=c++20 ... -Werror -pthread -Isrc/ling -Isrc/ds4` line (`.github/workflows/tests.yml:66`)
+compiles `ling_conv_pick.hpp` and `ling_elastic.hpp` through the unit test and passes; `serve/` and `tools/`
+modules below are green; `serve/test_new_engines_ui.py`'s `deepest_prefix_snap == 4` source pin matches the
+current file (:1322, :1705, :2030, :2182).
 
-### F5 (low) - `--parallel` is accepted outside `--serve`
-`src/ling/ling_main.cu:2516` parses it for every mode; a one-shot run then allocates the extra conversations'
-KDA state/conv-history buffers, drafter hidden rings, graph sets and KV spans (`src/ling/ling_model.cu:2523-2556`,
-`:343-378`) and uses conversation 0 only. Refuse it (or clamp to 1) when `--serve` is absent; the usage line at
-:2412 already says it is a serve option.
+## The previous round's findings - all verified worked
 
-### F6 (low) - a bare `STOP` in multi leaves a live-but-deaf engine
-`src/ling/ling_main.cu:644-649` sets `stop_all` permanently; every later request is cancelled the moment it is
-admitted (:1653-1655), yet the loop keeps serving lines forever. The report lists this as a taken decision (the
-server writes bare forms only on stop/restart paths, `serve/server.py`), which is fair for the server, but a
-manual or third-party bare STOP now needs a restart. Consider ending the multi loop (rc 0) once every request has
-written its DONE after a bare STOP - the same close shape QUIT already has.
+- **F1 - fixed** (`246ced555`): the pick is the pure `ling::pick::pick_conv` (`src/ling/ling_conv_pick.hpp:37-54`:
+  deepest strict prefix with pictures agreeing - `ling_restore.hpp`'s rule - ties to the first slot; else
+  empty; else LRU; all-busy -1), and `admit` gates the set-aside on `!pk.reuse`
+  (`src/ling/ling_main.cu:1663-1677`), so the reuse test at :1700-1703 sees the tokens. The pass-1
+  prefix test, the strictness (`size >= ids.size()` excluded) and the tie rule all match solo's
+  `can_reuse_live` (:2023-2026). RF1 above is the bug that then *does* happen on this path.
+- **F8 - fixed**: `test_conv_pick_rule` pins the whole table (all-busy, deepest-wins-as-reuse, tie, whole
+  prompt, pictures split, prefix-beats-LRU, empty-beats-full, LRU-skipping-busy); run here, PASS.
+- **F2 - fixed** (`ca47aed02`): `pending_rids` + the `q` scan make the reader's existence question three-part
+  (`:631-653`), the reader drops a line naming nobody (`:715-733`) and still writes no output; the
+  arm-then-check sequence at `in.arm` (:632-635) + `:1691-1694` is race-free (reader pushes to the lists and
+  arms under one lock acquisition; either order arms the cut). `forget` (:666-671) precedes `erase_done`
+  (:1788-1797) and the reader dereferences cut pointers only under the mutex, so no stale-Act write is
+  possible. Remaining nits: RF2 and RF3.
+- **F3 - fixed** (`0c490c765`): `quit_seen`/`closing()` drains `waiting` through `refuse_queued` at
+  :1892-1900 (:1811-1837), the ERR+DONE pair matches `refuse`'s field-for-field, bad-syntax and rid-less
+  lines get the same answers admit gives, pending marks are released (:1833-1834); a post-QUIT GEN is
+  admitted-cut via `stop_all` and writes its own DONE (:1693 reads `stop_all` through `stopped`).
+- **F4 - fixed** (`48789f398`): `model.set_images(std::move(mimgs))` is now unconditional at :1770 (after
+  the vision-failure early return), empty included, mirroring solo's :2087; the `q.start >= reused` filter
+  (:1741) matches solo's (:2066), and `restore_kda_snapshot` clearing `images_` makes the order safe.
+- **F5 - fixed** (`fa643f34c`): `--parallel` without `--serve` is refused before anything loads
+  (:2663-2670, rc 2 + usage); the usage line (:2508) already said serve-only.
+- **F6 - fixed** (`386fb7b4f`): `closing()` (:760-763) and the `next()` wake predicate (:768) end an idle
+  multi loop on a bare STOP, the busy loop takes the same drain+break shape as QUIT (:1892-1900), solo
+  never sets `multi`/`stop_all`. Checked the server side: the bare writer (`serve/server.py:2751`, called
+  from the restart path :4269 and shutdown :11609) is always followed by `close()`/`restart()`, which
+  tolerate an engine that has already exited (`OSError` guards, `poll` loop, `restart()` kills the dead pid);
+  no request-serving path writes the bare form while a multi engine keeps serving.
+- **F7 - unchanged environment**: see RF4. The extracted-`ServeLines` smoke (`scratch/serve_lines.inc`) does
+  not cover the loop's lambdas either; the loop body is line-checked here as the only remaining review.
 
-### F7 (low) - the report's CUDA compile claims are not reproducible on this box
-No `nvcc` in this session's PATH (nor a login shell's), so the four `nvcc` TU compiles the REPORT table claims
-could not be re-run here. The coder's artifacts back it (`scratch/ling_model.o`, `scratch/ling_main.o`, 12-02
-14:27/14:28, i.e. after the step-3/4-5 commits), and the manager's GPU list item 1 (CUDA build, HIP build, full
-ctest) is the real gate. Recorded so nobody reads this review as a compile re-verification.
+## Checks that came out clean (this round, current HEAD)
 
-### F8 (low) - the multi loop's rules are pinned by strings, not by behaviour
-The two host-testable rules are properly unit-tested (`tests/ling_unit_test.cpp:916-951` the rid forms,
-`:1059-1106` the per-conversation spans, both re-run here), and the Python side pins the built READY/PP strings
-(`serve/test_server.py:1657-1663`, `serve/test_new_engines_ui.py:500-505`). But conversation picking, the keep
-rule per rid and the QUIT drain live inline in `ling_main.cu` and are only reachable with a card, which is how
-F1 survived a green CPU suite. `ling_serve_wire.hpp` is the precedent: move `pick_conv`'s rule (and the
-set-aside decision of F1) into a small pure header and pin it in `tests/ling_unit_test.cpp`.
-
-## Checks that came out clean
-
-- **Feature off (`--parallel` absent) unchanged.** `Options::parallel` defaults to 1
-  (`src/ling/ling_model.hpp:106-108`); `conv_init` returns at once (`src/ling/ling_model.cu:2523-2524`), `conv_bind`
-  never runs and returns at once below two conversations (`:2567-2568`), `reserve_span_multi(..., 1)` is
-  byte-identical to `reserve_span` (pinned by `tests/ling_unit_test.cpp:1063-1068`), `kv_backed` is a one-entry
-  vector (`src/ling/ling_model.hpp:381`) indexed by `bound_conv_ == 0`, the graphs are `gsets[0]` with the old
-  fields, and the multi block is behind `if (nconv > 1)` (`src/ling/ling_main.cu:1152`) which `return`s, so the
-  solo loop below is the one that ran before. The READY word is built as a string and prints the same bytes
-  (`src/ling/ling_main.cu:1062-1066`), and the solo stderr banner's added `%s` is empty. `ServeLines`' solo branch
-  is untouched and still lock-free (`:685-707`). The one deliberate output change on the OFF path is the
-  `new_read=` / `read_ms=` pair appended to the two solo PP lines (`:2026-2027`, `:2121-2123`) - that is plan item
-  4 (PLAN-l9.md step 4), it rides behind the unchanged positional fields, and `serve/server.py:2120-2136`
-  (`_pp_read_fields`) ignores anything without `=`.
-- **Locks.** One non-reentrant `std::mutex` in `ServeLines` (`src/ling/ling_main.cu:603`). Every multi field is
-  reached under it (`arm/stopped/paused/forget/stop_all_and_arm`, :621-649); the only helper that assumes the lock
-  is private and is called exactly twice, both inside a `lock_guard` scope (:687-690, :698-701); no call path
-  acquires it twice. `cut_flags` lifetime is safe: `forget(rid)` (:637) removes the `Act::cut` pointer under the
-  lock before `erase_done()` (:1749-1758) can free the `Act`.
-- **Threads and stdout.** The reader thread (:673-721) does no output at all; every `printf`/`fflush` of T/PP/
-  DONE/STAT/ERR is on the loop's own thread, so a request's lines cannot interleave with another's, and each
-  line is flushed before the next.
-- **The wire matches what the server sends and reads.** `multi=` parse `serve/server.py:1725`; per-request
-  routing `serve/server.py:1925-1959` (`T/LP/PP/DONE/ERR <rid>`, STAT handled centrally); multi PP field order
-  `serve/server.py:2660-2680` against `src/ling/ling_main.cu:1363-1367`; DONE's ten fields after the rid against
-  `_parse_done` (`serve/server.py:2138-2145`) - `d_acc`/`d_off` land in `drafts_accepted`/`drafts_offered` in the
-  same order solo prints them (`src/ling/ling_main.cu:2386-2387` vs `:1260-1261`); `GEN ... rid=<id>` sent at
-  `serve/server.py:2590`, parsed at `src/ling/ling_main.cu:821-822`. Ling says no `RESUME` line in solo or multi,
-  so its PP `reused` field remains the base the server uses - unchanged.
-- **Generated file.** `serve/qfn_engine.py`, `serve/server.py` and `engines/qfn/serve/server.py` are not in the
-  range at all; the generator's only input is `engines/qfn/serve/server.py`
-  (`tools/saguaro/extract_qfn_engine.py:10`), and re-running it into `scratch/qfn_engine.gen.py` reproduces
-  `serve/qfn_engine.py` with a zero-line diff - nothing was hand-edited and no re-extract is owed.
-- **Per-conversation model state.** `kv_back_gpu`/`kv_unback_gpu` filter by `rg.conv == bound_conv_`
-  (`src/ling/ling_model.cu:403`, `:470`) and both index `kv_backed[bound_conv_]` only where `elastic_kv_` is on
-  (the vector is sized in `kv_reserve_gpu`, `:378`; the two `kv_backed` reads in `kv_conv_advance` :650 and
-  `restore_kda_snapshot` :6465 sit inside `if (elastic_kv_)`). `reset()` (:2487-2516) touches only the bound
-  conversation's `state`/`conv_state` and the host-side fields, so setting one conversation aside cannot unback
-  another's rows. `conv_bind` parks/picks the rope level, `conv_hi_`, `conv_mrope_`, the drafter's history and
-  ring, and the pictures by move, repoints the MLA rows to `el_kv + s * kv_rpc`, and re-applies the rope level
-  after a stream sync (:2592-2620); the extra conversations' buffers are sized exactly as the load sizes
-  conversation 0's (`:2526-2528` vs `:831-836`, equal because `--parallel` refuses `--tp`, so `tp_h`/`tp_di` are
-  the full widths, `:1166-1177`), and `ling_fit.py`'s `KDA_STATE_GIB` matches the same two expressions
-  (`tools/ling_fit.py:54`). `--parallel > 1` refuses no-elastic, `--tp` and a layer split before any of it is
-  allocated (`src/ling/ling_model.cu:1275-1284`).
-- **Planner and setup.** `max_parallel`'s budget is literally `plan()`'s pool budget (`tools/ling_fit.py:313` vs
-  `:207`), and it returns 1 off the one-GPU shape or when the trunk does not fit; the page mirrors the ik2 rule
-  (bounds 1..8, refuses >1 on a multi-GPU config, `serve/models.py:706-710` vs the ik2 branch at :751-752) - the
-  memory bound lives in the setup only, consistent with ik2. `ling_parallel` (`saguaro.py:10519-10537`) is called
-  with the same effective inputs from `set_up_ling` (:10734) and `write_config_ling` (:10613-10616):
-  `free_before_pool_gib` does not depend on `gguf_gib`/quant (`tools/ling_fit.py:197-204`), so the setup's number
-  and the written flag cannot disagree.
-- **Docs.** `docs/LING.md:82-89`/`:119-122`, `docs/MODELS.md:39`/`:267-272` and the 1.2.8 CHANGELOG entry match
-  the code (one GPU, interleaved not batched, `SAGUARO_LING_READ_PIECE` 4096, the three refusals) and the numbers
-  the tests pin (`tools/test_ling_fit.py:188-208`: 8 at 8K/32K, 5 at 131K, 3 f16 / 4 q8 at 262K, 1 on 8 GB at
-  131K).
-- **Paths and secrets.** The only out-of-tree paths in the diff are prose in `PLAN-l9.md:12-13` and the restored
-  `ref/REPORT-a2-parity-127.md:1` naming the worktrees the run was forbidden to read (and did not read); the one
-  `/tmp` use is the manager's card script's own temp folder (`scratch/card-test-l9-ling-parallel.sh:21`). No key
-  material anywhere (`--api-key` appears only as a known-flag *name*, `tools/test_ling_fit.py:91`).
-- **The card script** (never run here) is `bash -n` clean and checks the right things; three small notes for the
-  manager: `V=(${MMPROJ:+--mmproj "$MMPROJ"})` + `"${V[@]}"` under `set -u` needs bash >= 4.4; the fairness check
-  at :77 compares the short answer against the *last* `PP 1` line, so it passes trivially if the long read
-  finished first; the grep at :48 is a no-op.
+- **Feature off unchanged.** `Options::parallel` defaults 1 (`src/ling/ling_model.hpp:106-108`); `conv_init`
+  returns at once (`src/ling/ling_model.cu:2523-2524`); `conv_bind` is a no-op below two conversations
+  (:2567-2568); `reserve_span_multi(..., 1)` is pinned equal to `reserve_span` (`test_elastic_kv_reservation_per_conversation`,
+  re-run here); `kv_backed` is a one-entry vector indexed by `bound_conv_ == 0`, `kv_back_gpu`/`kv_unback_gpu`
+  filter on `rg.conv == bound_conv_` (:403, :470) and every solo region is conv 0; graphs are `gsets[0]`
+  (one set assigned for solo, `ling_model.cu` Model ctor); `kv_rpc`/`el_tmp` are inert at n_conv 1. The
+  reader's solo branch is byte-identical to 9032fa041 (Stop/Pause stores, no lists); `next()` only gains
+  `!(multi && stop_all)`, which solo never triggers; the multi block sits behind `if (nconv > 1)` (:1194)
+  and returns. The one deliberate OFF-path output change is `new_read=`/`read_ms=` on the two solo PP lines
+  (:2122, :2217) - plan step 4 - behind unchanged positional fields, source-pinned by
+  `serve/test_server.py` `MayaOwnReadFields` (217 OK here).
+- **Locks.** One non-reentrant `std::mutex` (`ling_main.cu:604`); every multi accessor is a leaf
+  (`arm/mark_pending/unmark_pending/rid_known_locked/stopped/paused/forget/stop_all_and_arm/closing/next/next_now`
+  :632-785); the only lock-assuming helper is private, `arm_cut_locked` (:681-688), called only from reader
+  scopes already holding the lock; nothing acquires the mutex twice.
+- **Threads / stdout.** The reader thread (:701-754) performs no output; every T/PP/DONE/ERR/STAT printf and
+  fflush is on the loop thread, one line at a time - a request's lines cannot interleave with another's.
+- **The wire.** `multi=` parse, `GEN rid=`, `<rid>`-tagged lines, per-rid STOP/PAUSE against
+  `serve/server.py` (:1725, :1925-1959, :2575+, :2628, :2660-2680, :2694-2717, :2736-2758) - as mapped by
+  the previous round and re-checked at the fix sites; `serve/test_multi` (15), `serve/test_fair` (14),
+  `serve.test_lost_read` (3) pass. DONE's ten post-rid fields match `_parse_done`; the cancel pair printed by
+  refuse/quit paths keeps the same shape.
+- **Per-conversation model state.** `conv_bind` parks/picks rope level+delta, `conv_hi_`/`conv_mrope_`, the
+  drafter's `mtp_tokens_`/`mtp_done_`/prompt-hidden ring/pictures by move, repoints KDA buffers, MLA rows at
+  `el_kv + s * kv_rpc` and the drafter pair at `kv_drafter_reg + s * kv_rpc` (spans concatenate in
+  conversation order, pinned by the elastic unit test), re-applies the rope level after a stream sync; the
+  hidden ring needs no cursor (it is indexed by `pos % kRing`, `ling_model.cu:6096`). The three refusals
+  (no elastic KV, `--tp`, layer split) run before any allocation.
+- **Planner / setup / page.** `max_parallel` bounds the caches to a third of the single plan's pool budget
+  with a 0.5 GiB floor, 1 off the one-GPU shape (`tools/ling_fit.py`); `ling_parallel` is called with the
+  same effective inputs from `set_up_ling` and `write_config_ling`, and only `--serve` configs get the flag;
+  the page mirrors the ik2 rule and refuses >1 across GPUs. `tools.test_ling_fit` (13) /
+  `tools.test_setup_ling` (35) pass.
+- **Generated file.** `serve/server.py`, `engines/qfn/serve/server.py` and `serve/qfn_engine.py` are not in
+  the range at all; re-running the generator (its only input,
+  `tools/saguaro/extract_qfn_engine.py:10`) inside a scratch tree reproduced `serve/qfn_engine.py` with a
+  zero-line diff - nothing hand-edited, no re-extract owed.
+- **Paths and secrets.** Out-of-tree paths in the diff are only prose (PLAN-l9.md's worktree names, the
+  restored `ref/` report, the card script's own temp folder); `--api-key` appears only as a known-flag name
+  (`tools/test_ling_fit.py`). No key material.
+- **Card script** (never run here): `bash -n` clean; the bash >= 4.4 gate and the removed no-op grep are
+  in; section 10 does the live-slot-reuse check F1 asked for (but see RF1 for what it must additionally
+  compare).
 
 ## CPU runs done here (one module at a time, no GPU, no server started)
 
 | run | result |
 |---|---|
-| `c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp` (the CI line, `.github/workflows/tests.yml:66`) + `scratch/ling_unit_test` | **ALL ling_unit_test PASSED** (the rid-form section and `test_elastic_kv_reservation_per_conversation` included) |
+| `c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp` (the CI line) + `scratch/ling_unit_test` | **ALL ling_unit_test PASSED** (incl. `test_conv_pick_rule`, `test_elastic_kv_reservation_per_conversation`) |
 | `tools.test_ling_fit` | **13 OK** |
 | `tools.test_setup_ling` | **35 OK** |
-| `tools.test_maya_parallel` (PARALLEL_FAMILIES gained `ling`) | **11 OK** |
-| `serve.test_server` | **217 OK** |
 | `serve.test_priority` | **101 OK** |
+| `serve.test_server` | **217 OK** |
 | `serve.test_multi` | **OK** |
 | `serve.test_fair` | **14 OK** |
 | `serve.test_lost_read` | **3 OK** |
-| `serve.test_new_engines_ui` (a module this diff changes) | **OK** |
-| `serve.test_models` (`serve/models.py` is changed here) | **64 OK** |
-| `tools.test_models_doc`, `tools.test_settings_doc`, `tools.test_api_doc`, `tools.test_docs_new_engines` (this diff changes the docs) | **OK** |
-| `py_compile` of `saguaro.py`, `serve/models.py`, `tools/ling_fit.py` and the four changed test modules | clean |
-| `tools/saguaro/extract_qfn_engine.py` re-run into `scratch/` | byte-identical to `serve/qfn_engine.py` |
+| `py_compile` of the seven touched Python files | clean |
+| generator re-run in a scratch tree | `serve/qfn_engine.py` byte-identical |
+| `bash -n scratch/card-test-l9-ling-parallel.sh` | clean |
 
-Not run here: `nvcc` (absent from this session's PATH - see F7), `tools/check_pre75.py` /
-`tools/check_hip_compat.py` (named by the REPORT, not by PLAN-l9.md step 9's list), and every GPU item in
-REPORT-l9-ling-parallel.md's manager list - which stands, with one addition for the card pass: after F1 is
-fixed, `scratch/card-test-l9-ling-parallel.sh` should gain a section that sends the *same* chat twice over one
-`--parallel 2` session and expects the second read's `PP`/`DONE` to report `reused > 0` without a
-`--restore-dir` (that is the live-slot reuse F1 breaks, and the only thing that would have caught it on a card).
+Not run here: `nvcc`/`hipcc` (absent - RF4), and the plan-step-9-external modules the previous round ran
+(`tools.test_maya_parallel`, `serve.test_models`, `serve.test_new_engines_ui`, the four doc tests) - their
+inputs are unchanged since that run; only the plan's list was run this round.
+
+## GPU tests left to the manager (nothing here touched a card)
+
+1. The REPORT's list stands in full: CUDA build + HIP build + full `ctest` (RF4: this box could not
+   compile any CUDA TU, `ling_main.cu`/`ling_model.cu` included); `scratch/card-test-l9-ling-parallel.sh`
+   sections 1-10; the through-the-server pass (setup answers-at-once line, two concurrent POSTs, monitor
+   figures, PAUSE fair slices, watchdog); the memory shapes; the YaRN / pictures / STOP-mid-round edges.
+2. For RF1 (blocking until fixed, then as the fix's check): one `--parallel 2` session, no restore dir -
+   ask chat A a question, let it answer, then send its own next turn (prompt + its answer + suffix) and
+   compare the *answer text* against the same two-turn chat run solo (`--parallel` absent). With the bug
+   both turns answer but the reused turn's text diverges (KDA double-feed); after the fix it must match at
+   `temperature 0`, `reused > 0`, and the reused read's PP lines must show `new_read` starting near 0, never
+   a wrapped huge value.
+3. The fix round's six card watches (FIX-REPORT "Left to the manager" 2): bare-STOP exit rc 0, QUIT-with-queue
+   three DONEs, late `STOP 999` inertness, pictures-then-text on one conversation, one-shot `--parallel 2`
+   refusal, SIGINT rc - plus RF2's `STOP 5`-while-`rid=50`-queued retention if the token-match nit is taken.
 
 ## Files this review read or wrote
 
-Read: the range's diff, the plan/report pair, `ref/REPORT-a2-parity-127.md`, the changed sources and tests,
-`serve/server.py`'s multi path, the generator. Written: this file. Scratch: `scratch/review/*.diff`,
-`scratch/review/unit_run.log`, `scratch/ling_unit_test`, `scratch/qfn_engine.gen.py`, `scratch/pyc_*.pyc`. No
-other file changed, nothing committed but this report, no GPU touched, no path outside the worktree read or
-written.
+Read: the range's diff, PLAN-l9-ling-parallel.md / PLAN-l9.md / REPORT-l9-ling-parallel.md / FIX-REPORT.md,
+the previous REVIEW-RESULT.md (at 8429fb4b5), the changed sources, tests and docs, `serve/server.py`'s
+multi path, the generator, the card script (never run). Written: this file (overwriting the previous
+review, the house way for this file). Scratch (untracked): `scratch/ling_unit_test`,
+`scratch/unit_run.log`, `scratch/review_model.diff`, `scratch/review_wire.diff`, `scratch/review_tests.diff`,
+`scratch/review_py.diff`, `scratch/gentree/**` (the generator reproduction). No other file changed or
+committed, no GPU touched, no path outside the worktree read or written.
