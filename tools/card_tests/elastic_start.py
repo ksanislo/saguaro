@@ -42,7 +42,11 @@ def elastic_evidence(engine_log: str) -> dict:
     """The engine's elastic words: its lines, whether one says the start is OFF, and its grow / refusal
     counts.  Recorded log snippets are what the CPU test feeds this."""
     lines = [ln for ln in engine_log.splitlines() if "elastic" in ln.lower()]
-    off = [ln for ln in lines if "kv=off" in ln or "off:" in ln.lower() or " off" in ln.lower()]
+    # the OFF words the engines actually say: ling's `kv=off (no CUDA virtual memory management)`
+    # (src/ling/ling_model.cu:1259), hy4's `NOTE elastic KV rows off: ...` (src/hy4/hy4_model.cu:4312).
+    # A loose " off" substring would false-FAIL an elastic line that merely mentions some other switch
+    # being off (a future "... dropout off" start).
+    off = [ln for ln in lines if "kv=off" in ln or "off:" in ln.lower() or "rows off" in ln.lower()]
     on = [ln for ln in lines if ln not in off]
     return {"lines": lines, "off_lines": off, "said_on": bool(on),
             "grow_lines": [ln for ln in engine_log.splitlines() if GROW_RE.search(ln)],
@@ -121,6 +125,7 @@ def elastic_verdict(res: dict) -> tuple:
          if res["before"] and res["after"] and res["before"].get("kv") is not None else
          (f"used {res['before']['used']} -> {res['after']['used']}" if res["before"] and res["after"] else ""))
     line = (f"elastic line: {ev['lines'][-1].strip()[:120] if ev['lines'] else 'none said'}; "
+            f"said on: {ev['said_on']}; "
             f"VRAM after load {res['before'] and res['before']['used']} / after the read "
             f"{res['after'] and res['after']['used']} ({g}, source "
             f"{res['before'] and res['before']['source']}); read {res['prompt_tokens']} tokens answered "

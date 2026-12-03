@@ -346,6 +346,13 @@ class ElasticParsing(unittest.TestCase):
                                              "granule: out of memory\n")
         self.assertEqual(len(ev2["refuse_lines"]), 1)
 
+    def test_a_loose_off_word_does_not_condemn(self):
+        # only the engines' own OFF words condemn (kv=off / "rows off:" / "off:"); an elastic line
+        # that merely mentions another switch being off stays an on line
+        ev = elastic_start.elastic_evidence("ling elastic: kv=on yarn=off, expert dropout off\n")
+        self.assertEqual(ev["off_lines"], [])
+        self.assertTrue(ev["said_on"])
+
     def test_an_off_line_condemns_the_start(self):
         for log in (self.LING_OFF, self.HY4_OFF):
             ev = elastic_start.elastic_evidence(log)
