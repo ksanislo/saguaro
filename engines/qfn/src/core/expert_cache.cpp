@@ -2,8 +2,9 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/expert_cache.hpp"
 
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without SAGUARO_USE_HIP
+// #533's segmented cache: CUDA's driver VMM (cuMem*) on NVIDIA; everywhere else (HIP: the RDNA backend, and the gfx906
+// compat build of PR #638, which compiles this file as HIP without SAGUARO_USE_HIP) the same segments through vmm.hpp's
+// range - hipMemAddressReserve / hipMemCreate / hipMemMap / hipMemSetAccess where the card does them, else the static cache
 #if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906) || defined(SAGUARO_GPU_METAL)
 #define STRATA_EC_NO_VMM 1
 #endif
@@ -295,11 +296,83 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
 }  // namespace
 #endif
 
+#if defined(STRATA_EC_NO_VMM)
+// the segments through vmm.hpp (HIP): segment i is the range's chunks [first_chunk(i), +seg_size_[i] / G).  ROCm takes
+// memory back only in whole allocations (one hipMemCreate a chunk, glm_multi.cu's rule), so a segment is its chunks.
+bool ExpertCache::map_seg(size_t i) {
+    const uint64_t G = seg_range_->granularity();
+    const int64_t c0 = (int64_t) ((uint64_t) i * (uint64_t) seg_ / G), c1 = c0 + (int64_t) ((uint64_t) seg_size_[i] / G);
+    if (seg_range_->map_range(c0, c1, [] { return (VmmChunk) 0; })) return true;
+    for (int64_t c = c0; c < c1; ++c) vmm_chunk_free(seg_range_->unmap(c));   // (a segment is mapped whole or not at all)
+    return false;
+}
+bool ExpertCache::unmap_seg(size_t i) {
+    const uint64_t G = seg_range_->granularity();
+    const int64_t c0 = (int64_t) ((uint64_t) i * (uint64_t) seg_ / G), c1 = c0 + (int64_t) ((uint64_t) seg_size_[i] / G);
+    bool ok = true;
+    for (int64_t c = c0; c < c1; ++c) {
+        vmm_chunk_free(seg_range_->unmap(c));
+        ok = ok && !seg_range_->mapped(c);
+    }
+    return ok;
+}
+#endif
+
+bool ExpertCache::segments_available(std::string& why) {
+#if defined(STRATA_EC_NO_VMM)
+    if (vmm_available() && vmm_granularity() > 0) return true;
+    why = vmm_reason();
+    return false;
+#else
+    const Vmm& v = vmm();
+    int dev = 0, supported = 0;
+    CUdevice cu = 0;
+    if (v.ok && cudaGetDevice(&dev) == cudaSuccess && v.device_get(&cu, dev) == CUDA_SUCCESS &&
+        v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS && supported)
+        return true;
+    (void) cudaGetLastError();
+    why = "the driver's virtual memory management is not offered by this GPU or driver";
+    return false;
+#endif
+}
+
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
-    (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
-    return false;
+    const uint64_t g = vmm_granularity();
+    if (!vmm_available() || g == 0) {
+        err = std::string("ExpertCache: no virtual memory for a segmented expert cache: ") + vmm_reason();
+        return false;
+    }
+    const uint64_t total = (want + g - 1) / g * g;
+    seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
+    auto r = std::make_unique<VmmRange>();
+    r->set_va_tag("expert cache segments (vram-elastic)");   // (SAGUARO_DEBUG_VA: the owner in the op lines)
+    if (!r->reserve(total) || r->granularity() != g) {
+        err = std::string("ExpertCache: cannot reserve the address range of the segmented expert cache: ") +
+              vmm_last_error();
+        return false;
+    }
+    base_ = r->base();
+    reserved_ = total;
+    seg_range_ = std::move(r);
+    for (uint64_t at = 0; at < total; at += (uint64_t) seg_) {
+        segs_.push_back(0);
+        seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, total - at));
+    }
+    for (size_t i = 0; i < segs_.size(); ++i) {
+        if (!map_seg(i)) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
+                          "segmented cache could not be allocated (%s)", i + 1, segs_.size(),
+                          (double) seg_size_[i] / 1073741824.0, vmm_last_error());
+            err = buf;   // ("cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure)
+            release_segmented();
+            return false;
+        }
+        segs_[i] = 1;   // (a marker: the segment's chunks are the range's to hold)
+        mapped_segs_ = (int64_t) i + 1;
+    }
+    return true;
 #else
     const Vmm& v = vmm();
     int dev = 0, supported = 0;
@@ -349,7 +422,10 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-#if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_EC_NO_VMM)
+    if (base_ != nullptr && seg_range_) strata::core::device_sync();
+    seg_range_.reset();   // unmaps and frees every chunk still mapped, then the addresses
+#else
     const Vmm& v = vmm();
     if (base_ != nullptr) strata::core::device_sync();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
@@ -387,11 +463,6 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-#if defined(STRATA_EC_NO_VMM)
-    (void) keep_bytes;
-    return false;
-#else
-    const Vmm& v = vmm();
     int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
     if (keep >= mapped_segs_) return true;
@@ -399,6 +470,21 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+#if defined(STRATA_EC_NO_VMM)
+    for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
+        if (!unmap_seg((size_t) i)) {
+            err = std::string("the driver refused to release an expert-cache segment: ") + vmm_last_error();
+            mapped_segs_ = i + 1;   // (this segment is partly mapped: it counts as mapped, and its slots stay out)
+            live_slots_ = slots_within(mapped_bytes() - seg_size_[(size_t) i]);
+            return false;
+        }
+        segs_[(size_t) i] = 0;
+        mapped_segs_ = i;
+    }
+    live_slots_ = slots_within(mapped_bytes());
+    return true;
+#else
+    const Vmm& v = vmm();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         const CUdeviceptr p = va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_);
@@ -422,8 +508,21 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         return false;
     }
 #if defined(STRATA_EC_NO_VMM)
-    (void) want_bytes;
-    return false;
+    int64_t at = mapped_bytes();
+    while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
+        const size_t i = (size_t) mapped_segs_;
+        if (!map_seg(i)) {
+            (void) cudaGetLastError();
+            err = std::string("the driver has no VRAM for another expert-cache segment: ") + vmm_last_error();
+            live_slots_ = slots_within(mapped_bytes());
+            return false;
+        }
+        segs_[i] = 1;
+        at += seg_size_[i];
+        ++mapped_segs_;
+    }
+    live_slots_ = slots_within(mapped_bytes());
+    return true;
 #else
     const Vmm& v = vmm();
     int dev = 0;
@@ -468,6 +567,7 @@ bool g_cache_vmm = false;   // set_vmm
 }  // namespace
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
+bool ExpertCache::vmm_requested() { return g_cache_vmm; }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
@@ -505,7 +605,15 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
+    std::string seg_why;
+    if (seg_req_ > 0 && !segments_available(seg_why)) {   // the static cache, said once (the auto retry reopens)
+        static bool said = false;
+        if (!said)
+            std::fprintf(stderr, "saguaro: the expert cache cannot be resized live (%s): it is one allocation, as "
+                                 "without --vram-elastic\n", seg_why.c_str());
+        said = true;
+    }
+    if (seg_req_ > 0 && seg_why.empty()) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)

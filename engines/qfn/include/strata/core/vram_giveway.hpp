@@ -186,3 +186,8 @@ private:
 };
 
 }  // namespace strata::core::giveway
+
+// the top-level tree's engines (GLM, ...) name it under their own namespace (include/maya/core/vram_giveway.hpp)
+namespace maya::core {
+namespace giveway = ::strata::core::giveway;
+}

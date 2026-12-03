@@ -50,6 +50,8 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "../core/conversation_copy.hpp"   // (PLAN-p125k: the narrowed park/restore wait, `narrow_sync`)
 #include "strata/core/resident_policy.hpp"
 #include "strata/core/vram_policy.hpp"
+#include "strata/core/vram_giveway.hpp"   // SAGUARO_VRAM_GIVEWAY: the give/take policy
+#include "strata/core/vram_others.hpp"    // ...and the card sampler (sysfs + fdinfo, NVML)
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -250,6 +252,15 @@ int elastic_slots_mode() {
 bool elastic_give_env() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_ELASTIC_SLOTS_GIVE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+// SAGUARO_VRAM_GIVEWAY=1 (opt-in until card-tested): the expert cache gives VRAM to the other programs on its card as they
+// grow, coldest experts first, and takes it back once they have left it free a while (strata/core/vram_giveway.hpp)
+bool giveway_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_VRAM_GIVEWAY");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
@@ -1072,7 +1083,7 @@ void usage() {
                  "                       write a whole snapshot that the next turn drops (default 0 = park every turn)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
-                 "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
+                 "  --vram-elastic       --serve (#533, opt-in, NVIDIA + AMD): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
@@ -7406,17 +7417,22 @@ int main(int argc, char** argv) {
                              "state is carved whole for --max-context %lld, as before P124e\n",
                      primary_device, why, (long long) o.max_context);
     }
+    // SAGUARO_VRAM_GIVEWAY: one GPU whose cache gives through no VMM range of its own (no VRAM follow, no --kv-grow, no
+    // elastic slots) gets the segments, so the give-way has something to resize; elsewhere the give path does it
+    if (giveway_env() && !o.vram_elastic && o.serve && !multi_gpu && o.batch == 0 && !vram_follow_on &&
+        !strata::core::ExpertCache::vmm_requested() && o.peer_device < 0) {
+        std::fprintf(stderr, "saguaro generate: SAGUARO_VRAM_GIVEWAY: the expert cache in segments (--vram-elastic)\n");
+        o.vram_elastic = true;
+    }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
-    // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
+    // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.  NVIDIA and HIP (ROCm 6+ VMM;
+    // the cache falls back to one allocation, said once, where the card does not do it)
     if (o.vram_elastic) {
         const char* why = !o.serve ? "it works between requests of --serve"
                         : multi_gpu ? "a layer split has a cache per GPU"
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-#if defined(SAGUARO_USE_HIP)
-        if (why == nullptr) why = "it is NVIDIA-only for now";
-#endif
         if (why != nullptr) {
             std::fprintf(stderr, "saguaro generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
@@ -13959,20 +13975,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             p.first = (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
             p.first_now = -1;   // laid out again at the next loan
         };
-        auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
-            // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
-            char* end = nullptr;
-            const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
-            const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
-            if (!bare && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
+        const bool giveway_moves = giveway_env();   // a shrink first moves hot tail experts into cold kept slots
+        int64_t seg_moved = 0;                      // (experts those moves kept in VRAM: the GIVEWAY line says it)
+        // the segmented cache may be resized now: no loan out, the commit and every tier's copies landed, the card idle
+        auto seg_ready = [&](std::string& e) -> bool {
             if (!xcache.segmented()) {
-                e = "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
+                e = "VRAM needs an engine started with --vram-elastic (one GPU, --serve)";
                 return false;
             }
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
             if (!ver.wait_commit(e)) return false;
+            apply_pending(true);                     // the adaptive tier's swaps (a decode window's) land and are applied
             adapt_quiesce();                         // the adaptive tier's swaps in flight land first (async too)
             if (!lazy_fly.empty() && !lazy_land(true, e)) {   // a lazy refill landing now could set host_res to a slot
                 return false;                         // the shrink is about to take away
@@ -13981,26 +13996,76 @@ vs.d_skip_usage = gs.d_skip_usage;
                 e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            const auto t0 = Clock::now();
-            size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
-            const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
-            const int64_t before = xcache.slots();
-            // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
-            const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
+            return true;
+        };
+        // what the cache keeps at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
+        auto seg_floor_slots = [&]() -> int64_t {
+            return std::min<int64_t>(xcache.full_slots(),
                 128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
-            std::string note;
-            if ((int64_t) free_b < want_free) {
-                const int64_t floor_b = xcache.bytes_of(floor_slots);
-                int64_t keep = mapped - (want_free - (int64_t) free_b);
-                if (keep < floor_b) {
-                    keep = floor_b;
+        };
+        // the segmented cache to `target` bytes (seg_ready first).  Smaller: the slots past what stays give their
+        // experts up - a hotter one first moves into the slot of the coldest expert the kept slots hold (SAGUARO_VRAM_GIVEWAY:
+        // coldest first), the rest become misses and compute from their RAM / file bytes as any miss does.  Larger: the
+        // segments are mapped again and their slots refilled.  `note`: what limited it.
+        auto seg_apply = [&](int64_t target, std::string& e, std::string& note) -> bool {
+            const int64_t mapped = xcache.mapped_bytes();
+            if (target < mapped) {
+                const int64_t floor_b = xcache.bytes_of(seg_floor_slots());
+                if (target < floor_b) {
+                    target = floor_b;
                     note = " (the cache keeps its smallest size: the prompt path's buffers)";
                 }
-                if (!xcache.shrink(keep, e)) return false;
-                const int64_t live = xcache.slots();
+                const int64_t live = xcache.slots(), keep_slots = xcache.slots_after_shrink(target);
+                if (giveway_moves && keep_slots < live && keep_slots > 0) {
+                    // hottest tail residents into the coldest kept slots (the prompt loan's future slots excluded)
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    const int64_t loan = pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], o.prefill_chunk);
+                    const int64_t kept_hi = std::max<int64_t>(0, keep_slots - loan);
+                    std::vector<int32_t> rank(host_res.size(), (int32_t) profile.size());
+                    for (size_t q = 0; q < profile.size(); ++q) {
+                        const size_t i = (size_t) profile[q].first * (size_t) g.n_expert + (size_t) profile[q].second;
+                        if (i < rank.size() && rank[i] == (int32_t) profile.size()) rank[i] = (int32_t) q;
+                    }
+                    auto heat = [&](size_t i) -> double {
+                        const double u = drive.d.usage.empty() ? 0.0 : (double) drive.d.usage[i];
+                        return u * 1048576.0 - (double) rank[i];
+                    };
+                    std::vector<std::pair<double, int32_t>> hot, cold;   // (heat, residency index)
+                    for (size_t i = 0; i < host_res.size(); ++i) {
+                        const int32_t sl = host_res[i];
+                        if (sl >= keep_slots && sl < live) hot.emplace_back(heat(i), (int32_t) i);
+                        else if (sl >= 0 && sl < kept_hi) cold.emplace_back(heat(i), (int32_t) i);
+                    }
+                    std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                    size_t ci = 0;
+                    int64_t moved = 0;
+                    for (const auto& [h, hi] : hot) {
+                        if (ci >= cold.size() || cold[ci].first >= h) break;
+                        const int32_t vi = cold[ci].second, vs = host_res[(size_t) vi], hs = host_res[(size_t) hi];
+                        const uint64_t bytes = lay.blob_bytes(hi / g.n_expert);
+                        ++ci;
+                        if (xcache.slot_room(vs) < bytes ||
+                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot(hs), (size_t) bytes,
+                                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            continue;
+                        }
+                        host_res[(size_t) hi] = vs;
+                        host_res[(size_t) vi] = strata::core::kNotResident;
+                        vram_evicted.emplace_back(vi, hs);   // (the tail slot, refilled on a grow)
+                        ++moved;
+                    }
+                    if (moved > 0 && strata::core::device_sync() != cudaSuccess) {
+                        e = std::string("VRAM: moving experts failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    seg_moved += moved;
+                }
+                if (!xcache.shrink(target, e)) return false;
+                const int64_t now_live = xcache.slots();
                 for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= live) {
+                    if (host_res[i] >= now_live) {
                         // the resident low-RAM mode (F1): an evicted expert the RAM copy does not hold is now in
                         // neither tier, and the miss path reads it from the model file from here on - the state
                         // --resident-budget-gib's file tier is in from the start (complement_offsets_ keeps its
@@ -14010,10 +14075,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                         host_res[i] = strata::core::kNotResident;
                     }
                 res_upload();
-            } else if (mapped < xcache.full_bytes()) {
+            } else if (target > mapped && mapped < xcache.full_bytes()) {
                 std::string gerr;
-                if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
+                if (!xcache.grow(target, gerr)) note = " (" + gerr + ")";
                 const int64_t live = xcache.slots();
+                const auto& lay = strata::kernels::cpu::expert_layout();
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
                 std::vector<uint8_t> bounce;   // a file read, when the source has no stable pointer for one
@@ -14022,19 +14088,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // segment is not remapped yet - and so do the ones after it, whatever the failure was
                     if (slot >= live || !e.empty()) { keep_out.emplace_back(i, slot); continue; }
                     const int64_t layer = i / g.n_expert;
-                    int64_t pick = i;
-                    if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                        pick = -1;
-                        float best = -1.0f;
-                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                            const size_t j = (size_t) (layer * g.n_expert + ex);
-                            if (host_res[j] >= 0) continue;
-                            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                            if (u > best) { best = u; pick = (int64_t) j; }
-                        }
+                    const uint64_t room = xcache.slot_room(slot);
+                    int64_t pick = host_res[(size_t) i] < 0 && lay.blob_bytes(layer) <= room ? i : -1;
+                    if (pick < 0) {   // back already (the adaptive tier), or too large for a slot a move gave it:
+                        float best = -1.0f;   // the layer's most-routed miss that fits
+                        if (lay.blob_bytes(layer) <= room)
+                            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                const size_t j = (size_t) (layer * g.n_expert + ex);
+                                if (host_res[j] >= 0) continue;
+                                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
+                                if (u > best) { best = u; pick = (int64_t) j; }
+                            }
                     }
                     if (pick < 0) continue;
-                    const int64_t bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                    const int64_t bytes = (int64_t) lay.blob_bytes(layer);
                     // the resident low-RAM mode (F1): an evicted expert the RAM copy does not hold is read from
                     // the file here (blob_stable: the mapping or an assembled stage buffer, the bytes the pack
                     // holds); one the copy holds (the lend region's) is read from it - the same file bytes
@@ -14065,6 +14132,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!e.empty()) return false;
             }
             relend();
+            return true;
+        };
+        auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
+            // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
+            char* end = nullptr;
+            const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
+            const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
+            if (!bare && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
+            if (!seg_ready(e)) return false;
+            const auto t0 = Clock::now();
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
+            const int64_t before = xcache.slots();
+            std::string note;
+            if ((int64_t) free_b < want_free) {
+                if (!seg_apply(mapped - (want_free - (int64_t) free_b), e, note)) return false;
+            } else if (mapped < xcache.full_bytes()) {
+                if (!seg_apply(mapped + ((int64_t) free_b - want_free), e, note)) return false;
+            }
             cudaMemGetInfo(&free_b, &total_b);
             std::fprintf(stderr, "saguaro serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
                                  "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
@@ -15108,6 +15195,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (room > 0 && fr <= budget_keep(0, made) + slots_low_water(0))
                 (void) strata::core::qsa_slot_budget_add(vdev, (uint64_t) std::min(room, holes) * G);
         };
+        std::function<void(size_t)> gw_settle;   // SAGUARO_VRAM_GIVEWAY: card k is quiet (set with the give-way below)
         auto elastic_idle = [&](size_t k, bool may_give, int skip) {
             if (!eslots_on) return;
             const strata::core::OnDevice on_k(eslot_dev(k));
@@ -15128,6 +15216,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int64_t low = slots_low_water(k);
             if (!may_give) return;
             vram_floor(k);   // (first: the budget it leaves is what is settled below)
+            if (gw_settle) gw_settle(k);   // SAGUARO_VRAM_GIVEWAY (defined below: the card is quiet here)
             if (k == 0) vlen_tick();   // (VLEND / VRECLAIM step toward their target on this quiet settle)
             strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, &made);
             if (fr < low && gv[k].lo > give_floor) {
@@ -15139,6 +15228,240 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!lent) (void) take_back(k, fr - budget_keep(k, made) - low - 16);
             }
         };
+        // ---- SAGUARO_VRAM_GIVEWAY: about once a second each card is sampled (vram_others.hpp: the whole card, and what
+        // the other processes hold) and its policy (vram_giveway.hpp) says what the expert cache gives or takes.  Two
+        // ways to resize: the give path's VMM arena (gv: the VRAM follow rule, the elastic slots - give() evicts the
+        // coldest experts, free_to_driver hands the chunks over, take_back maps and refills) or --vram-elastic's segments
+        // (CUDA0 alone: seg_apply).  Only at quiet points: idle, between requests, a solo decode window's boundary (gives
+        // only), a batch settle.  A give waits out a prompt read (its loan sits in the cache).
+        namespace gwns = strata::core::giveway;
+        struct GwCard {
+            size_t k = 0;
+            int dev = 0;
+            gwns::Policy pol;
+            std::unique_ptr<gwns::Sampler> smp = std::make_unique<gwns::Sampler>();
+            bool smp_ok = false;
+            Clock::time_point next{}, scan_next{}, said_next{};
+            gwns::Reading r;
+            gwns::Decision d;
+            std::string said, refused;     // the last GIVEWAY state said, the last refusal said
+            int64_t gave_b = 0, took_b = 0, moved = 0;
+        };
+        std::vector<GwCard> gw;
+        const bool gw_seg = !give_on && xcache.segmented();   // (the give path wins where both exist)
+        const auto gw_t0 = Clock::now();
+        static const int64_t gw_poll_ms = elastic_slots_env("SAGUARO_VRAM_GIVEWAY_POLL_MS", 1000);
+        static const int64_t gw_scan_ms = elastic_slots_env("SAGUARO_VRAM_GIVEWAY_SCAN_MS", 5000);
+        if (giveway_env()) {
+            const char* off = !o.serve ? "it runs only with --serve"
+                            : peer.valid() ? "--peer-device holds a second tier on another card"
+                            : !give_on && !xcache.segmented()
+                                  ? "the expert cache is neither in the give path's VMM range nor in segments (one GPU: "
+                                    "--vram-elastic; the HIP / CUDA virtual memory must be there - see the cache's line above)"
+                            : nullptr;
+            if (off != nullptr) {
+                std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY is off: %s\n", off);
+            } else {
+                gwns::Config base;
+                auto env_d = [](const char* k, double d) { const char* v = std::getenv(k); return v != nullptr && std::atof(v) > 0 ? std::atof(v) : d; };
+                base.hold_s = env_d("SAGUARO_VRAM_GIVEWAY_HOLD_S", base.hold_s);
+                base.margin_b = elastic_slots_env("SAGUARO_VRAM_GIVEWAY_MARGIN_MIB", base.margin_b >> 20) << 20;
+                base.take_max_b = elastic_slots_env("SAGUARO_VRAM_GIVEWAY_TAKE_MIB", base.take_max_b >> 20) << 20;
+                const int64_t reserve_env = elastic_slots_env("SAGUARO_VRAM_GIVEWAY_RESERVE_MIB", -1);
+#if defined(_WIN32)
+                const int self_pid = (int) GetCurrentProcessId();
+#else
+                const int self_pid = (int) getpid();
+#endif
+                const size_t n = gw_seg ? 1 : gv.size();
+                for (size_t k = 0; k < n; ++k) {
+                    GwCard c;
+                    c.k = k;
+                    c.dev = gw_seg ? 0 : eslot_dev(k);
+                    gwns::Config cf = base;
+                    const int64_t later = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
+                    cf.reserve_b = (reserve_env > 0 ? reserve_env : (k == 0 ? (int64_t) o.vram_reserve_mib : later)) << 20;
+                    c.pol = gwns::Policy(cf);
+                    char bus[32] = "";
+                    std::string why;
+                    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, c.dev) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        bus[0] = '\0';
+                    }
+                    c.smp_ok = c.smp->open(bus, self_pid, why);
+                    std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY on CUDA%d (%s): keeps %lld MiB free for the "
+                                         "desktop; gives the expert cache back at once as other programs grow, takes it "
+                                         "back after %.0f s of room past %lld MiB more; resizes through %s; reads the card "
+                                         "through %s\n", c.dev, bus[0] ? bus : "-", (long long) (cf.reserve_b >> 20),
+                                 cf.hold_s, (long long) (cf.margin_b >> 20),
+                                 gw_seg ? "--vram-elastic's segments" : "the give path's VMM arena",
+                                 c.smp_ok ? why.c_str() : ("the runtime's free figure (" + why + ")").c_str());
+                    gw.push_back(std::move(c));
+                }
+            }
+        }
+        // card c's cache: mapped bytes, its full size, its floor and its resize unit, and the slots that hold experts
+        auto gw_cache = [&](const GwCard& c, int64_t& live_slots, int64_t& full_slots) -> gwns::Cache {
+            gwns::Cache k;
+            if (gw_seg) {
+                k.now_b = xcache.mapped_bytes();
+                k.max_b = xcache.full_bytes();
+                k.min_b = std::min(k.now_b, xcache.bytes_of(seg_floor_slots()));
+                k.step_b = std::max<int64_t>(1, xcache.segment_bytes());
+                live_slots = xcache.slots();
+                full_slots = xcache.full_slots();
+                return k;
+            }
+            const Give& v = gv[c.k];
+            strata::core::ExpertCache& xc = *v.cache;
+            strata::core::VmmRange& r = *xc.vmm_range();
+            const int64_t G = (int64_t) r.granularity();
+            const int64_t c_floor = (int64_t) ((xc.slot_offset(give_floor) + G - 1) / G), c_lo = (int64_t) (xc.slot_offset(v.lo) / G);
+            const int64_t c_top = (int64_t) (xc.slot_offset(v.top) / G);
+            int64_t givable = 0, holes = 0;
+            for (int64_t q = std::min(c_floor, c_top); q < c_top; ++q) givable += r.mapped(q) ? 1 : 0;
+            for (int64_t q = c_lo; q < c_top; ++q) holes += r.mapped(q) ? 0 : 1;
+            k.now_b = r.mapped_count() * G;
+            k.max_b = k.now_b + holes * G;
+            k.min_b = k.now_b - givable * G;
+            k.step_b = std::max<int64_t>(G, 256ll << 20);
+            full_slots = xc.slots();
+            live_slots = xc.slots() - (v.top - v.lo);
+            return k;
+        };
+        // one card's round: sample, decide, resize, say.  `gives_only`: a decode boundary (a take-back's refill waits
+        // for a quiet moment); `force`: now, whatever the poll interval
+        auto giveway_card = [&](GwCard& c, bool gives_only) {
+            const auto now = Clock::now();
+            if (now < c.next) return;
+            c.next = now + std::chrono::milliseconds(gw_poll_ms);
+            const double t = std::chrono::duration<double>(now - gw_t0).count();
+            const strata::core::OnDevice on(c.dev);
+            const bool scan = now >= c.scan_next;
+            gwns::Reading r = c.smp_ok ? c.smp->read(scan) : gwns::Reading();
+            if (!r.ok) {   // no sampler: the runtime's figure (CUDA's is the whole card; HIP's misses graphics buffers)
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                r.ok = true;
+                r.total_b = (int64_t) tb;
+                r.used_b = (int64_t) (tb - fb);
+            }
+            if (scan) {
+                c.scan_next = now + std::chrono::milliseconds(gw_scan_ms);
+                if (r.others_b >= 0) c.r.top = r.top;
+            }
+            c.r.ok = r.ok; c.r.total_b = r.total_b; c.r.used_b = r.used_b;
+            if (r.others_b >= 0) c.r.others_b = r.others_b;
+            int64_t live = 0, full = 0;
+            gwns::Sample sm;
+            sm.t_s = t;
+            sm.total_b = r.total_b;
+            sm.used_b = r.used_b;
+            sm.others_b = r.others_b;
+            const gwns::Cache ck = gw_cache(c, live, full);
+            gwns::Decision d = c.pol.decide(sm, ck);
+            if (gives_only && d.act == gwns::Act::Take) {
+                d.act = gwns::Act::None;
+                d.why = gwns::Why::Hold;
+            }
+            int64_t after = ck.now_b;
+            std::string e, note;
+            int64_t moved = 0;
+            if (d.act != gwns::Act::None) {
+                const auto t0 = Clock::now();
+                bool ok = true;
+                if (gw_seg) {
+                    const int64_t m0 = seg_moved;
+                    ok = seg_ready(e) && seg_apply(d.target_b, e, note);
+                    after = xcache.mapped_bytes();
+                    moved = seg_moved - m0;
+                    ok = ok && after != ck.now_b;
+                    if (e.empty() && after == ck.now_b) e = "the cache did not change size" + note;
+                } else {
+                    Give& v = gv[c.k];
+                    strata::core::VmmRange& rg = *v.cache->vmm_range();
+                    const int64_t G = (int64_t) rg.granularity();
+                    if (d.act == gwns::Act::Give) {
+                        const int64_t n = (ck.now_b - d.target_b + G - 1) / G;
+                        const int64_t moved_before = v.moved;
+                        const int64_t freed = free_to_driver(c.k, n, true);
+                        moved = v.moved - moved_before;
+                        after = ck.now_b - freed * G;   // (budget spare counts: that VRAM reached the driver too)
+                        ok = freed > 0;
+                        if (!ok) e = "nothing the cache could give (a loan or the floor)";
+                    } else {
+                        bool lent = !lazy_fly.empty();
+                        for (const PfPart& p : pf_parts) lent = lent || (p.cache == v.cache && !p.lent.empty());
+                        if (lent) {
+                            ok = false;
+                            e = "a prompt's loan is out";
+                        } else {
+                            const uint64_t made = strata::core::qsa_slot_budget_add(v.dev, (uint64_t) (d.target_b - ck.now_b));
+                            if (made > 0) (void) take_back(c.k, (int64_t) (made / (uint64_t) G));
+                            after = rg.mapped_count() * G;
+                            ok = after > ck.now_b;
+                            if (!ok) e = std::string("the driver gave no VRAM: ") + strata::core::vmm_last_error();
+                        }
+                    }
+                    (void) gw_cache(c, live, full);
+                }
+                c.moved += moved;
+                if (ok) {
+                    c.pol.applied(d, t, ck.now_b, after);
+                    (d.act == gwns::Act::Give ? c.gave_b : c.took_b) += std::abs(after - ck.now_b);
+                    c.refused.clear();
+                    std::string who;
+                    for (const auto& p : c.r.top)
+                        who += (who.empty() ? "" : ", ") + p.name + " (pid " + std::to_string(p.pid) + ") " +
+                               std::to_string(p.bytes >> 20) + " MiB";
+                    std::fprintf(stderr, "saguaro serve: VRAM give-way on CUDA%d: %s: %lld MiB free, %lld kept for the "
+                                         "desktop%s%s: the expert cache %s %lld MiB (%lld -> %lld of %lld MiB, %lld of %lld "
+                                         "slots%s) in %.0f ms%s\n", c.dev,
+                                 d.act == gwns::Act::Give ? "other programs grew" : "the card has had room",
+                                 (long long) (d.free_b >> 20), (long long) (c.pol.config().reserve_b >> 20),
+                                 who.empty() ? "" : "; others: ", who.c_str(),
+                                 d.act == gwns::Act::Give ? "gives" : "takes back",
+                                 (long long) (std::abs(after - ck.now_b) >> 20), (long long) (ck.now_b >> 20),
+                                 (long long) (after >> 20), (long long) (ck.max_b >> 20), (long long) live, (long long) full,
+                                 moved > 0 ? (", " + std::to_string(moved) +
+                                              " hot experts moved into colder ones' slots").c_str() : "",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
+                } else if (e != c.refused) {   // (said once per reason: the next round tries again)
+                    c.refused = e;
+                    std::fprintf(stderr, "saguaro serve: VRAM give-way on CUDA%d: %s waits: %s\n", c.dev,
+                                 d.act == gwns::Act::Give ? "a give" : "a take-back", e.c_str());
+                }
+            }
+            c.d = d;
+            // the Monitor's line (the server keeps the newest per card): on a change, else every 10 s
+            const std::string state = std::string(gwns::why_name(d.why)) + "/" + std::to_string(after >> 20);
+            if (state == c.said && now < c.said_next) return;
+            c.said = state;
+            c.said_next = now + std::chrono::seconds(10);
+            std::string top;
+            for (const auto& p : c.r.top)
+                top += (top.empty() ? "" : ",") + std::to_string(p.pid) + ":" + gwns::token_name(p.name) + ":" +
+                       std::to_string(p.bytes >> 20);
+            std::printf("GIVEWAY dev=%d state=%s cache_mib=%lld cache_full_mib=%lld cache_min_mib=%lld slots=%lld "
+                        "slots_full=%lld free_mib=%lld total_mib=%lld reserve_mib=%lld others_mib=%lld hold_s=%.0f "
+                        "hold_left_s=%.0f gives=%lld takes=%lld gave_mib=%lld took_mib=%lld moved=%lld via=%s sampler=%s "
+                        "top=%s\n", c.dev, gwns::why_name(d.why), (long long) (after >> 20), (long long) (ck.max_b >> 20),
+                        (long long) (ck.min_b >> 20), (long long) live, (long long) full,
+                        (long long) (d.free_b >= 0 ? d.free_b >> 20 : -1), (long long) (c.r.total_b >> 20),
+                        (long long) (c.pol.config().reserve_b >> 20),
+                        (long long) (c.r.others_b >= 0 ? c.r.others_b >> 20 : -1), c.pol.hold_now_s(), d.hold_left_s,
+                        (long long) c.pol.gives(), (long long) c.pol.takes(), (long long) (c.gave_b >> 20),
+                        (long long) (c.took_b >> 20), (long long) c.moved, gw_seg ? "segments" : "give_path",
+                        c.smp_ok ? c.smp->kind_name() : "runtime", top.empty() ? "-" : top.c_str());
+            std::fflush(stdout);
+        };
+        // every card: solo (o.batch == 0) at idle, between requests and at a decode boundary; a batch engine's cards from
+        // their quiet settles (elastic_idle) and at idle
+        auto giveway_all = [&](bool gives_only) {
+            for (GwCard& c : gw) giveway_card(c, gives_only);
+        };
+        if (!gw.empty() && !gw_seg)
+            gw_settle = [&](size_t k) { for (GwCard& c : gw) if (c.k == k) giveway_card(c, false); };
         // an admission into slot b (everything drained): it is trimmed to its new conversation and backed for it; when the
         // budget is short, idle slots give their memory back and drop the conversations they keep (parked reads last)
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)
@@ -20417,13 +20740,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::fflush(stderr);
                     }
                 }
-            } else if (eidle_on || conversations.enabled()) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
-                bool got = false;    // second while no line comes, and at every line; the parked conversations too
-                for (;;) {
-                    if (!eidle_tick()) return 1;
-                    park_tick();
-                    turn_tick();
-                    kv_verify_tick();
+            } else if (eidle_on || conversations.enabled() || !gw.empty()) {   // SAGUARO_ELASTIC_IDLE: the idle slots are
+                bool got = false;    // looked at every second while no line comes, and at every line; the parked
+                for (;;) {           // conversations too, and SAGUARO_VRAM_GIVEWAY's cards
+                    if (eidle_on || conversations.enabled()) {
+                        if (!eidle_tick()) return 1;
+                        park_tick();
+                        turn_tick();
+                        kv_verify_tick();
+                    }
+                    if (!gw.empty()) giveway_all(false);
                     {
                         std::unique_lock<std::mutex> lk(in_mu);
                         in_cv.wait_for(lk, std::chrono::seconds(1), [&] {
@@ -24779,6 +25105,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
+                // SAGUARO_VRAM_GIVEWAY: a solo decode window's boundary gives at once (the take-back waits for a quiet moment)
+                if (!gw.empty() && o.batch == 0) giveway_all(true);
                 x = outv[(size_t) a];
                 p += a + 1;
             }
