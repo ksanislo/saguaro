@@ -1449,11 +1449,16 @@ __global__ void __launch_bounds__(kThreads) q6k_mmv_kernel(const Jobs J) {
     q6kmm::Q6kLane ln[R];
     bool live[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) {   // (the lane's first sub-block kb = lane sits in block lane >> 3 of the row)
+    for (int r = 0; r < R; ++r) {   // (the lane's first sub-block kb = lane sits in block lane >> 3 of the row;
+                                    //  a lane at or past the row's last sub-block is dead - the kb loop below
+                                    //  never runs for it and never reads ln[r] - and mv_kernel never forms a
+                                    //  past-the-row address either, so its block index clamps to the row's last)
         live[r] = row0 + r < b.n;
-        if (live[r])
-            ln[r] = q6kmm::q6k_lane(b.w + (size_t) (row0 + r) * b.ld + (size_t) (lane >> 3) * q6kmm::kBlockBytes,
+        if (live[r]) {
+            const int blk = (lane >> 3) < (nsb >> 3) ? (lane >> 3) : (nsb >> 3) - 1;
+            ln[r] = q6kmm::q6k_lane(b.w + (size_t) (row0 + r) * b.ld + (size_t) blk * q6kmm::kBlockBytes,
                                     lane & 7);
+        }
     }
     for (int kb = lane; kb < nsb; kb += 32) {
         q6kmm::Q6kSub s[R];
