@@ -25,6 +25,19 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
+- **The release smoke opens the page too, as one line:** every machine's smoke checked the server and the
+  engine but never opened the web page, so a page that throws on load shipped unnoticed (1.2.2 is the
+  precedent). `python3 tools/card_tests/page_load.py http://127.0.0.1:<port>` opens the chat page in a
+  headless browser - playwright when that python can import it, else the machine's chromium - waits for the
+  app to settle, and prints ONE PASS/FAIL line naming the console errors, the failed requests for the page's
+  own files (chromium's CLI logs a dead request nowhere, so the CLI path asks the server for every static
+  file the loaded page references) and whether the main panels drew: the chat box, the model line, the
+  Models link. `--key-file <the install's key file>` proves that install's key against `/v1/models` and
+  never prints it. A server with no model loaded passes the same way a loaded one does - its idle state
+  (the app, or the loading screen while the engine comes up) is no error; a PC with no browser prints SKIP
+  and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
+  recorded console and network logs and runs the check against the shipped static page where a browser
+  exists.
 
 ### Saguaro 1.2.8 (2026-12-02)
 

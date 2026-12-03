@@ -10,6 +10,7 @@ bench/micro/*.dll
 bench/micro/*.txt
 *.log
 !serve/testdata/*.log
+!tools/card_tests/testdata/page_load/*/*.log
 build*/
 pack/
 logs/

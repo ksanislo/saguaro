@@ -244,6 +244,18 @@ What still needs a person:
   no chromium prints SKIP and exits 0: open that page by hand there. The tools suite (always run, section 1) runs
   the same check against the mock engine (`tools/test_page_check.py`), so a page break is caught even where no
   machine ran the line by hand - it skips itself cleanly when that PC has no chromium.
+- The same page as the card box's own one-line smoke: `python3 tools/card_tests/page_load.py
+  http://127.0.0.1:<port>` (`--key-file <the install's key file>` also proves that install's key against
+  `/v1/models`, never printing it) - it opens the chat page in a headless browser (playwright when that
+  python has it, else chromium), waits for the app to settle and prints ONE PASS/FAIL line: the console
+  errors, the failed requests (a 4xx/5xx for one of the page's own files; chromium's CLI logs a dead
+  request nowhere, so the CLI path asks the server for every static file the loaded DOM references) and
+  whether the main panels drew - the chat box, the model line, the Models link. A server with no model
+  loaded passes the same way: the page shows its idle state (its shell, or the loading screen while the
+  engine comes up) with no errors. No browser prints SKIP and exits 0. Its CPU tests
+  (`tools/card_tests/test_page_load.py`) judge recorded console/network logs and, where the PC has a
+  chromium, run the check against serve/'s static page - a browser that cannot reach a local server skips,
+  it is not a page break.
 - The load-memory check: `python3 tools/mem_vs_ctx.py <config>` per engine, on the smallest-RAM machine that
   runs the model - never only on a big one (section 4; QFN's FAIL is the known state until P124e lands).
 - Sampling: the saved answers are greedy; nothing here checks the sampler.
