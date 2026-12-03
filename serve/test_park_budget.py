@@ -1,15 +1,19 @@
 """PLAN-qfn-park-budget, the server's side: the engine's VRAM lines carry how many conversations are parked and what
 they may hold right now (the shared pool less the live K/V), /metrics' context shows both, and the engine's notes
-about a released conversation or an appended session file become plain lines.  Fake engines only.
+about a released conversation or an appended session file become plain lines.  W2 (PLAN-w2-ram-alert): the engine's
+own RAM share (INFO park_pinned_mib / park_credit_mib) folds into the engine's facts and reaches /metrics, where the
+page's pressure line reads it.  Fake engines only.
 
     python -m unittest serve.test_park_budget -v
 """
 from __future__ import annotations
 
+import queue
 import unittest
 
 from serve import gpu_map
 from serve import qfn_engine as QE
+from serve.server import _VlenLines
 from serve.test_context_panel import CTX, KBT, FakeEngine, service, vram_line
 
 
@@ -42,6 +46,35 @@ class ParkFields(unittest.TestCase):
     def test_nothing_parked(self):
         svc = service(FakeEngine(batch=8, vram=[gpu_map.parse(park_line(park_budget=90 * KBT))]))
         self.assertEqual(svc._engine_context([])["parked"], {"bytes": 0, "conversations": 0, "budget_bytes": 90 * KBT})
+
+
+class ParkRamFacts(unittest.TestCase):
+    """W2 (PLAN-w2-ram-alert): the engine's own RAM share reaches the page, so its "RAM is nearly full" line can
+    follow the engine's rule instead of the raw reading.  The park tick says the share as INFO (park_pinned_mib,
+    and park_credit_mib: what the engine credits right now, 0 at the hard floor or while the swap moves); the
+    batch driver's queue folds an INFO after READY into the engine's facts and never into a request; /metrics'
+    engine section carries them to memoryPressure() (serve/test_dashboard.py runs the page's rule)."""
+
+    def test_an_info_after_ready_joins_the_engine_facts(self):
+        info = {"park_free_mib": 11776}
+        q = _VlenLines(queue.Queue(), info)
+        q.put("INFO park_pinned_mib=81920 park_credit_mib=0")
+        self.assertEqual(info, {"park_free_mib": 11776, "park_pinned_mib": 81920, "park_credit_mib": 0})
+        self.assertTrue(q.empty())                          # (a fact, never a request's line)
+        q.put("INFO park_credit_mib=81920")                 # (the credit back on: the pair updates in place)
+        self.assertEqual(info["park_credit_mib"], 81920)
+
+    def test_metrics_carries_the_share(self):
+        fake = FakeEngine(batch=8, vram=[gpu_map.parse(park_line(park_budget=90 * KBT))],
+                          info={"kv_bytes_token": KBT, "kv_resident": 0, "park_free_mib": 11776,
+                                "park_pinned_mib": 81920, "park_credit_mib": 0})
+        eng = service(fake).metrics()["engine"]
+        self.assertEqual((eng["park_free_mib"], eng["park_pinned_mib"], eng["park_credit_mib"]),
+                         (11776, 81920, 0))                 # (mortar's shape: a stopped credit, a big share)
+
+    def test_an_engine_that_says_nothing_reports_nothing(self):
+        eng = service(FakeEngine(batch=8, vram=[gpu_map.parse(park_line(park_budget=90 * KBT))])).metrics()["engine"]
+        self.assertNotIn("park_pinned_mib", eng)            # (no share: the page keeps its low-RAM line to itself)
 
 
 class Notes(unittest.TestCase):
