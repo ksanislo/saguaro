@@ -587,17 +587,25 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     the PCIe fetch-overlap port (pr/qfn-fetch-overlap: exact, solo behind in 3/3 rotated pairs,
      ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
      n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
- 17. **q36 driver: honest refusals for the not-yet features.** Why: the Qwen3.6-35B-A3B / Ornith-1.5-35B driver
-     (`src/qwen35/q36_engine.cu`, arch `qwen35moe`) is a separate engine path of its own beside Flash-Next's, so
-     Flash-Next's bits cannot move. In 1.3 it is text-only; the save/restore + park verbs, mid-answer pause and
-     elastic context grow land in their own phases (roadmap P2/P3/P4). Until then the serve loop says the plain
-     reason for those control lines instead of the misleading "expected GEN" error, so a server or harness that
-     sends one gets the honest "this engine does not run it yet" rather than a parse complaint.
-     Where: the command dispatch in `Serve::run()` (`src/qwen35/q36_engine.cu`). Switch and default: none (the
-     whole path is already behind `SAGUARO_HAVE_QWEN35` and off on gfx906); the refused lines are PAUSE/RESUME,
-     SAVE/RESTORE/PARK/UNPARK and ELASTIC, each answered with an `ERR <verb>: ...` line so the request fails fast.
-     Gain: none - it is a refusal, not a feature; text answers, the engine protocol and the identity gate are
-     untouched.
+ 17. **q36 driver: its own sessions (P2), honest refusals for what is still to come.** Why: the Qwen3.6-35B-A3B /
+     Ornith-1.5-35B driver (`src/qwen35/q36_engine.cu`, arch `qwen35moe`) is a separate engine path of its own beside
+     Flash-Next's, so Flash-Next's bits cannot move. P2 (roadmap) landed saved conversations at this family's shape:
+     `SAVE <path>` / `RESTORE <path>` in Flash-Next's session protocol (`SAVED` / `RESTORED <tokens> <bytes> <ms>`,
+     `SERR <kind> <published> <reason>`, `SESSION` / `SWAIT`), one snapshot per file taken only at a completed turn -
+     the GDN state cannot be rewound, so the checkpoint sits at the message boundary the next prompt continues from;
+     `--session-dir` writes every completed turn there and reads one back when a prompt continues it; a displaced
+     conversation parks itself in RAM under Flash-Next's rules and names (`--conversation-cache-*`,
+     `SAGUARO_PARK_MIB` / `SAGUARO_PARK_FREE_MIB`) - its state is captured to host RAM and restored without a re-read,
+     so `PARK` / `UNPARK` lines answer `ERR`: conversations park themselves, they are not commands. What still
+     refuses with the plain reason (mid-answer pause, elastic context grow - roadmap P3/P4) are PAUSE/RESUME and
+     ELASTIC, each answered with an `ERR <verb>: ...` line (each echo carries its own verb) so a request fails fast
+     instead of hearing a misleading "expected GEN" parse complaint.
+     Where: `Serve::session_cmd`, the conversation cache and `--session-dir` in `Serve` (`src/qwen35/q36_engine.cu`);
+     the file format and identity rules in `include/strata/qwen35/session_file.hpp` (CPU-tested by
+     `src/qwen35/q36_session_test.cpp`). Switch and default: the whole path is behind `SAGUARO_HAVE_QWEN35` and off
+     on gfx906; the cache sizes itself from the free RAM when `--conversation-cache-mib` is not given, and
+     `--session-dir` is off by default. Gain: a saved conversation reads back with its state, not its text - the
+     next turn pays only for what is new; text answers, the engine protocol and the identity gate are untouched.
 
 ## serve + web
 
