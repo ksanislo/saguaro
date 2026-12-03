@@ -215,7 +215,9 @@ extras ~4.2M = ~35.47B (experts 93.5%).
 
 Runtime, per conversation: KV (10 attn + 1 MTP layer x 2 kv x 256, f16) ~22.5 KB/cell
 (0.74 GB at 32K); GDN state 30 layers x 32x128x128 f32 ~63 MB + conv rows ~4 MB; engine
-buffers ~1.1 GiB at 8K (upstream commit c2947a923's own number). mmproj ~1-1.5 GB beside
+buffers ~1.1 GiB at 8K (an estimate - commit c2947a923 is upstream's hybrid-start VRAM
+*refusal* fix ("a hybrid start that cannot fit its buffers says so with the numbers") and
+states no such figure in message or diff). mmproj ~1-1.5 GB beside
 it. q36's hybrid mode and the CPU pool are exactly the 16-GB-card story the MODELS.md qfn
 row already tells ("one 16 GB card with ~96 GB of RAM").
 
