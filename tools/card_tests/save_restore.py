@@ -132,7 +132,7 @@ def main(argv: list) -> int:
                                   "temperature": 0})
         ans2, _, cached = cardrun.answer_of(r2)
         res["turn2_answered"], res["turn2_tail"], res["cached_tokens"] = bool(ans2), ans2[-40:], cached
-        ev = readback_evidence(cardrun.read_log(srv.engine_log), cardrun.read_log(srv.serve_log))
+        ev = readback_evidence(srv.read_engine_log(), srv.read_serve_log())
         res["read_line"], res["save_line"] = ev["read_line"], ev["save_line"]
         slot_dir = Path(slot)
         res["slot_files"] = len(list(slot_dir.glob("*"))) if slot_dir.is_dir() else 0

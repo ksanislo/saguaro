@@ -162,8 +162,7 @@ def main(argv: list) -> int:
         res["after"] = vram_used(a.port)
         # both logs: an engine says its elastic words on its own stderr, and a NOTE wire line (hy4's
         # "elastic KV rows off") reaches the serve log as "[saguaro] ..." instead
-        res["evidence"] = elastic_evidence(cardrun.read_log(srv.engine_log) + "\n" +
-                                           cardrun.read_log(srv.serve_log))
+        res["evidence"] = elastic_evidence(srv.read_engine_log() + "\n" + srv.read_serve_log())
     except Exception as e:
         return cardrun.verdict(False, f"{type(e).__name__}: {e}")
     finally:

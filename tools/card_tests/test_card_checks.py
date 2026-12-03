@@ -83,6 +83,22 @@ class Arguments(unittest.TestCase):
         tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)
         self.assertEqual(tc["args"][tc["args"].index("--session-dir") + 1], "scratch/out/sessions")
 
+    def test_a_rerun_starts_with_no_saved_conversations(self):
+        # the stale-evidence rule: a re-run over the same --out must not find the PREVIOUS run's
+        # saved conversation (park_build's filler is deterministic), nor read logs from byte 0
+        root = Path(__file__).resolve().parents[2] / "scratch" / "test_rerun"
+        root.mkdir(parents=True, exist_ok=True)
+        cfgp = root / "cfg.json"
+        cfgp.write_text(json.dumps({"exe": "bin/saguaro-mm3"}), encoding="utf-8")
+        cardrun.write_test_config(cfgp, root, 8091)
+        stale = root / "sessions" / "old-conversation.json"
+        stale.write_text("{}", encoding="utf-8")
+        cardrun.write_test_config(cfgp, root, 8091)
+        self.assertFalse(stale.exists())
+        srv = cardrun.CardServer(cfgp, 8091, root)
+        self.assertIsNone(srv.serve_mark)      # marks exist only once start() has run: a tool that
+        self.assertEqual(srv.read_serve_log(), "")   # reads before a start sees nothing, not an old log
+
     def test_ensure_slot_dir_sets_the_family_folder(self):
         cfg = {"exe": "bin/saguaro-hy4", "args": []}
         slot = cardrun.ensure_slot_dir(cfg, Path("scratch/out"))

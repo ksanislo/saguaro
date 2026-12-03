@@ -147,7 +147,7 @@ def main(argv: list) -> int:
                                         lambda n, t: None)
         res["control_tail"] = control[-60:]
         res["same_as_control"] = bool(low_text) and low_text == control
-        res["evidence"] = pause_evidence(cardrun.read_log(srv.serve_log), a.mode)
+        res["evidence"] = pause_evidence(srv.read_serve_log(), a.mode)
     except Exception as e:
         return cardrun.verdict(False, f"{type(e).__name__}: {e}")
     finally:

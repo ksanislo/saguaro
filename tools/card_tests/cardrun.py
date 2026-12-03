@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -294,6 +295,10 @@ class CardServer:
         self.proc = None
         self.serve_log = self.out / "serve.log"
         self.engine_log = self.out / "engine.log"
+        # where THIS run's evidence begins in the two logs (they only ever grow: serve.log opens "ab"
+        # below, the engine log opens "a" in serve/server.py).  A re-run over the same --out must not
+        # PASS on the previous run's lines - read_serve_log / read_engine_log read from the mark.
+        self.serve_mark = self.engine_mark = None
 
     def start(self):
         pids = port_pids(self.port)
@@ -302,12 +307,24 @@ class CardServer:
         kv = kv_streaming_guard(json.loads(self.cfg_path.read_text()).get("args") or [])
         if kv:
             raise RuntimeError(kv)
+        if self.serve_mark is None:      # the FIRST start of this run; restart() keeps the mark, so a
+            self.serve_mark = log_mark(self.serve_log)        # check that spans the restart still sees
+            self.engine_mark = log_mark(self.engine_log)      # its own save line and its own read-back
         with open(self.serve_log, "ab") as log:
             self.proc = subprocess.Popen([self.python, "-m", "serve.server",
                                           "--config", str(self.cfg_path), "--port", str(self.port)],
                                          cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT)
         (self.out / "serve.pid").write_text(str(self.proc.pid))
         return self.proc.pid
+
+    def read_serve_log(self) -> str:
+        """This run's serve log - from the mark start() took, never from byte 0 of a log a previous run
+        over the same --out already filled."""
+        return read_log(self.serve_log, self.serve_mark or 0)
+
+    def read_engine_log(self) -> str:
+        """This run's engine log, same rule."""
+        return read_log(self.engine_log, self.engine_mark or 0)
 
     def wait_ready(self, timeout_s: int = 1200, interval_s: float = 5.0) -> None:
         """The health.sh rule: ready wins, failed stops at once (the standing page says what went wrong),
@@ -361,7 +378,12 @@ def write_test_config(cfg_path: Path, out: Path, port: int) -> tuple:
     tc = test_config(cfg, out, port, exe=exe)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "sessions").mkdir(exist_ok=True)
+    # a re-run starts with NO saved conversations: park_build's filler is deterministic (same seed, same
+    # --tokens), so turn 2 must not read back the PREVIOUS run's file while this run's engine saved nothing
+    sessions = out / "sessions"
+    if sessions.is_dir():
+        shutil.rmtree(sessions)
+    sessions.mkdir(exist_ok=True)
     tc_path = out / "config.json"
     tc_path.write_text(json.dumps(tc, indent=1), encoding="utf-8")
     return tc_path, tc, tc["exe"]
