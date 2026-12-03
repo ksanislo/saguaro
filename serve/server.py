@@ -463,10 +463,14 @@ def priority_idle_seconds() -> float:
 def priority_reads_on(env=None) -> bool:
     """SAGUARO_PRIORITY_READS (default OFF): priority-aware prompt reads in QFN.  While any high request is decoding
     or reading, a lower-priority prompt read runs only in the gaps - smaller chunks and a decode share that protects
-    the high rows (batch_read.hpp::priority_reads) - and is paused, keeping what it read, when a high request
-    arrives; normal vs low keeps today's rule (a low read steps aside for a normal one).  Off by default the reads
-    are scheduled exactly as before.  The engine reads the same name (serve passes it down); the flag is what makes
-    the whole feature opt-in."""
+    the high rows (include/strata/program/priority_reads.hpp::decide) - and is paused, keeping what it read, when a
+    high request arrives; normal vs low keeps today's rule (a low read steps aside for a normal one).  Off by
+    default the reads are scheduled exactly as before.  The engine reads the same name (serve passes it down); the
+    flag is what makes the whole feature opt-in.  SHIP STATE (review F2): until the live-loop call site lands in
+    the engine (the card-box follow-up - generate.cpp's read piece, the BGEN per-request level), decide() has no
+    caller outside its CPU test, so this flag today arms only the per-priority INFO tally line; on or off, the
+    reads schedule as before.  Whether to merge this gated-but-un-wired state or wait for the wired follow-up is
+    the owner's explicit call (report open question 1), not a silent one."""
     v = (os.environ if env is None else env).get("SAGUARO_PRIORITY_READS")
     return str(v or "").strip().lower() in ("1", "on", "true", "yes")
 

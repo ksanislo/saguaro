@@ -34,7 +34,9 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
    window - and is paused, keeping the part it has read, the moment a high request arrives; normal vs low keeps
    today's rule (the FIFO's).  The decision is the new header-only `priority_reads.hpp` (pure: no GPU, clock or
    environment), CPU-tested by `priority_reads_test` (registered by construction with the other header-only tests);
-   `SAGUARO_PRIORITY_READS` reaches the engine through the inherited environment, and off it is never called.
+   `SAGUARO_PRIORITY_READS` reaches the engine through the inherited environment.  The live-loop call site lands
+   with the card-box follow-up (the decision unit is CPU-tested, nothing calls it yet), so until then the flag
+   arms the per-priority metrics and the reads still schedule as before.
 - **A minimum share so low reads never starve (P4 step 3, same flag):** while a high stays active a low prompt read
    still advances by at least `SAGUARO_PRIORITY_LOW_MIN_SHARE` (default 0.25) of a full chunk every turn it runs - a
    floor on its gap chunk, never below one token - so a high that keeps the cards slows a low read but never freezes
