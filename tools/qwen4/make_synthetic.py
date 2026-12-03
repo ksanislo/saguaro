@@ -5,7 +5,8 @@ through the runtime driver (strata-q36) and the compiled engine (saguaro-qfn) mu
 
 The tensor types mirror Qwen3.8-Flash-Next UD-Q4_K_XL (Q4_K gate/up, Q5_1 down, Q8_0 dense, BF16 indexer, F32 small
 ones, IQ4_NL PLE table), so both engines read it with the kernels they use for real files. The compiled engine pins
-48 layers and its router 256 / 8 or 512 / 10 experts, so the file has 48 layers and 256 experts top-8 (about 38 GB);
+48 layers and its prompt / verify paths top-10 of at most 512 experts, so the file is the flagship's target shape: 48
+layers, 512 experts top-10 (about 80 GB);
 the PLE hash vocabularies are small (the table is ~16 K rows). Metadata and the tokenizer are copied from a real
 Flash-Next shard (--template); the Qwen4 keys are overridden.
 
@@ -34,7 +35,7 @@ META_SIZE = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8
 
 
 class Dims:
-    """The file's dims: Flash-Next's, with Qwen4's indexer (16 x 256) and 256 experts top-8."""
+    """The file's dims: Flash-Next's (512 experts top-10, what the compiled prompt / verify paths take), with Qwen4's indexer (16 x 256)."""
     def __init__(self, tiny: bool = False):
         if tiny:
             self.layers, self.embd, self.heads, self.kv, self.hd, self.rot = 8, 256, 2, 1, 256, 64
@@ -46,7 +47,7 @@ class Dims:
             self.layers, self.embd, self.heads, self.kv, self.hd, self.rot = 48, 2560, 24, 2, 256, 64
             self.k_heads, self.v_heads, self.state, self.conv = 16, 48, 128, 4
             self.idx_heads, self.idx_dim, self.hc, self.hc_lr = 16, 256, 4, 320
-            self.experts, self.used, self.ff, self.vocab = 256, 8, 640, 248320
+            self.experts, self.used, self.ff, self.vocab = 512, 10, 640, 248320
             self.ple_dim, self.ple_vocab = 160, 1009
         self.ple_ngram, self.ple_per = 3, 8
         self.ple_heads = (self.ple_ngram - 1) * self.ple_per

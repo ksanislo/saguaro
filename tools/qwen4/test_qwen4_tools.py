@@ -66,7 +66,7 @@ class Synthetic(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), mock.patch.object(ms, "read_template_kv", return_value=[]):
             ms.write(pathlib.Path("/nonexistent"), ms.Dims(False), pathlib.Path("/x.gguf"), 1, 0.5, True)
-        self.assertIn("48 layers, hidden 2560, indexer 16 x 256, 256 experts top-8", out.getvalue())
+        self.assertIn("48 layers, hidden 2560, indexer 16 x 256, 512 experts top-10", out.getvalue())
 
 
 class Crosscheck(unittest.TestCase):

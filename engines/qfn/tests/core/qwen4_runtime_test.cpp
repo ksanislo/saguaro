@@ -222,6 +222,16 @@ int main(int argc, char** argv) {
         const Read rpe = read(d.path, pe);
         check(rpe.ok && rpe.c.path == GeometryPath::Runtime && has(strata::core::compiled_geometry_mismatch(rpe.g), "ple.eos_token_id"),
               "another PLE end token -> runtime (the compiled PLE fixes it), naming the key");
+        Q4 k8 = flash_next();
+        k8.experts = 256;
+        k8.used = 8;
+        const Read r8 = read(d.path, k8);
+        check(r8.ok && r8.c.path == GeometryPath::Runtime && has(strata::core::compiled_geometry_mismatch(r8.g), "expert_used_count is 8"),
+              "Flash-Next's size with 256 experts top-8 -> runtime (the compiled prompt / verify paths take top-10), naming the key");
+        Q4 k10 = flash_next();
+        k10.experts = 256;
+        const Read r10 = read(d.path, k10);
+        check(r10.ok && r10.c.path == GeometryPath::Compiled, "256 experts top-10 (a pruned variant) stays compiled");
         Q4 two = flash_next();
         two.ple = 2;
         two.idx_key = 256;
