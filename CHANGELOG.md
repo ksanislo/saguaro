@@ -30,7 +30,10 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   and the sigmoid GDN gate, PLE n-gram embeddings (so a Flash-Next-sized Qwen4 whose indexer the compiled kernels do not
   take still runs), several conversations at once (`--batch`), and for a dense Qwen4 a layer split over cards
   (`--split-gpus N`); a shape outside both is refused with its dims. `saguaro-qfn --print-path GGUF` says which path a
-  file takes. Not on the runtime driver yet: Qwen4 MTP drafting, pictures.
+  file takes. The compiled engine also takes Qwen4's 256-wide QSA indexer (4 / 8 / 16 heads) and a Qwen4 file's own PLE
+  hash constants, so a Flash-Next-sized Qwen4 with PLE runs at Flash-Next's speed; its in-file MTP block builds the
+  drafter (tools/mtp_from_gguf.py, `--mtp-hnorm stream`). tools/qwen4/ writes a synthetic Flash-sized Qwen4 and
+  cross-checks the two engine paths on it. Not on the runtime driver yet: Qwen4 MTP drafting, pictures.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.

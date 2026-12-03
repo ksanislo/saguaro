@@ -306,6 +306,12 @@ int main(int argc, char** argv) {
         check(rc == 0 && has(b, "\"path\": \"runtime\"") && has(b, "\"row\": \"Qwen4-35B-A3B\""), "--print-path: 35B-A3B -> runtime");
         const std::string c = line(Q4{}, false, rc);
         check(rc == 1 && has(c, "\"path\": \"refused\"") && has(c, "no runtime driver"), "--print-path: a build without the driver refuses it");
+        Q4 wide = flash_next();
+        wide.idx_key = 256;
+        wide.idx_heads = 16;
+        const std::string w = line(wide, true, rc);
+        check(rc == 0 && has(w, "\"path\": \"compiled\"") && has(w, "16 x 256"),
+              "--print-path: Flash-Next's size with PLE and a 16 x 256 indexer -> compiled (the setup builds its pack)");
         Q4 hd;
         hd.key = 128;
         const std::string e = line(hd, true, rc);

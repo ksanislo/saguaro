@@ -50,6 +50,18 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(len(f.metadata["tokenizer.ggml.tokens"]), 512)
         self.assertEqual(f.metadata["qwen4exp.expert_count"], 16)
 
+    def test_mtp_block(self):
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()):
+            p = ms.write(pathlib.Path(d), ms.Dims(True), None, 1, 0.5, False, mtp=True)
+            f = GGUFFile(p)
+        self.assertEqual(f.metadata["qwen4exp.block_count"], 9)
+        self.assertEqual(f.metadata["qwen4exp.nextn_predict_layers"], 1)
+        self.assertEqual(len(f.metadata["qwen4exp.attention.compress_ratios"]), 9)
+        names = {t.name: t for t in f.tensors}
+        self.assertEqual(names["blk.8.nextn.eh_proj.weight"].shape, [512, 256])
+        self.assertEqual(names["blk.8.nextn.hnorm.weight"].shape, [256, 4])
+        self.assertIn("blk.8.indexer.q_proj.weight", names)
+
     def test_full_size_dry_run(self):
         out = io.StringIO()
         with redirect_stdout(out), mock.patch.object(ms, "read_template_kv", return_value=[]):
@@ -72,7 +84,8 @@ class Crosscheck(unittest.TestCase):
 
     def test_dry_run(self):
         out = io.StringIO()
-        argv = ["crosscheck.py", "--model", "/m/x.gguf", "--pack", "/nonexistent/pack", "--dry-run", "--lens", "8,2100"]
+        argv = ["crosscheck.py", "--model", "/m/x.gguf", "--pack", "/nonexistent/pack", "--dry-run", "--lens", "8,2100",
+                "--mtp"]
         with mock.patch.object(sys, "argv", argv), redirect_stdout(out):
             self.assertEqual(crosscheck.main(), 0)
         s = out.getvalue()
@@ -81,6 +94,7 @@ class Crosscheck(unittest.TestCase):
         self.assertIn("--dump-full-logits", s)
         self.assertIn("--dump-logits", s)
         self.assertIn("2100 ids", s)
+        self.assertIn("mtp_from_gguf.py", s)
 
 
 if __name__ == "__main__":

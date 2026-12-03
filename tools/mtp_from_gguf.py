@@ -85,6 +85,18 @@ def main() -> int:
         return 2
     b = blocks - nextn
     tens = {t.name: t for t in r.tensors}
+    # the dims from the file (Flash-Next's are the defaults; a Qwen4 file says its own - the drafter loader checks them)
+    global H, FF, NE, HC
+    H = kv("embedding_length") or H
+    FF = kv("expert_feed_forward_length") or FF
+    NE = kv("expert_count") or NE
+    HC = kv("hyper_connection.count") or HC
+    if NE != 512 or H != 2560 or FF != 640 or HC != 4:
+        print(f"note: {a.gguf}: drafter dims hidden {H}, FF {FF}, {NE} experts, hc {HC} (saguaro-qfn's drafter is built "
+              "for Flash-Next's 2560 / 640 / 512 / 4)")
+    if f"blk.{b}.nextn.hnorm.weight" in tens and int(np.prod(tens[f"blk.{b}.nextn.hnorm.weight"].shape)) == H * HC:
+        print("note: nextn.hnorm has one gamma per hyper-connection stream (Qwen4 / llama.cpp's qwen4exp MTP graph): "
+              "run the engine with --mtp-hnorm stream")
 
     def f32(name: str) -> np.ndarray:
         t = tens[f"blk.{b}.{name}"]

@@ -8,7 +8,10 @@ Per prompt (a short one, and one past the QSA budget so the indexer's selection 
 greedily from the same ids; the rows are compared up to the first position whose greedy pick differs (after it the
 contexts differ): the picks, the KL divergence of the distributions, the largest logit difference, the top-5 overlap.
 
-    crosscheck.py --model X.gguf --pack DIR [--qfn BIN] [--q36 BIN] [--gen 16] [--lens 64,3000] [--dry-run]
+    crosscheck.py --model X.gguf --pack DIR [--qfn BIN] [--q36 BIN] [--gen 16] [--lens 64,3000] [--mtp] [--dry-run]
+
+--mtp (a file with its MTP block, make_synthetic.py --mtp): the drafter is built (tools/mtp_from_gguf.py into
+<pack>/mtp) and the compiled engine runs again drafting (--spec 3); its greedy picks must equal the plain run's.
 
 --pack DIR is built first when it has no index.txt (engines/qfn/tools/iq_pack.py; set SAGUARO_GGUF_PY to llama.cpp's
 gguf-py). Uses one GPU per run (CUDA_VISIBLE_DEVICES as given). Exit 0: every compared row agrees within the bars.
@@ -88,6 +91,7 @@ def main() -> int:
     ap.add_argument("--vocab", type=int, default=248320)
     ap.add_argument("--work", type=pathlib.Path, default=None, help="where the logits go (default: a temp folder)")
     ap.add_argument("--dry-run", action="store_true", help="print the commands only")
+    ap.add_argument("--mtp", action="store_true", help="also check drafting from the file's MTP block (compiled engine)")
     a = ap.parse_args()
     work = a.work or pathlib.Path(tempfile.mkdtemp(prefix="qwen4-xcheck-"))
     env = dict(os.environ, SAGUARO_QWEN4_PATH="runtime")
@@ -97,6 +101,12 @@ def main() -> int:
         print("pack:", shlex.join(pack_cmd))
         if not a.dry_run:
             subprocess.run(pack_cmd, check=True)
+    mtp_dir = a.pack / "mtp"
+    if a.mtp and not (mtp_dir / "dense.txt").exists():
+        mtp_cmd = [sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(a.model), "--out", str(mtp_dir)]
+        print("drafter:", shlex.join(mtp_cmd))
+        if not a.dry_run:
+            subprocess.run(mtp_cmd, check=True)
     ok = True
     for n in [int(x) for x in a.lens.split(",") if x]:
         toks = ids(n, n)
@@ -117,6 +127,15 @@ def main() -> int:
         print(f"  rows compared {res['rows']}, first differing pick {res['first_divergence']}, KL mean {res['kl_mean']:.5f} "
               f"max {res['kl_max']:.5f}, max |dlogit| {res['max_abs']:.4f}, top-5 overlap {res['top5']:.3f} -> "
               f"{'AGREE' if good else 'DIFFER'}")
+        if a.mtp:   # drafting must not change the greedy text (the verify windows decide every token)
+            spec_out = work / f"qfn-mtp-{n}.bin"
+            spec = qfn[:-1] + [str(spec_out), "--mtp", str(mtp_dir), "--spec", "3", "--mtp-hnorm", "stream"]
+            print(f"  drafting: {short(spec)}")
+            subprocess.run(spec, check=True, stdout=subprocess.DEVNULL)
+            s_rows = load_qfn(spec_out)[-a.gen:]
+            same = bool(np.array_equal(np.argmax(s_rows, axis=1), np.argmax(c, axis=1)))
+            ok = ok and same
+            print(f"  drafting's greedy picks {'equal' if same else 'DIFFER from'} the plain run's")
     if not a.dry_run:
         print("cross-check:", "PASS" if ok else "FAIL", f"(logits in {work})")
     return 0 if ok else 1

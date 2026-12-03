@@ -11,6 +11,8 @@ Flash-Next shard (--template); the Qwen4 keys are overridden.
 
     make_synthetic.py --template FLASH_NEXT_SHARD1.gguf --out DIR [--seed 1] [--dry-run]
     make_synthetic.py --tiny --out DIR                      a few-KB file of the same layout (the self-test)
+    --mtp: also the in-file MTP block (blk.48, llama.cpp master's qwen4exp names: nextn.eh_proj / enorm / hnorm per
+    stream / hc_head_*), for the drafter check (tools/mtp_from_gguf.py builds saguaro-qfn's drafter from it)
 """
 from __future__ import annotations
 
@@ -110,7 +112,7 @@ def kv_strs(vals: list[str]) -> bytes:
     return out
 
 
-def qwen4_keys(d: Dims) -> dict[str, bytes]:
+def qwen4_keys(d: Dims, mtp: bool = False) -> dict[str, bytes]:
     p = "qwen4exp."
     vocab = []
     n = d.ple_vocab
@@ -119,11 +121,12 @@ def qwen4_keys(d: Dims) -> dict[str, bytes]:
             vocab.append(n)
         n += 1
     offs = [sum(vocab[:i]) for i in range(len(vocab))]
-    ratios = [4 if l % 4 == 3 else 0 for l in range(d.layers)]
+    ratios = [4 if l % 4 == 3 else 0 for l in range(d.layers)] + ([4] if mtp else [])
     return {
         "general.architecture": kv_str("qwen4exp"),
         "general.name": kv_str("Synthetic Qwen4 (Flash-Next size, indexer 16 x 256, PLE) - random weights"),
-        p + "block_count": kv_u32(d.layers), p + "embedding_length": kv_u32(d.embd),
+        p + "block_count": kv_u32(d.layers + (1 if mtp else 0)), p + "embedding_length": kv_u32(d.embd),
+        **({p + "nextn_predict_layers": kv_u32(1)} if mtp else {}),
         p + "attention.head_count": kv_u32(d.heads), p + "attention.head_count_kv": kv_u32(d.kv),
         p + "attention.key_length": kv_u32(d.hd), p + "attention.value_length": kv_u32(d.hd),
         p + "rope.dimension_count": kv_u32(d.rot), p + "rope.freq_base": kv_f32(1e7),
@@ -153,7 +156,7 @@ def tiny_tokenizer(vocab: int) -> dict[str, bytes]:
 
 
 # ------------------------------------------------------------------------------------------------ tensors
-def tensor_list(d: Dims, ple_rows: int) -> list[tuple[str, list[int], str, float]]:
+def tensor_list(d: Dims, ple_rows: int, mtp: bool = False) -> list[tuple[str, list[int], str, float]]:
     """(name, GGUF shape, type, the weights' scale); the shapes as llama.cpp's qwen4exp loader creates them."""
     N, H, LR, E, FF, V = d.embd, d.hc * d.embd, d.hc_lr, d.experts, d.ff, d.vocab
     C = 2 * d.state * d.k_heads + d.state * d.v_heads
@@ -161,7 +164,7 @@ def tensor_list(d: Dims, ple_rows: int) -> list[tuple[str, list[int], str, float
     t = [("token_embd.weight", [N, V], "Q8_0", 1.0), ("output.weight", [N, V], "Q8_0", N ** -0.5),
          ("output_hc_down.weight", [H, LR], "Q8_0", H ** -0.5), ("output_hc_up.weight", [LR, H], "Q8_0", LR ** -0.5),
          ("output_hc_norm.weight", [H], "F32", -1.0), ("per_layer_token_embd.weight", [d.ple_dim, ple_rows], "IQ4_NL", 1.0)]
-    for l in range(d.layers):
+    for l in range(d.layers + (1 if mtp else 0)):
         b = f"blk.{l}."
         t += [(b + "hc_attn_down.weight", [H, LR], "Q8_0", H ** -0.5), (b + "hc_attn_up.weight", [LR, H], "Q8_0", LR ** -0.5),
               (b + "hc_attn_inject.weight", [H, d.hc], "F32", H ** -0.5), (b + "hc_attn_norm.weight", [H], "F32", -1.0),
@@ -172,7 +175,7 @@ def tensor_list(d: Dims, ple_rows: int) -> list[tuple[str, list[int], str, float
               (b + "ffn_down_shexp.weight", [FF, N], "Q8_0", FF ** -0.5),
               (b + "ffn_gate_exps.weight", [N, FF, E], "Q4_K", N ** -0.5), (b + "ffn_up_exps.weight", [N, FF, E], "Q4_K", N ** -0.5),
               (b + "ffn_down_exps.weight", [FF, N, E], "Q5_1", FF ** -0.5)]
-        if l % 4 == 3:
+        if l % 4 == 3 or l == d.layers:   # (the MTP block is a QSA layer too)
             Q = d.idx_heads * d.idx_dim
             t += [(b + "attn_q.weight", [N, 2 * d.heads * d.hd], "Q8_0", N ** -0.5),
                   (b + "attn_k.weight", [N, d.kv * d.hd], "Q8_0", N ** -0.5), (b + "attn_v.weight", [N, d.kv * d.hd], "Q8_0", N ** -0.5),
@@ -186,6 +189,10 @@ def tensor_list(d: Dims, ple_rows: int) -> list[tuple[str, list[int], str, float
                   (b + "ssm_alpha.weight", [N, d.v_heads], "F32", N ** -0.5), (b + "ssm_beta.weight", [N, d.v_heads], "F32", N ** -0.5),
                   (b + "ssm_a", [d.v_heads], "F32", -2.0), (b + "ssm_dt.bias", [d.v_heads], "F32", 0.5),
                   (b + "ssm_norm.weight", [d.state], "F32", -1.0)]
+        if l == d.layers:   # the MTP block: an attention layer fed by eh_proj([enorm(e) ; hnorm_s(h)]), its own head mixer
+            t += [(b + "nextn.eh_proj.weight", [2 * N, N], "Q8_0", (2 * N) ** -0.5), (b + "nextn.enorm.weight", [N], "F32", -1.0),
+                  (b + "nextn.hnorm.weight", [N, d.hc], "F32", -1.0), (b + "nextn.hc_head_norm.weight", [N, d.hc], "F32", -1.0),
+                  (b + "nextn.hc_head_down.weight", [H, LR], "Q8_0", H ** -0.5), (b + "nextn.hc_head_up.weight", [LR, H], "Q8_0", LR ** -0.5)]
         if l == 1:
             t += [(b + "ple_key.weight", [N, H], "Q8_0", N ** -0.5), (b + "ple_value.weight", [N, N], "Q8_0", N ** -0.5),
                   (b + "ple_norm_key.weight", [H], "F32", -1.0), (b + "ple_norm_query.weight", [H], "F32", -1.0),
@@ -237,8 +244,9 @@ def data(rng: np.random.Generator, shape: list[int], ty: str, scale: float, gain
     return blk.tobytes()
 
 
-def write(out: pathlib.Path, d: Dims, template: pathlib.Path | None, seed: int, gain: float, dry_run: bool) -> pathlib.Path:
-    keys, ple_rows = qwen4_keys(d)
+def write(out: pathlib.Path, d: Dims, template: pathlib.Path | None, seed: int, gain: float, dry_run: bool,
+          mtp: bool = False) -> pathlib.Path:
+    keys, ple_rows = qwen4_keys(d, mtp)
     kv: list[tuple[str, bytes]] = []
     if template is not None:
         for k, raw in read_template_kv(template):
@@ -248,9 +256,9 @@ def write(out: pathlib.Path, d: Dims, template: pathlib.Path | None, seed: int, 
     else:
         keys.update(tiny_tokenizer(d.vocab))
     kv += list(keys.items())
-    tensors = tensor_list(d, ple_rows)
+    tensors = tensor_list(d, ple_rows, mtp)
     total = sum(nbytes(s, ty) for _, s, ty, _ in tensors)
-    path = out / "Qwen4-Synthetic-Flash-Wide-PLE.gguf"
+    path = out / ("Qwen4-Synthetic-Flash-Wide-PLE" + ("-MTP" if mtp else "") + ".gguf")
     print(f"{path}: {len(tensors)} tensors, {total / 1e9:.2f} GB, {len(kv)} metadata keys "
           f"({d.layers} layers, hidden {d.embd}, indexer {d.idx_heads} x {d.idx_dim}, {d.experts} experts top-{d.used}, "
           f"PLE table {ple_rows} rows)")
@@ -286,10 +294,11 @@ def main() -> int:
     ap.add_argument("--gain", type=float, default=0.5, help="the weights' std as a fraction of 1/sqrt(fan-in)")
     ap.add_argument("--tiny", action="store_true", help="a few-KB file of the same layout (self-test)")
     ap.add_argument("--dry-run", action="store_true", help="say what would be written")
+    ap.add_argument("--mtp", action="store_true", help="also the in-file MTP block (the drafter check)")
     a = ap.parse_args()
     if not a.tiny and a.template is None:
         ap.error("--template is required (the tokenizer comes from a real Flash-Next file), or --tiny")
-    write(a.out, Dims(a.tiny), None if a.tiny else a.template, a.seed, a.gain, a.dry_run)
+    write(a.out, Dims(a.tiny), None if a.tiny else a.template, a.seed, a.gain, a.dry_run, a.mtp)
     return 0
 
 
