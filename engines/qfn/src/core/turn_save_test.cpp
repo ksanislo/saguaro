@@ -80,6 +80,12 @@ bool same(const SavedConversation& a, const SavedConversation& b) {
 }  // namespace
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("SAGUARO_CKPT_SPREAD", "0");
+#else
+    setenv("SAGUARO_CKPT_SPREAD", "0", 1);
+#endif
+    // Q11: with the spread rule on (the default) a file carries the spread set; this suite pins the OFF rule
     const fs::path dir = fs::temp_directory_path() / ("saguaro-turnsave-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);

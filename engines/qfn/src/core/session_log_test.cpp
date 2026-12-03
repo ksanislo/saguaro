@@ -101,6 +101,14 @@ void spit(const fs::path& p, const std::vector<uint8_t>& b) {
 } // namespace
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("SAGUARO_CKPT_SPREAD", "0");
+#else
+    setenv("SAGUARO_CKPT_SPREAD", "0", 1);
+#endif
+    // Q11: with SAGUARO_CKPT_SPREAD on (the default) a file carries the spread set (session_checkpoint_indexes);
+    // this suite pins the OFF rule for its one-checkpoint expectations - the spread pick itself is tested by
+    // conversation_file_test and conversation_cache_test.
     const fs::path dir = fs::temp_directory_path() / ("saguaro-sessionlog-test-" + std::to_string((long) ::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
