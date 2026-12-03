@@ -50,7 +50,7 @@ def end_marker_verdict(res: dict) -> tuple:
     """(ok, the one-line evidence)."""
     bad = []
     for r in res["rows"]:
-        if not (r["tail"] or r.get("content")):
+        if not r["tail"]:          # marker_evidence rows carry the tail, never a "content" key
             bad.append(f"{r['q']!r}: no answer")
         if r["finish"] != "stop":
             bad.append(f"{r['q']!r}: finish_reason {r['finish']!r}, not a natural stop")
