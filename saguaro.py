@@ -765,6 +765,12 @@ QFN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # (C18: past 25
                                                                  #  and 1M; --context takes any 64K step up to
                                                                  #  QF.CONTEXT_MAX, qfn_fit.YARN_ORIG_CTX)
 QFN_DEFAULT_CONTEXT = 65536                        # (measured: 64K, prompts up to 60K tokens)
+# Qwen3.6-35B-A3B (arch qwen35moe, the q36 engine in engines/qfn/src/qwen35 - ROADMAP-qwen36-35b P4): QFN's contexts -
+# past the trained 262144 its elastic YaRN reaches 512K and 1M, and its K/V is backed as a conversation uses it
+# (a session starts at 32K whatever the max); q36_context_args writes what the config's run needs for one of them
+Q36_CONTEXTS = QFN_CONTEXTS
+Q36_TRAINED_CONTEXT = 262144                       # (qwen35moe.context_length of the published files; the engine reads
+                                                   #  the file's own and says it at load)
 QFN_RAM_SPARE_GB = 20                              # (RAM left beside the RAM tier: the OS, the server, the page cache)
 QFN_DEFAULT_QUANT = "ud-q4_k_xl"
 # P124o: the order the setup recommends QFN's quants by - the largest that RUNS on the PC (qfn_quant_fit, its own fit
@@ -781,6 +787,23 @@ QFN_VISION_SRC = ("engines/qfn/tools/vision",)     # (what its source hash cover
 # expert cache, stops after elastic_idle_s without one and keeps its weights hot in the file cache elastic_keep_s
 # longer, so the next start loads them from RAM (serve/server.py start_qfn, serve/qfn_engine.py Vision)
 QFN_VISION = {"max_tokens": 1024, "elastic": True, "elastic_mib": 1536, "elastic_idle_s": 30, "elastic_keep_s": 600}
+
+
+def q36_context_args(ctx: int) -> tuple[list[str], dict[str, str]]:
+    """The q36 engine's args and env for a max context of `ctx`: --max-context, and past the trained 262144 QFN's
+    YaRN flags (--rope-scaling yarn, --rope-scale ctx / 262144 as computed, --yarn-orig-ctx 262144) with
+    SAGUARO_YARN_ELASTIC=1, so a conversation reads plain RoPE until it passes the trained context and only then
+    moves to YaRN (engines/qfn/include/strata/qwen35/rope_level.hpp).  At or below the trained context no rope flag
+    is written: nothing ever passes it.  A size that is no whole 64K step past 262144, or above 1M, is refused."""
+    if ctx < 256 or (ctx > Q36_TRAINED_CONTEXT and (ctx > QF.CONTEXT_MAX or ctx % QF.CONTEXT_STEP)):
+        raise ValueError(f"{ctx} is not a context the q36 engine is set up for: up to {Q36_TRAINED_CONTEXT}, or past "
+                         f"it in whole {QF.CONTEXT_STEP} steps up to {QF.CONTEXT_MAX}")
+    args = ["--max-context", str(ctx)]
+    env = {"SAGUARO_YARN_ELASTIC": "1"}
+    if ctx > Q36_TRAINED_CONTEXT:
+        args += ["--rope-scaling", "yarn", "--rope-scale", "%g" % (ctx / Q36_TRAINED_CONTEXT),
+                 "--yarn-orig-ctx", str(Q36_TRAINED_CONTEXT)]
+    return args, env
 
 
 def qfn_vision_exe(hip: bool) -> Path:
