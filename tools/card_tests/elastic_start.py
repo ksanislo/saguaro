@@ -63,13 +63,20 @@ def vram_from_metrics(metrics: dict) -> dict | None:
     return {"used": used, "kv": kv, "source": "metrics"}
 
 
+def parse_smi_values(out: str) -> list:
+    """The MiB figures nvidia-smi --format=csv,noheader,nounits prints: ONE ROW PER GPU, newline separated
+    (splitting on "," alone leaves a multi-GPU box's "123\\n456" as one non-numeric token - every figure
+    lost, and the tool falls to rocm-smi and FAILs a healthy CUDA start)."""
+    return [float(x) for x in out.split() if x.replace(".", "", 1).isdigit()]
+
+
 def vram_from_smi() -> dict | None:
     """(used bytes, kv None) from the card's own tool - ref/mortar-l11.sh read rocm-smi the same way; the
     tool runs on the card box, never here."""
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=20).stdout
-        vals = [float(x.strip()) for x in out.split(",") if x.strip().replace(".", "").isdigit()]
+        vals = parse_smi_values(out)
         if vals:
             return {"used": int(sum(vals) * 2**20), "kv": None, "source": "nvidia-smi"}
     except (OSError, subprocess.SubprocessError, ValueError):

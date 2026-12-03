@@ -363,6 +363,12 @@ class ElasticParsing(unittest.TestCase):
         ok, line = elastic_start.elastic_verdict(res)
         self.assertTrue(ok, line)
 
+    def test_nvidia_smi_rows_on_a_multi_gpu_box(self):
+        # csv,noheader,nounits prints one row per GPU: a 2-GPU box answers "123\\n456"
+        self.assertEqual(elastic_start.parse_smi_values("123\n456\n"), [123.0, 456.0])
+        self.assertEqual(elastic_start.parse_smi_values("811"), [811.0])
+        self.assertEqual(elastic_start.parse_smi_values("[N/A]\n"), [])
+
     def test_vram_from_the_metrics_gpu_map(self):
         m = {"gpu_map": [{"dev": 0, "parts": {"weights": 8 * 10**9, "kv": 10**8, "act": 10**7,
                                               "rest": 10**8, "other": 0, "vision": 0, "prompt": 0,
