@@ -23,6 +23,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **Qwen4 in the QFN engine (qwen4exp at any size):** a geometry table (`engines/qfn/include/strata/core/geometry_table.hpp`)
+  picks the path from the file's own dims: Flash-Next's shape (a Qwen4 file of that size too, PLE now optional) stays on the
+  compiled Flash-Next engine; Qwen4-35B-A3B, a dense Qwen4 (no experts: llama.cpp's SwiGLU FFN) and any other size inside its
+  limits run on the runtime-geometry driver (src/qwen35, Qwen3.6's) with hyper-connections, the QSA indexer and selection,
+  and the sigmoid GDN gate; a shape outside both is refused with its dims. Not on the runtime driver yet: Qwen4 MTP
+  drafting, pictures, several conversations at once, PLE, a layer split over cards.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.

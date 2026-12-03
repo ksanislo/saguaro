@@ -139,6 +139,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/geometry_table.hpp"
 #if defined(SAGUARO_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
@@ -566,6 +567,7 @@ struct Options {
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
+    bool ple_absent = false;          // the --native file has no PLE (Qwen4): no_ple set for it, not an ablation
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
@@ -2969,6 +2971,16 @@ int main(int argc, char** argv) {
         try {
             const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
             qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
+            if (strata::model_family(meta) == strata::ModelFamily::Qwen4Exp) {
+                // Qwen4 at a size the compiled kernels are not built for runs on the runtime driver (geometry_table.hpp)
+                strata::core::ModelGeometry g4;
+                int64_t k4 = 0;
+                const strata::core::GeometryChoice c = strata::core::choose_geometry_for(meta, g4, k4);
+                qwen35 = c.path == strata::core::GeometryPath::Runtime;
+                if (c.path != strata::core::GeometryPath::Compiled || !c.why.empty())
+                    std::fprintf(stderr, "saguaro: %s -> %s%s%s\n", strata::core::describe_geometry(g4, k4).c_str(),
+                                 strata::core::geometry_path_name(c.path), c.why.empty() ? "" : ": ", c.why.c_str());
+            }
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
         }
@@ -3830,12 +3842,18 @@ int main(int argc, char** argv) {
                 const strata::GgufModel model(o.native_shards);
                 size_t at = 0;
                 if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
+                // Qwen4 (PR 33626): PLE is optional; a file without the key and the table runs with the PLE layer off
+                else if (model.meta().get("qwen4exp.ple.layers") == nullptr) {
+                    o.no_ple = o.ple_absent = true;
+                    std::fprintf(stderr, "saguaro generate: --native %s carries no PLE n-gram embeddings (Qwen4): the "
+                                         "PLE layer is off\n", o.native_preset.c_str());
+                }
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "saguaro generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        if ((o.no_ple && !o.ple_absent) || o.ple_gguf.empty() != o.ple_absent) {
             std::fprintf(stderr, "saguaro generate: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
@@ -3845,6 +3863,7 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        if (o.no_ple) o.native_ple_key = o.native_ple_postops = false;   // a PLE-less Qwen4 file
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split

@@ -18,6 +18,7 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/geometry_table.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -537,6 +538,7 @@ __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t
 constexpr int kArgBlocks = 128;   // (the row stride of k_argmax's partials)
 
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
+#include "q4_kernels.cuh"
 
 /// out[t][o] = W[o] . x[t] in FP32 for a prompt chunk's small F32 projections (the router, the GDN alpha / beta,
 /// the shared expert's gate: n_out <= 256): a (16 TM) x 64 output tile per block, K in steps of 16 through shared
@@ -674,7 +676,8 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
                                                  const float* beta, const float* z, const float* gamma, float eps,
                                                  float* y, int h_k, int h_v, int T, bool write,
                                                  float* const* state_tab = nullptr, const int32_t* slot_rows = nullptr,
-                                                 const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr) {
+                                                 const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr,
+                                                 bool zsig = false) {
     constexpr int S = 128, RG = 4, RPG = 32;
     if (state_tab) {   // batch rows, grid y = group (see k_conv_seq)
         const int g = blockIdx.y, r = grow0 ? grow0[g] : g;
@@ -730,7 +733,9 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * ZV + head * S + col];
-            y[(size_t) t * ZV + head * S + col] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
+            // Qwen3.5: SiLU(z); Qwen4 (zsig): sigmoid(z), llama.cpp qwen4exp's build_norm_gated
+            y[(size_t) t * ZV + head * S + col] =
+                oc * scale * gamma[col] * (zsig ? 1.0f / (1.0f + __expf(-zz)) : zz / (1.0f + __expf(-zz)));
         }
         __syncthreads();   // sk / sq / the reductions are rewritten by the next token
     }
@@ -810,9 +815,9 @@ __global__ void __launch_bounds__(512) k_gdn_seq_cols(float* state, const float*
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * row_stride] = sv[r];
 }
-/// y = rms(o) * gamma * SiLU(z) per (token, V head): grid (HV, T), block 128.
+/// y = rms(o) * gamma * SiLU(z) (zsig: sigmoid(z)) per (token, V head): grid (HV, T), block 128.
 __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const float* z, const float* gamma, float eps,
-                                                  float* y, int h_v) {
+                                                  float* y, int h_v, bool zsig = false) {
     __shared__ float part[4];
     const size_t i = ((size_t) blockIdx.y * h_v + blockIdx.x) * 128 + threadIdx.x;
     const float oc = o_raw[i];
@@ -823,7 +828,7 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
     const float ss = part[0] + part[1] + part[2] + part[3];
     const float scale = rsqrtf(ss / 128.0f + eps);
     const float zz = z[i];
-    y[i] = oc * scale * gamma[threadIdx.x] * (zz / (1.0f + __expf(-zz)));
+    y[i] = oc * scale * gamma[threadIdx.x] * (zsig ? 1.0f / (1.0f + __expf(-zz)) : zz / (1.0f + __expf(-zz)));
 }
 
 // ------------------------------------------------------------------------------------------------ the model
@@ -833,8 +838,19 @@ struct Mat {
     int n_in = 0, n_out = 0;
 };
 
+/// A projection the runtime driver applies: GGUF blocks on the native MMVQ / GEMM (m), or f32 (f: an F32 / F16 / BF16
+/// tensor widened at load, as the small Qwen4 hyper-connection matrices may be stored).
+struct Lin {
+    Mat m;
+    const float* f = nullptr;
+    int n_in = 0, n_out = 0;
+};
+
 struct Layer {
     bool attn = false;
+    // Qwen4 (q4): the hyper-connection mixers before the token mixer (a) and the FFN (f), the indexer, the dense FFN
+    const float *hca_norm = nullptr, *hcf_norm = nullptr, *iq_norm = nullptr, *ik_norm = nullptr;
+    Lin hca_down, hca_up, hca_inj, hcf_down, hcf_up, hcf_inj, iq, ik;
     const float *attn_norm = nullptr, *post_norm = nullptr;
     // GDN
     Mat qkv, zg, ssm_out;
@@ -860,6 +876,12 @@ struct Layer {
 
 struct Model {
     strata::core::ModelGeometry g;
+    bool q4 = false;          // Qwen4 (qwen4exp) on this driver: hyper-connections, the QSA indexer, maybe dense
+    bool gdn_zsig = false;    // the GDN output gate is sigmoid (Qwen4) instead of SiLU
+    const float* hch_norm = nullptr;   // q4: the final mixer (the output norm)
+    Lin hch_down, hch_up;
+    int f32_out_max = 0;      // the widest f32 projection (f32mm's split-K scratch)
+    int lin_in_max = 0;       // the widest input of a Lin (the activation images)
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
@@ -961,19 +983,41 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
-    if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
-        err = "saguaro q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
-        return false;
-    }
     size_t checked = 0;
-    if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
+    if (strata::model_family(gm.meta()) == strata::ModelFamily::Qwen4Exp) {
+        // Qwen4 at a size the compiled Flash-Next engine is not built for (core/geometry_table.hpp)
+        const strata::core::GeometryChoice c = strata::core::choose_geometry_for(gm.meta(), m.g, m.top_k);
+        if (c.path != strata::core::GeometryPath::Runtime) {
+            err = c.why.empty() ? "this Qwen4 file matches the compiled Flash-Next engine (run it there, or set "
+                                  "SAGUARO_QWEN4_PATH=runtime)" : c.why;
+            return false;
+        }
+        m.q4 = true;
+        const char* gz = std::getenv("SAGUARO_QWEN4_GDN_GATE");   // the HF config's output_gate_type, if it says silu
+        m.gdn_zsig = !(gz && std::string(gz) == "silu");
+        std::fprintf(stderr, "saguaro q36: Qwen4 (%s) on the runtime driver: %s; GDN output gate %s\n",
+                     c.row ? c.row->name : "a shape not in the table", strata::core::describe_geometry(m.g, m.top_k).c_str(),
+                     m.gdn_zsig ? "sigmoid" : "SiLU");
+        // the layout table, said and not fatal (the loader checks element counts: llama.cpp reshapes the norms)
+        if (std::string lerr; !strata::core::check_gguf_layout(gm, m.g, lerr, &checked))
+            std::fprintf(stderr, "saguaro q36: note: %s (the loader checks sizes instead)\n", lerr.c_str());
+        if (const strata::MetaValue* v = gm.meta().get("qwen4exp.nextn_predict_layers"); v && v->is_num() && v->u > 0)
+            std::fprintf(stderr, "saguaro q36: the file's %llu MTP block(s) are not run (no Qwen4 drafting on this driver yet)\n",
+                         (unsigned long long) v->u);
+    } else {
+        if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
+        if (m.g.family != strata::ModelFamily::Qwen35Moe) {
+            err = "saguaro q36 runs Qwen3.6-35B-A3B (qwen35moe) and Qwen4 (qwen4exp) files";
+            return false;
+        }
+        if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
+    }
     const auto& g = m.g;
-    if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
-        err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
+    if (const std::string why = strata::core::runtime_geometry_unsupported(g, m.top_k); !why.empty()) {
+        err = why;
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
@@ -1023,6 +1067,37 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         }
         return w;
     };
+    // q4: a tensor of `n` elements as f32 (the layout is checked by element count: llama.cpp reshapes the norms)
+    auto f32n = [&](const std::string& name, int64_t n) -> const float* {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        if ((int64_t) t->elements() != n) {
+            std::fprintf(stderr, "saguaro q36: %s has %lld elements, the geometry wants %lld\n", name.c_str(),
+                         (long long) t->elements(), (long long) n);
+            std::exit(1);
+        }
+        bytes += t->elements() * 4;
+        return upload_f32(*t, gm.shard(s).tensor_data(*t));
+    };
+    auto lin = [&](const std::string& name, int64_t n_in, int64_t n_out) -> Lin {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        Lin r;
+        r.n_in = (int) n_in;
+        r.n_out = (int) n_out;
+        m.lin_in_max = std::max(m.lin_in_max, r.n_in);
+        if (t->shape.size() < 2 || (int64_t) t->shape[0] != n_in || (int64_t) t->elements() != n_in * n_out) {
+            std::fprintf(stderr, "saguaro q36: %s is not [%lld, %lld]\n", name.c_str(), (long long) n_in, (long long) n_out);
+            std::exit(1);
+        }
+        if (t->type == 0 || t->type == 1 || t->type == 30) {   // F32 / F16 / BF16: the f32 product
+            r.f = f32n(name, n_in * n_out);
+            m.f32_out_max = std::max(m.f32_out_max, r.n_out);
+        } else {
+            r.m = mat(name);
+        }
+        return r;
+    };
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
     m.layers.resize((size_t) g.n_layers);
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
@@ -1033,8 +1108,20 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
-        y.attn_norm = f32(L(l, "attn_norm.weight"));
-        y.post_norm = f32(L(l, "post_attention_norm.weight"));
+        if (m.q4) {
+            const int64_t H = g.hc_dim();
+            y.hca_norm = f32n(L(l, "hc_attn_norm.weight"), H);
+            y.hca_down = lin(L(l, "hc_attn_down.weight"), H, g.hc_lr);
+            y.hca_up = lin(L(l, "hc_attn_up.weight"), g.hc_lr, H);
+            y.hca_inj = lin(L(l, "hc_attn_inject.weight"), H, g.hc);
+            y.hcf_norm = f32n(L(l, "hc_ffn_norm.weight"), H);
+            y.hcf_down = lin(L(l, "hc_ffn_down.weight"), H, g.hc_lr);
+            y.hcf_up = lin(L(l, "hc_ffn_up.weight"), g.hc_lr, H);
+            y.hcf_inj = lin(L(l, "hc_ffn_inject.weight"), H, g.hc);
+        } else {
+            y.attn_norm = f32(L(l, "attn_norm.weight"));
+            y.post_norm = f32(L(l, "post_attention_norm.weight"));
+        }
         if (!y.attn) {
             y.qkv = mat(L(l, "attn_qkv.weight"));
             y.zg = mat(L(l, "attn_gate.weight"));
@@ -1052,6 +1139,18 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.wo = mat(L(l, "attn_output.weight"));
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
+            if (m.q4) {
+                y.iq = lin(L(l, "indexer.q_proj.weight"), g.n_embd, g.idx_q_heads * g.idx_key_dim);
+                y.ik = lin(L(l, "indexer.k_proj.weight"), g.n_embd, g.idx_key_dim);
+                y.iq_norm = f32n(L(l, "indexer.q_norm.weight"), g.idx_key_dim);
+                y.ik_norm = f32n(L(l, "indexer.k_norm.weight"), g.idx_key_dim);
+            }
+        }
+        if (g.is_dense()) {   // Qwen4 dense: the SwiGLU FFN in the shared expert's slots (no gate, no router)
+            y.sh_gate = mat(L(l, "ffn_gate.weight"));
+            y.sh_up = mat(L(l, "ffn_up.weight"));
+            y.sh_down = mat(L(l, "ffn_down.weight"));
+            continue;
         }
         y.router = f32(L(l, "ffn_gate_inp.weight"));
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
@@ -1095,8 +1194,16 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_hnorm = f32(L(l, "nextn.hnorm.weight"));
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
-    m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
+    if (m.q4) {   // the final mixer is the output norm; an untied head or the embedding (tied)
+        const int64_t H = g.hc_dim();
+        m.hch_norm = f32n("output_hc_norm.weight", H);
+        m.hch_down = lin("output_hc_down.weight", H, g.hc_lr);
+        m.hch_up = lin("output_hc_up.weight", g.hc_lr, H);
+        m.head = mat(gm.find("output.weight") ? "output.weight" : "token_embd.weight");
+    } else {
+        m.out_norm = f32("output_norm.weight");
+        m.head = mat("output.weight");
+    }
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
@@ -1161,6 +1268,14 @@ struct Engine {
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
+    // Qwen4 (m->q4): per attention layer the raw indexer keys [ctx][D] and the pooled block keys [ctx / R][D] (the current
+    // session's); the hyper-connection and selection scratch
+    std::vector<float*> kidx, kpool;
+    float *xn4 = nullptr, *hlo4 = nullptr, *hg4 = nullptr, *hinj4 = nullptr, *fo4 = nullptr, *qi4 = nullptr, *kr4 = nullptr,
+          *isc4 = nullptr;
+    int32_t *sel4 = nullptr, *nsel4 = nullptr;
+    int sel_cap = 0, maxb4 = 0, sc_rows = 0, sel_chunks = 0;
+    float* moe_dst = nullptr;   // moe_end's residual (null: x); q4 sums the FFN output into fo4 instead
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1196,7 +1311,7 @@ struct Engine {
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
-        std::vector<float*> conv, S, kc, vc;
+        std::vector<float*> conv, S, kc, vc, kidx, kpool;
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1292,6 +1407,9 @@ struct Engine {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
         for (const Layer& L : m->layers) {
+            const bool idx = m->q4 && L.attn;
+            ss.kidx.push_back(idx ? dalloc((size_t) ctx * g.idx_key_dim) : nullptr);
+            ss.kpool.push_back(idx ? dalloc((size_t) (ctx / g.idx_block + 1) * g.idx_key_dim) : nullptr);
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
@@ -1305,6 +1423,8 @@ struct Engine {
             }
         }
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
+            ss.kidx.push_back(nullptr);
+            ss.kpool.push_back(nullptr);
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
             ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
@@ -1323,6 +1443,7 @@ struct Engine {
     void load_cur() {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
+        kidx = ss.kidx; kpool = ss.kpool;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -1347,7 +1468,7 @@ struct Engine {
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
+        x = dalloc(T * N * (m->q4 ? (size_t) g.hc : 1)); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
         qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
@@ -1357,7 +1478,8 @@ struct Engine {
         eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
         sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
         sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
-        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp,
+                                                     (int64_t) m->lin_in_max});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         x16 = dalloc_t<__half>(T * (size_t) max_in);
@@ -1366,7 +1488,7 @@ struct Engine {
             std::exit(1);
         }
         att_s = dalloc(kAttScoreFloats);
-        sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
+        sk_part = dalloc((size_t) kSplitK * T * std::max<int64_t>(g.n_expert + 1, m->f32_out_max));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
@@ -1376,6 +1498,7 @@ struct Engine {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
                    MMQ::fits(L.L.d_type, g.n_embd);
         };
+        if (g.is_dense()) use_mmq = false;   // (no routed experts)
         for (const Layer& L : m->layers) use_mmq = use_mmq && mmq_ok(L);
         if (m->has_mtp) use_mmq = use_mmq && mmq_ok(m->mtp);
         if (use_mmq) {
@@ -1399,9 +1522,12 @@ struct Engine {
             std::string gerr;
             int64_t big = 0;
             auto take = [&](const Layer& L) {
-                for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
+                for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down,
+                                     &L.hca_down.m, &L.hca_up.m, &L.hca_inj.m, &L.hcf_down.m, &L.hcf_up.m, &L.hcf_inj.m,
+                                     &L.iq.m, &L.ik.m})
                     big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
             };
+            for (const Mat* w : {&m->hch_down.m, &m->hch_up.m}) big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
             for (const Layer& L : m->layers) take(L);
             if (m->has_mtp) {
                 take(m->mtp);
@@ -1430,6 +1556,19 @@ struct Engine {
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
+        if (m->q4) {
+            const size_t H4 = (size_t) g.hc_dim(), D = (size_t) g.idx_key_dim;
+            xn4 = dalloc(T * H4); hg4 = dalloc(T * H4); hlo4 = dalloc(T * (size_t) g.hc_lr);
+            hinj4 = dalloc(T * (size_t) g.hc); fo4 = dalloc(T * N);
+            qi4 = dalloc(T * (size_t) g.idx_q_heads * D); kr4 = dalloc(T * D);
+            sel_cap = (int) std::min<int64_t>(ctx, g.idx_top_k + g.idx_block - 1);
+            sel_chunks = (sel_cap + kChunkCells - 1) / kChunkCells;
+            maxb4 = (int) (ctx / g.idx_block + 1);
+            sc_rows = att_rows / (int) g.n_head;   // the block scores of one attention slice of rows
+            isc4 = dalloc((size_t) sc_rows * maxb4);
+            sel4 = dalloc_t<int32_t>(T * (size_t) sel_cap);
+            nsel4 = dalloc_t<int32_t>(T);
+        }
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -1455,7 +1594,8 @@ struct Engine {
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
             const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * (size_t) ctx * n_attn +
-                               (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
+                               (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn +
+                               (m->q4 ? (size_t) g.idx_key_dim * 4 * ((size_t) ctx + ctx / g.idx_block + 1) * n_attn : 0);
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
             if (n_sess > 1)
@@ -1840,6 +1980,7 @@ struct Engine {
     /// The MoE block's end (k_moe_out) for T rows.
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate, const float* wn, float* hout, int sgs = 1) {
         const int N = (int) m->g.n_embd, Kp = (int) m->top_k;
+        float* const x = moe_dst ? moe_dst : this->x;   // (the residual, or q4's FFN output)
         const bool small = fast_k && T <= 8 && N <= 2048 && N % 256 == 0 && Kp <= 15;
         if (small && verify_k) {
             if (!vx_) {
@@ -1873,6 +2014,54 @@ struct Engine {
             K::native_mmvq(w.type, w.d, (const char*) q + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
                            w.n_out, nc, st);
         }
+    }
+
+    // ---- Qwen4 (m->q4): x is the [T][hc][N] residual; a mixer before each block makes the block's input
+    /// out [T][n_out] = W in [T][n_in] for a Lin (f32 or GGUF blocks).
+    void lin(const Lin& w, const float* in, float* out, int T) {
+        if (w.f) f32mm(w.f, in, out, w.n_in, w.n_out, T);
+        else mm(w.m, in, out, T);
+    }
+    /// The hyper-connection mixer (llama.cpp's build_hc_mix): `out` = the mean over the streams of the normed residual
+    /// gated by sigmoid(up(silu(down(xn) / hc))); with `inj` its scatter weights into hinj4.
+    void hc_mix(const float* norm, const Lin& down, const Lin& up, const Lin* inj, int T, float* out) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, HC = (int) g.hc;
+        k_hc_norm<<<dim3(HC, T), kThreads, 0, st>>>(x, norm, xn4, N, m->eps);
+        lin(down, xn4, hlo4, T);
+        k_silu_scale<<<grid1((int64_t) T * g.hc_lr), kThreads, 0, st>>>(hlo4, (int64_t) T * g.hc_lr, 1.0f / (float) HC);
+        lin(up, hlo4, hg4, T);
+        k_hc_mix<<<grid1((int64_t) T * N), kThreads, 0, st>>>(xn4, hg4, out, N, HC, (int64_t) T * N);
+        if (inj) lin(*inj, xn4, hinj4, T);
+        xq_ready = xq_post = false;   // `out` is new: its q8_1 image is made where it is read
+    }
+    /// x[t][c] += blk[t] * 2 sigmoid(hinj4[t][c] / hc) (llama.cpp's build_hc_combine).
+    void hc_combine(const float* blk, int T) {
+        const auto& g = m->g;
+        const int64_t n = (int64_t) T * g.hc * g.n_embd;
+        k_hc_combine<<<grid1(n), kThreads, 0, st>>>(x, blk, hinj4, (int) g.n_embd, (int) g.hc, n);
+    }
+    /// The QSA indexer of attention layer li for T rows at *dpos (p0 on the host): the raw keys cached, the blocks they
+    /// complete pooled, the queries normed and rotated.  Then sel4 / nsel4 per row; true when the rows need the
+    /// selected-cell attention (some row sees more cells than the budget).
+    bool qsa_select(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode) {
+        const auto& g = m->g;
+        const int D = (int) g.idx_key_dim, Hi = (int) g.idx_q_heads, R = (int) g.idx_block, TK = (int) g.idx_top_k;
+        lin(L.ik, h, kr4, T);
+        lin(L.iq, h, qi4, T);
+        k_idx_store<<<T, kThreads, 0, st>>>(kr4, kidx[li], D, dpos);
+        k_idx_pool<<<T, kThreads, 0, st>>>(kidx[li], kpool[li], L.ik_norm, D, R, m->n_rot, dpos, m->rope_base, m->eps);
+        k_idx_q<<<dim3(Hi, T), kThreads, 0, st>>>(qi4, L.iq_norm, D, m->n_rot, dpos, m->rope_base, m->eps);
+        // eager: the host knows the widest row; a graph is captured for any position
+        if (!graph_mode && p0 + T <= (int64_t) TK + R - 1) return false;
+        const int used_b = graph_mode ? maxb4 : (int) std::min<int64_t>(maxb4, (p0 + T) / R + 1);
+        for (int t0 = 0; t0 < T; t0 += sc_rows) {
+            const int nt = std::min(sc_rows, T - t0);
+            k_idx_score<<<dim3((unsigned) ((used_b + 7) / 8), nt), kThreads, 0, st>>>(qi4, kpool[li], isc4, maxb4, Hi, D, R, TK,
+                                                                                    dpos, t0);
+            k_idx_select<<<nt, 1024, 0, st>>>(isc4, maxb4, R, TK, dpos, t0, sel4, nsel4, sel_cap);
+        }
+        return true;
     }
 
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
@@ -1919,10 +2108,10 @@ struct Engine {
                 if (T > kGemmT && !verify) {   // a prompt chunk: the column-split delta rule, then the norm
                     k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(S[li], hc_b, C, al_b,
                                                                                                       be_b, gdn_y, HK, HV, T);
-                    k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV);
+                    k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV, m->gdn_zsig);
                 } else {   // decode, verify windows and commits: one kernel, so a window's rows are a decode step's rows
                     k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV,
-                                                           T, !verify);
+                                                           T, !verify, nullptr, nullptr, nullptr, nullptr, m->gdn_zsig);
                 }
             }
             mm(L.ssm_out, gdn_y, y, T);
@@ -1942,7 +2131,17 @@ struct Engine {
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
                                                               rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs);
-            if (T > kGemmT) {
+            if (m->q4 && qsa_select(L, li, T, p0, dpos, graph_mode)) {
+                // QSA: each row attends to its selected cells (the tail, then the budget's best blocks)
+                const int rows_per = att_rows / H;
+                for (int t0 = 0; t0 < T; t0 += rows_per) {
+                    const int nt = std::min(rows_per, T - t0);
+                    k_attn_part_sel<<<dim3(sel_chunks, nt * H), kChunkCells, 0, st>>>(q, kc[li], vc[li], sel4, nsel4, sel_cap, t0,
+                                                                                    H, HKV, ctx, 1.0f / sqrtf((float) HD),
+                                                                                    n_chunk, pacc, pm, pl);
+                    k_attn_merge_sel<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, nsel4, t0, H, n_chunk, att);
+                }
+            } else if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
@@ -1999,7 +2198,31 @@ struct Engine {
             }
             mm(L.wo, att, y, T);
         }
-        add_rms_post(L, T);
+        if (m->q4) {
+            // the block's output scattered into the streams, then the FFN's mixer makes its input h
+            hc_combine(y, T);
+            hc_mix(L.hcf_norm, L.hcf_down, L.hcf_up, &L.hcf_inj, T, h);
+        } else {
+            add_rms_post(L, T);
+        }
+        if (g.is_dense()) {   // Qwen4 dense: down(silu(gate h) * up h), llama.cpp's build_ffn SILU PAR
+            prep_in(T);
+            if (T <= kGemmT) {
+                if (!shared_gu(L, T)) {
+                    apply(L.sh_gate, xq, sg, T);
+                    apply(L.sh_up, xq, su, T);
+                    K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);
+                }
+                mmq(L.sh_down, q8, sy, T);
+            } else {
+                apply(L.sh_gate, xq, sg, T);
+                apply(L.sh_up, xq, su, T);
+                k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+                mm(L.sh_down, shh, sy, T);
+            }
+            hc_combine(sy, T);
+            return;
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -2013,6 +2236,8 @@ struct Engine {
         const bool mmq_rows = !hy_rows && T > kGemmT && use_mmq;
         if (!(!mmq_rows && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
+        if (m->q4 && g.expert_weights_scale != 1.0)
+            k_scale<<<grid1((int64_t) T * Kp), kThreads, 0, st>>>(ewts, (int64_t) T * Kp, (float) g.expert_weights_scale);
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
         if (hy_rows) {
@@ -2072,6 +2297,14 @@ struct Engine {
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
+        if (m->q4) {   // Qwen4: the FFN output alone (into fo4), then scattered into the streams
+            CK(cudaMemsetAsync(fo4, 0, (size_t) T * N * 4, st));
+            moe_dst = fo4;
+            moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, nullptr, nullptr, ext ? (int) g.n_expert + 1 : 1);
+            moe_dst = nullptr;
+            hc_combine(fo4, T);
+            return;
+        }
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
     }
 
@@ -2086,6 +2319,20 @@ struct Engine {
             for (size_t l = 0; l < m->layers.size(); ++l)
                 if (lhy(l)) seq.push_back((int) l);
             stream_begin(seq);
+        }
+        if (m->q4) {
+            // Qwen4: hc copies of the embedding; each block reads its mixer's output; the final mixer is the output norm
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
+            const int64_t n = (int64_t) T * g.hc * N;
+            k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
+            for (size_t l = 0; l < m->layers.size(); ++l) {
+                const Layer& L = m->layers[l];
+                hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h);
+                layer(L, l, T, p0, pos0, graph_mode, verify, nullptr, nullptr);
+            }
+            hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
+            if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+            return;
         }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
@@ -2663,6 +2910,11 @@ struct Engine {
                 CK(cudaMemcpyAsync(b.S[l], a.S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4,
                                    cudaMemcpyDeviceToDevice, st));
             }
+            if (a.kidx[l] && a.pos > 0) {
+                CK(cudaMemcpyAsync(b.kidx[l], a.kidx[l], (size_t) a.pos * g.idx_key_dim * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(b.kpool[l], a.kpool[l], (size_t) (a.pos / g.idx_block) * g.idx_key_dim * 4,
+                                   cudaMemcpyDeviceToDevice, st));
+            }
             if (a.kc[l] && a.pos > 0) {
                 CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
                                      cudaMemcpyDeviceToDevice, st));
@@ -2797,6 +3049,7 @@ struct Engine {
 bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, std::string& err) {
     const auto t0 = Clock::now();
     const auto& g = m.g;
+    if (g.is_dense()) return true;   // Qwen4 dense: no routed experts
     const int64_t ne = g.n_expert;
     std::vector<Layer*> all;
     for (Layer& L : m.layers) all.push_back(&L);
@@ -3056,7 +3309,13 @@ std::vector<int32_t> parse_ids(const char* s) {
     return v;
 }
 
-bool is_eos(int t) { return t == 248044 || t == 248046; }
+std::vector<int> g_extra_eos;   // q4: the file's own end tokens (tokenizer.ggml.eos / eot), when not the two below
+bool is_eos(int t) {
+    if (t == 248044 || t == 248046) return true;
+    for (int e : g_extra_eos)
+        if (t == e) return true;
+    return false;
+}
 
 // ------------------------------------------------------------------------------------------------ pictures
 constexpr int32_t kImagePad = 248056;   // <|image_pad|>
@@ -3800,6 +4059,19 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "saguaro q36: %s\n", e.what());
         return 1;
+    }
+    if (m.q4) {
+        // not on this driver for Qwen4 yet: several sessions in one window, pictures
+        if (batch > 1) {
+            std::fprintf(stderr, "saguaro q36: Qwen4: --batch %d -> 1 (one conversation at a time on this driver for now)\n", batch);
+            batch = 0;
+        }
+        if (vision) {
+            std::fprintf(stderr, "saguaro q36: Qwen4: --vision is not on this driver yet: text only\n");
+            vision = false;
+        }
+        for (const char* k : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"})
+            if (const strata::MetaValue* v = m.file->meta().get(k); v && v->is_num()) g_extra_eos.push_back((int) v->u);
     }
     Engine E;
     E.use_graph = graph;

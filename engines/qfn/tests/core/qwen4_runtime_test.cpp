@@ -137,7 +137,30 @@ std::string layout_error(const fs::path& dir, const ModelGeometry& g, const Q4& 
 }
 }  // namespace
 
-int main() {
+/// `--real SHARD`: a real file's dims, its engine path and the layout check (headers only; the day-one look at a Qwen4 GGUF).
+int real_model(const std::string& any) {
+    try {
+        const strata::GgufModel m = strata::GgufModel::open(any);
+        ModelGeometry g;
+        int64_t k = 0;
+        const strata::core::GeometryChoice c = strata::core::choose_geometry_for(m.meta(), g, k);
+        std::printf("  %s\n  path: %s%s%s%s\n", strata::core::describe_geometry(g, k).c_str(),
+                    strata::core::geometry_path_name(c.path), c.row ? std::string(" - row ").append(c.row->name).c_str() : "",
+                    c.why.empty() ? "" : ": ", c.why.c_str());
+        if (c.path == GeometryPath::Refused) return 1;
+        std::string err;
+        size_t n = 0;
+        const bool ok = strata::core::check_gguf_layout(m, g, err, &n);
+        std::printf("  layout: %s (%zu tensors checked)\n", ok ? "ok" : err.c_str(), n);
+        return 0;
+    } catch (const std::exception& e) {
+        std::printf("  refused: %s\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("qwen4_runtime_test\n");
     TempDir d;
     {
