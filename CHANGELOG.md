@@ -54,25 +54,31 @@ Based on Project Maya v1.1.92 and Saguaro 1.2.8. Draft of what is on dev since t
 - **Three Inkling 2 Mini user speed reports** from upstream v1.1.91 / v1.1.92 (4x V100 + RTX 3060 split #1484,
   RTX 4090 #1430, Arc A770 on Arch Linux #1481) added to `docs/SPEEDS.md`.
 
-- **Not taken (the engine half)**: upstream v1.1.91 / v1.1.92's Inkling 2 engine work stayed ours in full -
-  the drafting window by the drafter's own probability with its learned takeover, the draft vocabulary, draft
-  blocks used to their end and rests, `IK2_DRAFT_TRUST` / `IK2_PFX_WIN` / `IK2_WIN_PROF`, the lane-parity size
-  trial, the Windows pinning margin and early split, the Intel A-series tuning, `--gpus 2` and the forced
-  `IK2_TIER_ORDER` decode mode all live in `src/ik2/ik2_main.cu`, which this merge holds at our state exactly
-  as u90 held it (`REPORT-u90-merge.md`); `ik2_kernels.cu` / `.cuh` (the drafter's probability partials, the
-  AMD row-kernel launchers) and `ik2_draft.cu` / `.hpp` (whose draft-conf / draft-vocab calls need the new
-  kernel signature) hold with them - taking half would ship a saguaro-ik2 whose callers and kernels disagree.
-  **No v1.1.91 / v1.1.92 engine default or knob reaches the fleet in this merge**: they belong to the u92b
-  re-port onto this tree's engine. Landed anyway as dead material for that port: the four new
-  `src/ik2/ik2_rdna_{pf,iq,rg,at}.inc` AMD kernels (nothing includes them yet - our `ik2_kernels.cu` includes
-  only our slim `ik2_rdna.inc`), the lane helpers of the parity round (`set_active` / `cpus` / `cpu_times_own`
-  in `hy4_lane` / `ik2_lane`, called only by the held main.cu), and the Intel compat layer's split of refused
-  large allocations (`SAGUARO_SYCL_MAX_ALLOC_MB`). Their tests and CMake blocks (`ik2_rdna_{pf,iq,at}_test`)
-  stay out - they link `ik2_kernels` and cannot build against the held engine, u90's rule for
-  `ik2_kernels_test.cu`; so do the settings rows that describe the held engine (`IK2_SPLIT_EARLY`,
-  `IK2_ARC_TUNE`) and `docs/INKLING2.md`'s paragraph about the AMD kernels. The serve prompt-memo ordering fix
-  (743a4c09c) has nothing to fix here (this server carries no prompt memo), and the README badges, the
-  localized READMEs and the upstream CHANGELOG / README release sections stay out as always.
+- **Inkling 2 Mini's engine: the v1.1.91 / v1.1.92 changes are re-ported** (u92b, method u90b's, one commit per
+  upstream commit, onto this tree's engine with its TP, elastic start, layer pause and saves): the drafting
+  window by the drafter's own probability with the draft vocabulary, the per-step log and the learned takeover
+  (`SAGUARO_IK2_DRAFT_CONF` / `_DRAFT_START` / `_DRAFT_LEARN` / `_DRAFT_REST`, upstream's on-default flipped OFF
+  here until the fleet's cards answer; one live part ships as upstream has it: a plain token's first measured
+  time now sets the widths not measured yet), the lane-parity size trial with its a-thread-a-core-but-one floor
+  (`SAGUARO_IK2_LANE_TUNE`, `SAGUARO_IK2_LANE_WAIT` - both OFF here), the AMD prompt attention of
+  `ik2_rdna_at.inc` wired into `ik2_rdna.inc` (`SAGUARO_IK2_RDNA_AT`, OFF here; its card test registered for the
+  RX 9070 XT), `SAGUARO_IK2_WIN_PROF`, the Windows pinning held to the budget with the experts over it read from
+  the model files, `--gpus 2` giving the other GPU its experts before the rest is pinned with the early split
+  kept to Windows where the pinning would be refused (`SAGUARO_IK2_SPLIT_EARLY`; the Linux load runs as
+  v1.1.90's again), and the Intel A-series split of refused large allocations with its kernel settings
+  (`SAGUARO_IK2_ARC_TUNE`; `--backend intel` still refuses until the SYCL engine lands). No v1.1.91 / v1.1.92
+  engine default reaches the fleet's answers: every switch above is opt-in until the manager's card A/B, and
+  the Windows and Intel code compiles but never runs here.
+- **Still held (the engine half)**: the drafts' blocks used to their end and the rests by a thirty-step balance
+  (95a8c39e8, 4290624a4), `IK2_DRAFT_TRUST` and `IK2_PFX_WIN` (41eba0443), the drafter's products on AMD's own
+  kernel beyond the WIN_PROF measurement (a0a5d83f5), the drafting launches' `MAYA_LAUNCH` form (aeda6bf35,
+  u90b's deferred rule), the forced `IK2_TIER_ORDER` decode mode (87921685a), and the RDNA prompt / IQ /
+  row-group kernels `ik2_rdna_{pf,iq,rg}.inc` with their tests - still dead port material: only
+  `ik2_rdna_at.inc` got its reader this round, and `docs/INKLING2.md`'s AMD-kernels paragraph stays out with
+  them. The merge's `376556acc` (the Intel build's group-kernel guard) has nothing to guard: this tree never
+  took the calls it fixes. The serve prompt-memo ordering fix (743a4c09c) has nothing to fix here (this server
+  carries no prompt memo), and the README badges, the localized READMEs and the upstream CHANGELOG / README
+  release sections stay out as always.
 
 ### Saguaro 1.2.8 (2026-12-02)
 
