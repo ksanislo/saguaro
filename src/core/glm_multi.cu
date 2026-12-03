@@ -1148,7 +1148,7 @@ bool Glm5Model::seq_alloc_arenas(std::string& err) {
             more += c.bytes;
             if (el_ring > 0) {
                 c.kv = kv_stream_make(el_ring, max_ctx_, err);   // (its own host granules and residency maps)
-                if (c.kv == nullptr) return false;               // (kv_stream_make names why; err is never empty then)
+                if (c.kv == nullptr && !err.empty()) return false;   // (null with err empty: no DSA layer on this part)
             }
         }
         std::fprintf(stderr, "glm elastic: CUDA%d %d sequences of %lld tokens each; the first's state (%.2f GB) backed, the "
