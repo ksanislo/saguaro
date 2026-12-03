@@ -80,6 +80,15 @@ int Glm5Model::split_rows_setting() {
     return v != nullptr ? std::clamp((int) std::atof(v), 0, rows_max()) : 0;
 }
 
+// SAGUARO_GLM_ROWS_ELASTIC=1 (off by default): the batched rows' steps and the MULTI_MTP windows back the elastic
+// contexts under the positions their rows write (seq_grow_rows, maya/core/mtp_rows.hpp's back-until rules) - the
+// rows bind no sequence and run no fast_layers, so on the elastic state they would otherwise write unbacked
+// address space once a conversation passes what its last token-path step stepped ahead to
+bool Glm5Model::rows_elastic_setting() {
+    const char* v = getenv("SAGUARO_GLM_ROWS_ELASTIC");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
 bool Glm5Model::rows_alloc(std::string& err) {
     if (rows_ != nullptr) return true;
     const Glm5Geometry& g = g_;
@@ -256,6 +265,9 @@ bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) 
             err = "glm rows: the context of sequence " + std::to_string(sq) + " is full";
             return false;
         }
+        // SAGUARO_GLM_ROWS_ELASTIC: the row writes a token at r.p - on the elastic state its position is backed
+        // first, as fast_layers does for a bound sequence (off: the backing stays exactly as the rows found it)
+        if (rows_elastic_setting() && !seq_grow_rows(sq, mtp_rows_back_tokens(r.p, 1), err)) return false;
         if (r.kv != nullptr && !kv_pin(r.kv, r.p + 1, err)) return false;   // P125g: the row's host pages registered
         // the row writes a token at r.p: its sequence's pooled indexer keys get room for that pool first (no-op on
         // the elastic state), and the row's pool base is read after any growth (a row's pool rows are written by
