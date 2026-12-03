@@ -8,7 +8,8 @@ does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
 GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: run on a Radeon PRO V620, on no other
 RDNA 2 card yet), Linux and Windows, pictures too; Metal: macOS on Apple Silicon, GLM-5.3-Flash only, text only, one
-conversation at a time.  DeepSeek-V4.1-Flash-1017 and MiniMax-M3.1-Flash: CUDA from V100 on, Linux and Windows; on HIP
+conversation at a time.  DeepSeek-V4.1-Flash-1017: CUDA from Pascal 6.1 on (Tesla P40 / GTX 10: second class),
+MiniMax-M3.1-Flash: from V100 on, Linux and Windows; on HIP
 they build (their GGUFs and EXL3 quants), not yet run on an AMD GPU here.  Which engines build for AMD (HIP) in this
 version: docs/AMD_SAGUARO.md, "What runs on AMD".
 The quants are named model first, then the tier by the experts' bits (XS, S, M, L): --model glm-maya-s,
@@ -573,17 +574,26 @@ DFLASH = {"repo": "Anbeeld/GLM-5.3-Flash-DFlash2-GGUF", "revision": "f3569acb7f9
 DRAFTS = ("mtp", "dflash2")                        # the setup's drafting choices; MTP the default
 # DeepSeek-V4.1-Flash-1017: its own engine (src/ds4, build/saguaro-ds4) reads LibertAIDAI's EXL3 quant at 2.9 bits in
 # place from its safetensors; its two Engram tables come from DeepSeek's base repo.  Every file is pinned and checked
-# (tools/ds4/download.json).  Linux and NVIDIA RTX 30 / A100 or newer only: its vision tower's BF16 GEMMs, the CPU
-# lane's NUMA memory.  Tensor parallel across pairs of equal GPUs (--tp 2; ./saguaro.sh --calibrate measures the others),
+# (tools/ds4/download.json).  Linux and NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 second class since 1.2.8 (P3):
+# its FP32 / DP4A kernels, the vision tower's GEMMs in FP16 below Ampere), the CPU lane's NUMA memory.
+# Tensor parallel across pairs of equal GPUs (--tp 2; ./saguaro.sh --calibrate measures the others),
 # the rest of the experts in RAM.
 DS4 = "DeepSeek-V4.1-Flash-1017"
 DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
 DS4_MANIFEST = ROOT / "tools" / "ds4" / "download.json"
 DS4_PACK_TOOLS = ("tools/ds4/pack.py", "tools/ds4/engram_hash.py", "tools/ds4/st.py", "tools/ds4/chat_template.jinja")
-DS4_MIN_CC = 70                                    # (V100 on: the experts' kernels before sm_80 since v1.1.20)
+DS4_MIN_CC = 61                                    # 1.2.8 (P3): Pascal on again, second class - saguaro-ds4 builds for
+                                                   # sm_61: every sm_70+ instruction in its kernels sits in a guard a
+                                                   # Pascal pass does not compile (the wmma / mma experts' and attention
+                                                   # kernels trap there and are never launched: tc_ok, attn_v7/v7t4/
+                                                   # attn_mma, the indexer's TC and PDL are per-device by compute
+                                                   # capability), so a 6.1 card takes the F32 / DP4A kernels - 6.0
+                                                   # (no DP4A) stays refused; the experts' kernels before sm_80 since
+                                                   # v1.1.20. tools/check_pre75.py reads the sources as the build gate
 # ... or unsloth's GGUFs (tools/ds4/download_gguf.json, packed by tools/ds4/pack_gguf.py): dense weights BF16 (UD-Q8_K_XL)
 # or Q8_0 (UD-Q4_K_XL), routed experts MXFP4, read in place - the experts VRAM does not hold come from RAM or, through
-# the OS page cache, from the SSD, so it runs whatever the memory; Volta or newer.  The DSpark drafter and the vision
+# the OS page cache, from the SSD, so it runs whatever the memory; Volta or newer, and Pascal 6.1 second class since
+# 1.2.8 (P3).  The DSpark drafter and the vision
 # tower, which the GGUFs leave out, come from DeepSeek's own checkpoint (download_gguf.json's "drafter" and "vision").
 # Project Maya's own quants of it (download_gguf.json's "maya": Maya-S, the experts in 2-3 bits; Maya-M once published) are
 # each one GGUF split with everything in it, the two Engram tables in Q6_K (made from DeepSeek's released weights).
@@ -636,7 +646,8 @@ ERNIE_DEFAULT_CONTEXT = 32768
 ERNIE_SAMPLING = {"temperature": 1.0, "top_p": 0.95}   # baidu's generation_config.json (docs/ERNIE55.md)
 ERNIE_KV_GB = 1.1                                      # a 128K context's caches on a 12 GB card (docs/ERNIE55.md)
 DS4_DEFAULT_QUANT = "gguf-q8"
-DS4_GGUF_MIN_CC = 70
+DS4_GGUF_MIN_CC = 61                               # (the GGUFs ride the same kernels: Pascal 6.1 second class too,
+                                                   #  1.2.8 (P3) - the DP4A MXFP4 / IQ rows are the Pascal path)
 # (the model's own reach, natively: 1M positions - its config's max_position_embeddings, nothing scaled; 512K and 1M
 # cost VRAM from the expert cache, about 1.1 KB a position on each GPU of a tensor-parallel group, and a full prompt
 # there reads slowly: the indexer's work grows with the square of its length)
@@ -667,12 +678,14 @@ MM3_EXE = BUILD / ("saguaro-mm3.exe" if WIN else "saguaro-mm3")
 MM3_MANIFEST = ROOT / "tools" / "mm3" / "download.json"
 MM3_PACK_TOOLS = ("tools/mm3/pack.py", "tools/mm3/st.py", "tools/strata_tokenizer.py", "tools/mm3/chat_template.jinja")
 MM3_DIR = "MiniMax-M3.1-Flash-EXL3-3.5bpw"
-# Where its EXL3 quant is offered: everywhere DeepSeek's EXL3 runs (NVIDIA from V100, cc 7.0 = DS4_MIN_CC; Linux and
-# Windows) once maya-mm3 builds and runs there - MM3_ALL_PLATFORMS, the one switch.  Until then: Linux, RTX 30 / A100 or
+# Where its EXL3 quant is offered: NVIDIA from V100 (cc 7.0 = MM3_MIN_CC) and AMD, Linux and Windows once maya-mm3
+# builds and runs there - MM3_ALL_PLATFORMS, the one switch.  Until then: Linux, RTX 30 / A100 or
 # newer (validated on sm_86 and sm_120); SAGUARO_MM3_MIN_CC=70 takes a V100 for testing.  AMD (HIP): too, as GLM's EXL3
-# quants there - maya-mm3's EXL3 kernels take the shared exl3.cu's HIP paths.
+# quants there - maya-mm3's EXL3 kernels take the shared exl3.cu's HIP paths.  (Its reach used to be said as "everywhere
+# DeepSeek's EXL3 runs"; DeepSeek moved to Pascal 6.1 second class in 1.2.8 (P3) - MiniMax's kernels are not audited
+# for a Pascal pass and its gate stays at Volta until one is.)
 MM3_ALL_PLATFORMS = True
-MM3_MIN_CC = 70                                    # (with MM3_ALL_PLATFORMS: DeepSeek's EXL3 reach)
+MM3_MIN_CC = 70                                    # (MiniMax's own gate: Volta on - not DeepSeek's reach any more)
 MM3_MIN_CC_NOW = 80                                # (until then)
 MM3_TEST_CC_ENV = "SAGUARO_MM3_MIN_CC"                # (testing only: 70 lets the setup take a V100 - see mm3_min_cc)
 # Context: the model's own reach is 1M positions (config.json's max_position_embeddings).  With KV streaming (the
@@ -727,7 +740,9 @@ MM3_GGUF_PACK_TOOLS = ("tools/mm3/pack_gguf.py", "tools/ds4/pack_gguf.py", "tool
 # cuBLAS / hipBLAS.
 MM3_COMPANIONS = "MiniMax-M3.1-Flash-companions"
 MM3_VISION_FILES = ("config.json", "preprocessor_config.json", "model-vision-00001-of-00001.safetensors")
-MM3_GGUF_MIN_CC = 70                               # (maya-ds4's GGUF kernels' reach: V100 on)
+MM3_GGUF_MIN_CC = 70                               # (maya-mm3's own gate: Volta on - the maya-ds4 GGUF kernels
+                                                   #  themselves build for Pascal 6.1 since 1.2.8 (P3), MiniMax's
+                                                   #  Maya rows are not measured there)
 # CYBER-FROST-3.8-PS (Blackfrost-AI's fine-tune of Qwen/Qwen3.8-Flash-Next) is a quant of QFN below since T7
 # (Q.CYBER_FROST_QUANT: peasantsmith's one GGUF in tools/qfn/download.json, its drafter built from the NextN block
 # inside); its old setup ids (Q.QWEN_IDS) resolve to it.  The old `maya` engine Qwen path is gone (T8a/T8b).
@@ -1979,7 +1994,7 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
              if family == "hy4" else
              ["DeepSeek-V4.1-Flash runs best on all of them: pairs of equal GPUs split each of their layers (tensor",
               "parallel), the pairs take the layers in turn, and the more VRAM, the fewer experts the CPU computes."]
-             if min_cc >= DS4_MIN_CC else
+              if family == "deepseek" else
              ["Saguaro can run on one GPU, or split the model's layers across several: each then caches the experts "
               "of its", "own layers, so together they hold more of them (V100s: ~50 tok/s benchmark on two, ~24 "
               "on one)."])
@@ -2523,10 +2538,12 @@ def choose_family(a, prev: dict) -> str:
              "turboderp's EXL3 quants: from one GPU up, the experts that do not fit in VRAM from RAM and the SSD; "
              "NVIDIA and AMD; pictures with its vision encoder."),
             (DS4, None,
-             "DeepSeek's DeepSeek-V4.1-Flash-1017 (748B) on its own engine: unsloth's GGUF (UD-Q8_K_XL, 508 GB; "
-             "NVIDIA from V100 on or AMD, Linux or Windows), orcarouter's abliterated one (Mix-128G or "
-             "Mix-256G, its refusals removed) or LibertAIDAI's EXL3 quants at 2.9 or "
-             "3.5 bits with DeepSeek's two Engram tables (414 / 461 GB; NVIDIA V100 or newer, DSpark drafting, "
+              "DeepSeek's DeepSeek-V4.1-Flash-1017 (748B) on its own engine: unsloth's GGUF (UD-Q8_K_XL, 508 GB; "
+              "NVIDIA from Pascal 6.1 on - Tesla P40 / GTX 10 second class, its FP32 / DP4A kernels - or AMD, "
+              "Linux or Windows), orcarouter's abliterated one (Mix-128G or "
+              "Mix-256G, its refusals removed) or LibertAIDAI's EXL3 quants at 2.9 or "
+              "3.5 bits with DeepSeek's two Engram tables (414 / 461 GB; NVIDIA from Pascal 6.1 on, second class "
+              "there as well, DSpark drafting, "
              "pictures from RTX 30 / A100 on); "
              f"fast with about {DS4_MEMORY_GB} GB of VRAM and RAM together{here}, with less the experts that do not "
              "fit are read from the SSD; tensor parallel across pairs of equal GPUs, a 256K context."),
@@ -2546,7 +2563,8 @@ def choose_family(a, prev: dict) -> str:
             (ERNIE, "new",
              "Baidu's ERNIE-5.5-Flash-Preview (~300B) on DeepSeek's engine (saguaro-ds4): peasantsmith's Maya quants "
              "- Maya-XS IQ1_S (65 GB), Maya-S IQ2_XXS (81 GB) or Maya-M IQ3_S (127 GB of VRAM + RAM), the experts "
-             "that do not fit read from RAM and the SSD; NVIDIA from V100 on and AMD, Linux; its own think blocks "
+              "that do not fit read from RAM and the SSD; NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 second "
+              "class: the engine's FP32 / DP4A kernels) and AMD, Linux; its own think blocks "
              "and tool calls, up to a 1M context on the elastic caches, and an opt-in AMD side card reading experts "
              "beside the NVIDIA one.")]
     for i, f in enumerate(FAMILIES):   # (a model this PC's GPUs have no engine for: listed, with the reason)
@@ -6880,7 +6898,8 @@ def choose_ds4_quant(a, prev: dict) -> str:
         return ds4_abl_recommended(getattr(a, "backend", None) == "hip") if a.ds4_quant == DS4_ABL_ALIAS else a.ds4_quant
     hip = getattr(a, "backend", None) == "hip"
     maya = [k for k in DS4_MAYA if ds4_maya_published(k)]
-    # the EXL3 quants where they run: NVIDIA V100 or newer (compute capability 7.0+), and AMD (as GLM's EXL3 quants
+    # the EXL3 quants where they run: NVIDIA from compute capability 6.1 (Pascal second class since 1.2.8 (P3), the
+    # DS4_MIN_CC gate), and AMD (as GLM's EXL3 quants
     # there) - a PC whose NVIDIA GPUs are all older is not offered them (nvidia-smi silent: offered, the
     # PC check says)
     try:
@@ -6935,9 +6954,10 @@ def choose_ds4_quant(a, prev: dict) -> str:
                            "VRAM + RAM plus the 161 GB n-gram tables read from the SSD; for PCs with about 270 GB or more of "
                            "VRAM + RAM - below that it reads experts from the disk and gets slow")
     label = {k: (Q.shown("deepseek", k, gb.get(k)), about[k]) for k in DS4_QUANTS}
-    pick = choose(f"Which files of {DS4}?", ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, whatever "
-                                             "the memory: the experts that do not", "fit in VRAM are read from RAM and "
-                                             "the SSD. The EXL3 quants need a V100 or newer, or AMD, and "
+    pick = choose(f"Which files of {DS4}?", ["The GGUFs run on any NVIDIA GPU from Pascal 6.1 on (Tesla P40 / GTX 10:",
+                                             " second class) and on AMD, whatever the memory: the experts that do not",
+                                             "fit in VRAM are read from RAM and "
+                                             "the SSD. The EXL3 quants need the same GPU or AMD, and "
                                              "~230 / ~280 GB of VRAM + RAM:"],
                   [(label[k][0], "recommended" if k == keys[0] else
                     "abliterated: fits this PC" if k == abl else None, label[k][1]) for k in keys],
@@ -7492,7 +7512,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def set_up_ds4(a, prev: dict) -> Path | None:
-    """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, RTX 30 / A100 or newer, the memory), the context, its
+    """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, NVIDIA from Pascal 6.1 on - second class - or AMD,
+    the memory), the context, its
     engine (build/saguaro-ds4), the files, the pack, the config.  No tuning: the engine balances its own split."""
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
@@ -7630,8 +7651,8 @@ def choose_ernie_quant(a, prev: dict) -> str:
              "ernie-m": "the experts in IQ3_S: ~127 GB of VRAM + RAM hold it, the closest of the three"}
     pick = choose(f"Which files of {ERNIE}?",
                   ["Peasantsmith's Maya quants of baidu's ERNIE-5.5-Flash-Preview, read by saguaro-ds4 on any NVIDIA",
-                   "GPU from Volta (V100) on and on AMD: the experts that do not fit in VRAM are read from RAM and "
-                   "the SSD."],
+                   "GPU from Pascal 6.1 on (Tesla P40 / GTX 10: second class, the FP32 / DP4A kernels) and on AMD:",
+                   "the experts that do not fit in VRAM are read from RAM and the SSD."],
                   [(f"{ERNIE} {ERNIE_QUANTS[k]}", "recommended for this PC" if k == rec else None,
                     about[k] + (f" (this PC: {vram + mem_gb()[0]:.0f} GB)" if vram else "")) for k in keys],
                   keys.index(default), a.yes or a.check)
@@ -7824,7 +7845,8 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
 
 
 def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
-    """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from V100 on, AMD, Linux), the quant this
+    """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from Pascal 6.1 on - second class - AMD,
+    Linux), the quant this
     PC's VRAM + RAM hold, the context (up to 1M on the elastic caches, docs/ERNIE55.md), the engine (the DeepSeek
     build), the GGUFs, the pack, the config.  No tuning and no drafter: the engine balances its own split, and the
     model drafts nothing."""
@@ -7863,7 +7885,8 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
 
 # ------------------------------------------------------------------------------------------------ MiniMax-M3.1-Flash
 def mm3_min_cc() -> int:
-    """The GPUs maya-mm3's setup takes: DeepSeek's EXL3 reach (MM3_MIN_CC, V100 on) once MM3_ALL_PLATFORMS is on;
+    """The GPUs maya-mm3's setup takes: MM3_MIN_CC (V100 on, MiniMax's own gate since 1.2.8 (P3) - DeepSeek's EXL3
+    reach moved to Pascal 6.1) once MM3_ALL_PLATFORMS is on;
     until then RTX 30 / A100 or newer (MM3_MIN_CC_NOW), or - for testing, opt-in - from the compute capability
     SAGUARO_MM3_MIN_CC names (70: V100 on - the engine's portable kernels before sm_80)."""
     if MM3_ALL_PLATFORMS:

@@ -162,6 +162,14 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since t
   where `tools/ling_fit.py`'s `max_parallel` says the card backs the caches beside its expert pool (24 GB class:
   8 conversations at 32K, 3-4 at the full 262K; an 8 GB card at 131K stays at one); the engine says its line and
   refuses `--parallel` above one without the elastic cache, with `--tp` or over a layer split.
+- **DeepSeek-V4.1-Flash and ERNIE-5.5-Flash on Pascal, second class (Tesla P40 / GTX 10, sm_61):** `saguaro-ds4`
+  builds for sm_61 too - the audit found every sm_70+ instruction in the kernels it compiles already guarded for a
+  Pascal pass (the WMMA expert kernels trap below sm_70, the tensor-core attention and indexer kernels, the PDL
+  PTX and the `__nanosleep` waits are per-arch), and none of them is ever launched there: `tc_ok`, `attn_v7` /
+  `attn_mma` and the indexer's TC / PDL gates read each card's compute capability, so a Pascal card takes the FP32 /
+  DP4A kernels and the vision tower its FP16 GEMMs. `tools/check_pre75.py` now reads saguaro-ds4's sources as the
+  build gate and the setup takes compute capability 6.1 for DeepSeek and ERNIE (6.0 stays refused; MiniMax's own
+  gate stays at Volta); the plain second-class warning says the engine is not measured on a Pascal card yet.
 
 ### Saguaro 1.2.7 (2026-12-02)
 
