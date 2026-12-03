@@ -69,8 +69,8 @@ inline int ring_pick_slot(const RingSlotView* v, int n) {
 /// capped at `rank` per layer) and hands at most `max_ask` of them to `issue`, skipping any expert the `skip` says
 /// a cache already holds or the ring already has on its way.  Counters under the mutex; the strings are for the
 /// log and the INFO line, never for control flow.
-class QfnPrefetch {
-public:
+struct QfnPrefetch {
+  public:
     QfnPrefetch(int64_t layers, int64_t experts);
 
     int ahead = 1, max_ask = 2, rank = 6, recent_win = 8;

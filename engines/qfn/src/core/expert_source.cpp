@@ -5400,6 +5400,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    // X2 (SAGUARO_QFN_PREFETCH): this window has now planned layer L, and the PCIe link sits idle while the CPU
+    // works on it.  Record the window's picks as this conversation's latest at this layer, then guess the next
+    // layers' not-in-cache experts (recent picks, then the profile's heat - see qfn_prefetch.hpp) and hand them to
+    // the Foresight ring's predict, whose copy stream runs beside this layer's CPU work.  A guess only moves
+    // bytes: each layer's own plan still decides who computes each expert, and an expert a cache holds or the ring
+    // already has on its way is not handed (the guesses say what was actually new to the ring).
+    if (d.pf != nullptr && d.fs != nullptr) {
+        const uint64_t xwin = d.fs->completed.load(std::memory_order_acquire);
+        d.pf->record(d.layers, ids, n, xwin);
+        const int32_t* xres = d.host_res;
+        const int64_t xne = d.n_expert;
+        d.pf->ask(d.layers, xwin,
+                  [&](int64_t l, int32_t e) { return d.fs->predict(d.src, l, e); },
+                  [&](int64_t l, int32_t e) {
+                      return (xres != nullptr && xres[(size_t) l * (size_t) xne + (size_t) e] >= 0) ||
+                             d.fs->holding(l, e);
+                  });
+    }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
@@ -6955,7 +6973,7 @@ bool ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert) {
 
 bool ForesightSwap::holding(int64_t layer, int32_t expert) const {
     if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
-    std::lock_guard<std::mutex> smu_lk(smu_);
+    std::lock_guard<std::mutex> smu_lk(const_cast<std::mutex&>(smu_));   // report()'s read-only lock, same shape
     return where[(size_t) (layer * n_expert + expert)] != -1;   // a slot's, or held by an exchange (#2134)
 }
 
