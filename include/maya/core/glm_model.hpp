@@ -271,6 +271,10 @@ public:
     static uint32_t conv_level_of(int il, int e);   // 0 outside the allocation, else 1..65 (the floor highest)
     void conv_preload_sync();   // this part: its preload copies landed (before lending)
     void conv_preload_locked(int mode);   // F->mu held; 0 a boundary, 1 beside a prompt read, 2 a read's start
+    /// SAGUARO_GLM_IDLE_PREFETCH=1 (X8, F->mu held, the service thread's quiet ring): the published target's
+    /// RAM-resident experts into FREE slots over the idle link - the boundary preload's free-slot half, never a
+    /// victim, no table edit (live at the next boundary's landing step); the card's one link bucket shared with it
+    void idle_preload_locked();
     void conv_preload_into(int il, int slot);   // F->mu held (CONV_PAIR): a freed slot's own preload
     bool snapshot_restore();
     int64_t snapshot_pos() const { return snap_pos_; }

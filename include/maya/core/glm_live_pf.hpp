@@ -47,9 +47,10 @@ struct LivePfHand {
 };
 
 // the card's one link-credit bucket, experts: what a pass after waiting `dt` seconds (already clamped to the
-// caller's dt_max by its caller) may spend - `prev` plus dt x `rate`, capped at `burst`; `kick` is a floor for the
-// pass that starts something new (the engine keeps its prompt-read kick on the boundary arm).  rate or burst <= 0:
-// no credit grows (a dt of 0 keeps what there was: two calls at one instant spend the same bucket once).
+// caller's dt_max by its caller) may spend - `prev` plus dt x `rate`, capped at `burst` (> 0: the cap; <= 0: none);
+// `kick` is a floor for the pass that starts something new (the engine keeps its prompt-read kick on the boundary
+// arm).  rate <= 0: no credit grows (a dt of 0 keeps what there was: two calls at one instant spend the same bucket
+// once).
 inline double live_pf_credit(double prev, double dt, double rate, double burst, double kick = 0.0) {
     double c = prev;
     if (rate > 0.0 && dt > 0.0) c += dt * rate;
