@@ -179,6 +179,35 @@ BAILINGMOE2_PATTERN = (
 )
 
 O200K = ("gpt-4o", "inkling", "inkling2")
+# Qwen4 (llama.cpp PR 33626): Qwen3.5's split, tiktoken-encoded - its tokenizer.json sets ignore_merges, so an exact
+# vocabulary hit is one token, as GLM's
+QWEN4_PRE = ("qwen4",)
+HF_TOKENIZER_DIRS = ("", "tokenizer-compat")   # where a Qwen4 repo keeps tokenizer.json: its root, else this folder
+
+
+def pre_pattern(pre: str) -> str:
+    """The single-regex split of a pre-tokenizer name (not the Isolated or o200k ones)."""
+    if pre in ("glm4", "glm5"):
+        return GLM_PATTERN
+    if pre == "bailingmoe2":
+        return BAILINGMOE2_PATTERN
+    return QWEN35_PATTERN
+
+
+def hf_tokenizer_json(model_dir) -> pathlib.Path | None:
+    """A Hugging Face repo folder's tokenizer.json: at its root, else in tokenizer-compat/ (Qwen4); None if neither."""
+    for sub in HF_TOKENIZER_DIRS:
+        tj = pathlib.Path(model_dir) / sub / "tokenizer.json"
+        if tj.is_file():
+            return tj
+    return None
+
+
+def qwen_pre_of(tokenizer_json) -> str:
+    """The pre-tokenizer of a Qwen3.5-family tokenizer.json: "qwen4" when its BPE sets ignore_merges (the converter's
+    get_vocab_base_pre in PR 33626), else "qwen35"."""
+    hf = json.loads(pathlib.Path(tokenizer_json).read_text(encoding="utf-8"))
+    return "qwen4" if (hf.get("model") or {}).get("ignore_merges") else "qwen35"
 
 
 class Tokenizer:
@@ -188,13 +217,13 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2", "ernie5") + O200K:
-            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, glm4, glm5, deepseek3, minimax, "
-                             "hy_v4, ernie5, gpt-4o, inkling, inkling2" % pre)
+        if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2", "ernie5") + O200K:
+            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, "
+                             "minimax, hy_v4, ernie5, gpt-4o, inkling, inkling2" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same
-        self.ignore_merges = pre in ("glm4", "glm5") + O200K
+        self.ignore_merges = pre in ("glm4", "glm5") + O200K + QWEN4_PRE
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -216,7 +245,7 @@ class Tokenizer:
         self._re = (_IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
                     regex.compile(BAILINGMOE2_PATTERN) if pre == "bailingmoe2" else
                     regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K else
-                    regex.compile(GLM_PATTERN if self.ignore_merges else QWEN35_PATTERN))
+                    regex.compile(pre_pattern(pre)))
         self._nfc = pre == "minimax"
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
@@ -295,6 +324,15 @@ class Tokenizer:
             types[a["id"]] = 3 if a.get("special") else 4
         merges = [" ".join(m) if isinstance(m, list) else m for m in hf["model"]["merges"]]
         return cls(tokens, merges, types, pre, special)
+
+    @classmethod
+    def from_hf_dir(cls, path, pre: str | None = None) -> "Tokenizer":
+        """A Qwen3.5 / Qwen4 Hugging Face repo folder: its tokenizer.json (the root's, else tokenizer-compat/'s), the
+        pre-tokenizer read from it (qwen_pre_of) unless `pre` names one."""
+        tj = hf_tokenizer_json(path)
+        if tj is None:
+            raise ValueError("%s has no tokenizer.json (at its top or in tokenizer-compat/)" % path)
+        return cls.from_hf_json(tj, pre or qwen_pre_of(tj))
 
     @classmethod
     def from_strata(cls, path) -> "Tokenizer":
@@ -510,9 +548,10 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "ignore_merges": tk.ignore_merges,
-        "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else
-                       GLM_PATTERN if tk.ignore_merges else QWEN35_PATTERN,
+        "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else pre_pattern(tk.pre),
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
+                               "llama.cpp PR 33626 src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 + "
+                               "ignore_merges)" if tk.pre in QWEN4_PRE else
                                ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "
                                "glm4/glm5 set ignore_merges)" if tk.ignore_merges else
                                ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
