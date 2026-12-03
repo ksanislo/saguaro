@@ -485,7 +485,7 @@ close other programs that use the GPU. A drafter's verify windows allocate on fi
 with DFlash2 at 32K had 431 MiB free at start and 77 MiB after the first request - fine on Linux, where a full card
 fails an allocation instead of paging, but on Windows a reason to raise the reserve.
 
-## The expert pool gives way to the desktop (`SAGUARO_VRAM_GIVEWAY`, QFN)
+## The expert pool gives way to the desktop (`SAGUARO_VRAM_GIVEWAY`, QFN and GLM)
 
 Opt-in (`SAGUARO_VRAM_GIVEWAY=1` in the config's `"env"`) until it is card-tested. The expert pool is sized at load and
 held: a game or a browser started on the same card later finds it full (AMD's driver then moves buffers to system RAM
@@ -510,6 +510,13 @@ default on one card; the elastic `--batch` slots) uses that; otherwise, on one G
 each move in one line (`VRAM give-way on CUDA0: other programs grew: ...`, with the largest other processes), and the
 Monitor's Experts card shows the cache's size now against its full size and why (`/metrics`: `engine.vram_giveway`;
 `/metrics/prometheus`: `maya:vram_giveway_*`). The knobs are in the QFN table below.
+
+GLM-5.3-Flash (`saguaro-glm`) gives way by the same rule through its elastic expert pool (several conversations at
+once, `SAGUARO_GLM_ELASTIC` on, a card with virtual memory - the pool's layer tops that hold the coldest experts go
+first, as they do for a conversation's memory; taken back slots refill as the tier admits). Without that pool the
+start says `SAGUARO_VRAM_GIVEWAY is off` and why. Its reserve is `--vram-reserve-mib` / `SAGUARO_GLM_RESERVE_MB`
+(`SAGUARO_VRAM_GIVEWAY_RESERVE_MIB` wins). The other engines (DeepSeek, MiniMax, Hy4-Flash, Inkling 2, Ling) do not
+give way yet.
 
 ## Repeatable answers
 

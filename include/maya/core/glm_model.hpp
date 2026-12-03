@@ -990,6 +990,12 @@ public:
     void pool_take_back();                                        // this part: slack beyond the base budget -> experts
     bool seq_reserve_all(int s, int64_t tokens, std::string& err);   // every part: s backs `tokens`, experts give way
     void pool_take_back_all();
+    // SAGUARO_VRAM_GIVEWAY: expert slots given to OTHER programs on this part's card (coldest first, as pool_give does
+    // for a context) and taken back later; the contexts' budget never counts them.  Same caller rule as pool_give.
+    size_t gw_away_ = 0;
+    size_t pool_give_away(size_t bytes, std::string& err);   // this part: the bytes freed (a part may be all it had)
+    size_t pool_take_home(size_t bytes);                      // this part: the bytes mapped back (refilled lazily)
+    size_t el_pool_givable() const;                           // this part: what pool_give could still free
 
     int cur_seq_ = 0;
     int route_tag_ = 0;              // SAGUARO_GLM_ROUTE_DUMP: 1 + the sequence of the routes being issued (0: cur_seq_)

@@ -23,13 +23,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
-- **QFN's expert pool can give way to the desktop (opt-in, `SAGUARO_VRAM_GIVEWAY=1`):** a game or browser started
+- **QFN's and GLM's expert pools can give way to the desktop (opt-in, `SAGUARO_VRAM_GIVEWAY=1`):** a game or browser started
   beside a loaded model no longer finds a full card - the engine reads the card once a second (AMD: sysfs + DRM
   fdinfo, NVIDIA: NVML), gives the expert cache back at once, coldest experts first, when other programs grow into the
   `--vram-reserve-mib` reserve, and takes it back after 45 s of room. Given-up experts compute from RAM: slower, the
   same tokens. The Monitor's Experts card and `/metrics` show the cache's size now against its full size and why.
   `--vram-elastic` (the segmented cache behind `POST /v1/vram`) now runs on AMD too (ROCm 6+ virtual memory), and
-  falls back to the one-allocation cache with one log line where the card has none. Off until card-tested.
+  falls back to the one-allocation cache with one log line where the card has none. GLM gives way through its
+  elastic expert pool (several conversations at once). Off until card-tested.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.

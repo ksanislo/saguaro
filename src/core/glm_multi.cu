@@ -586,6 +586,48 @@ void Glm5Model::pool_take_back() {
     }
 }
 
+// SAGUARO_VRAM_GIVEWAY: the slots pool_give frees go to the driver for another program instead of the contexts' budget
+size_t Glm5Model::pool_give_away(size_t bytes, std::string& err) {
+    const size_t b0 = el_budget_;
+    (void) pool_give(bytes, err);   // (false with a part given: the slots it found are freed all the same)
+    const size_t got = el_budget_ > b0 ? el_budget_ - b0 : 0;
+    el_budget_ = b0;
+    gw_away_ += got;
+    return got;
+}
+
+// ... and back: the budget gets them for a moment and pool_take_back maps the slack into the layers that gave most
+// (their slots come back empty and fill as the tier admits); what the contexts hold beyond the base stays slack
+size_t Glm5Model::pool_take_home(size_t bytes) {
+    if (elp_ == nullptr || bytes == 0 || gw_away_ == 0) return 0;
+    const size_t t = std::min(bytes, gw_away_);
+    const size_t m0 = el_pool_mapped();
+    gw_away_ -= t;
+    el_budget_ += t;
+    pool_take_back();
+    const size_t m1 = el_pool_mapped();
+    const size_t got = m1 > m0 ? m1 - m0 : 0;
+    if (got < t) {   // (not mapped now - the contexts hold more than the base: it stays away, asked again later)
+        const size_t back = std::min(t - got, el_budget_);
+        el_budget_ -= back;
+        gw_away_ += back;
+    }
+    return got;
+}
+
+size_t Glm5Model::el_pool_givable() const {
+    const FastState* F = fast_;
+    if (elp_ == nullptr || F == nullptr) return 0;
+    const int floor_slots = g_.n_exp_used + gf::kSpares + 2;
+    size_t b = 0;
+    for (int il = l0_; il < lt_; ++il) {
+        if (!F->L[(size_t) il].moe) continue;
+        const auto& y = elp_->L[(size_t) il];
+        if (y.live > floor_slots) b += (size_t) (y.live - floor_slots) * y.stride / elp_->gran * elp_->gran;
+    }
+    return b;
+}
+
 int Glm5Model::el_live(int il) const {
     if (elp_ == nullptr || il < 0 || il >= (int) elp_->L.size()) return INT_MAX;
     return elp_->L[(size_t) il].live;
@@ -646,6 +688,12 @@ bool Glm5Model::pool_give(size_t, std::string& err) {
 }
 void Glm5Model::pool_take_back() {}
 void Glm5Model::pool_take_back_all() {}
+size_t Glm5Model::pool_give_away(size_t, std::string& err) {
+    err = "glm elastic: no elastic expert pool in this build";
+    return 0;
+}
+size_t Glm5Model::pool_take_home(size_t) { return 0; }
+size_t Glm5Model::el_pool_givable() const { return 0; }
 int Glm5Model::el_live(int) const { return INT_MAX; }
 size_t Glm5Model::el_pool_mapped() const { return 0; }
 size_t Glm5Model::el_held() const { return 0; }

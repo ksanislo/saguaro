@@ -23,6 +23,7 @@
 #include "maya/kernels/sampler.hpp"
 #include "maya/kernels/logprobs.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/vram_giveway.hpp"   // SAGUARO_VRAM_GIVEWAY: the shared policy + card sampler
 #include "maya/core/mtp_rows.hpp"
 #include "maya/core/split_groups.hpp"
 #include "maya/core/prefix_cut.hpp"
@@ -1337,11 +1338,18 @@ static int glm_pack_generate(const Options& o) {
             in_cv.notify_one();
         }).detach();
     }
+    std::function<void()> gw_idle;   // SAGUARO_VRAM_GIVEWAY: the cards looked at once a second while no line comes
     const auto next_line = [&](std::string& out) -> bool {
         model.lane_drift_check();
         model.lane_retime();
         std::unique_lock<std::mutex> lk(in_mu);
-        in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof || quit_req.load(); });
+        const auto ready = [&] { return !in_lines.empty() || in_eof || quit_req.load(); };
+        while (gw_idle && !in_cv.wait_for(lk, std::chrono::seconds(1), ready)) {
+            lk.unlock();
+            gw_idle();
+            lk.lock();
+        }
+        in_cv.wait(lk, ready);
         if (in_lines.empty()) return false;   // EOF or QUIT with nothing queued behind it
         out = std::move(in_lines.front());
         in_lines.pop_front();
@@ -3715,6 +3723,159 @@ static int glm_pack_generate(const Options& o) {
         }
         model.pool_take_back_all();
     };
+    // ---- SAGUARO_VRAM_GIVEWAY (the policy and sampler QFN uses, engines/qfn/include/strata/core/vram_giveway.hpp):
+    // about once a second each part's card is read, and the elastic expert pool gives its coldest layer tops to other
+    // programs at once when they grow into the reserve (pool_give_away), and takes them back after the hold
+    // (pool_take_home).  Idle, and between decode steps with no prompt read beside them (gives only).
+    namespace gwns = maya::core::giveway;
+    struct GwPart {
+        maya::core::Glm5Model* m = nullptr;
+        gwns::Policy pol;
+        std::unique_ptr<gwns::Sampler> smp = std::make_unique<gwns::Sampler>();
+        bool smp_ok = false;
+        std::chrono::steady_clock::time_point next{}, scan_next{}, said_next{};
+        std::vector<gwns::ProcUse> top;
+        int64_t others = -1, total = 0, gave = 0, took = 0;
+        std::string said, refused;
+    };
+    std::vector<GwPart> gw;
+    const auto gw_t0 = std::chrono::steady_clock::now();
+    {
+        const char* v = std::getenv("SAGUARO_VRAM_GIVEWAY");
+        if (v != nullptr && v[0] != '\0' && v[0] != '0') {
+            if (!o.serve || !model.elastic() || model.elp_ == nullptr) {
+                std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY is off: it needs the elastic expert pool "
+                                     "(--serve with several conversations, SAGUARO_GLM_ELASTIC on, a card with virtual "
+                                     "memory)\n");
+            } else {
+                gwns::Config base;
+                auto envn = [](const char* k, double d) { const char* x = std::getenv(k); return x != nullptr && std::atof(x) > 0 ? std::atof(x) : d; };
+                base.hold_s = envn("SAGUARO_VRAM_GIVEWAY_HOLD_S", base.hold_s);
+                base.margin_b = (int64_t) envn("SAGUARO_VRAM_GIVEWAY_MARGIN_MIB", (double) (base.margin_b >> 20)) << 20;
+                base.take_max_b = (int64_t) envn("SAGUARO_VRAM_GIVEWAY_TAKE_MIB", (double) (base.take_max_b >> 20)) << 20;
+                const double r_env = envn("SAGUARO_VRAM_GIVEWAY_RESERVE_MIB", envn("SAGUARO_GLM_RESERVE_MB", (double) o.vram_reserve_mib));
+                const double r_later = envn("SAGUARO_VRAM_GIVEWAY_RESERVE_MIB", envn("SAGUARO_GLM_RESERVE_LATER_MB",
+                                            o.vram_reserve_later_mib >= 0 ? (double) o.vram_reserve_later_mib : r_env));
+#if defined(_WIN32)
+                const int self_pid = (int) GetCurrentProcessId();
+#else
+                const int self_pid = (int) getpid();
+#endif
+                for (maya::core::Glm5Model* m = &model; m != nullptr; m = m->split_next_.get()) {
+                    if (m->elp_ == nullptr) continue;
+                    GwPart p;
+                    p.m = m;
+                    gwns::Config cf = base;
+                    cf.reserve_b = (int64_t) (m == &model ? r_env : r_later) << 20;
+                    p.pol = gwns::Policy(cf);
+                    char bus[32] = "";
+                    std::string why;
+                    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, m->dev_) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        bus[0] = '\0';
+                    }
+                    p.smp_ok = p.smp->open(bus, self_pid, why);
+                    std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY on CUDA%d (%s): keeps %lld MiB free for the "
+                                         "desktop; the elastic expert pool gives way at once and takes back after %.0f s; "
+                                         "reads the card through %s\n", m->dev_, bus[0] ? bus : "-",
+                                 (long long) (cf.reserve_b >> 20), cf.hold_s,
+                                 p.smp_ok ? why.c_str() : ("the runtime's free figure (" + why + ")").c_str());
+                    gw.push_back(std::move(p));
+                }
+            }
+        }
+    }
+    const auto gw_tick = [&](bool gives_only) {
+        for (GwPart& p : gw) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < p.next) continue;
+            p.next = now + std::chrono::seconds(1);
+            maya::core::Glm5Model& m = *p.m;
+            cudaSetDevice(m.dev_);
+            const bool scan = now >= p.scan_next;
+            gwns::Reading r = p.smp_ok ? p.smp->read(scan) : gwns::Reading();
+            if (!r.ok) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                r.ok = true;
+                r.total_b = (int64_t) tb;
+                r.used_b = (int64_t) (tb - fb);
+            }
+            if (scan) p.scan_next = now + std::chrono::seconds(5);
+            if (r.others_b >= 0) { p.others = r.others_b; p.top = r.top; }
+            p.total = r.total_b;
+            const double t = std::chrono::duration<double>(now - gw_t0).count();
+            gwns::Cache k;
+            k.now_b = (int64_t) m.el_pool_mapped();
+            k.max_b = k.now_b + (int64_t) m.gw_away_;
+            k.min_b = k.now_b - (int64_t) m.el_pool_givable();
+            k.step_b = 256ll << 20;
+            gwns::Sample sm;
+            sm.t_s = t;
+            sm.total_b = r.total_b;
+            sm.used_b = r.used_b;
+            sm.others_b = r.others_b;
+            gwns::Decision d = p.pol.decide(sm, k);
+            if (gives_only && d.act == gwns::Act::Take) {
+                d.act = gwns::Act::None;
+                d.why = gwns::Why::Hold;
+            }
+            int64_t after = k.now_b;
+            if (d.act != gwns::Act::None) {
+                std::string e;
+                if (d.act == gwns::Act::Give) (void) m.pool_give_away((size_t) (k.now_b - d.target_b), e);
+                else (void) m.pool_take_home((size_t) (d.target_b - k.now_b));
+                after = (int64_t) m.el_pool_mapped();
+                if (after != k.now_b) {
+                    p.pol.applied(d, t, k.now_b, after);
+                    (d.act == gwns::Act::Give ? p.gave : p.took) += std::abs(after - k.now_b);
+                    p.refused.clear();
+                    std::string who;
+                    for (const auto& u : p.top)
+                        who += (who.empty() ? "" : ", ") + u.name + " (pid " + std::to_string(u.pid) + ") " +
+                               std::to_string(u.bytes >> 20) + " MiB";
+                    std::fprintf(stderr, "saguaro serve: VRAM give-way on CUDA%d: %s: %lld MiB free, %lld kept for the "
+                                         "desktop%s%s: the expert pool %s %lld MiB (%lld -> %lld MiB)\n", m.dev_,
+                                 d.act == gwns::Act::Give ? "other programs grew" : "the card has had room",
+                                 (long long) (d.free_b >> 20), (long long) (p.pol.config().reserve_b >> 20),
+                                 who.empty() ? "" : "; others: ", who.c_str(),
+                                 d.act == gwns::Act::Give ? "gives" : "takes back",
+                                 (long long) (std::abs(after - k.now_b) >> 20), (long long) (k.now_b >> 20),
+                                 (long long) (after >> 20));
+                } else {
+                    if (e.empty()) e = d.act == gwns::Act::Give ? "no expert slots left to give" : "the driver gave no VRAM";
+                    if (e != p.refused)
+                        std::fprintf(stderr, "saguaro serve: VRAM give-way on CUDA%d: %s waits: %s\n", m.dev_,
+                                     d.act == gwns::Act::Give ? "a give" : "a take-back", e.c_str());
+                    p.refused = e;
+                }
+            }
+            const std::string state = std::string(gwns::why_name(d.why)) + "/" + std::to_string(after >> 20);
+            if (state == p.said && now < p.said_next) continue;
+            p.said = state;
+            p.said_next = now + std::chrono::seconds(10);
+            std::string top;
+            for (const auto& u : p.top)
+                top += (top.empty() ? "" : ",") + std::to_string(u.pid) + ":" + gwns::token_name(u.name) + ":" +
+                       std::to_string(u.bytes >> 20);
+            std::printf("GIVEWAY dev=%d state=%s cache_mib=%lld cache_full_mib=%lld cache_min_mib=%lld slots=0 slots_full=0 "
+                        "free_mib=%lld total_mib=%lld reserve_mib=%lld others_mib=%lld hold_s=%.0f hold_left_s=%.0f "
+                        "gives=%lld takes=%lld gave_mib=%lld took_mib=%lld moved=0 via=elastic_pool sampler=%s top=%s\n",
+                        m.dev_, gwns::why_name(d.why), (long long) (after >> 20),
+                        (long long) ((after + (int64_t) m.gw_away_) >> 20), (long long) (k.min_b >> 20),
+                        (long long) (d.free_b >= 0 ? d.free_b >> 20 : -1), (long long) (p.total >> 20),
+                        (long long) (p.pol.config().reserve_b >> 20), (long long) (p.others >= 0 ? p.others >> 20 : -1),
+                        p.pol.hold_now_s(), d.hold_left_s, (long long) p.pol.gives(), (long long) p.pol.takes(),
+                        (long long) (p.gave >> 20), (long long) (p.took >> 20), p.smp_ok ? p.smp->kind_name() : "runtime",
+                        top.empty() ? "-" : top.c_str());
+            std::fflush(stdout);
+        }
+        cudaSetDevice(model.dev_);
+    };
+    if (!gw.empty())
+        gw_idle = [&] {
+            if (gens.empty() && admitting_rid.load() < 0) gw_tick(false);
+        };
     // elastic: the next position of a running request must fit the budget - idle contexts give way, else it ends here
     const auto elastic_room = [&](Gen& g) -> bool {
         if (!model.elastic() || model.seq_can_grow(g.ctx, model.seq_pos(g.ctx) + 2) ||
@@ -5089,6 +5250,7 @@ static int glm_pack_generate(const Options& o) {
                     StepScope() { maya::core::progress().busy.store(true); }
                     ~StepScope() { maya::core::progress().busy.store(false); }
                 } step_scope;
+                if (!gw.empty() && admitting_rid.load() < 0 && !in_read_gap) gw_tick(true);   // (SAGUARO_VRAM_GIVEWAY)
                 multi_step();
                 continue;
             }

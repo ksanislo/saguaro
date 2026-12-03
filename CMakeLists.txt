@@ -867,6 +867,9 @@ int main() {
   set_target_properties(maya PROPERTIES OUTPUT_NAME saguaro-glm)   # the program's name (the target keeps its old one)
   target_include_directories(maya PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(maya PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
+  if(NOT WIN32 AND CMAKE_DL_LIBS)   # (SAGUARO_VRAM_GIVEWAY's sampler opens NVML when it is there)
+    target_link_libraries(maya PRIVATE ${CMAKE_DL_LIBS})
+  endif()
 
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
   # libraries (src/ds4)
