@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""tools/card_tests/test_card_checks.py - the four card checks' argument handling and their PASS/FAIL
+parsing, on CPU, with no card, no server and no GPU (PLAN-c1-card-checks).
+
+    /opt/llm/saguaro/.venv/bin/python tools/card_tests/test_card_checks.py     (or python3)
+
+Two halves, as the plan asks:
+
+  * the arguments and the config surgery: every tool takes a run config and a port (a missing one is an
+    argparse exit 2); the test copy drops the api_key, moves the log and the session/slot folder under the
+    out folder, and points "exe" at the TEST build when SAGUARO_TEST_EXE names one; --kv-streaming must
+    carry its value; --ctx is only ever raised, never shrunk under the prompt (context_guard says so).
+  * the PASS/FAIL parsing on RECORDED log snippets - the lines the 12-02 hand runs actually saw
+    (ref/pause_check.py's mechanism, src/mm3/mm3_main.cpp's read-back note, serve/qfn_engine.py's session
+    events, src/ling/ling_model.cu's elastic line, the <|role_end|> leak of the l10 incident): the evidence
+    functions and the verdicts are pure, so the snippets decide the test, not a live engine.
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cardrun          # noqa: E402
+import pause            # noqa: E402
+import save_restore     # noqa: E402
+import end_marker       # noqa: E402
+import elastic_start    # noqa: E402
+
+
+# ---------------------------------------------------------------- the arguments and the config surgery
+
+class Arguments(unittest.TestCase):
+    def test_every_tool_wants_a_config_and_a_port(self):
+        for tool in ("pause", "save-restore", "end-marker", "elastic-start"):
+            for argv in ([tool], [tool, "cfg.json"], [tool, "cfg.json", "8091"]):
+                with self.subTest(tool=tool, argv=argv):
+                    with self.assertRaises(SystemExit) as cm:
+                        cardrun.parse_common(tool, argv)
+                    self.assertEqual(cm.exception.code, 2)      # argparse's usage exit
+
+    def test_the_shared_shape_parses(self):
+        a = cardrun.parse_common("pause", ["pause", "cfg.json", "--port", "8091"])
+        self.assertEqual((a.config, a.port), ("cfg.json", 8091))
+        self.assertEqual(a.out, "scratch/pause")
+        self.assertEqual(cardrun.parse_common("pause", ["x", "c", "--port", "1", "--out", "scratch/p2"]).out,
+                         "scratch/p2")
+
+    def test_a_port_must_be_a_number(self):
+        with self.assertRaises(SystemExit) as cm:
+            cardrun.parse_common("pause", ["pause", "cfg.json", "--port", "eighty"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_test_exe_points_at_the_build(self):
+        cfg = {"exe": "bin/saguaro-ling"}
+        self.assertIsNone(cardrun.test_exe(cfg, env={}))                       # the install's, unchanged
+        self.assertEqual(cardrun.test_exe(cfg, env={"SAGUARO_TEST_EXE": "build-hip/saguaro-ling"}),
+                         "build-hip/saguaro-ling")                             # a full path, kept as given
+        # a build FOLDER that exists: the config's exe basename inside it (ref/mortar-l11.sh's shape)
+        build = Path(__file__).resolve().parents[2] / "scratch" / "test_exe_build"
+        build.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(cardrun.test_exe(cfg, env={"SAGUARO_TEST_EXE": str(build)}),
+                         str(build / "saguaro-ling"))
+
+    def test_test_copy_moves_log_sessions_key_and_port(self):
+        cfg = {"exe": "bin/saguaro-mm3", "api_key": "secret", "log": "logs/live.log",
+               "args": ["--pack", "p", "--kv-streaming", "on"],
+               "env": {"SAGUARO_MM3_SLOT_DIR": "var/live/sessions"}}
+        tc = cardrun.test_config(cfg, Path("scratch/out"), 8091, exe="/b/saguaro-mm3")
+        self.assertNotIn("api_key", tc)
+        self.assertEqual(tc["port"], 8091)
+        self.assertTrue(tc["log"].endswith("out/engine.log"))
+        self.assertEqual(tc["env"]["SAGUARO_MM3_SLOT_DIR"], "scratch/out/sessions")
+        self.assertEqual(tc["exe"], "/b/saguaro-mm3")
+        self.assertEqual(cfg["api_key"], "secret")          # the run config itself is only read
+
+    def test_test_copy_moves_qfn_session_dir(self):
+        cfg = {"exe": "bin/saguaro-qfn", "args": ["--session-dir", "var/live/sessions"]}
+        tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)
+        self.assertEqual(tc["args"][tc["args"].index("--session-dir") + 1], "scratch/out/sessions")
+
+    def test_a_rerun_starts_with_no_saved_conversations(self):
+        # the stale-evidence rule: a re-run over the same --out must not find the PREVIOUS run's
+        # saved conversation (park_build's filler is deterministic), nor read logs from byte 0
+        root = Path(__file__).resolve().parents[2] / "scratch" / "test_rerun"
+        root.mkdir(parents=True, exist_ok=True)
+        cfgp = root / "cfg.json"
+        cfgp.write_text(json.dumps({"exe": "bin/saguaro-mm3"}), encoding="utf-8")
+        cardrun.write_test_config(cfgp, root, 8091)
+        stale = root / "sessions" / "old-conversation.json"
+        stale.write_text("{}", encoding="utf-8")
+        cardrun.write_test_config(cfgp, root, 8091)
+        self.assertFalse(stale.exists())
+        srv = cardrun.CardServer(cfgp, 8091, root)
+        self.assertIsNone(srv.serve_mark)      # marks exist only once start() has run: a tool that
+        self.assertEqual(srv.read_serve_log(), "")   # reads before a start sees nothing, not an old log
+
+    def test_a_bare_session_dir_does_not_indexerror(self):
+        cfg = {"exe": "bin/saguaro-qfn", "args": ["--pack", "p", "--session-dir"]}
+        tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)   # the config's own bad shape: left
+        self.assertEqual(tc["args"], ["--pack", "p", "--session-dir"])   # for the engine, not an IndexError
+        q = {"exe": "bin/saguaro-qfn", "args": ["--session-dir"]}  # save_restore's slot step gives it
+        slot = cardrun.ensure_slot_dir(q, Path("scratch/out"))     # its value, no IndexError
+        self.assertEqual(slot, "scratch/out/sessions")
+        self.assertEqual(q["args"], ["--session-dir", "scratch/out/sessions"])
+
+    def test_ensure_slot_dir_sets_the_family_folder(self):
+        cfg = {"exe": "bin/saguaro-hy4", "args": []}
+        slot = cardrun.ensure_slot_dir(cfg, Path("scratch/out"))
+        self.assertEqual(slot, "scratch/out/sessions")
+        self.assertEqual(cfg["env"]["HY4_SLOT_DIR"], slot)
+        q = {"exe": "bin/saguaro-qfn", "args": []}
+        self.assertEqual(cardrun.ensure_slot_dir(q, Path("scratch/out")), "scratch/out/sessions")
+        self.assertIn("--session-dir", q["args"])
+        with self.assertRaises(ValueError):
+            cardrun.ensure_slot_dir({"exe": "saguaro-glm", "args": []}, Path("scratch/out"))
+
+    def test_kv_streaming_takes_a_value(self):
+        self.assertEqual(cardrun.kv_streaming_guard(["--pack", "p"]), "")
+        self.assertEqual(cardrun.kv_streaming_guard(["--kv-streaming", "on", "--mtp"]), "")
+        self.assertIn("takes a value", cardrun.kv_streaming_guard(["--kv-streaming"]))
+        self.assertIn("takes a value", cardrun.kv_streaming_guard(["--kv-streaming", "--mtp"]))
+
+    def test_set_kv_streaming_writes_the_value(self):
+        cfg = {"args": ["--kv-streaming"]}                  # the hand runs' mistake: a bare flag
+        save_restore.set_kv_streaming(cfg, "on")
+        self.assertEqual(cfg["args"], ["--kv-streaming", "on"])
+        self.assertEqual(cardrun.kv_streaming_guard(cfg["args"]), "")
+        cfg = {"args": ["--kv-streaming", "off", "--mtp"]}
+        save_restore.set_kv_streaming(cfg, "on")
+        self.assertEqual(cfg["args"], ["--kv-streaming", "on", "--mtp"])
+
+    def test_context_is_only_ever_raised(self):
+        cfg = {"args": ["--ctx", "32768", "--max-context", "32768"], "ctx": 32768}
+        cardrun.raise_context(cfg, 262144)                  # ref/mortar-l11.sh raised to the ceiling
+        self.assertEqual(cfg["args"], ["--ctx", "262144", "--max-context", "262144"])
+        self.assertEqual(cfg["ctx"], 262144)
+        cardrun.raise_context(cfg, 4096)                    # never shrinks - the lesson
+        self.assertEqual(cfg["args"], ["--ctx", "262144", "--max-context", "262144"])
+
+    def test_context_guard_says_a_prompt_that_does_not_fit(self):
+        self.assertEqual(cardrun.context_guard(8192, 8000, 80), "")
+        why = cardrun.context_guard(8192, 8110, 80)          # 8110 + 80 + 8 = 8198 > 8192
+        self.assertIn("does not fit", why)
+        self.assertIn("never shrink", why)
+
+    def test_family_of_reads_the_exe(self):
+        for exe, fam in (("bin/saguaro-ling", "ling"), ("maya-mm3", "minimax"), ("saguaro-hy4", "hy4"),
+                         ("saguaro-qfn", "qfn"), ("saguaro-ik2", "ik2"), ("saguaro-ds4", "deepseek"),
+                         ("saguaro-glm", "glm")):
+            self.assertEqual(cardrun.family_of({"exe": exe}), fam)
+
+    def test_answer_of_pulls_cached_tokens(self):
+        reply = {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 3012, "prompt_tokens_details": {"cached_tokens": 3000}}}
+        self.assertEqual(cardrun.answer_of(reply), ("hi", "stop", 3000))
+        self.assertEqual(cardrun.answer_of({"choices": [{}]}), ("", None, 0))
+
+
+class Readiness(unittest.TestCase):
+    """cardrun.health_status is health.sh's rule in python (tools/test_card_tools.py pins the bash one)."""
+
+    def status_for(self, body, code):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = body.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            return cardrun.health_status(srv.server_address[1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ready_failed_loading(self):
+        self.assertEqual(self.status_for('{"status": "ok", "model": "m"}', 200), "ready")
+        self.assertEqual(self.status_for('{"status": "failed", "error": "the engine exited"}', 503), "failed")
+        self.assertEqual(self.status_for('{"status": "loading", "line": "loading the model ..."}', 503),
+                         "loading")
+
+    def test_a_loading_line_that_mentions_failed_stays_loading(self):
+        body = ('{"status": "loading", "line": "layer 7 failed to warm, retrying"}')
+        self.assertEqual(self.status_for(body, 503), "loading")
+
+    def test_a_closed_port_is_loading(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        self.assertEqual(cardrun.health_status(port), "loading")
+
+
+# ---------------------------------------------------------------- PASS/FAIL on recorded log snippets
+
+class PauseParsing(unittest.TestCase):
+    SERVE_ANSWER = ("[saguaro] priority: a low answer paused at 30 tokens for a normal-priority request (1 "
+                    "waiting)\n[saguaro] fair slice: 30 tokens written, the engine goes to the next request\n")
+    SERVE_READ = ("[saguaro] priority: a low prompt read paused at 4,096 of 8,012 prompt tokens for a "
+                  "normal-priority request (1 waiting)\n"
+                  "[saguaro] priority: the low prompt read continued: 4,096 of 8,012 tokens reused\n")
+
+    def test_answer_mode_finds_its_line(self):
+        ev = pause.pause_evidence(self.SERVE_ANSWER, "answer")
+        self.assertTrue(ev["paused"])
+        self.assertIn("answer paused at 30 tokens", ev["pause_line"])
+
+    def test_read_mode_finds_pause_and_resume(self):
+        ev = pause.pause_evidence(self.SERVE_READ, "read")
+        self.assertTrue(ev["paused"])
+        self.assertTrue(ev["continued"])
+        self.assertIn("4,096 of 8,012 tokens reused", ev["continue_line"])
+
+    def test_a_missing_pause_line_is_the_fail(self):
+        ev = pause.pause_evidence("[saguaro] sampling defaults from the config: temperature=0.9\n", "answer")
+        self.assertFalse(ev["paused"])
+        res = {"mode": "answer", "low_tokens": 160, "low_tokens_while_normal_ran": 0, "normal_answer": "51",
+               "normal_s": 1.2, "same_as_control": True, "low_answered": True, "low_tail": "x",
+               "control_tail": "x", "evidence": ev}
+        ok, line = pause.pause_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("READY", line)
+
+    def test_a_failed_cut_request_is_named_not_just_missing(self):
+        ev = pause.pause_evidence(self.SERVE_ANSWER, "answer")
+        res = {"mode": "answer", "low_tokens": 160, "low_tokens_while_normal_ran": None,
+               "normal_answer": None, "normal_s": 0.0, "same_as_control": True, "low_answered": True,
+               "normal_error": "RuntimeError: HTTP 500 from the server: engine died",
+               "low_tail": "x", "control_tail": "x", "evidence": ev}
+        ok, line = pause.pause_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("did not answer", line)
+        self.assertIn("HTTP 500", line)
+
+    def test_a_cut_answer_that_differs_fails(self):
+        ev = pause.pause_evidence(self.SERVE_ANSWER, "answer")
+        res = {"mode": "answer", "low_tokens": 160, "low_tokens_while_normal_ran": 0, "normal_answer": "51",
+               "normal_s": 1.2, "same_as_control": False, "low_answered": True, "low_tail": "apple",
+               "control_tail": "apricot", "evidence": ev}
+        ok, line = pause.pause_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("differs", line)
+
+    def test_a_clean_run_passes(self):
+        ev = pause.pause_evidence(self.SERVE_READ, "read")
+        res = {"mode": "read", "low_tokens": 64, "low_tokens_while_normal_ran": 0, "normal_answer": "51",
+               "normal_s": 1.2, "same_as_control": True, "low_answered": True, "low_tail": "a",
+               "control_tail": "a", "evidence": ev}
+        ok, line = pause.pause_verdict(res)
+        self.assertTrue(ok, line)
+
+
+class SaveRestoreParsing(unittest.TestCase):
+    ENGINE_MM3 = ("mm3 sessions: folder /out/sessions: 1 saved conversation(s)\n"
+                  "mm3 sessions: read back a saved conversation of 3012 tokens in 0.4 s\n")
+    SERVE_QFN = ("[saguaro] sessions: saved a 3,012-token conversation to disk on shutdown (1.2 GB, 2.1 s)\n"
+                 "[saguaro] sessions: reading a 3,012-token conversation back from disk (1.2 GB, 0.4 s)\n"
+                 "[saguaro] sessions: switched to a 3,012-token conversation from disk (0.9 s onto the GPU)\n")
+
+    def test_mm3_read_back_line(self):
+        ev = save_restore.readback_evidence(self.ENGINE_MM3, "")
+        self.assertIn("read back a saved conversation of 3012 tokens", ev["read_line"])
+
+    def test_qfn_session_events(self):
+        ev = save_restore.readback_evidence("", self.SERVE_QFN)
+        self.assertIn("from disk", ev["read_line"])       # "reading ... back from disk" / "switched to ... from disk"
+        self.assertIn("saved a 3,012-token conversation to disk", ev["save_line"])
+
+    def test_no_read_back_line_fails(self):
+        ev = save_restore.readback_evidence("mm3 sessions: folder /out/sessions: 0 saved conversation(s)\n", "")
+        self.assertIsNone(ev["read_line"])
+        res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",
+               "turn2_tail": "b", "cached_tokens": 0, "read_line": ev["read_line"],
+               "save_line": ev["save_line"], "slot_files": 0}
+        ok, line = save_restore.save_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("read it back", line)
+
+    def test_a_save_gate_is_named_not_just_missed(self):
+        # hy4 with --kv-streaming on ignores HY4_SLOT_DIR (src/hy4/hy4_main.cpp:983) and says so at the
+        # load - the FAIL must name those words, not blame the restart
+        gate = ("saguaro hy4 sessions: conversations are not saved with KV streaming or a drafter "
+                "loaded (HY4_SLOT_DIR ignored)\n")
+        ev = save_restore.readback_evidence(gate, "")
+        self.assertIn("SLOT_DIR ignored", ev["gate_line"])
+        self.assertIsNone(ev["read_line"])
+        res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",
+               "turn2_tail": "b", "cached_tokens": 0, "read_line": None, "save_line": None,
+               "gate_line": ev["gate_line"], "slot_files": 0}
+        ok, line = save_restore.save_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("saves no conversations", line)
+        self.assertIn("HY4_SLOT_DIR ignored", line)
+
+    def test_cached_tokens_zero_fails_even_with_the_line(self):
+        res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",
+               "turn2_tail": "b", "cached_tokens": 0,
+               "read_line": "read back a saved conversation of 3012 tokens in 0.4 s",
+               "save_line": None, "slot_files": 2}
+        ok, line = save_restore.save_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("cached_tokens", line)
+
+    def test_a_restored_turn_passes(self):
+        res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",
+               "turn2_tail": "b", "cached_tokens": 3000,
+               "read_line": "read back a saved conversation of 3012 tokens in 0.4 s",
+               "save_line": None, "slot_files": 2}
+        ok, line = save_restore.save_verdict(res)
+        self.assertTrue(ok, line)
+
+
+class EndMarkerParsing(unittest.TestCase):
+    def test_a_leaked_role_end_fails(self):
+        answers = [("What is 17 * 3? Answer with the number only.",
+                    {"content": "51<|role_end|>", "finish": "stop"})]
+        res = end_marker.marker_evidence(answers, cardrun.END_MARKERS["ling"])
+        ok, line = end_marker.end_marker_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("role_end", line)
+
+    def test_a_tagged_hy4_marker_leaks_by_shape(self):
+        answers = [("q", {"content": "hello <｜hy_end:think｜>", "finish": "stop"})]
+        res = end_marker.marker_evidence(answers, cardrun.END_MARKERS.get("hy4", []))
+        ok, line = end_marker.end_marker_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("hy_end", line)
+
+    def test_a_clean_natural_stop_passes(self):
+        answers = [("What is 17 * 3? Answer with the number only.", {"content": "51", "finish": "stop"}),
+                   ("Say hello in one short sentence.", {"content": "Hello!", "finish": "stop"})]
+        res = end_marker.marker_evidence(answers, cardrun.END_MARKERS["ling"])
+        ok, line = end_marker.end_marker_verdict(res)
+        self.assertTrue(ok, line)
+
+    def test_an_answer_cut_at_max_tokens_fails(self):
+        answers = [("q", {"content": "many words", "finish": "length"})]
+        res = end_marker.marker_evidence(answers, cardrun.END_MARKERS["ling"])
+        ok, line = end_marker.end_marker_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("natural stop", line)
+
+
+class ElasticParsing(unittest.TestCase):
+    LING_ON = ("ling elastic: kv=on yarn=off (SAGUARO_LING_YARN_ELASTIC=0)\n"
+               "ling elastic: CUDA0 layer 7 gives 12 expert slots (90 MB) to the context cache: 3 left\n")
+    LING_OFF = "ling elastic: kv=off (no CUDA virtual memory management) yarn=off\n"
+    HY4_OFF = ("NOTE elastic KV rows off: the driver refused the reservation (hip 1001) - a context's rows "
+               "are allocated whole at the load, as before\n")
+
+    def test_the_on_line_says_on(self):
+        ev = elastic_start.elastic_evidence(self.LING_ON)
+        self.assertTrue(ev["said_on"])
+        self.assertEqual(ev["off_lines"], [])
+        # a refused grow is named by the engine and rides the evidence (ref/mortar-l11.sh's grow/refuse row)
+        ev2 = elastic_start.elastic_evidence(self.LING_ON +
+                                             "ling elastic: CUDA0 the driver refused a context-cache "
+                                             "granule: out of memory\n")
+        self.assertEqual(len(ev2["refuse_lines"]), 1)
+
+    def test_a_loose_off_word_does_not_condemn(self):
+        # only the engines' own OFF words condemn (kv=off / "rows off:" / "off:"); an elastic line
+        # that merely mentions another switch being off stays an on line
+        ev = elastic_start.elastic_evidence("ling elastic: kv=on yarn=off, expert dropout off\n")
+        self.assertEqual(ev["off_lines"], [])
+        self.assertTrue(ev["said_on"])
+
+    def test_an_off_line_condemns_the_start(self):
+        for log in (self.LING_OFF, self.HY4_OFF):
+            ev = elastic_start.elastic_evidence(log)
+            self.assertTrue(ev["off_lines"], log[:40])
+            res = {"answered": True, "tail": "a", "prompt_tokens": 8000,
+                   "before": {"used": 10**10, "kv": 10**8, "source": "metrics"},
+                   "after": {"used": 11 * 10**10, "kv": 2 * 10**8, "source": "metrics"}, "evidence": ev}
+            ok, line = elastic_start.elastic_verdict(res)
+            self.assertFalse(ok)
+            self.assertIn("not elastic", line)
+
+    def test_no_growth_across_the_read_fails(self):
+        ev = elastic_start.elastic_evidence(self.LING_ON)
+        res = {"answered": True, "tail": "a", "prompt_tokens": 8000,
+               "before": {"used": 10**10, "kv": 10**8, "source": "metrics"},
+               "after": {"used": 10**10, "kv": 10**8, "source": "metrics"}, "evidence": ev}
+        ok, line = elastic_start.elastic_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("did not grow", line)
+
+    def test_before_and_after_from_different_sources_do_not_compare(self):
+        # an engine-parts sum from /metrics against a whole-card used figure from the smi tool is not
+        # a grow measurement - name the mismatch instead of judging it
+        ev = elastic_start.elastic_evidence(self.LING_ON)
+        res = {"answered": True, "tail": "a", "prompt_tokens": 8000,
+               "before": {"used": 10**10, "kv": 10**8, "source": "metrics"},
+               "after": {"used": 11 * 10**10, "kv": None, "source": "nvidia-smi"}, "evidence": ev}
+        ok, line = elastic_start.elastic_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("different sources", line)
+
+    def test_a_growing_elastic_start_passes(self):
+        ev = elastic_start.elastic_evidence(self.LING_ON)
+        res = {"answered": True, "tail": "a", "prompt_tokens": 8000,
+               "before": {"used": 10**10, "kv": 10**8, "source": "metrics"},
+               "after": {"used": 11 * 10**10, "kv": 2 * 10**8, "source": "metrics"}, "evidence": ev}
+        ok, line = elastic_start.elastic_verdict(res)
+        self.assertTrue(ok, line)
+
+    def test_nvidia_smi_rows_on_a_multi_gpu_box(self):
+        # csv,noheader,nounits prints one row per GPU: a 2-GPU box answers "123\\n456"
+        self.assertEqual(elastic_start.parse_smi_values("123\n456\n"), [123.0, 456.0])
+        self.assertEqual(elastic_start.parse_smi_values("811"), [811.0])
+        self.assertEqual(elastic_start.parse_smi_values("[N/A]\n"), [])
+
+    def test_vram_from_the_metrics_gpu_map(self):
+        m = {"gpu_map": [{"dev": 0, "parts": {"weights": 8 * 10**9, "kv": 10**8, "act": 10**7,
+                                              "rest": 10**8, "other": 0, "vision": 0, "prompt": 0,
+                                              "tp": 0, "drafter": 0, "pool": 0, "helper": 0}}]}
+        v = elastic_start.vram_from_metrics(m)
+        self.assertEqual(v["kv"], 10**8)
+        self.assertGreater(v["used"], v["kv"])
+        self.assertIsNone(elastic_start.vram_from_metrics({"gpu_map": None}))
+
+
+class ToolHelp(unittest.TestCase):
+    """--help describes the TOOL, not the helper (the nit: parse_common used cardrun's own docstring)."""
+
+    def test_each_help_names_its_tool(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[2]
+        for tool, phrase in (("pause", "pause check as a tool"),
+                             ("save_restore", "save/restore check as a tool"),
+                             ("end_marker", "end-marker check as a tool"),
+                             ("elastic_start", "elastic-start check as a tool")):
+            with self.subTest(tool=tool):
+                r = subprocess.run([sys.executable, f"tools/card_tests/{tool}.py", "--help"],
+                                   capture_output=True, text=True, cwd=str(root), timeout=60)
+                self.assertEqual(r.returncode, 0)
+                self.assertIn(phrase, r.stdout)
+                self.assertNotIn("one helper", r.stdout)
+
+
+class ToolsCompile(unittest.TestCase):
+    def test_the_card_check_modules_import_and_help(self):
+        import py_compile
+        for f in ("cardrun.py", "pause.py", "save_restore.py", "end_marker.py", "elastic_start.py"):
+            py_compile.compile(str(Path(__file__).resolve().parent / f), doraise=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
