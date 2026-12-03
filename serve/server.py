@@ -392,6 +392,41 @@ def priority_level(value, field="priority") -> int:
     raise ValueError(f'{field}: "high", "normal" or "low"')
 
 
+# P4 step 1: a model id may carry the queue level instead of the request body, for the agents that cannot set a
+# request field (opencode's provider config, an OpenAI-compatible client pointed at a model id): "glm:high",
+# "glm:normal", "glm:low" (case-insensitive).  A ":latest" tag is NOT this - the model matcher takes that off - so
+# only a trailing priority word is read, and "glm:latest" / a bare id keep their name untouched.
+_MODEL_PRIORITY_SUFFIX = {":high": PRIORITY_HIGH, ":normal": PRIORITY_NORMAL, ":low": PRIORITY_LOW}
+
+
+def model_priority_suffix(name):
+    """("<model>", level) when `name` ends with ":high" / ":normal" / ":low" (any case), the level the model id asks
+    for; ("", level) if the id was only the suffix; (name, None) otherwise.  ":latest" is left for the matcher."""
+    s = str(name or "")
+    low = s.lower()
+    for suf, lvl in _MODEL_PRIORITY_SUFFIX.items():
+        if low.endswith(suf):
+            return s[:len(s) - len(suf)], lvl
+    return s, None
+
+
+def apply_model_priority(req):
+    """Take a "glm:high" / ":normal" / ":low" suffix off the request's model id: rewrite req["model"] to the bare
+    name (so the loaded model still matches it) and stash req["_priority_model"], which Service.check_request reads
+    under the body and the X-Saguaro-Priority header but above the key's and the config's default.  Idempotent (a
+    model id already stripped keeps its level); returns the level it found, or None."""
+    if not isinstance(req, dict):
+        return None
+    if req.get("_priority_model") is not None:
+        return req["_priority_model"]
+    base, lvl = model_priority_suffix(req.get("model"))
+    if lvl is None:
+        return None
+    req["model"] = base
+    req["_priority_model"] = lvl
+    return lvl
+
+
 _ENV_S: dict = {}      # name -> (the raw env string, what it parsed to): see _env_seconds
 
 
@@ -423,6 +458,17 @@ def priority_idle_seconds() -> float:
     when nothing normal or high runs or waits AND none finished in the last this many seconds (0 = no grace):
     a person's follow-up a few seconds after an answer finds the model where they left it."""
     return _env_seconds("SAGUARO_PRIORITY_IDLE_S", 5.0)   # (30 until 1.2.4, 5 through 1.2.5; P125j's 0 is reverted (round 4): a low read steps aside at its next LAYER only where the read is kept - a batch read is cut only where its leg keeps it (Service._sliced: keeps_stopped_read, and for --batch only with pauses_batch_read - the P125m layer pause on the old-school leg - or keeps_stopped_batch_read - G10's slot keep on the slot-admit leg; an engine saying neither word drops a cut read, so that read still runs on) and the engine arms the pause only where it captures it - so the grace is again what keeps a follow-up's wait short on an engine that cannot pause; set 0 by hand where the cut read works)
+
+
+def priority_reads_on(env=None) -> bool:
+    """SAGUARO_PRIORITY_READS (default OFF): priority-aware prompt reads in QFN.  While any high request is decoding
+    or reading, a lower-priority prompt read runs only in the gaps - smaller chunks and a decode share that protects
+    the high rows (batch_read.hpp::priority_reads) - and is paused, keeping what it read, when a high request
+    arrives; normal vs low keeps today's rule (a low read steps aside for a normal one).  Off by default the reads
+    are scheduled exactly as before.  The engine reads the same name (serve passes it down); the flag is what makes
+    the whole feature opt-in."""
+    v = (os.environ if env is None else env).get("SAGUARO_PRIORITY_READS")
+    return str(v or "").strip().lower() in ("1", "on", "true", "yes")
 
 
 class FairLock:
@@ -3807,16 +3853,20 @@ class Service:
         older one would answer as if it had none."""
         check_request_sampling(req)
         # R122: the queue priority.  The body's "priority" ("high" | "normal" | "low", anything else a 400),
-        # else the X-Saguaro-Priority header the handler passed in (the body wins), else the key that authenticated
+        # else the X-Saguaro-Priority header the handler passed in (the body wins), else a "glm:high" model id (P4:
+        # apply_model_priority took the suffix off and left _priority_model), else the key that authenticated
         # the request and its own "priority" (1.2.5), else the run config's "priority", else normal.  Last the key's
         # "max_priority" caps whatever that came to (a capped request logs one line per key).  OpenAI's
         # "service_tier" is NOT this: it names a billing tier and is refused where the dialect checks it
         # (/v1/responses), it never steps another client's request aside.
+        apply_model_priority(req)           # (P4: a "glm:high" id carries its level on the model name; idempotent)
         want, where = req.get("priority"), "priority"
         if want is None and req.get("_priority_header") is not None:
             want, where = req.get("_priority_header"), "X-Saguaro-Priority header"
         if want is not None:
             level = priority_level(want, where)
+        elif req.get("_priority_model") is not None:
+            level = req["_priority_model"]      # (P4: a "glm:high" model id, off the id by apply_model_priority)
         elif req.get("_key_priority") is not None:
             level = req["_key_priority"]        # (the key's own default, a level the handler stamped in)
         else:
@@ -9335,6 +9385,8 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                    apply_model_priority(req)                # (P4: strip a "glm:high" suffix so the model still matches)
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and not self._load_by_name(req):
                     return                                 # (the answer went out: a switch started, or it said why not)
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):

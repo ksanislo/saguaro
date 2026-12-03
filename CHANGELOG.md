@@ -23,6 +23,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **Priority-aware prompt reads (P4 step 1, `SAGUARO_PRIORITY_READS=1`, default off):** a request can now be told to
+   run at the `high` queue level on its **model id** (`"<model>:high"` / `:normal` / `:low`, case-insensitive), for
+   the agents that cannot set a request field - the level sits under the body's `priority` and the
+   `X-Saguaro-Priority` header but above the key's and the config's default, and a key's `max_priority` still caps
+   it.  The three levels and the per-key map were already there (R122 / 1.2.5); this is the model-id path plus the
+   scheduling it feeds.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
