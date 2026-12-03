@@ -1784,6 +1784,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(fast_lane_test src/program/fast_lane_test.cpp)
   target_include_directories(fast_lane_test PRIVATE include)
   add_test(NAME fast_lane_test COMMAND fast_lane_test)
+  # SAGUARO_PRIORITY_READS: while a high reads or decodes a lower read runs in the gaps (smaller chunk, high-protected
+  # decode share) and pauses keeping what it read when a high arrives; a min share keeps a low read from starving (header-only, CPU)
+  add_executable(priority_reads_test src/program/priority_reads_test.cpp)
+  target_include_directories(priority_reads_test PRIVATE include)
+  add_test(NAME priority_reads_test COMMAND priority_reads_test)
   # P125j: where a mid-chunk STOP pauses (the last layer pass never does, the short last chunk keeps its count,
   # a one-layer stage has no between), which run goes on with the saved rows (the whole-chunk check at the run's
   # own c0, a cross-run continuation at c0 0, a relayout's different C), the rows' byte count (saturates) (header-only, CPU)

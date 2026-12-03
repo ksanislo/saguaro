@@ -29,6 +29,12 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
    `X-Saguaro-Priority` header but above the key's and the config's default, and a key's `max_priority` still caps
    it.  The three levels and the per-key map were already there (R122 / 1.2.5); this is the model-id path plus the
    scheduling it feeds.
+- **Priority-aware prompt reads in QFN (P4 step 2, same flag):** while any high request is decoding or reading, a
+   lower-priority prompt read runs only in the gaps - a smaller chunk and a decode share that keeps the high rows'
+   window - and is paused, keeping the part it has read, the moment a high request arrives; normal vs low keeps
+   today's rule (the FIFO's).  The decision is the new header-only `priority_reads.hpp` (pure: no GPU, clock or
+   environment), CPU-tested by `priority_reads_test` (registered by construction with the other header-only tests);
+   `SAGUARO_PRIORITY_READS` reaches the engine through the inherited environment, and off it is never called.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
