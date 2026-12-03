@@ -68,7 +68,8 @@ def pause_verdict(res: dict) -> tuple:
         bad.append(f"the cut answer differs from the control (low tail {res['low_tail'][-40:]!r}, "
                    f"control tail {res['control_tail'][-40:]!r})")
     if res["normal_answer"] is None:
-        bad.append("the normal request that cut it did not answer")
+        err = res.get("normal_error")
+        bad.append("the normal request that cut it did not answer" + (f" ({err})" if err else ""))
     if not ev["paused"]:
         bad.append(f"no '{'answer paused' if res['mode'] == 'answer' else 'prompt read paused'}' line - "
                    "the cut never landed (does the engine's READY say pause?)")
@@ -101,7 +102,7 @@ def main(argv: list) -> int:
         print(f"pause: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, out {out}", flush=True)
         srv = cardrun.CardServer(cfg_path, a.port, out)
         res = {"mode": a.mode, "low_tokens": 0, "low_tokens_while_normal_ran": None, "normal_answer": None,
-               "normal_s": 0.0, "same_as_control": False, "low_answered": False,
+               "normal_s": 0.0, "same_as_control": False, "low_answered": False, "normal_error": None,
                "low_tail": "", "control_tail": "", "evidence": {}}
         srv.start()
         srv.wait_ready()
@@ -120,10 +121,15 @@ def main(argv: list) -> int:
         def fire():
             fired.set()
             normal["t0"] = time.monotonic()
-            reply = cardrun.ask(a.port, {"model": model, "messages": [{"role": "user", "content": NORMAL_QUESTION}],
-                                         "max_tokens": 400, "temperature": 0})
-            normal["t1"] = time.monotonic()
-            normal["text"] = (cardrun.answer_of(reply)[0] or "")[-20:]
+            try:
+                reply = cardrun.ask(a.port, {"model": model, "messages": [{"role": "user", "content": NORMAL_QUESTION}],
+                                             "max_tokens": 400, "temperature": 0})
+                normal["t1"] = time.monotonic()
+                normal["text"] = (cardrun.answer_of(reply)[0] or "")[-20:]
+            except Exception as e:
+                # the cut request itself failed: say so NOW - otherwise t1 never lands and main waits
+                # the full 900 s loop before the FAIL, the error only a thread traceback on stderr
+                normal["err"] = f"{type(e).__name__}: {e}"
 
         def on_tok(n, t):
             times.append(t)
@@ -136,13 +142,14 @@ def main(argv: list) -> int:
         res["low_tokens"], res["low_answered"] = len(times), bool(low_text)
         res["low_tail"] = low_text[-60:]
         t_wait = time.monotonic()
-        while "t1" not in normal and time.monotonic() - t_wait < 900:
+        while "t1" not in normal and "err" not in normal and time.monotonic() - t_wait < 900:
             time.sleep(0.5)
         if "t0" in normal and "t1" in normal:
             inside = [t for t in times if normal["t0"] + 0.5 < t < normal["t1"] - 0.5]
             res["low_tokens_while_normal_ran"] = len(inside)
             res["normal_s"] = round(normal["t1"] - normal["t0"], 1)
             res["normal_answer"] = normal.get("text")
+        res["normal_error"] = normal.get("err")
         control = cardrun.stream_tokens(a.port, dict(base, temperature=0, max_tokens=a.max_tokens),
                                         lambda n, t: None)
         res["control_tail"] = control[-60:]

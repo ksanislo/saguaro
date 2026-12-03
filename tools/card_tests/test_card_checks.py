@@ -225,6 +225,17 @@ class PauseParsing(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("READY", line)
 
+    def test_a_failed_cut_request_is_named_not_just_missing(self):
+        ev = pause.pause_evidence(self.SERVE_ANSWER, "answer")
+        res = {"mode": "answer", "low_tokens": 160, "low_tokens_while_normal_ran": None,
+               "normal_answer": None, "normal_s": 0.0, "same_as_control": True, "low_answered": True,
+               "normal_error": "RuntimeError: HTTP 500 from the server: engine died",
+               "low_tail": "x", "control_tail": "x", "evidence": ev}
+        ok, line = pause.pause_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("did not answer", line)
+        self.assertIn("HTTP 500", line)
+
     def test_a_cut_answer_that_differs_fails(self):
         ev = pause.pause_evidence(self.SERVE_ANSWER, "answer")
         res = {"mode": "answer", "low_tokens": 160, "low_tokens_while_normal_ran": 0, "normal_answer": "51",
