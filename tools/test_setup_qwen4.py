@@ -78,12 +78,18 @@ class Fit(unittest.TestCase):
         self.assertEqual(f["where"], "ram")
         self.assertEqual(F.fit("35b-a3b", "q4_k_m", [15.0] * 2, 128)["where"], "vram")
 
-    def test_dense_needs_vram(self):
-        self.assertFalse(F.fit("27b", "q4_k_m", [15.0], 251)["runs"])   # (RAM does not help a dense model)
-        self.assertTrue(F.fit("27b", "q4_k_m", [15.0] * 2, 64)["runs"])
+    def test_dense_needs_one_cards_vram(self):
+        """The runtime path runs a dense model on one GPU: more cards or RAM do not help it."""
+        self.assertFalse(F.fit("27b", "q4_k_m", [15.0], 251)["runs"])
+        self.assertFalse(F.fit("27b", "q4_k_m", [15.0] * 4, 251)["runs"])
         self.assertTrue(F.fit("27b", "q6_k", [24.0], 32)["runs"])       # (a Tesla P40)
-        self.assertFalse(F.fit("27b", "q8_0", [15.0] * 2, 64)["runs"])
-        self.assertTrue(F.fit("27b", "q8_0", [15.0] * 4, 64)["runs"])
+        self.assertFalse(F.fit("27b", "q8_0", [24.0], 64)["runs"])
+        self.assertEqual(F.max_cards("27b"), 1)
+        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_GROUP)
+
+    def test_paths(self):
+        self.assertTrue(F.runtime("35b-a3b") and F.runtime("27b"))
+        self.assertFalse(F.runtime("flash"))
 
     def test_no_mac(self):
         f = F.fit("35b-a3b", "q4_k_m", [24.0], 32, "metal")
@@ -100,7 +106,7 @@ class Fit(unittest.TestCase):
             self.assertAlmostEqual(F.weights_gib("27b", "q4_k_m", Path(t.name)), 1.0)
 
     def test_best_quant(self):
-        self.assertEqual(F.best_quant("27b", [15.0] * 4, 64), "q8_0")
+        self.assertEqual(F.best_quant("35b-a3b", [15.0] * 4, 64), "q8_0")
         self.assertEqual(F.best_quant("27b", [24.0], 32), "q6_k")
         self.assertIsNone(F.best_quant("27b", [8.0], 32))
 
@@ -182,33 +188,59 @@ class Setup(unittest.TestCase):
         self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-27B"])
         self.assertEqual(seen[1][1][seen[1][2]][1], "recommended")
 
-    def test_write_config(self):
+    def write(self, model, quant, n_cards, **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            d = t / "models" / "Qwen4-27B"
-            gguf = d / "Qwen4-27B-Q4_K_M.gguf"
-            pack = d / "pack"
+            name = F.model(model)["name"]
+            d = t / "models" / name
+            gguf = d / F.file_name(model, quant)
+            pack = d / ("saguaro-qwen4" if F.runtime(model) else "pack")
             (pack / "tokenizer").mkdir(parents=True)
             gguf.write_bytes(b"")
             pc = {"backend": "cuda", "gpus": [{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
-                                              for i in range(2)]}
+                                              for i in range(n_cards)]}
             with mock.patch.object(maya, "ROOT", t), mock.patch.object(maya, "write_run_script", lambda p, port: p), \
                     contextlib.redirect_stdout(io.StringIO()):
-                path = maya.write_config_qwen4(args(), pc, {}, "27b", "q4_k_m", [gguf], pack, 65536, t / "models",
+                path = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
                                                d, {})
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            return path, json.loads(path.read_text(encoding="utf-8")), gguf
+
+    def test_write_config_runtime_dense(self):
+        """Qwen4-27B: the runtime path - its GGUF, no pack, one GPU, one conversation, the driver's own flags."""
+        path, cfg, gguf = self.write("27b", "q4_k_m", 2, parallel=4)
         self.assertEqual(path.name, "saguaro-qwen4-27b-q4_k_m.json")
         self.assertEqual(cfg["model_name"], "Qwen4-27B-Q4_K_M")
+        self.assertEqual(cfg["arch"], "qwen4exp")
         self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))
-        self.assertEqual(cfg["layer_split"], "32")
-        self.assertEqual(cfg["parallel"], 2)
-        self.assertNotIn("--expert-cache", cfg["args"])                # (dense: no experts)
-        self.assertNotIn("--mtp", cfg["args"])
-        self.assertNotIn("--vision", cfg["args"])
-        self.assertEqual(cfg["installer"]["qwen4_model"], "27b")
-        self.assertEqual(cfg["env"].get("SAGUARO_SM75_PERF"), "1")
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["gpu"], [0])
+        self.assertNotIn("layer_split", cfg)
+        self.assertNotIn("parallel", cfg)
+        self.assertEqual(cfg["installer"]["qwen4_path"], "runtime")
+        self.assertTrue(cfg["tokenizer"].endswith("saguaro-qwen4/tokenizer"))
         self.assertEqual(Q.display_names(cfg), ("Qwen4 27B", "Q4_K_M"))
         self.assertEqual(maya.setup_family(cfg), "qwen4")
+        from serve import models as M
+        self.assertTrue(M.native_only(cfg))
+        self.assertEqual(M.model_file_of(cfg), gguf)
+
+    def test_write_config_runtime_moe_keeps_its_cards(self):
+        _, cfg, _ = self.write("35b-a3b", "q4_k_m", 2)
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertNotIn("--pack", cfg["args"])
+        self.assertNotIn("parallel", cfg)
+
+    def test_write_config_compiled(self):
+        """The Flash-sized Qwen4: QFN's own path - its pack, the layer split, two answers at once, the tuning keys."""
+        _, cfg, _ = self.write("flash", "q4_k_m", 4)
+        self.assertIn("--pack", cfg["args"])
+        self.assertIn("--expert-cache", cfg["args"])
+        self.assertEqual(cfg["layer_split"], "12,24,36")
+        self.assertEqual(cfg["parallel"], 2)
+        self.assertEqual(cfg["env"].get("SAGUARO_SM75_PERF"), "1")
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertNotIn("--vision", cfg["args"])
+        self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
 
     def test_pack_gets_the_template(self):
         with tempfile.TemporaryDirectory() as t:

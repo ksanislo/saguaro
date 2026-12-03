@@ -5551,11 +5551,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (saguaro-ik2 reads its GGUF in place: --model, no pack)
     ling = config_family(cfg) == "ling"                # (saguaro-ling too: --gguf, the file or its first shard)
+    native = config_family(cfg) == "qfn" and "--pack" not in args and "--native" in args[:-1]   # (Qwen4's runtime
     flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else \
-        "--model" if ik2 else "--gguf" if ling else "--pack"
+        "--model" if ik2 else "--gguf" if ling else "--native" if native else "--pack"   #  path: its GGUF, no pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling or native else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -9461,7 +9462,7 @@ def qwen4_about() -> str:
     rel = [Q4F.model(k)["name"] for k in Q4F.released()]
     return ("Qwen's Qwen4 family on saguaro-qfn (the qwen4exp graph Qwen3.8-Flash-Next showed): Qwen4-35B-A3B (MoE, 3B "
             "active a token: one 16 GB card with the experts that do not fit in RAM) and Qwen4-27B (dense: all of it "
-            "in VRAM, split across up to four cards), and the Flash-sized Qwen4 when it is out - made on this PC from "
+            "in one GPU's VRAM, 24 GB for Q4_K_M), and the Flash-sized Qwen4 when it is out - made on this PC from "
             "Qwen's own repo (download, convert, quantize: tools/qwen4_dayone.py); NVIDIA and AMD on Linux; thinking "
             "levels and tool calls; text only (no Qwen4 picture reader in llama.cpp yet). Released: "
             + (", ".join(rel) if rel else "none yet") + ".")
@@ -9554,39 +9555,74 @@ def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool) -> Path:
     return pack
 
 
+QWEN4_DIR = "saguaro-qwen4"                        # (a runtime-path model's folder beside its GGUF: tokenizer/)
+
+
+def qwen4_tokenizer_step(a, d: Path, files: list) -> Path:
+    """The runtime path reads no pack: the server's tokenizer folder (pre "qwen4") from the GGUF, the Qwen4 template
+    when the GGUF has none."""
+    step(6, "the tokenizer (the runtime path repacks the experts itself at load)")
+    out = d / QWEN4_DIR
+    tok = out / "tokenizer"
+    if a.repack or not (tok / "vocab.json").is_file():
+        import strata_tokenizer as STK
+        cfg = STK.extract(files[0], out)
+        stamp_pack(out, files)                         # (sources.json: the GGUF it was made from)
+        ok(f"tokenizer: {tok} (pre-tokenizer {cfg['pre']}, {cfg['vocab_size']} tokens)")
+    else:
+        ok(f"tokenizer already written: {tok}")
+    if not (tok / "chat_template.jinja").is_file():
+        shutil.copyfile(QWEN4_TEMPLATE, tok / "chat_template.jinja")
+        ok(f"chat template: {QWEN4_TEMPLATE.name} (llama.cpp PR 33626's Qwen4 template; the GGUF carried none)")
+    return out
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict) -> Path:
-    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script: QFN's engine with the generic tuning keys, a
-    layer split over the model's own layers on several cards, no drafting and no pictures (both wait on the engine:
-    a Qwen4 MTP block and a vision tower)."""
+    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script.  saguaro-qfn picks its path from the GGUF:
+    the compiled one (Flash-Next's shape) takes QFN's pack, args and tuning keys and a layer split; the runtime one
+    (every other size, the q36 driver) takes --native alone - no pack, one conversation, a dense model on one GPU.
+    No drafting and no pictures on either yet."""
     step(9, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
     dense = e["kind"] != "moe"
+    rt = Q4F.runtime(m)
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     var = d / "var"
     (var / "sessions").mkdir(parents=True, exist_ok=True)
-    cards = pc["gpus"]
+    cards = pc["gpus"][:Q4F.max_cards(m)]
+    if len(cards) < len(pc["gpus"]):
+        warn(f"{e['name']} runs on one GPU (the runtime path has no layer split for a dense model): GPU "
+             f"{cards[0]['index']}")
     split = Q4F.layer_split(m, cards)
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
-    args = ["--pack", str(pack), "--native", str(files[0])]
-    if not dense:
-        args += ["--expert-cache", "auto"]
-    args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
-             "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
-             "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
-    env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1", **QF.GENERIC_ENV,
-           **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
-           **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
-    par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
+    if rt:                                             # (the q36 driver: its own flags only)
+        args = ["--native", str(files[0]), "--max-context", str(ctx)]
+        env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
+        par = 1
+        if (getattr(a, "parallel", None) or 1) > 1:
+            warn(f"answers at once: 1 - {e['name']} runs on the engine's runtime path, one conversation at a time")
+    else:
+        args = ["--pack", str(pack), "--native", str(files[0])]
+        if not dense:
+            args += ["--expert-cache", "auto"]
+        args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
+                 "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
+                 "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+        env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1", **QF.GENERIC_ENV,
+               **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
+               **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
+        par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
     inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
            "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
+           "arch": "qwen4exp",
            **({"backend": "hip"} if hip else {}), "gpu": [g["index"] for g in cards],
            **({"layer_split": split} if split else {}), "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
@@ -9601,7 +9637,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if a.api_key:
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "models_dir": str(models), "model_dir": str(d),
+    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": e.get("path") or "compiled",
+                        "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
@@ -9634,7 +9671,10 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")
     if f["where"] == "ssd":
         warn("most experts are read from the SSD as they route here: expect slow answers")
-    ok("text only: llama.cpp has no Qwen4 picture reader yet")
+    ok("text only: llama.cpp has no Qwen4 picture reader yet; no drafter yet")
+    if Q4F.runtime(m):
+        ok("the engine's runtime path (the q36 driver): one conversation at a time" +
+           (", one GPU" if e["kind"] != "moe" else "") + ", no pack to build")
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
@@ -9652,7 +9692,8 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
-    pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe")   # 6 (7, 8: no pictures, no drafter yet)
+    pack = (qwen4_tokenizer_step(a, d, files) if Q4F.runtime(m) else
+            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (7, 8: no pictures, no drafter yet)
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev)   # 9
 
 

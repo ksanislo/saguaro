@@ -100,6 +100,16 @@ def kv_gib(key: str, tokens: int) -> float:
     return kv_layers(key) * KV_BYTES_LAYER * tokens / GIB
 
 
+def runtime(key: str) -> bool:
+    """The engine's runtime path (the q36 driver): no pack, one conversation, no drafter, no pictures."""
+    return model(key).get("path") == "runtime"
+
+
+def max_cards(key: str) -> int:
+    """A dense model on the runtime driver runs on one GPU (no layer split); the rest split up to MAX_GROUP."""
+    return 1 if runtime(key) and model(key)["kind"] != "moe" else MAX_GROUP
+
+
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int = 65536,
         gguf: Path | None = None) -> dict:
     """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
@@ -111,7 +121,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     out = {"weights_gib": round(w, 1), "per_card_gib": None}
     if backend == "metal":
         return {**out, "runs": False, "where": None, "why": NO_METAL}
-    cards = [float(c) for c in cards][:MAX_GROUP]
+    cards = [float(c) for c in cards][:max_cards(key)]
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
     n = len(cards)
