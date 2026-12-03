@@ -8,6 +8,9 @@
 # IDS_A/IDS_B: two short token-id lists from the model's tokenizer (any distinct prompts); the script
 # also builds a ~24K-token prompt by repeating IDS_A for the fairness check.
 set -u
+# the V=(${MMPROJ:+...}) + "${V[@]}" under set -u and the coproc in section 10 both need bash >= 4.4
+(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) \
+  || { echo "needs bash >= 4.4 (empty-array expansion under set -u, coproc)"; exit 1; }
 cd "$(dirname "$0")/.." || exit 1
 EXE=${EXE:-build/saguaro-ling}
 CARD=${CARD:-0}
@@ -44,8 +47,7 @@ for r in 1 2; do
   grep -Eq "^PP $r [0-9]+ [0-9]+ [0-9.]+ [0-9.]+ [0-9]+ new_read=[0-9]+ read_ms=[0-9.]+" "$RD/multi.out" \
                                                              || bad "rid $r: no tagged PP with the pair"
   grep -Eq "^DONE $r [0-9]+ " "$RD/multi.out"                || bad "rid $r: no DONE"
-done
-grep -Eq '^(T|PP|DONE) [0-9]+ ' "$RD/multi.out"              || true   # (tagging checked per rid above)
+done   # (tagging is checked per rid above; the old blanket grep there was a no-op (`|| true`) and is gone)
 
 say "3. greedy parity: the same prompt alone and beside another conversation -> same tokens"
 "$EXE" --gguf "$MODEL" "${V[@]}" --serve --gpus "$CARD" --max-context "$CTX" --drafting off \
@@ -113,6 +115,38 @@ say "9. through the server: ./saguaro.sh --parallel 2, two clients at once (watc
 # the monitor shows "N conversations at once (--parallel)" and both answers stream side by side.
 echo "  manual: ./saguaro.sh --setup --model ling-3.2-air --parallel 2 --yes && ./saguaro.sh start,"
 echo "  then two POSTs to /v1/chat/completions at once; check both finish and the log stays quiet."
+
+# the second turn must bind its own conversation live (its PP and DONE report reused > 0, and the log must
+# not say a conversation was set aside). --restore-dir '' keeps restore points out of the game: what
+# continues here is the conversation's own state - exactly what the pick used to clear away (review F1).
+say "10. live-slot reuse: the same chat twice in one --parallel 2 session, no --restore-dir -> reused > 0"
+coproc ENG { "$EXE" --gguf "$MODEL" "${V[@]}" --serve --parallel 2 --gpus "$CARD" --max-context "$CTX" \
+             --restore-dir '' --drafting off 2>"$RD/live.err"; }
+ANS=""
+printf 'GEN 8 rid=1 %s\n' "$IDS_A" >&"${ENG[1]}" 2>/dev/null
+while IFS= read -r -t 900 line <&"${ENG[0]}"; do
+  [[ $line == T\ 1\ * ]] && ANS="$ANS,${line##* }"
+  [[ $line == DONE\ 1\ * ]] && break
+done
+[[ -n $ANS ]] || bad "live reuse: rid 1 answered no tokens (nothing for its next turn to continue from)"
+printf 'GEN 8 rid=2 %s%s,%s\n' "$IDS_A" "$ANS" "$IDS_B" >&"${ENG[1]}" 2>/dev/null
+R2T=0; R2PP=0; R2DONE=0
+while IFS= read -r -t 900 line <&"${ENG[0]}"; do
+  case $line in
+    T\ 2\ *)      R2T=1 ;;
+    PP\ 2\ *)     read -r _ _ _ _ _ ru _ _ <<< "$line"; [[ ${ru:-0} -ge 1 ]] && R2PP=1 ;;
+    DONE\ 2\ *)   read -r _ _ _ _ _ _ _ _ ru _ _ <<< "$line"
+                  [[ ${ru:-0} -ge 1 ]] && R2DONE=1; break ;;
+  esac
+done
+[[ $R2T == 1 ]]           || bad "live reuse: rid 2 wrote no tokens (or the run stalled)"
+[[ $R2PP == 1 ]]          || bad "live reuse: rid 2's PP says reused 0 - the pick set its conversation aside (F1)"
+[[ $R2DONE == 1 ]]        || bad "live reuse: rid 2's DONE says reused 0 (F1)"
+grep -q 'set aside for rid' "$RD/live.err" && bad "live reuse: the log set a conversation aside for a continuing prompt"
+printf 'QUIT\n' >&"${ENG[1]}" 2>/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$ENG_PID" 2>/dev/null || break; sleep 2; done
+kill "$ENG_PID" 2>/dev/null
+wait "$ENG_PID" 2>/dev/null
 
 printf '\n%s\n' "$([[ $NG == 0 ]] && echo 'card test passed' || echo "$NG failure(s) - report them against the L9 commits")"
 exit "$NG"
