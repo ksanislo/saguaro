@@ -13,6 +13,10 @@ cmake_minimum_required(VERSION 3.24)
 # still holds one) is refused here, one line per name naming its SAGUARO_* replacement
 include(cmake/saguaro_old_names.cmake)
 project(strata VERSION 0.1.49.2 LANGUAGES CXX)
+# The ggml this engine builds is the repository's vendored copy (../third_party/ggml, VERSION.txt) - since 1.2.9 the
+# same one the top-level build uses; -DSAGUARO_GGML_DIR=<llama.cpp checkout> still overrides it.
+get_filename_component(SAGUARO_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(SAGUARO_REPO_GGML "${SAGUARO_REPO_DIR}/third_party/ggml")
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -638,7 +642,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(pa_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
-  target_include_directories(strata_kernels PRIVATE third_party/ggml)
+  target_include_directories(strata_kernels PRIVATE ${SAGUARO_REPO_GGML}/ggml/src)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(SAGUARO_ENABLE_CUDA)
     set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
@@ -942,7 +946,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     endif()
     set_source_files_properties(src/dsv41/ds4_main.cpp PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${SAGUARO_BUILD_ID}\"")
     target_include_directories(strata-dsv41 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+                               ${SAGUARO_REPO_GGML}/ggml/src)
     target_link_libraries(strata-dsv41 PRIVATE strata_dsv41_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
     find_package(Threads REQUIRED)
     target_link_libraries(strata-dsv41 PRIVATE Threads::Threads)
@@ -958,7 +962,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       # the CPU lane's ggml-type rows: ggml-cpu's dots against Strata's AVX2 i-quant rows (bits and GB/s); no GPU, no model
       add_executable(ds4_gg_bench tests/dsv41/gg_dot_bench.cpp src/dsv41/ds4_gg_cpu.cpp)
       target_include_directories(ds4_gg_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+                                 ${SAGUARO_REPO_GGML}/ggml/src)
       target_link_libraries(ds4_gg_bench PRIVATE strata_kernels_cpu Threads::Threads)
       target_compile_definitions(ds4_gg_bench PRIVATE SAGUARO_DSV41_TQ_CPU=1)
     endif()
@@ -976,14 +980,14 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       add_executable(ds4_tq_test tests/dsv41/tq_expert_test.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_tq_cpu.cpp
                      src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp tools/trellis/tqenc.cpp)
       target_include_directories(ds4_tq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
+                                 ${SAGUARO_REPO_GGML}/ggml/src ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
       target_link_libraries(ds4_tq_test PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
       target_compile_definitions(ds4_tq_test PRIVATE SAGUARO_DSV41_TQ_CPU=1)
       # the same with the plain-FMA tile instead of the gfx12 WMMA one (what CUDA and gfx11 builds run)
       add_executable(ds4_tq_test_portable tests/dsv41/tq_expert_test.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_tq_cpu.cpp
                      src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp tools/trellis/tqenc.cpp)
       target_include_directories(ds4_tq_test_portable PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
+                                 ${SAGUARO_REPO_GGML}/ggml/src ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
       target_link_libraries(ds4_tq_test_portable PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
       target_compile_definitions(ds4_tq_test_portable PRIVATE SAGUARO_DSV41_TQ_CPU=1 DS4_TQ_PORTABLE=1)
       if(SAGUARO_ENABLE_HIP)
@@ -998,7 +1002,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       add_executable(ds4_iq_test tests/dsv41/iq_expert_test.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp
                      src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp)
       target_include_directories(ds4_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
-                                 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
+                                 ${SAGUARO_REPO_GGML}/ggml/src ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
       target_link_libraries(ds4_iq_test PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
       target_compile_definitions(ds4_iq_test PRIVATE SAGUARO_DSV41_TQ_CPU=1)
       if(SAGUARO_ENABLE_HIP)
@@ -1851,9 +1855,10 @@ target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
-# with -DSAGUARO_GGML_DIR=..., otherwise the pinned upstream commit (third_party/ggml/VERSION.txt).
-set(SAGUARO_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
+# weight means exactly what it means in llama.cpp.  ggml is built static from the repository's vendored copy
+# (third_party/ggml at the pinned commit, VERSION.txt): nothing is fetched at build time.  A local llama.cpp
+# checkout with -DSAGUARO_GGML_DIR=... still overrides (and with it the fork's trellis MMQ instances, see below).
+set(SAGUARO_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: the vendored third_party/ggml copy)")
 if(SAGUARO_PREFILL_MMQ AND NOT SAGUARO_NATIVE_EXPERTS)
   message(FATAL_ERROR "SAGUARO_PREFILL_MMQ requires SAGUARO_NATIVE_EXPERTS=ON for GGML sources")
 endif()
@@ -1901,19 +1906,11 @@ if(SAGUARO_NATIVE_EXPERTS)
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
   if(SAGUARO_GGML_DIR)
-    add_subdirectory(${SAGUARO_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    set(_strata_gg ${SAGUARO_GGML_DIR}/ggml)
   else()
-    include(FetchContent)
-    FetchContent_Declare(strata_llamacpp
-      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
-      GIT_SHALLOW FALSE)
-    FetchContent_GetProperties(strata_llamacpp)
-    if(NOT strata_llamacpp_POPULATED)
-      FetchContent_Populate(strata_llamacpp)
-    endif()
-    add_subdirectory(${strata_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    set(_strata_gg ${SAGUARO_REPO_GGML}/ggml)
   endif()
+  add_subdirectory(${_strata_gg} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
@@ -1921,7 +1918,7 @@ if(SAGUARO_NATIVE_EXPERTS)
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
                                            src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                            src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
-  target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
+  target_include_directories(strata_kernels_cpu PRIVATE ${SAGUARO_REPO_GGML}/ggml/src)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -2030,13 +2027,13 @@ if(SAGUARO_NATIVE_EXPERTS)
     if(SAGUARO_GGML_DIR)
       set(_strata_tq_llama "${SAGUARO_GGML_DIR}")
     else()
-      set(_strata_tq_llama "${strata_llamacpp_SOURCE_DIR}")
+      set(_strata_tq_llama "${SAGUARO_REPO_GGML}")   # (a "llama.cpp dir" of its own: the vendored copy holds ggml/ too)
     endif()
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml_tq_overlay.cmake)
     set(_strata_tq_overlay_dir "${CMAKE_BINARY_DIR}/ggml-tq-overlay")
     strata_ggml_tq_overlay("${_strata_tq_llama}" "${_strata_tq_overlay_dir}")
     if(SAGUARO_TQ_OVERLAY_OK)
-      configure_file(third_party/ggml/ggml-common-tq.h "${_strata_tq_overlay_dir}/ggml-common-tq.h" COPYONLY)
+      configure_file(${SAGUARO_REPO_GGML}/ggml/src/ggml-common-tq.h "${_strata_tq_overlay_dir}/ggml-common-tq.h" COPYONLY)
       configure_file(src/kernels/cuda/tq_lut_i8.cuh "${_strata_tq_overlay_dir}/tq_lut_i8.cuh" COPYONLY)
       set(_strata_mmq_tq ON)
       set(_strata_mmq_tq_overlay ON)
@@ -2053,13 +2050,8 @@ if(SAGUARO_NATIVE_EXPERTS)
   endif()
   if(SAGUARO_ENABLE_CUDA)
     # prompt-speed plan step 2b: llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, compiled
-    # from the same checkout as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with
-    # the few host symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
-    if(SAGUARO_GGML_DIR)
-      set(_strata_gg ${SAGUARO_GGML_DIR}/ggml)
-    else()
-      set(_strata_gg ${strata_llamacpp_SOURCE_DIR}/ggml)
-    endif()
+    # from the same sources as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with
+    # the few host symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu   (_strata_gg: set above)
     set(_strata_mmq ${_strata_gg}/src/ggml-cuda)
     set(_strata_quantize_cu ${_strata_mmq}/quantize.cu)   # the overlay's copy when the trellis overlay is on: it includes mmq.cuh
     if(_strata_mmq_tq_overlay)
@@ -2292,12 +2284,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     target_link_libraries(mmq_expert_bench PRIVATE strata_mmq ggml-base CUDA::cudart)
   elseif(SAGUARO_PREFILL_MMQ)
     # Compile only the pinned GGML MMQ and activation-quantizer sources used by prefill. This uses
-    # common.cuh's native HIP path without enabling a second GGML HIP backend.
-    if(SAGUARO_GGML_DIR)
-      set(_strata_gg "${SAGUARO_GGML_DIR}/ggml")
-    else()
-      set(_strata_gg "${strata_llamacpp_SOURCE_DIR}/ggml")
-    endif()
+    # common.cuh's native HIP path without enabling a second GGML HIP backend.   (_strata_gg: set above)
     set(_strata_mmq "${_strata_gg}/src/ggml-cuda")
     set(_strata_quantize_cu "${_strata_mmq}/quantize.cu")   # the overlay's copy when the trellis overlay is on: it includes mmq.cuh
     if(_strata_mmq_tq_overlay)
@@ -2648,7 +2635,7 @@ if(SAGUARO_BUILD_DSV41 AND NOT SAGUARO_ENABLE_CUDA AND NOT SAGUARO_ENABLE_HIP AN
   if(SAGUARO_NATIVE_EXPERTS)
     add_executable(ds4_gg_bench tests/dsv41/gg_dot_bench.cpp src/dsv41/ds4_gg_cpu.cpp)
     target_include_directories(ds4_gg_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
-                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+                               ${SAGUARO_REPO_GGML}/ggml/src)
     target_link_libraries(ds4_gg_bench PRIVATE strata_kernels_cpu Threads::Threads)
     target_compile_definitions(ds4_gg_bench PRIVATE SAGUARO_DSV41_TQ_CPU=1)
   endif()

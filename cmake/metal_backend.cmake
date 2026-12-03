@@ -3,7 +3,7 @@
 # is its own short list of targets; the top-level CMakeLists.txt returns right after including it.
 #
 #   -DMAYA_ENABLE_METAL=ON            this build
-#   -DMAYA_GGML_DIR=<llama.cpp>       a checkout at the pinned commit (default: fetched)
+#   -DMAYA_GGML_DIR=<llama.cpp>       a checkout at the pinned commit (required: ggml-metal is not vendored)
 #   -DMAYA_METAL_TESTS=OFF            leave out the parity tests (the setup does)
 #   -DMAYA_METAL_PORTABLE=ON          no -mcpu=native (a build for other Macs)
 if(NOT APPLE)
@@ -13,7 +13,7 @@ enable_language(C OBJC)
 
 option(MAYA_METAL_TESTS "Build maya-metal's parity tests" ON)
 option(MAYA_METAL_PORTABLE "Build maya-metal for any Apple Silicon Mac" OFF)
-set(MAYA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
+set(MAYA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (required: ggml-metal is not vendored)")
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_STATIC ON CACHE BOOL "" FORCE)
@@ -30,20 +30,15 @@ else()
   set(GGML_NATIVE ON CACHE BOOL "" FORCE)
 endif()
 
-if(MAYA_GGML_DIR)
-  set(_maya_llamacpp_dir ${MAYA_GGML_DIR})
-else()
-  include(FetchContent)
-  FetchContent_Declare(maya_llamacpp
-    GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-    GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
-    GIT_SHALLOW FALSE)
-  FetchContent_GetProperties(maya_llamacpp)
-  if(NOT maya_llamacpp_POPULATED)
-    FetchContent_Populate(maya_llamacpp)
-  endif()
-  set(_maya_llamacpp_dir ${maya_llamacpp_SOURCE_DIR})
+if(NOT MAYA_GGML_DIR)
+  # (the vendored third_party/ggml is core + CPU + the CUDA MMQ sources only - no ggml-metal, and this build needs it)
+  set(_maya_pin 3cf03257f219afbe7334045ff7c6a06ac68c627d)
+  message(FATAL_ERROR "the Metal build needs -DMAYA_GGML_DIR=<llama.cpp checkout> at commit ${_maya_pin}: the "
+                      "vendored third_party/ggml has no ggml-metal (third_party/ggml/VERSION.txt).  "
+                      "./saguaro.sh --setup downloads the checkout to third_party/llama.cpp when pictures are "
+                      "wanted, or fetch the pinned zip: https://github.com/ggml-org/llama.cpp/archive/${_maya_pin}.zip")
 endif()
+set(_maya_llamacpp_dir ${MAYA_GGML_DIR})
 # ggml is built from a copy in the build tree with third_party/ggml/metal-sparse-mla.patch applied (ggml_sparse_mla:
 # the DSA layers' sparse attention as one Metal kernel; the checkout stays untouched).  The copy is redone when the
 # checkout, its ggml.h or the patch changes.  A checkout the patch does not apply to (or no git) builds as it is, and the

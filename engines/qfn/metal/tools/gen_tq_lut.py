@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """metal/tools/gen_tq_lut.py - writes the trellis codebook into metal/kernels/quant.metal.
 
-third_party/ggml/ggml-common-tq.h holds tq_lut_f16[4096]: 2048 codebook points of two fp16 values each.  The Metal
-kernels read a point as one 32-bit word (low half = the first value), so this script rewrites the table between the
-"BEGIN tq_lut" and "END tq_lut" markers of quant.metal with tq_lut_u[2048] = lut[2i] | lut[2i+1] << 16.
+third_party/ggml/ggml/src/ggml-common-tq.h holds tq_lut_f16[4096]: 2048 codebook points of two fp16 values each.  The
+Metal kernels read a point as one 32-bit word (low half = the first value), so this script rewrites the table between
+the "BEGIN tq_lut" and "END tq_lut" markers of quant.metal with tq_lut_u[2048] = lut[2i] | lut[2i+1] << 16.
 
     python metal/tools/gen_tq_lut.py            rewrite quant.metal
     python metal/tools/gen_tq_lut.py --check    exit 1 when quant.metal differs from what would be written
@@ -13,7 +13,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SRC = ROOT / "third_party" / "ggml" / "ggml-common-tq.h"
+SRC = ROOT.parents[1] / "third_party" / "ggml" / "ggml" / "src" / "ggml-common-tq.h"
 DST = ROOT / "metal" / "kernels" / "quant.metal"
 BEGIN, END = "// BEGIN tq_lut", "// END tq_lut"
 

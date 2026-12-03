@@ -29,11 +29,12 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2")
 set(CMAKE_OBJCXX_FLAGS_RELEASE "-O2")
 
 get_filename_component(SAGUARO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-set(GGML_COMMON "${SAGUARO_ROOT}/third_party/ggml/ggml-common.h")
+get_filename_component(SAGUARO_REPO_DIR "${SAGUARO_ROOT}/.." ABSOLUTE)
+set(GGML_COMMON "${SAGUARO_REPO_DIR}/third_party/ggml/ggml/src/ggml-common.h")
 
 # ---- the kernel tree (mac-kern) ------------------------------------------------------------------------------------
 add_library(mtl_rt STATIC src/mtl_rt.mm src/ref_quant.cpp src/gguf_lite.cpp)
-target_include_directories(mtl_rt PUBLIC src ${SAGUARO_ROOT}/third_party/ggml ${SAGUARO_ROOT}/include)
+target_include_directories(mtl_rt PUBLIC src ${SAGUARO_REPO_DIR}/third_party/ggml/ggml/src ${SAGUARO_ROOT}/include)
 target_compile_options(mtl_rt PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_compile_definitions(mtl_rt PRIVATE
   SAGUARO_GGML_COMMON_DEFAULT="${GGML_COMMON}"
@@ -69,14 +70,20 @@ target_link_libraries(runtime_hello PRIVATE strata_core_metal)
 enable_testing()
 add_test(NAME runtime_hello COMMAND runtime_hello)
 
-# The engine: ggml (the native expert formats' type traits and ggml-cpu) from a llama.cpp checkout at the commit the
-# PC build pins (CMakeLists.txt: 3cf03257).
+# The engine: ggml (the native expert formats' type traits and ggml-cpu) from the repository's vendored copy at the
+# pinned commit (third_party/ggml/VERSION.txt; same copy as the PC build since 1.2.9) - a llama.cpp checkout at that
+# commit still overrides with -DSAGUARO_GGML_DIR.
 option(SAGUARO_METAL_ENGINE "Build the engine (strata) for Metal" ON)
-set(SAGUARO_GGML_DIR "" CACHE PATH "llama.cpp checkout at the pinned commit")
+set(SAGUARO_GGML_DIR "" CACHE PATH "llama.cpp checkout at the pinned commit (empty: the vendored third_party/ggml copy)")
 if(NOT SAGUARO_METAL_ENGINE)
   return()
 endif()
-if(NOT EXISTS "${SAGUARO_GGML_DIR}/ggml/CMakeLists.txt")
+if(SAGUARO_GGML_DIR)
+  set(MTL_GG ${SAGUARO_GGML_DIR}/ggml)
+else()
+  set(MTL_GG ${SAGUARO_REPO_DIR}/third_party/ggml/ggml)
+endif()
+if(NOT EXISTS "${MTL_GG}/CMakeLists.txt")
   message(FATAL_ERROR "SAGUARO_GGML_DIR='${SAGUARO_GGML_DIR}' is not a llama.cpp checkout")
 endif()
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -87,7 +94,7 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(${SAGUARO_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+add_subdirectory(${MTL_GG} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
 
 set(S ${SAGUARO_ROOT}/src)
 set(SAGUARO_METAL_HOST_SOURCES
@@ -110,14 +117,14 @@ set_source_files_properties(${S}/core/device.cu ${S}/core/pinned.cu PROPERTIES L
 file(GLOB SAGUARO_METAL_ENGINE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.cpp)
 
 add_library(strata_metal_host STATIC ${SAGUARO_METAL_HOST_SOURCES})
-target_include_directories(strata_metal_host PUBLIC ${SAGUARO_ROOT}/include ${S}/core ${SAGUARO_ROOT}/third_party/ggml
-                           ${SAGUARO_GGML_DIR}/ggml/include ${SAGUARO_GGML_DIR}/ggml/src ${SAGUARO_GGML_DIR}/ggml/src/ggml-cpu)
+target_include_directories(strata_metal_host PUBLIC ${SAGUARO_ROOT}/include ${S}/core ${MTL_GG}/src
+                           ${MTL_GG}/include ${MTL_GG}/src ${MTL_GG}/src/ggml-cpu)
 target_compile_definitions(strata_metal_host PUBLIC SAGUARO_NATIVE_EXPERTS=1 STRATA_VERSION="0.1.48-metal")
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_metal_host PUBLIC strata_gpu_metal ggml-cpu ggml-base)
 
 add_library(strata_metal_kernels STATIC ${SAGUARO_METAL_ENGINE_SOURCES})
-target_include_directories(strata_metal_kernels PRIVATE src ${SAGUARO_ROOT}/third_party/ggml)
+target_include_directories(strata_metal_kernels PRIVATE src ${MTL_GG}/src)
 target_compile_definitions(strata_metal_kernels PRIVATE
   SAGUARO_GGML_COMMON_DEFAULT="${GGML_COMMON}" SAGUARO_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels"
   SAGUARO_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl"

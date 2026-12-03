@@ -169,7 +169,7 @@ if(MAYA_ENABLE_SYCL)
   target_compile_options(maya_sycl_runtime INTERFACE -fsycl-device-code-split=per_kernel)
   target_link_options(maya_sycl_runtime INTERFACE -fsycl-device-code-split=per_kernel)
   add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
-  target_include_directories(ik2_kernels PUBLIC include src/ik2 third_party/ggml)
+  target_include_directories(ik2_kernels PUBLIC include src/ik2 third_party/ggml/ggml/src)
   target_link_libraries(ik2_kernels PUBLIC maya_sycl_runtime)
   set_target_properties(ik2_kernels PROPERTIES CXX_STANDARD 20)
   add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
@@ -179,7 +179,7 @@ if(MAYA_ENABLE_SYCL)
   # (the offload path's exact lane and the GPU fetch, as the NVIDIA build's test below)
   add_executable(ik2_off_test tests/ik2_off_test.cu src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_gguf_cpu.cpp)
-  target_include_directories(ik2_off_test PRIVATE include src/hy4 third_party/ggml)
+  target_include_directories(ik2_off_test PRIVATE include src/hy4 third_party/ggml/ggml/src)
   target_link_libraries(ik2_off_test PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads)
   target_compile_definitions(ik2_off_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
   set_target_properties(ik2_off_test PROPERTIES CXX_STANDARD 20)
@@ -188,7 +188,7 @@ if(MAYA_ENABLE_SYCL)
   # are the compat layer's own kernels (include/maya/sycl_compat/cublas_v2.h); no second GPU, no graphs.
   add_executable(maya-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp src/ik2/ik2_lane.cpp
                           src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
-  target_include_directories(maya-ik2 PRIVATE include src/hy4 src/mm3 third_party/ggml)
+  target_include_directories(maya-ik2 PRIVATE include src/hy4 src/mm3 third_party/ggml/ggml/src)
   target_link_libraries(maya-ik2 PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads maya_spec)
   if(TARGET maya-onemkl)   # (Linux: the oneMKL library beside the engine is built with it)
     add_dependencies(maya-ik2 maya-onemkl)
@@ -692,7 +692,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     set_tests_properties(pf_wmma_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
-  target_include_directories(maya_kernels PRIVATE third_party/ggml)
+  target_include_directories(maya_kernels PRIVATE third_party/ggml/ggml/src)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(MAYA_ENABLE_CUDA)
     set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
@@ -884,7 +884,7 @@ int main() {
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp)
     set_target_properties(maya-ds4 PROPERTIES OUTPUT_NAME saguaro-ds4)   # the program's name (the target keeps its old one)
-    target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml/ggml/src)
     # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
     # git's commit, a source archive's BUILD_ID file, or -DMAYA_BUILD_ID=...; the release from VERSION)
     set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
@@ -906,7 +906,7 @@ int main() {
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
                      src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
-      target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+      target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml/ggml/src)
       target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
     if(MAYA_ENABLE_HIP)
@@ -930,18 +930,18 @@ int main() {
     set_tests_properties(ds4_mx_rows PROPERTIES TIMEOUT 300)
     # the CPU lane's time an expert by format, as the PCIe lane's calibration times it (no GPU), and the split it plans
     add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
+    target_include_directories(ds4_lane_bench PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
     # a GGUF layer's real experts on the CPU lane: us an expert at 1-8 tokens (glm_cpu_bench for ds4, no GPU)
     add_executable(ds4_gguf_expert_bench tests/ds4_gguf_expert_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_gguf_expert_bench PRIVATE third_party/ggml)
+    target_include_directories(ds4_gguf_expert_bench PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(ds4_gguf_expert_bench PRIVATE maya_kernels_cpu)
     # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
     # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
     # default choice; --bench times the rows
     enable_testing()
     add_executable(ds4_iq512_rows_test tests/ds4_iq512_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_iq512_rows_test PRIVATE third_party/ggml)
+    target_include_directories(ds4_iq512_rows_test PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(ds4_iq512_rows_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq512_rows COMMAND ds4_iq512_rows_test)
     set_tests_properties(ds4_iq512_rows PROPERTIES ENVIRONMENT DS4_IQ512=1 TIMEOUT 120)
@@ -951,7 +951,7 @@ int main() {
     # GPU: forced on, and this CPU's default choice; --bench times the rows.  ds4_iq_avx1_bench: ours against ggml's
     # dot at the DeepSeek expert shapes, 1 and N pinned threads
     add_executable(ds4_iq_avx1_rows_test tests/ds4_iq_avx1_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_iq_avx1_rows_test PRIVATE third_party/ggml)
+    target_include_directories(ds4_iq_avx1_rows_test PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(ds4_iq_avx1_rows_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq_avx1_rows COMMAND ds4_iq_avx1_rows_test)
     set_tests_properties(ds4_iq_avx1_rows PROPERTIES ENVIRONMENT DS4_IQ_OWN=1 TIMEOUT 300)
@@ -959,14 +959,14 @@ int main() {
     set_tests_properties(ds4_iq_avx1_rows_default PROPERTIES TIMEOUT 300)
     if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
       add_executable(ds4_iq_avx1_bench tests/ds4_iq_avx1_bench.cpp)
-      target_include_directories(ds4_iq_avx1_bench PRIVATE third_party/ggml)
+      target_include_directories(ds4_iq_avx1_bench PRIVATE third_party/ggml/ggml/src)
       target_link_libraries(ds4_iq_avx1_bench PRIVATE maya_kernels_cpu)
     endif()
     # the i-quant pieces on the host (no GPU): IQ1_M's code table (ds4_iq1_codes.hpp, the persistent device kernels'
     # decode) and IQ1_S's codes against ggml's own values bit for bit, IQ4_NL experts on the CPU lane against ggml-cpu's
     # dot bit for bit
     add_executable(ds4_iq_host_test tests/ds4_iq_host_test.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
+    target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
@@ -974,7 +974,7 @@ int main() {
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
                                  src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu
                                  src/ds4/ds4_host_ar.cpp)
-    target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml/ggml/src)
     target_link_libraries(ds4_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
@@ -1034,7 +1034,7 @@ int main() {
     add_executable(maya-mm3 src/mm3/mm3_main.cpp src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
                             src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
     set_target_properties(maya-mm3 PROPERTIES OUTPUT_NAME saguaro-mm3)   # the program's name (the target keeps its old one)
-    target_include_directories(maya-mm3 PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+    target_include_directories(maya-mm3 PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml/ggml/src)
     # (the CPU lane: the shared CPU EXL3 kernels, used as they are; ggml-cpu's dots for a GGUF's experts)
     target_link_libraries(maya-mm3 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                                            ${_maya_gpu_blas_target})
@@ -1060,7 +1060,7 @@ int main() {
       endif()
       # (src/hy4/ds4 before src/ds4: the copies' own headers first, the unchanged ones from src/ds4)
       target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/hy4/ds4 src/ds4
-                                                  src/mm3 third_party/ggml)
+                                                  src/mm3 third_party/ggml/ggml/src)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
@@ -1120,7 +1120,7 @@ int main() {
       set_property(SOURCE src/hy4/hy4_lane.cpp APPEND PROPERTY COMPILE_DEFINITIONS HY4_LANE_KERNELS=k${_hy4_lane_sum})
       # the CPU lane alone (no GPU, no model): a call's time / GB/s by expert format and a hash of its outputs
       add_executable(hy4_lane_bench EXCLUDE_FROM_ALL tests/hy4_lane_bench.cpp src/hy4/hy4_lane.cpp ${_hy4_iq_cpu_sources})
-      target_include_directories(hy4_lane_bench PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
+      target_include_directories(hy4_lane_bench PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml/ggml/src)
       target_link_libraries(hy4_lane_bench PRIVATE maya_kernels_cpu Threads::Threads)
       target_compile_definitions(hy4_lane_bench PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
       if(MAYA_BUILD_TESTS)
@@ -1128,7 +1128,7 @@ int main() {
         add_executable(hy4_experts_test tests/hy4_experts_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
                                         src/hy4/ds4/ds4_iq.cu ${_hy4_iq_cpu_sources})
         target_include_directories(hy4_experts_test PRIVATE ${_maya_gpu_include_directories} include src/hy4
-                                                           src/hy4/ds4 src/ds4 third_party/ggml)
+                                                           src/hy4/ds4 src/ds4 third_party/ggml/ggml/src)
         target_link_libraries(hy4_experts_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
         target_compile_definitions(hy4_experts_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
         add_test(NAME hy4_experts_test COMMAND hy4_experts_test)
@@ -1148,7 +1148,7 @@ int main() {
       # maya-mm3's EXL3 kernels against the scalar CPU reference (random matrices, no model): exl3_test's cases with
       # swigluoai, the Volta / Turing tensor-core tiles and the FP16 GEMM path before sm_80
       add_executable(mm3_exl3_test tests/mm3_exl3_test.cu src/mm3/mm3_exl3.cu ${_mm3_gguf_sources})
-      target_include_directories(mm3_exl3_test PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+      target_include_directories(mm3_exl3_test PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml/ggml/src)
       target_link_libraries(mm3_exl3_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target}
                             ${_maya_gpu_blas_target})
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
@@ -1162,7 +1162,7 @@ int main() {
       # against a double reference and each other, and the CPU lane's GGUF experts against the device's
       add_executable(mm3_gguf_test tests/mm3_gguf_test.cu src/mm3/mm3_exl3.cu src/mm3/mm3_cpu.cpp
                                    ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
-      target_include_directories(mm3_gguf_test PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+      target_include_directories(mm3_gguf_test PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml/ggml/src)
       target_link_libraries(mm3_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target}
                             ${_maya_gpu_blas_target})
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
@@ -1305,7 +1305,7 @@ int main() {
   if((MAYA_ENABLE_CUDA AND NOT WIN32 AND (_ik2_archs OR NOT _ik2_filter)) OR _ik2_hip)
     # (ik2_off.cu: the offload token path's GPU fetch - a tier of the experts in VRAM, the rest copied in by the GPU)
     add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
-    target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 src/strata_fmt third_party/ggml)
+    target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 src/strata_fmt third_party/ggml/ggml/src)
     target_link_libraries(ik2_kernels PUBLIC ${_maya_gpu_runtime_target})
     if(NOT _ik2_hip)   # (Pascal's token-path kernels - k::arch_class 60 only)
       target_sources(ik2_kernels PRIVATE src/ik2/ik2_pascal.cu)
@@ -1316,7 +1316,7 @@ int main() {
     set(_ik2_lane_sources src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
     set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
-    target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/hy4/ds4 src/ds4 src/mm3 third_party/ggml)
+    target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/hy4/ds4 src/ds4 src/mm3 third_party/ggml/ggml/src)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
                           Threads::Threads maya_spec strata_fmt)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
@@ -1387,7 +1387,7 @@ int main() {
     if(NOT _ik2_hip)
     # (the offload path's exact lane: the GPU's rows against the CPU's forms bit for bit; the staging plan, the fetch)
     add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})
-    target_include_directories(ik2_off_test PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
+    target_include_directories(ik2_off_test PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml/ggml/src)
     target_link_libraries(ik2_off_test PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads)
     target_compile_definitions(ik2_off_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
     target_compile_options(ik2_off_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
@@ -1485,7 +1485,7 @@ int main() {
     #  entities once; the unchanged ones (ds4_os.hpp, ds4_watchdog.hpp, ds4_lane_parity.hpp, ds4_par_exp.h,
     #  ds4_cpu_prepare_rows.hpp, ds4_iq1_codes.hpp, ds4_pdl.cuh, ds4_mx_kern.inc) come from src/ds4)
     target_include_directories(saguaro-ling PRIVATE ${_maya_gpu_include_directories} include src/ling src/hy4
-                                                    src/ds4 src/mm3 src/kernels/cuda third_party/ggml)
+                                                    src/ds4 src/mm3 src/kernels/cuda third_party/ggml/ggml/src)
     target_link_libraries(saguaro-ling PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
                                                ${_maya_gpu_blas_target} Threads::Threads)
     # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (ds4_iq.cu, ds4_iq_cpu.cpp,
@@ -1551,7 +1551,7 @@ int main() {
       # builds it: the token / window / prompt-set paths against a double reference on ggml's dequantized rows (no model)
       add_executable(ling_mixed_gu_test tests/ling_mixed_gu_test.cu src/ds4/ds4_iq.cu)
       target_include_directories(ling_mixed_gu_test PRIVATE ${_maya_gpu_include_directories} include src/ds4
-                                                            third_party/ggml)
+                                                            third_party/ggml/ggml/src)
       target_link_libraries(ling_mixed_gu_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
       target_compile_definitions(ling_mixed_gu_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
       if(_ling_filter)
@@ -1565,7 +1565,7 @@ int main() {
       add_executable(ling_mv_heads_parity_test tests/ling_mv_heads_parity_test.cu src/ds4/ds4_iq.cu
                                                src/ling/ling_ds4_compat.cu)
       target_include_directories(ling_mv_heads_parity_test PRIVATE ${_maya_gpu_include_directories} include src/ling
-                                                                   src/ds4 third_party/ggml)
+                                                                   src/ds4 third_party/ggml/ggml/src)
       target_link_libraries(ling_mv_heads_parity_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
       target_compile_definitions(ling_mv_heads_parity_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
       if(_ling_filter)
@@ -1604,16 +1604,16 @@ int main() {
     target_link_libraries(hip_ds4_exl3_helper PRIVATE maya_kernels maya_hip_runtime)
     add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
                        src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
-    target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml/ggml/src)
     target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(hip_expert_kernel_bench tests/hip/expert_kernel_bench.cpp)
-    target_include_directories(hip_expert_kernel_bench PRIVATE third_party/ggml)
+    target_include_directories(hip_expert_kernel_bench PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(hip_expert_kernel_bench PRIVATE maya_kernels maya_hip_runtime)
     add_test(NAME hip_expert_kernel_parity COMMAND hip_expert_kernel_bench --parity-only)
     set_tests_properties(hip_expert_kernel_parity PROPERTIES TIMEOUT 120)
     # the dense GEMV (mv) at the decode shapes: the RDNA3 kernel against the originals, bit for bit
     add_executable(glm_mv_bench tests/hip/glm_mv_bench.cu)
-    target_include_directories(glm_mv_bench PRIVATE third_party/ggml)
+    target_include_directories(glm_mv_bench PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(glm_mv_bench PRIVATE maya_kernels maya_hip_runtime)
     add_test(NAME glm_mv_parity COMMAND glm_mv_bench --parity-only)
     set_tests_properties(glm_mv_parity PROPERTIES TIMEOUT 120)
@@ -1623,17 +1623,17 @@ int main() {
     add_test(NAME glm_attn_parity COMMAND glm_attn_bench --parity-only)
     set_tests_properties(glm_attn_parity PROPERTIES TIMEOUT 120)
     add_executable(ds4_attention_layout_bench EXCLUDE_FROM_ALL tests/ds4_attention_layout_bench.cu src/ds4/ds4_kernels.cu)
-    target_include_directories(ds4_attention_layout_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(ds4_attention_layout_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml/ggml/src)
     target_link_libraries(ds4_attention_layout_bench PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(mm3_attn_bench EXCLUDE_FROM_ALL tests/hip/mm3_attn_bench.cu src/mm3/mm3_kernels.cu)
-    target_include_directories(mm3_attn_bench PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+    target_include_directories(mm3_attn_bench PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml/ggml/src)
     target_link_libraries(mm3_attn_bench PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(hip_expert_cache_staging tests/hip/expert_cache_staging.cpp)
     target_link_libraries(hip_expert_cache_staging PRIVATE maya_engine)
     add_test(NAME hip_expert_cache_staging COMMAND hip_expert_cache_staging)
     list(APPEND _maya_hip_tests hip_expert_cache_staging)
     add_executable(hip_glm_expert_helper tests/hip/glm_expert_helper.cpp)
-    target_include_directories(hip_glm_expert_helper PRIVATE third_party/ggml)
+    target_include_directories(hip_glm_expert_helper PRIVATE third_party/ggml/ggml/src)
     target_link_libraries(hip_glm_expert_helper PRIVATE maya_engine)
     add_test(NAME hip_glm_expert_helper COMMAND hip_glm_expert_helper)
     set_tests_properties(hip_glm_expert_helper PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
@@ -1978,10 +1978,11 @@ target_link_libraries(maya_kernels_cpu PUBLIC Threads::Threads)
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
-# with -DMAYA_GGML_DIR=..., otherwise the pinned upstream commit (third_party/ggml/VERSION.txt).
+# weight means exactly what it means in llama.cpp.  ggml is built static from the copy vendored in third_party/ggml
+# at the pinned commit (third_party/ggml/VERSION.txt): nothing is downloaded or cloned at build time.
+# -DMAYA_GGML_DIR=<llama.cpp checkout> still overrides (the Metal build needs one: its ggml-metal is not vendored).
 option(MAYA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
-set(MAYA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
+set(MAYA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: the vendored third_party/ggml copy)")
 if(MAYA_PREFILL_MMQ AND NOT MAYA_NATIVE_EXPERTS)
   message(FATAL_ERROR "MAYA_PREFILL_MMQ requires MAYA_NATIVE_EXPERTS=ON for GGML sources")
 endif()
@@ -2013,19 +2014,11 @@ if(MAYA_NATIVE_EXPERTS)
     endif()
   endif()
   if(MAYA_GGML_DIR)
-    add_subdirectory(${MAYA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    set(_maya_gg ${MAYA_GGML_DIR}/ggml)
   else()
-    include(FetchContent)
-    FetchContent_Declare(maya_llamacpp
-      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
-      GIT_SHALLOW FALSE)
-    FetchContent_GetProperties(maya_llamacpp)
-    if(NOT maya_llamacpp_POPULATED)
-      FetchContent_Populate(maya_llamacpp)
-    endif()
-    add_subdirectory(${maya_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    set(_maya_gg ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/ggml)
   endif()
+  add_subdirectory(${_maya_gg} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   if(COMMAND maya_win_cpu_guard_check)
     maya_win_cpu_guard_check()
   endif()
@@ -2039,7 +2032,7 @@ if(MAYA_NATIVE_EXPERTS)
   else()
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   endif()
-  target_include_directories(maya_kernels_cpu PRIVATE third_party/ggml)
+  target_include_directories(maya_kernels_cpu PRIVATE third_party/ggml/ggml/src)   # ggml-common.h (the vendored ggml's block layouts)
   if(MAYA_CPU_X86 AND MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -2100,7 +2093,7 @@ if(MAYA_NATIVE_EXPERTS)
       # DeepSeek's CPU-lane IQ1_S rows (src/ds4/ds4_iq_cpu.cpp) bit for bit against ggml-cpu's dot: the form without pdep
       # (AMD Zen / Zen+ / Zen 2's default) forced on any CPU, and the measured choice
       add_executable(ds4_iq1_rows_test tests/ds4_iq1_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
-      target_include_directories(ds4_iq1_rows_test PRIVATE third_party/ggml)
+      target_include_directories(ds4_iq1_rows_test PRIVATE third_party/ggml/ggml/src)
       target_link_libraries(ds4_iq1_rows_test PRIVATE maya_kernels_cpu)
       add_test(NAME ds4_iq1_rows_nopdep COMMAND ds4_iq1_rows_test)
       set_tests_properties(ds4_iq1_rows_nopdep PROPERTIES ENVIRONMENT DS4_IQ1_PDEP=0)
@@ -2109,7 +2102,7 @@ if(MAYA_NATIVE_EXPERTS)
       # saguaro-ling's CPU lane (the post-SiLU clamp: iq_cpu_gate_up / iq_cpu_q4x_gate_up with a negative limit, built
       # with MAYA_LING_SWIGLU as saguaro-ling builds that file) against ggml-cpu's dot, bit for bit.  No GPU.
       add_executable(ling_gu_clamp_test tests/ling_gu_clamp_test.cpp src/hy4/ds4/ds4_iq_cpu.cpp)
-      target_include_directories(ling_gu_clamp_test PRIVATE include src/hy4/ds4 src/ds4 third_party/ggml)
+      target_include_directories(ling_gu_clamp_test PRIVATE include src/hy4/ds4 src/ds4 third_party/ggml/ggml/src)
       target_compile_definitions(ling_gu_clamp_test PRIVATE MAYA_LING_SWIGLU)
       target_link_libraries(ling_gu_clamp_test PRIVATE maya_kernels_cpu)
       add_test(NAME ling_gu_clamp_test COMMAND ling_gu_clamp_test)
@@ -2128,13 +2121,8 @@ if(MAYA_NATIVE_EXPERTS)
   endif()
   if(MAYA_ENABLE_CUDA)
     # prompt-speed plan step 2b: llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, compiled
-    # from the same checkout as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with
+    # from the same sources as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with
     # the few host symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
-    if(MAYA_GGML_DIR)
-      set(_maya_gg ${MAYA_GGML_DIR}/ggml)
-    else()
-      set(_maya_gg ${maya_llamacpp_SOURCE_DIR}/ggml)
-    endif()
     # The build-tree copy of ggml-cuda gets third_party/ggml/mmq-fused-swiglu.patch: fused expert SwiGLU and
     # explicit IQ1_S/IQ2_S/IQ3_S register-byte extraction. NVCC 13.2 on Windows can miscompile local byte-pointer
     # aliases into out-of-bounds codebook reads (covered by the independent CPU-dot regression).
@@ -2215,11 +2203,6 @@ if(MAYA_NATIVE_EXPERTS)
   elseif(MAYA_PREFILL_MMQ)
     # Compile only the pinned GGML MMQ and activation-quantizer sources used by prefill. This uses
     # common.cuh's native HIP path without enabling a second GGML HIP backend.
-    if(MAYA_GGML_DIR)
-      set(_maya_gg "${MAYA_GGML_DIR}/ggml")
-    else()
-      set(_maya_gg "${maya_llamacpp_SOURCE_DIR}/ggml")
-    endif()
     set(_maya_mmq "${_maya_gg}/src/ggml-cuda")
     if(NOT EXISTS "${_maya_mmq}/common.cuh" OR NOT EXISTS "${_maya_mmq}/quantize.cu")
       message(FATAL_ERROR "The selected GGML source is missing the ggml-cuda MMQ sources: ${_maya_mmq}")
@@ -2346,7 +2329,7 @@ endif()
 # saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libstrata_kq.so + libstrata_kq_tab.so (one set, loaded
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
-set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
+set(SAGUARO_QFN_GGML_DIR "" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from (empty: the vendored third_party/ggml copy, the same as this build's)")
 if(SAGUARO_QFN)
   # the sub-build's ninja: this build's own when it is made with ninja too, else (a build made with make: one from before
   # 1.2.1, its generator kept in its build folder) ninja beside this cmake - the setup's, none on PATH - or the PATH's.
