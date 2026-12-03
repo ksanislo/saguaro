@@ -15,7 +15,7 @@
 // shared memory).  Measured on an RDNA 3.5 integrated GPU it does not pay - sliding layers the same, full layers
 // at a long context slower (the larger block waits longer at its barriers than the conversion saves) - so the
 // default is one head a block; the other shapes stay as a measurement for other GPUs.
-// IK2_RDNA_AT=0: attn_flash_rdna_kernel again; 12 / 13 / 16: 2 / 3 / 6 heads a block.
+// SAGUARO_IK2_RDNA_AT=0: attn_flash_rdna_kernel again; 12 / 13 / 16: 2 / 3 / 6 heads a block.
 
 namespace {
 
@@ -196,7 +196,8 @@ template <class KVT>
 bool attn_flash_rdna_g(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV, int Tq,
                        int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split,
                        float* o_part, float2* ml_part, cudaStream_t s) {
-    static const int env = std::getenv("IK2_RDNA_AT") ? std::atoi(std::getenv("IK2_RDNA_AT")) : 1;
+    static const int env = std::getenv("SAGUARO_IK2_RDNA_AT") ? std::atoi(std::getenv("SAGUARO_IK2_RDNA_AT"))
+                                                                : 0;   // (off here until the RX 9070 XT answers - upstream has it on)
     const int mode = g_ra_set >= 0 ? g_ra_set : env;
     if (mode <= 0 || KV <= 0 || H % KV) return false;
     const int rb = mode >= 10 ? mode - 10 : 1;   // (10 + n: n heads a block, a measurement)
