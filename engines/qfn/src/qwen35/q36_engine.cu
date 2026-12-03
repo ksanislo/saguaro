@@ -1060,8 +1060,9 @@ bool load_ple(Model& m, const strata::GgufModel& gm, std::string& err, F32N& f32
     P.nquery = f32n(L("ple_norm_query.weight"), H);
     P.nconv = f32n(L("ple_norm_conv.weight"), H);
     P.conv = f32n(L("ple_conv1d.weight"), H * P.kern);
-    std::fprintf(stderr, "saguaro q36: PLE on layer %d: %d-gram x %d heads of %d (%s, %s dequant), conv %d dilated %d\n",
-                 P.layer, P.ngram, P.n_heads, P.head_dim, t->type_name(), P.gpu_dequant ? "GPU" : "host", P.kern, P.ngram);
+    std::fprintf(stderr, "saguaro q36: PLE on layer %d: n-grams 2..%d, %d hash heads (%d per n-gram) of %d (%s, %s dequant), "
+                 "conv %d dilated %d\n", P.layer, P.ngram, P.n_heads, P.per_gram, P.head_dim, t->type_name(),
+                 P.gpu_dequant ? "GPU" : "host", P.kern, P.ngram);
     return true;
 }
 
@@ -3445,6 +3446,34 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t off = 0;
     E.hy.resize(all.size());
+    {
+        // every host blob filled first, on all cores: one thread copying ~35 GiB out of a cold mapped file was most of
+        // a 325 s load (the file's pages come in as the copies touch them, so the reads run in parallel too)
+        std::vector<std::pair<Layer*, uint8_t*>> fill;
+        size_t o2 = 0;
+        for (Layer* L : all) {
+            if (mtp_only && L != &m.mtp) continue;
+            fill.emplace_back(L, arena + o2);
+            o2 += L->stride * (size_t) ne + kMmqTail;
+        }
+        std::atomic<int64_t> next{0};
+        const int64_t total = (int64_t) fill.size() * ne;
+        auto work = [&] {
+            for (int64_t i; (i = next.fetch_add(1)) < total;) {
+                auto& [L, base] = fill[(size_t) (i / ne)];
+                const int64_t e = i % ne;
+                uint8_t* dst = base + (size_t) e * L->stride;
+                std::memset(dst, 0, L->stride);   // (as the old whole-layer memset: any gap inside a blob stays zero)
+                expert_blob(*L, e, dst);
+                if (e == ne - 1) std::memset(base + (size_t) ne * L->stride, 0, kMmqTail);
+            }
+        };
+        const unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> th;
+        for (unsigned t = 1; t < nt; ++t) th.emplace_back(work);
+        work();
+        for (auto& t : th) t.join();
+    }
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
@@ -3458,10 +3487,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             L.n_slots = (int) ne;
             continue;
         }
-        L.hblobs = arena + off;
+        L.hblobs = arena + off;   // (filled above)
         off += L.stride * (size_t) ne + kMmqTail;
-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
-        for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
         L.n_slots = S;
         if (S > 0) {
             CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));

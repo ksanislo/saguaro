@@ -97,5 +97,25 @@ class Crosscheck(unittest.TestCase):
         self.assertIn("mtp_from_gguf.py", s)
 
 
+class EngineRule(unittest.TestCase):
+    """crosscheck.qfn_args_problem mirrors generate.cpp's native-pack rule; the rule's line must still be the one mirrored."""
+    def test_the_rule_is_the_engines(self):
+        src = (HERE.parents[1] / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||", src)
+        self.assertIn("(o.prefill_chunk <= 0 && o.tokens.size() > 1)) {", src)
+
+    def test_the_commands_pass_it(self):
+        a = mock.Mock(model=pathlib.Path("/m/x.gguf"), pack=pathlib.Path("/p"), q36=pathlib.Path("q36"),
+                      qfn=pathlib.Path("qfn"), gen=4)
+        _, qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("a"), pathlib.Path("b"))
+        self.assertEqual(crosscheck.qfn_args_problem(qfn, True), "")
+        bare = [x for x in qfn]
+        i = bare.index("--spec")
+        del bare[i:i + 2]
+        self.assertIn("--spec", crosscheck.qfn_args_problem(bare, True))
+        j = qfn.index("--prefill")
+        self.assertIn("--prefill", crosscheck.qfn_args_problem(qfn[:j] + qfn[j + 2:], True))
+
+
 if __name__ == "__main__":
     unittest.main()

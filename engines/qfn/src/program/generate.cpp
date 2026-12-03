@@ -26599,6 +26599,24 @@ vs.d_skip_usage = gs.d_skip_usage;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
                 adapt_thr = std::thread([&] { strata::platform::name_this_thread("saguaro-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
+            if (dump != nullptr) {
+                // --dump-logits on a native pack: the window's rows of the tokens this round emits (row i is the
+                // greedy decode's logits at that position), max_new rows in all
+                std::vector<float> row((size_t) ver.vocab());
+                for (int i = 0; i <= a && (int64_t) produced.size() + i < max_new; ++i) {
+                    if (!hdr_written) {
+                        hdr[0] = (int32_t) ver.vocab();
+                        hdr[1] = (int32_t) max_new;
+                        hdr_written = std::fwrite(hdr, sizeof hdr, 1, dump) == 1;
+                    }
+                    if (!ver.copy_logits(i, row.data()) || std::fwrite(row.data(), sizeof(float), row.size(), dump) != row.size()) {
+                        std::fprintf(stderr, "saguaro generate: cannot write the logits dump\n");
+                        return 1;
+                    }
+                    if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end())
+                        break;
+                }
+            }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();

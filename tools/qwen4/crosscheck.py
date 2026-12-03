@@ -43,9 +43,36 @@ def commands(a, toks: list[int], q36_out: pathlib.Path, qfn_out: pathlib.Path) -
     ctx = str(max(4096, len(toks) + a.gen + 64))
     q36 = [str(a.q36), "--model", str(a.model), "--tokens", t, "--n", str(a.gen), "--dump-full-logits", str(q36_out),
            "--max-context", ctx, "--no-graph"]
+    # a native pack runs every token through verify windows: --spec T (no drafter: suffix drafts only) and --prefill
+    # CHUNK are required; the greedy picks are the plain greedy decode's, the dump one row per generated token
     qfn = [str(a.qfn), "--native", str(a.model), "--pack", str(a.pack), "--tokens", t, "--max-new", str(a.gen),
-           "--max-context", ctx, "--greedy", "--dump-logits", str(qfn_out)]
+           "--max-context", ctx, "--greedy", "--spec", "3", "--prefill", "2048", "--dump-logits", str(qfn_out)]
     return q36, qfn
+
+
+def native_pack(pack: pathlib.Path) -> bool:
+    """iq_pack.py's pack (the compiled engine reads it as a native pack: native_experts.txt is its completion marker)."""
+    return (pack / "native_experts.txt").exists() or not (pack / "index.txt").exists()
+
+
+def qfn_args_problem(cmd: list[str], pack_is_native: bool) -> str:
+    """The compiled engine's own rule for a native pack (generate.cpp: --native, --spec T >= 2, --prefill CHUNK for a
+    prompt of more than one token, no --keep-canonical), checked before a card run; "" when the command passes."""
+    if not pack_is_native:
+        return ""
+    def val(flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd[:-1] else None
+    toks = (val("--tokens") or "").split(",")
+    if val("--native") is None:
+        return "a native pack needs --native SHARD1"
+    if not (val("--spec") or "0").isdigit() or int(val("--spec") or 0) < 2:
+        return "a native pack needs --spec T (T >= 2)"
+    pf = val("--prefill")
+    if len(toks) > 1 and (pf is None or (pf != "auto" and not pf.startswith("auto:") and (not pf.isdigit() or int(pf) <= 0))):
+        return "a native pack needs --prefill CHUNK"
+    if "--keep-canonical" in cmd:
+        return "a native pack refuses --keep-canonical"
+    return ""
 
 
 def load_q36(path: pathlib.Path, vocab: int) -> np.ndarray:
@@ -112,6 +139,10 @@ def main() -> int:
         toks = ids(n, n)
         q36_out, qfn_out = work / f"q36-{n}.f32", work / f"qfn-{n}.bin"
         q36, qfn = commands(a, toks, q36_out, qfn_out)
+        why = qfn_args_problem(qfn, native_pack(a.pack))
+        if why:
+            print(f"the compiled command would be refused: {why}")
+            return 2
         short = lambda c: shlex.join([x if len(x) < 120 else x[:60] + "...(" + str(x.count(",") + 1) + " ids)" for x in c])
         print(f"== prompt {n} tokens\n  runtime:  SAGUARO_QWEN4_PATH=runtime {short(q36)}\n  compiled: {short(qfn)}")
         if a.dry_run:
@@ -129,7 +160,7 @@ def main() -> int:
               f"{'AGREE' if good else 'DIFFER'}")
         if a.mtp:   # drafting must not change the greedy text (the verify windows decide every token)
             spec_out = work / f"qfn-mtp-{n}.bin"
-            spec = qfn[:-1] + [str(spec_out), "--mtp", str(mtp_dir), "--spec", "3", "--mtp-hnorm", "stream"]
+            spec = qfn[:-1] + [str(spec_out), "--mtp", str(mtp_dir), "--mtp-hnorm", "stream"]
             print(f"  drafting: {short(spec)}")
             subprocess.run(spec, check=True, stdout=subprocess.DEVNULL)
             s_rows = load_qfn(spec_out)[-a.gen:]
