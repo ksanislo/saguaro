@@ -148,8 +148,9 @@ struct SessionWriteOptions {
     // write starts.  Not a reservation: other writers can take the space afterwards.
     uint64_t min_free_bytes = 0;
     bool durable = true;            // flush the file before the rename and (POSIX) the folder after it
-    // write only the deepest checkpoint (by token count) of the image, and the same one of every stage image; none
-    // when the stages' checkpoint lists do not line up.  A parked image holds its whole chain; a file needs one.
+    // write only the checkpoints a file carries (session_checkpoint_indexes: the deepest one by token count, or with
+    // SAGUARO_CKPT_SPREAD on the spread set), and the same ones of every stage image; none when the stages'
+    // checkpoint lists do not line up.  A parked image holds its whole chain; a file needs the kept set.
     bool deepest_checkpoint_only = false;
     SessionProgress progress;
     // "flush" (the file's flush, `bytes` = the file) and "publish" (rename and folder flush), before each starts
@@ -194,11 +195,50 @@ bool session_file_write(const std::string& path, const SavedConversation& meta, 
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
                         SessionStatus* status = nullptr);
 
-// The checkpoints worth a disk write: the deepest one (the next turn's resume point when the live tail was
-// rewritten).  Earlier checkpoints only serve edits further back and cost ~118 MB each at this geometry.
+// The checkpoints worth a disk write.  SAGUARO_CKPT_SPREAD off (0): the deepest one (the next turn's resume point
+// when the live tail was rewritten) - earlier checkpoints only served edits further back and cost ~118 MB each at
+// this geometry.  On (the default): the SPREAD set (core::spread_keep: the newest two message starts, one checkpoint
+// every N tokens back to the start, and every pinned prefix), so a conversation restored from its file re-reads at
+// most ~N tokens wherever its client diverged, instead of the whole conversation (Q11).  Ascending indexes; see
+// session_checkpoint_indexes.
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain);
+/// The chain indexes `session_checkpoints_to_save` selects: with the spread rule on, the kept ones ascending (the
+/// chain must be sorted by length, as every caller's is; an unsorted chain falls back to the deepest-only choice);
+/// with it off, the single index of `session_deepest_checkpoint`.  Empty for an empty chain.
+std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain);
+/// The same with the spacing named (`spacing` <= 0: the off rule), so a test pins both rules in one run.
+std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain, int64_t spacing);
 // The same choice without a copy (nullptr for an empty chain).
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain);
+/// Whether chain item `i` is one a session file carries - the same rule as `session_checkpoint_indexes` (pass the
+/// spacing, e.g. `checkpoint_spread_tokens()`), answered WITHOUT allocating: the save's RAM reclaim probes it while
+/// the preflight runs.  The chain must be sorted by length for the spread walk; an unsorted chain is the off rule,
+/// as in session_checkpoint_indexes.
+inline bool session_save_selected(const std::vector<ConversationCheckpoint>& chain, size_t i, int64_t spacing) {
+    const size_t n = chain.size();
+    if (i >= n) return false;
+    bool ascending = true;
+    for (size_t j = 1; j < n; ++j) ascending = ascending && chain[j - 1].ids.size() < chain[j].ids.size();
+    if (spacing <= 0 || !ascending) {
+        const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
+        return deepest != nullptr && (size_t) (deepest - chain.data()) == i;
+    }
+    if (i + 2 >= n) return true;            // the newest two are always the file's
+    if (chain[i].pinned) return true;       // and every pinned prefix, wherever it sits
+    // walk the targets exactly as core::spread_keep does (deepest first, one item per target at or below it) and
+    // ask where its cursor lands on `i`: skipped above a target it never comes back; landed on a target it is kept
+    size_t j = n;
+    for (int64_t t = ((int64_t) chain[n - 1].ids.size() / spacing) * spacing; t > 0 && j > 0; t -= spacing) {
+        while (j > 0 && (int64_t) chain[j - 1].ids.size() > t) {
+            if (j - 1 == i) return false;   // above this target: the cursor passes it, no target below catches it
+            --j;
+        }
+        if (j == 0) return false;
+        if (j - 1 == i) return true;        // the deepest checkpoint at or below this target
+        --j;
+    }
+    return false;                           // shallower than every target: only the pins go below them
+}
 
 // What a SAVE copies into RAM besides what the engine already holds, for its RAM preflight.
 struct SessionSaveLive {
@@ -210,9 +250,19 @@ struct SessionSaveLive {
 // one inside the captured image), the copied live state with its token and image lists, the K/V source directory,
 // the 16 MiB write buffer and 1 MiB for the small vectors.
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live);
-// The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes; only when it
-// agrees is the deepest checkpoint copied into `out`.  On a refusal nothing was allocated, `out` is empty, `chain`
-// and the live state are untouched and no file was opened.  Not a reservation.
+// The same for a LIST of checkpoints (SAGUARO_CKPT_SPREAD's saved set, the pointers to avoid copies): two copies of
+// every one of them.
+uint64_t session_save_peak_bytes(const std::vector<const ConversationCheckpoint*>& checkpoints,
+                                 const SessionSaveLive& live);
+// The same with the saved checkpoints' bytes summed by the caller (`checkpoints_bytes`): the two copies of all of
+// them, the base parts as above.  Saturating.  No allocation, for the RAM preflight's own probes.
+uint64_t session_save_peak_bytes_total(uint64_t checkpoints_bytes, const SessionSaveLive& live);
+// The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes of the set the
+// file would carry (session_checkpoint_indexes' pick, its bytes summed with no copies); only when it agrees are the
+// checkpoints copied into `out`.  On a refusal `out` is empty, `chain` and the live state are untouched and no file
+// was opened - the only thing allocated before the answer is the pick's small index vector.  A caller that must not
+// allocate at all asks instead with session_save_selected + session_save_peak_bytes_total (what the reclaim probe
+// does).  Not a reservation.
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);

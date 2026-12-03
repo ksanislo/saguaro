@@ -60,6 +60,67 @@ struct ConversationCheckpoint {
     }
 };
 
+/// SAGUARO_CKPT_SPREAD (tokens, default 0 = off - Ken 12-02: no grid by default, it costs RAM/disk and evicts other
+/// conversations; sized later from the divergence log line; e.g. 32768): a long conversation keeps its checkpoints SPREAD instead
+/// of only its newest few: the newest two message starts AND one checkpoint roughly every N tokens back to the
+/// start, in the slot, in the parked images and in the session files.  The Gated DeltaNet recurrent state cannot be
+/// rewound, only restored, so a prompt that diverges from the conversation it was matched against re-reads from the
+/// deepest checkpoint at or below the divergence: with the points N apart that is ~N tokens instead of the whole
+/// conversation (Q11, ref/diag-1529-1533.log: a returning 208,407-token prompt whose slot held 208,038 tokens with
+/// checkpoints only at 204,093 and 208,029 re-read from 0).  Memory: one checkpoint is its running state - the GDN
+/// recurrence, the PLE history and every QSA layer's indexer tails/dead rows/block positions
+/// (conversation_state_sizes, ~118 MB at this geometry) - plus 4 bytes per token of ids, independent of the
+/// conversation's length, so a conversation of T tokens keeps about T / N of them; spread_max_checkpoints below
+/// bounds one conversation's list at T / N + 12 (the targets, the newest two and room for pins).
+inline int64_t checkpoint_spread_tokens() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("SAGUARO_CKPT_SPREAD");
+        return e != nullptr ? std::strtoll(e, nullptr, 10) : (int64_t) 0;
+    }();
+    return v > 0 ? v : 0;
+}
+
+/// The spread rule itself: `lens` the chain's token counts in ASCENDING order, `pinned` (optional) its shared-prefix
+/// marks, `root` the index to pin - `~size_t(0)`: no extra pin; conv_cache.hpp's convention is that the caller names
+/// the root and passes 0 when there is none, which pins item 0.  Keep the newest `tail` items (the recent message
+/// starts a branch is taken from), every pinned item, the root, and the deepest item at or below
+/// each k * `spacing` - one checkpoint every `spacing` tokens back to the start, anchored at the START so a point
+/// that is kept stays kept as the conversation grows (points measured from the end slide away from the deep
+/// history turn after turn).  Returns the kept indexes, ascending.  `spacing` <= 0: only the tail/pins/root, so
+/// with tail 1 this is the session file's old "deepest checkpoint only".
+inline std::vector<size_t> spread_keep(const int64_t* lens, size_t n, int64_t spacing, size_t tail,
+                                       const bool* pinned = nullptr, size_t root = ~size_t(0)) {
+    std::vector<size_t> out;
+    if (n == 0) return out;
+    std::vector<char> keep(n, 0);
+    for (size_t i = n > tail ? n - tail : 0; i < n; ++i) keep[i] = 1;
+    if (pinned != nullptr)
+        for (size_t i = 0; i < n; ++i)
+            if (pinned[i]) keep[i] = 1;
+    if (root < n) keep[root] = 1;
+    if (spacing > 0) {
+        size_t j = n;   // items below j lie below every target examined so far
+        for (int64_t t = (lens[n - 1] / spacing) * spacing; t > 0 && j > 0; t -= spacing) {
+            while (j > 0 && lens[j - 1] > t) --j;
+            if (j == 0) break;
+            keep[j - 1] = 1;   // the deepest item at or below this target
+            --j;
+        }
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (keep[i]) out.push_back(i);
+    return out;
+}
+
+/// The most checkpoints one conversation can hold under the spread rule: a target point for every `spacing` tokens
+/// of `max_tokens`, the newest two, and room for a handful of pins.  A session file never writes more than this, and
+/// the read limits (conversation_session_read_limits' max_checkpoints) must accept what the writer writes.
+/// The spread rule off: the file's one checkpoint (the caller's own cap bounds a chain in RAM).
+inline uint64_t spread_max_checkpoints(uint64_t max_tokens) {
+    const int64_t s = checkpoint_spread_tokens();
+    return s > 0 ? max_tokens / (uint64_t) s + 2 + 2 + 8 : 1;
+}
+
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
 struct ConversationKv {
@@ -431,6 +492,15 @@ public:
         for (size_t i = 0; i < entries_.size(); ++i)
             if (serials_[i] == serial) return i;
         return SIZE_MAX;
+    }
+    /// Q11 (the rewrite note, program/conv_cache.hpp): the tokens of the deepest parked conversation of this
+    /// steering mode - the conversation a prompt was compared against when `best` found no reuse in it.  The
+    /// pointer is valid while the cache stands.  nullptr: nothing parked with this mode.
+    const std::vector<int32_t>* longest_cvec(bool cvec) const {
+        const std::vector<int32_t>* deep = nullptr;
+        for (const auto& e : entries_)
+            if (e->cvec == cvec && (deep == nullptr || e->live.ids.size() > deep->size())) deep = &e->live.ids;
+        return deep;
     }
     const SavedConversation* find(uint64_t serial) const {
         const size_t i = index_of(serial);

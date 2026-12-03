@@ -89,6 +89,13 @@ SessionDir::Options opts(const fs::path& d, const SessionFileIdentity& id, int s
 } // namespace
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("SAGUARO_CKPT_SPREAD", "0");
+#else
+    setenv("SAGUARO_CKPT_SPREAD", "0", 1);
+#endif
+    // Q11: with SAGUARO_CKPT_SPREAD on (the default) a file carries the spread set; this suite pins the OFF rule
+    // for its one-checkpoint expectations (the spread pick itself: conversation_file_test, conversation_cache_test)
     const fs::path dir = fs::temp_directory_path() / ("strata-sessiondir-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);

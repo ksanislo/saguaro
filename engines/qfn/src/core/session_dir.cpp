@@ -27,7 +27,8 @@ bool head_prefix(const ConversationCheckpoint& a, const ConversationCheckpoint& 
            std::equal(a.imgs.begin(), a.imgs.end(), b.imgs.begin());
 }
 
-// what a file written from `image` (deepest checkpoint only) holds, for the index - without reading it back
+// what a file written from `image` (its kept checkpoints: the spread set, or the deepest one alone) holds, for the
+// index - without reading it back
 SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
     SessionPeek p;
     p.live.ids = image.live.ids;

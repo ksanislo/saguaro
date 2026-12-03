@@ -30,6 +30,13 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since t
   host copy's granules, pinned as written - what a streamed 1M context holds of VRAM follows the conversation,
   not the window plus the context. The split plan prices the ring out of the context budget like every other
   growing region (CPU-checked sizing in `tests/glm_memory_test.cpp`).
+- **Qwen3.8: a long prompt that reuses little of its conversation says why:** when a prompt of 50K+ tokens reuses
+  less than half of the conversation it was matched against, the log names the longest common prefix and the first
+  differing token ids, so a client that rewrites its history shows itself instead of silently re-reading from 0.
+  An opt-in `SAGUARO_CKPT_SPREAD=N` (off by default) keeps checkpoints every N tokens back to the start in the
+  slot, parked copies and session files, so a divergence re-reads at most ~N; each point is ~118 MB of RAM and of
+  session-file space, so it stays off until the log shows where divergences really land.
+
 - **`./saguaro.sh monitor` shows the dashboard on a PC whose Saguaro runs as a service:** its library (Textual) went
   into Saguaro's .venv only when Saguaro was first started in a terminal, so a service-only PC got the plain "top"
   frames; the monitor now puts it in itself from the bundled wheels (offline, as the setup does).

@@ -133,7 +133,8 @@ void state_refs(std::vector<Ref>& out, uint64_t image, uint64_t group, uint64_t 
 }
 bool same_ids(const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids == b.ids; }
 
-// which checkpoints of each image are written (conversation_file.cpp's deepest_pick, or all of them)
+// which checkpoints of each image are written (session_checkpoint_indexes: the file's deepest one, or with
+// SAGUARO_CKPT_SPREAD on the spread set - the same choice conversation_file.cpp's deepest_pick makes), or all
 std::vector<size_t> picks_of(const SavedConversation& s, bool deepest_only) {
     std::vector<size_t> all(s.checkpoints.size());
     for (size_t i = 0; i < all.size(); ++i) all[i] = i;
@@ -141,15 +142,11 @@ std::vector<size_t> picks_of(const SavedConversation& s, bool deepest_only) {
     if (s.checkpoints.empty()) return {};
     for (const auto& st : s.stage_images)
         if (st.checkpoints.size() != s.checkpoints.size()) return {};
-    bool any_pinned = false;
-    for (const auto& c : s.checkpoints) any_pinned = any_pinned || c.pinned;
-    size_t best = s.checkpoints.size();
-    for (size_t i = 0; i < s.checkpoints.size(); ++i)
-        if ((!any_pinned || s.checkpoints[i].pinned) &&
-            (best == s.checkpoints.size() || s.checkpoints[i].ids.size() > s.checkpoints[best].ids.size())) best = i;
-    for (const auto& st : s.stage_images)
-        if (st.checkpoints[best].ids != s.checkpoints[best].ids) return {};
-    return {best};
+    const std::vector<size_t> pick = session_checkpoint_indexes(s.checkpoints);
+    for (const size_t i : pick)
+        for (const auto& st : s.stage_images)
+            if (st.checkpoints[i].ids != s.checkpoints[i].ids) return {};
+    return pick;
 }
 
 struct ImagePlan {

@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 namespace strata::program::conv_cache {
 
@@ -235,6 +236,41 @@ inline int64_t cut_read_landing(const int64_t* lens, size_t n, int64_t reached, 
         if (lens[i] > 0 && lens[i] <= reached && on_path(i) && (best < 0 || lens[i] > lens[(size_t) best]))
             best = (int64_t) i;
     return best;
+}
+
+/// Q11: the longest common prefix of two token lists, in tokens; `a_at` / `b_at` receive the two token ids at that
+/// position, or -1 where one of the lists ends there.  Pure, so conv_cache_test.cpp can walk it by hand.
+template<class A, class B>
+inline int64_t token_lcp(const A& a, const B& b, int64_t& a_at, int64_t& b_at) {
+    const int64_t n = (int64_t) a.size(), m = (int64_t) b.size();
+    int64_t p = 0;
+    while (p < n && p < m && (int64_t) a[(size_t) p] == (int64_t) b[(size_t) p]) ++p;
+    a_at = p < n ? (int64_t) a[(size_t) p] : -1;
+    b_at = p < m ? (int64_t) b[(size_t) p] : -1;
+    return p;
+}
+
+/// Q11 (ref/diag-1529-1533.log): a prompt of 50K+ that reuses less than half of the deepest conversation it was
+/// matched against is either a new conversation or a client that rewrote its history - and the old log only said
+/// "0 reused", not where the two diverged.  Print ONE line naming the longest common prefix and the first token ids
+/// that differ there.  Cheap: the prefix walk runs only when the condition holds.  `where` says which path logged it
+/// ("the main session's read", "batch slot 4").  Returns whether a line was printed.
+template<class A, class B>
+inline bool history_rewrite_note(const char* where, const A& prompt, const B& conv, int64_t reused) {
+    const int64_t n = (int64_t) prompt.size(), m = (int64_t) conv.size();
+    if (n < 50000 || m <= 0 || reused * 2 >= m) return false;
+    int64_t pa = -1, pb = -1;
+    const int64_t p = token_lcp(prompt, conv, pa, pb);
+    if (pa >= 0 && pb >= 0)
+        std::fprintf(stderr, "saguaro serve: %s: a %lld-token prompt reuses %lld of the %lld-token conversation it was "
+                             "matched against: longest common prefix %lld tokens; the first difference at %lld: prompt "
+                             "token %lld, conversation token %lld\n", where, (long long) n, (long long) reused,
+                     (long long) m, (long long) p, (long long) p, (long long) pa, (long long) pb);
+    else
+        std::fprintf(stderr, "saguaro serve: %s: a %lld-token prompt reuses %lld of the %lld-token conversation it was "
+                             "matched against: longest common prefix %lld tokens (one of the two ends there)\n",
+                     where, (long long) n, (long long) reused, (long long) m, (long long) p);
+    return true;
 }
 
 }  // namespace strata::program::conv_cache
