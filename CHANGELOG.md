@@ -23,6 +23,19 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + one fix).
 
+- **A long conversation that diverges re-reads ~32K, not the whole history (`SAGUARO_CKPT_SPREAD`, on by default):**
+  a returning 208,407-token prompt found the slot that held its 208,038 tokens carrying checkpoints only at 204,093
+  and 208,029 - it had diverged below both, and the Gated DeltaNet state cannot be rewound, so the read started at 0
+  (3.4 minutes of prefill). The retention kept the newest few checkpoints (`--prompt-cache`'s newest-N on the main
+  chain, two per distance bucket in a batch slot, and a session file wrote its deepest one alone); now the chain, the
+  slot, the parked images and the session files keep them SPREAD - the newest two message starts and one checkpoint
+  every `SAGUARO_CKPT_SPREAD` tokens (32,768) back to the START, anchors that do not slide as the conversation grows -
+  so a divergence anywhere re-reads at most ~the spacing. Each point is ~118 MB of RAM at this geometry, so a
+  conversation of T tokens keeps about T/32768 of them; `SAGUARO_CKPT_SPREAD=0` restores the old rule. And when a
+  prompt of 50K+ reuses less than half of the deepest conversation it was matched against, the server now logs one
+  line naming the longest common prefix and the first differing token ids - the client that rewrites its history
+  shows itself instead of silently re-reading from 0.
+
 - **`./saguaro.sh monitor` shows the dashboard on a PC whose Saguaro runs as a service:** its library (Textual) went
   into Saguaro's .venv only when Saguaro was first started in a terminal, so a service-only PC got the plain "top"
   frames; the monitor now puts it in itself from the bundled wheels (offline, as the setup does).
