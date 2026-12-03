@@ -36,8 +36,18 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   never prints it. A server with no model loaded passes the same way a loaded one does - its idle state
   (the app, or the loading screen while the engine comes up) is no error; a PC with no browser prints SKIP
   and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
-  recorded console and network logs and runs the check against the shipped static page where a browser
-  exists.
+   recorded console and network logs and runs the check against the shipped static page where a browser
+   exists.
+- **DeepSeek long reads: hold a chunk group's activations in host RAM (X14, `SAGUARO_DS4_READ_GROUP`, default
+  off):** the single-GPU layer-major read (`run_dev_layers` / `lm_begin`) runs layer after layer through every
+  chunk at once, so each layer's experts are read from the files once for the run - but it pins every chunk's
+  state and a whole layer's cache, which fails when host RAM is short and the read falls back to chunk-major
+  (experts streamed once per chunk). `SAGUARO_DS4_READ_GROUP=<chunks>` runs the layer-major read in groups of
+  consecutive chunks, one group layer after layer at a time: one expert upload serves the group's chunks, and
+  only one group's states are held, trading streamed bytes for host RAM. Default off / a single-group size is the
+  all-chunks pass byte-for-byte; the order is a permutation of the same `(chunk, layer)` units, so the answer is
+  unchanged for any group size (`tests/ds4_read_group_test.cpp`). ON paths need a card (manager) -
+  `ref/DESIGN-ds4-read-group-20261203.md`.
 
 ### Saguaro 1.2.8 (2026-12-02)
 
