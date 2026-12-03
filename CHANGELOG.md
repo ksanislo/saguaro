@@ -23,6 +23,17 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **Qwen3.8: a batched read stuck at "finishing the chunk" now names the wait it is parked on, and the one wait
+  of that path that never had a wake-up got one (the 12-02 23:47 stall, 4x T4, eight conversations):** the
+  `SAGUARO_BATCH_READS_DECODE_WINDOWS` gate between a stage's chunks was a poll - 500 us sleeps around a flag
+  only the pumping thread could flip, and its parked-stage counter (`br_holds`) had lost both its decrement and
+  its reader - while every other wait of the chunk finish (the previous chunk on the next card, the hand-off
+  download, the issuer join, the queue's drain, the GPU syncs) was invisible to issue #29's report. The gate is
+  now a condition-variable wait that every turn change signals (`strata/program/br_gate.hpp`, CPU-tested by
+  `br_gate_test`), `br_holds` counts parked stages for real, a queued urgent read that a batch already sliced
+  skips the gate the way `plan_batch` already fast-lists it, and the stall line ends with
+  `waiting on <the primitive> for <N> ms`. The card that stalled at 427 MiB free still points at its parked GPU
+  waits (#2065/#267) - the named waits are what says so next time.
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
 - **The release smoke opens the page too, as one line:** every machine's smoke checked the server and the
