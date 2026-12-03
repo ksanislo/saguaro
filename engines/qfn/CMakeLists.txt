@@ -766,6 +766,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_test(NAME expert_profile_version_test COMMAND expert_profile_version_test)
     set_tests_properties(expert_profile_version_test PROPERTIES TIMEOUT 60)
   endif()
+  # S3 (a): the residency breakdown (SAGUARO_QFN_RESIDENCY) prices every kept-out VRAM region in expert slots -
+  # pure arithmetic on a host-only header (the batch_rows.hpp pattern), no GPU, no device call
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/residency_report_test.cpp")
+    enable_testing()
+    add_executable(residency_report_test tests/core/residency_report_test.cpp)
+    target_include_directories(residency_report_test PRIVATE include)
+    add_test(NAME residency_report_test COMMAND residency_report_test)
+    set_tests_properties(residency_report_test PROPERTIES TIMEOUT 30)
+  endif()
   if(SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
     # synthetic GGUF shards at the real expert dimensions

@@ -39,6 +39,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/vmm.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/residency_report.hpp"   // S3 (a): SAGUARO_QFN_RESIDENCY, the VRAM breakdown in expert slots
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
@@ -7050,6 +7051,21 @@ int main(int argc, char** argv) {
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
+    // S3 (a): `prefill_mib` and `mtp_bind` hoisted out of the auto branch, same expressions and order, so the
+    // residency report (SAGUARO_QFN_RESIDENCY, below) can price an explicit --expert-cache too.
+    const int64_t prefill_mib = owned_prefill_mib();
+    // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
+    // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
+    int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+                           ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                           : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+    // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+    if (stages.empty())
+        for (const auto& d : slot_mtp)
+            mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(SAGUARO_HAVE_DFLASH2)
+    if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+#endif
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
@@ -7158,19 +7174,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        const int64_t prefill_mib = owned_prefill_mib();
-        // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
-        // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
-                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                               : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
-        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
-        if (stages.empty())
-            for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
-#if defined(SAGUARO_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
-#endif
+        // (prefill_mib and mtp_bind: hoisted above, just before this branch - S3 (a))
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -7339,6 +7343,35 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
+    }
+    // S3 (a), opt-in (SAGUARO_QFN_RESIDENCY=1, default off): where the card's VRAM went at this sizing, priced
+    // IN EXPERT SLOTS - the survey's question (ref/SURVEY-single-card-20261203.md): is the 16 GB spent on
+    // anything that could go (scratch, staging, the K/V at short contexts), and what does the slot granularity
+    // cost.  The arithmetic lives in residency_report.hpp and is CPU-tested (tests/core/residency_report_test);
+    // this only feeds it.  Report lines, never a decision: the sizing above stands exactly as it was.
+    if (const char* rz = std::getenv("SAGUARO_QFN_RESIDENCY"); rz != nullptr && std::atoi(rz) != 0) {
+        strata::core::ResidencyReport rr;
+        rr.free_mib = (long long) (strata::core::device_free_bytes() >> 20);
+        rr.reserve_mib = o.vram_reserve_mib;
+        rr.prefill_mib = (long long) prefill_mib;
+        rr.mtp_mib = (long long) (mtp_bind >> 20);
+        rr.pipe_mib = (long long) (pipe_first >> 20);
+        rr.session_mib = (long long) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
+        const auto& rl = strata::kernels::cpu::expert_layout();
+        rr.blob_bytes = (long long) rl.max_blob;
+        if (rl.native) {   // a native pack's blobs differ per layer: name the smallest against the uniform slot
+            uint64_t mn = rl.max_blob;
+            for (int64_t l = 0; l < g.n_layers; ++l) mn = std::min<uint64_t>(mn, rl.blob_bytes(l));
+            if (mn < rl.max_blob) rr.blob_min_bytes = (long long) mn;
+        }
+        if (!sized_slots.empty()) {
+            long long rbytes = 0;
+            for (const int64_t s : sized_slots) rbytes += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            rr.cache_bytes = rbytes;
+        }
+        rr.n_layers = g.n_layers;
+        rr.slots = o.expert_cache;
+        for (const auto& s : rr.lines()) std::fprintf(stderr, "saguaro generate: %s\n", s.c_str());
     }
     // P124e (round 4, manager card test): the VRAM follow rule (qsa_set_vram_elastic) made the sessions' context-scaled
     // device state - page tables, pooled indexer keys, the block-score scratch, the RoPE tables - VMM ranges backed

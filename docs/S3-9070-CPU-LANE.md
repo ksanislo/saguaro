@@ -30,7 +30,7 @@ hit curve (the engine's own measurements): 8 slots a layer -> h ~ 0.21, 64 a lay
 (`expert_cache.hpp`, `Memory/cache_allocation.py`), 4,105 slots ten-fold leave-one-out -> 0.6447.
 
 On 16 GB the cache is what is left after weights, the session's K/V at `--max-context`, the prompt-path
-reservation, the draft head and the reserve. Each **1 GiB freed goes to 371 UD-Q4 slots (777 Q2_0) = ~7.7
+reservation, the draft head and the reserve. Each **1 GiB freed goes to 354 UD-Q4 slots (776 Q2_0) = ~7.4
 slots a layer**, worth **dh ~ +0.05 to +0.08** on the curve's slope between 8 and 64 a layer: 24-38 fewer
 CPU-lane experts a token, **~1.7-2.7 ms of lane time, ~+3.5 to +5.5 tok/s at 42.5** (the slope flattens as h
 climbs, so take the low end twice).
@@ -42,7 +42,7 @@ Where the GiB can come from, per the survey's question:
   say what the reservation costs **in expert slots**, so the operator can see the trade at the load.
 * **scratch / staging**: the prompt-path reservation is priced by a 0.1.39 rule that over-prices
   (~16 GiB at 24576 against ~2.4 GiB really allocated; `SAGUARO_OWNED_PRICE=exact` exists); on a 16 GB card
-  every over-priced GiB is ~370 cold experts not resident.
+  every over-priced GiB is ~350 cold experts not resident.
 * **slot granularity**: a native pack's blobs differ per layer; uniform `max_blob` slots waste the slack.
   The sized-slot path (`open_sized`, `--expert-cache-per-layer`) already recovers it; the residency line
   names the slot count so the recovery is visible.
