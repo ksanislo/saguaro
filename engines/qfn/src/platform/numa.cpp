@@ -134,7 +134,7 @@ bool numa_bind(void* p, uint64_t bytes, int node, bool strict, std::string* err,
         return false;
     }
     unsigned long mask = 1ul << node;
-    const unsigned long flags = move ? 2ul /* MPOL_MF_MOVE: migrate already-resident pages too */ : 0ul;
+    const unsigned long flags = move ? MPOL_MF_MOVE /* migrate already-resident pages too */ : 0ul;
     const long r = syscall(SYS_mbind, (void*) start, (unsigned long) (end - start), strict ? MPOL_BIND : MPOL_PREFERRED,
                            &mask, (unsigned long) (8 * sizeof mask + 1), flags);
     if (r != 0 && err) *err = std::string("mbind: ") + std::strerror(errno);
