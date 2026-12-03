@@ -974,6 +974,9 @@ int main() {
     # bit for bit - host code only, no GPU, no model, no ggml.  -ffp-contract=off pins the roundings (the device pins
     # the same steps with __fmul_rn / fmaf)
     add_executable(ds4_q6k_mmv_test tests/ds4_q6k_mmv_test.cpp)
+    # (ds4_q6k_mmv.hpp reaches maya/kernels/f16_bits.hpp by an angle-include: the test links no target whose PUBLIC
+    #  include would supply it, so add include/ itself)
+    target_include_directories(ds4_q6k_mmv_test PRIVATE include)
     if(NOT MSVC)
       target_compile_options(ds4_q6k_mmv_test PRIVATE -ffp-contract=off)
     else()
