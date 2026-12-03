@@ -315,6 +315,20 @@ def requant(src: pathlib.Path, dst: pathlib.Path, matches: list[re.Pattern], imt
     #  partial output left behind)
     meta = metadata_bytes(src, g)
 
+    # (every imatrix entry a selected tensor will use, checked before any write too: quantize_q6_k takes one
+    #  importance per value, or one per input value when that is a whole number of 256-value blocks; an entry
+    #  of another length used to be skipped in silence - the tensor requantized unweighted, no note - or to
+    #  surface as quantize_q6_k's own ValueError mid-write)
+    if imtx is not None:
+        for t in sel:
+            if t.name not in imtx:
+                continue
+            ne = imtx[t.name].size
+            if ne != t.elements and not (ne % 256 == 0 and t.elements % ne == 0):
+                raise ValueError(f"{t.name}: the imatrix entry has {ne} values - needs one per value "
+                                 f"({t.elements}) or one per input value as a whole number of 256-value "
+                                 f"blocks (this tensor's n_in is {t.shape[0]})")
+
     with src.open("rb") as fin, dst.open("wb") as fout:
         fout.write(struct.pack("<I", 0x46554747))
         fout.write(struct.pack("<I", g.version))
@@ -343,9 +357,8 @@ def requant(src: pathlib.Path, dst: pathlib.Path, matches: list[re.Pattern], imt
             else:
                 size = elem_bytes(t.type_name, t.elements)
                 x = src_to_f32(t.type_name, fin.read(size), t.elements)
-                w = None
-                if imtx is not None and t.name in imtx and imtx[t.name].size == t.shape[0]:
-                    w = imtx[t.name]          # (imatrix length = the input dim = ne[0] = shape[-1]? see note)
+                # (length validated before the write: an entry is passed exactly when quantize_q6_k can take it)
+                w = imtx[t.name] if imtx is not None and t.name in imtx else None
                 new = quantize_q6_k(x, w)
                 assert len(new) == elem_bytes("Q6_K", t.elements)
                 fout.write(new)
