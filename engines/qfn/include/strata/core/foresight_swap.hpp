@@ -120,4 +120,13 @@ private:
 ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                                        const std::vector<int>& devices);
 
+/// X2 (SAGUARO_QFN_PREFETCH=1, and only when no SAGUARO_FS_SLOTS ring was asked for): the ring the guess needs -
+/// SAGUARO_QFN_PF_RING slots per layer and card (default 2), the same budget and reuse rules (SAGUARO_FS_BUDGET,
+/// SAGUARO_FS_DEPTH, SAGUARO_FS_VERIFY) and the same SAGUARO_VERIFY_DEVICE_PLAN refusal as the swap space itself.
+/// The reactive copy-on-miss stays CLOSED here - SAGUARO_FS_ADMIT has no practical default - so the card test's
+/// on-vs-off compares the guesses, not miss-copies; an explicit SAGUARO_FS_ADMIT opens it as usual.  Null (with the
+/// reason on stderr) when it does not fit: the guess then stays off and the engine runs as if the switch were unset.
+ForesightSwap* foresight_swap_for_prefetch(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
+                                           const std::vector<int>& devices);
+
 }  // namespace strata::core

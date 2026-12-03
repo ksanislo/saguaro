@@ -7081,4 +7081,34 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     return f;
 }
 
+ForesightSwap* foresight_swap_for_prefetch(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
+                                           const std::vector<int>& devices) {
+    if (const char* dp = std::getenv("SAGUARO_VERIFY_DEVICE_PLAN"); dp && std::atoi(dp) != 0) {
+        std::fprintf(stderr, "saguaro serve: qfn prefetch: off beside SAGUARO_VERIFY_DEVICE_PLAN (the device would plan "
+                             "resident layers without the host)\n");
+        return nullptr;
+    }
+    const char* v = std::getenv("SAGUARO_QFN_PF_RING");
+    const int slots = v == nullptr ? 2 : std::max(1, std::min(std::atoi(v), 64));
+    auto* f = new ForesightSwap();
+    auto env_int = [](const char* name, int def, int lo) { const char* e = std::getenv(name); const int x = e ? std::atoi(e) : def; return x < lo ? lo : x; };
+    f->budget = env_int("SAGUARO_FS_BUDGET", 32, 1);
+    f->admit = env_int("SAGUARO_FS_ADMIT", 1 << 20, 1);   // miss-copies only on an explicit ask (see the header)
+    f->depth = env_int("SAGUARO_FS_DEPTH", 4, 2);
+    f->verify = env_int("SAGUARO_FS_VERIFY", 0, 0) != 0;
+    std::string err;
+    if (!f->init(slots, layers, experts, card_of_layer, devices, err)) {
+        std::fprintf(stderr, "saguaro serve: qfn prefetch: %s - prefetch off\n", err.c_str());
+        delete f;
+        return nullptr;
+    }
+    uint64_t bytes = 0;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    for (int64_t l = 0; l < layers; ++l) bytes += (uint64_t) f->slots * (uint64_t) lay.blob_bytes(l);
+    std::fprintf(stderr, "saguaro serve: qfn prefetch: the ring: %d slots per layer on %zu card(s) (%llu MiB), up to %d "
+                         "copies per card and window, reuse after %d windows\n",
+                 f->slots, devices.size(), (unsigned long long) (bytes >> 20), f->budget, f->depth);
+    return f;
+}
+
 }  // namespace strata::core
