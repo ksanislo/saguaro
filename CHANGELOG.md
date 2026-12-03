@@ -23,6 +23,15 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **ggml is vendored - the engine builds with no llama.cpp download:** the pinned commit's ggml (core, the CPU
+   backend, GGUF and the CUDA MMQ sources the engines compile) now lives in `third_party/ggml` at
+   `ggml-org/llama.cpp` `3cf03257f` (`VERSION.txt` records the pin and the file-list rule, `LICENSE` the MIT), so
+   step 4 of the installer compiles straight away - step 3 no longer fetches llama.cpp's source, and llama.cpp's
+   zip is fetched only later for what still reads it (`gguf-py` for the pack, `mtmd` for the picture reader, the
+   Mac's ggml-metal). `-DMAYA_GGML_DIR` / `-DSAGUARO_GGML_DIR` still override with your own checkout; the trellis
+   header the qfn engine kept as a second copy (`ggml-common-tq.h`, the agentionai fork's) moved into the vendored
+   folder, where both engines' ggml headers now live together. `tools/vendor_ggml.py <commit|path>` re-makes the
+   folder for a future pin bump and `tools/test_vendor_ggml.py` keeps folder, list and pin in step.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.

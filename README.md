@@ -100,8 +100,8 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
   VRAM, RAM and SSD, the layer split, MTP decoding), and its server and dashboard grew from Strata's; `engines/qfn` is
   Strata's current Qwen engine. **And on
   [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT License, Copyright (c) 2023-2026 The ggml
-  authors): the quantization formats, the CPU dot products and the prompt path's MMQ kernels, built from a pinned
-  commit (`third_party/ggml/LICENSE`).
+  authors): the quantization formats, the CPU dot products and the prompt path's MMQ kernels, built from the ggml
+  vendored at a pinned commit in `third_party/ggml` (`third_party/ggml/LICENSE`, `third_party/ggml/VERSION.txt`).
 - **Started from [Strata](https://github.com/Niko1221/Strata)** (MIT License, Copyright (c) 2026 Niko1221 and the Strata
   contributors).
 - **EXL3 support** follows [exllamav3](https://github.com/turboderp-org/exllamav3)'s format, codebooks, CPU expert

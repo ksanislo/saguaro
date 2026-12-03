@@ -746,8 +746,9 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   `namespace strata` -> `maya`, CMake targets `strata_*` -> `maya_*`, build options and defines `STRATA_X` -> `MAYA_X`.
   It is one generated commit (f784321fd) made by `tools/saguaro/rename_internal_maya.py`, which reproduces upstream's
   commit for 1292 of its 1315 files; `-DSTRATA_X` is still accepted, with one deprecation line, so deploy scripts
-  outside the repo keep building. Two places are deliberately different from upstream: FetchContent is
-  `maya_llamacpp` everywhere, and our copies of a92df34f6 / 7f8804760 test `MAYA_USE_HIP` (upstream's own test still
+  outside the repo keep building. Two places are deliberately different from upstream: upstream's FetchContent of
+  llama.cpp became (1.2.9) no download at all - ggml is vendored in `third_party/ggml` and the FetchContent target
+  `maya_llamacpp` is gone, and our copies of a92df34f6 / 7f8804760 test `MAYA_USE_HIP` (upstream's own test still
   tests `STRATA_USE_HIP` after its rename, which turns GLM decode graphs on by default in its HIP builds).
   ref/reports/REPORT-upstream-v1.1.75.md:34-68.
 - **engines/qfn's CMake options (1.2.5)**: every `STRATA_X` build option, cache variable and the compile-time

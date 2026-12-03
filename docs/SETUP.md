@@ -167,7 +167,10 @@ GLM-5.3-Flash's first run takes 20-40 minutes plus the download:
    Mac), and how it
    drafts: the model's MTP block (the default) or a [DFlash2 drafter](SETTINGS.md#drafting-with-dflash2) (NVIDIA RTX
    30 / A100 and newer, and one AMD Ryzen AI Max APU);
-3. installs its Python packages into `.venv` and gets llama.cpp's source at a pinned commit (it lists both and asks);
+3. installs its Python packages into `.venv` (it lists them and asks first); the engine then compiles against the
+   ggml vendored in `third_party/ggml` - no llama.cpp source is needed to build. llama.cpp's source at the pinned
+   commit is fetched only later, for what reads it: `gguf-py` when the model is packed, the `mtmd` library for the
+   picture reader, and the Mac's Metal engine (`--llama-dir DIR` uses your own checkout for those);
 4. compiles the engine for your GPU(s) (a few minutes, once);
 5. **the model**: it shows the source, the size (Maya-S: 96.5 GB) and the exact `curl` commands, and downloads only
    when you answer `y`; every file is checked against its published sha256. You can run the commands yourself
