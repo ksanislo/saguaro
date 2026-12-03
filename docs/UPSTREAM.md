@@ -7,7 +7,7 @@ branding). Every upstream release is taken in full. Intakes must stay routine: a
 - `upstream/main` + upstream tags: a read-only mirror (git remote `origin` = mw00/project-maya).
 - `saguaro/qfn-vram` = our main (GitHub ksanislo/saguaro main). Releases are tags on it (v1.2.0, ...).
 - Our work: one topic branch per change, merged into main (fork-branch-layout rule). The integration branch for a
-  release (today saguaro/qfn-first) collects them before main.
+  release (today saguaro/dev) collects them before main.
 
 ## 2. The rename layer (the main source of pointless conflicts)
 - Upstream code arrives with upstream names; ours are SAGUARO_* settings, saguaro-* programs, Saguaro branding.
