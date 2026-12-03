@@ -1,0 +1,54 @@
+// include/strata/kernels/q8il.hpp - the Q8_0 batched-row dot, host and device (SAGUARO_SM61_Q8IL).
+//
+// The Tesla P40 decodes compute-bound: no tensor cores, and a verify window's rows (the decoding chats + MTP draft
+// rows) each run their mat-vec against the same Q8_0 weights on their own.  The interleaved multi-row kernels
+// (native_mmvq.cu's IL family) load each weight block once and dp4a it against every column; the per-column body is
+// the single-column Q8_0 dot's own expression, so every row stays bitwise the per-row kernel's.  That body lives
+// here - the device trait in native_mmvq.cu calls it, and src/kernels/q8il_rows_test.cpp pins it bit for bit on the
+// CPU (the two walks, the interleaved copy's indexing and this dot), which is the off-card gate for a kernel the
+// sandbox's box cannot compile.
+//
+// The arithmetic is small_q8_dot(Q80Block*, Q81Block*, iqs) verbatim: two __dp4a of the row's two 32-bit int8 words
+// against the column's, the integer sum accumulated in that order, then the two fp16 scales widened to float and
+// the product taken as `d0 * d1 * float(sumi)`.  The host build replaces `__dp4a` with the byte-wise signed form it
+// computes (1.2.5's dp4a.hpp reference: signed bytes, int32 accumulate - exact for every input, and the test's own
+// scalar reference below), and fp16 -> float with f16_bits.hpp's f32_from_f16, which is exact for every fp16
+// pattern.  No f32 add other than through the int32 accumulator, so no contraction difference either: the only
+// float operations are the two multiplications, which --use_fast_math cannot fuse.
+#pragma once
+
+#include <cstdint>
+
+#include "strata/kernels/f16_bits.hpp" // f32_from_f16 (host and device)
+
+// __dp4a on the device (dp4a.hpp: native from sm_61, the exact vmad emulation below it - the CUDA-only header
+// native_mmvq.cu already includes); the byte-wise signed form it performs (dp4a.hpp's fallback reference) on the
+// host, where a CPU test runs the same body.
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#ifndef STRATA_DP4A
+#include "strata/kernels/dp4a.hpp"
+#endif
+#define STRATA_Q8IL_DP4A(a, b, c) STRATA_DP4A((a), (b), (c))
+#else
+inline int strata_q8il_dp4a_host(int a, int b, int c) {
+    const unsigned ua = (unsigned) a, ub = (unsigned) b;
+    int r = c;
+    for (int i = 0; i < 4; ++i)
+        r += (int) (signed char) ((ua >> (8 * i)) & 0xFFu) * (int) (signed char) ((ub >> (8 * i)) & 0xFFu);
+    return r;
+}
+#define STRATA_Q8IL_DP4A(a, b, c) strata_q8il_dp4a_host((a), (b), (c))
+#endif
+
+namespace strata::kernels {
+
+/// One Q8_0 weight pair (w0, w1) against one column's activation pair (u0, u1) and the block scales: small_q8_dot's
+/// expression, the same operations in the same order, for the single-column kernel, the multi-column kernel's
+/// `apply` and the interleaved multi-row kernels' per-column `out[c]`.
+inline float q8il_dot(int w0, int w1, int u0, int u1, float d0, float d1) {
+    int sumi = STRATA_Q8IL_DP4A(w0, u0, 0);
+    sumi = STRATA_Q8IL_DP4A(w1, u1, sumi);
+    return d0 * d1 * (float) sumi;
+}
+
+}  // namespace strata::kernels
