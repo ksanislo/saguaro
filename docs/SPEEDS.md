@@ -1,6 +1,6 @@
 # Speeds
 
-Measured by us, on our own machines. Each cell is **writing / reading** in tokens per second: writing an answer, then
+Saguaro's speed by hardware and model; a linked row is a user's report. Each cell is **writing / reading** in tokens per second: writing an answer, then
 reading a prompt. Context size is not listed because elastic memory keeps it from changing the speed.
 
 | Machine | Qwen3.8-Flash-Next | GLM-5.3-Flash | DeepSeek-V4.1-Flash | MiniMax-M3.1-Flash | Hy4-Flash | Ling-3.2-air | Inkling 2 Mini |
@@ -10,6 +10,7 @@ reading a prompt. Context size is not listed because elastic memory keeps it fro
 | **1x Tesla T4** 16 GB | **20.6** / 725<br><sub>UD-Q4_K_XL</sub> | | | | | | **~40** / ~840<br><sub>UD-Q4_K_XL</sub> |
 | **RX 9070 XT** 16 GB<br><sub>Ryzen 7 9800X3D, 96 GB RAM</sub> | **~40** / 524<br><sub>UD-Q4_K_XL</sub><br>**15.0** / 418<br><sub>Q8_0</sub> |  | **14.6** / 729<br><sub>GSQ-RCO IQ2_XS</sub> | **5.0** / 113<br><sub>Maya-S</sub> | **19.3** / 377<br><sub>Maya-S IQ2_S</sub> | **37.5** / 1806<br><sub>Maya-S, 32K ctx; the read is a 2K prompt</sub> | **~71** / ~1670<br><sub>UD-Q4_K_XL</sub> |
 | **Tesla P40** 24 GB<br><sub>32 GB RAM</sub> | **17.8** / 411<br><sub>GSQ-RCO IQ3_S</sub> | | | | | | |
+| **2x Tesla P40** 24 GB<br><sub>2x Xeon E5-2697 v2, 256 GB RAM, 125 W cap ([#1](https://github.com/ksanislo/saguaro/issues/1))</sub> | **30.8** / 302<br><sub>Q4_K_M</sub><br>**18.1** / 339<br><sub>Q8_0</sub> | | | | | | |
 | **Apple M2 Max**<br><sub>32 GB unified memory</sub> | **10.5** / 169<br><sub>GSQ-RCO IQ3_S</sub> | | | | | | |
 
 <sub>Writing: the median of three greedy 256-token answers (`./saguaro.sh --bench`). Reading: an 8K-token prompt.
@@ -25,14 +26,6 @@ again in 1.2.8) measured 25.2 with drafting off on the same cards and keeps it o
 row yet: the Arc intake ships its build machinery, setup and Monitor this round, and until the engine's SYCL
 kernel port lands (REPORT-u90-merge) the setup refuses `--backend intel` in one plain line before building
 anything; the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
-
-## Reported by users
-
-Same cell format (writing / reading an 8K prompt, tokens per second), from users' own `--bench` runs; the link is the report.
-
-| Machine | Qwen3.8-Flash-Next | Report |
-| :-- | :-: | :-- |
-| **2x Tesla P40** 24 GB<br><sub>2x Xeon E5-2697 v2, 256 GB RAM, 125 W cap</sub> | **30.8** / 302<br><sub>Q4_K_M</sub><br>**18.1** / 339<br><sub>Q8_0</sub> | [#1](https://github.com/ksanislo/saguaro/issues/1) |
 
 ## Several conversations at once
 
