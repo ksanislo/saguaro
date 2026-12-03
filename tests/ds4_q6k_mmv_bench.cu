@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < rounds; ++r) {
             const float m0 = run(ncol, 0, dy);
             const float m1 = run(ncol, 1, dy);
-            if (r + 1 >= rounds / 2) {   // (a couple of rounds of warm-up inside)
+            if (r >= rounds / 2) {   // (a couple of rounds of warm-up inside: r 0 and 1, the divisor below)
                 g0 += m0 / reps * 1000.0;
                 g1 += m1 / reps * 1000.0;
             }
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
             std::memcpy(&b, &y1[i], 4);
             if (a != b) ++diff;
         }
-        const double us0 = g0 * 1000.0 / ncol, us1 = g1 * 1000.0 / ncol;   // (us a column of activations)
+        const double us0 = g0 / ncol, us1 = g1 / ncol;   // (us a column of activations: g0 is already us a launch)
         std::printf("  ncol %d: generic %8.2f us (%.2f GiB/s), mmv %8.2f us (%.2f GiB/s), %s%.1f%%, %d of %d outputs "
                     "differ\n",
                     ncol, us0, gb / (us0 / 1e6), us1, gb / (us1 / 1e6), us1 <= us0 ? "-" : "+",
