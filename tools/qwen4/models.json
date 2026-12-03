@@ -1,0 +1,53 @@
+{
+ "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph: Qwen3.8-Flash-Next's architecture). Nothing is published yet: each model's \"released\" stays false - and the setup does not offer it - until the manager fills in its \"repo\" (the Hugging Face repo id of the weights) and sets \"released\": true; that one line per model is the whole release-day change here (tools/qwen4_dayone.py then converts and quantizes it). \"geometry\" is the briefing's (the transformers PR 51678 config fields), checked against the repo's config.json by tools/qwen4_dayone.py; \"params_b\" is the model's name's size, the fit's basis until a quant's file size is known. \"quants\": the files the setup offers, made by tools/qwen4_dayone.py with llama-quantize (bpw: llama.cpp's nominal bits per weight for the fit).",
+ "llama_cpp": {
+  "pr": 33626,
+  "repo": "https://github.com/ggml-org/llama.cpp",
+  "commit": "c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06",
+  "fetch": "pull/33626/head",
+  "check": "conversion/qwen4exp.py registers Qwen4MoeForCausalLM and Qwen4ForCausalLM"
+ },
+ "license": "the Qwen4 license (named by the repo at release; the setup shows it)",
+ "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+ "effort": "high",
+ "contexts": [32768, 65536, 131072, 262144],
+ "default_context": 65536,
+ "models": {
+  "35b-a3b": {
+   "name": "Qwen4-35B-A3B",
+   "repo": "Qwen/Qwen4-35B-A3B",
+   "released": false,
+   "kind": "moe",
+   "architectures": ["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"],
+   "params_b": 35, "active_b": 3,
+   "geometry": {"hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 512, "num_experts_per_tok": 10,
+                "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "full_attention_interval": 4},
+   "quants": {"q4_k_m": {"type": "Q4_K_M", "bpw": 4.9}, "q8_0": {"type": "Q8_0", "bpw": 8.5}},
+   "default_quant": "q4_k_m"
+  },
+  "27b": {
+   "name": "Qwen4-27B",
+   "repo": "Qwen/Qwen4-27B",
+   "released": false,
+   "kind": "dense",
+   "architectures": ["Qwen4ForConditionalGeneration", "Qwen4ForCausalLM"],
+   "params_b": 27, "active_b": 27,
+   "geometry": {"intermediate_size": 12288, "full_attention_interval": 4, "num_hidden_layers": 64},
+   "quants": {"q4_k_m": {"type": "Q4_K_M", "bpw": 4.9}, "q6_k": {"type": "Q6_K", "bpw": 6.6},
+              "q8_0": {"type": "Q8_0", "bpw": 8.5}},
+   "default_quant": "q4_k_m"
+  },
+  "flash": {
+   "name": "Qwen4-Flash",
+   "repo": null,
+   "released": false,
+   "kind": "moe",
+   "architectures": ["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"],
+   "params_b": 125, "active_b": 10,
+   "geometry": {"hidden_size": 2560, "num_hidden_layers": 48, "num_experts": 512, "num_experts_per_tok": 10,
+                "full_attention_interval": 4},
+   "quants": {"q4_k_m": {"type": "Q4_K_M", "bpw": 4.9}, "q8_0": {"type": "Q8_0", "bpw": 8.5}},
+   "default_quant": "q4_k_m"
+  }
+ }
+}

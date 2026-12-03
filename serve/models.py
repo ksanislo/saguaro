@@ -998,6 +998,8 @@ def quant_label(cfg: dict, path: Path) -> str:
     ek = maya_quants.ernie_key(cfg)                    # (ERNIE on saguaro-ds4: its tier, the model in the name line)
     if ek:
         return str(maya_quants.ERNIE_QUANTS.get(ek, ek))
+    if maya_quants.qwen4_key(cfg):                     # (Qwen4 on saguaro-qfn: its quant's type, "Q4_K_M")
+        return str(maya_quants.qwen4_names(maya_quants.qwen4_key(cfg))[1] or maya_quants.qwen4_key(cfg))
     what = maya_quants.tier(fam, key) or maya_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
     return str(what or key or config_names.bare(path.stem).removesuffix("-hip"))
 

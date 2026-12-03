@@ -76,6 +76,9 @@ QUANT_SAMPLING = {("glm", "Maya-XS"): {"temperature": 0.7, "top_p": 0.95, "min_p
 def model_defaults(cfg: dict) -> tuple:
     """(sampling, reasoning_effort): a config's model's own defaults (MODEL_DEFAULTS by its family, the quant's own
     sampling where it has one: QUANT_SAMPLING), copies."""
+    if qwen4_key(cfg):                                 # (Qwen4 on saguaro-qfn: the catalog's, not Flash-Next's)
+        cat = qwen4_catalog()
+        return dict(cat.get("sampling") or MODEL_DEFAULTS["qfn"][0]), cat.get("effort") or "high"
     fam = family_of(cfg)
     key = IK2_MINI if fam == "ik2" and is_ik2_mini(cfg) else fam     # (upstream's model_key: this tree has no GLM-5.3
     sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["glm"])  #  (744B) beside its Flash, so no "glm53" key;
@@ -236,6 +239,66 @@ QFN_SETUP_IDS = {GSQ_IQ3_S: "qwen3.8-flash-next-iq3_s", GSQ_CODER_IQ1_M: "qwen3.
 def qfn_setup_id(key: str) -> str:
     """A Qwen3.8-Flash-Next quant's setup id (qwen3.8-flash-next-ud-q4_k_xl)."""
     return QFN_SETUP_IDS.get(key, "qwen3.8-flash-next-" + key)
+# Qwen4 (tools/qwen4/models.json, tools/qwen4_fit.py) on saguaro-qfn, the qwen4exp graph: its configs are QFN's
+# family (one engine, its settings and pages), the model named by the installer record's "qwen4_model" and
+# "qwen4_quant" (as ERNIE's on saguaro-ds4); its key here "<model>-<quant>" ("35b-a3b-q4_k_m")
+QWEN4 = "Qwen4"
+SHOWN["qwen4"] = QWEN4
+QWEN4_IDS = ("qwen4", "qwen-4")
+
+
+def qwen4_catalog() -> dict:
+    import json
+    return json.loads((Path(__file__).resolve().parent / "qwen4" / "models.json").read_text(encoding="utf-8"))
+
+
+def qwen4_split(key: str | None) -> tuple:
+    """"35b-a3b-q4_k_m" -> ("35b-a3b", "q4_k_m"); (None, None) for a key the catalog does not have."""
+    models = qwen4_catalog()["models"]
+    for m in sorted(models, key=len, reverse=True):
+        if key and str(key).lower().startswith(m + "-") and str(key)[len(m) + 1:].lower() in models[m]["quants"]:
+            return m, str(key)[len(m) + 1:].lower()
+    return None, None
+
+
+def qwen4_key(cfg_or_inst: dict) -> str | None:
+    """The "<model>-<quant>" key of a Qwen4 config (its installer record names qwen4_model), else None."""
+    inst = cfg_or_inst.get("installer") if "installer" in cfg_or_inst else cfg_or_inst
+    if not isinstance(inst, dict) or not inst.get("qwen4_model"):
+        return None
+    return f"{inst['qwen4_model']}-{inst.get('qwen4_quant') or ''}".lower().rstrip("-")
+
+
+def qwen4_names(key: str | None) -> tuple:
+    """(the model's name, the quant's type) of a Qwen4 key: ("Qwen4-35B-A3B", "Q4_K_M"); (None, None) if unknown."""
+    m, q = qwen4_split(key)
+    if m is None:
+        return None, None
+    e = qwen4_catalog()["models"][m]
+    return e["name"], e["quants"][q]["type"]
+
+
+def qwen4_setup_id(model: str, quant: str | None = None) -> str:
+    """A Qwen4 file set's setup id: "qwen4-35b-a3b" (its default quant) or "qwen4-35b-a3b-q8_0"."""
+    e = qwen4_catalog()["models"][model]
+    return f"qwen4-{model}" + ("" if quant in (None, e["default_quant"]) else f"-{quant}")
+
+
+def qwen4_resolve(low: str) -> tuple | None:
+    """("qwen4", key or None) for a Qwen4 name: qwen4 (asked), qwen4-27b, qwen4-35b-a3b-q8_0, Qwen4-35B-A3B,
+    Qwen4-35B-A3B-Q8_0 (any case); None otherwise."""
+    if low in QWEN4_IDS:
+        return "qwen4", None
+    for m, e in qwen4_catalog()["models"].items():
+        for head in (f"qwen4-{m}", e["name"].lower()):
+            if low == head:
+                return "qwen4", f"{m}-{e['default_quant']}"
+            for q, qe in e["quants"].items():
+                if low in (f"{head}-{q}", f"{head}-{qe['type'].lower()}"):
+                    return "qwen4", f"{m}-{q}"
+    return None
+
+
 # Inkling-2-Small (594B, the same engine and family): its GGUF (peasantsmith/Inkling-2-Small-GGUF, tools/ik2/
 # download.json's "small") - one more file set of the family, with its own name, config and defaults (model_key "ik2")
 IK2_SMALL = "Inkling-2-Small"
@@ -306,6 +369,9 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     bare tier.  Files that are not a Maya quant by their own name ("DeepSeek V4.1 · UD-Q8_K_XL"); no key: the model."""
     if key in QFN_QUANTS and family == "qfn":        # (the model itself on saguaro-qfn: its own name, not CYBER-FROST)
         return f"{QFN_SHOWN}{SEP}{QFN_QUANTS[key]} ({QFN_ENGINE})" + (f" ({gb:.0f} GB)" if gb else "")
+    if family == "qwen4" or (family == "qfn" and qwen4_split(key)[0]):   # (Qwen4: the model's own name, its quant)
+        name, quant = qwen4_names(key)
+        return (f"{name}{SEP}{quant}" if name else QWEN4) + (f" ({gb:.0f} GB)" if gb else "")
     name = SHOWN.get(family, family)
     what = tier(family, key) or OTHERS.get((family, key)) or key
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
@@ -315,6 +381,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     """A Maya quant's config name under the scheme (maya-minimax-maya-xs), or None where the config keeps the name it
     always had (GLM's maya-<download>.json, DeepSeek's maya-ds4.json, MiniMax's EXL3 maya-mm3.json - installs and
     their run scripts point at them).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
+    if family == "qwen4" or (family == "qfn" and qwen4_split(key)[0]):
+        return f"maya-qwen4-{key}" if qwen4_split(key)[0] else None
     if family == "qfn":
         # (Qwen3.8-Flash-Next on saguaro-qfn: its own family; CYBER-FROST's config keeps the name it always had -
         #  installs and their run scripts point at maya-cyber-frost[-hip].json)
@@ -341,6 +409,9 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     for k in glm_downloads:
         if low == k.lower():
             return "glm", k
+    q4 = qwen4_resolve(low)
+    if q4 is not None:
+        return q4
     if low in QWEN_IDS:
         return "qfn", CYBER_FROST_QUANT              # (CYBER-FROST on saguaro-qfn now - every old id still taken)
     if low in QFN_IDS:
@@ -416,6 +487,8 @@ def config_key(cfg: dict) -> str | None:
         return inst.get("ds4_quant") or "exl3"
     if fam == "minimax":
         return inst.get("mm3_quant") or "exl3"
+    if fam == "qfn" and qwen4_key(inst):              # (Qwen4 on saguaro-qfn: "<model>-<quant>")
+        return qwen4_key(inst)
     if fam == "qfn":
         q = inst.get("qwen_quant")                     # (a not-yet-migrated CYBER-FROST config says "q5_k_m")
         return CYBER_FROST_QUANT if q == "q5_k_m" else q
@@ -439,6 +512,8 @@ def config_label(cfg: dict) -> str | None:
     ek = ernie_key(cfg)                                # (ERNIE on saguaro-ds4: its own line, not DeepSeek's)
     if ek:
         return f"{ERNIE} · {ERNIE_QUANTS.get(ek, ek)}"
+    if qwen4_key(cfg):
+        return shown("qwen4", qwen4_key(cfg))
     return shown(family_of(cfg), config_key(cfg))
 
 
@@ -461,6 +536,8 @@ def quant_name(family: str, key: str | None) -> str:
     never prettified, so "Q8_0" stays "Q8_0"."""
     if family == "qfn" and key in QFN_QUANTS:
         return QFN_QUANTS[key]
+    if family in ("qwen4", "qfn") and qwen4_split(key)[0]:
+        return qwen4_names(key)[1]
     return str(tier(family, key) or OTHERS.get((family, key))
                or OTHER_QUANTS.get((family, str(key).lower())) or key or "")
 
@@ -480,6 +557,9 @@ def display_names(cfg: dict) -> tuple:
         ek = ernie_key(cfg)                            # (ERNIE-5.5-Flash on saguaro-ds4: its own card, not DeepSeek's)
         if ek:
             return ERNIE.replace("-", " "), ERNIE_QUANTS.get(ek, ek)
+        name, quant = qwen4_names(qwen4_key(cfg))      # (Qwen4 on saguaro-qfn: "Qwen4 35B A3B", "Q4_K_M")
+        if name:
+            return name.replace("-", " "), quant
         key = config_key(cfg)
         if key is not None:
             return pretty_name(fam), quant_name(fam, key)
