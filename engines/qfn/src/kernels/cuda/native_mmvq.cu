@@ -3598,12 +3598,20 @@ namespace {
 // native_mmvq_sm61_q8il_taken() > 0 proves the kernel ran.  Counted when the launch is issued, not before.
 std::atomic<unsigned long long> g_q8il{0};
 void q8il_note() {
+    // Named for the card that took it.  Only cc 6.1 has Q8_0 rows, so the P40 reads exactly the line the docs quote
+    // while a test forcing type-8 rows elsewhere (SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune) says which card and
+    // where the rows came from, instead of claiming the P40's switch on an A4000.
     const unsigned long long n = g_q8il.fetch_add(1, std::memory_order_relaxed);
+    const int cc = il_cc();
+    char card[12] = "sm61";
+    if (cc != 61) std::snprintf(card, sizeof card, "cc%d", cc);
+    const char* why = cc == 61 ? " (SAGUARO_SM61_Q8IL=0 turns it off)"
+                               : " (a test's SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune, not this card's table)";
     if (n == 0)
-        std::fprintf(stderr, "saguaro q8 rows sm61: on - batched Q8_0 decode rows run the interleaved dp4a "
-                             "kernel (SAGUARO_SM61_Q8IL=0 turns it off)\n");
+        std::fprintf(stderr, "saguaro q8 rows %s: on - batched Q8_0 decode rows run the interleaved dp4a kernel%s\n",
+                     card, why);
     else if (n % 8192 == 0)
-        std::fprintf(stderr, "saguaro q8 rows sm61: %llu calls\n", n);
+        std::fprintf(stderr, "saguaro q8 rows %s: %llu calls\n", card, n);
     std::fflush(stderr);
 }
 }  // namespace
