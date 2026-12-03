@@ -646,9 +646,15 @@ struct ServeLines {
                                              //  never reuses one, so a name none of them holds is gone)
         if (cut_flags.count(rid) || pending_rids.count(rid)) return true;
         const std::string pat = " rid=" + std::to_string(rid);
-        for (const std::string& l : q)
-            if ((l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) && l.find(pat) != std::string::npos)
-                return true;
+        for (const std::string& l : q) {
+            if (l.rfind("GEN ", 0) != 0 && l.rfind("GENI ", 0) != 0) continue;
+            // (" rid=5" is a substring of " rid=50": the token must END at a non-digit - a space or the line's
+            //  end - or rid 5 would answer for a queued rid 50 and its dead name would sit in the lists again)
+            for (size_t p = l.find(pat); p != std::string::npos; p = l.find(pat, p + 1)) {
+                const size_t e = p + pat.size();
+                if (e == l.size() || l[e] < '0' || l[e] > '9') return true;
+            }
+        }
         return false;
     }
     bool stopped(long long rid) {
