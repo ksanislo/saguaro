@@ -16,6 +16,7 @@
 // cudaOccupancyMaxActiveBlocksPerMultiprocessor over the real scan kernel (a cc-75+ card that cannot keep one
 // block resident refuses too), and gdn_rec_parity (T = 1..32768 against gdn_rec_kh_kernel within 1e-4, plus
 // --bench) is its proof on the card.
+#pragma once
 
 #include <cstdint>
 
