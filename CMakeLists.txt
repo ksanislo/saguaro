@@ -997,7 +997,7 @@ int main() {
     # X11: the tuned dense Q6_K GEMV (q6k_mmv_kernel, SAGUARO_DS4_Q6K_MMV) against the generic low-bit GEMV on the
     # card: the outputs bit for bit and each arm's time at the DS4 dense shapes (needs a GPU, no model; built by
     # name - the manager's T4 / P40 check for the plan)
-    add_executable(ds4_q6k_mmv_bench EXCLUDE_FROM_ALL tests/ds4_q6k_mmv_bench.cu src/ds4/ds4_iq.cu)
+    add_executable(ds4_q6k_mmv_bench EXCLUDE_FROM_ALL tests/ds4_q6k_mmv_bench.cu tests/ds4_q6k_mmv_bench_pdl.cpp src/ds4/ds4_iq.cu)
     # include/ for ds4_iq.cu's and ds4_q6k_mmv.hpp's maya/ headers (lane_xor, f16_bits, the HIP arm's moe_mmq -
     # nothing linked supplies them: maya_mmq's include dirs are PRIVATE), src/ds4 for the ds4 headers by name
     target_include_directories(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml
