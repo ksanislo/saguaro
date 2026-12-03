@@ -1633,6 +1633,11 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(qwen35_sampling_test PRIVATE include)
   add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
 
+  # Q36-P3: the q36 serve loop's control lines (the stdin reader's PAUSE / QUIT rule, src/qwen35/q36_serve_wire.hpp);
+  # header-only, CPU - the same shape as the sampler test above and src/ds4/ds4_serve_wire.hpp's test
+  add_executable(q36_serve_wire_test src/qwen35/q36_serve_wire_test.cpp)
+  add_test(NAME q36_serve_wire_test COMMAND q36_serve_wire_test)
+
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
   # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
