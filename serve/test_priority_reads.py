@@ -12,9 +12,14 @@ the night's tally by priority.
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import sys
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,8 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (  # noqa: E402
-    ByteTokenizer, MockEngine, Service,
-    apply_model_priority, model_priority_suffix, priority_reads_on,
+    ByteTokenizer, MockEngine, RequestStat, Service, serve,
+    apply_model_priority, model_priority_suffix, priority_reads_on, queue_wait_ms,
     prio_bucket, prio_log, prio_note, prio_rate,
     PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW,
 )
@@ -195,6 +200,90 @@ class PrioMetrics(unittest.TestCase):
         s._note_prio(99, 10, 100.0, 5, 50.0)              # a level outside the three (never resolved)
         self.assertEqual(s.prio_stats["normal"]["requests"], 1)
         self.assertEqual(s.prio_stats["high"]["requests"], 0)
+
+
+class QueueWait(unittest.TestCase):
+    """Review F1: the wait the tally books is the QUEUE wait - the FIFO entry (`queued_at`) to the engine take
+    (`started`) - never `engine_t0`, the read leg's clock, which is re-based on every resumed read leg."""
+
+    def test_entry_to_take_is_the_wait(self):
+        s = RequestStat()
+        s.queued_at, s.started, s.engine_t0 = 100.0, 103.5, 103.6   # 3.5 s in the queue; its read leg opens after
+        self.assertEqual(queue_wait_ms(s), 3500.0)
+
+    def test_engine_t0_does_not_move_it(self):
+        # a read paused and resumed far from its take: the queue wait stands, the read-leg clock would book minutes
+        s = RequestStat()
+        s.queued_at, s.started, s.engine_t0 = 100.0, 100.25, 140.0
+        self.assertAlmostEqual(queue_wait_ms(s), 250.0)
+
+    def test_no_take_no_wait(self):
+        s = RequestStat()
+        s.queued_at = 100.0                               # queued but never taken (a cancel while waiting)
+        self.assertIsNone(queue_wait_ms(s))
+        s.started = s.queued_at                           # not strictly after the entry: no wait to book
+        self.assertIsNone(queue_wait_ms(s))
+
+
+class MetricsSnapshot(unittest.TestCase):
+    """Review F5: the GET /metrics totals snapshot carries the buckets (the helper tests above never went
+    through `metrics()`)."""
+
+    def test_totals_carry_by_priority(self):
+        s = svc()
+        s._note_prio(PRIORITY_HIGH, 100, 2000.0, 600, 400.0, 120.0)
+        by = s.metrics()["totals"]["by_priority"]
+        self.assertEqual(set(by), {"high", "normal", "low"})
+        self.assertEqual(by["high"]["requests"], 1)
+        self.assertEqual(by["high"]["wait_ms_mean"], 120)
+        self.assertEqual(by["normal"]["requests"], 0)
+        self.assertIsNone(by["normal"]["wait_ms_mean"])   # nothing waited: no mean, not zero
+
+
+class HttpWiring(unittest.TestCase):
+    """Review F5: the wiring the helper tests do not reach, over a real socket - the handler-level model-id strip
+    on the chat routes, the `prio=` tag on the `done:` line, and the /metrics `by_priority` tally of a request
+    that came in as "<model>:HIGH"."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(cls.tok, "</think>\n\nhello there", max_context=CTX), cls.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+
+    def test_a_suffixed_id_runs_stripped_and_is_booked_high(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            req = urllib.request.Request(
+                self.base + "/v1/chat/completions",
+                data=json.dumps({"model": "m:HIGH", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                out = json.loads(r.read())
+            self.assertIn("choices", out)                 # the loaded model answered: the id still matched, stripped
+            deadline = time.time() + 5                    # the done: line is written in the handler's finally
+            while "prio=" not in buf.getvalue() and time.time() < deadline:
+                time.sleep(0.05)
+        line = buf.getvalue()
+        self.assertIn("done:", line)
+        self.assertIn("prio=high", line)                  # the model-id suffix, not the normal default
+        by = None
+        deadline = time.time() + 5                        # (/metrics: the tally the night's split reads)
+        while time.time() < deadline:
+            with urllib.request.urlopen(self.base + "/metrics", timeout=15) as r:
+                by = json.loads(r.read())["totals"]["by_priority"]
+            if by["high"]["requests"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual(by["high"]["requests"], 1)       # booked at the level the suffix asked for
+        self.assertEqual(by["normal"]["requests"], 0)
+        self.assertEqual(by["high"]["waits"], 1)          # its queue wait booked too (F1: entry to take)
 
 
 if __name__ == "__main__":

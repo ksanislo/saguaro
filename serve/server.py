@@ -503,6 +503,17 @@ def prio_rate(b: dict) -> dict:
     return out
 
 
+def queue_wait_ms(stat) -> "float | None":
+    """The queue wait P4 step 4 books (review F1): from the request's ENTRY into the FIFO (`queued_at`) to the
+    engine TAKING it (`started`, stamped where it left the queue) - the wait the 8-agent priority split needs.
+    NOT `engine_t0`: that is the read LEG's start, set on the first read step and re-based on every resumed leg -
+    booking against it measures the take-to-read-start time (~0 ms, None on engines without the read-start hook)
+    and grows with the read's pauses, not with the queue."""
+    if stat.started and stat.queued_at and stat.started > stat.queued_at:
+        return (stat.started - stat.queued_at) * 1000.0
+    return None
+
+
 def prio_log(by: dict) -> str:
     """One INFO line splitting the running tally by priority, for the 8-agent test to read out of the log."""
     parts = []
@@ -7651,8 +7662,8 @@ class Service:
                     # carries a "glm:high" model id too), its decode ms and read tokens over the read's own time, and
                     # its queue wait (from the request's start to the engine taking it).
                     _p_read_ms = eng_read[1] if eng_read and eng_read[1] > 0 else (last.get("prompt_ms") or 0.0)
-                    _p_wait = (stat.engine_t0 - my_started) * 1000.0 \
-                        if stat.engine_t0 and stat.engine_t0 > my_started else None
+                    _p_wait = queue_wait_ms(stat)     # (F1: the FIFO's entry-to-take span; engine_t0 is the read
+                    #  leg's clock - re-based on every resumed leg - and my_started is already the take)
                     self._note_prio(request_priority(sampling), n, last.get("decode_ms"), read_n,
                                     _p_read_ms, _p_wait)
                     fresh = getattr(self.engine, "last", None)
