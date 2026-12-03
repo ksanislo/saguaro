@@ -98,7 +98,10 @@ Wiring:
   checkpoints at all". While the knob is on, `--prompt-cache N` no longer caps the chain's size (it still caps it in
   the off mode, and the parked-RAM budget `--conversation-cache-mib` plus the save/park RAM floors bound reality).
 - **Batch slots**: `slot_grid_settle` (`src/program/generate.cpp:17618-17645`) keeps the slot's old points under the
-  same rule (a slot keeps points even with `SAGUARO_SLOT_GRID` off - which the spread rule replaces); a slot read
+  same rule (a slot keeps points even with `SAGUARO_SLOT_GRID` off - which the spread rule replaces); it orders its
+  candidates by length before the walk, because the rule anchors its targets at the deepest item and the slot's chain
+  is not length-ordered (a read appends its grid points and then the message / turn checkpoints) - the hand-off copy
+  sorts for the same reason; a slot read
   saves the grid positions that hold a target via `spread_grid_new`
   (`include/strata/program/slot_grid.hpp:72-86`, called at `src/program/generate.cpp:17982`) - multiples of
   `--prompt-cache-every` whose window contains a multiple of the spacing, so at the defaults (16384 | 32768) the
@@ -117,6 +120,20 @@ Wiring:
   with no allocation, because the reclaim runs where allocating is what must not happen. The read limits raise
   `max_checkpoints` to `core::spread_max_checkpoints` (`include/strata/core/conversation_cache.hpp:117`;
   `session_max_ckpt_count`, `src/program/generate.cpp:330`) so a file the writer wrote is never refused.
+
+  **The three writers, and the review's finding 1**: a file's set is what its writer hands the capture. The `SAVE
+  <path>` command always did (`session_save_checkpoints`, `src/program/generate.cpp:20628`); the background writer of
+  a parked image reduces the image's whole chain at the write (`deepest_checkpoint_only`); but the two automatic
+  writers - the low-RAM spill (`spill_from`) and the per-turn save (`turn_capture`, `SAGUARO_TURN_SAVE` on by
+  default), which is what a `--session-dir` box actually restarts into - pre-selected `session_deepest_checkpoint`'s
+  ONE checkpoint, so the spread branch of `session_checkpoint_indexes`/`picks_of` was unreachable there and a long
+  conversation restored after a restart came back with the one checkpoint §1.4's "same hole, deeper" describes.
+  `disk_checks_of` (`src/program/generate.cpp:11225`) now picks the set at both call sites, asked through the same
+  RAM preflight a SAVE runs (`SessionSaveLive` of the place being written, `--conversation-cache-min-free-mib`
+  floor); when the host cannot hold ~T/spacing checkpoints the file still gets the deepest one alone - what these two
+  writers wrote before, so a low-RAM spill never loses a conversation to the fix - with one line saying so. A
+  layer-split park's spill is unchanged: while that park runs its chain lives in the split, so its spill writes the
+  live state alone, checkpoints included none, exactly as before.
 
 Memory, why 32768 and why linear: a conversation of T tokens keeps ~T/32768 + 2 points, i.e. ~118 MB per 32K tokens
 - 208K tokens: 8 points ~ 945 MB on top of that conversation's ~3 GB parked image (+20%; the log's entry 3 parked at
@@ -148,6 +165,13 @@ final on both paths:
 - a batch admission: `src/program/generate.cpp:17938-17946`, against the conversation its own slot holds (the 15:32
   shape), skipped when the admission copied its start from another idle slot (which raises the resume itself).
 
+Two things the review noted and the plan keeps: the note is NOT gated by `SAGUARO_CKPT_SPREAD` - step 3 asked for an
+unconditional diagnostic, so the OFF mode's "unchanged" claim is about retention only - and the main-read snapshot is
+the deepest of every source the read was matched against, so a genuinely new 60K prompt beside a parked 200K one logs
+a line with an LCP near 0 on every request (open question 1: gate it on the entry that claims the conversation). Its
+cost stays one copy of a `std::vector<int32_t>` (<= ~830 KB at 208K) per >= 50K request and no token walk unless the
+condition holds.
+
 ## Files changed
 
 `engines/qfn/include/strata/core/conversation_cache.hpp`, `.../core/conversation_file.hpp`,
@@ -174,10 +198,23 @@ final on both paths:
 | `conv_cache_test` | PASS | `token_lcp` (differ / identical / empty / one ends) and the note's condition (fires at 99999 reused of 200000, silent at half and below 50K) |
 | `slot_grid_test` | 25 checks OK | `spread_grid_new`: the 16384-multiples that hold a 32768 target, a turn between targets saves none, a spacing that is not a multiple covers every window, `held` not offered twice |
 
-`git status` clean; five commits: `23b686bb4` (step 2), `179450860` (step 3), `00d54c5cd` (docs),
-`2c63a69f9`/`...` test pins + fixes (see `git log`). **No GPU was touched**: no CUDA/HIP toolkit exists in this
-environment, nothing engine-shaped was compiled or run, no server, no `nvidia-smi`. `serve/qfn_engine.py` untouched
-and owed no re-extraction (`tools/saguaro/extract_qfn_engine.py` roots are `engines/qfn/serve/server.py`, unchanged).
+`git status` clean; the work's commits: `23b686bb4` (step 2), `179450860` (step 3), `00d54c5cd` (docs),
+`1449ebea9`/`fa8cbab50` (the file pick and the root pin), plus the review's fixes `b7815aa55`..`129cb2160`
+("q11 fix 1..4 of the review", each with its CPU runs) - see `git log`. **No GPU was touched**: no CUDA/HIP toolkit
+exists in this environment, nothing engine-shaped was compiled or run, no server, no `nvidia-smi`.
+`serve/qfn_engine.py` untouched and owed no re-extraction (`tools/saguaro/extract_qfn_engine.py` roots are
+`engines/qfn/serve/server.py`, unchanged).
+
+After the review the named modules were re-run, one at a time, with the fixes in - `conversation_cache_test` 4841
+(its spread block gained the ordering case finding 2 needed), `slot_grid_test` 25, `conversation_file_test` 238
+(`-DSTRATA_NO_RLIMIT_TEST`), `session_save_reclaim_test` 124, `session_log_test` 73, `turn_save_test` 97,
+`session_dir_test` 86, `conv_cache_test` PASS - the `SAGUARO_*`-pinning suites still pin `SAGUARO_CKPT_SPREAD=0` at
+`main()`'s start, so their one-checkpoint expectations still describe the off rule. Their scratch folders stay inside
+the worktree (`TMPDIR=./scratch`: `session_dir_test`/`turn_save_test`/`session_log_test` write their folders under the
+temp dir). `engines/qfn/src/program/generate.cpp` cannot be compiled anywhere in this worktree - `strata/core/
+session.hpp` includes `<cuda_runtime.h>`, which exists only outside it - so its syntax belongs to the manager's
+`ctest` build; the CPU-visible signatures the fixes call are pinned in `scratch/check_disk_checks_api.cpp`, and what
+each fix changed (or why nothing did) is in `FIX-REPORT.md`.
 
 ## Manager's card-test list (CPU-only here, so these are unverified on hardware)
 
@@ -187,9 +224,13 @@ and owed no re-extraction (`tools/saguaro/extract_qfn_engine.py` roots are `engi
    ~40% depth. Expect exactly ONE `saguaro serve: batch slot N: a ...-token prompt reuses ... first difference at P:
    prompt token X, conversation token Y` line and a re-read of ~32K or less (before: `0 reused`, ~200K re-read).
 3. The same on the solo/main-session path (no `--batch`): the line reads `the main session's read`.
-4. Session files: save the long conversation, restart, return with the mid-history edit - the restored chain must
-   hold the spread points (`session saved N tokens, K of M checkpoints` with K > 1 now) and the resume must be near
-   the edit; check the append (v3) path too.
+4. Session files, BOTH writers: (a) `SAVE <path>` - its `session saved N tokens, K of M checkpoints` line is that
+   command's only, and K must be > 1 now; (b) the automatic flow the review caught - grow a long conversation in one
+   slot or the main session, let the per-turn save (or a park that spills, low RAM) write it, then restart the server
+   and return with a mid-history edit: the restored chain must hold the spread points, so the resume lands near the
+   edit instead of at 0 (a one-checkpoint file shows as a full re-read with the rewrite note naming an LCP near the
+   edit). Check the append (v3) file and the plain (v1/v2) file, and `SAGUARO_CKPT_SPREAD=0` as the A/B baseline;
+   under RAM pressure expect one `session dir: spill|turn save carries the deepest checkpoint of N (...)` line.
 5. RAM watch: several parked long conversations - parked images now carry ~T/32768 checkpoints (~118 MB each at this
    geometry) instead of one, so watch `parked=`, `snapshot_bytes=` and the `make_room`/`session_save_checkpoints`
    refusals against the `--conversation-cache-mib` budget; `SAGUARO_CKPT_SPREAD=0` is the A/B baseline.
