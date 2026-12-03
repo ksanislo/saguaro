@@ -9462,7 +9462,7 @@ def qwen4_about() -> str:
     rel = [Q4F.model(k)["name"] for k in Q4F.released()]
     return ("Qwen's Qwen4 family on saguaro-qfn (the qwen4exp graph Qwen3.8-Flash-Next showed): Qwen4-35B-A3B (MoE, 3B "
             "active a token: one 16 GB card with the experts that do not fit in RAM) and Qwen4-27B (dense: all of it "
-            "in one GPU's VRAM, 24 GB for Q4_K_M), and the Flash-sized Qwen4 when it is out - made on this PC from "
+            "in VRAM - one 24 GB card or two 16 GB ones), and the Flash-sized Qwen4 when it is out - made on this PC from "
             "Qwen's own repo (download, convert, quantize: tools/qwen4_dayone.py); NVIDIA and AMD on Linux; thinking "
             "levels and tool calls; text only (no Qwen4 picture reader in llama.cpp yet). Released: "
             + (", ".join(rel) if rel else "none yet") + ".")
@@ -9577,36 +9577,75 @@ def qwen4_tokenizer_step(a, d: Path, files: list) -> Path:
     return out
 
 
+def pci_numa(g: dict) -> int | None:
+    """A GPU's NUMA node from sysfs (nvidia-smi's bus id "00000000:3B:00.0" -> /sys/bus/pci/devices/0000:3b:00.0);
+    None where it is not known (one socket, not Linux)."""
+    bus = str(g.get("pci") or "").lower()
+    if not bus:
+        return None
+    dom, _, rest = bus.partition(":")
+    try:
+        n = int((Path("/sys/bus/pci/devices") / f"{dom[-4:]}:{rest}" / "numa_node").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def qwen4_engine_path(m: str, files: list) -> dict:
+    """saguaro-qfn --print-path of the GGUF: the engine's own word on its path (compiled / runtime); a file it refuses
+    stops the setup with its reason; an engine that cannot say falls back to the catalog's path."""
+    info = Q4F.print_path(qfn_exe(), files[0])
+    if info.get("path") == "refused":
+        fail(f"saguaro-qfn refuses {files[0].name}: {info.get('reason') or 'no reason given'}",
+             "another quant or model - or tell us the file's dims (saguaro-qfn --print-path prints them)")
+    if info.get("path") not in ("compiled", "runtime"):
+        info = {**info, "path": Q4F.path_of(m)}
+        warn(f"{info.get('reason') or 'the engine did not name its path'} - the catalog's: {info['path']}")
+    ok(f"engine path: {info['path']}" + (f" ({info['row']})" if info.get("row") else ""))
+    return info
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
-                       d: Path, prev: dict) -> Path:
-    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script.  saguaro-qfn picks its path from the GGUF:
-    the compiled one (Flash-Next's shape) takes QFN's pack, args and tuning keys and a layer split; the runtime one
-    (every other size, the q36 driver) takes --native alone - no pack, one conversation, a dense model on one GPU.
-    No drafting and no pictures on either yet."""
+                       d: Path, prev: dict, info: dict | None = None) -> Path:
+    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
+    compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
+    GGUF alone: a MoE on one GPU (the experts that do not fit computed on the CPU), a dense model split across one
+    peer group with --split-gpus N (one conversation then), else "parallel" conversations.  No drafter, no pictures."""
     step(9, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
     dense = e["kind"] != "moe"
-    rt = Q4F.runtime(m)
+    path = (info or {}).get("path") or Q4F.path_of(m)
+    rt = path == "runtime"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     var = d / "var"
     (var / "sessions").mkdir(parents=True, exist_ok=True)
-    cards = pc["gpus"][:Q4F.max_cards(m)]
+    cards = pc["gpus"][:Q4F.max_cards(m, path)]
+    if rt and dense and len(cards) > 1:
+        peers = Q4F.peer_group(cards, pci_numa)        # (one socket pair: the split's peer copies work there)
+        if Q4F.has_ple(info or {}):                    # (the engine refuses a dense file with PLE under a split)
+            peers = peers[:1]
+        cards = peers
     if len(cards) < len(pc["gpus"]):
-        warn(f"{e['name']} runs on one GPU (the runtime path has no layer split for a dense model): GPU "
-             f"{cards[0]['index']}")
-    split = Q4F.layer_split(m, cards)
+        warn(f"{e['name']} runs on " + " + ".join(f"GPU {g['index']}" for g in cards) +
+             (" (the runtime path: a MoE on one GPU, its other experts on the CPU)" if rt and not dense else
+              " (one peer group: the split's copies go card to card)" if rt else ""))
+    split = None if rt else Q4F.layer_split(m, cards)
+    split_gpus = len(cards) if rt and dense and len(cards) > 1 else 0
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
     if rt:                                             # (the q36 driver: its own flags only)
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
+        if split_gpus:
+            args += ["--split-gpus", str(split_gpus)]
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
-        par = 1
-        if (getattr(a, "parallel", None) or 1) > 1:
-            warn(f"answers at once: 1 - {e['name']} runs on the engine's runtime path, one conversation at a time")
+        par = getattr(a, "parallel", None) or old.get("parallel") or 1
+        if split_gpus and par > 1:
+            warn(f"answers at once: 1 - a split across {split_gpus} GPUs runs one conversation at a time")
+            par = 1
     else:
         args = ["--pack", str(pack), "--native", str(files[0])]
         if not dense:
@@ -9637,7 +9676,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if a.api_key:
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": e.get("path") or "compiled",
+    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -9672,9 +9711,6 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if f["where"] == "ssd":
         warn("most experts are read from the SSD as they route here: expect slow answers")
     ok("text only: llama.cpp has no Qwen4 picture reader yet; no drafter yet")
-    if Q4F.runtime(m):
-        ok("the engine's runtime path (the q36 driver): one conversation at a time" +
-           (", one GPU" if e["kind"] != "moe" else "") + ", no pack to build")
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
@@ -9692,9 +9728,13 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
-    pack = (qwen4_tokenizer_step(a, d, files) if Q4F.runtime(m) else
+    info = qwen4_engine_path(m, files)                 # (the engine's word: pack or no pack)
+    if info["path"] == "runtime":
+        ok("the engine's runtime path (the q36 driver): no pack to build" +
+           (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
+    pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
             qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (7, 8: no pictures, no drafter yet)
-    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev)   # 9
+    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info)   # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen3.8-Flash-Next on a Mac

@@ -213,6 +213,8 @@ def main(argv=None) -> int:
                     help="clone / fetch / check out the pinned commit there and build llama-quantize (CPU only)")
     ap.add_argument("--any-llama", action="store_true", help="convert with a checkout other than the pinned commit")
     ap.add_argument("--python", default=sys.executable, help="the Python with llama.cpp's converter requirements")
+    ap.add_argument("--engine", default=str(ROOT / "build" / "qfn" / "saguaro-qfn"),
+                    help="saguaro-qfn, asked each quant's path (--print-path: compiled = with a pack, runtime = none)")
     ap.add_argument("--keep-bf16", action="store_true", help="keep the BF16 GGUF the quants are made from")
     ap.add_argument("--setup", action="store_true", help="then run the setup for the first quant (its config)")
     ap.add_argument("--dry-run", action="store_true", help="print the steps, download / convert / write nothing")
@@ -285,19 +287,34 @@ def main(argv=None) -> int:
         if not a.dry_run:
             bf16.unlink(missing_ok=True)
 
-    plan.say("5. record")
+    plan.say("5. the engine's path (saguaro-qfn --print-path)")
+    paths = {}
+    engine = Path(a.engine)
+    for q, dst in made:
+        if a.dry_run or not engine.is_file():
+            plan.say(f"  {'would run' if engine.is_file() else 'later (no engine built yet)'}: {engine} "
+                     f"--print-path {dst}" + ("" if engine.is_file() else f" - the catalog says {m.get('path')}"))
+            continue
+        info = F.print_path(engine, dst)
+        paths[q] = info
+        plan.say(f"  {dst.name}: {info.get('path')}" + (f" - {info['reason']}" if info.get("reason") else ""))
+        if info.get("path") == "refused":
+            raise SystemExit(f"saguaro-qfn refuses {dst.name}: {info.get('reason')}")
+
+    plan.say("6. record")
     rec = {"model": key, "name": m["name"], "source": a.source, "revision": a.revision if repo else None,
            "llama_cpp": head, "quants": {}}
     for q, dst in made:
         if a.dry_run:
             plan.say(f"  would record {dst.name}: size and sha256")
             continue
-        rec["quants"][q] = {"file": dst.name, "size": dst.stat().st_size, "sha256": sha256(dst)}
+        rec["quants"][q] = {"file": dst.name, "size": dst.stat().st_size, "sha256": sha256(dst),
+                            "engine_path": (paths.get(q) or {}).get("path")}
     if not a.dry_run:
         (out / "qwen4-dayone.json").write_text(json.dumps(rec, indent=1), encoding="utf-8")
         plan.say(f"  {out / 'qwen4-dayone.json'}")
 
-    plan.say("6. the setup (pack, engine, config)")
+    plan.say("7. the setup (pack or tokenizer, engine, config; no drafter for Qwen4)")
     setup = [sys.executable, ROOT / "saguaro.py", "--setup", "--model", f"qwen4-{key}-{quants[0]}",
              "--gguf-dir", out, "--yes"]
     if a.setup:

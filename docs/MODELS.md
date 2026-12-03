@@ -367,14 +367,18 @@ in place (`--gguf-dir`).
 
 | Model | Kind | Engine path | Quants (default first) | --model id |
 | --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B | MoE: 40 layers, 512 experts (10 a token), hidden 2048 | runtime | Q4_K_M · Q8_0 | `qwen4-35b-a3b` / `-q8_0` |
-| Qwen4-27B | dense: FF 12288, every weight on the card | runtime, one GPU | Q4_K_M · Q6_K · Q8_0 | `qwen4-27b` / `-q6_k` / `-q8_0` |
-| Qwen4-Flash (placeholder name) | MoE, Flash-Next sized: 48 layers, 512 experts, hidden 2560 | compiled | Q4_K_M · Q8_0 | `qwen4-flash` |
+| Qwen4-35B-A3B | MoE: 40 layers, 512 experts (10 a token), hidden 2048 | runtime, one GPU | Q4_K_M · Q8_0 | `qwen4-35b-a3b` / `-q8_0` |
+| Qwen4-27B | dense: FF 12288, every weight on the cards | runtime, split across a peer group | Q4_K_M · Q6_K · Q8_0 | `qwen4-27b` / `-q6_k` / `-q8_0` |
+| Qwen4-Flash (placeholder name) | MoE, Flash-Next sized: 48 layers, 512 experts, hidden 2560 | the file decides | Q4_K_M · Q8_0 | `qwen4-flash` |
 
-`saguaro-qfn` picks its path from the GGUF's dimensions: **compiled** - Flash-Next's exact shape on the QFN engine
-itself, with its pack, several answers at once and the layer split; **runtime** - every other size on the engine's
-general driver: no pack (the experts are repacked at load), one conversation at a time, no drafter, no pictures, and
-a dense model on one GPU. `SAGUARO_QWEN4_PATH=runtime` (the config's env) puts a Flash-Next-sized file without the
+`saguaro-qfn` picks its path from the GGUF's dimensions, and the setup asks it (`saguaro-qfn --print-path <file>`:
+one JSON line - compiled, runtime or refused, with the reason): **compiled** - Flash-Next's exact shape on the QFN
+engine itself, with its pack, several answers at once and the layer split; **runtime** - every other size (a
+Flash-sized Qwen4 with a 256-wide indexer too) on the engine's general driver: no pack (the experts are repacked at
+load), several conversations at once (`"parallel"`, the engine's `--batch`), no pictures. A MoE runs on one GPU there,
+the experts that do not fit computed on the CPU; a dense model splits across the cards of one peer group
+(`--split-gpus N`; on a two-socket box the cards of one socket, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
+while split (a dense file with an n-gram table stays on one card). No drafter for any Qwen4 yet. `SAGUARO_QWEN4_PATH=runtime` (the config's env) puts a Flash-Next-sized file without the
 n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the linear-attention output gate to SiLU,
 should Qwen4's turn out not to be the sigmoid one.
 
@@ -384,17 +388,17 @@ slow (SSD): some experts read from the SSD as they route; -: does not fit):
 
 | | 1x T4 | 2x T4 | 4x T4 | RX 9070 XT | Tesla P40 | M2 Max 32 GB |
 | :-- | :-: | :-: | :-: | :-: | :-: | :-: |
-| Qwen4-35B-A3B Q4_K_M (~20 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B Q8_0 (~35 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | no engine |
-| Qwen4-27B Q4_K_M (~15 GB) | - | - | - | - | VRAM | no engine |
-| Qwen4-27B Q6_K (~21 GB) | - | - | - | - | VRAM | no engine |
+| Qwen4-35B-A3B Q4_K_M (~20 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B Q8_0 (~35 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
+| Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |
 | Qwen4-Flash Q4_K_M (~71 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
-| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
+| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | slow (SSD) | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
 
 - **What it needs:** a MoE model keeps its dense weights and a K/V window on the cards and its experts where they
   fit (VRAM, then RAM, then the SSD), as Qwen3.8-Flash-Next does; the dense 27B has no experts to stream - all of it
-  must fit in one GPU's VRAM (a 24 GB card for Q4_K_M / Q6_K; not a 16 GB one). Its context menu: 32768 to 262144 tokens, 65536
+  must fit in VRAM: one 24 GB card for Q4_K_M / Q6_K, or two 16 GB cards of one socket. Its context menu: 32768 to 262144 tokens, 65536
   by default. Linux only (NVIDIA up to four cards, or one AMD GPU); no Mac engine for it yet.
 - **Thinking and tools:** Qwen4's template writes `<think>` + reasoning + `</think>` with no separators; the levels
   are xhigh / high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high,

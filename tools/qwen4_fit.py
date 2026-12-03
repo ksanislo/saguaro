@@ -32,7 +32,7 @@ EMBED_B = 248320 * 2048 * 2 / 1e9                     # (Qwen3.5's vocabulary, i
 HARDWARE = {
     "1x T4": {"cards": [15.0], "ram": 64, "backend": "cuda", "arch": "sm_75"},
     "2x T4": {"cards": [15.0] * 2, "ram": 128, "backend": "cuda", "arch": "sm_75"},
-    "4x T4": {"cards": [15.0] * 4, "ram": 251, "backend": "cuda", "arch": "sm_75"},
+    "4x T4": {"cards": [15.0] * 4, "ram": 251, "backend": "cuda", "arch": "sm_75", "peer": 2},   # (2+2 sockets)
     "RX 9070 XT": {"cards": [16.0], "ram": 96, "backend": "hip", "arch": "gfx1201"},
     "Tesla P40": {"cards": [24.0], "ram": 32, "backend": "cuda", "arch": "sm_61"},
     "M2 Max 32 GB": {"cards": [24.0], "ram": 32, "backend": "metal", "arch": "apple"},
@@ -100,18 +100,61 @@ def kv_gib(key: str, tokens: int) -> float:
     return kv_layers(key) * KV_BYTES_LAYER * tokens / GIB
 
 
-def runtime(key: str) -> bool:
-    """The engine's runtime path (the q36 driver): no pack, one conversation, no drafter, no pictures."""
-    return model(key).get("path") == "runtime"
+def path_of(key: str, path: str | None = None) -> str:
+    """The engine path: `path` (what saguaro-qfn --print-path said of the file), else the catalog's; its "auto"
+    (decided by the file) counts as runtime until the file is there - the more limited of the two."""
+    p = path or model(key).get("path") or "auto"
+    return "runtime" if p == "auto" else p
 
 
-def max_cards(key: str) -> int:
-    """A dense model on the runtime driver runs on one GPU (no layer split); the rest split up to MAX_GROUP."""
-    return 1 if runtime(key) and model(key)["kind"] != "moe" else MAX_GROUP
+def runtime(key: str, path: str | None = None) -> bool:
+    """The engine's runtime path (the q36 driver): no pack, no drafter, no pictures."""
+    return path_of(key, path) == "runtime"
+
+
+def max_cards(key: str, path: str | None = None) -> int:
+    """A MoE on the runtime driver runs on one GPU (the experts that do not fit computed on the CPU); a dense model
+    splits across a peer group (--split-gpus); the compiled path splits its layers - up to MAX_GROUP."""
+    return 1 if runtime(key, path) and model(key)["kind"] == "moe" else MAX_GROUP
+
+
+def print_path(exe, gguf) -> dict:
+    """saguaro-qfn --print-path <gguf>: {"path": compiled|runtime|refused, "row", "reason", "dims"}; a file it
+    refuses (exit 1) says so in "path" - and an engine without the flag reads {"path": None, "reason": ...}."""
+    import subprocess
+    try:
+        r = subprocess.run([str(exe), "--print-path", str(gguf)], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"path": None, "reason": f"{exe} --print-path did not run: {e}"}
+    line = next((ln for ln in reversed(r.stdout.splitlines()) if ln.strip().startswith("{")), "")
+    try:
+        got = json.loads(line)
+    except ValueError:
+        return {"path": None, "reason": f"{exe} --print-path printed no JSON line (exit {r.returncode})"}
+    if r.returncode != 0:
+        got["path"] = "refused"
+    return got
+
+
+def has_ple(info: dict) -> bool:
+    """Whether --print-path's dims name an n-gram (PLE) table: a dense file with one is refused under --split-gpus."""
+    dims = (info or {}).get("dims") or {}
+    return any("ple" in str(k).lower() and v not in (None, 0, False, [], "") for k, v in dims.items())
+
+
+def peer_group(cards: list, numa_of) -> list:
+    """The cards a dense split takes: the largest group on one NUMA node (one socket pair: peer copies work there),
+    the first such group on a tie; every card when no node is known."""
+    groups: dict = {}
+    for g in cards:
+        groups.setdefault(numa_of(g), []).append(g)
+    if None in groups and len(groups) == 1:
+        return list(cards)
+    return max((v for k, v in groups.items() if k is not None), key=len)
 
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int = 65536,
-        gguf: Path | None = None) -> dict:
+        gguf: Path | None = None, path: str | None = None) -> dict:
     """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
     {"runs": bool, "where": "vram" | "ram" | "ssd" | None, "why": one plain line, "weights_gib", "per_card_gib"}.
     "vram": everything on the cards; "ram": the experts that do not fit in a pinned RAM tier; "ssd": some read from
@@ -121,7 +164,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     out = {"weights_gib": round(w, 1), "per_card_gib": None}
     if backend == "metal":
         return {**out, "runs": False, "where": None, "why": NO_METAL}
-    cards = [float(c) for c in cards][:max_cards(key)]
+    cards = [float(c) for c in cards][:max_cards(key, path)]
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
     n = len(cards)
@@ -149,7 +192,8 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     tier = max(0.0, ram_gb - RAM_SPARE_GB)
     if room + tier >= experts:
         return {**out, "runs": True, "where": "ram",
-                "why": f"{name}: {room:.0f} GB of experts in VRAM, {experts - room:.0f} GB in a RAM tier"}
+                "why": f"{name}: {room:.0f} GB of experts in VRAM, {experts - room:.0f} GB "
+                       + ("computed on the CPU from RAM" if runtime(key, path) else "in a RAM tier")}
     return {**out, "runs": True, "where": "ssd",
             "why": f"{name}: {experts - room - tier:.0f} GB of experts read from the SSD as they route (slow)"}
 
@@ -196,7 +240,8 @@ def table() -> str:
             cells = []
             for h in cols:
                 hw = HARDWARE[h]
-                f = fit(key, q, hw["cards"], hw["ram"], hw["backend"])
+                cards = hw["cards"][:hw.get("peer", MAX_GROUP)] if m["kind"] != "moe" else hw["cards"]
+                f = fit(key, q, cards, hw["ram"], hw["backend"])
                 cells.append(mark[f["where"]] if f["runs"] else ("no engine" if hw["backend"] == "metal" else "-"))
             rows.append(f"| {m['name']} {m['quants'][q]['type']} (~{weights_gib(key, q):.0f} GB) | "
                         + " | ".join(cells) + " |")
