@@ -22,6 +22,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_tp.hpp"
 #include "ling_kernels.cuh"
+#include "ling_lane_graphs.hpp"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
@@ -129,6 +130,8 @@ struct TierStats {
     unsigned long long ram_fetch = 0;
     unsigned long long ssd_fetch = 0;
     unsigned long long graph_captures = 0;
+    unsigned long long lane_graph_captures = 0;
+    unsigned long long lane_graph_replays = 0;
     unsigned long long launches_per_tok = 0;
 };
 
@@ -349,6 +352,7 @@ private:
         cudaEvent_t ev_d2h = nullptr;
         cudaEvent_t ev_norm = nullptr;
         cudaEvent_t ev_sh = nullptr;
+        cudaEvent_t ev_ljoin = nullptr;   // (SAGUARO_LING_DECODE_GRAPH: a captured body's s_d2h fork rejoins s here)
         cudaEvent_t ev_copy[2] = {nullptr, nullptr};
         cudaEvent_t ev_comp[2] = {nullptr, nullptr};
         uint8_t* vram_pool = nullptr;
@@ -405,6 +409,9 @@ private:
         int *d_ids = nullptr, *d_step = nullptr, *d_iota = nullptr;
         int* d_route_err = nullptr;
         int* h_route_err = nullptr;
+        bool route_err_pending = false;   // (SAGUARO_LING_DECODE_GRAPH: the fault check's d2h is in flight on gp.s,
+                                          //  its answer read at the next call - the stream is drained by the sampler
+                                          //  (and by transfer_x a layer split) before then)
         unsigned long long* h_stats = nullptr;
         int* d_mrope_pos = nullptr;
         int mrope_cap = 0;
@@ -477,6 +484,9 @@ private:
             cudaGraph_t wgraph[kMaxWin] = {};
             cudaGraphExec_t wgraph_exec[kMaxWin] = {};
             bool wgraph_ready[kMaxWin] = {};
+            fast::LaneGraphs lane;   // (SAGUARO_LING_DECODE_GRAPH: the CPU-lane decode, one graph a layer; it
+                                     //  bakes the bound conversation's repointed state pointers like the pair
+                                     //  above, so it lives a set a conversation and dies with it in graphs_off)
         };
         std::vector<GraphSet> gsets;   // one a conversation, always >= 1 (gsets[0]: today's graphs)
     };
@@ -560,6 +570,7 @@ private:
     mutable unsigned long long ram_fetch_picks_ = 0;
     mutable unsigned long long ssd_fetch_picks_ = 0;
     unsigned long long graph_captures_ = 0;
+    bool lane_graph_broken_ = false;   // a lane-graph capture failed once: this engine decodes direct (GLM's rule)
     unsigned long long launches_per_tok_ = 0;
     int tok_promo_budget_ = 0;
     int promo_rr_ = 0;
@@ -633,6 +644,14 @@ private:
     void transfer_bytes(int g_from, int g_to, const void* p_src, void* p_dst, size_t bytes);
 
     void decode_segment(int gi, bool capture_safe);
+    void decode_segment_graphed(int gi);   // SAGUARO_LING_DECODE_GRAPH: the same segment, its layers replayed from
+                                           // gp.gsets[bound_conv_].lane (host tails launch direct between them)
+    static bool decode_graph_wanted();     // the env switch, read per call (a test can flip it in one process)
+    bool lane_graph_take() const;          // single-GPU-style lane decode: kCpu / kMix, or kGpu whose layers are
+                                           // not all pinned; never tp, seam dumps or --repeatable
+    int moe_decode_branch(const Layer& l) const;   // 0: every expert resident, 1: GPU fetch, 2: CPU lane (host tail)
+    void ffn_moe_decode_dev(Gpu& gp, Layer& l, int il, bool seam, int branch, bool fused_pack, bool graph_join);
+    void ffn_moe_decode_tail(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial);
     void kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
     void mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
     void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);

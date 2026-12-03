@@ -624,6 +624,8 @@ void Model::graphs_off(Gpu& gp) {
             if (gs.wgraph[wi] != nullptr) { cudaGraphDestroy(gs.wgraph[wi]); gs.wgraph[wi] = nullptr; }
             gs.wgraph_ready[wi] = false;
         }
+        gs.lane.clear();   // (SAGUARO_LING_DECODE_GRAPH: the lane layer graphs bake n_res in the resolver's
+                           //  FetchLayer argument too - they go with the pair and recapture on the next step)
     }
 }
 
@@ -1094,6 +1096,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaEventCreateWithFlags(&gp.ev_d2h, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&gp.ev_norm, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&gp.ev_sh, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&gp.ev_ljoin, cudaEventDisableTiming));
         for (int b = 0; b < 2; ++b) {
             CK(cudaEventCreateWithFlags(&gp.ev_copy[b], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.ev_comp[b], cudaEventDisableTiming));
@@ -2444,6 +2447,7 @@ Model::~Model() {
                 if (gs.wgraph_exec[wi] != nullptr) cudaGraphExecDestroy(gs.wgraph_exec[wi]);
                 if (gs.wgraph[wi] != nullptr) cudaGraphDestroy(gs.wgraph[wi]);
             }
+            gs.lane.clear();   // (SAGUARO_LING_DECODE_GRAPH: graphs die before the buffers they read)
         }
     }
     auto free_layer_host = [&](Layer& l) {
@@ -2506,6 +2510,7 @@ Model::~Model() {
         if (gp.ev_d2h != nullptr) cudaEventDestroy(gp.ev_d2h);
         if (gp.ev_norm != nullptr) cudaEventDestroy(gp.ev_norm);
         if (gp.ev_sh != nullptr) cudaEventDestroy(gp.ev_sh);
+        if (gp.ev_ljoin != nullptr) cudaEventDestroy(gp.ev_ljoin);
         if (gp.blas != nullptr) cublasDestroy(gp.blas);
         if (gp.s_d2h != nullptr) cudaStreamDestroy(gp.s_d2h);
         if (gp.s_copy != nullptr) cudaStreamDestroy(gp.s_copy);
@@ -6230,6 +6235,11 @@ TierStats Model::stats() const {
     st.ram_fetch = ram_fetch_picks_ + st.copied;
     st.ssd_fetch = ssd_fetch_picks_;
     st.graph_captures = graph_captures_;
+    for (const auto& gp : gpus_)
+        for (const auto& gs : gp.gsets) {
+            st.lane_graph_captures += gs.lane.captures;
+            st.lane_graph_replays += gs.lane.replays;
+        }
     st.launches_per_tok = launches_per_tok_;
     return st;
 }

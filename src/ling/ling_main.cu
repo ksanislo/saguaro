@@ -1259,7 +1259,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
                         "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
                         "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%.1f verify_ms=%.1f "
-                        "vision_room=%s graphs=%llu launches=%llu\n",
+                        "vision_room=%s graphs=%llu lane_graphs=%llu+%llu launches=%llu\n",
                         dms > 0.0 ? 1000.0 * (double) a.produced / dms : 0.0,
                         a.produced > 0 ? dms / (double) a.produced : 0.0,
                         dp > 0 ? (double) dh / (double) dp : 1.0,
@@ -1267,7 +1267,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         model.experts_vram(), model.experts_vram(), model.experts_ram(), model.experts_ram(),
                         model.experts_ssd(), model.vram_gb(), model.ram_gb(), model.ssd_gb(), model.kv_gb(),
                         a.d_rounds, a.d_acc, a.d_off, a.draft_ms_tot, a.verify_ms_tot,
-                        model.vision_room(), st.graph_captures, st.launches_per_tok);
+                        model.vision_room(), st.graph_captures, st.lane_graph_captures, st.lane_graph_replays,
+                        st.launches_per_tok);
             std::fflush(stdout);
         };
         auto emit_token = [&](Act& a, int tok) -> bool {
@@ -2286,7 +2287,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
                         "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
                         "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%.1f verify_ms=%.1f "
-                        "vision_room=%s graphs=%llu launches=%llu\n",
+                        "vision_room=%s graphs=%llu lane_graphs=%llu+%llu launches=%llu\n",
                         dms > 0.0 ? 1000.0 * (double) produced / dms : 0.0,
                         produced > 0 ? dms / (double) produced : 0.0,
                         dp > 0 ? (double) dh / (double) dp : 1.0,
@@ -2294,7 +2295,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         model.experts_vram(), model.experts_vram(), model.experts_ram(), model.experts_ram(),
                         model.experts_ssd(), model.vram_gb(), model.ram_gb(), model.ssd_gb(), model.kv_gb(),
                         d_rounds, d_acc, d_off, draft_ms_tot, verify_ms_tot,
-                        model.vision_room(), st.graph_captures, st.launches_per_tok);
+                        model.vision_room(), st.graph_captures, st.lane_graph_captures, st.lane_graph_replays,
+                        st.launches_per_tok);
             std::fflush(stdout);
         };
 
@@ -3024,6 +3026,9 @@ int main(int argc, char** argv) {
                          st.vram_hits, st.picks, 100.0 * (double) st.vram_hits / (double) st.picks, st.copied,
                          st.admitted, st.cpu_lane);
         }
+        if (st.graph_captures || st.lane_graph_captures)
+            std::fprintf(stderr, "decode graphs: %llu whole-step captures; lane layer graphs %llu captures, %llu replays\n",
+                         st.graph_captures, st.lane_graph_captures, st.lane_graph_replays);
         if (int ke = hy4::k::errors(); ke > 0)
             std::fprintf(stderr, "WARNING: %d kernel launch errors (%s)\n", ke, hy4::k::first_fault().c_str());
         if (lf != nullptr) std::fclose(lf);
