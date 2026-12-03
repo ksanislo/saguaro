@@ -6783,7 +6783,7 @@ namespace strata::core {
 
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
-    slots = slots_per_layer;
+    slots = slots_per_layer > 64 ? 64 : slots_per_layer;   // the reuse rule stack-indexes a layer's slots (see ring_pick_slot)
     n_layers = layers;
     n_expert = experts;
     const size_t ns = (size_t) (layers * slots);
@@ -6917,6 +6917,8 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     sl.last_ref = completed.load(std::memory_order_acquire);
     ptr = sl.dptr;
     ++hits;
+    served_bytes += sl.bytes;
+    if (sl.by_guess) ++guess_hits;   // X2: this hit was a guess earning its bytes, not a re-read of a miss
     return true;
 }
 
@@ -6945,33 +6947,44 @@ void ForesightSwap::note_miss(ExpertSource* src, int64_t layer, int32_t expert) 
     request_locked(src, layer, expert, false);
 }
 
-void ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert) {
-    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return;
+bool ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert) {
+    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
     std::lock_guard<std::mutex> smu_lk(smu_);
-    request_locked(src, layer, expert, true);
+    return request_locked(src, layer, expert, true);
 }
 
-void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted_copy) {
-    if (failed.load(std::memory_order_relaxed)) return;
+bool ForesightSwap::holding(int64_t layer, int32_t expert) const {
+    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
+    std::lock_guard<std::mutex> smu_lk(smu_);
+    return where[(size_t) (layer * n_expert + expert)] != -1;   // a slot's, or held by an exchange (#2134)
+}
+
+bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted_copy) {
+    if (failed.load(std::memory_order_relaxed)) return false;
     const size_t key = (size_t) (layer * n_expert + expert);
-    if (where[key] != -1) return;                       // already on its way, or held by an exchange (#2134)
+    if (where[key] != -1) return false;                   // already on its way, or held by an exchange (#2134)
     const uint64_t now = completed.load(std::memory_order_acquire);
     if (admit > 1 && !predicted_copy) {
         if (now > miss_at[key] + 4) miss_cnt[key] = 0;
         miss_at[key] = now;
         if (miss_cnt[key] < 255) ++miss_cnt[key];
-        if (miss_cnt[key] < admit) return;
+        if (miss_cnt[key] < admit) return false;
     }
     const int c = layer_card[(size_t) layer];
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
-    if (card_used[(size_t) c] >= budget) { ++over_budget; return; }
-    if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
+    if (card_used[(size_t) c] >= budget) { ++over_budget; return false; }
+    if (src == nullptr || !src->pinned(layer, expert)) return false;   // async copies need the pinned arena
     const uint8_t* b = src->blob(layer, expert);
-    if (b == nullptr) return;
-    int best = -1;
-    uint64_t best_ref = ~0ull;
-    for (int s = 0; s < slots; ++s) {   // an empty slot, else the one used longest ago that no window can still read
+    if (b == nullptr) return false;
+    // an empty slot, else the one used longest ago that no window can still read: the resolution (a copy still
+    // in flight, or landing, is waited for) stays here, the choice itself is the ring rule (qfn_prefetch.hpp,
+    // pinned by qfn_prefetch_test)
+    RingSlotView views[64];
+    for (int s = 0; s < slots; ++s) {
         Slot& sl = slot[(size_t) (layer * slots + s)];
+        views[s].used = sl.expert != -1;
+        views[s].last_ref = sl.last_ref;
+        views[s].reusable = false;
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
             if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
             const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
@@ -6979,37 +6992,43 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
             sl.loading = false;
             sl.ready = true;
         }
-        if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
-        if (sl.last_ref + (uint64_t) depth > now) continue;
-        if (sl.last_ref < best_ref) { best_ref = sl.last_ref; best = s; }
+        views[s].reusable = sl.last_ref + (uint64_t) depth <= now;
     }
-    if (best < 0) { ++busy; return; }
+    const int best = ring_pick_slot(views, slots);   // a never-used slot waits like a used one only when dropped (kDropped: an owned one)
+    if (best < 0) { ++busy; return false; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
     if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
     sl.expert = expert;
     sl.ready = false;
     sl.loading = true;
+    sl.by_guess = predicted_copy;
     sl.issued.store(false, std::memory_order_relaxed);
     sl.src = b;
     sl.last_ref = now;
     where[key] = (int16_t) best;
     ++card_used[(size_t) c];
     ++copies;
-    if (predicted_copy) ++predicted;
+    copy_bytes += sl.bytes;
+    if (predicted_copy) { ++predicted; predicted_bytes += sl.bytes; }
     {
         std::lock_guard<std::mutex> lk(mu_);
         queue_.push_back(layer * slots + best);
     }
     cv_.notify_one();
+    return true;
 }
 
 std::string ForesightSwap::report() const {
     std::lock_guard<std::mutex> smu_lk(const_cast<std::mutex&>(smu_));
-    char buf[320];
+    char buf[480];
     std::snprintf(buf, sizeof buf, "foresight swap: %llu experts served from the swap space, %llu copies (%llu from the "
-                                   "router look-ahead), %llu not landed yet, %llu no free slot, %llu over budget%s",
+                                   "look-ahead or the guess), %llu MiB copied (%.1f MiB of it guessed), %.1f MiB served, "
+                                   "%llu hits on guessed slots, %llu not landed yet, %llu no free slot, %llu over budget%s",
                   (unsigned long long) hits, (unsigned long long) copies, (unsigned long long) predicted,
-                  (unsigned long long) pending, (unsigned long long) busy, (unsigned long long) over_budget, verify ? "" : "");
+                  (unsigned long long) (copy_bytes >> 20), (double) predicted_bytes / 1048576.0,
+                  (double) served_bytes / 1048576.0, (unsigned long long) guess_hits,
+                  (unsigned long long) pending, (unsigned long long) busy, (unsigned long long) over_budget,
+                  verify ? "" : "");
     std::string r = buf;
     if (dropped > 0) r += ", " + std::to_string(dropped) + " dropped by exchanges";
     if (verify) r += ", verified " + std::to_string(verify_ok) + " ok / " + std::to_string(verify_bad) + " BAD";
