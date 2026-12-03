@@ -1034,6 +1034,12 @@ below that prompts run in windows of 16. The log says which.
 | `DS4_RING_MB` | by the link | the prompt path's staging ring a GPU (MB). Unset: sized at load from the GPU's measured host link - batches (a quarter of the ring each) of about 10 ms of it - one expert where the link takes 1 ms or more for one - at least one expert, at most the 400 MB it was before and 1/16 of the GPU's VRAM room for experts, so a slow link (PCIe Gen2) waits less for each batch and a fast one keeps 400 MB (the log's `prompt ring` line); `auto`: from each GPU's VRAM room for experts at load, 64 MB a GB of it, 400-1200 MB - more of a prompt's likely experts queued early where the GPUs cannot hold them, for that much VRAM less for experts (opt-in until measured) |
 | `SAGUARO_DS4_SETTLE_MS` | 0 (off) | after a chunked prompt, the expert cache learns from the prompt's picks (as it does from windows) and moves the hottest of them into VRAM in rounds of its usual swap rule, for at most this many ms, so the decode that follows finds them on the card; the first answer token comes that much later. Placement only, as the cache's own moves (opt-in until measured) |
 
+## DeepSeek: trying the 4.3 GB drafter (setup, opt-in)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SAGUARO_DS4_DRAFTER` | unset | `xs2`: the setup takes the DSpark drafter with its routed experts in 2 bits (4.3 GB, the one Maya-XS ships with) instead of the shared 8 GB one, for any Maya quant, and builds the pack's `mtp.*` blocks from it - nothing downloads unless the setup is told to; a complete `dspark/dspark-xs2.bin` + `.json` beside the quants is taken as it is. Unset: every quant keeps the drafter it ships with. The cards measure its acceptance and speed against the 8 GB drafter before anything defaults to it |
+
 ## DeepSeek: choosing the drafter GPU group
 
 With several GPU groups, the DSpark drafter normally occupies the first group's lead GPU. Set

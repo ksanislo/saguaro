@@ -23,6 +23,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **The setup can draft with the 4.3 GB drafter (opt-in, for the card test):** `SAGUARO_DS4_DRAFTER=xs2` points any
+  Maya quant's setup at the 2-bit DSpark drafter - DeepSeek's drafter with its routed experts in IQ2_XXS, Maya-XS's
+  own, pinned in `tools/ds4/download_gguf.json` (`maya / drafters` at the repo's pinned commit) - instead of the
+  shared 8 GB one, and the pack's `mtp.*` blocks are built from it. A complete pair beside the quants is taken as it
+  is; nothing downloads on its own, and an unknown name stops the setup rather than quietly drafting with the wrong
+  file. Unset, every quant keeps what it ships with; the acceptance and speed comparison against the 8 GB drafter
+  (`SAGUARO_DS4_DRAFT_COST=1`) is the manager's card test before anything defaults to it.
 - **A verify window can stream the experts its tokens share (opt-in, off):** `SAGUARO_DS4_STREAM_SHARED=N`
   (`DS4_STREAM_SHARED`, off by default until the cards measure it) picks a DSpark verify window's PCIe-lane split by
   what the window's tokens have in common instead of by the cost model: the experts `N` or more of its tokens route
