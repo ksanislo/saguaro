@@ -2923,12 +2923,56 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
 #endif
 }
 
+// MXFP4: a block's scale, half of 2^(e - 127) (the codes below are twice their values; e < 2: the two denormals)
+__host__ __device__ __forceinline__ float e8m0_half(uint8_t e) {
+    return bits_to_float(e < 2 ? 0x00200000u << e : (uint32_t) (e - 1) << 23);
+}
+// a 4-bit code of MXFP4 / NVFP4, twice its value: 0 1 2 3 4 6 8 12, bit 3 the sign
+__host__ __device__ __forceinline__ float fp4_code(uint32_t c) {
+    const uint32_t m = c & 7u;
+    return bits_to_float((m == 0u ? 0u : m == 1u ? 0x3F800000u : 0x3F800000u + (m << 22)) | ((c & 8u) << 28));
+}
+// Q2_0: the 4 values of a byte (2 bits each, the low pair first; a value its code - 1) against 4 inputs
+__device__ __forceinline__ float q2_dot4(uint32_t q, float4 x) {
+    return (float) ((int) (q & 3u) - 1) * x.x + (float) ((int) ((q >> 2) & 3u) - 1) * x.y +
+           (float) ((int) ((q >> 4) & 3u) - 1) * x.z + (float) ((int) ((q >> 6) & 3u) - 1) * x.w;
+}
+// MXFP4: 4 codes (the nibbles at `sh` of the 4 bytes of q) against 4 inputs
+__device__ __forceinline__ float fp4_dot4(uint32_t q, int sh, float4 x) {
+    return fp4_code(q >> sh) * x.x + fp4_code(q >> (8 + sh)) * x.y + fp4_code(q >> (16 + sh)) * x.z +
+           fp4_code(q >> (24 + sh)) * x.w;
+}
+// Q2_0 and MXFP4 values (ggml's dequantize_row_q2_0 / _mxfp4), kept out of decode_value: the generic kernels carry
+// its text and reach these two through q2f4_decode_value (out of line), so they keep the registers they had
+__host__ __device__ inline float decode_value_q2_fp4(int type, const uint8_t* blocks, size_t v) {
+    if (type == kQ2_0) {   // d, qs [16]: 2 bits a value, the low pair first - (code - 1) d, so -1, 0, 1 or 2 times d
+        const uint8_t* b = blocks + (v / 64) * 18;
+        const int i = (int) (v % 64);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        return (float) ((int) ((b[2 + (i >> 2)] >> (2 * (i & 3))) & 3) - 1) * d;
+    }
+    if (type == kMXFP4) {   // a power-of-two scale (a byte), qs [16]: value j < 16 the low nibble of byte j, value
+                            // j + 16 its high one - NVFP4's 4-bit codes
+        const uint8_t* b = blocks + (v / 32) * 17;
+        const int i = (int) (v % 32);
+        const uint8_t q = b[1 + (i & 15)];
+        return fp4_code(i < 16 ? (uint32_t) (q & 0xF) : (uint32_t) (q >> 4)) * e8m0_half(b[0]);
+    }
+    return 0.0f;
+}
+
 __host__ __device__ __noinline__ float sf_decode_value(int type, const uint8_t* blocks, size_t v);
+// Q2_0 and MXFP4 (v1.1.89's read paths, out of line as the Strata pack's types: the row-dot kernels keep the
+// registers they had; qf_type tells a launch these two apart)
+__host__ __device__ inline bool qf_type(int type) { return type == kQ2_0 || type == kMXFP4; }
+__host__ __device__ __noinline__ float q2f4_decode_value(int type, const uint8_t* blocks, size_t v);
 // PK: a Strata pack's types too (the GGUF types' instantiations carry none of their code)
 template <bool PK = false>
 __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, size_t v) {
     if (PK && (type >= strata_fmt::kQ8F || type == strata_fmt::kBF16))   // (a Strata pack's types: out of line)
         return sf_decode_value(type, blocks, v);
+    if (qf_type(type))   // (Q2_0 / MXFP4: out of line, as above)
+        return q2f4_decode_value(type, blocks, v);
     if (type == kNVFP4) {
         const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint8_t* b = blocks + (v / 64) * 36;
@@ -3033,6 +3077,11 @@ __host__ __device__ __noinline__ float sf_decode_value(int type, const uint8_t* 
     strata_fmt::MixHdr h;
     memcpy(&h, blocks, sizeof h);
     return h.type == kNVFP4 ? decode_value(kNVFP4, blocks + sizeof h, v) : strata_fmt::value(h.type, blocks + sizeof h, v);
+}
+
+// Q2_0 and MXFP4 (decode_value's, out of line)
+__host__ __device__ __noinline__ float q2f4_decode_value(int type, const uint8_t* blocks, size_t v) {
+    return decode_value_q2_fp4(type, blocks, v);
 }
 
 // The input vector in shared memory, padded: value i at xp(i) = (i >> 5) * 36 + (i & 31), so every 16-float
@@ -6079,6 +6128,11 @@ __global__ void decode_f32_kernel(int type, const uint8_t* blocks, size_t n, flo
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = decode_value<true>(type, blocks, i);
 }
+// Q2_0 and MXFP4 (v1.1.89): their own text, their own kernel
+__global__ void decode_f32_q2_fp4_kernel(int type, const uint8_t* blocks, size_t n, float* out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = decode_value_q2_fp4(type, blocks, i);
+}
 
 unsigned grid(size_t n, int b = kBlk) { return (unsigned) ((n + b - 1) / b); }
 
@@ -8543,15 +8597,16 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
 int block_values(int type) {
     if (type == strata_fmt::kMIX) return 1;   // (its rows: each expert's own type, MixHdr)
     if (strata_fmt::block_values(type)) return strata_fmt::block_values(type);
-    return type == kNVFP4 ? 64
-         : type == kQ5_0 || type == kQ8_0 || type == kIQ4_NL ? 32
+    return type == kNVFP4 || type == kQ2_0 ? 64
+         : type == kQ5_0 || type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
          : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ3_XXS || type == kIQ4_XS ? 256 : 0;
 }
 size_t block_bytes(int type) {
     if (strata_fmt::block_values(type)) return strata_fmt::block_bytes(type);
     return type == kNVFP4 ? 36 : type == kQ5_0 ? 22 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18
          : type == kQ4_K ? 144 : type == kQ5_K ? 176 : type == kQ6_K ? 210
-         : type == kIQ3_XXS ? 98 : type == kIQ4_XS ? 136 : 0;
+         : type == kIQ3_XXS ? 98 : type == kIQ4_XS ? 136
+         : type == kQ2_0 ? 18 : type == kMXFP4 ? 17 : 0;
 }
 
 template <int WARPS, int ROWS>
@@ -9430,10 +9485,19 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
 }
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s) {
     if (!n) return;
+    if (type == kQ2_0 || type == kMXFP4) {
+        decode_f32_q2_fp4_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
+        check("decode_f32_q2_fp4");
+        return;
+    }
     decode_f32_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
     check("decode_f32");
 }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
+    if (type == kQ2_0 || type == kMXFP4) {
+        for (size_t i = 0; i < n; ++i) out[i] = decode_value_q2_fp4(type, blocks, i);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) out[i] = decode_value<true>(type, blocks, i);
 }
 

@@ -63,6 +63,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#ifndef MAYA_USE_HIP
+#include <dxgi1_4.h>   // (the process's pinning budget: win_pin_budget)
+#endif
 #include <io.h>
 #define O_RDONLY (_O_RDONLY | _O_BINARY)
 #define open _open
@@ -515,10 +518,18 @@ struct Prof {
     }
 } g_pf;
 
+// (SAGUARO_IK2_VRAM_TRACE=1: every device allocation of 1 MiB or more with its source line, as the load makes them)
 template <class T>
-T* dalloc(size_t n) {
+T* dalloc(size_t n, int line = __builtin_LINE()) {
+    static const int trace = getenv("SAGUARO_IK2_VRAM_TRACE") ? std::atoi(getenv("SAGUARO_IK2_VRAM_TRACE")) : 0;
     T* p = nullptr;
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
+    if (trace && (trace >= 2 || n * sizeof(T) >= ((size_t) 1 << 20))) {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        std::printf("vram trace: line %d, %.3f MiB (the card's free then %.1f MiB)\n", line, n * sizeof(T) / 1048576.0,
+                    f / 1048576.0);
+    }
     return p;
 }
 
@@ -743,6 +754,79 @@ size_t host_ram_avail() {
     return (size_t) av_kb * 1024;
 #endif
 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+// Windows with an NVIDIA card: the process's WDDM system-memory budget and what it uses of it now, which counts every
+// pinned byte - the figures the GLM engine's pinning limit reads (#1366).  The adapter is CUDA's, found by its LUID.
+// dxgi.dll is loaded from the system's folder here, not linked.  False: not read.
+static bool win_pin_budget(uint64_t& budget, uint64_t& usage) {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const HMODULE dx = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dx) return false;
+    typedef HRESULT(WINAPI * MakeFactory)(REFIID, void**);
+    const MakeFactory make = (MakeFactory) (void*) GetProcAddress(dx, "CreateDXGIFactory1");
+    IDXGIFactory1* factory = nullptr;
+    if (!make || FAILED(make(IID_PPV_ARGS(&factory))) || !factory) return false;
+    bool found = false;
+    for (UINT i = 0; !found; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0) {
+            IDXGIAdapter3* a3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&a3))) && a3) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)))
+                    budget = info.Budget, usage = info.CurrentUsage, found = true;
+                a3->Release();
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return found;
+}
+// The recent experts by themselves on Windows (never run on a Windows PC of ours): they leave `need` bytes of experts
+// in RAM, all pinned for the GPU - more than without them.  True only where that provably fits: under the pinning
+// budget left (the #1366 rule: no pin is tried to find out, a refused one can leave the card unusable) and in the RAM
+// and commit free now, each with kWinKeepRoom beside it.  Nothing read: false.  why: the reason, for the one line.
+// Upstream's automatic Windows on-switch uses this; the switch waits for the fleet's card A/B here, so it stands
+// ready and unused (REPORT-u90b-ik2-port).
+constexpr uint64_t kWinKeepRoom = (uint64_t) 1536 << 20;
+[[maybe_unused]] static bool win_keep_fits(size_t need, std::string& why) {
+    char m[240];
+    uint64_t budget = 0, usage = 0;
+    if (!win_pin_budget(budget, usage) || budget == 0) {
+        why = "Windows' pinning budget for the engine could not be read";
+        return false;
+    }
+    const uint64_t left = budget > usage ? budget - usage : 0;
+    if (left < (uint64_t) need + kWinKeepRoom) {
+        std::snprintf(m, sizeof m, "they would leave %.1f GiB of experts to pin in RAM and Windows' pinning budget has "
+                      "%.1f GiB left", need / 1073741824.0, left / 1073741824.0);
+        why = m;
+        return false;
+    }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) {
+        why = "the free RAM could not be read";
+        return false;
+    }
+    const uint64_t fr = std::min<uint64_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+    if (fr < (uint64_t) need + kWinKeepRoom) {
+        std::snprintf(m, sizeof m, "they would leave %.1f GiB of experts in RAM and %.1f GiB is free now",
+                      need / 1073741824.0, fr / 1073741824.0);
+        why = m;
+        return false;
+    }
+    return true;
+}
+#endif
 
 bool g_kv_q4 = false;
 bool g_kv_q4_stream = false;   // (SAGUARO_IK2_KV=q4: the Q4 rows past their VRAM share stream from pinned host RAM, SAGUARO_IK2_KV_STREAM)
@@ -765,8 +849,11 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
             std::memcpy(&q[b * 32], p + 2, 32);
         }
     }
-    m.q8 = dalloc<int8_t>(n);
-    m.q8d = dalloc<uint16_t>(n / 32);
+    // (the scales after the values in one allocation, on a 64-byte boundary: one rounding to the driver's granule a
+    //  matrix instead of two)
+    const size_t d_off = (n + 63) / 64 * 64;
+    m.q8 = dalloc<int8_t>(d_off + n / 32 * 2);
+    m.q8d = (uint16_t*) (m.q8 + d_off);
     CU(cudaMemcpy(m.q8, q.data(), n, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(m.q8d, d.data(), n / 32 * 2, cudaMemcpyHostToDevice));
     return true;
@@ -1230,6 +1317,7 @@ struct ExpertCache {
     // the offload path's tier (set before init): the pools are only what the profile is worth a byte - no minimum
     // of a layer's experts (prompts take their misses through the staging ring, run_prefill_moe), none merged
     bool tier_only = false;
+    bool cache_min = false;   // (tier_only's pools planned with the cache path's least all the same - #1378)
     int tp = -1;         // SAGUARO_IK2_TP: this GPU's half of every expert (its index), not whole experts
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
@@ -1475,7 +1563,8 @@ struct ExpertCache {
             for (const auto& g : grps) s += (size_t) std::min(E, (int) g.layers.size() * E) * g.sb;
             return s;
         };
-        while (grps.size() > 1 && ((!tier_only && min_req_bytes() > budget) || grps.size() > 4)) {
+        const bool no_min = tier_only && !cache_min;   // (the offload path's tier: no least a pool)
+        while (grps.size() > 1 && ((!no_min && min_req_bytes() > budget) || grps.size() > 4)) {
             size_t best_waste = SIZE_MAX;
             size_t best_i = 0;
             for (size_t i = 0; i + 1 < grps.size(); ++i) {
@@ -1486,12 +1575,12 @@ struct ExpertCache {
                                            grps[best_i].layers.end());
             grps.erase(grps.begin() + (ptrdiff_t) best_i);
         }
-        const size_t hard_min = tier_only ? 0 : min_req_bytes();
+        const size_t hard_min = no_min ? 0 : min_req_bytes();
         if (hard_min > budget)
             die("--cache-gb too small: need at least " + std::to_string((hard_min + (1 << 20) - 1) >> 20) + " MiB");
         size_t soft_min = 0;
         for (const auto& g : grps) soft_min += (size_t) std::min(E + 16, (int) g.layers.size() * E) * g.sb;
-        const int min_base = tier_only ? 0 : soft_min <= budget ? E + 16 : E;
+        const int min_base = no_min ? 0 : soft_min <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
         std::vector<int> pmin(grps.size()), pmax(grps.size());
@@ -2829,6 +2918,10 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             const int nk_s = pos0 + ts + Tq - k0_s;
             const long long qn = (long long) Tq * nk_s;
             if (g_kv_fp8 || g_kv_q4) {
+                if (!W.kv_k16) {   // (never at the load's choice of path; kept so that this path cannot read nothing)
+                    W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+                    W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+                }
                 for (int k_off = 0; k_off < nk_s; k_off += W.kv_tmp_cap) {
                     const int nk_c = std::min(W.kv_tmp_cap, nk_s - k_off);
                     if (g_kv_q4) k::unpack_kv_q4_to_f16(Ly.kc4, Ly.vc4, attn_kv_cap, k0_s + k_off, nk_c, c.KV, W.kv_k16, W.kv_v16, g_s);
@@ -2937,6 +3030,23 @@ struct OffState {
     // (prompts: the staging slots as a ring - an event a slot for its copy, one for the expert that read it)
     std::vector<std::vector<cudaEvent_t>> ring_free, ring_full;
     std::vector<int> ring_hand;
+    // (the recent experts, SAGUARO_IK2_RECENT: a pool's slots from ring_n on are kept - the last tokens' fetched
+    //  experts stay there for the next tokens, and a prompt reads them in place as it reads the tier's, its ring then
+    //  the slots before ring_n alone.  ring_n: a pool's whole staging where nothing is kept.  keep_tag / keep_loc:
+    //  the host's copy of the kept slots' tags, read from the device when a prompt pass begins - an expert key's
+    //  kept slot, -1)
+    std::vector<int> ring_n;
+    bool keep = false;
+    bool keep_dirty = true;   // (tokens ran since the host read the kept slots' tags)
+    std::vector<std::vector<int>> keep_tag;
+    std::vector<int> keep_loc;
+    // (a prompt pass keeps its own misses there too: a miss of a layer a token visits more often than the layer of a
+    //  kept expert takes that expert's slot instead of a ring slot - the copy it needed anyway - and the pass's later
+    //  visits of the layer read it in place.  vis: a layer's visits a token; keep_low: a pool's kept slots, the
+    //  fewest visits first, as the pass's start found them; keep_low_at: the next of them)
+    std::vector<int> vis;
+    std::vector<std::vector<int>> keep_low;
+    std::vector<int> keep_low_at;
     k::OffFetch* fl = nullptr;
     // (drafting on the offload path: a verify window's staging - a pool a slot size of kOffWin slots, its own so
     //  that the tokens' and the prompts' ring stay as they are - and its copies' lists)
@@ -2966,6 +3076,18 @@ bool g_lane = false;   // SAGUARO_IK2_LANE: the offload path's lane-parity mode 
 // (this tree fills every tier by picks: the order stays empty, the sorts below pass)
 std::vector<int> g_tier_rank;
 double g_tier_h_picks = -1;
+// The bus-fetch mode's misses as the decode mode's estimate counts them: the share of the picks outside the tier
+// that a token really fetches once the recent experts and the lent rows hold their part (1: none of them).  Measured
+// by this PC's own bus-fetch runs and kept beside the calibration (its file + ".keep", a line a calibration key);
+// before a PC has one, kKeepPrior - so a PC whose CPU lane is only a little faster by the old figures decodes in the
+// bus-fetch mode once, measures, and the next start decides by its own figure.
+// Upstream v1.1.89 (95f7398b1) has this on by default with its recent experts; here both are opt-in:
+// SAGUARO_IK2_KEEP_EST=1 asks for it, and it takes effect only where the kept slots are on (SAGUARO_IK2_RECENT=1) -
+// without them the prior and the measured figure would both be wrong for this tree.
+float g_keep_f = 1.0f;
+std::string g_keep_key;
+float g_keep_wrote = -1.0f;
+constexpr float kKeepPrior = 0.66f;   // (measured: Mini at 10 GiB, one V100)
 // Drafting on the offload path (upstream v1.1.85's mode A window): set aside here - this tree runs drafting on the
 // offload layout through its dynamic cache (B4), which reads the tier with the resident kernels as the decode does.
 bool g_off_draft = false;
@@ -3139,8 +3261,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (!W.cnt[e]) continue;
                 const int s = XC.loc[(size_t) l * c.E + e];
                 if ((p1 && p1skip[e]) || (px && g_pfx_own[e] > 0)) continue;   // (GPU 1's / another GPU's)
+                const int ks = s < 0 && g_offs.keep ? g_offs.keep_loc[(size_t) l * c.E + e] : -1;
                 if (s >= 0) X.slot_ptrs[e] = P.data + (size_t) s * P.slot_bytes, X.hit_exps.push_back(e);
-                else X.miss_exps.push_back(e);
+                else if (ks >= 0) {   // (a kept staging slot: read in place, as the tier's)
+                    const auto& sk = g_offs.stage[g_offs.pool[l]];
+                    X.slot_ptrs[e] = sk.data + (size_t) ks * sk.sb, X.hit_exps.push_back(e);
+                } else X.miss_exps.push_back(e);
             }
             XC.hits += X.hit_exps.size(), XC.misses += X.miss_exps.size();
         } else {
@@ -3258,14 +3384,39 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             // before it there has run (its event); index order kept, so the sums do not depend on the tier.
             const int pi = g_offs.pool[l];
             const auto& st = g_offs.stage[pi];
+            const int ring_n = g_offs.ring_n[pi];   // (the slots from there on: the kept experts, not the ring's)
             auto& rf = g_offs.ring_free[pi];
             auto& rc = g_offs.ring_full[pi];
-            int issued = 0;
+            int issued = 0, ring_out = 0;   // (ring_out: the ring's slots copied to, their experts not run yet)
+            bool kept_new = false;
             X.miss_pos.assign(c.E, -1);
-            auto issue = [&]() {
+            // (the recent experts: the next miss into a kept slot whose expert's layer a token visits less often than
+            //  this one - not this layer's then, and every read of it queued before now is waited for)
+            auto issue_keep = [&]() {
+                if (!g_offs.keep || g_offs.keep_low_at[pi] >= (int) g_offs.keep_low[pi].size()) return false;
+                const int i = g_offs.keep_low[pi][(size_t) g_offs.keep_low_at[pi]];
+                const int old = g_offs.keep_tag[pi][(size_t) i];
+                if ((old >= 0 ? g_offs.vis[(size_t) (old / c.E)] : 0) >= g_offs.vis[(size_t) l]) return false;
+                ++g_offs.keep_low_at[pi];
+                const int e = X.miss_exps[issued++];
+                const int r = ring_n + i;
+                uint8_t* dst = st.data + (size_t) r * st.sb;
+                if (cst != g_s) {
+                    CU(cudaEventRecord(rf[r], g_s));
+                    CU(cudaStreamWaitEvent(cst, rf[r], 0));
+                }
+                XC.copy_in(Ly, e, dst, cst);
+                if (cst != g_s) CU(cudaEventRecord(rc[r], cst));
+                if (old >= 0) g_offs.keep_loc[(size_t) old] = -1;
+                g_offs.keep_tag[pi][(size_t) i] = l * c.E + e, g_offs.keep_loc[(size_t) l * c.E + e] = r;
+                X.slot_ptrs[e] = dst;
+                X.miss_pos[e] = r;
+                return kept_new = true;
+            };
+            auto issue_ring = [&]() {
                 const int e = X.miss_exps[issued++];
                 const int r = g_offs.ring_hand[pi];
-                g_offs.ring_hand[pi] = (r + 1) % st.n;
+                g_offs.ring_hand[pi] = (r + 1) % ring_n;
                 uint8_t* dst = st.data + (size_t) r * st.sb;
                 if (cst != g_s) CU(cudaStreamWaitEvent(cst, rf[r], 0));
                 XC.copy_in(Ly, e, dst, cst);
@@ -3273,14 +3424,20 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 X.slot_ptrs[e] = dst;
                 X.miss_pos[e] = r;
             };
+            auto issue = [&]() {   // (false: the ring is full and no kept slot is this miss's)
+                if (issue_keep()) return true;
+                if (ring_out >= ring_n) return false;
+                issue_ring(), ++ring_out;
+                return true;
+            };
 #ifdef MAYA_USE_HIP
-            if (d < 0 && st.n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
+            if (d < 0 && ring_n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
                 // (AMD matrix cores, as the resident path's prompt: the layer's experts in batches of up to half the
                 //  ring's misses - the next batch's copies in flight while one runs - each tile one expert's rows, so
                 //  the same sums as with every expert in VRAM; one combine at the end in expert order)
                 RdnaMoe& R = rdna_moe(S, c.E, C, F);
                 int* th = R.tiles_h[ps];
-                const int half = std::max(1, st.n / 2);
+                const int half = std::max(1, ring_n / 2);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
@@ -3294,7 +3451,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                     for (int i = b ? b_end[b - 1] : 0; i < b_end[b]; ++i)
                         if (!X.slot_ptrs[used[i]]) {
                             while (X.miss_exps[issued] != used[i]) ++issued;   // (index order: the next miss)
-                            issue();
+                            issue_ring();
                         }
                 };
                 gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, R.x16);
@@ -3328,12 +3485,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                             if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
                 }
                 k::moe_rows_combine(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
-                if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (no decode copy left there)
+                if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
                 X.pf_layers[l % Work::kPfRing] = -1;
                 return;
             }
 #endif
-            while (issued < std::min(n_miss, st.n)) issue();
+            while (issued < n_miss && issue()) {}
             XC.t_up += now() - tu;
             for (int e = 0; e < c.E; ++e) {
                 if (!W.cnt[e] || (p1 && p1skip[e])) continue;
@@ -3347,10 +3504,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 run_exp(e);
                 if (r >= 0) {
                     if (cst != g_s) CU(cudaEventRecord(rf[r], g_s));
-                    if (issued < n_miss) issue();
+                    if (r < ring_n) --ring_out;
+                    while (issued < n_miss && issue()) {}
                 }
             }
-            if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (no decode copy left there)
+            if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
+            if (kept_new)   // (the kept slots' new experts: their tags, for the tokens' plans)
+                CU(cudaMemcpyAsync(st.tag + ring_n, g_offs.keep_tag[pi].data(), g_offs.keep_tag[pi].size() * 4,
+                                   cudaMemcpyHostToDevice, g_s));
             return;
         }
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
@@ -3911,8 +4072,86 @@ struct Ahead {
     k::OffFetch* fl = nullptr;
     bool pend = false;            // GPU 0: a look-ahead for this visit is on its way (the plan waits ev_d)
     int nl = -1, par = 0;         // this visit's: the next visit's layer (-1: none), the visit's parity (atop)
+#ifdef MAYA_USE_SYCL
+    // (Intel: the look-ahead's copies issued by the host on a queue of their own - the card's copy engine runs them
+    //  beside the kernels, where a copy kernel on a second queue waits its turn behind them: B580, 128 MiB beside a
+    //  kernel 9.7 ms against 13.1.  The plan's list sits in memory the host reads; the host takes it once the plan
+    //  has run (ev_p), at the next visit, with that visit's attention and router already queued.)
+    bool host = false;
+    cudaStream_t cq = nullptr;    // the copies' queue
+    cudaEvent_t ev_p = nullptr;   // the look-ahead's plan done
+    size_t sb = 0;                // its slot size
+#endif
 };
 Ahead g_ahead;
+#ifdef MAYA_USE_SYCL
+// the look-ahead's copies of the visit before (its plan's list), on the copies' queue; ev_d: all of them done
+void ahead_host_copies() {
+    CU(cudaEventSynchronize(g_ahead.ev_p));
+    const k::OffFetch& fl = *g_ahead.fl;
+    for (int j = 0; j < fl.n; ++j)
+        CU(cudaMemcpyAsync(fl.dst[j], fl.src[j], g_ahead.sb, cudaMemcpyHostToDevice, g_ahead.cq));
+    CU(cudaEventRecord(g_ahead.ev_d, g_ahead.cq));
+}
+// Intel, a token's misses copied by the host (upstream's default on Windows, one GPU, mode A;
+// SAGUARO_IK2_HFETCH=0: the copy kernel as before; SAGUARO_IK2_HFETCH=1: it here too - upstream's Linux default
+// waits for the fleet's card A/B, and this tree keeps it off for the dynamic GPU cache, which plans its own copies
+// - REPORT-u90b-ik2-port).  The card's copy engine takes a host copy beside the kernels, where a copy kernel waits
+// its turn, so after a visit's plan its picks are split in two lists (k::off_fetch_split), the experts in VRAM
+// already run at once, the host reads the plan's list, issues the copies on a queue of their own and the fetched
+// experts run when these are in.  An expert's rows are its own (W.h16 / W.y32 by pick) and the experts' kernels skip
+// a null pick, so every row is the row the one launch gave and the sums after are the same: the same tokens.
+// The look-ahead with it (SAGUARO_IK2_AHEAD=n, 4 when not set, 0 off): a second queue's kernels only run when the
+// main queue stands still, so the predictor and its plan go on the main queue, the host takes the look-ahead's list
+// with the visit's own and issues its copies behind them; the next visit's plan waits for them (g_ahead.ev_d) as before.
+struct HFetch {
+    bool on = false;
+    bool ahead = false;                              // the look-ahead in line (hfetch_setup)
+    cudaStream_t cq = nullptr;                       // the copies' queue
+    cudaEvent_t ev_p = nullptr, ev_c = nullptr;      // the plan's lists written; a visit's copies in
+    k::OffFetch* hl = nullptr;                       // the plan's list in host memory
+    const uint8_t** held = nullptr;                  // [K] the picks in VRAM already
+    const uint8_t** got = nullptr;                   // [K] the fetched picks
+};
+HFetch g_hf;
+bool hfetch_want() {
+    const char* e = getenv("SAGUARO_IK2_HFETCH");
+#ifdef _WIN32
+    const bool on = !(e && !std::atoi(e));
+#else   // (Linux through WSL2: the host's wait a visit costs more there than the copies save - B580, decode -11%,
+        //  the same tokens: SAGUARO_IK2_HFETCH=1 for it, off when not set)
+    const bool on = e && std::atoi(e);
+#endif
+    return on && g_off && !g_lane && !g_mpart.on && !g_two.want && !g_two.on && !g_offs.stage.empty() && !g_off_dynamic;
+}
+void hfetch_experts(const Config& c, const Layer& Ly, const Work& W, const uint8_t* const* blob) {
+    k::experts_gate_up_swiglu(blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, c.C, c.F, W.sg, W.su, c.gate_cap,
+                              c.up_cap, W.h16, g_s);
+    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, c.C, c.F, W.y32, g_s);
+}
+// a visit after its plan (sb_ahead: the look-ahead's plan for the next visit is queued too, its slot size)
+void hfetch_visit(const Config& c, const Layer& Ly, const Work& W, size_t sb_ahead) {
+    k::off_fetch_split(W.blob, c.K, g_offs.fl, g_hf.held, g_hf.got, g_hf.hl, g_s);
+    CU(cudaEventRecord(g_hf.ev_p, g_s));
+    hfetch_experts(c, Ly, W, g_hf.held);
+    CU(cudaEventSynchronize(g_hf.ev_p));
+    const int n = g_hf.hl->n;
+    for (int j = 0; j < n; ++j)
+        CU(cudaMemcpyAsync(g_hf.hl->dst[j], g_hf.hl->src[j], Ly.slot_bytes, cudaMemcpyHostToDevice, g_hf.cq));
+    if (n > 0) {
+        CU(cudaEventRecord(g_hf.ev_c, g_hf.cq));
+        CU(cudaStreamWaitEvent(g_s, g_hf.ev_c, 0));
+        hfetch_experts(c, Ly, W, g_hf.got);
+    }
+    const int n_ahead = sb_ahead ? g_ahead.fl->n : 0;
+    for (int j = 0; j < n_ahead; ++j)
+        CU(cudaMemcpyAsync(g_ahead.fl->dst[j], g_ahead.fl->src[j], sb_ahead, cudaMemcpyHostToDevice, g_hf.cq));
+    if (n_ahead > 0) {
+        CU(cudaEventRecord(g_ahead.ev_d, g_hf.cq));
+        g_ahead.pend = true;
+    }
+}
+#endif
 // (the slots a look-ahead may mark in a pool: 2 cap + K <= st.n keeps both plans' clocks a free slot)
 int ahead_cap(const k::OffStage& st, int K) { return std::min({g_ahead.n, k::kOffMaxK, std::max(0, (st.n - K) / 2)}); }
 
@@ -5085,6 +5324,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
                        Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        exp_tc ? (uint16_t*) W.gu32 : nullptr);
+#ifdef MAYA_USE_SYCL
+        bool xp_done = false;   // (SAGUARO_IK2_HFETCH: the visit's experts queued with its copies)
+#endif
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
@@ -5131,6 +5373,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 continue;
             }
             if (g_ahead.pend) {
+#ifdef MAYA_USE_SYCL
+                if (g_ahead.host && !g_hf.ahead) ahead_host_copies();
+#endif
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
             }
@@ -5151,6 +5396,25 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl,
                                   g_offs.cnt,
                                   g_offs.heat, g_s);
+#ifdef MAYA_USE_SYCL
+                if (g_hf.on) {
+                    size_t sb_ahead = 0;
+                    if (g_hf.ahead && g_ahead.nl >= 0) {   // (the look-ahead's plan in line: one list more for the host)
+                        const Layer& Ln = M.L[g_ahead.nl];
+                        const k::OffStage& sn = g_offs.stage[g_offs.pool[g_ahead.nl]];
+                        const int cap = ahead_cap(sn, c.K);
+                        if (cap > 0) {
+                            k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
+                                              g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
+                                              g_ahead.fl, g_offs.cnt, cap, g_s);
+                            sb_ahead = Ln.slot_bytes;
+                        }
+                        g_ahead.nl = -1;
+                    }
+                    hfetch_visit(c, Ly, W, sb_ahead);
+                    xp_done = true;
+                } else
+#endif
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
                 if (g_ahead.nl >= 0) {   // (the look-ahead: GPU 0's share of the next visit's likely misses, after its copies)
                     const int nl = g_ahead.nl;
@@ -5163,8 +5427,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n, nl * c.E,
                                           g_offs.host[nl], g_offs.tab ? 0 : Ln.slot_bytes, sn, g_ahead.fl, g_offs.cnt, cap,
                                           g_ahead.s);
+#ifdef MAYA_USE_SYCL
+                        if (g_ahead.host) {
+                            CU(cudaEventRecord(g_ahead.ev_p, g_ahead.s));
+                            g_ahead.sb = Ln.slot_bytes;
+                        } else {
+#endif
                         k::off_fetch_copy(g_ahead.fl, Ln.slot_bytes, g_offs.blocks, g_ahead.s);
                         CU(cudaEventRecord(g_ahead.ev_d, g_ahead.s));
+#ifdef MAYA_USE_SYCL
+                        }
+#endif
                         g_ahead.pend = true;
                     }
                 }
@@ -5172,6 +5445,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         }
         const bool fork = g_off_dynamic && (g_split_mode == 1 || g_split_mode == 2);
         const int* cls_moe = g_off_dynamic && (g_split_mode == 1 || g_split_mode == 3) ? g_offs.cls_dyn : nullptr;   // (null: unsplit)
+#ifdef MAYA_USE_SYCL
+        if (xp_done) {
+        } else
+#endif
         if (exp_tc) {
             if (cls_moe) {   // the split: the residents' rows now, the copy fills the misses' slots meanwhile
                 k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
@@ -5268,6 +5545,50 @@ int kLendRoom = 8192;   // positions kept free above a request's prompt and the 
 constexpr int kLendGuard = 1024;  // a token or chunk this near a lent expert gives it back first
 constexpr int kLendBatch = 64;    // experts a batch (~0.3 GB; one in flight, the next started at a token's start)
 
+// Work-buffer lending (the offload path, one GPU): the prompt's work buffers are sized for a chunk of --chunk
+// tokens and a token uses their first rows only, so between prompts the rows past the first kWlKeep of each hold
+// extra experts - the next most picked after the tier's and the K / V rows' - and give them back before a prompt
+// chunk runs (the tables say null first, in stream order; the experts come back at the next answer's first tokens,
+// a batch at a time).  The same bytes and kernels wherever an expert sits: the answers are those without it.
+// SAGUARO_IK2_WLEND=0: off, =1: on wherever it can run.  Upstream v1.1.89 switches it on by itself in the bus-fetch
+// decode mode (measured +8 to +10% there); that default waits for the fleet's card A/B
+// (REPORT-u90b-ik2-port).  SAGUARO_IK2_WLEND_CHECK=1 (tests): every lent expert compared with its bytes in RAM when
+// it is given back and at the end.
+struct WorkLendRegion {
+    uint8_t* p = nullptr;
+    size_t bytes = 0, keep = 0, top = 0;   // (top: the lowest byte lent)
+    const char* name = "";
+    bool own = false;   // (the headroom's block: no prompt buffer - its experts stay through prompts)
+};
+struct WorkLendSlot {
+    int key = 0, reg = 0;   // l * E + e; its region
+    size_t lo = 0;
+    int state = 0;          // as LendSlot's
+};
+struct WorkLend {
+    bool on = false, filled = false, pending = false, check = false;
+    std::vector<WorkLendRegion> reg;
+    std::vector<WorkLendSlot> slots;
+    std::vector<const uint8_t*> ptr;   // [n_layer * E] the lent copy (landed) or null
+    std::vector<char> placed;          // [n_layer * E]
+    cudaStream_t st = nullptr;
+    cudaEvent_t ready = nullptr, from = nullptr;
+    size_t room = 0;
+    uint64_t n_lent = 0, n_back = 0, n_bad = 0, n_checked = 0;
+    double t_host = 0;
+    // (SAGUARO_IK2_HEADROOM_MB=N, a setting: the card's free memory above N MiB holds experts too - a block of its
+    //  own, read again at every request, prompt chunk and 64th token, freed when other programs leave less than half
+    //  of N free and taken again after kHrQuiet requests with the room back)
+    bool hr_on = false;
+    size_t hr_floor = 0;
+    int hr_reg = -1, hr_quiet = 0, hr_tok = 0;
+    uint64_t hr_grows = 0, hr_drops = 0;
+};
+WorkLend g_wl;
+constexpr int kHrQuiet = 3;
+constexpr int kWlBatch = 16;   // experts a batch where the tokens' fetches share the bus (a prompt waits for the one in flight)
+constexpr int kWlKeep = 128;   // rows of a work buffer a token or window may use (windows: 8 tokens at most)
+
 void off_tables(Model& M) {
     ExpertCache& EC = g_dev[0].EC;
     if (g_offs.tick == EC.tick) return;
@@ -5283,6 +5604,7 @@ void off_tables(Model& M) {
                                                                                       : nullptr;
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
                 tab[(size_t) l * c.E + e] = g_lend.ptr[(size_t) l * c.E + e];
+            if (!tab[(size_t) l * c.E + e] && g_wl.on) tab[(size_t) l * c.E + e] = g_wl.ptr[(size_t) l * c.E + e];
         }
     }
     for (int l = 0; l < c.n_layer; ++l)   // (on the compute stream: after whatever still reads them)
@@ -5944,6 +6266,9 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
 // the look-ahead's streams, events and buffers (at load, after the split): GPU 0's, and each peer's that fetches
 void ahead_setup(const Model& M) {
     const char* e = getenv("SAGUARO_IK2_AHEAD");
+#ifdef MAYA_USE_SYCL
+    if (!e && hfetch_want()) e = "4";   // (with the host's copies: measured, B580 - 2 and 4 the same, 8 slower)
+#endif
     const int n = e ? std::atoi(e) : 0;
     if (!g_off || g_lane || n <= 0 || g_offs.stage.empty()) return;
     // (SAGUARO_IK2_PART: the same predictor, each GPU's parts copied on its part stream after its own - part_ahead)
@@ -5954,6 +6279,18 @@ void ahead_setup(const Model& M) {
     g_ahead.rlog = dalloc<float>((size_t) M.c.E);
     g_ahead.top = dalloc<int>(16);
     g_ahead.w = dalloc<float>(16);
+#ifdef MAYA_USE_SYCL
+    {   // (SAGUARO_IK2_AHEAD_HOST=0: the copies by a kernel on the side stream, as on the other GPUs)
+        const char* he = getenv("SAGUARO_IK2_AHEAD_HOST");
+        g_ahead.host = !(he && !std::atoi(he)) && !g_mpart.on;
+    }
+    if (g_ahead.host) {
+        CU(cudaHostAlloc(&g_ahead.fl, sizeof(k::OffFetch), cudaHostAllocDefault));
+        g_ahead.fl->n = 0;
+        CU(cudaStreamCreateWithFlags(&g_ahead.cq, cudaStreamNonBlocking));
+        CU(cudaEventCreateWithFlags(&g_ahead.ev_p, cudaEventDisableTiming));
+    } else
+#endif
     g_ahead.fl = dalloc<k::OffFetch>(1);
     int n_peer = 0;
     for (int p = 0; g_pfetch && p < g_n_peer; ++p) {
@@ -5974,6 +6311,25 @@ void ahead_setup(const Model& M) {
                 ahead_cap(g_offs.stage[0], M.c.K));
     std::fflush(stdout);
 }
+#ifdef MAYA_USE_SYCL
+// the host's copies of a token's misses (at load, after the split and the look-ahead's setup)
+void hfetch_setup(const Model& M) {
+    if (!hfetch_want()) return;
+    CU(cudaStreamCreateWithFlags(&g_hf.cq, cudaStreamNonBlocking));
+    CU(cudaEventCreateWithFlags(&g_hf.ev_p, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&g_hf.ev_c, cudaEventDisableTiming));
+    CU(cudaHostAlloc(&g_hf.hl, sizeof(k::OffFetch), cudaHostAllocDefault));
+    g_hf.hl->n = 0;
+    g_hf.held = dalloc<const uint8_t*>(k::kOffMaxK);
+    g_hf.got = dalloc<const uint8_t*>(k::kOffMaxK);
+    g_hf.on = true;
+    g_hf.ahead = g_ahead.on && g_ahead.host;
+    if (g_hf.ahead) g_ahead.s = g_s;   // (the predictor on the main queue)
+    std::printf("a token's misses: copied by the host beside the experts in VRAM%s (SAGUARO_IK2_HFETCH=0: by a "
+                "kernel)\n", g_hf.ahead ? ", the look-ahead's with them" : "");
+    std::fflush(stdout);
+}
+#endif
 
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
@@ -6094,7 +6450,8 @@ void lend_grow(Model& M, int end) {
     }
     std::vector<int> cand;
     for (int key = 0; key < c.n_layer * c.E; ++key)
-        if (EC.loc[key] < 0 && !g_lend.placed[key]) cand.push_back(key);
+        if (EC.loc[key] < 0 && !g_lend.placed[key] && !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0))
+            cand.push_back(key);   // (not the recent experts' kept ones: in VRAM as the prompt left them)
     std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
         return val[a] / M.L[a / c.E].slot_bytes > val[b] / M.L[b / c.E].slot_bytes;
     });
@@ -6129,9 +6486,40 @@ void lend_grow(Model& M, int end) {
                     g_lend.floor);
 }
 
+// The recent experts (SAGUARO_IK2_RECENT), a prompt pass's start on GPU 0: the kept staging slots' tags as the tokens
+// left them, read once - the pass then reads those experts in place (run_prefill_moe).  Nothing writes a kept slot
+// while a pass runs: the tokens' plans alone do.
+void off_keep_sync(int E) {
+    if (!g_offs.keep || !g_offs.keep_dirty) return;   // (no token since the last pass: the host's copy is right)
+    g_offs.keep_dirty = false;
+    for (size_t pi = 0; pi < g_offs.stage.size(); ++pi) {
+        const auto& st = g_offs.stage[pi];
+        auto& kt = g_offs.keep_tag[pi];
+        if (kt.empty()) continue;
+        const int r0 = g_offs.ring_n[pi];
+        for (int t : kt)
+            if (t >= 0) g_offs.keep_loc[(size_t) t] = -1;
+        CU(cudaMemcpyAsync(kt.data(), st.tag + r0, kt.size() * 4, cudaMemcpyDeviceToHost, g_s));
+        CU(cudaStreamSynchronize(g_s));
+        for (size_t i = 0; i < kt.size(); ++i)
+            if (kt[i] >= 0 && kt[i] < (int) g_offs.keep_loc.size() && (int) (kt[i] / E) < (int) g_offs.pool.size() &&
+                g_offs.pool[(size_t) (kt[i] / E)] == (int) pi)
+                g_offs.keep_loc[(size_t) kt[i]] = r0 + (int) i;
+            else
+                kt[i] = -1;
+        auto& lo = g_offs.keep_low[pi];
+        lo.resize(kt.size());
+        for (size_t i = 0; i < kt.size(); ++i) lo[i] = (int) i;
+        auto val = [&](int i) { return kt[(size_t) i] >= 0 ? g_offs.vis[(size_t) (kt[(size_t) i] / E)] : 0; };
+        std::stable_sort(lo.begin(), lo.end(), [&](int a, int b) { return val(a) < val(b); });
+        g_offs.keep_low_at[pi] = 0;
+    }
+}
+
 // a token's, a window's or a chunk's start (positions up to end written): lent experts that near given back first;
 // a batch that landed taken into the tables, the next one started
 inline void lend_check(Model& M, int end, bool token = false) {
+    if (token) g_offs.keep_dirty = true;   // (a token's or a window's plans move the kept slots)
     if (!g_lend.on) return;
     if (token && g_lend.want >= 0) {
         const int w = std::max(g_lend.want, end);
@@ -6141,6 +6529,274 @@ inline void lend_check(Model& M, int end, bool token = false) {
     if (end + kLendGuard > g_lend.floor) lend_back(M, end + kLendRoom);
     if (g_lend.pending) lend_land(M, false);
     if (!g_lend.pending) lend_issue(M);
+}
+
+extern int g_par;   // (--parallel: defined with its step)
+
+// (at load, after lend_init: the regions - each buffer's bytes past the rows a token or a window of tokens uses)
+void wl_init(Model& M) {
+    const Config& c = M.c;
+    // (SAGUARO_IK2_WLEND=1: on wherever it can run, =0: off.  One GPU, one conversation, no KV streaming, no
+    //  drafting on this path: their rows are not a token's first ones alone)
+    const char* we = getenv("SAGUARO_IK2_WLEND");
+    const char* hm = getenv("SAGUARO_IK2_HEADROOM_MB");
+    const bool hr = hm && *hm && std::atof(hm) >= 0;
+    if (we && *we && !std::atoi(we) && !hr) return;
+    if (!g_off || g_two.want || dual() || g_kv_streaming || g_par > 1 || g_off_draft || g_off_dynamic) return;
+    const bool lend = we && std::atoi(we) > 0;   // (the platform's own switch-on waits for the card A/B, said above)
+    const Work& W = g_dev[0].W;
+    const size_t C = c.C, row = C * 4, Tm = W.Tm, Tb = W.blk_ld, R = kWlKeep;
+    if (Tm <= 2 * R) return;
+    size_t sb_min = ~(size_t) 0;
+    for (const Layer& Ly : M.L) sb_min = std::min(sb_min, Ly.slot_bytes);
+    auto add = [&](const char* name, void* p, size_t bytes, size_t keep) {
+        if (!lend || !p || bytes < keep + sb_min + 512) return;
+        WorkLendRegion r;
+        r.p = (uint8_t*) p, r.bytes = bytes, r.keep = keep, r.name = name;
+        r.top = bytes;
+        g_wl.reg.push_back(r);
+        g_wl.room += bytes - keep;
+    };
+    add("h", W.h, Tb * row, R * row), add("r", W.r, Tb * row, R * row), add("tmp", W.tmp, Tb * row, R * row);
+    add("res", W.res, Tm * row, R * row), add("a", W.a, Tm * row, R * row), add("xq", W.xq, Tm * row, R * row);
+    add("xk", W.xk, Tm * row, R * row), add("xv", W.xv, Tm * row, R * row), add("lp_pre", W.lp_pre, Tm * row, R * row);
+    add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row);
+    const size_t n_blk = (size_t) (c.n_layer / c.block + 1);
+    for (size_t b = 0; b < n_blk; ++b) add("blocks", W.blocks + b * Tb * C, Tb * row, R * row);   // ([n_blk][blk_ld][C])
+    if (c.n_pass > 1) {   // (their parts follow one another by the rows a forward has: a token's are the first)
+        const size_t nb = (size_t) ((c.core1 - c.core0) / c.block);
+        add("lp_bank", W.lp_bank, nb * Tm * row, nb * R * row);
+        add("lp_msg", W.lp_msg, 4 * Tm * row, 4 * R * row);
+        add("lp_in", W.lp_in, 3 * Tm * row, 3 * R * row);
+        add("lp_f", W.lp_f, 2 * Tm * row, 2 * R * row);
+    }
+    // (the attention's scores: a token's over the whole context, the first term of lg_cap)
+    add("lg", W.lg, W.lg_cap * 4, ((size_t) 8 * c.H * (size_t) W.ctx + (size_t) 8 * c.H * 128 * 130) * 4);
+    add("gu32", W.gu32, W.gu32_bytes, std::max<size_t>(W.gu32_bytes / Tm * R, (size_t) 16 << 20));
+    if (g_wl.reg.empty() && !hr) return;
+    if (hr) g_wl.hr_on = true, g_wl.hr_floor = (size_t) (std::atof(hm) * 1048576.0), g_wl.hr_quiet = kHrQuiet;
+    g_wl.ptr.assign((size_t) c.n_layer * c.E, nullptr);
+    g_wl.placed.assign((size_t) c.n_layer * c.E, 0);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    // (Windows, never run on a PC of ours: its stream or an event refused - no lending this run, in one line, and
+    //  the load goes on as without it)
+    if (cudaStreamCreateWithFlags(&g_wl.st, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g_wl.ready, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g_wl.from, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        if (g_wl.ready) cudaEventDestroy(g_wl.ready);
+        if (g_wl.st) cudaStreamDestroy(g_wl.st);
+        g_wl = WorkLend{};
+        std::printf("work lending: off for this run - the card refused its copy stream; the load goes on without it\n");
+        return;
+    }
+#else
+    CU(cudaStreamCreateWithFlags(&g_wl.st, cudaStreamNonBlocking));
+    CU(cudaEventCreateWithFlags(&g_wl.ready, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&g_wl.from, cudaEventDisableTiming));
+#endif
+    g_wl.check = getenv("SAGUARO_IK2_WLEND_CHECK") && std::atoi(getenv("SAGUARO_IK2_WLEND_CHECK"));
+    g_wl.on = true;
+    if (!g_wl.reg.empty())
+        std::printf("work lending: %zu runs of the prompt's work buffers (%.2f GiB) hold experts between prompts "
+                    "(SAGUARO_IK2_WLEND=0: off)\n", g_wl.reg.size(), g_wl.room / 1073741824.0);
+    if (hr)
+        std::printf("headroom: SAGUARO_IK2_HEADROOM_MB=%s - the card's free memory above %.0f MiB holds experts too, given back "
+                    "when other programs need it\n", hm, g_wl.hr_floor / 1048576.0);
+}
+
+void wl_issue(Model& M) {
+    if (g_wl.pending) return;
+    const Config& c = M.c;
+    ExpertCache& EC = g_dev[0].EC;
+    int n = 0;
+    for (auto& sl : g_wl.slots) {
+        if (sl.state != 0) continue;
+        const uint64_t bu = EC.bytes_up;
+        EC.copy_in(M.L[sl.key / c.E], sl.key % c.E, g_wl.reg[sl.reg].p + sl.lo, g_wl.st);
+        EC.bytes_up = bu;
+        sl.state = 1;
+        if (++n == (g_lane ? kLendBatch : kWlBatch)) break;   // (lane parity: the bus is idle beside the tokens)
+    }
+    if (!n) return;
+    CU(cudaEventRecord(g_wl.ready, g_wl.st));
+    g_wl.pending = true;
+    g_wl.n_lent += n;
+}
+
+void wl_land(Model& M, bool wait) {
+    if (!g_wl.pending) return;
+    if (wait) CU(cudaEventSynchronize(g_wl.ready));
+    else if (cudaEventQuery(g_wl.ready) != cudaSuccess) return;
+    for (auto& sl : g_wl.slots)
+        if (sl.state == 1) sl.state = 2, g_wl.ptr[sl.key] = g_wl.reg[sl.reg].p + sl.lo;
+    g_wl.pending = false;
+    g_offs.tick = ~0ull;
+    off_tables(M);
+}
+
+// (tests: every landed expert against its bytes in RAM)
+void wl_verify(Model& M) {
+    const Config& c = M.c;
+    CU(cudaStreamSynchronize(g_s));
+    std::vector<uint8_t> a, b;
+    for (const auto& sl : g_wl.slots) {
+        if (sl.state != 2) continue;
+        const Layer& Ly = M.L[sl.key / c.E];
+        const int e = sl.key % c.E;
+        a.resize(Ly.slot_bytes), b.resize(Ly.slot_bytes);
+        CU(cudaMemcpy(a.data(), g_wl.reg[sl.reg].p + sl.lo, Ly.slot_bytes, cudaMemcpyDeviceToHost));
+        if (Ly.host_contig) std::memcpy(b.data(), Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes);
+        else {
+            size_t off = 0;
+            for (int r = 0; r < 3; ++r) std::memcpy(b.data() + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r]), off += Ly.eb[r];
+        }
+        ++g_wl.n_checked;
+        if (std::memcmp(a.data(), b.data(), Ly.slot_bytes)) {
+            ++g_wl.n_bad;
+            std::printf("work lending: CHECK FAILED - layer %d expert %d in %s at byte %zu\n", sl.key / c.E, e,
+                        g_wl.reg[sl.reg].name, sl.lo);
+        }
+    }
+}
+
+// The headroom (SAGUARO_IK2_HEADROOM_MB): the free memory read; the block freed under pressure, taken (again) at a
+// request's first token when the room is there
+void hr_check(Model& M, bool first) {
+    if (!g_wl.hr_on) return;
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    const bool have = g_wl.hr_reg >= 0 && g_wl.reg[(size_t) g_wl.hr_reg].p;
+    size_t sb_max = 0;
+    for (const Layer& Ly : M.L) sb_max = std::max(sb_max, Ly.slot_bytes);
+    if (have) {
+        if (fr >= g_wl.hr_floor / 2) return;
+        WorkLendRegion& R = g_wl.reg[(size_t) g_wl.hr_reg];
+        wl_land(M, true);
+        std::vector<WorkLendSlot> stay;
+        for (const auto& sl : g_wl.slots) {
+            if (sl.reg != g_wl.hr_reg) {
+                stay.push_back(sl);
+                continue;
+            }
+            g_wl.ptr[sl.key] = nullptr, g_wl.placed[sl.key] = 0, g_wl.n_back += sl.state == 2;
+        }
+        g_wl.slots.swap(stay);
+        g_offs.tick = ~0ull;
+        off_tables(M);   // (the tables first, the stream idle: then the block is nobody's)
+        std::fprintf(stderr, "headroom: %.0f MiB free on the card - %.2f GiB given back\n", fr / 1048576.0, R.bytes / 1073741824.0);
+        std::fflush(stderr);
+        CU(cudaFree(R.p));
+        R.p = nullptr, R.bytes = R.top = 0;
+        g_wl.hr_quiet = 0, ++g_wl.hr_drops;
+        return;
+    }
+    if (!first) return;
+    if (fr < g_wl.hr_floor + 8 * sb_max) {
+        g_wl.hr_quiet = 0;
+        return;
+    }
+    if (++g_wl.hr_quiet < kHrQuiet) return;
+    const size_t bytes = (fr - g_wl.hr_floor) & ~(((size_t) 2 << 20) - 1);
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        g_wl.hr_quiet = 0;
+        return;
+    }
+    WorkLendRegion r;
+    r.p = (uint8_t*) p, r.bytes = bytes, r.keep = 0, r.top = bytes, r.name = "headroom", r.own = true;
+    if (g_wl.hr_reg < 0) g_wl.hr_reg = (int) g_wl.reg.size(), g_wl.reg.push_back(r);
+    else g_wl.reg[(size_t) g_wl.hr_reg] = r;
+    ++g_wl.hr_grows;
+    std::fprintf(stderr, "headroom: %.2f GiB of the card's free memory taken for experts (%.0f MiB left free)\n",
+                bytes / 1073741824.0, (fr - bytes) / 1048576.0);
+    std::fflush(stderr);
+}
+
+// a prompt chunk's start: every lent expert given back - the tables first, in stream order, then the rows are the chunk's
+void wl_back(Model& M) {
+    if (!g_wl.on) return;
+    g_wl.filled = false;
+    hr_check(M, false);
+    if (g_wl.slots.empty()) return;
+    const double t0 = now();
+    wl_land(M, true);
+    if (g_wl.check) {
+        wl_verify(M);
+        std::fprintf(stderr, "work lending: %zu experts given back before a prompt chunk; check: %llu compared, %llu differ\n",
+                     g_wl.slots.size(), (unsigned long long) g_wl.n_checked, (unsigned long long) g_wl.n_bad);
+    }
+    std::vector<WorkLendSlot> stay;
+    for (const auto& sl : g_wl.slots) {
+        if (g_wl.reg[sl.reg].own) {
+            stay.push_back(sl);
+            continue;
+        }
+        g_wl.ptr[sl.key] = nullptr, g_wl.placed[sl.key] = 0, g_wl.n_back += sl.state == 2;
+    }
+    const bool any = stay.size() != g_wl.slots.size();
+    g_wl.slots.swap(stay);
+    for (auto& r : g_wl.reg)
+        if (!r.own) r.top = r.bytes;
+    if (any) g_offs.tick = ~0ull, off_tables(M);
+    g_wl.t_host += now() - t0;
+}
+
+// a token's or a window's start: after a prompt the regions take the most picked experts outside the tier and the
+// K / V rows (placed at once, copied a batch at a time beside the tokens); a batch that landed goes into the tables
+inline void wl_token(Model& M) {
+    if (!g_wl.on) return;
+    if (g_wl.pending) wl_land(M, false);
+    if (g_wl.hr_on && !g_wl.filled) hr_check(M, true), g_wl.hr_tok = 0;
+    else if (g_wl.hr_on && ++g_wl.hr_tok >= 64) hr_check(M, false), g_wl.hr_tok = 0;
+    if (!g_wl.filled) {
+        g_wl.filled = true;
+        const double t0 = now();
+        const Config& c = M.c;
+        ExpertCache& EC = g_dev[0].EC;
+        const size_t nE = (size_t) c.n_layer * c.E;
+        std::vector<int> cand;
+        for (int key = 0; key < (int) nE; ++key)
+            if (EC.loc[key] < 0 && !g_wl.placed[key] && !(g_lend.placed.size() == nE && g_lend.placed[key]) &&
+                !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0))   // (a kept staging slot has it)
+                cand.push_back(key);
+        if (g_tier_rank.size() == nE)
+            std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+        else if (g_lend.value.size() == nE)
+            std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+                return g_lend.value[a] / M.L[a / c.E].slot_bytes > g_lend.value[b] / M.L[b / c.E].slot_bytes;
+            });
+        int n = 0;
+        for (int key : cand) {
+            const size_t sb = M.L[key / c.E].slot_bytes;
+            int best = -1;
+            size_t best_lo = 0;
+            for (size_t ri = 0; ri < g_wl.reg.size() && best < 0; ++ri) {   // (the headroom's block first)
+                const size_t r = g_wl.hr_reg < 0 ? ri : ri == 0 ? (size_t) g_wl.hr_reg : ri - (ri <= (size_t) g_wl.hr_reg);
+                const WorkLendRegion& R = g_wl.reg[r];
+                if (R.top < sb) continue;
+                const uintptr_t at = ((uintptr_t) R.p + R.top - sb) & ~(uintptr_t) 255;   // (as the cache's slots)
+                if (at >= (uintptr_t) R.p + R.keep) best = (int) r, best_lo = (size_t) (at - (uintptr_t) R.p);
+            }
+            if (best < 0) continue;   // (a smaller slot size may still fit)
+            WorkLendSlot sl;
+            sl.key = key, sl.reg = best, sl.lo = best_lo;
+            g_wl.reg[best].top = best_lo;
+            g_wl.placed[key] = 1;
+            g_wl.slots.push_back(sl);
+            ++n;
+        }
+        if (n) {
+            CU(cudaEventRecord(g_wl.from, g_s));   // (the rows' last writers - the prompt's kernels - done first)
+            CU(cudaStreamWaitEvent(g_wl.st, g_wl.from, 0));
+        }
+        g_wl.t_host += now() - t0;
+    }
+    if (!g_wl.pending) wl_issue(M);
 }
 
 // The lane-parity mode (SAGUARO_IK2_LANE=1, =fetch / =cpu: every miss to one side - tests): the CPU lane started and the
@@ -6198,15 +6854,53 @@ std::string lane_calib_other_path() {
     return home ? std::string(home) + "/.maya/ik2-offload-calib.txt" : "";
 }
 bool lane_iq(int t) { return t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M; }
-// the lane's NUMA placement (ik2::lane::place): Inkling 2 Small's IQ experts by default (SAGUARO_IK2_LANE_NUMA=1: any
-// model's, =0: none)
+// (SAGUARO_IK2_KEEP_EST: the keep factor beside the lane calibration: the file + ".keep", a line a key)
+bool keep_read(const std::string& key, float& f) {
+    std::ifstream in(lane_calib_path() + ".keep");
+    std::string k, line;
+    bool ok = false;
+    while (std::getline(in, line)) {
+        const size_t tab = line.rfind('\t');
+        if (tab == std::string::npos || line.compare(0, tab, key)) continue;
+        const float v = (float) std::atof(line.c_str() + tab + 1);
+        if (v > 0.0f && v <= 2.0f) f = v, ok = true;
+    }
+    return ok;
+}
+void keep_write(const std::string& key, float f) {
+    const std::string path = lane_calib_path() + ".keep";
+    std::vector<std::string> keepl;
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            const size_t tab = line.rfind('\t');
+            if (tab != std::string::npos && line.compare(0, tab, key)) keepl.push_back(line);
+        }
+    }
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& l : keepl) out << l << "\n";
+    out << key << "\t" << f << "\n";
+}
+// the lane's NUMA placement (ik2::lane::place): every model whose experts the lane has rows for
+// (SAGUARO_IK2_LANE_NUMA=0: none).  It runs only where the PC has two or more nodes with CPUs; NVFP4's rows are bound
+// by the RAM there once the experts sit on one node (Mini at 10 / 8 GiB on two sockets: a lane job ~1.4x faster with
+// the placement).
 bool lane_numa_wanted(const Model& M) {
     if (const char* e = getenv("SAGUARO_IK2_LANE_NUMA"); e && *e) return std::atoi(e) != 0;
-    for (int l = 0; l < M.c.n_layer; ++l)
-        if (lane_iq(M.L[l].ty[0]) || lane_iq(M.L[l].ty[2])) return true;
-    return false;
+    return lane_formats(M);
+}
+// SAGUARO_IK2_LANE_ROWS=avx2 / scalar (tests): the lane's rows in a form below the CPU's best - the same bits, the
+// speed of a CPU without the better one (its own calibration: the form is in the key)
+void lane_rows_pick() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (const char* e = getenv("SAGUARO_IK2_LANE_ROWS"); e && *e && !ik2::lane::rows_force(e))
+        std::printf("NOTE SAGUARO_IK2_LANE_ROWS=%s not taken: this CPU does not have that form\n", e);
 }
 std::string lane_calib_key(const Model& M, int threads) {
+    lane_rows_pick();
     const Config& c = M.c;
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
@@ -6242,10 +6936,20 @@ bool lane_calib_read(const std::string& cal_path, const std::string& key, k::Lan
     return have;
 }
 
+// The lane timed for the calibration, on a thread of its own: the lane pins the thread that brings it jobs to the
+// core its workers leave free, for good.  Timed from the main thread, that one stayed on that core beside the lane's
+// feeder for the whole run - a PC's first start (no calibration kept yet) then decoded at ~0.6x of every later one.
+double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) {
+    double t = 0.0;
+    std::thread th([&] { t = g_offs.lane->time_experts(l, ex, n, x, reps); });
+    th.join();
+    return t;
+}
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
     if (!lane_formats(M)) return false;
+    lane_rows_pick();
     g_offs.fmt = lane_classes(M);
     std::vector<ik2::lane::LayerW> lw(c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
@@ -6317,7 +7021,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
                 int ex[8];
                 const int l = l4[(size_t) (call * 5) % l4.size()];
                 for (int i = 0; i < 8; ++i) ex[i] = host_ex(l, call * 8 + i);
-                t.push_back(g_offs.lane->time_experts(l, ex, 8, xr.data(), 1));
+                t.push_back(lane_time_experts(l, ex, 8, xr.data(), 1));
             }
             std::sort(t.begin(), t.end());
             if (t[1] < best_us * 0.95) best_us = t[1], best_n = n;
@@ -6350,7 +7054,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         const Layer& Ly = M.L[l];
         int ex[8];
         for (int i = 0; i < 8; ++i) ex[i] = host_ex(l, i * 37 + 5);
-        cs.cpu[f] = (float) g_offs.lane->time_experts(l, ex, 4, xr.data(), 3);
+        cs.cpu[f] = (float) lane_time_experts(l, ex, 4, xr.data(), 3);
         // the bus: 8 experts into staging, the copy kernel the decode uses
         const auto& st = g_offs.stage[g_offs.pool[l]];
         k::OffFetch fh{};
@@ -6415,6 +7119,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     const Config& c = M.c;
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
+    wl_token(M);
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
         bool moved = false;
@@ -7243,6 +7948,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
     lend_check(M, pos0 + T, true);
+    wl_token(M);
     if (!g_blk.ready) block_init(M);
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
@@ -7675,6 +8381,7 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
 // one step of T rows (sorted by slot): tok[t] at pos[t] in slot sl[t] -> am[t] each row's argmax (and with cand its
 // candidates: par_cands)
 void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bool cand, int* am) {
+    g_offs.keep_dirty = true;
     const Config& c = M.c;
     if (T < 1 || T > kParMax) die("par_step: 1 .. 8 rows");
     if (!g_parb.ready) par_init(M);
@@ -8755,6 +9462,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
     }
+    wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);
     if (g_off_dynamic && T > 1 && g_offs.dcache_loc) {
         ExpertCache& EC0 = dev_cache(0);
@@ -8762,6 +9470,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     }
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
     use_dev(M.L[0].dev);
+    off_keep_sync(c.E);
     Work* Wp = &dev_work(g_cur);
     ExpertCache* ECp = &dev_cache(g_cur);
 #define W (*Wp)
@@ -9524,7 +10233,9 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     const Config& c = M.c;
     const int C = c.C;
     lend_check(M, pos0 + T);
+    wl_back(M);
     use_dev(M.L[0].dev);
+    off_keep_sync(c.E);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
     const bool taps = drafter && g_taps;
@@ -10051,6 +10762,7 @@ struct HotState {
     std::vector<std::pair<int, int>> plan;  // (hot, cold) keys, the most gain first
     size_t next = 0;
     bool fresh = false;                     // a line was served since the last round
+    bool pool = false;                      // the places dealt a slot size at a time, not a layer at a time (hot_round)
     double last_req_s = 0, t_line = 0;
     long long ram_left = 0;                 // bytes of new host copies the RAM allows this round
     uint8_t* bounce = nullptr;              // (pinned: a GPU 0 slot's bytes on their way to its host copy)
@@ -10133,11 +10845,8 @@ void hot_round(const Model& M, bool heat) {
     g_hot.ram_left = av > 0 && tot > 0 ? std::max(0LL, av - tot / 10) : 0;
     std::vector<std::tuple<float, int, int>> pl;
     std::vector<int> ram, res;
-    for (int l = 0; l < c.n_layer; ++l) {
-        ram.clear(), res.clear();
-        for (int e = 0; e < E; ++e) (g_hot.where[(size_t) l * E + e] < 0 ? ram : res).push_back(l * E + e);
-        if (ram.empty() || res.empty()) continue;
-        const auto& S = g_hot.score;
+    auto deal = [&](const std::vector<float>& S) {   // (a group's swaps: its most picked in RAM for its least picked in VRAM)
+        if (ram.empty() || res.empty()) return;
         std::sort(ram.begin(), ram.end(), [&](int a, int b) { return S[a] != S[b] ? S[a] > S[b] : a < b; });
         std::sort(res.begin(), res.end(), [&](int a, int b) { return S[a] != S[b] ? S[a] < S[b] : a < b; });
         for (size_t i = 0; i < std::min(ram.size(), res.size()); ++i) {
@@ -10145,7 +10854,35 @@ void hot_round(const Model& M, bool heat) {
             if (!(sh > g_hot.ratio * sc + g_hot.margin)) break;
             pl.emplace_back(sh - sc, ram[i], res[i]);
         }
-    }
+    };
+    if (g_hot.pool) {
+        // (the bus-fetch decode mode on one GPU: the GPU fetches every miss itself, so a miss costs its bytes whichever
+        //  layer it is in - a slot size's places go to the most picked experts of all its layers, a looped layer's
+        //  expert counting its picks of every visit.  The scores the places go by: the answers' picks and, beside
+        //  them, SAGUARO_IK2_HOT_PRIOR tokens (2048) of every expert picked alike, a layer's visits counted - so a
+        //  text unlike the answers before it still finds the looped layers' experts first.)
+        const ExpertCache& ECp = g_dev[0].EC;
+        static const double prior_toks = getenv("SAGUARO_IK2_HOT_PRIOR") ? std::max(0.0, std::atof(getenv("SAGUARO_IK2_HOT_PRIOR"))) : 2048.0;
+        std::vector<int> vis_l((size_t) c.n_layer, 0);
+        for (const auto& Vi : M.V) ++vis_l[(size_t) Vi.l];
+        std::vector<float> Sp(g_hot.score);
+        for (int i = 0; i < nE; ++i) Sp[(size_t) i] += (float) (prior_toks * c.K * vis_l[(size_t) i / E] / E);
+        for (size_t pool = 0; pool < ECp.pools.size(); ++pool) {
+            ram.clear(), res.clear();
+            for (int i = 0; i < nE; ++i) {
+                if (ECp.layer_pool[(size_t) i / E] != (int) pool) continue;
+                if (g_lend.placed.size() == (size_t) nE && g_lend.placed[(size_t) i]) continue;
+                (g_hot.where[(size_t) i] < 0 ? ram : res).push_back(i);
+            }
+            deal(Sp);
+        }
+        g_lend.value.assign(Sp.begin(), Sp.end());   // (the lent rows take the next most picked by these scores)
+    } else
+        for (int l = 0; l < c.n_layer; ++l) {
+            ram.clear(), res.clear();
+            for (int e = 0; e < E; ++e) (g_hot.where[(size_t) l * E + e] < 0 ? ram : res).push_back(l * E + e);
+            deal(g_hot.score);
+        }
     std::stable_sort(pl.begin(), pl.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
     if (pl.size() > g_hot.max_swaps) pl.resize(g_hot.max_swaps);
     g_hot.plan.clear();
@@ -10388,7 +11125,7 @@ size_t hot_do(Model& M, size_t n) {
         }
         if (!g_fby.empty()) g_fby[(size_t) cd] = g_fby[(size_t) h], g_fby[(size_t) h] = 0;
         g_hot.where[(size_t) h] = (int8_t) w, g_hot.where[(size_t) cd] = -1;
-        touched[(size_t) l] = 1;
+        touched[(size_t) l] = 1, touched[(size_t) (cd / E)] = 1;
         done.emplace_back(h, cd);
     }
     EC.bytes_up = b0;
@@ -10425,6 +11162,9 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
     //  SAGUARO_IK2_HOT=1 there)
     bool iq = false;
     for (int l = 0; l < c.n_layer; ++l) iq = iq || lane_iq(M.L[(size_t) l].ty[0]) || lane_iq(M.L[(size_t) l].ty[2]);
+    // (SAGUARO_IK2_HOT_POOL=1: the places dealt a slot size at a time - one GPU's bus-fetch mode; tests until its
+    //  rule is in)
+    const bool pool = !g_lane && !g_two.on && getenv("SAGUARO_IK2_HOT_POOL") && std::atoi(getenv("SAGUARO_IK2_HOT_POOL")) > 0;
     if (!iq && !(he && *he)) return;
     const int E = c.E, nE = c.n_layer * E;
     ExpertCache& EC = g_dev[0].EC;
@@ -10440,6 +11180,12 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
         for (int e = 0; e < E; ++e) nv += g_hot.where[(size_t) l * E + e] >= 0;
         any = nv > 0 && nv < E;
     }
+    if (pool) {   // (a slot size's places move between its layers)
+        int nv = 0;
+        for (int i = 0; i < nE; ++i) nv += g_hot.where[(size_t) i] >= 0;
+        any = nv > 0 && nv < nE;
+    }
+    g_hot.pool = pool;
     if (!any) {
         std::printf("hot: nothing to move (no layer holds some of its experts in VRAM and the rest in RAM)\n");
         return;
@@ -10474,7 +11220,7 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
         g_hot.score.assign((size_t) nE, 0.0f);
         std::vector<int> visits((size_t) c.n_layer, 0);
         for (const auto& Vi : M.V) ++visits[(size_t) Vi.l];
-        for (int l = 0; !prof.empty() && l < c.n_layer; ++l) {
+        for (int l = 0; !prof.empty() && !pool && l < c.n_layer; ++l) {   // (dealt by slot size: hot_round's even prior)
             double tot = 0;
             for (int e = 0; e < E; ++e) tot += prof[(size_t) l * E + e];
             const double want = g_hot.horizon / 4.0 * c.K * visits[(size_t) l];
@@ -11754,11 +12500,15 @@ int main(int argc, char** argv) {
             else Vi.kc = (uint16_t*) r.k.ptr(), Vi.vc = (uint16_t*) r.v.ptr();
             g_kvvma.push_back(std::move(r));
         } else if (g_kv_fp8) {
-            Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
+            // (a visit's K and V in one allocation, V after K: the driver rounds every allocation up to its own
+            //  granule - 2 MiB on NVIDIA - and a sliding visit's 3 MiB twice was 8 MiB of VRAM, 80 MiB a model)
+            const size_t n = (size_t) Vi.kv_cap * KD;
+            Vi.kc8 = dalloc<uint8_t>(2 * n);
+            Vi.vc8 = Vi.kc8 + n;
         } else {
-            Vi.kc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
+            const size_t n = (size_t) Vi.kv_cap * KD;
+            Vi.kc = dalloc<uint16_t>(2 * n);
+            Vi.vc = Vi.kc + n;
         }
         if (g_depth > 0 && !Vi.kv_host) {   // (SAGUARO_IK2_DEPTH tests: the positions before the prompt read as zeros)
             const size_t b = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
@@ -12247,10 +12997,16 @@ int main(int argc, char** argv) {
         W.relb_rows = compact_work ? std::min<int>(rlim, (int) Tm) : Work::kRelbRows;
         W.relb = dalloc<float>((size_t) W.relb_rows * c.H * W.relb_ext);
     }
-    if ((g_kv_fp8 || g_kv_q4) && !(compact_work && g_flash && c.D == 128)) {
+    if (g_kv_fp8 || g_kv_q4) {
+        // (the FP16 copies of a visit's FP8 rows: read only by the prompt attention that goes through cuBLAS - Volta,
+        //  Turing, SAGUARO_IK2_FLASH=0, SAGUARO_IK2_RELB=0.  Where the fused attention reads the FP8 rows themselves -
+        //  every other card - they are not allocated: 2 x 64 MiB at 32K context or more go to the experts)
+        const bool fused = g_flash && c.D == 128 && W.relb;
         W.kv_tmp_cap = std::min(ctx, 32768);
-        W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
-        W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+        if (!fused) {
+            W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+            W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+        }
     }
     W.pos = dalloc<int>(T_buf);
     W.rlog = dalloc<float>(T_buf * c.E), W.route_d = dalloc<int>(S_buf * 2);
@@ -12408,6 +13164,7 @@ int main(int argc, char** argv) {
                 CU(cudaEventCreateWithFlags(&b[i], cudaEventDisableTiming));
             }
             g_offs.ring_free.push_back(a), g_offs.ring_full.push_back(b), g_offs.ring_hand.push_back(0);
+            g_offs.ring_n.push_back(n_st);
         }
         g_offs.fl = dalloc<k::OffFetch>(1);
         g_offs.cnt = dalloc<k::OffCount>(1);
@@ -12587,6 +13344,34 @@ int main(int argc, char** argv) {
                                    fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("SAGUARO_IK2_TIER_MIN") && std::atoi(getenv("SAGUARO_IK2_TIER_MIN")));
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    // Windows with an NVIDIA card (#1378): the experts this tier leaves in RAM are pinned for the GPU, and Windows locks
+    // only part of the RAM - where they pass the process's pinning budget left (the #1366 figures, read, no pin tried)
+    // the pinning will be refused and the load goes on on the cache path, which needs a layer's every expert in each
+    // pool at once.  The tier sized by picks alone left pools under that (2 of 4 on a 72 GB card, all on a 24 GB one)
+    // and the start ended there.  So the pools are planned with the cache path's least from the start, said in one
+    // line; the pinning is still tried, and where it holds after all the offload path runs on these pools.  No budget
+    // read, the experts under it, or a tier too small for one pool of a layer's experts: the plan as before.
+    // SAGUARO_IK2_TIER_CACHE_MIN=0: as before
+    if (EC.tier_only && pin_later && !(getenv("SAGUARO_IK2_TIER_CACHE_MIN") && !std::atoi(getenv("SAGUARO_IK2_TIER_CACHE_MIN")))) {
+        size_t all_b = 0, one_b = 0;   // (every expert's bytes; a layer's experts in the largest slots)
+        for (int l = 0; l < c.n_layer; ++l) {
+            all_b += (size_t) c.E * M.L[l].slot_bytes;
+            one_b = std::max(one_b, (size_t) c.E * ((M.L[l].slot_bytes + 255) / 256 * 256));
+        }
+        const size_t need = all_b > budget ? all_b - budget : 0;
+        uint64_t wb = 0, wu = 0;
+        if (need > 0 && one_b <= budget && win_pin_budget(wb, wu) && wb != 0 && (wb > wu ? wb - wu : 0) < need) {
+            EC.cache_min = true;
+            std::printf("NOTE saguaro ik2: the %.1f GiB of experts the VRAM tier does not hold pass what Windows lets "
+                        "this engine pin (%.1f GiB left) - the tier is planned so that the cache path can run them "
+                        "from plain RAM (slower than the offload path; SAGUARO_IK2_TIER_CACHE_MIN=0: the plan as "
+                        "before)\n",
+                        need / 1073741824.0, (wb > wu ? wb - wu : 0) / 1073741824.0);
+            std::fflush(stdout);
+        }
+    }
+#endif
     std::vector<double> off_value;   // (the offload path: the profile's picks an expert, the tier's pools sized by them)
     if (g_off_want && d == 0)
         if (const char* wf = getenv("SAGUARO_IK2_WARM"); wf && *wf)
@@ -12598,15 +13383,99 @@ int main(int argc, char** argv) {
                     off_value.assign(cnt.begin(), cnt.end());
                 std::fclose(in);
             }
+    // The recent experts (one GPU, the bus-fetch decode mode - mode A): a part of the tier's room goes to staging
+    // slots that keep the last tokens' fetched experts - a token picks many of the experts the tokens before it
+    // picked.  A prompt reads a kept expert in place, as it reads the tier's, so it copies as many experts as before;
+    // the kept slots start as the tier's next experts, so the card holds what it held.  The same answers: an expert's
+    // bytes are the same wherever they sit.
+    // How many: SAGUARO_IK2_RECENT_PCT percent (25) of the room, at most the bytes of the experts the room does not
+    // hold - nothing where every expert is in VRAM - dealt over the slot sizes by the layer visits a token makes with
+    // each.  OFF in this build: upstream v1.1.89 switches it on by itself where the load picks the bus-fetch decode
+    // mode (a looped model with its expert profile, Linux + NVIDIA, from a PC's second start); that default waits for
+    // the fleet's card A/B (REPORT-u90b-ik2-port).  SAGUARO_IK2_RECENT=0: off, =1: on wherever it can run, =N (2 or
+    // more): N staging slots in all (tests).  For mode A; not for lane parity (a smaller tier costs it more than the
+    // kept experts give back), never on a split, with KV streaming or with drafting on this path.
+    size_t tier_budget = budget;
+    if (g_off_want && d == 0 && !g_offs.stage.empty() && !g_two.want && !dual() && !g_kv_streaming && !g_off_draft &&
+        !M.V.empty()) {
+        const char* re = getenv("SAGUARO_IK2_RECENT");
+        const int rv = re && *re ? std::atoi(re) : -1;
+        const bool on = rv >= 1;
+        if (on) {
+            const size_t n_pool = g_offs.stage.size();
+            std::vector<long long> vis(n_pool, 0), have(n_pool, 0);
+            for (const auto& Vi : M.V) ++vis[(size_t) g_offs.pool[Vi.l]];
+            size_t all_b = 0;
+            long long vis_b = 0;
+            for (int l = 0; l < c.n_layer; ++l) all_b += (size_t) c.E * M.L[l].slot_bytes, have[(size_t) g_offs.pool[l]] += c.E;
+            for (size_t pi = 0; pi < n_pool; ++pi) vis_b += vis[pi] * (long long) g_offs.stage[pi].sb;
+            const double pct = getenv("SAGUARO_IK2_RECENT_PCT") ? std::min(90.0, std::max(0.0, std::atof(getenv("SAGUARO_IK2_RECENT_PCT")))) : 25.0;
+            const size_t keep_b = all_b > budget ? std::min((size_t) (budget * (pct / 100.0)), all_b - budget) : 0;
+            size_t took = 0;
+            int n_keep = 0;
+            g_offs.keep_tag.assign(n_pool, {});
+            for (size_t pi = 0; pi < n_pool && vis_b > 0; ++pi) {
+                k::OffStage& st = g_offs.stage[pi];
+                long long nk = rv >= 2 ? (long long) rv * vis[pi] / (long long) M.V.size() - st.n
+                                       : (long long) keep_b * vis[pi] / vis_b;
+                nk = std::min(nk, have[pi]);
+                if (nk <= 0 || took + (size_t) nk * st.sb > budget / 10 * 9) continue;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                // (Windows, never run on a PC of ours: the larger staging made before the old one is let go - the
+                //  tier is not allocated yet, the room is there.  Refused: this pool stays as it was, no more are
+                //  dealt, one line, the load goes on)
+                const int n = st.n + (int) nk;
+                void *nd = nullptr, *nt = nullptr, *nu = nullptr;
+                if (cudaMalloc(&nd, (size_t) n * st.sb) != cudaSuccess || cudaMalloc(&nt, (size_t) n * 4) != cudaSuccess ||
+                    cudaMalloc(&nu, (size_t) n * 4) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (nd) cudaFree(nd);
+                    if (nt) cudaFree(nt);
+                    if (nu) cudaFree(nu);
+                    std::printf("recent experts: the card refused the larger staging - %s for this run; the load goes "
+                                "on\n", n_keep ? "fewer are kept" : "off");
+                    break;
+                }
+                cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used);
+                st.data = (uint8_t*) nd, st.tag = (int*) nt, st.used = (uint32_t*) nu;
+#else
+                cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used);
+                const int n = st.n + (int) nk;
+                st.data = dalloc<uint8_t>((size_t) n * st.sb);
+                st.tag = dalloc<int>(n);
+                st.used = dalloc<uint32_t>(n);
+#endif
+                CU(cudaMemsetAsync(st.tag, 0xff, (size_t) n * 4, g_s));
+                CU(cudaMemsetAsync(st.used, 0, (size_t) n * 4, g_s));
+                for (int i = st.n; i < n; ++i) {
+                    cudaEvent_t a, b;
+                    CU(cudaEventCreateWithFlags(&a, cudaEventDisableTiming));
+                    CU(cudaEventCreateWithFlags(&b, cudaEventDisableTiming));
+                    g_offs.ring_free[pi].push_back(a), g_offs.ring_full[pi].push_back(b);
+                }
+                st.n = n;
+                g_offs.keep_tag[pi].assign((size_t) nk, -1);
+                took += (size_t) nk * st.sb, n_keep += (int) nk;
+            }
+            if (n_keep) {
+                g_offs.keep = true;
+                g_offs.vis.assign((size_t) c.n_layer, 0);
+                for (const auto& Vi : M.V) ++g_offs.vis[(size_t) Vi.l];
+                g_offs.keep_low.assign(n_pool, {}), g_offs.keep_low_at.assign(n_pool, 0);
+                g_offs.keep_loc.assign((size_t) c.n_layer * c.E, -1);
+                tier_budget = budget - took;
+            }
+        }
+    }
     // (the card row 11-29, b4: on an elastic VMM start the pools stand on growable address ranges, so a context
-    //  that grows past the committed start step can take their tails back for its chunks (kv_take); the plain
-    //  layouts - no elastic start, the offload tier with its own lending machinery, split experts (--tp), two
-    //  GPUs - keep the cudaMalloc pools and the grow's old behaviour)
+     //  that grows past the committed start step can take their tails back for its chunks (kv_take); the plain
+     //  layouts - no elastic start, the offload tier with its own lending machinery, split experts (--tp), two
+     //  GPUs - keep the cudaMalloc pools and the grow's old behaviour)
     EC.pools_vmm = g_kv_vmm && d == 0 && !g_off_want && !dual() && !g_tp;
     // (a Strata pack whose experts all stay in VRAM: each expert packed in a pool of its own size)
     const bool packed = S.sv && !g_off_want && !dual() && !g_tp && EC.init_packed(M.L, c.n_layer, c.E, budget);
     if (!packed)
-        EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, off_value.empty() ? nullptr : &off_value, c.core0, c.core1, c.n_pass);
+        EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, tier_budget, off_value.empty() ? nullptr : &off_value, c.core0, c.core1, c.n_pass);
     if (g_off_want && d == 0) g_lend.value = off_value;
     std::printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);
@@ -12986,6 +13855,12 @@ int main(int argc, char** argv) {
                     for (auto& st : *v) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
                     v->clear();
                 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if (g_offs.keep)   // (the budget said they fit and a pin was refused all the same)
+                    std::printf("recent experts: off for this run - the VRAM tier keeps the smaller size planned with "
+                                "them (SAGUARO_IK2_RECENT=0: the whole tier)\n");
+#endif
+                g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
                 std::printf("NOTE saguaro ik2: the system would not lock all the experts the VRAM tier does not hold for the "
@@ -13088,6 +13963,19 @@ int main(int argc, char** argv) {
             if (!g_lane) std::printf("lane parity: off - an expert format the exact lane does not have\n");
         }
         g_split_lane_auto = g_two.want && g_lane && lw == "auto";   // (the split: decided by its own timings, below)
+#if !defined(MAYA_USE_HIP) && !defined(_WIN32)
+        // (upstream has the keep estimate on wherever its recent experts switch on by themselves; here: asked for and
+        //  only where the kept slots are on - upstream also steps aside when IK2_RECENT is set by hand, but in this
+        //  tree RECENT is set by hand to switch it on, so the kept slots themselves are the condition)
+        const char* ke = getenv("SAGUARO_IK2_KEEP_EST");
+        if (ke && *ke && std::atoi(ke) && g_offs.keep && !g_two.want && !g_kv_streaming && !g_off_draft) {
+            g_keep_key = lane_calib_key(M, getenv("SAGUARO_IK2_LANE_THREADS") ? std::atoi(getenv("SAGUARO_IK2_LANE_THREADS")) : -1);
+            g_keep_f = kKeepPrior;
+            const bool had = keep_read(g_keep_key, g_keep_f);
+            std::printf("keep estimate: %.2f%s for this PC's next starts (SAGUARO_IK2_KEEP_EST=0: the estimate as it was)\n",
+                        g_keep_f, had ? " read from the last runs" : " (prior: this PC has not measured one yet)");
+        }
+#endif
         auto one_gpu_mode = [&]() {
             // a visit's expected misses from the tier's share of the profile's picks (all picks' share of the bytes
             // when there is no profile), then mode A's time (copies, then the experts; the resident kernels taken
@@ -13098,8 +13986,9 @@ int main(int argc, char** argv) {
                 all += v, hit += EC.loc[(size_t) i] >= 0 ? v : 0.0;
             }
             const double h = all > 0 ? hit / all : 0.0, nm = c.K * (1.0 - h);
+            g_tier_h_picks = h;   // (the bus-fetch run's measurement below compares its counts with this)
             const k::LaneCost& cs = g_offs.cost_h;
-            const double t_a = nm * cs.fetch[0] + 0.5 * c.K * cs.gpu[0];
+            const double t_a = (g_keep_f == 1.0f ? nm : nm * g_keep_f) * cs.fetch[0] + 0.5 * c.K * cs.gpu[0];
             double t_b = 1e30;
             for (int n = 0; n <= (int) std::ceil(nm); ++n) {
                 const double nn = std::min<double>(n, nm);
@@ -13111,6 +14000,9 @@ int main(int argc, char** argv) {
                         "profile's picks)\n", faster ? "lane parity" : "A (the lane is not faster here)", t_b, t_a,
                         100.0 * h);
             if (!faster) g_lane = false, g_offs.lane.reset();
+            if (faster && g_offs.keep)   // (the plan read the same figures: not expected)
+                std::printf("NOTE saguaro ik2: the recent experts were planned for mode A and the decode is lane parity: "
+                            "the same answers, a smaller tier - SAGUARO_IK2_RECENT=0 gives the room back\n");
         };
         if (g_lane && lw == "auto" && !g_two.want) one_gpu_mode();
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
@@ -13156,6 +14048,9 @@ int main(int argc, char** argv) {
         }
         split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
         ahead_setup(M);
+#ifdef MAYA_USE_SYCL
+        hfetch_setup(M);
+#endif
         if (g_two.want) pfx_init(M, EC);
         int n_tier = 0;
         for (int i = 0; i < c.n_layer * c.E; ++i) n_tier += EC.loc[i] >= 0;
@@ -13165,6 +14060,35 @@ int main(int argc, char** argv) {
                     "memory through %zu staging pools (%.2f GiB); tokens take the resident path's launches%s\n",
                     n_tier, c.n_layer * c.E, EC.total_bytes() / 1073741824.0, g_offs.stage.size(), st_b / 1073741824.0,
                     g_graph ? ", a CUDA graph each" : "");
+        if (g_offs.keep) {   // (the recent experts' slots: the tier's next experts to begin with, their tags set)
+            int n_keep = 0;
+            size_t keep_b = 0;
+            for (size_t pi = 0; pi < g_offs.stage.size(); ++pi) {
+                const auto& st = g_offs.stage[pi];
+                auto& kt = g_offs.keep_tag[pi];
+                if (kt.empty()) continue;
+                std::vector<int> idx;
+                for (int l = 0; l < c.n_layer; ++l)
+                    if (g_offs.pool[l] == (int) pi)
+                        for (int e = 0; e < c.E; ++e)
+                            if (EC.loc[(size_t) l * c.E + e] < 0) idx.push_back(l * c.E + e);
+                if (!off_value.empty())
+                    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+                const int r0 = g_offs.ring_n[pi];
+                for (size_t i = 0; i < kt.size() && i < idx.size(); ++i) {
+                    const int key = idx[i];
+                    EC.copy_in(M.L[key / c.E], key % c.E, st.data + (size_t) (r0 + (int) i) * st.sb, g_s);
+                    kt[i] = key;
+                }
+                CU(cudaMemcpyAsync(st.tag + r0, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice, g_s));
+                CU(cudaStreamSynchronize(g_s));
+                n_keep += (int) kt.size(), keep_b += kt.size() * st.sb;
+            }
+            std::printf("recent experts: %d staging slots (%.2f GiB of the tier's room) keep the last tokens' fetched "
+                        "experts; a prompt reads them in place%s\n", n_keep, keep_b / 1073741824.0,
+                        g_lane ? " (lane parity decodes here: SAGUARO_IK2_RECENT=0 gives the tier its room back)" : "");
+        }
+        wl_init(M);   // (after the decode mode: by itself in the bus-fetch mode upstream; here by SAGUARO_IK2_WLEND=1)
         hot_init(M, model, off_value);   // (SAGUARO_IK2_HOT: after every choice above - the tier then follows the answers)
     }
     if (g_fast_want && (d == 0 || tpN > 1)) {   // the resident path: every expert in now, and where each is on the device
@@ -14038,6 +14962,19 @@ int main(int argc, char** argv) {
         }).detach();
         auto next_line = [&](std::string& l) {
             std::unique_lock<std::mutex> lk(in_m);
+            if (!g_keep_key.empty() && !g_lane && g_offs.keep && g_tier_h_picks >= 0 && g_tier_h_picks < 1) {
+                // (the bus-fetch mode with its kept experts: what a token really fetched of the estimate's misses,
+                //  once 256 tokens' picks are counted - kept for the next start's choice)
+                k::OffCount oc{};
+                CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
+                CU(cudaStreamSynchronize(g_s));
+                if (oc.picks >= (unsigned long long) 256 * c.K * M.V.size()) {
+                    const float f = (float) std::min(2.0, std::max(0.01, (double) oc.fetched / (double) oc.picks /
+                                                                             (1.0 - g_tier_h_picks)));
+                    if (g_keep_wrote < 0 || std::fabs(f - g_keep_wrote) > 0.05f * g_keep_wrote)
+                        keep_write(g_keep_key, f), g_keep_wrote = f;
+                }
+            }
             if (g_hot.on && g_par == 1) {   // (SAGUARO_IK2_HOT: the last line's picks counted, swaps until the next one comes)
                 if (g_hot.t_line > 0) g_hot.last_req_s = now() - g_hot.t_line, g_hot.fresh = true;
                 if (!in_eof) {   // (a line waiting already: the minimum's swaps, then that line)
@@ -15665,6 +16602,18 @@ int main(int argc, char** argv) {
                         "lending %.2f s of host time\n", g_lend.slots.size(),
                         g_lend.slots.empty() ? -1 : g_lend.floor, (unsigned long long) g_lend.n_lent,
                         (unsigned long long) g_lend.n_back, g_lend.t_lend);
+        if (g_wl.on) {
+            if (g_wl.check) wl_verify(M);
+            std::printf("work lending: %zu experts lent now, %llu copied and %llu given back in all; %.2f s of host time",
+                        g_wl.slots.size(), (unsigned long long) g_wl.n_lent, (unsigned long long) g_wl.n_back, g_wl.t_host);
+            if (g_wl.check)
+                std::printf("; check: %llu compared, %llu differ", (unsigned long long) g_wl.n_checked,
+                            (unsigned long long) g_wl.n_bad);
+            if (g_wl.hr_on)
+                std::printf("; headroom: taken %llu times, given back %llu", (unsigned long long) g_wl.hr_grows,
+                            (unsigned long long) g_wl.hr_drops);
+            std::printf("\n");
+        }
     }
     if (out.size() > 1)
         std::printf("generation: %d tokens in %.2f s (%.2f tok/s); cache %llu hits, %llu misses in it\n",
