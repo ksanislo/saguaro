@@ -1860,7 +1860,11 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
 #else
     const bool el_plan = glmfast::glm_env_default_on(getenv("SAGUARO_GLM_ELASTIC"));   // (the same words as load_pack)
 #endif
-    if (fast && kv_cells == 0 && el_plan) {
+    if (fast && el_plan) {
+        // (G21) the same price for both streamed or not: the load holds the first sequence's fixed part; with
+        // --kv-streaming (kv_cells > 0) the ring's rows (lat, at lat_rows = the resident cells) and the pooled keys'
+        // rows are reservation address space until a conversation claims them, and the context's latent rows are
+        // pinned host RAM - the split prices neither as card memory, as it prices no other growing region
         const double ring = (double) std::min<int64_t>(max_ctx, glmfast::kScoreGridPositions);
         const double grow = 4.0 * (lat + (double) g.idx_key * max_pools);
         const char* kv = getenv("SAGUARO_GLM_ELASTIC_KV_GB");
@@ -1868,18 +1872,6 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
         const bool pool_on = pv == nullptr || std::atoi(pv) != 0;
         // (only the first sequence's fixed part - its state and its snapshot - is backed at load; the others' when a
         // conversation is in them, out of the budget)
-        dsa_state = 4.0 * 2.0 * g.idx_key * ring + (kv || pool_on ? 0.0 : grow);
-        kda_state *= 2.0;
-        el_card = kv ? std::atof(kv) * 1e9 : pool_on ? (double) (250u << 20) : 0.0;
-    } else if (fast && kv_cells > 0 && el_plan) {
-        // (G21) streaming on the elastic reservation: the load holds the same fixed part; the ring's rows (lat, at
-        // lat_rows = the resident cells) and the pooled keys' rows are reservation address space until a conversation
-        // claims them, and the context's latent rows are pinned host RAM - the split prices neither as card memory
-        const double ring = (double) std::min<int64_t>(max_ctx, glmfast::kScoreGridPositions);
-        const double grow = 4.0 * (lat + (double) g.idx_key * max_pools);
-        const char* kv = getenv("SAGUARO_GLM_ELASTIC_KV_GB");
-        const char* pv = getenv("SAGUARO_GLM_ELASTIC_POOL");
-        const bool pool_on = pv == nullptr || std::atoi(pv) != 0;
         dsa_state = 4.0 * 2.0 * g.idx_key * ring + (kv || pool_on ? 0.0 : grow);
         kda_state *= 2.0;
         el_card = kv ? std::atof(kv) * 1e9 : pool_on ? (double) (250u << 20) : 0.0;
