@@ -237,6 +237,9 @@ def _skip_str(fh) -> None:
     fh.seek(n, 1)
 
 
+_VALUE_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
 def _skip_value(fh) -> None:
     (t,) = struct.unpack("<I", fh.read(4))
     if t == 8:
@@ -249,17 +252,31 @@ def _skip_value(fh) -> None:
             for _ in range(count):
                 _skip_str(fh)
             return
-        fh.seek({0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}[et] * count, 1)
+        if et not in _VALUE_BYTES:
+            raise ValueError(f"array of arrays (element type {et}) is not a metadata value this copy can size")
+        fh.seek(_VALUE_BYTES[et] * count, 1)
         return
-    fh.seek({0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}[t], 1)
+    if t not in _VALUE_BYTES:
+        raise ValueError(f"unknown metadata value type {t}")
+    fh.seek(_VALUE_BYTES[t], 1)
 
 
 def metadata_bytes(path: pathlib.Path, g: GGUFFile) -> bytes:
-    """The metadata KVs' exact bytes (the reader parses but keeps no types; a copy keeps every byte)."""
+    """The metadata KVs' exact bytes (the reader parses but keeps no types; a copy keeps every byte).
+
+    The walk follows the header's n_kv, never len(g.metadata): a dict merges duplicate keys, and counting the
+    KVs by the dict would copy a truncated region while the directory still named every tensor - a GGUF whose
+    tensor-info bytes start inside a KV value.  A count that does not match the parsed dict, an array of
+    arrays or an unknown type all raise here - the caller resolves the slice before any output is opened."""
     hdr = 4 + 4 + 8 + 8
     with path.open("rb") as fh:
+        fh.seek(16)   # (magic 4 + version 4 + n_tensors 8: the header's n_kv)
+        (n_kv,) = struct.unpack("<Q", fh.read(8))
+        if n_kv != len(g.metadata):
+            raise ValueError(f"{path.name}: the header counts {n_kv} metadata KVs, the reader kept "
+                             f"{len(g.metadata)} - duplicate keys? refusing to rewrite")
         fh.seek(hdr)
-        for _ in range(len(g.metadata)):
+        for _ in range(n_kv):
             _skip_str(fh)
             _skip_value(fh)
         end = fh.tell()
@@ -294,12 +311,16 @@ def requant(src: pathlib.Path, dst: pathlib.Path, matches: list[re.Pattern], imt
         size = elem_bytes("Q6_K", t.elements) if t.name in names else elem_bytes(t.type_name, t.elements)
         off = (off + size + align - 1) // align * align
 
+    # (the metadata slice resolved before dst is opened: a bad KV count or an unsizable value raises with no
+    #  partial output left behind)
+    meta = metadata_bytes(src, g)
+
     with src.open("rb") as fin, dst.open("wb") as fout:
         fout.write(struct.pack("<I", 0x46554747))
         fout.write(struct.pack("<I", g.version))
         fout.write(struct.pack("<Q", len(g.tensors)))
         fout.write(struct.pack("<Q", len(g.metadata)))
-        fout.write(metadata_bytes(src, g))
+        fout.write(meta)
         for t in g.tensors:
             fout.write(struct.pack("<Q", len(t.name)) + t.name.encode("utf-8"))
             fout.write(struct.pack("<I", len(t.shape)))
