@@ -10,11 +10,16 @@
 //
 // The arithmetic is small_q8_dot(Q80Block*, Q81Block*, iqs) verbatim: two __dp4a of the row's two 32-bit int8 words
 // against the column's, the integer sum accumulated in that order, then the two fp16 scales widened to float and
-// the product taken as `d0 * d1 * float(sumi)`.  The host build replaces `__dp4a` with the byte-wise signed form it
-// computes (1.2.5's dp4a.hpp reference: signed bytes, int32 accumulate - exact for every input, and the test's own
-// scalar reference below), and fp16 -> float with f16_bits.hpp's f32_from_f16, which is exact for every fp16
-// pattern.  No f32 add other than through the int32 accumulator, so no contraction difference either: the only
-// float operations are the two multiplications, which --use_fast_math cannot fuse.
+// the product taken as `d0 * d1 * float(sumi)`.  Where there is no `__dp4a` to call (the host build, and either HIP
+// pass - see the guard below) the byte-wise signed form dp4a computes stands in (1.2.5's dp4a.hpp reference: signed
+// bytes, int32 accumulate - exact for every input, and the test's own scalar reference below), and fp16 -> float is
+// f16_bits.hpp's f32_from_f16, exact for every fp16 pattern.  Nothing inside the dot can contract: the sum is int32 (no f32 add at all) and the two multiplications
+// have no add to fuse with, under -fmad or --use_fast_math alike.  What a CALLER does with the result is not this
+// header's claim, and the two differ: the per-row kernel adds in place (`tmp[j][i] += F::apply(...)`,
+// native_mmvq.cu:1226 - a mul+add pair nvcc's default -fmad=true may fuse) while the IL kernel adds a materialized
+// `float o[NC]` (`acc[v][i][c] += o[c]`, :1737), so whether both fuse identically is the compiler's choice and the
+// CPU pin cannot see the card question.  The bitwise claim is gated on the card - mmvq_il_parity's Q8_0 cases and
+// the engine's identity gate - not here.
 #pragma once
 
 #include <cstdint>
