@@ -45,7 +45,9 @@ no tuning step - it balances its own split):
   2. asks: which GPUs (one, or several that split the layers), how much context, which model to download (GLM-5.3 ·
      Maya-S, Maya-S24, Maya-M, Maya-M-Derisked or Maya-L; or turboderp's EXL3 quant at 3.05 or 4.05 bits or the
      self-calibrated one at 4.10: NVIDIA from V100, and AMD)
-  3. Python packages into .venv, llama.cpp's source at the pinned commit (it lists them and asks first)
+  3. Python packages into .venv (it lists them and asks first); llama.cpp's source at the pinned commit comes
+     later, only for what reads it: gguf-py for the pack, the mtmd library for the picture reader (the engine
+     itself builds on the ggml vendored in third_party/ggml)
   4. compiles the engine (`build/saguaro-glm`, or `build-hip/saguaro-glm`) for your GPU(s): a few minutes, once
   5. the model: GGUF files you already have (--gguf-dir), or a download it shows you first - the exact commands
      and the size - and starts only after you answer y (or pass --download-model)
@@ -1786,8 +1788,9 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     conf = [cmake, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}",
             f"-DCMAKE_C_COMPILER={(comp.parent / ('icx.exe' if WIN else 'icx')).as_posix()}",
             f"-DCMAKE_CXX_COMPILER={comp.as_posix()}", "-S", str(ROOT), "-B", str(BUILD),
-            "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_SYCL=ON", "-DMAYA_BUILD_TESTS=OFF",
-            f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+            "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_SYCL=ON", "-DMAYA_BUILD_TESTS=OFF"]
+    if llama:   # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir)
+        conf.append(f"-DMAYA_GGML_DIR={llama.as_posix()}")
     mkl = intel_onemkl(env)
     if not mkl and not soft and offer_intel_onemkl(pc):
         env = S.oneapi_env(one, vcvars) or env
@@ -1824,7 +1827,8 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
         if d and d not in libs and d.lower().startswith(base) and Path(d).is_dir() and \
                 not any(part in ("debugger", "dev-utilities") for part in Path(d).parts):
             libs.append(d)
-    meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
+    meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp),
+            "llama": str(llama) if llama else "vendored",   # (the vendored third_party/ggml: no checkout was needed)
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
             "date": time.strftime("%Y-%m-%d %H:%M"), "targets": [target], "onemkl": bool(mkl)}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
@@ -2643,32 +2647,37 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
 
 
 # ------------------------------------------------------------------------------------------------ 3. tools
-def tools_step(a, packages=PY_PACKAGES) -> Path:
-    """The Python packages (into .venv) and llama.cpp's source at the pinned commit - listed, and asked, first."""
-    step(3, "Python packages and llama.cpp's source")
+def tools_step(a, packages=PY_PACKAGES) -> None:
+    """The Python packages (into .venv) - listed, and asked, first.  llama.cpp's source: not here any more.
+    Since 1.2.9 the engines are built from the ggml vendored in third_party/ggml (VERSION.txt); what still
+    reads llama.cpp gets it through get_llama() when it actually gets there: gguf-py for the pack builder,
+    the mtmd library for the image readers, and the Mac (Metal) engine's ggml-metal."""
+    step(3, "Python packages")
     stamp = Path(sys.prefix) / ".strata-pip.json"          # S.pip_install's record of what it installed
     have = read_json(stamp) if stamp.exists() else []
     need = [p for p in packages if p not in (have if isinstance(have, list) else [])]
-    llama = Path(a.llama_dir).expanduser().resolve() if a.llama_dir else ROOT / "third_party" / "llama.cpp"
-    llama_ok = (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir()
-    if a.llama_dir and not llama_ok:
-        fail(f"{llama} is not a llama.cpp checkout (its ggml/ and gguf-py/ folders are missing)")
-    downloads = []
     if need:
-        downloads.append("Python packages from PyPI into .venv: " + ", ".join(need) + " (roughly 50-100 MB)")
-    if not llama_ok:
-        downloads.append(f"llama.cpp's source at the pinned commit {S.LLAMA_CPP_COMMIT[:10]} from GitHub, "
-                         f"{S.LLAMA_CPP_ZIP} (tens of MB): ggml for the engine build, gguf-py for the pack builder")
-    if downloads:
-        say("  This step downloads:")
-        for d in downloads:
-            say("    - " + d)
+        say("  This step downloads: Python packages from PyPI into .venv: " + ", ".join(need) + " (roughly 50-100 MB)")
         if ask("  Download them now?", ["y", "n"], "y", a.yes) != "y":
-            fail("nothing was downloaded", f"run {ME} again when you are ready (or pass --llama-dir with a "
-                                           f"llama.cpp checkout at commit {S.LLAMA_CPP_COMMIT[:10]})")
+            fail("nothing was downloaded", f"run {ME} again when you are ready")
     S.pip_install(list(packages), ", ".join(packages))
-    if not llama_ok:
-        llama = S.get_llama_cpp()
+
+
+def get_llama(a, why: str) -> Path:
+    """llama.cpp's source at the pinned commit, as a zip: no git.  The engines need none of it (vendored ggml);
+    the pack builder takes gguf-py from it, the image readers build their encoder out of its mtmd library, and
+    the Mac (Metal) engine its ggml-metal.  --llama-dir uses your own checkout instead."""
+    llama = Path(a.llama_dir).expanduser().resolve() if getattr(a, "llama_dir", None) else ROOT / "third_party" / "llama.cpp"
+    if (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir():
+        return llama
+    if getattr(a, "llama_dir", None):
+        fail(f"{llama} is not a llama.cpp checkout (its ggml/ and gguf-py/ folders are missing)")
+    say(f"  {why}.  This step downloads llama.cpp's source at the pinned commit {S.LLAMA_CPP_COMMIT[:10]} "
+        f"from GitHub, {S.LLAMA_CPP_ZIP} (tens of MB), into third_party/llama.cpp.")
+    if ask("  Download it now?", ["y", "n"], "y", a.yes) != "y":
+        fail("nothing was downloaded", f"run {ME} again when you are ready (or pass --llama-dir with a "
+                                       f"llama.cpp checkout at commit {S.LLAMA_CPP_COMMIT[:10]})")
+    llama = S.get_llama_cpp()
     ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:10]}: {llama}")
     return llama
 
@@ -2763,9 +2772,11 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     conf += ["-S", str(ROOT), "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release",
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
-             f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
+             f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc)]
+    if llama:   # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir)
+        conf.append(f"-DMAYA_GGML_DIR={llama}")
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+        conf += ["-DSAGUARO_QFN=ON"] + ([f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"] if llama else [])
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -2783,7 +2794,8 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     old = read_json(STAMP)
     same = old.get("src") == src and old.get("archs") == archs and old.get("nvcc") == nvcc
     meta = {"src": src, "archs": archs, "gpu_ids": list(gpu_ids), "nvcc": nvcc, "host_compiler": host_compiler,
-            "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
+            "llama": str(llama) if llama else "vendored", "lib_dirs": cuda_lib_dirs(nvcc),
+            "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(f"engine compiled: {exe_for_target(target)}")
@@ -3048,10 +3060,11 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
-             f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
-             f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+             f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}"]
+    if llama:   # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir)
+        conf.append(f"-DMAYA_GGML_DIR={llama.as_posix()}")
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+        conf += ["-DSAGUARO_QFN=ON"] + ([f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"] if llama else [])
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
@@ -3076,7 +3089,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     old = read_json(STAMP)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
     same = old.get("backend") == "hip" and old.get("src") == src and old.get("archs") == pc["archs"]
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
-            "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
+            "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama) if llama else "vendored",
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
@@ -3120,7 +3133,9 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     out = BUILD / "qfn"
     conf = [cmake] + (["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else [])
     conf += ["-S", str(ROOT / "engines" / "qfn" / "metal"), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release",
-             f"-DMETAL_CPP_DIR={mcpp}", f"-DSAGUARO_GGML_DIR={llama}"]
+             f"-DMETAL_CPP_DIR={mcpp}"]
+    if llama:   # (empty: engines/qfn/metal takes ggml-cpu from the vendored third_party/ggml)
+        conf.append(f"-DSAGUARO_GGML_DIR={llama}")
     fresh_qfn_build(out)                  # (a cache of before the SAGUARO_* rename cannot re-configure)
     say(f"  Compiling {QFN_SHOWN}'s engine for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps(conf, [cmake, "--build", str(out), "--target", "strata", "-j", str(os.cpu_count() or 4)],
@@ -3133,7 +3148,7 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
         fail("the Metal engine build failed", "see the compiler output above (no compiler: xcode-select --install)")
     old = read_json(STAMP)
     same = old.get("backend") == "metal" and old.get("src") == src
-    meta = {"backend": "metal", "src": src, "llama": str(llama), "version": maya_version(),
+    meta = {"backend": "metal", "src": src, "llama": str(llama) if llama else "vendored", "version": maya_version(),
             "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({QFN_TARGET} | (set(old.get("targets") or []) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
@@ -3177,7 +3192,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
     return meta
 
 
-def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
+def build_step(a, pc, llama=None, target: str = "maya") -> dict:
     step(4, "the engine")
     src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
     meta = read_json(STAMP)
@@ -3188,6 +3203,8 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
                 and mt in (meta.get("targets") or ["maya-metal"])):
             ok(f"Metal engine already compiled: {exe}")
             return meta
+        if target == "maya":   # (the one engine that still needs the checkout: ggml's Metal backend is not vendored)
+            llama = llama or get_llama(a, "the Mac engine is built on llama.cpp's ggml Metal backend")
         return (compile_engine_metal(llama, src) if target == "maya"
                 else compile_engine_metal(llama, src, target=target))
     if pc.get("backend") == "intel":   # (the v1.1.90 Intel preview: oneAPI's DPC++ in build-sycl)
@@ -3218,6 +3235,17 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target)
 
 
+def llama_in_stamp(meta: dict):
+    """The llama.cpp checkout an engine was compiled from, or None: the ggml vendored in third_party/ggml
+    (since 1.2.9 no engine build but the Mac one needs a checkout).  A checkout an older stamp names that has
+    since gone away reads as None too: the vendored ggml is the same pinned commit, so the rebuild needs it not."""
+    v = meta.get("llama")
+    if not v or v == "vendored":
+        return None
+    p = Path(v)
+    return p if (p / "ggml" / "CMakeLists.txt").exists() else None
+
+
 def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
@@ -3237,12 +3265,11 @@ def refresh_engine(cfg: dict) -> None:
         return
     if cfg.get("backend") == "hip":
         root = Path(meta.get("rocm") or "/opt/rocm")
-        llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
-        if hip_clang(root) is None or not (llama / "ggml/CMakeLists.txt").exists():
+        llama = llama_in_stamp(meta)
+        if hip_clang(root) is None:
             # (the engine from before would run under this version's server and config: not started - #805)
-            fail(f"Maya's AMD engine changed with this update, but the HIP compiler ({root}) or llama.cpp's source "
-                 f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
-                 "is not started",
+            fail(f"Maya's AMD engine changed with this update, but the HIP compiler ({root}) it was compiled "
+                 "with is gone: the engine from before does not match this version, so it is not started",
                  f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
         pc = {"rocm": str(root), "archs": meta["archs"],
               "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}
@@ -3252,11 +3279,11 @@ def refresh_engine(cfg: dict) -> None:
         return
     if cfg.get("backend") == "intel":
         one = S.find_oneapi()
-        llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
-        if one is None or not (llama / "ggml/CMakeLists.txt").exists():
-            fail("Maya's Intel engine changed with this update, but oneAPI's compiler or llama.cpp's source "
-                 f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
-                 "is not started", f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+        llama = llama_in_stamp(meta)
+        if one is None:
+            fail("Maya's Intel engine changed with this update, but oneAPI's compiler it was compiled with is gone: "
+                 "the engine from before does not match this version, so it is not started",
+                 f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
         compile_engine_intel({"oneapi": one, "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}, llama, src,
                              soft=True, target=target)
         return
@@ -3273,12 +3300,11 @@ def refresh_engine(cfg: dict) -> None:
             compile_engine_metal(llama, src, soft=True)
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
-    nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
-    if not nvcc or not Path(nvcc).exists() or not (llama / "ggml" / "CMakeLists.txt").exists():
+    nvcc, llama = meta.get("nvcc"), llama_in_stamp(meta)
+    if not nvcc or not Path(nvcc).exists():
         # (the engine from before would run under this version's server and config: not started - #805)
-        fail(f"Maya's NVIDIA engine changed with this update, but the CUDA compiler ({nvcc}) or llama.cpp's source "
-             f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it is "
-             "not started",
+        fail(f"Maya's NVIDIA engine changed with this update, but the CUDA compiler ({nvcc}) it was compiled with "
+             "is gone: the engine from before does not match this version, so it is not started",
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
     compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
@@ -4091,6 +4117,8 @@ def pack_step(a, d: Path, shards: list, llama: Path, quant: str | None = None) -
              "--gguf-dir DIR")
     say("  Writing the index of every tensor, the small float weights (about 1 GB) and the tokenizer; the experts")
     say("  stay in the GGUF files (a few minutes) ...")
+    if llama is None:   # (gguf-py to read the shards is all the pack builder takes from llama.cpp)
+        llama = get_llama(a, "the pack builder reads the GGUF files with llama.cpp's gguf-py")
     env = dict(os.environ, SAGUARO_GGUF_PY=str(llama / "gguf-py"))
     # --compat-bf16: the GLM pack stores the projections its kernels read as BF16 (router, indexer, absorbed MLA,
     # KDA gates) in BF16 even where the GGUF quantized them or keeps them F32 (tools/iq_pack.py GLM5NEXT_BF16)
@@ -4355,6 +4383,7 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
     vmeta = read_json(VSTAMP)
     if not (VEXE.exists() and not a.rebuild and vmeta.get("src") == src
             and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", []))):
+        llama = llama or get_llama(a, "the picture reader is compiled from llama.cpp's mtmd library")
         if not compile_vision(pc, meta, llama, src):
             warn("the vision encoder did not compile (the reason is above): the model reads text only - "
                  f"{ME} --setup --rebuild tries again")
@@ -8474,6 +8503,7 @@ def vision_encoder_ready(a, pc: dict, meta: dict, llama: Path) -> bool:
     if VEXE.exists() and not a.rebuild and vmeta.get("src") == src \
             and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", [])):
         return True
+    llama = llama or get_llama(a, "the picture reader is compiled from llama.cpp's mtmd library")
     if compile_vision(pc, meta, llama, src):
         return True
     warn("the vision encoder did not compile (the reason is above): the model reads text only - "
@@ -8749,6 +8779,8 @@ def qfn_pack_step(a, d: Path, files: list, llama: Path) -> Path:
         ok(f"pack already built: {pack}")
         return pack
     d.mkdir(parents=True, exist_ok=True)
+    if llama is None:   # (gguf-py to read the GGUF files is all the pack builder takes from llama.cpp)
+        llama = get_llama(a, "the pack builder reads the GGUF files with llama.cpp's gguf-py")
     env = dict(os.environ, SAGUARO_GGUF_PY=str(llama / "gguf-py"))
     say("  Writing the index of every tensor, the small weights (about 1.4 GB) and the tokenizer; the experts stay in "
         "the GGUF files (a minute) ...")
@@ -8934,6 +8966,7 @@ def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) 
     vmeta = read_json(QFN_VSTAMP)
     if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
             and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
+        llama = llama or get_llama(a, "QFN's picture reader is compiled from llama.cpp's mtmd library")
         if not compile_vision_qfn(pc, meta, llama, src):
             warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
                  f"{ME} --setup --rebuild tries again")
@@ -8955,6 +8988,8 @@ def qfn_drafter_step(a, pack: Path, files: list, llama: Path) -> Path:
             all((mtp / f).exists() for f in need) and pack_stale(pack, files) is None:
         ok(f"drafter already built: {mtp}")
         return mtp
+    if llama is None:   # (gguf-py: the drafter reads the model's NextN block with it)
+        llama = get_llama(a, "the drafter is built with llama.cpp's gguf-py")
     env = dict(os.environ, SAGUARO_GGUF_PY=str(llama / "gguf-py"))
     say("  The MTP drafter from the model's NextN block (its 512 experts requantized to 2 bits for the drafts; a few "
         "minutes) ...")
@@ -9556,6 +9591,7 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
         shards = list(files)
     pack = work / "pack"
     if not ((pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()):
+        llama = llama or get_llama(a, "the pack builder reads the GGUF files with llama.cpp's gguf-py")
         run([sys.executable, str(ROOT / "engines" / "qfn" / "tools" / "iq_pack.py"), "--gguf", str(shards[0]),
              "--out", str(pack), "--compat-bf16"],    # (as qfn_pack_step: the host's copies; the GPU reads the file)
             env=dict(os.environ, SAGUARO_GGUF_PY=str(llama / "gguf-py")))
@@ -11462,7 +11498,9 @@ def main() -> int:
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
     ap.add_argument("--host-compiler", help="the C++ compiler nvcc uses, e.g. g++-12 (when the default g++ is newer "
                                             "than your CUDA accepts)")
-    ap.add_argument("--llama-dir", help="a llama.cpp checkout at the pinned commit, instead of downloading its source")
+    ap.add_argument("--llama-dir", help="a llama.cpp checkout at the pinned commit: the engine build takes ggml from the "
+                                        "vendored third_party/ggml either way; the pack builder, the picture reader and "
+                                        "the Mac engine use your checkout instead of downloading one")
     ap.add_argument("--rebuild", action="store_true", help="compile the engine again")
     ap.add_argument("--full-build-output", action="store_true",
                     help="every line of the compilers on the screen (default: one progress line per compile step, "

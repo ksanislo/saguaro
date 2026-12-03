@@ -704,7 +704,8 @@ def check_shards(shards):
 
 
 def get_llama_cpp():
-    """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
+    """llama.cpp at the pinned commit (gguf-py for the pack tools, mtmd for images, ggml-metal for the Mac engine -
+    the engine builds need none of it since 1.2.9: third_party/ggml is vendored), as a zip: no git."""
     llama = ROOT / "third_party" / "llama.cpp"
     if (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir():
         return llama
