@@ -168,6 +168,12 @@ struct MvJob {
 };
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
 
+/// The tuned dense Q6_K mat-vec (X11, SAGUARO_DS4_Q6K_MMV / DS4_Q6K_MMV, default off): enabled() is the switch's
+/// state read once, taken() the mv launches it has taken since process start (the INFO counter: taken() > 0 proves
+/// the kernel ran; the same bits as the generic GEMV, tests/ds4_q6k_mmv_test).
+bool q6k_mmv_enabled();
+unsigned long long q6k_mmv_taken();
+
 /// (tests) every value of n rows of k (rows row_bytes(type, k) apart, on the device) as the kernels decode them: sub =
 /// the token / window / light kernels' codes times their scales (d s q - m; IQ1_M through the persistent kernels'
 /// code table while those are on), tile = the prompt tiles' loader (F32, before their F16) - both ggml's
