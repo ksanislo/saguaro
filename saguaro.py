@@ -1789,8 +1789,10 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
             f"-DCMAKE_C_COMPILER={(comp.parent / ('icx.exe' if WIN else 'icx')).as_posix()}",
             f"-DCMAKE_CXX_COMPILER={comp.as_posix()}", "-S", str(ROOT), "-B", str(BUILD),
             "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_SYCL=ON", "-DMAYA_BUILD_TESTS=OFF"]
-    if llama:   # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir)
-        conf.append(f"-DMAYA_GGML_DIR={llama.as_posix()}")
+    # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir; the empty
+    #  define is passed too: a build dir configured before 1.2.9 has a resolved checkout in its CMakeCache, and
+    #  `set(MAYA_GGML_DIR "" CACHE PATH ...)` keeps it - the empty -D is what puts the upgraded build on vendored)
+    conf.append(f"-DMAYA_GGML_DIR={llama.as_posix()}" if llama else "-DMAYA_GGML_DIR=")
     mkl = intel_onemkl(env)
     if not mkl and not soft and offer_intel_onemkl(pc):
         env = S.oneapi_env(one, vcvars) or env
@@ -2773,10 +2775,13 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc)]
-    if llama:   # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir)
-        conf.append(f"-DMAYA_GGML_DIR={llama}")
+    # (the empty defines go in when there is no checkout too - a build dir configured before 1.2.9 caches the
+    #  resolved one and `set(... CACHE PATH)` never overwrites a cache entry: without the -D= the upgrade would
+    #  keep building from a checkout the stamp no longer names and a post-upgrade tidy-up deletes; see qfn's
+    #  ExternalProject, which always passes -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} and is immune)
+    conf.append(f"-DMAYA_GGML_DIR={llama}" if llama else "-DMAYA_GGML_DIR=")
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
-        conf += ["-DSAGUARO_QFN=ON"] + ([f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"] if llama else [])
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}" if llama else "-DSAGUARO_QFN_GGML_DIR="]
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -3061,10 +3066,11 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}"]
-    if llama:   # (empty: ggml is built from the vendored third_party/ggml - your own checkout only with --llama-dir)
-        conf.append(f"-DMAYA_GGML_DIR={llama.as_posix()}")
+    conf.append(f"-DMAYA_GGML_DIR={llama.as_posix()}" if llama else "-DMAYA_GGML_DIR=")   # (the empty define too:
+    #  a pre-1.2.9 cache keeps the checkout it resolved and the upgrade must not build from a checkout its stamp
+    #  no longer names - see compile_engine)
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
-        conf += ["-DSAGUARO_QFN=ON"] + ([f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"] if llama else [])
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}" if llama else "-DSAGUARO_QFN_GGML_DIR="]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
@@ -3134,8 +3140,9 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     conf = [cmake] + (["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else [])
     conf += ["-S", str(ROOT / "engines" / "qfn" / "metal"), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release",
              f"-DMETAL_CPP_DIR={mcpp}"]
-    if llama:   # (empty: engines/qfn/metal takes ggml-cpu from the vendored third_party/ggml)
-        conf.append(f"-DSAGUARO_GGML_DIR={llama}")
+    # (empty: engines/qfn/metal takes ggml-cpu from the vendored third_party/ggml - the empty define too, so a
+    #  build dir configured with a --llama-dir checkout before re-configures onto vendored instead of keeping it)
+    conf.append(f"-DSAGUARO_GGML_DIR={llama}" if llama else "-DSAGUARO_GGML_DIR=")
     fresh_qfn_build(out)                  # (a cache of before the SAGUARO_* rename cannot re-configure)
     say(f"  Compiling {QFN_SHOWN}'s engine for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps(conf, [cmake, "--build", str(out), "--target", "strata", "-j", str(os.cpu_count() or 4)],
