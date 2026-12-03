@@ -3,8 +3,9 @@ page's settings for a Hy4 config (only flags saguaro-hy4 reads, both directions)
 "needs" line, the download catalog's sizes and its fit notes for one, two and four Tesla T4s, no Turbo for either
 engine, the Hy4 INFO line's kv_bytes_token reaching engine.info and /api/context through the real start loop (S4),
 and - under Node - the Monitor's experts card from each engine's own protocol lines, the thinking levels, the
-names and the page's helpers.  And the pause wires (L4, P2): the READY words serve/server.py reads for maya-ling
-and saguaro-ds4 / ERNIE and the fatal-handler wiring they stand on.  No GPU, no network.
+names and the page's helpers.  And the pause wires (L4, P2, and Q36-P3 for the q36 driver): the READY words
+serve/server.py reads for maya-ling, saguaro-ds4 / ERNIE and the q36 engine, and the fatal-handler wiring they stand
+on.  No GPU, no network.
 
     python -m unittest serve.test_new_engines_ui -v
 """
@@ -671,6 +672,88 @@ class Ds4PauseWords(unittest.TestCase):
         try:
             self.assertFalse(eng.can_pause)
             self.assertTrue(eng.keeps_stopped_read)
+        finally:
+            eng.close()
+
+
+Q36_SRC = (ROOT / "engines" / "qfn" / "src" / "qwen35" / "q36_engine.cu").read_text(encoding="utf-8")
+Q36_WIRE = (ROOT / "engines" / "qfn" / "src" / "qwen35" / "q36_serve_wire.hpp").read_text(encoding="utf-8")
+
+Q36_ENGINE = r'''
+import os, sys, threading, time
+def out(s):
+    sys.stdout.write(s + "\n"); sys.stdout.flush()
+def reader():
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            os._exit(0)
+threading.Thread(target=reader, daemon=True).start()
+out("READY " + os.environ["Q36_READY_WORDS"])
+while True:
+    time.sleep(0.05)
+'''
+
+
+class Q36PauseWords(unittest.TestCase):
+    """Q36-P3 (roadmap pause / priority mid-answer): the q36 serve loop's READY says `stop pause keepread`, the
+    line driver's start loop turns those words into can_stop / can_pause / keeps_stopped_read for it as for ds4 and
+    hy4 (serve/server.py:1723-1741), and the engine keeps every one of them: q36_serve_wire.hpp parses PAUSE /
+    PAUSE keep / PAUSE <rid> [keep] and QUIT for the stdin reader, which arms the cut through the same stop flag a
+    STOP arms - only on the request holding the control lines, so batch slots stay BSTOP's business - and the
+    keep is the one a q36 STOP already gives: the read keeps its chunks, the answer stands at the token it wrote,
+    the next prompt of the conversation continues there and says the figure as its RESUME.  A PAUSE never gets a
+    line back on stdout: an out-of-step ERR is the P01 review's desync shape (entry 17's finding), so the reader
+    intercepts these lines and the loop swallows them."""
+
+    def start_engine(self, ready_words: str) -> server.StrataEngine:
+        d = Path(tempfile.mkdtemp())
+        try:
+            exe = d / "saguaro-q36"
+            exe.write_text(f"#!{sys.executable}\n" + Q36_ENGINE, encoding="utf-8")
+            exe.chmod(0o755)
+            return server.StrataEngine(str(exe), [], env=dict(os.environ, Q36_READY_WORDS=ready_words))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_ready_line_and_the_wire_are_the_pause_the_slices_send(self):
+        # READY: the line driver's pause trio, one printf (a solo line: no multi= - --batch is the batch driver's)
+        self.assertIn('std::printf("READY %d stop pause keepread\\n", E.ctx);', Q36_SRC)
+        # the stdin reader classifies the control lines through the host-testable header (ds4_serve_wire.hpp's shape)
+        self.assertIn('#include "q36_serve_wire.hpp"', Q36_SRC)
+        self.assertIn('wire::classify_control_line(l)', Q36_SRC)
+        # a PAUSE arms the same cut a STOP arms, only on the request holding the control lines (a slot is BSTOP's)
+        self.assertIn('if (ctl_req.load()) { paused.store(true); stop.store(true); }', Q36_SRC)
+        # QUIT ends the engine after the request in flight (the drivers' close writes STOP + QUIT)
+        self.assertIn('if (hit.kind == wire::Control::Quit) { quit.store(true); cv.notify_one(); continue; }', Q36_SRC)
+        # the read's base over the pipe before its first PP: the continue line's own figure (P124b), the part a
+        # paused read keeps
+        self.assertIn('std::printf("RESUME %zu\\n", reuse);', Q36_SRC)
+        # the paused notes (stderr - the driver's stream gets no line it does not expect): the read at its kept
+        # chunk, the answer at its written token
+        self.assertIn("prompt read paused at %lld of %lld tokens (%s)\\n", Q36_SRC)
+        self.assertIn("answer paused at %lld tokens, the conversation kept\\n", Q36_SRC)
+        # the wire rule: every shape serve/server.py's pause() writes, plus STOP's and QUIT
+        self.assertIn('if (l == "PAUSE") return {Control::Pause, false, true, 0};', Q36_WIRE)
+        self.assertIn('if (l == "PAUSE keep") return {Control::Pause, true, true, 0};', Q36_WIRE)
+        self.assertIn('if (l.rfind("PAUSE ", 0) == 0) {', Q36_WIRE)   # (PAUSE <rid> [keep]: the family's forms)
+        self.assertIn('if (l == "QUIT") return {Control::Quit, false, true, 0};', Q36_WIRE)
+
+    def test_the_ready_words_drive_the_pause_the_slices_send(self):
+        eng = self.start_engine("32768 stop pause keepread")
+        try:
+            self.assertEqual(eng.max_context, 32768)
+            self.assertTrue(eng.can_stop)
+            self.assertTrue(eng.can_pause)              # (server.py: `"pause" in f[2:]`) - the slices send PAUSE
+            self.assertTrue(eng.keeps_stopped_read)     # (the `keepread` word: a cut read re-reads only the rest)
+            self.assertEqual(eng.multi, 0)              # (solo: the driver writes bare PAUSE / PAUSE keep)
+        finally:
+            eng.close()
+        # a line predating the words (the P1 text build's bare `stop`): nothing promised, nothing cut early
+        eng = self.start_engine("32768 stop")
+        try:
+            self.assertTrue(eng.can_stop)
+            self.assertFalse(eng.can_pause)
+            self.assertFalse(eng.keeps_stopped_read)
         finally:
             eng.close()
 
