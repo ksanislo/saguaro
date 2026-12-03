@@ -11,11 +11,23 @@ runs them - a person with a card and a llama.cpp checkout does, and reads the re
   compared: max `|dlogit|`, mean / max KL, top-1 agreement. The engine's `--serve` /
   `--tokens ... --dump-full-logits F` produces these; the text and KL of a new build
   should sit inside the 0.1.49 engine's own noise (`docs/QWEN36.md`).
-* `q36_vision_cmp.py ...` - the picture gate: the engine against llama.cpp (mtmd) on the
-  same GGUF + mmproj, same pictures; needs `q36_llama_dump`, `venc.py`-style encoder
-  dumps and the picture fixtures from history. Pictures are P5 (deferred), so this is a
-  card-run tool for that phase.
-* `q36_llama_dump.cpp` - llama.cpp's side of the parity dump (the same GGUF, the same
+* `q36_vision_cmp.py ...` - the picture gate (roadmap P5's card test): the engine against
+  llama.cpp (mtmd) on the same GGUF + mmproj, same pictures. It drives the encoder with
+  `q36_venc.py` (the `ENC` protocol of `vision-qfn`, the CPU reader), takes llama.cpp's
+  side from `q36_mtmd_dump` (built from `q36_mtmd_dump.cpp`, below), and answers per the
+  questions in the script; `pictures/` holds the fixtures (the 640x400 `shapes.png`, the
+  text `code4217.png` and the 1024x1024 `big1024.png`, ~1,024 image tokens - the rows
+  `docs/QWEN36.md` measured; `make_big_picture.py` regenerates the big one). The KL floor
+  and the expected answers are in that page's "Pictures checked against llama.cpp".
+* `q36_mtmd_dump.cpp` - llama.cpp's side of the picture check: the same GGUF and mmproj
+  through llama.cpp's own mtmd library and graph (the M-RoPE positions of
+  `mtmd_helper_eval_chunk_single`), the prompt's chunks, the greedy ids and every step's
+  full logits. Built against a llama.cpp checkout with `libmtmd` (see the header comment
+  for the compile line).
+* `q36_venc.py EXE MMPROJ MODEL IMG ...` - drives `vision-qfn` over its `ENC` protocol and
+  prints each picture's `SVE1` header and stats (the encoder file `q36_vision_cmp` lays
+  over the engine's prompt).
+* `q36_llama_dump.cpp` - llama.cpp's side of the *text* parity dump (the same GGUF, the same
   token ids, llama.cpp's own graph: layer outputs and full logits in the reference
   format). Built against a llama.cpp checkout, not the Saguaro tree:
 
