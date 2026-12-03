@@ -1632,6 +1632,13 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_executable(qwen35_sampling_test src/qwen35/sampling_test.cpp)
   target_include_directories(qwen35_sampling_test PRIVATE include)
   add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
+  # P4: the q36 engine's per-conversation RoPE level (vs a float64 YaRN reference) and its elastic K/V arithmetic; CPU
+  add_executable(q36_rope_level_test src/qwen35/rope_level_test.cpp)
+  target_include_directories(q36_rope_level_test PRIVATE include)
+  add_test(NAME q36_rope_level_test COMMAND q36_rope_level_test)
+  add_executable(q36_kv_elastic_test src/qwen35/kv_elastic_test.cpp)
+  target_include_directories(q36_kv_elastic_test PRIVATE include)
+  add_test(NAME q36_kv_elastic_test COMMAND q36_kv_elastic_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
