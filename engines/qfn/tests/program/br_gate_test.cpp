@@ -93,38 +93,42 @@ int main() {
         CHECK(br_urgent_queued(true, 512, 512, 512) == false);   // fully taken: nothing queued left
     }
 
-    {   // the interleaving the stall showed: stages cross a chunk boundary while the pump runs turns, and an
-        // urgent sliced read must not wait the turn out. 4 "stages", 1 "pump", 60 rounds.
+    {   // the interleaving the stall showed: stages cross a chunk boundary while the pump runs turns, an urgent
+        // sliced read must not wait the turn out, and NO crossing may park to its cap (a lost signal would).
+        // The pump holds turn 1 and 2 for ~3 ms each per round against 100 us stage crossings, so a parked stage
+        // is the rule, not a race: parked >= 1 proves the signalled path actually ran.
         BrGate g;
         std::atomic<int> in_gate{0};        // stages currently parked in the hook
         std::atomic<bool> urgent_gated{false}, stuck{false}, pump_done{false};
-        std::atomic<int> gated{0};
+        std::atomic<int> gated{0}, parked{0};
         std::vector<std::thread> stages;
         for (int s = 0; s < 4; ++s)
             stages.emplace_back([&, s] {
                 (void) s;
-                for (int r = 0; r < 60; ++r) {
+                for (int r = 0; r < 40; ++r) {
                     const bool urgent = (r % 5) == 3;   // this stage crosses on a sliced FAST read's rest
                     // the queue worker's hook shape (prefill.cpp): skip the gate for a queued urgent read
                     // (br_urgent_queued, the B1 fix: sliced pieces count too), wait it out for the others
                     if (urgent && br_urgent_queued(true, 100, 400, 512)) continue;   // goes on at once
                     if (urgent) urgent_gated.store(true);                            // (the old taken==0 rule)
                     in_gate.fetch_add(1);
-                    if (g.wait_open(1500.0) >= 1400) stuck.store(true);   // parked to the cap: a missed signal
+                    if (!BrGate::open(g.live.load(std::memory_order_acquire), g.turn.load(std::memory_order_acquire)))
+                        parked.fetch_add(1);
+                    if (g.wait_open(3000.0) >= 2900) stuck.store(true);   // parked to the cap: a missed signal
                     in_gate.fetch_sub(1);
                     gated.fetch_add(1);
-                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
             });
         std::thread pump([&] {
             g.set_live(true);
-            for (int r = 0; r < 60; ++r) {
+            for (int r = 0; r < 40; ++r) {
                 g.set_turn(1);
-                std::this_thread::sleep_for(std::chrono::microseconds(300));
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
                 g.set_turn(2);
-                std::this_thread::sleep_for(std::chrono::microseconds(300));
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
                 g.set_turn(0);   // the wake-up the old poll waited 500 us to notice
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             g.set_live(false);
             g.set_turn(0);
@@ -135,7 +139,8 @@ int main() {
         CHECK(urgent_gated.load() == false);
         CHECK(stuck.load() == false);
         CHECK(pump_done.load());
-        CHECK(gated.load() == 4 * (60 - 60 / 5));   // the urgent crossings never entered the gate
+        CHECK(parked.load() >= 1);                             // the signalled release really was exercised
+        CHECK(gated.load() == 4 * (40 - 40 / 5));              // the urgent crossings never entered the gate
         CHECK(in_gate.load() == 0);
         CHECK(g.holds.load() == 0);
     }
