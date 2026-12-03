@@ -17439,8 +17439,8 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             size_t fr = 0, tot = 0;
             CK(mem_info(&fr, &tot));
-            const double room = std::max(0.0, (double) fr - (double) ((size_t) o.reserve_mib << 20)) * o.vram_experts;
-            P.cap = (size_t) (share * room) & ~(size_t) 255;
+            const double room = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;   // (the run's reserve:
+            P.cap = (size_t) (share * room) & ~(size_t) 255;   //  keep_b, like the expert room's other accountings)
             if (P.cap == 0 || !dalloc(d, P.pool, P.cap, err, &d.experts)) {
                 if (err.empty()) err = "DS4_EP: no expert room on CUDA" + std::to_string(d.id);
                 return false;
