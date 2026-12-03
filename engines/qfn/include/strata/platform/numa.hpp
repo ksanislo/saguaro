@@ -36,7 +36,9 @@ std::vector<NumaSpan> numa_spans(const std::vector<uint64_t>& layer_off, const s
 int numa_place_mode();
 
 /// mbind [p, p + bytes) to `node` before first touch (page-aligned start). False with `err` set on refusal.
-bool numa_bind(void* p, uint64_t bytes, int node, bool strict, std::string* err = nullptr);
+/// `move` (X3, park_numa): MPOL_MF_MOVE - also migrate the pages already resident there (a recycled allocator
+/// block: its pages may sit on another node; best-effort, no STRICT).
+bool numa_bind(void* p, uint64_t bytes, int node, bool strict, std::string* err = nullptr, bool move = false);
 
 /// Resident bytes per node, sampling one page every `step` bytes (move_pages query); index numa_node_count() counts
 /// the samples that are not resident.

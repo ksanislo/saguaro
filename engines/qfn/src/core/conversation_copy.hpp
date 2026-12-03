@@ -180,6 +180,24 @@ inline bool park_fast() {
     return on;
 }
 
+/// SAGUARO_RESTORE_BATCH (X3, off unless set): a RESTORED conversation's host copies run batched.  Today every
+/// K/V part is one transfer_jobs call: a 13-layer 2.5 GB restore is 65 of them - 26 threaded (the k/v parts)
+/// and 39 below the threaded threshold, one runtime memcpy each (the 12-02 log's split), each threaded call
+/// spawning and joining its threads afresh.  With it on, one layer's five parts form ONE job list: one threaded
+/// call, the small parts riding the threads instead of the single memcpys, and the threads come from the
+/// persistent pool (host_copy.hpp) instead of being spawned per call.  The same bytes either way; the split's
+/// note says "batched <n>" and INFO sess_event=restored counts sess_copy_batched when it ran.
+inline bool restore_batch() {
+    static const bool on = [] {
+        const char* e = std::getenv("SAGUARO_RESTORE_BATCH");
+        const bool v = e != nullptr && std::atoi(e) != 0;
+        if (v) std::fprintf(stderr, "saguaro: conversation restore: SAGUARO_RESTORE_BATCH on (one threaded "
+                                     "batch per layer on the persistent copy pool; the same bytes)\n");
+        return v;
+    }();
+    return on;
+}
+
 /// The park/restore split (output only, #read-stall): how the snapshot copies spent their time -
 /// alloc (buffer growth), copy (the threaded or single host transfers), sync (the device syncs around them) and
 /// checkpoints - with the bytes moved and how many copies ran threaded vs as one runtime memcpy each.  The caller
@@ -189,6 +207,7 @@ struct SnapshotSplit {
     double alloc_ms = 0.0, copy_ms = 0.0, sync_ms = 0.0, ckpt_ms = 0.0;
     size_t copy_bytes = 0;
     long threaded = 0, plain = 0;
+    long batched = 0;   // (X3) threaded calls that ran a whole layer's batched parts on the copy pool
 };
 inline SnapshotSplit& snapshot_split() {
     thread_local SnapshotSplit s;
@@ -204,7 +223,10 @@ inline std::string snapshot_split_note(const SnapshotSplit& s) {
     std::snprintf(b, sizeof b, "split: alloc %.0f ms, copy %.0f ms (%.2f GB, %ld threaded / %ld single memcpy), "
                                "sync %.0f ms, checkpoints %.0f ms",
                   s.alloc_ms, s.copy_ms, (double) s.copy_bytes / 1073741824.0, s.threaded, s.plain, s.sync_ms, s.ckpt_ms);
-    return b;
+    std::string note(b);
+    if (s.batched > 0)   // (X3: proof the batched restore ran, and over how many layers)
+        note += ", batched " + std::to_string(s.batched) + " layer" + (s.batched == 1 ? "" : "s");
+    return note;
 }
 /// ms between two clock points (the split's timers).
 template<class T>
