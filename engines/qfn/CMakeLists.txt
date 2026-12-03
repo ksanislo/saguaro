@@ -1633,6 +1633,12 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(qwen35_sampling_test PRIVATE include)
   add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
 
+  # Q36-P2: the q36 saved-conversation file - the state layout at the family's shape and the identity rules
+  # (session_file.hpp); host code only, no CUDA, no model.  Writes under scratch/q36_session_test/.
+  add_executable(q36_session_test src/qwen35/q36_session_test.cpp)
+  target_include_directories(q36_session_test PRIVATE include)
+  add_test(NAME q36_session_test COMMAND q36_session_test)
+
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
   # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
