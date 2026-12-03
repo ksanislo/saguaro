@@ -11,7 +11,8 @@ than both copies here - open question).
 
 ## The two families, one table
 
-Both arches exist in llama.cpp at the pinned SHA (`ref/upstream-llama.cpp/llama-arch.cpp:41-42`),
+Both arches exist in llama.cpp at the pinned SHA (`ref/upstream-llama.cpp/llama-arch.cpp:42-43`
+- qwen35moe :42, qwen4exp :43; :41 is plain qwen35),
 and both are already known to this engine tree
 (`engines/qfn/include/strata/artifact/model_family.hpp:21-25`).
 
@@ -101,10 +102,10 @@ one function, and it is by design (`geometry.hpp:1-11`).
   `SAGUARO_HAVE_QWEN35` guard; `strata --families` prints `qwen4exp qwen35moe`,
   `generate.cpp:2909`).
 - **The shipped binary already routes qwen35moe files to it**: "THE FAMILY SWITCH" at the
-  top of main (`generate.cpp:2963-2975`). Nothing in Saguaro's own layer knows:
+  top of main (`generate.cpp:2962-2978`, `#if`/`#endif`). Nothing in Saguaro's own layer knows:
   `saguaro.py`, `setup.py`, `serve/*.py`, `tools/card_tests` contain zero mentions of
   q36/qwen35moe. Strata's own `engines/qfn/serve/server.py` does know the family
-  (`:9241` FAMILY_MODEL_NAMES `"qwen35moe": "qwen3.6-35b-a3b"`, `:9252-9253` its sampling
+  (`:9241` FAMILY_MODEL_NAMES `"qwen35moe": "qwen3.6-35b-a3b"`, `:9253-9254` its sampling
   defaults, `:9557` tokenizer `pre: qwen35`).
 - q36 today (older copy, from the 81cdd6a1 import, project version 0.1.49.2):
   serve protocol READY/GEN/GENI/BGEN/BGENI/BSTOP/BYIELD/STOP/PP; `--batch N` parallel

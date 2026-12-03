@@ -65,7 +65,7 @@ conv 4 / <=512 experts / top-k <=15 pinned), shares the fused GDN (SiLU variant)
 256/8 router with Flash-Next's kernel library, has a llama.cpp-checked reference path
 (`q36ref.cu`), the full reader/layout work for the family is merged (`model_family.hpp`,
 `family_layout.hpp`, `check_architecture_qwen35moe`, CPU tests), and the shipped binary
-**already routes a qwen35moe file to it** ("THE FAMILY SWITCH", `generate.cpp:2963-2975`).
+**already routes a qwen35moe file to it** ("THE FAMILY SWITCH", `generate.cpp:2962-2978`).
 What it lacks is Saguaro's parity set and any Saguaro-side wiring - a bounded,
 feature-by-feature job with an existing card test per feature, not a kernel-tree rewrite.
 Each gap below is one merge-sized phase; A's equivalent is a multi-release kernel
