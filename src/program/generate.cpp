@@ -3715,10 +3715,13 @@ static int glm_pack_generate(const Options& o) {
         }
         model.pool_take_back_all();
     };
-    // elastic: the next position of a running request must fit the budget - idle contexts give way, else it ends here
-    const auto elastic_room = [&](Gen& g) -> bool {
-        if (!model.elastic() || model.seq_can_grow(g.ctx, model.seq_pos(g.ctx) + 2) ||
-            ctx_reserve(g.ctx, model.seq_pos(g.ctx) + 2 + 4096))
+    // elastic: the positions a running request writes next must fit the budget - idle contexts give way, else it
+    // ends here.  `ahead`: how far past the request's next position its next step can write - 2 for a single token
+    // (with the spec path's draft lookahead it is the step's own fast_layers / fast_mtp that grows), and a whole
+    // round's width for SAGUARO_GLM_MULTI_MTP's windows (mtp_round_back_tokens, SAGUARO_GLM_ROWS_ELASTIC)
+    const auto elastic_room = [&](Gen& g, int64_t ahead) -> bool {
+        if (!model.elastic() || model.seq_can_grow(g.ctx, model.seq_pos(g.ctx) + ahead) ||
+            ctx_reserve(g.ctx, model.seq_pos(g.ctx) + ahead + 4096))
             return true;
         std::fprintf(stderr, "glm elastic: request %d ends - no context memory left\n", g.rid);
         gen_finish(g);
@@ -4183,9 +4186,22 @@ static int glm_pack_generate(const Options& o) {
             }
             const int k = std::max(1, split_rows > 0 ? split_rows : model.seq_count());
             const std::vector<int> sizes = maya::core::split_groups(ready, active, k, even_groups);
+            // SAGUARO_GLM_ROWS_ELASTIC: a window writes its rows and the NextN block's draft chain past the
+            // request's position, and the parts back those positions as they go (glm_mtp_rows.cu's seq_grow_rows)
+            // - so the elastic budget holds a round's writes before the window joins a group.  A round is
+            // mtp_round_back_tokens wide (the parts' W is at most 1 + the setting); mtp_rows_count and the
+            // drafts' clamp near win_take keep the writes inside the context, so the nearer bound prices it
+            const int64_t round_wide = maya::core::mtp_round_back_tokens(
+                0, maya::core::Glm5Model::multi_mtp_setting() + 1);
             std::vector<Gen*> rdy;
-            for (auto& gp : gens)
-                if (!gp->done && !gp->inflight && gp->pending >= 0) rdy.push_back(gp.get());
+            for (auto& gp : gens) {
+                if (gp->done || gp->inflight || gp->pending < 0) continue;
+                const int64_t win_ahead = std::max<int64_t>(
+                    2, std::min<int64_t>(round_wide,
+                                         model.seq_max_ctx(gp->ctx) - 1 - model.seq_pos(gp->ctx)));
+                if (!maya::core::Glm5Model::rows_elastic_setting() || elastic_room(*gp, win_ahead))
+                    rdy.push_back(gp.get());
+            }
             size_t at = 0;
             for (const int gs : sizes) {
                 WinGroup w;
@@ -4238,7 +4254,7 @@ static int glm_pack_generate(const Options& o) {
             std::vector<maya::kernels::SamplerParams> sps;
             for (auto& gp : gens)
                 if (!gp->done && gp->pending >= 0 && (int) rg.size() < maya::core::Glm5Model::rows_max() &&
-                    elastic_room(*gp)) {
+                    elastic_room(*gp, 2)) {
                     rg.push_back(gp.get());
                     seqs.push_back(gp->ctx);
                     toks.push_back(gp->pending);
@@ -4294,7 +4310,7 @@ static int glm_pack_generate(const Options& o) {
             const std::vector<int> sizes = maya::core::split_groups(ready, active, split_rows, even_groups);
             size_t gi = 0;
             for (auto& gp : gens) {
-                if (gp->done || gp->inflight || gp->pending < 0 || !elastic_room(*gp)) continue;
+                if (gp->done || gp->inflight || gp->pending < 0 || !elastic_room(*gp, 2)) continue;
                 split_group.push_back(gp.get());
                 if (gi < sizes.size() && (int) split_group.size() == sizes[gi]) {
                     ++gi;
@@ -4328,7 +4344,7 @@ static int glm_pack_generate(const Options& o) {
         }
         for (auto& gp : gens) {
             Gen& g = *gp;
-            if (g.done || g.inflight || g.pending < 0 || !elastic_room(g)) continue;
+            if (g.done || g.inflight || g.pending < 0 || !elastic_room(g, 2)) continue;
             if (!model.multi_issue(g.ctx, g.pending, g.sp, err)) {
                 multi_fail(err);
                 return;

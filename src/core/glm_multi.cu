@@ -922,6 +922,27 @@ bool Glm5Model::seq_grow_all(int s, int64_t tokens, std::string& err) {
     return true;
 }
 
+// SAGUARO_GLM_ROWS_ELASTIC (X7, the batched decode on the split): the rows' paths bind no sequence and run no
+// fast_layers, so nothing grows the elastic reservation under the positions their rows write (glm_rows.cu's
+// rows_bind / rows_bind_win, glm_mtp_rows.cu's mtpw_draft_queue; the back-until rules are maya/core/mtp_rows.hpp).
+// seq_grow with the counters and the line that prove the rows backed the contexts as they went - one a sequence
+// first needs it, then every 64th grow: in a run with room to spare a grow only happens at the 256-position step
+// boundaries (el_step_positions), so the line is rare where the feature is merely standing by
+bool Glm5Model::seq_grow_rows(int s, int64_t tokens, std::string& err) {
+    if (el_.empty()) return true;   // (the static carve: nothing to back)
+    const int64_t had = seq_backed(s);
+    if (!seq_grow(s, tokens, err)) return false;
+    const int64_t now = seq_backed(s);
+    if (now <= had) return true;
+    ++rows_el_grows_;
+    rows_el_positions_ += (uint64_t) (now - had);
+    if (rows_el_grows_ == 1 || rows_el_grows_ % 64 == 0)
+        std::fprintf(stderr, "glm rows elastic: CUDA%d the batched rows backed %lld more positions of sequence %d "
+                             "(%llu grows, %llu positions in all)\n", dev_, (long long) (now - had), s,
+                     (unsigned long long) rows_el_grows_, (unsigned long long) rows_el_positions_);
+    return true;
+}
+
 bool Glm5Model::seq_can_grow(int s, int64_t tokens) const {
 #if !defined(GLM_VMM_HERE)
     (void) s;
