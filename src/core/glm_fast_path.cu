@@ -5634,8 +5634,12 @@ void Glm5Model::fast_service() {
                         std::chrono::steady_clock::now() - last_route > std::chrono::milliseconds(kIdleMs))
                         idle = 1;
                 }
-                if (idle_pf_on() && idle >= 1) {   // (X8: no route waited 200 ms - the card computes or nothing runs:
-                    std::lock_guard<std::mutex> lk(F->mu);   // the link is idle, so the target's copies ride it now)
+                // (X8: no route waited 200 ms - the card computes or nothing runs between turns: the link is idle,
+                //  so the target's copies ride it now.  Not idle 3: the deep-idle gate's whole point is ~10
+                //  wakeups/s with NO work (issue #685) - a table scan every _MS there re-adds the CPU its sleeps
+                //  removed, and a server quiet for DEEP_S is not the between-turns window this pass is for)
+                if (idle_pf_on() && idle >= 1 && idle < 3) {
+                    std::lock_guard<std::mutex> lk(F->mu);
                     idle_preload_locked();
                 }
                 continue;
