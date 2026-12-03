@@ -148,9 +148,9 @@ int main(int argc, char** argv) {
         g1 /= rounds - rounds / 2;
         // bit-exactness: the whole output of each column, both arms, from the device
         run(ncol, 0, dy);
-        cudaMemcpy(y0.data(), dy.data(), (size_t) ncol * n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y0.data(), dy, (size_t) ncol * n * 4, cudaMemcpyDeviceToHost);
         run(ncol, 1, dy);
-        cudaMemcpy(y1.data(), dy.data(), (size_t) ncol * n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y1.data(), dy, (size_t) ncol * n * 4, cudaMemcpyDeviceToHost);
         int diff = 0;
         for (size_t i = 0; i < (size_t) ncol * n; ++i) {
             uint32_t a, b;
