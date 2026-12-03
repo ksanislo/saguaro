@@ -1,0 +1,71 @@
+"""serve/test_qwen4_ui.py - a Qwen4 model in the server's naming and the web app: its config read as QFN's engine
+(the batch driver) with its own name on /health and the Monitor (model_name_pretty / model_quant), the page's model
+words ("Qwen4 35B A3B") and its thinking levels (Off / Low / High / XHigh, High the default) - not Qwen3.8's.
+
+    python -m unittest serve.test_qwen4_ui
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from serve import models as M
+from serve import server
+from serve.test_new_engines_ui import NODE_STUBS
+
+import maya_quants
+
+ROOT = Path(__file__).resolve().parents[1]
+CFG = {"exe": "/s/build/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-Q4_K_M", "args": ["--pack", "/m/pack"],
+       "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b", "qwen4_quant": "q4_k_m",
+                     "quant": "Q4_K_M"}}
+
+
+class Naming(unittest.TestCase):
+    def test_config(self):
+        self.assertEqual(server.engine_kind(CFG), "batch")
+        self.assertEqual(maya_quants.family_of(CFG), "qfn")
+        self.assertEqual(maya_quants.display_names(CFG), ("Qwen4 35B A3B", "Q4_K_M"))
+        self.assertEqual(maya_quants.config_label(CFG), "Qwen4-35B-A3B · Q4_K_M")
+        self.assertEqual(M.quant_label(CFG, Path("saguaro-qwen4-35b-a3b-q4_k_m.json")), "Q4_K_M")
+        self.assertEqual(maya_quants.model_defaults(CFG)[1], "high")
+        self.assertIn("qfn", server.LOAD_MILESTONES)                   # (its engine's load lines)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class Page(unittest.TestCase):
+    def node(self, body):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "t.mjs"
+            p.write_text(NODE_STUBS + body, encoding="utf-8")
+            r = subprocess.run(["node", str(p), (ROOT / "serve" / "web").resolve().as_uri()], capture_output=True,
+                               encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_levels_and_names(self):
+        got = self.node("""
+const st = await import(web + "/state.js"), lib = await import(web + "/lib.js");
+const out = {};
+for (const model of ["Qwen4-35B-A3B-Q4_K_M", "qwen4-27b", "qwen3.8-flash-next", "Qwen3.8-Flash-Next-UD-Q4_K_XL"]) {
+  st.setFamily(model);
+  out[model] = {family: st.familyOf(model), levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking,
+                logo: (lib.modelLogo(model) || {}).src || null, name: lib.modelName(model)};
+}
+console.log(JSON.stringify(out));""")
+        q4 = got["Qwen4-35B-A3B-Q4_K_M"]
+        self.assertEqual((q4["family"], q4["levels"], q4["dflt"]), ("qwen4", ["none", "low", "high", "xhigh"], "high"))
+        self.assertEqual(q4["logo"], "web/logo-qwen.svg")
+        self.assertEqual(got["qwen4-27b"]["name"], "Qwen4 27B")
+        self.assertEqual(got["qwen4-27b"]["family"], "qwen4")
+        self.assertEqual(got["qwen3.8-flash-next"]["family"], "qfn")   # (Qwen3.8 keeps its three efforts)
+        self.assertEqual(got["qwen3.8-flash-next"]["levels"], ["low", "medium", "xhigh"])
+        self.assertEqual(got["qwen3.8-flash-next"]["name"], "Qwen3.8 Flash Next")
+
+
+if __name__ == "__main__":
+    unittest.main()

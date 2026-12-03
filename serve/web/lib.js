@@ -164,6 +164,7 @@ export function modelName(id, short) {
     if (NAME_WORDS[lw]) return NAME_WORDS[lw];
     if (m && NAME_WORDS[m[1]]) return NAME_WORDS[m[1]] + m[2];   // (a brand with its version: qwen3.8)
     if (/^[a-z]\d/.test(lw)) return lw.toUpperCase();             // (a version: v4.1, m3.1)
+    if (/^\d+(\.\d+)?b$/.test(lw)) return lw.toUpperCase();      // (a size: 35b, 27b)
     return lw.charAt(0).toUpperCase() + lw.slice(1);
   }).join(" ");
 }
