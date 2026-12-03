@@ -25,6 +25,13 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
+- **DeepSeek: a tuned dense Q6_K mat-vec, off until the card test:** a GGUF that keeps its attention and shared
+  experts in Q6_K sent those GEMVs through the generic low-bit GEMV, whose per-sub-block window loads and address
+  setups bind a T4 on this type. `SAGUARO_DS4_Q6K_MMV=1` (`DS4_Q6K_MMV`) takes a dedicated kernel that keeps the
+  generic one's lane walk, dots and sums to the bit (`ds4_q6k_mmv_test`, no GPU) but sets each lane's window
+  addresses, shift and scales once a row - they never change for a lane of this type. `ds4_q6k_mmv_bench` times it,
+  `tools/ds4/requant_q6k.py` writes the Q6_K dense itself (from a pack's Q8_0 / BF16 weights, optionally with an
+  imatrix); T4, P40 and the AMD builds are the manager's.
 
 ### Saguaro 1.2.8 (2026-12-02)
 
