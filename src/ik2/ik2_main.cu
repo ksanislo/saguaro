@@ -63,6 +63,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#ifndef MAYA_USE_HIP
+#include <dxgi1_4.h>   // (the process's pinning budget: win_pin_budget)
+#endif
 #include <io.h>
 #define O_RDONLY (_O_RDONLY | _O_BINARY)
 #define open _open
@@ -751,6 +754,79 @@ size_t host_ram_avail() {
     return (size_t) av_kb * 1024;
 #endif
 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+// Windows with an NVIDIA card: the process's WDDM system-memory budget and what it uses of it now, which counts every
+// pinned byte - the figures the GLM engine's pinning limit reads (#1366).  The adapter is CUDA's, found by its LUID.
+// dxgi.dll is loaded from the system's folder here, not linked.  False: not read.
+static bool win_pin_budget(uint64_t& budget, uint64_t& usage) {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const HMODULE dx = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dx) return false;
+    typedef HRESULT(WINAPI * MakeFactory)(REFIID, void**);
+    const MakeFactory make = (MakeFactory) (void*) GetProcAddress(dx, "CreateDXGIFactory1");
+    IDXGIFactory1* factory = nullptr;
+    if (!make || FAILED(make(IID_PPV_ARGS(&factory))) || !factory) return false;
+    bool found = false;
+    for (UINT i = 0; !found; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0) {
+            IDXGIAdapter3* a3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&a3))) && a3) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)))
+                    budget = info.Budget, usage = info.CurrentUsage, found = true;
+                a3->Release();
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return found;
+}
+// The recent experts by themselves on Windows (never run on a Windows PC of ours): they leave `need` bytes of experts
+// in RAM, all pinned for the GPU - more than without them.  True only where that provably fits: under the pinning
+// budget left (the #1366 rule: no pin is tried to find out, a refused one can leave the card unusable) and in the RAM
+// and commit free now, each with kWinKeepRoom beside it.  Nothing read: false.  why: the reason, for the one line.
+// Upstream's automatic Windows on-switch uses this; the switch waits for the fleet's card A/B here, so it stands
+// ready and unused (REPORT-u90b-ik2-port).
+constexpr uint64_t kWinKeepRoom = (uint64_t) 1536 << 20;
+[[maybe_unused]] static bool win_keep_fits(size_t need, std::string& why) {
+    char m[240];
+    uint64_t budget = 0, usage = 0;
+    if (!win_pin_budget(budget, usage) || budget == 0) {
+        why = "Windows' pinning budget for the engine could not be read";
+        return false;
+    }
+    const uint64_t left = budget > usage ? budget - usage : 0;
+    if (left < (uint64_t) need + kWinKeepRoom) {
+        std::snprintf(m, sizeof m, "they would leave %.1f GiB of experts to pin in RAM and Windows' pinning budget has "
+                      "%.1f GiB left", need / 1073741824.0, left / 1073741824.0);
+        why = m;
+        return false;
+    }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) {
+        why = "the free RAM could not be read";
+        return false;
+    }
+    const uint64_t fr = std::min<uint64_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+    if (fr < (uint64_t) need + kWinKeepRoom) {
+        std::snprintf(m, sizeof m, "they would leave %.1f GiB of experts in RAM and %.1f GiB is free now",
+                      need / 1073741824.0, fr / 1073741824.0);
+        why = m;
+        return false;
+    }
+    return true;
+}
+#endif
 
 bool g_kv_q4 = false;
 bool g_kv_q4_stream = false;   // (SAGUARO_IK2_KV=q4: the Q4 rows past their VRAM share stream from pinned host RAM, SAGUARO_IK2_KV_STREAM)
@@ -1241,6 +1317,7 @@ struct ExpertCache {
     // the offload path's tier (set before init): the pools are only what the profile is worth a byte - no minimum
     // of a layer's experts (prompts take their misses through the staging ring, run_prefill_moe), none merged
     bool tier_only = false;
+    bool cache_min = false;   // (tier_only's pools planned with the cache path's least all the same - #1378)
     int tp = -1;         // SAGUARO_IK2_TP: this GPU's half of every expert (its index), not whole experts
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
@@ -1486,7 +1563,8 @@ struct ExpertCache {
             for (const auto& g : grps) s += (size_t) std::min(E, (int) g.layers.size() * E) * g.sb;
             return s;
         };
-        while (grps.size() > 1 && ((!tier_only && min_req_bytes() > budget) || grps.size() > 4)) {
+        const bool no_min = tier_only && !cache_min;   // (the offload path's tier: no least a pool)
+        while (grps.size() > 1 && ((!no_min && min_req_bytes() > budget) || grps.size() > 4)) {
             size_t best_waste = SIZE_MAX;
             size_t best_i = 0;
             for (size_t i = 0; i + 1 < grps.size(); ++i) {
@@ -1497,12 +1575,12 @@ struct ExpertCache {
                                            grps[best_i].layers.end());
             grps.erase(grps.begin() + (ptrdiff_t) best_i);
         }
-        const size_t hard_min = tier_only ? 0 : min_req_bytes();
+        const size_t hard_min = no_min ? 0 : min_req_bytes();
         if (hard_min > budget)
             die("--cache-gb too small: need at least " + std::to_string((hard_min + (1 << 20) - 1) >> 20) + " MiB");
         size_t soft_min = 0;
         for (const auto& g : grps) soft_min += (size_t) std::min(E + 16, (int) g.layers.size() * E) * g.sb;
-        const int min_base = tier_only ? 0 : soft_min <= budget ? E + 16 : E;
+        const int min_base = no_min ? 0 : soft_min <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
         std::vector<int> pmin(grps.size()), pmax(grps.size());
@@ -6349,9 +6427,24 @@ void wl_init(Model& M) {
     if (hr) g_wl.hr_on = true, g_wl.hr_floor = (size_t) (std::atof(hm) * 1048576.0), g_wl.hr_quiet = kHrQuiet;
     g_wl.ptr.assign((size_t) c.n_layer * c.E, nullptr);
     g_wl.placed.assign((size_t) c.n_layer * c.E, 0);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    // (Windows, never run on a PC of ours: its stream or an event refused - no lending this run, in one line, and
+    //  the load goes on as without it)
+    if (cudaStreamCreateWithFlags(&g_wl.st, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g_wl.ready, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g_wl.from, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        if (g_wl.ready) cudaEventDestroy(g_wl.ready);
+        if (g_wl.st) cudaStreamDestroy(g_wl.st);
+        g_wl = WorkLend{};
+        std::printf("work lending: off for this run - the card refused its copy stream; the load goes on without it\n");
+        return;
+    }
+#else
     CU(cudaStreamCreateWithFlags(&g_wl.st, cudaStreamNonBlocking));
     CU(cudaEventCreateWithFlags(&g_wl.ready, cudaEventDisableTiming));
     CU(cudaEventCreateWithFlags(&g_wl.from, cudaEventDisableTiming));
+#endif
     g_wl.check = getenv("SAGUARO_IK2_WLEND_CHECK") && std::atoi(getenv("SAGUARO_IK2_WLEND_CHECK"));
     g_wl.on = true;
     if (!g_wl.reg.empty())
@@ -13089,6 +13182,34 @@ int main(int argc, char** argv) {
                                    fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("SAGUARO_IK2_TIER_MIN") && std::atoi(getenv("SAGUARO_IK2_TIER_MIN")));
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    // Windows with an NVIDIA card (#1378): the experts this tier leaves in RAM are pinned for the GPU, and Windows locks
+    // only part of the RAM - where they pass the process's pinning budget left (the #1366 figures, read, no pin tried)
+    // the pinning will be refused and the load goes on on the cache path, which needs a layer's every expert in each
+    // pool at once.  The tier sized by picks alone left pools under that (2 of 4 on a 72 GB card, all on a 24 GB one)
+    // and the start ended there.  So the pools are planned with the cache path's least from the start, said in one
+    // line; the pinning is still tried, and where it holds after all the offload path runs on these pools.  No budget
+    // read, the experts under it, or a tier too small for one pool of a layer's experts: the plan as before.
+    // SAGUARO_IK2_TIER_CACHE_MIN=0: as before
+    if (EC.tier_only && pin_later && !(getenv("SAGUARO_IK2_TIER_CACHE_MIN") && !std::atoi(getenv("SAGUARO_IK2_TIER_CACHE_MIN")))) {
+        size_t all_b = 0, one_b = 0;   // (every expert's bytes; a layer's experts in the largest slots)
+        for (int l = 0; l < c.n_layer; ++l) {
+            all_b += (size_t) c.E * M.L[l].slot_bytes;
+            one_b = std::max(one_b, (size_t) c.E * ((M.L[l].slot_bytes + 255) / 256 * 256));
+        }
+        const size_t need = all_b > budget ? all_b - budget : 0;
+        uint64_t wb = 0, wu = 0;
+        if (need > 0 && one_b <= budget && win_pin_budget(wb, wu) && wb != 0 && (wb > wu ? wb - wu : 0) < need) {
+            EC.cache_min = true;
+            std::printf("NOTE saguaro ik2: the %.1f GiB of experts the VRAM tier does not hold pass what Windows lets "
+                        "this engine pin (%.1f GiB left) - the tier is planned so that the cache path can run them "
+                        "from plain RAM (slower than the offload path; SAGUARO_IK2_TIER_CACHE_MIN=0: the plan as "
+                        "before)\n",
+                        need / 1073741824.0, (wb > wu ? wb - wu : 0) / 1073741824.0);
+            std::fflush(stdout);
+        }
+    }
+#endif
     std::vector<double> off_value;   // (the offload path: the profile's picks an expert, the tier's pools sized by them)
     if (g_off_want && d == 0)
         if (const char* wf = getenv("SAGUARO_IK2_WARM"); wf && *wf)
@@ -13137,11 +13258,31 @@ int main(int argc, char** argv) {
                                        : (long long) keep_b * vis[pi] / vis_b;
                 nk = std::min(nk, have[pi]);
                 if (nk <= 0 || took + (size_t) nk * st.sb > budget / 10 * 9) continue;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                // (Windows, never run on a PC of ours: the larger staging made before the old one is let go - the
+                //  tier is not allocated yet, the room is there.  Refused: this pool stays as it was, no more are
+                //  dealt, one line, the load goes on)
+                const int n = st.n + (int) nk;
+                void *nd = nullptr, *nt = nullptr, *nu = nullptr;
+                if (cudaMalloc(&nd, (size_t) n * st.sb) != cudaSuccess || cudaMalloc(&nt, (size_t) n * 4) != cudaSuccess ||
+                    cudaMalloc(&nu, (size_t) n * 4) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (nd) cudaFree(nd);
+                    if (nt) cudaFree(nt);
+                    if (nu) cudaFree(nu);
+                    std::printf("recent experts: the card refused the larger staging - %s for this run; the load goes "
+                                "on\n", n_keep ? "fewer are kept" : "off");
+                    break;
+                }
+                cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used);
+                st.data = (uint8_t*) nd, st.tag = (int*) nt, st.used = (uint32_t*) nu;
+#else
                 cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used);
                 const int n = st.n + (int) nk;
                 st.data = dalloc<uint8_t>((size_t) n * st.sb);
                 st.tag = dalloc<int>(n);
                 st.used = dalloc<uint32_t>(n);
+#endif
                 CU(cudaMemsetAsync(st.tag, 0xff, (size_t) n * 4, g_s));
                 CU(cudaMemsetAsync(st.used, 0, (size_t) n * 4, g_s));
                 for (int i = st.n; i < n; ++i) {
@@ -13552,6 +13693,11 @@ int main(int argc, char** argv) {
                     for (auto& st : *v) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
                     v->clear();
                 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if (g_offs.keep)   // (the budget said they fit and a pin was refused all the same)
+                    std::printf("recent experts: off for this run - the VRAM tier keeps the smaller size planned with "
+                                "them (SAGUARO_IK2_RECENT=0: the whole tier)\n");
+#endif
                 g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
