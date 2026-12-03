@@ -116,6 +116,17 @@ Based on Project Maya v1.1.92 and Saguaro 1.2.8. Draft of what is on dev since t
   sharing off the log; the split's A/B checks, `DS4_STREAM_FORCE` and the slot rules stay as they are, and off the
   switch the split is today's, byte for byte. The rule is `src/ds4/ds4_win_shared.hpp`, checked on the CPU by
   `tests/ds4_win_shared_test.cpp` (token grouping, threshold prefix, cap, histogram).
+- **Qwen3.6-35B-A3B / Ornith-1.5-35B (arch `qwen35moe`) intake, step 1:** the family's engine path is already in the
+  tree (`engines/qfn/src/qwen35`, the `SAGUARO_HAVE_QWEN35` path of `saguaro-qfn`, its own driver beside Flash-Next's,
+  `docs/DIVERGENCE.md` entry 17) and the server already runs a `qwen35moe` config (`serve/server.py`: `parallel` ->
+  `--batch`, the `vision` section -> `--vision`, the `mtp` draft layer, the model-card sampling). This step restores the
+  family's llama.cpp comparison tools from history (`tools/qwen35/`: `q36_lgcmp.py` KL/top-1, `q36_vision_cmp.py`,
+  `q36_llama_dump.cpp` - manager-run, never the setup), and makes the q36 driver *refuse cleanly* what 1.3 does not do
+  yet (pause, save/restore/park, elastic context) instead of answering a misleading parse error. It is **not yet offered
+  by the setup**: the catalog row, the `FAMILIES` / `docs/MODELS.md` / README rows and the loader-types test are gated
+  on landing Strata 0.2.24's current `engine/src/qwen35` and its headers, which this build does not carry - the
+  family's manager-run gates are described in `tools/qwen35/README.md`.
+
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
 - **The release smoke opens the page too, as one line:** every machine's smoke checked the server and the

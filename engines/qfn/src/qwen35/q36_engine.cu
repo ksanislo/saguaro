@@ -3703,6 +3703,23 @@ struct Serve {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
+            } else if (line == "PAUSE" || line.rfind("PAUSE ", 0) == 0 || line == "RESUME" ||
+                       line.rfind("RESUME ", 0) == 0) {
+                // SAGUARO: pause mid-answer is scheduled by the server for the other engines and lands here in P3;
+                // this 1.3 text-only build says so rather than pretending (it already yields between windows).
+                std::printf("ERR PAUSE: this engine does not pause an answer yet (text-only in 1.3)\n");
+                std::fflush(stdout);
+            } else if (line.rfind("SAVE", 0) == 0 || line.rfind("RESTORE", 0) == 0 || line.rfind("PARK", 0) == 0 ||
+                       line.rfind("UNPARK", 0) == 0) {
+                // SAGUARO: saved/parked conversations arrive in P2; until then say the plain reason, not "expected GEN".
+                const std::string verb = line.substr(0, line.find_first_of(" \n"));
+                std::printf("ERR %s: this engine does not run it yet (saved conversations are planned, 1.3 is text-only)\n",
+                            verb.c_str());
+                std::fflush(stdout);
+            } else if (line.rfind("ELASTIC", 0) == 0) {
+                // SAGUARO: growing the context past the loaded one (YaRN past the trained length) is P4.
+                std::printf("ERR ELASTIC: this engine does not grow its context yet (elastic context is planned)\n");
+                std::fflush(stdout);
             } else {
                 std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
                 std::fflush(stdout);
