@@ -79,14 +79,15 @@ inline int64_t checkpoint_spread_tokens() {
 }
 
 /// The spread rule itself: `lens` the chain's token counts in ASCENDING order, `pinned` (optional) its shared-prefix
-/// marks, `root` the system-prompt index to pin (0: no root, as conv_cache.hpp).  Keep the newest `tail` items (the
-/// recent message starts a branch is taken from), every pinned item, the root, and the deepest item at or below
+/// marks, `root` the index to pin - `~size_t(0)`: no extra pin; conv_cache.hpp's convention is that the caller names
+/// the root and passes 0 when there is none, which pins item 0.  Keep the newest `tail` items (the recent message
+/// starts a branch is taken from), every pinned item, the root, and the deepest item at or below
 /// each k * `spacing` - one checkpoint every `spacing` tokens back to the start, anchored at the START so a point
 /// that is kept stays kept as the conversation grows (points measured from the end slide away from the deep
 /// history turn after turn).  Returns the kept indexes, ascending.  `spacing` <= 0: only the tail/pins/root, so
 /// with tail 1 this is the session file's old "deepest checkpoint only".
 inline std::vector<size_t> spread_keep(const int64_t* lens, size_t n, int64_t spacing, size_t tail,
-                                       const bool* pinned = nullptr, size_t root = 0) {
+                                       const bool* pinned = nullptr, size_t root = ~size_t(0)) {
     std::vector<size_t> out;
     if (n == 0) return out;
     std::vector<char> keep(n, 0);
@@ -94,7 +95,7 @@ inline std::vector<size_t> spread_keep(const int64_t* lens, size_t n, int64_t sp
     if (pinned != nullptr)
         for (size_t i = 0; i < n; ++i)
             if (pinned[i]) keep[i] = 1;
-    if (root > 0 && root < n) keep[root] = 1;
+    if (root < n) keep[root] = 1;
     if (spacing > 0) {
         size_t j = n;   // items below j lie below every target examined so far
         for (int64_t t = (lens[n - 1] / spacing) * spacing; t > 0 && j > 0; t -= spacing) {

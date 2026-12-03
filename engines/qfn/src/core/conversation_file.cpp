@@ -1243,7 +1243,7 @@ std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationChe
                 for (size_t i = 0; i < chain.size(); ++i) pins[i] = chain[i].pinned;
                 break;
             }
-        return spread_keep(lens.data(), lens.size(), spacing, 2, pins.get(), 0);
+        return spread_keep(lens.data(), lens.size(), spacing, 2, pins.get());
     }
     if (const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain))
         out.push_back((size_t) (deepest - chain.data()));
