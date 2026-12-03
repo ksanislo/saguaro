@@ -359,3 +359,89 @@ work - one payment, both families.
   `engines/qfn/metal` (its own porting phase). Setup family `--model
   qwen3.8-27b`, README/MODELS/SPEEDS rows, RELEASE-CHECKS entry, CHANGELOG. Card:
   the parity tools re-run per new row.
+
+## Memory fit per quant
+
+Weights stay bpw estimates (~27e9 params + ~2% nextn; P0 pins file sizes). The new
+part is the cache: **a member of a tensor-parallel pair/quartet holds the whole
+context's cells and GDN state for every conversation** (the all-reduce moves
+residuals, not caches - Basalt's `split` states the same rule,
+`qwen38-27b.md:66`), so per-position bytes are multiplied per card, not divided:
+fp32 128 KiB (q36 today), f16 64 KiB, int8 33 KiB per position (hot path 3).
+Y = fits with room, ~ = fits tight (context cut), - = does not.
+
+| Quant | Weights (est) | 1x T4 16 GB | 2x T4 (tp2) | 4x T4 (tp4) | RX 9070 XT 16 GB | P40 24 GB | M2 Max 32 GB |
+| :-- | :-- | :-: | :-: | :-: | :-: | :-: | :-: |
+| IQ3_S (the 16 GB card default) | ~12.9 GB | Y ~25-40K (f16 KV) | Y | Y | Y ~30-40K | Y ~150K+ | Y (after P8 Metal) |
+| Q4_K_M / UD-Q4_K_XL | ~16.7 GB | - | ~ ~90K f16 / ~150-200K int8 KV | Y 256K int8 KV, elastic above | - | ~ ~90-100K f16 KV (~150K int8) | ~ ~150K (P8) |
+| **Q8_0 (the bar's own file)** | ~28.7 GB | - | - | Y: 7.2 GB weights + ~8.8 GB/card = ~270K positions at int8 - the bar's config, capacity checked | - | - | - |
+| Q6_K / UD-Q6_K_XL | ~22.1 GB | - | - | Y (~120-140K positions f16 KV) | - | - | - |
+| Q5_K_M | ~18.8 GB | - | ~ tight | Y | - | - | - |
+
+Reads unchanged from the first pass where they still hold: the one-card user gets
+IQ3_S; Q4_K needs the second card (P5's tp2) - which is where the KV-dtype decision
+(P2) decides how deep that context goes; the P40 holds Q4_K alone with f16 KV; Q8_0
+is the 4-card file, and the bar proves 4x T4 serves it today. The mmproj f16 rides
+the CPU-encoder start, not the card budget.
+
+## Risks
+
+1. **Geometry is derived, not downloaded.** The shapes in the table above are read
+   off the q27 branch's own perf list and Basalt's cache math; P0 replaces them with
+   GGUF metadata. One real convention gap to settle there: llama.cpp's
+   `case 64 -> 27B` counts trunk and `n_layer_all` differently from Basalt's "64
+   layers + MTP block" (`qwen35.cpp:25-30` vs `basalt/qwen38-27b.md:25`).
+2. **TP on these sockets has no same-model precedent** (first pass, standing). The
+   par-launch branch prices one answer (NCCL per-rank with parallel launch works
+   here, with the EAGER-loading caveat) but is not our lane; P5 measures the
+   host-mapped lane's all-reduce tax per layer x 64 layers and decides tp4 vs two
+   tp2 halves by that number.
+3. **The dense branch rides q36's upstream drift**: the 35B plan's risk 1 applies
+   with both families on the driver now. P0 (0.2.24 intake) lands first; our
+   additions stay switch-gated in our own files (docs/UPSTREAM.md); the
+   Flash-Next identity gate and q36's bits stay untouched.
+4. **Unmeasured silicon**: T4 and P40 have never run q36 (35B risk 4) - and 27B
+   puts T4 at the center; RDNA3/4 is q36's measured card upstream, gfx906 has the
+   compat-layer story and ships a written status line, Metal is a separate porting
+   chain with no date.
+5. **Cache identity**: the int8 KV port must clear the q36ref / q38check KL gates
+   before any row defaults to it; f16-vs-fp32 stays bit-checked like the sm_75
+   series. Elasticity past the trained length scales the rope branch only - the GDN
+   state's behaviour past trained length is a needle-check question (first pass #5),
+   and KV-streaming on T4's gen3 link is priced by Basalt's curve, not hope.
+6. **DFlash 2 on our target is unpriced**: the pack exists, acceptance length on a
+   dense 27B under our MTP-vs-DFlash A/B is unknown; P8 stays parkable, MTP carries
+   the drafting parity (first pass #6, re-scoped from "pack may not exist" to "pack
+   unmeasured").
+7. **Reference-source provenance**: `ref/` stays untracked in this worktree (the
+   shared exclude; the n4 round committed its polystrata snapshot with `-f` and took
+   the provenance nit for it - this pass reads the manager's copies instead, which
+   is honest but not repo-verifiable). PolyStrata's copy lacks the GDN-MMA kernel
+   body (`gdn_mma.hpp` includes `strata/kernels/gdn_mma.hpp`, not vendored): a later
+   intake needs a pinned upstream commit + license check, 1.3 reads the pattern only.
+   Basalt's kernels stay Blackwell-only by its own text (`meta.hpp:15-28`).
+8. **Scope drift toward a third family rush** (first pass #8 verbatim): q36 stays as
+   it is; the dense branch rides its driver files, not a fork;
+   `model_family_runs` and the CMake guards keep a family that does not build on a
+   platform saying so in one line.
+
+## Open questions
+
+1. Which published 27B file carries the nextn block (the 14ba7a627 unsloth MTP-GGUF
+   naming pattern vs a plain file), and the mmproj name - P0's listing answers.
+2. Is mangonel's bar exactly the Q8_0 tp4 config the branch's perf list implies, or
+   does it also serve a UD quant? P0 pins one number per served config; a second bar
+   row is cheap insurance.
+3. Does the T4 chunk-scan keep its 64-resident-block occupancy at the 16 k-head /
+   48 v-head grouping (the `GCH/S/GDV` constants stay; the block's head-group
+   count changes)? P3's micro-bench answers; if occupancy falls, the sequential
+   lane keeps the row until it is fixed.
+4. Trained reach and the rope/YaRN keys from the file (Basalt's page says 262,144,
+   `qwen38-27b.md:31` - confirm in metadata before P6's elastic row claims it).
+5. tp4 vs two tp2 halves - P5's card number, not this document's.
+6. Are the branch's own T4 wins (parallel per-device launch, the Q8_0 MMVQ retune)
+   worth an MIT intake into the llama.cpp builds Saguaro ships? Out of 1.3 by house
+   precedent (same open question the 35B roadmap left for strata-poly kernels).
+7. Does sampled MTP under `--batch-mtp` match llama.cpp's `graph_mtp` acceptance on
+   this model within the KL gate (35B P6's run answers for both families - run it on
+   the 27B too).
