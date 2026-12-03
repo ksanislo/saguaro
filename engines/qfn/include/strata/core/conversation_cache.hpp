@@ -69,7 +69,8 @@ struct ConversationCheckpoint {
 /// checkpoints only at 204,093 and 208,029 re-read from 0).  Memory: one checkpoint is its running state - the GDN
 /// recurrence, the PLE history and every QSA layer's indexer tails/dead rows/block positions
 /// (conversation_state_sizes, ~118 MB at this geometry) - plus 4 bytes per token of ids, independent of the
-/// conversation's length, so a conversation of T tokens keeps at most about T / N + 3 of them.
+/// conversation's length, so a conversation of T tokens keeps about T / N of them; spread_max_checkpoints below
+/// bounds one conversation's list at T / N + 12 (the targets, the newest two and room for pins).
 inline int64_t checkpoint_spread_tokens() {
     static const int64_t v = [] {
         const char* e = std::getenv("SAGUARO_CKPT_SPREAD");
