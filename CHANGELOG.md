@@ -23,6 +23,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **A verify window can stream the experts its tokens share (opt-in, off):** `SAGUARO_DS4_STREAM_SHARED=N`
+  (`DS4_STREAM_SHARED`, off by default until the cards measure it) picks a DSpark verify window's PCIe-lane split by
+  what the window's tokens have in common instead of by the cost model: the experts `N` or more of its tokens route
+  to stream to the GPU (their bytes cross the link once, the device computes them once for all their tokens; most-
+  shared first, `DS4_STREAM_SLOTS` at most), and the single-use ones stay on the CPU lane, where a whole matrix
+  never crosses the link for one row. `1` is the rule at `N=2`. The engine logs the rule's counters with the
+  windows' tokens-per-expert histogram (`DS4_STREAM_SHARED ... verify windows: ...`), so the card test reads the
+  sharing off the log; the split's A/B checks, `DS4_STREAM_FORCE` and the slot rules stay as they are, and off the
+  switch the split is today's, byte for byte. The rule is `src/ds4/ds4_win_shared.hpp`, checked on the CPU by
+  `tests/ds4_win_shared_test.cpp` (token grouping, threshold prefix, cap, histogram).
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
 - **The release smoke opens the page too, as one line:** every machine's smoke checked the server and the
