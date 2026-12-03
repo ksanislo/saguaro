@@ -23,6 +23,15 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **Qwen3.8: decode copies the next layers' likely experts over the idle link (opt-in, off by default):**
+  `SAGUARO_QFN_PREFETCH=1` (engine; needs an `--expert-profile` start for the heat part - without one the guesses
+  ride on the conversation's own recent picks). While the host plans a window's layer L, the conversation's recent
+  picks and the profile's heat name each next layer's experts no cache holds, and the Foresight ring's copy stream
+  moves them to VRAM beside the CPU's work - the layer's own plan still decides who computes each expert, so the
+  token stream is exact with the switch on and off, and a guess that misses just leaves the CPU lane as before.
+  Ring `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1);
+  the INFO line and the engine log's counter rows (guesses, hits, MiB copied/served) prove the run used it. The
+  card test (4x T4, solo / 2 chats / a long read, on vs off) is with the manager; Metal ignores the switch.
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
 
