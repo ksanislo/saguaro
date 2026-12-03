@@ -3288,16 +3288,21 @@ def refresh_engine(cfg: dict) -> None:
                              soft=True, target=target)
         return
     if cfg.get("backend") == "metal":
-        llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+        if target == QFN_TARGET:
+            # (since 1.2.9 the qfn-metal engine builds ggml-cpu from the vendored third_party/ggml: a stamp that
+            #  names no checkout - "vendored", or a --llama-dir checkout that has since gone - needs none, the
+            #  vendored copy is the same pin; only the GLM metal engine below still needs a real checkout)
+            compile_engine_metal(llama_in_stamp(meta), src, soft=True, target=target)
+            return
+        v = meta.get("llama")   # (a stamp this box's qfn-metal build re-wrote to "vendored" names no checkout of
+                                #  its own: the metal stamp is shared, so look for GLM's at the fetch location)
+        llama = Path(v if v and v != "vendored" else ROOT / "third_party/llama.cpp")
         if not (llama / "ggml/CMakeLists.txt").exists():
             # (the engine from before would run under this version's server and config: not started - #805)
             fail(f"Maya's Metal engine changed with this update, but llama.cpp's source ({llama}) it was compiled "
                  "with is gone: the engine from before does not match this version, so it is not started",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
-        if target == QFN_TARGET:
-            compile_engine_metal(llama, src, soft=True, target=target)
-        else:
-            compile_engine_metal(llama, src, soft=True)
+        compile_engine_metal(llama, src, soft=True)
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), llama_in_stamp(meta)
