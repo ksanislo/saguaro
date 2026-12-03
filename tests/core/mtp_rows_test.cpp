@@ -109,6 +109,33 @@ int main() {
         check(keep == 3, "row 0 wrote 77 (not its pick 11): the draft 77 stands");
     }
 
+    // ---- what the elastic contexts must back (SAGUARO_GLM_ROWS_ELASTIC): the first position past the writes
+    check(mtp_rows_back_tokens(10, 4) == 14, "4 rows at 10 write 10..13");
+    check(mtp_rows_back_tokens(10, 1) == 11, "one row writes its position");
+    check(mtp_rows_back_tokens(10, 0) == 11, "no rows still the first position");
+    check(mtp_drafts_back_tokens(10, 1, 0) == 10, "one kept row, no drafts: nothing of the block's is written");
+    check(mtp_drafts_back_tokens(10, 3, 0) == 12, "3 kept rows: the block's cache rows at 10 and 11");
+    check(mtp_drafts_back_tokens(10, 3, 1) == 13, "... plus the first draft step at 12");
+    check(mtp_drafts_back_tokens(10, 3, 2) == 14, "... and the second at 13");
+    check(mtp_drafts_back_tokens(10, 1, 2) == 12, "one kept row: the chain's steps at 10 and 11");
+    check(mtp_drafts_back_tokens(10, 0, 2) == 12, "keep clamps to one: as keep 1 with 2 drafts");
+    check(mtp_drafts_back_tokens(10, 3, -1) == 12, "a negative draft count is none");
+    check(mtp_round_back_tokens(10, 1) == 11, "a window of 1 row: its position");
+    check(mtp_round_back_tokens(10, 2) == 12, "2 rows, 1 draft: rows to 11, the chain to 11 too");
+    check(mtp_round_back_tokens(10, 4) == 16, "4 rows, 3 drafts: rows to 13, a full keep's chain to 15");
+    check(mtp_round_back_tokens(10, 8) == 24, "8 rows: the chain bounds the round");
+    {
+        // the round bounds every window and answer it can hold: back(w, k <= W, d <= W - 1) <= round(p, W)
+        bool inside = true;
+        for (int W = 1; W <= 8; ++W)
+            for (int k = 1; k <= W; ++k) {
+                if (mtp_rows_back_tokens(0, k) > mtp_round_back_tokens(0, W)) inside = false;
+                for (int d = 0; d <= W - 1; ++d)
+                    if (mtp_drafts_back_tokens(0, k, d) > mtp_round_back_tokens(0, W)) inside = false;
+            }
+        check(inside, "a round backs every window and answer it can carry");
+    }
+
     // ---- the head's rule (rows_head and the windows' head alike): argmax only for greedy without penalties
     {
         maya::kernels::SamplerParams sp;

@@ -70,4 +70,26 @@ int mtp_accept(const int32_t* win, const int32_t* picks, int T, Took&& took) {
     return keep;
 }
 
+// ---- what the elastic contexts must back for a window's round (SAGUARO_GLM_ROWS_ELASTIC, glm_multi.cu's seq_grow):
+// the elastic reservations are backed only as positions arrive, and the single-token path grows them in
+// fast_layers / fast_mtp before it writes; a batched step writes rows the token path would write one at a time, so
+// the rows' paths name the first position past their writes and back through it (X7, the batched decode's elastic
+// contexts).  The rules are host arithmetic, kept here to be tested without a GPU.
+
+/// The window's rows: conversation at position p takes `counts` rows at p .. p + counts - 1 (its trunk caches);
+/// the first position past them.
+inline int64_t mtp_rows_back_tokens(int64_t p, int counts) { return p + std::max(1, counts); }
+
+/// The NextN block's answer after a commit at p0 (mtpw_draft_queue): its cache rows for the kept rows stand at
+/// p0 .. p0 + keep - 2, and the draft chain runs `drafts` (0 .. W - 1) steps of its own cache from p0 + keep - 1.
+/// The first position past everything they write: keep - 1 cache rows, the last draft step at p0 + keep + drafts - 2.
+inline int64_t mtp_drafts_back_tokens(int64_t p0, int keep, int drafts) {
+    return p0 + std::max(1, keep) - 1 + std::max(0, drafts);
+}
+
+/// The room a whole round of windows asks for at p before any commit: the widest window (W rows, at most the last
+/// one's drafts) and the longest answer it can keep (W rows, W - 1 drafts): the rows end at p + W - 1, the chain
+/// behind a full window at p + 2W - 3.  The scheduler prices a round with this and never less than the rows' own.
+inline int64_t mtp_round_back_tokens(int64_t p, int W) { return W <= 1 ? p + 1 : p + 2 * (int64_t) W - 2; }
+
 }  // namespace maya::core
