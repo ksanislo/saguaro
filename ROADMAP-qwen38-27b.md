@@ -230,3 +230,132 @@ a token - the dense model's largest per-token kernel count.
   `basalt/qwen38-27b.md:9`), the block-drafter mechanics exist in `engines/qfn`
   (`dflash2.cpp` lineage), and our TP owns both sides so the llama.cpp tensor-split
   block does not bind (first pass, unchanged).
+
+## Multi-card: tensor parallel, learned twice already in this repo
+
+Dense 27B decode is bandwidth-bound (one token streams every resident weight byte;
+no CPU expert pool to borrow like qwen35moe's hybrid mode), so on the 4x T4 box the
+only way past the bar is to multiply the bandwidth: **`--tp` inside the driver** by
+this repo's own recipe - members own row/column cuts, all-reduce through
+host-mapped memory with seq/flags, because these T4s copy peer-to-peer only through
+the driver's staging (`src/ik2/ik2_main.cu` `--tp`, the DS4 host-mapped reduce at
+`src/ds4/ds4_kernels.cu:2834`, existence proof Inkling `--tp 2` at 72.3 tok/s on
+2x T4, `docs/SPEEDS.md:9`). The row cuts follow the bar's own shapes: ffn up/gate
+rows 4352 per card, qkv 2560, ssm_out K 1536, lm_head 62080 (`diff:517016`) - the
+branch proves this model is served exactly this way today.
+
+What the par-launch branch adds, measured on this machine: it made the bar's
+launching better, not its kernels - one host thread per device launching each
+device's subgraphs **and its rank of the NCCL AllReduce** (`GGML_META_PAR_LAUNCH`,
+`q27-par-launch.diff:219210-219221`), with two hard-earned facts: lazy CUDA module
+loading can deadlock a device spinning in AllReduce against a device still loading
+(it requires `CUDA_MODULE_LOADING=EAGER`, warn at `:219354`), and worker spinning
+was **no faster** on 4x T4 / Qwen3.8-27B at 2000 us (`:219219-219220` - the launch
+tax is per pass, not per spin). Its CUDA-graph chunking (512 ggml nodes per graph
+by default, `GGML_CUDA_GRAPH_CHUNK_SIZE`, `:235861-235862`) is the same
+launch-latency lever our per-member per-turn graphs take further. PDL exists in the
+branch but gates at Hopper (`:234760`): nothing to take for T4. Basalt's
+`peer`/`split` two-card modes are model-logic references for the parity semantics a
+split must keep (per-card session state, page-locked residual hand-off with kernel
+flags, `internal.hpp:157-165`; checkpoints that survive a moved cut,
+`qwen38-27b.md:136-137`) - a layer split stays the capacity answer and the TP
+phases' measurement may fall back to two `--tp 2` halves on four cards, as the
+first pass allowed.
+
+## The speed bar: the live llama.cpp profile on 4x T4 is *our fork*
+
+The bar is mangonel's llama.cpp serving this model, built from the q27 branches:
+`-sm tensor` over 4x T4 with the **Q8_0** file (`diff:517005` says the per-device
+shapes are "Qwen3.8-27B Q8_0, -sm tensor over 4 devices"), `GGML_META_PAR_LAUNCH=1`
++ EAGER loading + graph chunking, the Turing Q8_0 MMVQ table retuned
+(`q27-mmvq-turing.diff:244040-244043`), and MTP through `graph_mtp`
+(`ref/llama.cpp/qwen35.cpp:495-663`). P0 re-measures that build clock-locked and
+drops its writing/reading row into the `docs/SPEEDS.md` draft table, exactly as the
+first pass planned - the numbers arrive with the manager's card run, not with this
+document. What this pass adds is knowing *what* to beat: a llama.cpp that has been
+T4-tuned on this exact model by us, not stock upstream.
+
+Ours on the same sockets: the bitwise sm_75 series made Flash-Next **~4x at Q4 /
+~3.7x at Q8** against llama.cpp on this box (`docs/DIVERGENCE.md:485`,
+`core/sm75_series.hpp:1-16`) with the same kernel families hot paths 4-5 put in the
+dense branch; MTP (bar has it) and batched conversations (the box's 37.3 -> 95.0
+tok/s four-chat curve, `docs/SPEEDS.md:31`) ride on top. Single-card rows are
+outside the bar entirely: Q4_K's ~16.7 GB does not fit one 16 GB card at all, and
+the IQ3_S row is ours by default.
+
+## Phases
+
+Merge-sized; each names its CPU checks (one module at a time, headless) and its
+card rows - card work is the manager's via `tools/card_tests/` (`cardrun.py` /
+`SAGUARO_TEST_EXE` names the candidate engine). Land the 35B plan's P0 (Strata
+0.2.24 q36 intake) before P1 here; P2-P6 below share the 35B plan's P2-P6 parity
+work - one payment, both families.
+
+- **P0 - facts, files, the bar.** Pin the artifacts: the 27B GGUF listing and which
+  naming carries the nextn block (the unsloth pattern of 14ba7a627), sizes +
+  SHA256, the mmproj file; read geometry from GGUF metadata and settle the
+  trunk-vs-`n_layer_all` convention (llama.cpp's `case 64 -> 27B` counts
+  differently from Basalt's "64 layers + MTP", `qwen35.cpp:25-30` vs
+  `basalt/qwen38-27b.md:25`). Restore the q36 comparison tools from history
+  (`6612542e1` tools, `cfc7686c0` gates; `q38check.py` from `origin/pr/775`'s
+  `tests/q35/`). The manager rebuilds the q27 branches (note the env: EAGER +
+  `GGML_META_PAR_LAUNCH=1`, spin 0) and lands the profile row. CPU: `py_compile`
+  on restored tools; links hand-checked. Card: the profile run itself.
+- **P1 - family recognized.** `qwen35` in `model_family.hpp` (recognised, refused
+  with `model_family_not_supported`, `:51-58`); the dense geometry/layout tables;
+  `strata --families` says "recognised, not run yet"; setup/serve refuse in one
+  line. The key checklist is Basalt's `meta.hpp:57-60` (`feed_forward_length`
+  where moe has the expert keys). CPU: `model_family_test`, layout tests,
+  `engines/qfn/serve/test_family_name.py`. Card: none.
+- **P2 - dense path, one card, one conversation.** The dense-FFN branch in the q36
+  driver: SwiGLU gate/up/down through the hot-path-4 lanes (`native_mmvq` +
+  packed Q8_0; prefix switch at `:976` reads `qwen35.`); int8 K/V cache option
+  ported for the 16 GB cards (hot path 3); MTP from the file's nextn block;
+  `SAGUARO_Q38`-style guard + `--families` flip. CPU: dense `q36ref` parity vs
+  llama.cpp ids (the `q38check` lineage), kernel parity harnesses
+  (`SAGUARO_Q36_VERIFY` pattern). Card: loads and answers on RX 9070 XT + P40 + T4
+  at IQ3_S/Q4_K; `end_marker.py`; `--bench` **vs llama.cpp same card same quant**;
+  a GDN-decode micro-bench row (48 recurrence launches per token is this model's
+  signature). Speed check: single-card beats the single-card llama.cpp row.
+- **P3 - the prompt path at speed.** The hot-path-2/5 phase: chunk-scan GDN gets a
+  16k/48v geometry entry beside `gdn_chunk_sm75.cuh`'s existing table (math
+  unchanged), prompt attention vs the reused `fattn` shim behind a switch
+  (`SAGUARO_Q38_FATTN`, PolyStrata pattern), MMQ shape table for the FFN/qkv/head
+  cuts, chunk sized by the measured auto rule. CPU: `gdn_chunk_parity.cpp` /
+  `gdn_rec_parity` gates for the new geometry. Card: PP rows 8K/32K **vs the bar's
+  reading number**; attention A/B row.
+- **P4 - parallel requests.** q36's slot machinery whole for the dense branch
+  (`--batch N`, BGEN/BDONE/BSTOP, per-session GDN state + cells, batch MTP
+  verify): this is 35B-P3/P6 work landing for two families. CPU: the batch gates
+  (solo/batch identity). Card: `pause.py` both modes + throughput A/B (the
+  README-curve shape). Speed check: batch tax below the family's.
+- **P5 - tensor parallel (the speed phase).** `--tp N` by the ik2/ds4 recipe with
+  the par-launch lessons (one launch thread per member acceptable; host-mapped
+  reduce; EAGER-style eager loads; per-member graphs chunked per turn). CPU:
+  layout-maths tests for the row/column cuts (the ds4 refusal pattern). Card:
+  4x T4 `--bench` **vs the bar** - pass = beat the P0 row; `--tp 2` row;
+  `health.sh` + `pause.py` under TP; measurement decides tp4 vs two tp2 halves.
+- **P6 - save, park, grow.** Disk sessions (KV cells + GDN state + MTP state),
+  park/unpark, elastic context: YaRN past the trained length + host-backed K/V
+  growth on the engine's `kv_stream` lesson - Basalt's K/V-streaming table is the
+  honest cost model (each position kept in RAM costs its cache bytes of bus reads
+  **per decoded token**, `qwen38-27b.md:41-59`: 45.4 -> 3.1 tok/s as 200K positions
+  move to RAM on a 28.8 GB/s link; a gen3 T4 link is ~2.3x worse, so T4 elastic
+  rows keep GDN state in VRAM and quote measured decode costs, Ling-style). CPU:
+  session/checkpoint tests. Card: `save_restore.py`, `park.sh` /
+  `park_beside.sh`, `elastic_start.py`, long-context rows past the trained length.
+- **P7 - pictures, then video.** M-RoPE for this family is stated at the pair
+  level (`basalt/qwen35/meta.hpp:96-102`: axis by `i % 3`), q36 already drives
+  `GENI` + rotary-offset rows (`:1202,3762`); mmproj f16 rides the CPU-encoder
+  start, video the server's CPU frame decode (`VIDEO_FPS`) - the shape Basalt
+  chose for this model (`qwen38-27b.md:156-159`). Card: picture read/answer on
+  9070 XT + 4x T4, `end_marker.py` with images.
+- **P8 - DFlash 2 + platforms + packaging.** DFlash 2 for the 27B: the pack
+  exists (`z-lab/Qwen3.8-27B-DFlash2`); restore the pack tool
+  (`7f97c35ac:dflash2_pack.py`), wire the block drafter by Basalt's mechanics
+  (hot path 6); A/B on/off drafting rows. HIP: RX 9070 XT row flip (q36 already
+  builds there; gfx906 status per the compat-layer rule); Pascal: the
+  `q8_sm60.cuh` row with a stated figure; Metal: the q35 chain behind
+  `engines/qfn/metal` (its own porting phase). Setup family `--model
+  qwen3.8-27b`, README/MODELS/SPEEDS rows, RELEASE-CHECKS entry, CHANGELOG. Card:
+  the parity tools re-run per new row.
