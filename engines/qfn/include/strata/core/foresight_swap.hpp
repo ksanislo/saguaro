@@ -16,6 +16,11 @@
 // With SAGUARO_FS_AHEAD=1 (default 1 when the swap space is on) the router look-ahead (RouterLookahead, one layer ahead on the
 // previous layer's MoE input) also feeds the slots, not only the page warming of the file tier.
 //
+// X2 (SAGUARO_QFN_PREFETCH=1, see qfn_prefetch.hpp): the swap space is also the prefetch ring.  Beside the look-ahead's
+// router-based predictions, the host guess of the next layers' experts (the conversation's recent picks and the profile's
+// heat) feeds predict during the decode step, and the counters (bytes copied, bytes served, hits on guessed slots) say
+// whether the idle link did carry anything.  Without that switch the ring and its rules are exactly what they were.
+//
 // Switches: SAGUARO_FS_SLOTS (per layer and card), SAGUARO_FS_BUDGET (copies per card per finished window, default 32),
 // SAGUARO_FS_ADMIT (misses within the last 4 windows before an expert is copied, default 1), SAGUARO_FS_DEPTH,
 // SAGUARO_FS_VERIFY=1 (test mode: every slot is read back and compared with its source the first time it is used).
@@ -29,6 +34,8 @@
 #include <thread>
 #include <vector>
 
+#include "strata/core/qfn_prefetch.hpp"   // X2: RingSlotView / ring_pick_slot, the slot-reuse rule as one decision
+
 namespace strata::core {
 
 class ExpertSource;
@@ -38,6 +45,7 @@ struct ForesightSwap {
         int32_t expert = -1;
         bool ready = false;                  ///< the copy has landed (dispatch thread only)
         bool loading = false;                ///< a copy is assigned and not yet seen landed (dispatch thread only)
+        bool by_guess = false;               ///< this slot's copy came from a prediction, not from a miss (X2's counters)
         std::atomic<bool> issued{false};     ///< the filler has queued the copy and recorded `ev`
         uint64_t last_ref = 0;               ///< finished-window count when a plan last pointed here
         unsigned long long dptr = 0;         ///< the slot's device address
@@ -62,6 +70,8 @@ struct ForesightSwap {
     std::atomic<bool> failed{false};
     // counters (dispatch thread)
     uint64_t hits = 0, copies = 0, busy = 0, over_budget = 0, pending = 0, predicted = 0;   // (under smu_)
+    // X2: the same accounting in bytes, and the hits the guesses earned (under smu_)
+    uint64_t copy_bytes = 0, served_bytes = 0, guess_hits = 0, predicted_bytes = 0;
     bool verify = false;                     ///< SAGUARO_FS_VERIFY=1: read every landed slot back and compare (slow, tests)
     uint64_t verify_ok = 0, verify_bad = 0;
     uint64_t dropped = 0;                    ///< slots dropped because an exchange moved their expert's bytes (under smu_)
@@ -69,6 +79,7 @@ struct ForesightSwap {
     static constexpr int32_t kDropped = -2;  ///< Slot::expert: dropped by `hold`, reusable under the same depth rule
 
     /// Allocates the slots on each card and starts the filler.  `card_of_layer[l]` indexes `devices` (CUDA ids).
+    /// `slots_per_layer` is capped at 64 (a layer's slot array is stack-indexed in the reuse rule).
     bool init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
               const std::vector<int>& devices, std::string& err);
     ~ForesightSwap();
@@ -77,11 +88,16 @@ struct ForesightSwap {
     bool take(int64_t layer, int32_t expert, unsigned long long& ptr);
     /// The pool, for an expert the CPU computes now: maybe copy it into a slot of its layer for the next windows.
     void note_miss(ExpertSource* src, int64_t layer, int32_t expert);
-    /// The router look-ahead (any thread), for an expert the next layer's router predicts and no cache holds: maybe copy
-    /// it into a slot of that layer now, so that the copy has landed when the layer's plan is made.  One prefetch design
-    /// with note_miss (the same slots, budget and reuse rule); a prediction only ever moves bytes, the plan is still made
-    /// by the host pool and the model's own router stays authoritative.
-    void predict(ExpertSource* src, int64_t layer, int32_t expert);
+    /// The router look-ahead (any thread) and X2's guess (SAGUARO_QFN_PREFETCH, see qfn_prefetch.hpp), for an expert
+    /// the next layer's router predicts or the conversation's recent picks and the profile's heat suggest and no
+    /// cache holds: maybe copy it into a slot of that layer now, so that the copy has landed when the layer's plan
+    /// is made.  One prefetch design with note_miss (the same slots, budget and reuse rule); a prediction only ever
+    /// moves bytes, the plan is still made by the host pool and the model's own router stays authoritative.
+    /// True when a copy was queued (false: held, no slot, over budget, or its bytes are not pinned).
+    bool predict(ExpertSource* src, int64_t layer, int32_t expert);
+    /// X2's guess asks this before spending a hand: an expert a slot holds or a copy is on its way to is already
+    /// spoken for, and counting it as a fresh guess would lie about the guess rate.  Any thread.
+    bool holding(int64_t layer, int32_t expert) const;
     /// #2134: the adaptive tier moves this expert's bytes in the RAM copy (an exchange, its two halves or a rotation),
     /// so a copy issued from its old place may land holding another expert's bytes.  Its slot is dropped (never served;
     /// refilled only once `depth` windows finished, like any slot a window may still read; a copy in flight finishes
@@ -91,7 +107,7 @@ struct ForesightSwap {
     std::string report() const;
 
 private:
-    void request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted);
+    bool request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted);
     std::mutex smu_;                         ///< slot, where, card_* and the counters: the pool thread and the look-ahead thread
     std::mutex mu_;
     std::condition_variable cv_;
@@ -103,5 +119,14 @@ private:
 
 ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                                        const std::vector<int>& devices);
+
+/// X2 (SAGUARO_QFN_PREFETCH=1, and only when no SAGUARO_FS_SLOTS ring was asked for): the ring the guess needs -
+/// SAGUARO_QFN_PF_RING slots per layer and card (default 2), the same budget and reuse rules (SAGUARO_FS_BUDGET,
+/// SAGUARO_FS_DEPTH, SAGUARO_FS_VERIFY) and the same SAGUARO_VERIFY_DEVICE_PLAN refusal as the swap space itself.
+/// The reactive copy-on-miss stays CLOSED here - SAGUARO_FS_ADMIT has no practical default - so the card test's
+/// on-vs-off compares the guesses, not miss-copies; an explicit SAGUARO_FS_ADMIT opens it as usual.  Null (with the
+/// reason on stderr) when it does not fit: the guess then stays off and the engine runs as if the switch were unset.
+ForesightSwap* foresight_swap_for_prefetch(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
+                                           const std::vector<int>& devices);
 
 }  // namespace strata::core
