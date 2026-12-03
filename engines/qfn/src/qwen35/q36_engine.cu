@@ -25,6 +25,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/mmq_staged_tiles.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "q36_kernels.cuh"
@@ -1188,6 +1189,15 @@ struct Engine {
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
     void *mq_x = nullptr, *mq_hq = nullptr;
     float *mq_gu = nullptr, *mq_h = nullptr;
+    // SAGUARO_Q36_STAGED_TILES (PolyStrata's STRATA_POLY_STAGED_TILES, MIT): the prompt MMQ's row-count size
+    // classes.  The class bounds tables [tiles + 1][ne + 1] and the scatter cursors [ne] share one host buffer;
+    // the device copies are the launches' bounds and the seeded write cursors (strata/prefill/mmq_staged_tiles.hpp).
+    bool staged_tiles_on = false;
+    std::vector<int> staged_tiles_;
+    int32_t* h_rcnt = nullptr;
+    int32_t* h_ctab = nullptr;
+    int32_t *d_ctab = nullptr;
+    std::atomic<bool> staged_ran_said{false};
     __half* x16 = nullptr;
     bool use_graph = true;
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
@@ -1395,6 +1405,35 @@ struct Engine {
             mq_h = dalloc((size_t) ne * FF);
         }
         std::fprintf(stderr, "saguaro q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        // SAGUARO_Q36_STAGED_TILES (PolyStrata's STRATA_POLY_STAGED_TILES, MIT - see
+        // strata/prefill/mmq_staged_tiles.hpp): split the prompt's one grouped MMQ launch per product into
+        // row-count size classes, so a launch's tiles are as wide as its class's largest expert instead of as
+        // wide as the layer's.  Exact where this build's MMQ computes every output tile in one block with no
+        // stream-k K split - whole_tiles(), the same test the main chain's SAGUARO_MMQ_GROUP_SORT rule uses -
+        // because only there does a row's product not depend on the launch its tile is in.  Default off.
+        staged_tiles_ = MMQ::staged_tiles();
+        if (use_mmq && !staged_tiles_.empty()) {
+            staged_tiles_on = true;
+            auto tiles_ok = [&](const Layer& L) {
+                return MMQ::whole_tiles(L.L.gu_type, 2 * (int64_t) g.n_ff, (int) g.n_expert) &&
+                       MMQ::whole_tiles(L.L.d_type, (int64_t) g.n_embd, (int) g.n_expert);
+            };
+            for (const Layer& L : m->layers) staged_tiles_on = staged_tiles_on && tiles_ok(L);
+            if (m->has_mtp) staged_tiles_on = staged_tiles_on && tiles_ok(m->mtp);
+            if (!staged_tiles_on)
+                std::fprintf(stderr, "saguaro q36: SAGUARO_Q36_STAGED_TILES ignored: this build's MMQ may split a "
+                                     "tile's sum between blocks (stream-k), which adds a row's partial sums in a "
+                                     "launch-dependent order\n");
+            else {
+                const int n_tile = (int) staged_tiles_.size() + 1, ne2 = (int) g.n_expert;
+                CK(cudaHostAlloc((void**) &h_rcnt, (size_t) ne2 * sizeof(int32_t), cudaHostAllocDefault));
+                h_ctab = (int32_t*) std::malloc(((size_t) n_tile * (ne2 + 1) + (size_t) ne2) * sizeof(int32_t));
+                d_ctab = dalloc_t<int32_t>((size_t) n_tile * (ne2 + 1));
+                std::printf("INFO q36_staged_tiles=");
+                for (size_t i = 0; i < staged_tiles_.size(); ++i) std::printf(i ? ",%d" : "%d", staged_tiles_[i]);
+                std::printf("\n");
+            }
+        }
         {
             std::string gerr;
             int64_t big = 0;
@@ -2022,30 +2061,73 @@ struct Engine {
             // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
             // combine reads through entry -> sorted row
             const int ne = (int) g.n_expert;
+            // SAGUARO_Q36_STAGED_TILES: the layer's one product launch per side taken as one per row-count class
+            // (strata/prefill/mmq_staged_tiles.hpp, from PolyStrata's STRATA_POLY_STAGED_TILES, MIT); off: exactly
+            // the single id-order launch, as before
+            const int n_tile = staged_tiles_on ? (int) staged_tiles_.size() + 1 : 1;
+            int most[MMQ::kStagedTilesMax] = {};
             CK(cudaMemsetAsync(rcnt, 0, (size_t) ne * 4, st));
             k_route_count<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, rcnt);
-            k_route_scan<<<1, 32, 0, st>>>(rcnt, ne, rbounds, rcur, rmax);
-            k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
-            CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
             if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
+            if (staged_tiles_on) CK(cudaMemcpyAsync(h_rcnt, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
+            else k_route_scan<<<1, 32, 0, st>>>(rcnt, ne, rbounds, rcur, rmax);
+            if (!staged_tiles_on) CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             if (lhy(li))
                 for (int x = 0; x < ne; ++x) hy[li].score[(size_t) x] += h_cnt[li * g.n_expert + x];
-            const int64_t maxr = hpin[10];
+            int64_t maxr;
+            if (staged_tiles_on) {
+                // the class layout of the rows on the host, where the counts just landed: the scatter's cursors
+                // are seeded with each expert's first row in that layout and the launches read each class's
+                // bounds table (the sync above is the one this path already paid for the launch grid)
+                maxr = 0;
+                MMQ::staged_class_layout(h_rcnt, ne, staged_tiles_, h_ctab, most, h_ctab + (size_t) n_tile * (ne + 1));
+                for (int k = 0; k < n_tile; ++k) maxr = std::max(maxr, (int64_t) most[k]);
+                CK(cudaMemcpyAsync(rcur, h_ctab + (size_t) n_tile * (ne + 1), (size_t) ne * 4, cudaMemcpyHostToDevice,
+                                   st));
+                CK(cudaMemcpyAsync(d_ctab, h_ctab, (size_t) n_tile * (ne + 1) * 4, cudaMemcpyHostToDevice, st));
+                if (!staged_ran_said.exchange(true))
+                    std::fprintf(stderr, "saguaro q36: staged tiles ran: %d size classes a product launch "
+                                         "(SAGUARO_Q36_STAGED_TILES)\n", n_tile);
+            } else {
+                maxr = hpin[10];
+            }
+            k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
             MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
             MMQ::Product gu;
             gu.w = wbase; gu.type = L.L.gu_type; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = L.stride;
-            gu.n = ne; gu.xq = mq_x; gu.bounds = rbounds; gu.ids = ident; gu.total_rows = n_ent; gu.max_rows = maxr;
+            gu.n = ne; gu.xq = mq_x; gu.ids = ident; gu.total_rows = n_ent;
             gu.dst = mq_gu; gu.ld_dst = 2 * FF;
-            mctx->run(gu, st);
-            MMQ::swiglu(mq_gu, mq_h, n_ent, FF, false, st);
-            MMQ::quantize(mq_h, nullptr, mq_hq, L.L.d_type, FF, FF, n_ent, st);
             MMQ::Product dn;
             dn.w = wbase + L.L.down_off; dn.type = L.L.d_type; dn.w_rows = N; dn.w_cols = FF;
-            dn.expert_bytes = L.stride; dn.n = ne; dn.xq = mq_hq; dn.bounds = rbounds; dn.ids = ident;
-            dn.total_rows = n_ent; dn.max_rows = maxr; dn.dst = eparts; dn.ld_dst = N;
-            mctx->run(dn, st);
+            dn.expert_bytes = L.stride; dn.n = ne; dn.xq = mq_hq; dn.ids = ident;
+            dn.dst = eparts; dn.ld_dst = N;
+            for (int k = 0; k < n_tile; ++k) {   // one launch, or one per class that has rows
+                if (staged_tiles_on) {
+                    if (most[k] <= 0) continue;   // the class has no rows: nothing to compute
+                    gu.bounds = d_ctab + (size_t) k * (ne + 1);
+                    gu.max_rows = most[k];
+                } else {
+                    gu.bounds = rbounds;
+                    gu.max_rows = maxr;
+                }
+                mctx->run(gu, st);
+            }
+            MMQ::swiglu(mq_gu, mq_h, n_ent, FF, false, st);
+            MMQ::quantize(mq_h, nullptr, mq_hq, L.L.d_type, FF, FF, n_ent, st);
+            dn.total_rows = n_ent;
+            for (int k = 0; k < n_tile; ++k) {
+                if (staged_tiles_on) {
+                    if (most[k] <= 0) continue;
+                    dn.bounds = d_ctab + (size_t) k * (ne + 1);
+                    dn.max_rows = most[k];
+                } else {
+                    dn.bounds = rbounds;
+                    dn.max_rows = maxr;
+                }
+                mctx->run(dn, st);
+            }
             if (lhy(li)) stream_done();
             prow = rinv;
         } else {
