@@ -19,9 +19,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.8 (unreleased - draft)
+### Saguaro 1.2.8 (2026-12-02)
 
-Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + one fix).
+Based on Project Maya v1.1.90 and Saguaro 1.2.7.
 
 - **The elastic state works with `--kv-streaming`:** the two used to refuse each other (one stderr line switched
   `glm elastic` off when the streamed caches asked for their own VRAM). Now one reservation carries both: the

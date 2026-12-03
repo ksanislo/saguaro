@@ -12,11 +12,16 @@ AMD cards.
   a fresh chat the same 4,096-position start span it costs on NVIDIA (`SAGUARO_LING_ELASTIC_KV`; Known issues).
 - **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** the last Volta-only instructions in its
   sources are guarded for a Pascal pass (the Hy4 attention kernels it shares never launch there) under
-  `tools/check_pre75.py`, and the setup takes compute capability 6.1 again - 6.0 stays refused.
+  `tools/check_pre75.py`, and the setup takes compute capability 6.1 again - 6.0 stays refused. Checked on a Tesla P40: it loads and answers on
+  the card's 48 KB shared memory with its 16-cell attention tiles.
 - **Ling drafts again by default:** with the growing K/V on several GPUs the drafter's own cache was laid out
   past its card's reservation, stopping the load, so 1.2.6 shipped drafting off. The drafter's card now
   reserves its span with the trunk's (address space only - memory follows the conversation) and `--drafting
   auto` is default again: on a 4x Tesla T4 (Maya-S, 131072) 25.2 tok/s became 32.0 with drafting (+27%).
+- **Ling-3.2-air answers several conversations at once:** `--parallel N` on one GPU, each conversation with its own
+  context span and drafter cache on the growing reservation (checked on an RX 9070 XT: two answers at once).
+- **DeepSeek-V4.1 and ERNIE-5.5-Flash on Pascal 6.1 (Tesla P40 / GTX 10), second class:** the engine builds for sm_61
+  and the setup offers them where memory allows (a 24 GB P40 needs a PC with RAM for the rest of the model).
 - **Hy4-Flash builds on Windows with an AMD card again:** the vision tower's BF16 packing made a byte copy in
   a form that toolchain's device code refuses; the engine had not built there since v1.1.84. No answers move.
 
@@ -38,10 +43,24 @@ AMD cards.
   memory only, so the AMD configs pinned `SAGUARO_GLM_ELASTIC=0` and a big context was carved whole there. They
   now grow on ROCm's virtual memory too - the shape the RX 9070 XT accepted for Hy4's K/V in 1.2.6 - and the
   setup stopped pinning them off: a context not in use costs nothing on AMD too.
+- **Hy4-Flash saves conversations with KV streaming and drafting on:** a conversation another request displaces is
+  written and read back after a restart (RX 9070 XT: 3,005 tokens back in 0.0 s), as without streaming.
+- **GLM's growing cache works with KV streaming too:** the streamed VRAM ring is backed as the conversation grows, so a
+  16 GB AMD card at 262K no longer carves its whole cache at the load.
 - **Ling's `<|role_end|>` no longer prints into the answer:** a card run past the trained length ended its
   answer with the text of the model's own turn-end marker - the server's stop lists had never learned Ling's
   marker. It joins them now, the id and the text: the answer ends at the marker and finishes `stop`, and a `<|`
   that is not the marker still reaches the client.
+
+**Speed and diagnostics**
+- **Kernels written for a card family are on by default on that family:** the exact Turing (T4 / RTX 20) speed
+  switches no longer need the setup's config to turn them on; `=0` turns one off. Same answers either way (checked on
+  4x T4). Switches that change numerics stay opt-in.
+- **Inkling 2 Mini takes upstream Maya v1.1.89/90's engine work:** kept staging slots, work-buffer lending, the VRAM
+  rework, the expert-keep estimate and new read paths, ported onto Saguaro's engine; upstream's new defaults are opt-in.
+- **Qwen3.8 says why a long prompt reused little:** a prompt of 50K+ tokens that reuses less than half of its
+  conversation logs the common prefix and the first differing tokens. Checkpoint spacing (`SAGUARO_CKPT_SPREAD`) is
+  available but off by default.
 
 **Monitor and web page**
 - **The dashboard's graphs draw in braille:** where the terminal's output carries UTF-8 the graphs are now
