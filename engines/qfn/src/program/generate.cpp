@@ -13739,7 +13739,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                             if (a >= io_last + 16) io_active_at = now;   // 16 = faults + MiB read in a second: busy
                             io_last = a;
                         }
-                        if (now - since < std::chrono::seconds(limit)) continue;
                         // B1: a read parked in one of the named waits of the batched chunk finish says its name at
                         // half the limit - #2065's paging card legitimately drains a stream slowly and gets its full
                         // 60 s either way; a lost wake-up is identified by name while it is still just a warning.
@@ -13753,6 +13752,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                          p.waiting.load(),
                                          (long long) (strata::core::progress_now_ms() - p.waiting_since_ms.load()),
                                          limit, stage_text().c_str());
+                        if (now - since < std::chrono::seconds(limit)) continue;
                         std::fflush(stderr);
                         if (io_limit > limit && now - io_since < std::chrono::seconds(io_limit)) {
                             // a thrashing host has seconds with almost no reads (one thread waiting on one page while
