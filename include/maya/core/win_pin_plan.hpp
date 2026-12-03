@@ -1,12 +1,12 @@
 // include/maya/core/win_pin_plan.hpp - Windows with an NVIDIA card: how much RAM a load pins for the GPU under the
 // process's pinning budget (DXGI NON_LOCAL: Budget less CurrentUsage), and the steps down after a refused pin.
-// Used by the GLM engine's automatic RAM tier (#1366) and maya-ik2's experts outside the VRAM tier (#1378), both only
+// Used by the GLM engine's automatic RAM tier (#1366) and saguaro-ik2's experts outside the VRAM tier (#1378), both only
 // inside their Windows + NVIDIA blocks; tests/win_pin_plan_test.cpp checks it with a pretended budget and a pretended
 // refusing allocation (no GPU).
 //
 // Why a margin: the budget left is an estimate, not the point of refusal.  Measured on users' PCs, a pin was refused
 // 0.1 to 0.6 GiB under it (RTX 3090 under Windows 10: an automatic GLM tier of 41.50 GB against 41.68 GB left did not
-// allocate where 41.00 GB set by hand did; maya-ik2 refused at 61.9 of 62.0 GiB left and at 74.9 of 75.5 GiB left).
+// allocate where 41.00 GB set by hand did; saguaro-ik2 refused at 61.9 of 62.0 GiB left and at 74.9 of 75.5 GiB left).
 // And after a refusal the card of that PC took no allocation of any size for the rest of the process, so the refusal
 // itself has to be avoided: the plan keeps max(1.5 GiB, 3% of what is left) under the budget.
 #pragma once
@@ -32,13 +32,13 @@ inline uint64_t cap_left(uint64_t left) {
 }
 inline uint64_t cap(uint64_t budget, uint64_t usage) { return cap_left(budget > usage ? budget - usage : 0); }
 
-// maya-ik2: the experts' share of it - `room` (IK2_PIN_ROOM_MB) stays for what the load pins after them
+// saguaro-ik2: the experts' share of it - `room` (SAGUARO_IK2_PIN_ROOM_MB) stays for what the load pins after them
 inline uint64_t experts_cap(uint64_t left, uint64_t room) {
     const uint64_t c = cap_left(left);
     return c > room ? c - room : 0;
 }
 
-// maya-ik2, after the experts' pinning: what of the last pinned ranges is let go again.  Held to the budget and no pin
+// saguaro-ik2, after the experts' pinning: what of the last pinned ranges is let go again.  Held to the budget and no pin
 // refused: nothing (that room was never pinned).  A refusal - with or without the budget - the room, so what the load
 // pins after the experts still can be
 inline uint64_t room_to_free(bool by_budget, bool refused, uint64_t room) { return by_budget && !refused ? 0 : room; }

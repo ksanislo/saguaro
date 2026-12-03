@@ -96,11 +96,11 @@ inline sycl::queue& default_queue() {
     return q;
 }
 
-// MAYA_SYCL_MAX_ALLOC_MB=N (tests): a driver that gives at most N MiB in one device allocation - cudaMalloc refuses
+// SAGUARO_SYCL_MAX_ALLOC_MB=N (tests): a driver that gives at most N MiB in one device allocation - cudaMalloc refuses
 // anything larger, as such a driver does (an Arc A-series card on native Linux: 4 GiB).  0: none set.
 inline size_t forced_max_alloc() {
     static const size_t v = [] {
-        const char* e = std::getenv("MAYA_SYCL_MAX_ALLOC_MB");
+        const char* e = std::getenv("SAGUARO_SYCL_MAX_ALLOC_MB");
         return e && *e ? (size_t) std::atoll(e) << 20 : (size_t) 0;
     }();
     return v;

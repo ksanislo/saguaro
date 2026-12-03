@@ -1,7 +1,7 @@
 // Windows with an NVIDIA card: the pinning held under the process's budget with a margin, and the steps down after a
 // refused pin (include/maya/core/win_pin_plan.hpp; no GPU).  The budget and the refusing allocation are pretended here
 // with the figures the reporters' logs gave (#1366: GLM's automatic RAM tier on an RTX 3090 under Windows 10; #1378:
-// maya-ik2's experts outside the VRAM tier), and a card that takes no allocation after a refusal is pretended too.
+// saguaro-ik2's experts outside the VRAM tier), and a card that takes no allocation after a refusal is pretended too.
 #include "maya/core/win_pin_plan.hpp"
 #include "../src/core/glm_memory.hpp"
 
@@ -103,8 +103,8 @@ int main() {
                                                                   13248 * stride, 13248);
         CHECK(!(old.pin(n_old * stride) && old.pin(512 * MiB)) && !old.alive());
     }
-    {   // #1378, maya-ik2 on the same PC (v1.1.90): refused at 61.9 of 62.0 GiB left; on an RTX PRO 5000 at 74.9 of
-        // 75.5 GiB left - the experts' share and IK2_PIN_ROOM_MB (1024) pinned after them stay under each edge
+    {   // #1378, saguaro-ik2 on the same PC (v1.1.90): refused at 61.9 of 62.0 GiB left; on an RTX PRO 5000 at 74.9 of
+        // 75.5 GiB left - the experts' share and SAGUARO_IK2_PIN_ROOM_MB (1024) pinned after them stay under each edge
         const double cases[][2] = {{62.0, 61.9}, {75.5, 74.9}, {41.68, 41.25}};
         for (const auto& cs : cases) {
             const double left = cs[0], edge = cs[1];
@@ -181,7 +181,7 @@ int main() {
     CHECK(step_less(40, 16, 8 * MiB, 0) == 16 && step_less(16, 16, 8 * MiB, 0) < 16);
     CHECK(step_less(10, 1, 1 << 30, 0) == 9);                        // (slots of 1 GiB: at least one a step)
 
-    // 6. maya-ik2's let-go after the pinning: held to the budget with no refusal nothing; any refusal the room
+    // 6. saguaro-ik2's let-go after the pinning: held to the budget with no refusal nothing; any refusal the room
     CHECK(room_to_free(true, false, (uint64_t) GiB) == 0 && room_to_free(true, true, (uint64_t) GiB) == (uint64_t) GiB);
     CHECK(room_to_free(false, false, (uint64_t) GiB) == (uint64_t) GiB && room_to_free(false, true, 5) == 5);
 
