@@ -2646,7 +2646,7 @@ bool q2_0_warp_rows_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with SAGUARO_SM75_PERF=1
+        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, by default since K1 (SAGUARO_SM75_PERF=0 off)
     }
     return on[dev] > 0;
 }
@@ -2893,8 +2893,10 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 namespace {
 #if !defined(__HIPCC__)
-// SAGUARO_SM75_Q8G=1 (Turing, opt-in): Q8_0 at 2-8 columns on the GGUF layout, activations staged in shared memory once
+// SAGUARO_SM75_Q8G (Turing): Q8_0 at 2-8 columns on the GGUF layout, activations staged in shared memory once
 // per workgroup, a warp per R rows; lane l's chunk m is thread 32 (m % 4) + l's pass m / 4 of the exact kernel: bitwise.
+// ON by default on a 7.5 card since K1 (the live 4x T4 box runs it through its config's env, qfn_fit.py T4_ENV);
+// SAGUARO_SM75_Q8G=0 turns it off, =1 forces it on any card for tests (as before).
 constexpr int Q8G_WARPS = 8;
 constexpr std::size_t Q8G_MAX_SMEM = 48 * 1024;
 int g_q8g_force = -1;      // native_q8_0_turing_tune: -1 the env switch, 0 off, 1 on (any CUDA card)
@@ -2910,12 +2912,15 @@ int q8g_env_int(const char* name, int dflt) {
 
 bool q8g_on() {
     if (g_q8g_force >= 0) return g_q8g_force > 0;
-    static const bool env = [] {
-        const bool yes = q8g_env_int("SAGUARO_SM75_Q8G", 0) != 0;
-        if (yes) std::fprintf(stderr, "saguaro: SAGUARO_SM75_Q8G=1: Q8_0 GEMVs at 2-8 columns on the Turing row kernel\n");
-        return yes;
-    }();
-    if (!env) return false;
+    static const int env = q8g_env_int("SAGUARO_SM75_Q8G", -1);   // -1 unset: on by default on a 7.5 card (K1); 0 off; 1 named for tests
+    if (env == 0) return false;
+    if (env > 0) {
+        static const bool said = [] {
+            std::fprintf(stderr, "saguaro: SAGUARO_SM75_Q8G=1: Q8_0 GEMVs at 2-8 columns on the Turing row kernel\n");
+            return true;
+        }();
+        (void) said;
+    }
     static int ok[16] = {};   // per device: 1 a Turing card (or SAGUARO_EMULATE_CC=75), -1 not
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
@@ -2925,6 +2930,14 @@ bool q8g_on() {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaGetLastError();
         ok[dev] = strata::is_sm75(major, minor) ? 1 : -1;
+        if (ok[dev] > 0 && env < 0) {   // the K1 default, named once so a run shows it (as the setup-written =1 did)
+            static const bool said_default = [] {
+                std::fprintf(stderr, "saguaro: sm_75 Q8G on by default: Q8_0 GEMVs at 2-8 columns on the Turing row "
+                                     "kernel (SAGUARO_SM75_Q8G=0 turns it off)\n");
+                return true;
+            }();
+            (void) said_default;
+        }
     }
     return ok[dev] > 0;
 }
@@ -3512,12 +3525,14 @@ void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 
 namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
-// above; Turing keeps native_mmvq's kernels unless SAGUARO_SM75_PERF=1 (kIlRows_75)
-// Volta (PR 1401): opt-in with SAGUARO_SM70_TABLE=1 until the author confirms on a V100 with the final code
-bool sm70_opt_in() { const char* v = std::getenv("SAGUARO_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
+// above; Turing takes kIlRows_75 by default since K1 (SAGUARO_SM75_PERF=0 puts it back on native_mmvq's kernels)
+// Volta (PR 1401): ON by default on a V100-class card since K1 (the interleaved kernels are "bitwise equal to
+// native_mmvq's, mmvq_il_parity"; PR 1401's author measured them on a V100-SXM2) - SAGUARO_SM70_TABLE=0 keeps
+// native_mmvq's kernels there, =1 forces the table (unchanged); the card confirmation rides the manager's V100 list.
+bool sm70_opt_in() { const char* v = std::getenv("SAGUARO_SM70_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 // Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal to native_mmvq's, mmvq_il_parity), its own table
 // kIlRows_60.  SAGUARO_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any other value (or unset) uses the table.
-// SAGUARO_SM75_IL=0 / 1 forces the table off / on; unset it follows SAGUARO_SM75_PERF=1 (Turing only)
+// SAGUARO_SM75_IL=0 / 1 forces the table off / on; unset it follows SAGUARO_SM75_PERF, on by default (Turing only)
 bool sm75_il_on(int major, int minor) { return strata::sm75_switch("SAGUARO_SM75_IL", major, minor); }
 bool sm60_table_on() { const char* v = std::getenv("SAGUARO_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to

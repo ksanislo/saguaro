@@ -4098,9 +4098,24 @@ template<> struct KqlBlk<8> { static constexpr int bytes = sizeof(block_q8_0); }
 
 // rows per warp: gate/up 1 | 2 (SAGUARO_KQL_GU_P), down 1 | 2 | 4 (SAGUARO_KQL_D_P); warps per block 4 | 8 (SAGUARO_KQL_WARPS)
 int g_kql_force = -1;   // native_expert_set_mode: 9 on, any other mode off, -1 the env
-int kql_bits() {   // SAGUARO_KQL: 1 gate/up, 2 down, 3 both
-    static const int env = env_int_or("SAGUARO_KQL", 0);
-    return g_kql_force < 0 ? env : g_kql_force ? 3 : 0;
+int kql_bits() {   // SAGUARO_KQL: 1 gate/up, 2 down, 3 both.  Unset: 3 on a Turing card with the sm_75 series since K1
+                   // (the live 4x T4 box has run KQL=3 through its config's env since 0.1.45; bitwise the same outputs),
+                   // 0 everywhere else; =0 turns it off anywhere.
+    static const int env = env_int_or("SAGUARO_KQL", -1);
+    if (g_kql_force >= 0) return g_kql_force ? 3 : 0;
+    if (env >= 0) return env;
+    static const bool turing = [] {
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        (void) cudaGetLastError();
+        return strata::sm75_default(major, minor);
+    }();
+    return turing ? 3 : 0;
 }
 // unset: 2 for Q4_K / Q5_K (09-kq-layout: gu -20..-30%), 1 for Q8_0 (2 was +7-9%)
 int kql_gu_rows(int gt) { static const int v = env_int_or("SAGUARO_KQL_GU_P", 0); return v == 1 || v == 2 ? v : gt == 8 ? 1 : 2; }
@@ -5549,7 +5564,7 @@ int exp_mode() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        const char* sm70 = std::getenv("SAGUARO_SM70_TABLE");   // PR 1401: Volta's mode 8 is opt-in until confirmed on a V100
+        const char* sm70 = std::getenv("SAGUARO_SM70_TABLE");   // PR 1401: Volta's mode 8, on by default since K1 (V100-SXM2 measured; =0 keeps the CUDA layout; the card confirmation rides the manager's V100 list)
         // Pascal GP100 (sm_60): mode 8 too, on by default (Tesla P100: bitwise equal on the model's layers, the down
         // projection 116 -> 94 us and IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call); SAGUARO_SM60_TABLE=0 keeps the CUDA layout
         const char* sm60 = std::getenv("SAGUARO_SM60_TABLE");
@@ -5562,9 +5577,9 @@ int exp_mode() {
         // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
         // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
         // layout in windows of 4+ tokens (sm75_down_em below).  SAGUARO_SM75_EXP=0 keeps the CUDA layout.
-        // (off unless SAGUARO_SM75_PERF=1; SAGUARO_SM75_EXP=0 / 1 forces it off / on)
+        // (on by default with the sm_75 series - SAGUARO_SM75_PERF=0 turns it off; SAGUARO_SM75_EXP=0 / 1 forces it off / on)
         const bool turing = strata::sm75_switch("SAGUARO_SM75_EXP", major, minor);
-        per_dev[dev] = 1 + ((major == 7 && minor == 0 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 ? 8 : turing ? 4 : kExpModeDefault);
+        per_dev[dev] = 1 + ((major == 7 && minor == 0 && (sm70 == nullptr || std::atoi(sm70) != 0)) || p100 || p40 ? 8 : turing ? 4 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
 #endif

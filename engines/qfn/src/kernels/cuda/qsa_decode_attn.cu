@@ -455,7 +455,7 @@ bool attn_v3_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with SAGUARO_SM75_PERF=1
+        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, by default since K1 (SAGUARO_SM75_PERF=0 off)
     }
     return on[dev] > 0;
 }

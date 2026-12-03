@@ -1851,9 +1851,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
     }
 }
 
-// #1825: the prompt path's thread-per-head scorer (bitwise the warp kernel's scores).  Default: Turing with
-// SAGUARO_SM75_PERF=1 (the P100 gain measured here is +1..3% at 30-60K tokens, under the 3% bar for a new default);
-// SAGUARO_SCORES_THREAD=1 turns it on, =0 off, on any CUDA card
+// #1825: the prompt path's thread-per-head scorer (bitwise the warp kernel's scores).  Default since K1: a Turing card
+// (SAGUARO_SM75_PERF=0 puts it back off; the P100 gain measured here is +1..3% at 30-60K tokens, under the 3% bar for
+// a new default); SAGUARO_SCORES_THREAD=1 turns it on, =0 off, on any CUDA card
 bool scores_thread_on() {
     static const int env = [] { const char* v = std::getenv("SAGUARO_SCORES_THREAD"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
@@ -1864,7 +1864,7 @@ bool scores_thread_on() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = strata::sm75_default(major, minor) ? 1 : 2;   // Turing, SAGUARO_SM75_PERF=1
+        ok[dev] = strata::sm75_default(major, minor) ? 1 : 2;   // Turing, by default since K1 (SAGUARO_SM75_PERF=0 off)
     }
     return ok[dev] == 1;
 }
@@ -1879,7 +1879,7 @@ bool scores_halve_on() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = strata::sm75_default(major, minor) ? 1 : 2;   // Turing, SAGUARO_SM75_PERF=1
+        ok[dev] = strata::sm75_default(major, minor) ? 1 : 2;   // Turing, by default since K1 (SAGUARO_SM75_PERF=0 off)
     }
     return ok[dev] == 1;
 }
@@ -2493,7 +2493,7 @@ bool topk_split_device() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (env == 1 || strata::sm75_default(major, minor)) ? 1 : 2;   // Turing, SAGUARO_SM75_PERF=1
+        ok[dev] = (env == 1 || strata::sm75_default(major, minor)) ? 1 : 2;   // Turing, by default since K1 (SAGUARO_SM75_PERF=0 off)
     }
     return ok[dev] == 1;
 }
@@ -2714,7 +2714,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
 }
 
 // The prompt path's one-read top-k: SAGUARO_TOPK_SAMPLE=0 / 1 forces it off / on for any card; unset it is a Turing kernel
-// of the series (SAGUARO_SM75_PERF=1).  (As submitted in #2093 it was on for every CUDA card; same ids, but only measured
+// of the series (on by default on a 7.5 card since K1; SAGUARO_SM75_PERF=0 puts it back).  (As submitted in #2093 it was on for every CUDA card; same ids, but only measured
 // on an RTX 2080 Ti, so the other cards keep the wide kernel.)
 bool topk_sample_on() {
     static const int env = [] { const char* v = std::getenv("SAGUARO_TOPK_SAMPLE"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();

@@ -34,11 +34,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_B6_MMVQ_ROWS", "1"},        // A4000 0, 3060 -1.7
         };
     } else if (mj == 7 && mn == 5) {
-        // Turing (Tesla T4 / RTX 20): no table measured yet, so opt-in (SAGUARO_SM75_STACK=1) for an A/B against the default.  The
-        // candidates are exact switches that apply to Flash-Next's UD-Q4_K_XL / Q8_0 packs on CUDA (the sm_86 / sm_60 tables' plus
-        // the K-quant expert kernels); drop one with NAME=0.
-        const char* on = std::getenv("SAGUARO_SM75_STACK");
-        if (on == nullptr || on[0] != '1') return t;
+        // Turing (Tesla T4 / RTX 20): ON by default since K1 - the live 4x T4 box has run this table through its config's
+        // env (tools/qfn_fit.py T4_ENV) since 0.1.45, and every member is exact (drop one with NAME=0).  The candidate
+        // switches apply to Flash-Next's UD-Q4_K_XL / Q8_0 packs on CUDA (the sm_86 / sm_60 tables' plus the K-quant
+        // expert kernels); a card-by-card A/B (the A/B of the "no table measured yet" days) stays open on the manager's
+        // T4 with SAGUARO_SM75_STACK=0.
+        if (off("SAGUARO_SM75_STACK")) return t;
         t = {
             {"SAGUARO_ADAPT_NOWAIT", "1"},
             {"SAGUARO_ADAPT_LAG", "2"},
@@ -89,7 +90,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
     if (!set.empty()) {
         const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
         const bool sm61 = mj == 6 && mn == 1;
-        const char* arch = mj == 8 ? "sm_86 (Ampere)" : mj == 7 ? "sm_75 (Turing, SAGUARO_SM75_STACK=1)"
+        const char* arch = mj == 8 ? "sm_86 (Ampere)" : mj == 7 ? "sm_75 (Turing)"
                        : sm61 ? "sm_61 (Pascal GP102)" : "sm_60 (Pascal)";
         const char* off_name = mj == 8 ? "SAGUARO_SM86_PERF" : mj == 7 ? "SAGUARO_SM75_STACK"
                              : sm61 ? "SAGUARO_SM61_DEFAULTS" : "SAGUARO_SM60_PERF";
