@@ -35,7 +35,8 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
-   The folder gets an `__init__.py`: the command runs 1849 tests, the count now named in `docs/RELEASE-CHECKS.md`.
+   The folder gets an `__init__.py`: the command runs 1849 tests, the count now named in `docs/RELEASE-CHECKS.md`
+   (1859 with the vendoring test above in).
    CPU-only as before; each module still runs on its own.
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.

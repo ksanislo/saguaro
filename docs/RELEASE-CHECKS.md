@@ -34,9 +34,10 @@ build: maya-ik2
 Python suites (always): python -m unittest discover -s serve -p "test_*.py" -t .; python -m unittest discover -s tools -p "test_*.py"
 ```
 
-The tools command runs the suite's 1849 tests in full - since C2 that includes the 154 in `tools/card_tests/`
+The tools command runs the suite's 1859 tests in full - since C2 that includes the 154 in `tools/card_tests/`
 (the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools): the folder carries an `__init__.py`,
-without which discovery skips it since 3.11 and those tests ran only module by module. All of them are CPU-only and
+without which discovery skips it since 3.11 and those tests ran only module by module; since V1 the vendoring's
+own test (`tools/test_vendor_ggml.py`, 10 tests) is part of the count too. All of them are CPU-only and
 write only under the ignored `scratch/` or the temp dir.
 
 How a path is mapped:
