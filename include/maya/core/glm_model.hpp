@@ -967,6 +967,10 @@ public:
     bool seq_holds(int s) const;                                  // s holds memory (beyond the first slot's fixed part)
     bool seq_grow(int s, int64_t tokens, std::string& err);       // this part: sequence s backs `tokens` positions
     bool seq_grow_all(int s, int64_t tokens, std::string& err);   // ... every part
+    // SAGUARO_GLM_ROWS_ELASTIC (glm_rows.cu, glm_mtp_rows.cu): a batched step names the positions its rows write
+    // instead of binding a sequence and letting fast_layers grow it - seq_grow with the counters and the INFO line
+    // that prove the rows backed the elastic contexts as they went
+    bool seq_grow_rows(int s, int64_t tokens, std::string& err);
     bool seq_can_grow(int s, int64_t tokens) const;               // every part: within the budget
     void seq_release(int s, bool all = false);                    // every part: s's context-sized caches unbacked
                                                                   // (all: its fixed part too - the slot is free)
@@ -1034,6 +1038,11 @@ public:
     static int rows_max();
     /// SAGUARO_GLM_SPLIT_ROWS as the scheduler and the parts' setup both take it: 0 (off) .. rows_max()
     static int split_rows_setting();
+    /// SAGUARO_GLM_ROWS_ELASTIC (off by default): the batched rows' steps and the SAGUARO_GLM_MULTI_MTP windows
+    /// write their rows' positions like the token path writes its one - with the elastic contexts backed first
+    /// (seq_grow_rows) and the scheduler pricing a round's writes (maya/core/mtp_rows.hpp); off, the rows paths
+    /// leave the elastic backing exactly as they found it
+    static bool rows_elastic_setting();
     bool multi_rows(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
                     int* tokens_out, std::string& err);
     /// LAYER SPLIT (glm_rows.cu): one token of each of n sequences through every part as one batched step per part,
@@ -1075,6 +1084,7 @@ public:
                           const int* drafts, std::string& err);
     bool mtpw_draft_take(int32_t* out, std::string& err);   // the drafts, conversation after conversation
     uint64_t mtpw_steps_ = 0, mtpw_rows_ = 0;              // (statistics: verify steps and rows, every group)
+    uint64_t rows_el_grows_ = 0, rows_el_positions_ = 0;   // (statistics: the batched rows' elastic grows, positions backed)
     // SAGUARO_GLM_MTPW_CREWS=1: the group's rows enqueued by the parts' own workers (the host's serial launch chain,
     // which a row-4 group's round otherwise spends ~80-100 ms on, runs on all the parts at once).  The workers keep
     // the same per-part body (mtpw_part), gated per row by the previous part's row-hop events; the host only hands the

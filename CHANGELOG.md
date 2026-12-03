@@ -38,6 +38,15 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
   recorded console and network logs and runs the check against the shipped static page where a browser
   exists.
+- **The batched rows back the elastic contexts they write (SAGUARO_GLM_ROWS_ELASTIC, off):** the batched decode
+  steps and the `SAGUARO_GLM_MULTI_MTP` windows write their rows' K/V without the `seq_grow` the single-token
+  path runs before it writes (they bind no sequence and run no `fast_layers`), so on the elastic contexts - the
+  default since 1.2.5 - a step was safe only while the conversation's last token-path step had backed ahead of
+  it. With the setting on, each part backs the positions its rows write as it goes (a window's rows, the NextN
+  block's cache rows and its draft chain - the back-until rules are in `maya/core/mtp_rows.hpp`, CPU-tested),
+  the window scheduler keeps that much budget per running request before it issues one, and `--kv-streaming`
+  registers the host copy's rows to the same position. A `glm rows elastic:` line counts the grows. Off, the
+  rows paths leave the elastic backing exactly as they found it. Card A/B owed.
 
 ### Saguaro 1.2.8 (2026-12-02)
 
