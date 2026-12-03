@@ -38,6 +38,15 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since t
 - **Ling-3.2-air on AMD:** `saguaro-ling` builds for ROCm (HIP) and the setup offers Ling on an RDNA 3 / 3.5 / 4 GPU
   on Linux, as the other engines: on an RX 9070 XT (16 GB, 32K context offered) Maya-S read a 2K prompt at
   ~1800 tokens/s and wrote at 37.5 tokens/s ([LING.md](docs/LING.md)).
+- **Ling-3.2-air's growing K/V works on AMD:** the RX 9070 XT logged `ling elastic: kv=off (no CUDA virtual memory
+  management)` - the growing K/V was CUDA-only, so an AMD card carved the whole `--ctx` cache at the load. It now
+  grows on ROCm's own virtual memory in the shapes this card accepted for Hy4, Inkling 2 and GLM (whole 2 MiB
+  granules, one allocation each with its handle kept until the give-back, the access grant over the reservation's
+  backed prefix from its base, the expert pool giving way granule by granule, a refused grow naming the HIP call
+  and its code): a 1M ceiling costs a fresh chat on an RDNA 3 / 3.5 / 4 GPU the same 4,096-position start span it
+  costs on NVIDIA, and the setup's fit reads it that way (`SAGUARO_LING_ELASTIC_KV`; an APU keeps the static
+  caches, and a ROCm without `hipMemCreate` / `hipMemMap` says so once at the load). Card runs are owed: an AMD
+  elastic start and its `kv=on` line, grows across a long read, the give-back freeing VRAM, a refused grow named.
 - **Ling-3.2-air on Pascal, second class (Tesla P40 / GTX 10, sm_61):** the last
   Volta-only instructions in the sources it compiles are guarded for a Pascal pass (the Hy4 attention kernels it
   shares are never launched there, a tensor-parallel wait spins plainly) - and `tools/check_pre75.py` covers it;

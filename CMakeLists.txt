@@ -1480,6 +1480,46 @@ int main() {
     # ds4_lane_parity.cpp, ds4_par_exp.h) - defined for this target ONLY, so every other engine compiles exactly the
     # sources it had before Ling
     target_compile_definitions(saguaro-ling PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    if(MAYA_ENABLE_HIP)   # (L11, PLAN-l11-ling-hip-elastic: the elastic K/V and the give-way expert pool (src/ling/
+                          #  ling_model.cu over src/ling/ling_vmm.hpp) grow on hipMemAddressReserve / hipMemCreate /
+                          #  hipMemMap when this ROCm ships them, as saguaro-hy4's, saguaro-ik2's and saguaro-glm's
+                          #  growing caches do; where a piece is missing the engine keeps the static per-layer
+                          #  caches it has always kept on AMD and the startup line says why)
+      set(_ling_hip_vmm OFF)
+      if(TARGET hip::host)
+        include(CheckCXXSourceCompiles)
+        get_target_property(_ling_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+        if(NOT _ling_hip_inc OR _ling_hip_inc MATCHES "NOTFOUND")
+          set(_ling_hip_inc)
+        endif()
+        set(_ling_req_inc "${CMAKE_REQUIRED_INCLUDES}")
+        set(_ling_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+        set(CMAKE_REQUIRED_INCLUDES "${_ling_hip_inc}")
+        set(CMAKE_REQUIRED_LIBRARIES hip::host)
+        check_cxx_source_compiles("
+#include <hip/hip_runtime.h>
+int main() {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned; p.location.type = hipMemLocationTypeDevice; p.location.id = 0;
+    size_t g = 0; hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended);
+    hipDeviceptr_t d = 0; hipMemGenericAllocationHandle_t h = 0; int vm = 0;
+    hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, 0);
+    hipMemAddressReserve(&d, g, 0, 0, 0); hipMemCreate(&h, g, &p, 0); hipMemMap(d, g, 0, h, 0);
+    hipMemAccessDesc a{}; a.location.type = hipMemLocationTypeDevice; a.location.id = 0;
+    a.flags = hipMemAccessFlagsProtReadWrite; hipMemSetAccess(d, g, &a, 1);
+    hipMemUnmap(d, g); hipMemRelease(h); hipMemAddressFree(d, g); return vm;
+}" LING_HIP_HAS_VMM)
+        set(CMAKE_REQUIRED_INCLUDES "${_ling_req_inc}")
+        set(CMAKE_REQUIRED_LIBRARIES "${_ling_req_libs}")
+        set(_ling_hip_vmm ${LING_HIP_HAS_VMM})
+      endif()
+      if(_ling_hip_vmm)
+        target_compile_definitions(saguaro-ling PRIVATE SAGUARO_LING_HIP_VMM=1)
+        message(STATUS "Saguaro: saguaro-ling grows its K / V on HIP virtual memory")
+      else()
+        message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
+      endif()
+    endif()
     if(_ling_filter)
       set_target_properties(saguaro-ling PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
     endif()

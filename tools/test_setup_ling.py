@@ -9,6 +9,7 @@ serve/model_pull.py catalog rows for Ling yet (that file diverged; the page's do
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sys
@@ -675,9 +676,10 @@ class Steps(unittest.TestCase):
     def test_the_context_offer_and_its_words(self):
         """L8: the menu offers 524288 and 1048576 past Ling's trained 262,144 (tools/ling_fit.py's CONTEXTS), and
         step 2 says plainly - the way ERNIE's setup says it (set_up_ernie) - that past the model's trained reach
-        the answer is extrapolation: on NVIDIA with the elastic K/V costing a start only its span, on AMD with
-        the HIP engine's static caches standing in VRAM from the start.  A size at or under the trained reach is
-        said as before, without the note."""
+        the answer is extrapolation: with the elastic K/V (CUDA always; AMD too since L11 grew it on ROCm's
+        virtual memory, src/ling/ling_vmm.hpp) costing a start only its span, and on an APU - where the engine's
+        gate keeps the static caches - with the ceiling's cache standing in VRAM from the start.  A size at or
+        under the trained reach is said as before, without the note."""
         pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0, "cc": 86}]}
 
         class Step3(Exception):
@@ -686,13 +688,19 @@ class Steps(unittest.TestCase):
         def tools(*a, **kw):
             raise Step3
 
-        def run(ctx, pc_=pc):
+        def run(ctx, pc_=pc, room=None):
             self.said.clear()
             p1, p2 = with_manifest(manifest("0" * 40))
-            with p1, p2, mock.patch.object(maya, "check_pc", lambda a, *x, **k: pc_), \
-                    mock.patch.object(maya, "mem_gb", lambda: (128.0, 120.0)), \
-                    mock.patch.object(maya, "tools_step", tools), self.assertRaises(Step3):
-                maya.set_up_ling(args(ling_quant="maya-s", context=ctx), {})
+            with contextlib.ExitStack() as st:
+                st.enter_context(p1)
+                st.enter_context(p2)
+                st.enter_context(mock.patch.object(maya, "check_pc", lambda a, *x, **k: pc_))
+                st.enter_context(mock.patch.object(maya, "mem_gb", lambda: (128.0, 120.0)))
+                if room is not None:   # (an APU's one memory: ling_memory asks ik2_amd_room for its share)
+                    st.enter_context(mock.patch.object(maya, "ik2_amd_room", lambda *a, **k: room))
+                st.enter_context(mock.patch.object(maya, "tools_step", tools))
+                with self.assertRaises(Step3):
+                    maya.set_up_ling(args(ling_quant="maya-s", context=ctx), {})
 
         run(1048576)
         said = " | ".join(self.said)
@@ -706,7 +714,18 @@ class Steps(unittest.TestCase):
         said = " | ".join(self.said)
         self.assertIn("context: 524288 tokens", said)
         self.assertIn("past the model's trained reach the answer is extrapolation", said)
-        self.assertIn("the HIP engine's K/V is not elastic yet", said)
+        # L11: the HIP engine grows its K/V on ROCm's virtual memory where the build has the API, so the setup
+        # reads a discrete AMD card the NVIDIA one does - the elastic words, the fit charged the start span
+        self.assertIn("elastic K/V costs a start only 4,096 positions", said)
+        self.assertNotIn("not elastic yet", said)
+        run(524288, {"backend": "hip", "gpus": [{"index": 0, "name": "AMD Radeon 8065S", "arch": "gfx1151",
+                                                 "vram_gb": 0.5, "vendor": "amd"}]}, room=168.0)
+        said = " | ".join(self.said)
+        # an APU: the engine's gate keeps the caches static ("an APU's VRAM is RAM") and the setup says the
+        # ceiling's cache stands in VRAM from the start, as the engine will do
+        self.assertIn("context: 524288 tokens", said)
+        self.assertIn("an APU's VRAM is RAM, so the engine keeps its caches static", said)
+        self.assertNotIn("elastic K/V costs a start", said)
         run(262144)
         self.assertFalse(any("extrapolation" in s for s in self.said))
         self.assertFalse(any("elastic" in s for s in self.said))
