@@ -27,12 +27,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
 
 
 # ------------------------------------------------------------------------------------------------ template
+class GenerationTag(jinja2.ext.Extension):
+    """transformers' {% generation %} ... {% endgeneration %} (Qwen4's template marks the assistant body with it for
+    return_assistant_tokens_mask): rendered as its body."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
+# Qwen4's levels (its template: xhigh, high, low; off = thinking off) for the server's and a client's words
+QWEN4_EFFORT = {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -43,7 +58,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationTag])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
@@ -79,11 +94,23 @@ class ChatTemplate:
         # turn goes on from the engine's cache instead of reading the whole last answer again
         self.qwen = (not self.glm_effort and not self.deepseek and not self.minimax and "<|im_start|>" in self.source
                      and "<function=" in self.source and "tool | tojson" in self.source)
-        self.keeps_thinking = self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source
+        # Qwen4 (llama.cpp PR 33626): "<think>" + reasoning + "</think>" + content with no separators - found the way
+        # llama.cpp finds it, by thinking off rendering an empty "<think></think>"; levels xhigh / high / low / off
+        self.qwen4 = self.qwen and self._compact_think()
+        self.keeps_thinking = self.qwen and ("preserve_thinking is undefined or preserve_thinking is true" in self.source
+                                             or self.qwen4)
         # ERNIE-5.5-Flash (tools/ds4/ernie55_chat_template.jinja): rendered by baidu's own renderer
         # (serve/ernie55_encoding.py); <ernie:think> reasoning, tool calls in <ernie:tool_call> invoke blocks
         # (OutputParser(ernie=True)); reasoning_effort low / medium / high, thinking off its closed think block
         self.ernie = "<|ernie:im_start|>" in self.source and "<ernie:global_setting>" in self.source
+
+    def _compact_think(self) -> bool:
+        try:
+            out = self.template.render(messages=[{"role": "user", "content": "x"}], tools=None,
+                                       add_generation_prompt=True, enable_thinking=False)
+        except Exception:  # noqa: BLE001 - a template that cannot render thinking off keeps Qwen3.x's layout
+            return False
+        return out.endswith("<think></think>")
 
     def effort_shown(self, value) -> str | None:
         """Hy4-flash: a thinking level as given -> the level this model really runs it at ("none", or "high" for
@@ -193,6 +220,17 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = level
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
+        if self.qwen4:
+            # its template refuses a level beside thinking off, and knows xhigh / high / low by name
+            level = kwargs.pop("reasoning_effort", None)
+            if kwargs.get("enable_thinking") is not False and (name or level):
+                effort = QWEN4_EFFORT.get(name) or QWEN4_EFFORT.get(level)
+                if effort:
+                    kwargs["reasoning_effort"] = effort
+            if add_generation_prompt:
+                kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
         off = False
         if self.glm_effort:
             off = kwargs.pop("enable_thinking", True) is False
