@@ -125,7 +125,6 @@ public:
 
 private:
     std::map<LaneKey, cudaGraphExec_t> execs_;
-    uint64_t pending_launches_ = 0;
 };
 
 }  // namespace ling::fast

@@ -1594,6 +1594,13 @@ int main() {
     # check the engine's factor = ctx / ctx_train (that is ling_model.cu's arithmetic).  Host only - no GPU.
     add_executable(ling_yarn_test tests/ling_yarn_test.cpp)
     add_test(NAME ling_yarn_test COMMAND ling_yarn_test)
+    # the decode layer graphs' host bookkeeping (SAGUARO_LING_DECODE_GRAPH, src/ling/ling_lane_graphs.hpp): the
+    # LaneKey that names a graph is a strict weak ordering consistent with ==, and a whole lane decode step's
+    # keys name exactly one shape a layer - so a step captures 42 at most and the next replays them. Host only:
+    # the header's CUDA calls are never odr-used here (no cudart link); the capture half is card work.
+    add_executable(ling_lane_graph_test tests/ling_lane_graph_test.cpp)
+    target_include_directories(ling_lane_graph_test PRIVATE src/ling "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
+    add_test(NAME ling_lane_graph_test COMMAND ling_lane_graph_test)
   endif()
 
   if(MAYA_ENABLE_HIP)
