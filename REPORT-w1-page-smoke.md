@@ -24,7 +24,8 @@ The gate item closed: no release smoke opened the web page. New per-machine smok
   Imports page_check for the chromium log reading, browser list, .shell/.start/view tokens and the key check.
   Exit 0 on PASS/SKIP, 1 on FAIL.
 - Decision rule (pinned by tests): any console error fails; a failed request fails only when it is one of the
-  page's own static files (`/`, `/index.html`, `/web/**`, `/fonts/**`, or a static extension) - API paths
+  page's own static files (`/`, `/index.html`, `/web/**`, or a static extension; `static_asset()` keeps no
+  `/fonts/` rule of its own - top-level font paths match on their extension) - API paths
   (health, metrics, /v1/*, /api/*, mcp, settings, props, running, tokenize) are the other smoke checks'
   territory and a still-loading model answers 503s on purpose (that is the plan's no-model case). Measured on
   this box's chromium 156 while writing it: the CLI logs NO line at all for a dead request (fetch-404, img,
