@@ -12,6 +12,7 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
 #include "ds4_borrow.hpp"
+#include "ds4_ep.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_engram_io.hpp"
@@ -1973,6 +1974,7 @@ struct Model::Impl {
     std::atomic<bool> ep_dead{false};
     std::thread ep_th;
     std::atomic<long long> ep_reqs{0}, ep_part{0}, ep_cpu{0}, ep_all{0};   // (serve_lane's counts of the split layers)
+    std::atomic<long long> ep_jobs{0}, ep_rel{0};   // (the windows' partner jobs enqueued, a failed window's takes released)
     // an integrated helper's pool is host RAM: reserved from helper_open on in every load-time RAM budget (ram_room),
     // until its upload has filled it (an allocation alone may not commit the pages ram_avail would see)
     uint64_t helper_pending = 0;
@@ -14307,6 +14309,13 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
+            if (ep_owned(l, sw.in)) {   // (DS4_EP: a partner-held expert takes no owner slot - cache_queue's rule
+                                        //  leaves it out; a stale queue entry ends here, nothing switched)
+                l.swap_pending = false;
+                l.sw_in = -1;
+                --sw_inflight;
+                continue;
+            }
             XpEdit xi(xp_v(sw.layer, sw.in)), xo(sw.out != sw.in ? xp_v(sw.layer, sw.out) : nullptr);
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
@@ -14367,9 +14376,10 @@ struct Model::Impl {
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
-                //  name them)
-                if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !(l.hr_n > 0 && hr_filling(l, e)) &&
-                    !el_taken(l, e) &&
+                //  name them; nor a DS4_EP partner's: it computes that one on its card already - a VRAM slot would
+                //  make the owner and the partner both add it)
+                if (!filling && ep_swappable(ep_owned(l, e)) && l.slot[(size_t) e] < 0 && !helper_owned(l, e) &&
+                    !(l.hr_n > 0 && hr_filling(l, e)) && !el_taken(l, e) &&
                     (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
                     best = e;
             }
@@ -14686,8 +14696,10 @@ struct Model::Impl {
                 for (int i = 0; i < m && n < xp_max; ++i)
                     for (int t = 0; t < T && n < xp_max; ++t) {
                         const int e = r.ahead[t][(a - 1) * kAhead1 + i];
-                        if (e < 0 || e >= nx.n_exp || nx.slot[(size_t) e] >= 0 || nx.ram[(size_t) e] < 0 || e == nx.sw_in ||
-                            xp_held(j, e))
+                        // (DS4_EP: a partner-held expert's table entry is its tag - mapping a ring copy there would
+                        //  make the owner and the partner both compute it; ep_swappable's rule)
+                        if (e < 0 || e >= nx.n_exp || !ep_swappable(ep_owned(nx, e)) || nx.slot[(size_t) e] >= 0 ||
+                            nx.ram[(size_t) e] < 0 || e == nx.sw_in || xp_held(j, e))
                             continue;
                         xp_q.push_back({j, e, a, seq});
                         ++n;
@@ -14717,7 +14729,8 @@ struct Model::Impl {
                 j.ram0 = *(volatile const int*) &n.ram[(size_t) j.e];
                 // (stale: the target layer's request seen - its routing read the table already)
                 if (busy || xp_paused() || (int) (svc_next.load(std::memory_order_acquire) - (j.seq + (unsigned) j.a)) > 0 ||
-                    *(volatile const int*) &n.slot[(size_t) j.e] >= 0 || j.ram0 < 0 || j.e == n.sw_in) {
+                    *(volatile const int*) &n.slot[(size_t) j.e] >= 0 || j.ram0 < 0 || j.e == n.sw_in ||
+                    ep_owned(n, j.e)) {   // (DS4_EP: its ring map would stand beside the partner's copy: ep_swappable)
                     ++xp_stale;
                     continue;
                 }
@@ -17354,7 +17367,11 @@ struct Model::Impl {
     // "0:1,2:3"): before placement each takes DS4_EP_SHARE (0.5) of its expert room for a pool, so its own layers keep
     // fewer experts; the pool then holds its partner's layers' most-routed CPU-lane experts (ep_select).  To the owner
     // they stay CPU-lane experts (RAM copy, prompt path, host-routed path); only decode's async routing hands them to
-    // the partner: their table entry is kEpTag.  The features that move experts or lend their slots are refused
+    // the partner: their table entry is kEpTag.  The live features (X10) run beside it: the reader, borrow with its
+    // lend shadow / FAT_LENT, elastic take, prefetch, read help and the expert cache's swaps all work on the owner's
+    // OWN slots, RAM copies and hits - a held expert has no slot, never reaches the CPU-lane hits and the swaps, the
+    // prefetch ring and the stream lane's pulls take them out of their candidates (ep_swappable).  What still refuses:
+    // the helper GPU and the recent slots (their own VRAM fills), and the modes that route on other tables.
     static bool ep_layer(const Layer& l) { return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1; }
     static bool ep_owned(const Layer& l, int e) { return !l.ep_at.empty() && l.ep_at[(size_t) e] != nullptr; }
     bool ep_reserve(std::string& err) {
@@ -17369,13 +17386,9 @@ struct Model::Impl {
             return x != nullptr && x[0] != '\0' && std::strcmp(x, "0") != 0;
         };
         std::string bad;
-        for (const char* k : {"DS4_PREFETCH", "DS4_BORROW", "DS4_LEND_SHADOW", "DS4_READER", "DS4_READ_HELP",
-                              "DS4_HELPER", "DS4_TP_GGUF_UNEVEN", "DS4_COPY_SWAP"})
+        for (const char* k : {"DS4_HELPER", "DS4_TP_GGUF_UNEVEN"})
             if (on(k)) bad += std::string(" ") + k;
-        const char* tk = ds4_env("DS4_ELASTIC_TAKE");
-        if (on("DS4_ELASTIC_CONV") && !(tk != nullptr && std::strcmp(tk, "0") == 0)) bad += " DS4_ELASTIC_TAKE (set =0)";
         if (recent_n > 0) bad += " DS4_RECENT (set =0)";
-        if (o.expert_cache) bad += " the expert cache (pass --no-expert-cache)";
         if (!pk.gguf) bad += " a non-GGUF pack";
         if (helper_id >= 0) bad += " DS4_HELPER";
         if (sync_decode || async_max_t < kWin) bad += " DS4_SYNC / DS4_ASYNC_T < 16 (EP runs on async windows only)";
@@ -17383,14 +17396,20 @@ struct Model::Impl {
             err = "DS4_EP=1 (static expert parallel decode) refuses:" + bad;
             return false;
         }
+        // what runs beside it, said at load (INFO): the live features the X10 pass made EP-aware
+        std::string live;
+        for (const char* k : {"DS4_PREFETCH", "DS4_BORROW", "DS4_LEND_SHADOW", "DS4_FAT_LENT", "DS4_READER",
+                              "DS4_READ_HELP", "DS4_COPY_SWAP"})
+            if (on(k)) live += std::string(" ") + k;
+        if (el_take_env() && on("DS4_ELASTIC_CONV")) live += " DS4_ELASTIC_TAKE";
+        if (o.expert_cache) live += " expert-cache";
         double share = 0.5;
         if (const char* sv = ds4_env("DS4_EP_SHARE")) {
-            char* e = nullptr;
-            share = std::strtod(sv, &e);
-            if (e == sv || *e != 0 || !(share >= 0.05 && share <= 0.95)) {
+            if (!ep_share_ok(sv)) {
                 err = std::string("DS4_EP_SHARE=") + sv + ": 0.05 .. 0.95";
                 return false;
             }
+            share = ep_share(sv);
         }
         ep_devs.assign(devs.size(), EpDev{});
         const char* pv = ds4_env("DS4_EP_PAIRS");
@@ -17400,23 +17419,17 @@ struct Model::Impl {
                 if (devs[i].id == id) return (int) i;
             return -1;
         };
+        std::vector<std::pair<int, int>> pairs;
+        if (!ep_parse_pairs(ps, di_of, pairs, err)) {
+            if (!err.empty()) err = "DS4_EP_PAIRS=" + ps + ": " + err;
+            return false;
+        }
         std::string said;
-        for (size_t p = 0; p < ps.size();) {
-            const size_t c = ps.find(':', p), n = ps.find(',', p);
-            if (c == std::string::npos || (n != std::string::npos && c > n)) {
-                err = "DS4_EP_PAIRS=" + ps + ": a:b[,c:d] (CUDA ids)";
-                return false;
-            }
-            const int a = di_of(std::atoi(ps.c_str() + p)), b = di_of(std::atoi(ps.c_str() + c + 1));
-            if (a < 0 || b < 0 || a == b || ep_devs[(size_t) a].owner >= 0 || ep_devs[(size_t) b].owner >= 0) {
-                err = "DS4_EP_PAIRS=" + ps + ": each pair two different layer devices, each in one pair";
-                return false;
-            }
-            ep_devs[(size_t) a].owner = b;
-            ep_devs[(size_t) b].owner = a;
-            said += (said.empty() ? "" : ", ") + std::string("CUDA") + std::to_string(devs[(size_t) a].id) + " <-> CUDA" +
-                    std::to_string(devs[(size_t) b].id);
-            p = n == std::string::npos ? ps.size() : n + 1;
+        for (const auto& q : pairs) {
+            ep_devs[(size_t) q.first].owner = q.second;
+            ep_devs[(size_t) q.second].owner = q.first;
+            said += (said.empty() ? "" : ", ") + std::string("CUDA") + std::to_string(devs[(size_t) q.first].id) +
+                    " <-> CUDA" + std::to_string(devs[(size_t) q.second].id);
         }
         std::string pools;
         for (size_t di = 0; di < devs.size(); ++di) {
@@ -17437,21 +17450,18 @@ struct Model::Impl {
         ep_on = true;
         xfer_wait1(true);   // (a partner's 64-block hand-off spin kept its EP kernels off the card: the hang of 11-15)
         std::fprintf(stderr, "saguaro ds4: DS4_EP on: %s; each card's pool for its partner's experts (share %.2f of its expert "
-                             "room):%s; decode only (the expert cache, prefetch, borrow, reader, read help and elastic "
-                             "take are off)\n", said.c_str(), share, pools.c_str());
+                             "room):%s; decode's routing only - and beside it:%s (held experts take no owner slot, no "
+                             "swap, no prefetch map, no lane pull)\n", said.c_str(), share, pools.c_str(),
+                     live.empty() ? " nothing else on" : live.c_str());
         return true;
     }
     // (after place_experts) each pool: its partner's layers' CPU-lane experts, the most-routed first (the profile's
     // share of their layer), while they fit
     bool ep_select(std::string& err) {
-        struct Cand {
-            int layer, e;
-            double share;
-        };
         for (size_t di = 0; di < devs.size(); ++di) {
             EpDev& P = ep_devs[di];
             if (P.owner < 0) continue;
-            std::vector<Cand> c;
+            std::vector<EpCand> c;
             double own = 0, cpu = 0;   // (the owner's expected picks a token: in its VRAM, on the CPU lane before this)
             for (const Layer& l : L) {
                 if (l.dev != P.owner || !ep_layer(l)) continue;
@@ -17463,20 +17473,17 @@ struct Model::Impl {
                     if (l.slot[(size_t) e] >= 0) own += sh;
                     else {
                         cpu += sh;
-                        c.push_back({l.il, e, sh});
+                        c.push_back({l.il, e, sh, align256(l.blob)});
                     }
                 }
             }
-            std::stable_sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.share > b.share; });
             double took = 0;
-            for (const Cand& x : c) {
+            for (const EpCand& x : ep_select_pool(c, P.cap)) {
                 Layer& l = L[(size_t) x.layer];
-                const size_t b = align256(l.blob);
-                if (P.used + b > P.cap) continue;
                 if (l.ep_at.empty()) l.ep_at.assign((size_t) l.n_exp, nullptr);
                 l.ep_at[(size_t) x.e] = P.pool + P.used;
                 l.ep_dev = (int) di;
-                P.used += b;
+                P.used += x.bytes;
                 ++P.n;
                 took += x.share;
             }
@@ -17626,6 +17633,7 @@ struct Model::Impl {
                 if (L[(size_t) il].ep_dev >= 0 && wp.seq[il] != 0) {
                     ep_abort[wp.seq[il] % kRing] = 0u;   // (its slot's last job answered: the window before it ended)
                     ep_q.push_back({il, wp.seq[il], T});
+                    ++ep_jobs;   // (the INFO line's proof the partner was asked at all)
                     if (ep_debug) ep_live.push_back({il, wp.seq[il], now_ms()});
                 }
         }
@@ -17643,6 +17651,7 @@ struct Model::Impl {
             *(volatile unsigned*) (ep_abort + sq % kRing) = 1u;
             open_.push_back(sq);
         }
+        ep_rel += (long long) open_.size();   // (the INFO line: how often a failed window released its takes)
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const double t0 = now_ms();
         for (unsigned sq : open_)
@@ -18117,9 +18126,11 @@ struct Model::Impl {
                     ep_all += (long long) T * l.k_exp;
                     if (++ep_reqs % 16384 == 0) {
                         const double all = (double) std::max(1LL, ep_all.load());
-                        std::fprintf(stderr, "saguaro ds4: DS4_EP: %lld requests of the split layers: of their picks %.1f%% on the "
-                                             "partner, %.1f%% on the CPU lane, the rest in the owner's VRAM\n",
-                                     ep_reqs.load(), 100.0 * ep_part.load() / all, 100.0 * ep_cpu.load() / all);
+                        std::fprintf(stderr, "saguaro ds4: DS4_EP: %lld requests of the split layers: of their picks %.1f%% on "
+                                             "the partner, %.1f%% on the CPU lane, the rest in the owner's VRAM; %lld partner "
+                                             "jobs enqueued, %lld takes released\n",
+                                     ep_reqs.load(), 100.0 * ep_part.load() / all, 100.0 * ep_cpu.load() / all,
+                                     ep_jobs.load(), ep_rel.load());
                     }
                 }
                 if (rtrace != nullptr) {
