@@ -71,6 +71,50 @@ feature-by-feature job with an existing card test per feature, not a kernel-tree
 Each gap below is one merge-sized phase; A's equivalent is a multi-release kernel
 generalization with regression risk to the flagship model's bits.
 
+### The plan's "ALSO": PolyStrata's strata-poly engine, checked as third port-from source
+
+The plan's ALSO paragraph (Ken 12-02) names PolyStrata's `engine/src/poly` as a third
+source to port from. `/data/llm/ref/polystrata` sits outside this worktree and was not
+read; a copy of it does sit inside it at `ref/polystrata/` (untracked - `ref/` is
+ignore-only), so every phase below was checked against that. "strata-poly" is an engine
+of 113 files / 63,931 code lines that runs the same `qwen35moe` files through its own
+`Qwen35` class (`engine/src/poly/qwen35.cpp`, 1,589 lines) on its own `Engine` base,
+kernel library and serve stack (`ref/polystrata/docs/BACKENDS.md:228,266`) - a second
+complete *beside* engine, not a qwen35moe inside a Flash-Next-shaped core. Its docs even
+run the Strata q36 engine beside it (`--family qwen36-strata` vs `--family qwen36`) and
+measure the pair on an RTX 5090: strata-q36 wins the reads, 8,958 vs 5,666 tok/s
+(`docs/BACKENDS.md:2318-2340`). So it moves the A-vs-B decision not at all; per phase it
+is a reference (full cites in `ref/q36-notes.md`, "PolyStrata"):
+
+- **P2 (save/restore, park/unpark)** - its strongest offer: a proven conversation cache
+  - checkpoints + attention rows as blobs, parked in host RAM, spilled to a file cache
+  between requests, restored bit for bit (`engine/src/poly/conversations.hpp:1-14,258,293`).
+  The port itself still follows Flash-Next's disk-session shape (same tree, same
+  protocol); read this first for the park/evict policy.
+- **P3 (pause on READY)** - nothing: its READY line is the plain `READY %d stop` too
+  (`engine/src/poly/main.cpp:1341`); mid-request STOP on a stdin thread and BYIELD
+  between prompt pieces (`main.cpp:85,363,446-457`) is what q36 already has. Source
+  stays Flash-Next's READY gate.
+- **P4 (YaRN / elastic)** - nothing for this arch: `qwen35.cpp` holds no YaRN at all;
+  the `rope.scaling.*` reader there is deepseek4's (`engine/src/poly/deepseek4.cpp:120-127`).
+  Source stays the shared `rope_scaling.hpp`.
+- **P5 (pictures) / P6 (drafting)** - same features in a different tree: images +
+  M-RoPE axes (`qwen35.cpp:785,805-817`), the in-file draft block (`qwen35.cpp:66`);
+  q36 already has both, and P6's real gap (sampled MTP) is q36-internal.
+- **P7 / P8 (card matrix, 2x T4)** - its most useful half: measured, tuned paths for
+  exactly our unmeasured silicon - T4's sm_75 on the ready-made engine, Tesla P40 sm_61
+  measured with its own switches, Pascal sm_60 experimental, AMD from RDNA1 builds to
+  opt-in gfx906 (`docs/OLDER_GPUS.md:24-27,43`), and a layer split that covers the
+  strata-poly models on two cards (`docs/MULTI_GPU.md:361`). It is MIT, so a kernel
+  intake is possible later; 1.3 reads the notes, not the kernels.
+- **P1 (catalog) and quants** - its docs record that strata-q36 refuses files with Q3_K
+  experts while strata-poly runs them through native mmvq (`docs/BACKENDS.md:17,2323-2324`,
+  `qwen35.cpp:11`) - a P0 check-list item for what 0.2.24's q36 still refuses; and
+  Ornith 1.5 35B ships as APEX quants of 14.4-23.7 GB, with an Ornith 1.5 **122B**
+  sibling on the same arch (48 trunk layers) (`docs/ORNITH.md:4,11-13`,
+  `docs/BACKENDS.md:18-19`) - P1's catalog rows take the published file list, not our
+  guess.
+
 Later convergence (out of 1.3): when upstream's qwen4exp reimplementation lands with
 runtime shapes, the two drivers can share a graph layer again; nothing in path B blocks
 that.
@@ -206,3 +250,8 @@ prompt layers) is its built-in equivalent and upstream measured it on RDNA4.
    and does Ornith ship MTP/mmproj at all? (Read metadata at download time; no model
    downloads were run for this roadmap.)
 4. Is the 2x T4 tier worth a q36 layer-split (P8), or does the CPU pool cover the tier?
+5. PolyStrata was checked per phase from its in-tree copy (`ref/polystrata/`, "ALSO"
+   section above): P3/P4 gain nothing from it; its P2 park design and P7 older-card
+   notes are the references at those phases. Open there: whether any strata-poly kernel
+   (its measured sm_61 path, its two-card split) earns a later MIT intake - out of 1.3
+   by this roadmap's choice.

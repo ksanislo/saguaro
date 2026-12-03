@@ -45,6 +45,12 @@ plan expected A "unless the diff shows a real blocker"; the diff does:
 - Ornith-1.5-35B-A3B (same arch, plain quants): catalog/types only on top of P1; its
   plain-quanted 1-D tensors are a second reason to take the newer q36 copy (it widens
   Q3_K..Q6_K/IQ4_XS `ssm_alpha/beta`, which our 0.1.49 copy refuses).
+- The plan's "ALSO" (PolyStrata's `engine/src/poly` as a third port-from source) is
+  checked against every phase from its in-tree copy `ref/polystrata/` (fix pass):
+  strata-poly is a second beside-engine of its own - no bearing on A vs B, nothing
+  proven there for pause or YaRN - but its park/spill conversation design (P2), its
+  measured P40/T4/RDNA and two-card paths (P7/P8) and its quant + Ornith catalog facts
+  (P1) are per-phase references (`ROADMAP-q36.md` "ALSO" section, `ref/q36-notes.md`).
 
 ## Files
 

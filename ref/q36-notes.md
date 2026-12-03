@@ -147,6 +147,57 @@ one function, and it is by design (`geometry.hpp:1-11`).
 - Strata main 0.2.24 (plan line 16) is newer than this 0.1.64 snapshot: the intake must
   land 0.2.24's `engine/src/qwen35` before Saguaro-side work (open question 1).
 
+## PolyStrata's strata-poly engine (plan "ALSO", line 25) - the third port-from source
+
+`/data/llm/ref/polystrata` is outside this worktree and was not read; a copy of it sits
+inside the worktree at `ref/polystrata/` (untracked - `ref/` is ignore-only), so its own
+files are quotable evidence here. Its second engine `engine/src/poly` ("strata-poly",
+113 files / 63,931 code lines, CUDA incl. sm_60/61/70/75 + HIP) runs the same
+`qwen35moe` arch through `qwen35.cpp` (1,589 lines) beside gemma4, lfm2moe, flint,
+kolibri1, laguna (`engine/src/poly/laguna.cpp`), inkling2, deepseek4 and glm5next
+(`docs/BACKENDS.md:16-28`); an
+architecture there is a class derived from its own `Engine` (`docs/BACKENDS.md:228,266`).
+Checked against the roadmap phases (all cites relative to `ref/polystrata/`):
+
+- **Card generations (P7/P8)**: its ready-made CUDA engine carries RTX 20 / sm_75
+  ("supported", `docs/OLDER_GPUS.md:27`), Tesla P40 / sm_61 measured with its own
+  switches (`docs/OLDER_GPUS.md:25,259`), Pascal sm_60 experimental (`:24`), and AMD
+  from RDNA1 hand builds to opt-in gfx906 (`docs/OLDER_GPUS.md:43,338`). No Saguaro
+  engine has run q36 on T4 or P40; these are the measured tuning notes for P7/P8. The
+  kernels are poly's own tree - porting any of them is a separate (MIT-permitted)
+  intake decision, not 1.3 work.
+- **Two cards**: the strata-poly models layer-split across cards
+  (`docs/MULTI_GPU.md:361`); our q36 has no device-selection path at all. The open P8
+  question ("is 2x T4 worth a layer split") has a working reference there.
+- **Conversations (P2)**: `engine/src/poly/conversations.hpp:1-14` - recurrent-state
+  checkpoints + attention rows as blobs, a conversation that makes room parked to host
+  memory (`park_mib` :40, `save()` :258 / `restore()` :293), spilled to the file cache
+  between requests (`spill.hpp` / `spill.cpp`), returning bit for bit. Port P2 from
+  Flash-Next's disk sessions as planned (same tree, same protocol); read this design
+  for the park/evict policy.
+- **Pause (P3)**: no help - its READY line is `READY %d stop` with no pause word
+  (`engine/src/poly/main.cpp:1341`); mid-request STOP on a stdin thread (:363,446-457)
+  and BYIELD between prompt pieces (:85) is the mechanism q36 already has.
+- **YaRN / elastic (P4)**: no help for this arch - `qwen35.cpp` contains no yarn; the
+  `rope.scaling.*` reader is deepseek4's (`engine/src/poly/deepseek4.cpp:120-127`).
+  P4 stays Flash-Next's `rope_scaling.hpp`.
+- **Pictures (P5) / drafting (P6)**: same features, different tree - images + M-RoPE
+  axes (`engine/src/poly/qwen35.cpp:785,805-817`), the in-file draft block
+  (`qwen35.cpp:66`); q36 already has both, P6's sampling-MTP gap is q36-internal.
+- **Quants**: its docs record strata-q36 refusing files with Q3_K experts while
+  strata-poly runs them (`docs/BACKENDS.md:17,2323-2324`; native mmvq at
+  `qwen35.cpp:11`) - a P0 check for what 0.2.24's q36 still refuses, and the fallback
+  if a published UD-Q3 size must be served.
+- **Ornith**: published as mudler APEX-MTP quants of 14.4-23.7 GB plus an Ornith 1.5
+  **122B** sibling on the same arch (48 trunk layers, ~14B active)
+  (`docs/ORNITH.md:4,11-13`, `docs/BACKENDS.md:18-19`) - P1's catalog work takes sizes
+  and quants from the published file list, not from our guess.
+- **And it mirrors the decision's shape**: PolyStrata keeps both engines beside each
+  other (`--family qwen36-strata` vs `--family qwen36`) and its own RTX 5090 table
+  gives strata-q36 the prompt reads (8,958 vs 5,666 tok/s) and strata-poly the writes
+  (`docs/BACKENDS.md:2318-2340`). Nothing in it runs qwen35moe inside a
+  Flash-Next-shaped core.
+
 ## Memory estimates (35.5B params, weights-only; GGUF bpw from llama.cpp's published
 ## ratios for MoE files with untied lm_head: Q4_K_S 4.51, Q4_K_M 4.79, Q4_K_XL ~5.0,
 ## Q5_K_M 5.68, Q6_K 6.56, Q8_0 8.50 bpw; calibrated on a same-shape 30B-A3B file)
