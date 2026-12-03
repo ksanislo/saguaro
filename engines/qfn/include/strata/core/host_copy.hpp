@@ -149,9 +149,16 @@ inline void memcpy_jobs_pooled(const std::vector<CopyJob>& jobs, int nt) {
     P.jobs.clear();
     P.busy = false;
     core::progress_beat();
-    } catch (...) {   // (a thread this process cannot create: the pool must not stay claimed)
-        P.jobs.clear();
-        P.busy = false;
+    } catch (...) {   // (a thread this process cannot create, or a throwing beat/wait: the pool must not stay
+                      //  claimed - but only a caller that holds no running batch may hand it on.  finished ==
+                      //  active means every worker has reported (or none was ever woken), so nobody can still
+                      //  read P.jobs: release it.  Mid-batch (the only way to a still-running worker here) the
+                      //  pool stays claimed - a fresh caller would overwrite the job vector under their memcpys;
+                      //  later copies take the fresh-thread path instead (OOM-class territory either way)
+        if (P.finished == P.active) {
+            P.jobs.clear();
+            P.busy = false;
+        }
         throw;
     }
 }
