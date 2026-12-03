@@ -49,8 +49,9 @@ progress"). src/hy4/hy4_main.cpp:1136-1141: `new_read=` the tokens this read too
 (parity 2, MiniMax's shape), so a streamed conversation's write and restore are not charged to the read
 rate. The five positional fields and their base are unchanged - an old server reads them as before.
 serve/server.py **already** took the pair from any engine's PP tail (`_pp_read_fields`, solo `f[5:]`,
-tagged `f[7:]`), so it needed no logic change for hy4 - only its three engine-list comments now name Hy4
-beside GLM / DS4 / MiniMax.
+tagged `f[7:]`), so it needed no logic change for hy4 - only its two engine-list comments now name Hy4
+beside GLM / DS4 / MiniMax (the `_pp_read_fields` docstring :2121 and the solo-path comment :2414; the
+tagged-path comment names no engines).
 
 **5. The card test re-aimed.** `tools/hy4/slot_keep_test.py` had come over with the v1.1.84 merge in its
 upstream `Slots` vocabulary - `SAGUARO_HY4_SLOT_KEEP/DIR/GB/CAP` envs, `slot-` files, a `UHY4MET1` meta
@@ -73,7 +74,7 @@ coverage of exactly what H5 added.
 | `src/hy4/hy4_model.cu` | conv2 `state_save` / `state_load` (streamed gather/scatter, spill, MTP block, head ring, `md`, TP copies, elastic + host grow), `state_ok` removed, `state_id` conv2, header comment |
 | `src/hy4/hy4_model.hpp` | `state_ok` declaration gone; the `state_save`/`state_load` doc says what conv2 carries |
 | `src/hy4/hy4_main.cpp` | the :983 refusal branch removed (open `HY4_SLOT_DIR` unconditionally), the SlotStore header comment, the PP `new_read=` / `read_ms=` pair + the `tr0` read clock |
-| `serve/server.py` | comments only (three engine lists now include Hy4) |
+| `serve/server.py` | comments only (its two engine lists now include Hy4; the tagged-path comment names no engines) |
 | `tools/hy4/slot_keep_test.py` | re-aimed at the fork engine's env names, file names, meta format and note lines (see 5) |
 | `CHANGELOG.md` | the 1.2.7 draft bullet |
 | `docs/HY4-FLASH.md` | the `HY4_SLOT_DIR` limits bullet: streaming / spill / drafter now save too |
