@@ -1024,6 +1024,9 @@ Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::
         K->map_arena = nullptr;
         return fail("KV streaming: the residency maps did not allocate");
     }
+    // (G21) ctl[kKvCtlBacked] is not zeroed by the reset anymore (it outlives a conversation) - a fresh arena
+    // starts at 0 = the whole ring, which is true until a grow says otherwise (and for the static ring always)
+    cudaMemset(K->map_arena, 0, per * ls.size());
     K->host.assign((size_t) g_.n_layers + 1, nullptr);
     K->map.assign((size_t) g_.n_layers + 1, k::KvStreamMap{});
     for (size_t i = 0; i < ls.size(); ++i) {
@@ -1059,10 +1062,18 @@ Glm5Model::KvStream* Glm5Model::kv_stream_make(int64_t cells, int64_t ctx, std::
                              "(%.2f GB), pinned latent cache: %.2f GB of pinned RAM at the load, the whole cache "
                              "(no lazy arena on this device)\n", dev_, (long long) cells, (long long) ctx,
                      ls.size(), (double) cells * K->row_bytes * ls.size() / 1e9, (double) K->host_bytes / 1e9);
-    else
+    else if (el_.empty())
         std::fprintf(stderr, "glm pack: CUDA%d KV streaming: %lld of %lld positions of each of %zu DSA layers in VRAM "
                              "(%.2f GB), pinned latent cache grows with use: %llu MiB of pinned RAM at start, up to "
                              "%.2f GB\n", dev_, (long long) cells, (long long) ctx,
+                     ls.size(), (double) cells * K->row_bytes * ls.size() / 1e9,
+                     (unsigned long long) (K->pinned_now() >> 20), (double) K->host_bytes / 1e9);
+    else   // (G21) the elastic state: the ring's rows are the reservation's growing regions too - address space
+           // now, memory as the resolve claims its slots (kv_ctl_ring says each step to the maps)
+        std::fprintf(stderr, "glm pack: CUDA%d KV streaming: %lld of %lld positions of each of %zu DSA layers in an "
+                             "elastic VRAM ring (%.2f GB reserved, backed slot by slot as the conversation resolves, "
+                             "out of the context budget), pinned latent cache grows with use: %llu MiB of pinned RAM "
+                             "at start, up to %.2f GB\n", dev_, (long long) cells, (long long) ctx,
                      ls.size(), (double) cells * K->row_bytes * ls.size() / 1e9,
                      (unsigned long long) (K->pinned_now() >> 20), (double) K->host_bytes / 1e9);
     return K;
@@ -1149,6 +1160,11 @@ void Glm5Model::kv_stream_reset_maps() {
     cudaSetDevice(dev_);
     for (const auto& m : kv_->map)
         if (m.page_table != nullptr) maya::kernels::kv_stream_reset(m, fast_ != nullptr ? (void*) fast_->cs : nullptr);
+    // (G21) ctl[kKvCtlBacked] outlived the reset (the kernel leaves it: it is the reservation's backed count,
+    // not conversation state) - re-say it here anyway, cheap and it makes the maps' clock read true whatever
+    // path got here.  (The ring's own backing survives the reset too - like the elastic state's other context
+    // caches, it gives back with the CONTEXT, at seq_release, not with the conversation.)
+    kv_ctl_ring(seq_index());
 }
 
 Glm5Model::KvStreamStats Glm5Model::kv_stream_stats() const {
@@ -1844,7 +1860,11 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
 #else
     const bool el_plan = glmfast::glm_env_default_on(getenv("SAGUARO_GLM_ELASTIC"));   // (the same words as load_pack)
 #endif
-    if (fast && kv_cells == 0 && el_plan) {
+    if (fast && el_plan) {
+        // (G21) the same price for both streamed or not: the load holds the first sequence's fixed part; with
+        // --kv-streaming (kv_cells > 0) the ring's rows (lat, at lat_rows = the resident cells) and the pooled keys'
+        // rows are reservation address space until a conversation claims them, and the context's latent rows are
+        // pinned host RAM - the split prices neither as card memory, as it prices no other growing region
         const double ring = (double) std::min<int64_t>(max_ctx, glmfast::kScoreGridPositions);
         const double grow = 4.0 * (lat + (double) g.idx_key * max_pools);
         const char* kv = getenv("SAGUARO_GLM_ELASTIC_KV_GB");
@@ -3891,9 +3911,12 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
 #else
     const bool el_want = fast_mode_ && glmfast::glm_env_default_on(el_env);
 #endif
-    if (el_want && kv_cells > 0)   // (both look after the context caches' VRAM: --kv-streaming keeps its own)
-        std::fprintf(stderr, "glm elastic: CUDA%d off with --kv-streaming\n", dev_);
-    if (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err)) {
+    // (G21) --kv-streaming beside the elastic state: one reservation carries both - el_create lays the latent
+    // regions out as the resident ring (its ring_rows), the context's latent rows live in the host copy's granules,
+    // and the ring is backed slot by slot as the resolve claims it - kv_ctl_ring keeps every map's clock under
+    // what is mapped.  A refusal names why and the static state loads, streaming and all, as it did before.
+    const bool el_stream = el_want && kv_cells > 0 && el_create(max_ctx, ec, el_err, true, kv_cells);
+    if (el_stream || (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err))) {
         kda_S_ = ec.kda_S;
         kda_conv_ = ec.kda_conv;
         dsa_lat_ = ec.dsa_lat;
@@ -3914,8 +3937,19 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         el_budget_ = kv ? (size_t) (std::atof(kv) * 1e9) : elp_on ? std::min<size_t>(whole, (size_t) 250 << 20) : whole;
         el_budget0_ = el_budget_;
         std::fprintf(stderr, "glm elastic: CUDA%d the state reserves %lld tokens: %.2f GB fixed, the context caches backed "
-                     "as written out of %.2f GB\n", dev_, (long long) max_ctx, (double) state_bytes_ / 1e9,
-                     (double) el_budget_ / 1e9);
+                     "as written out of %.2f GB%s\n", dev_, (long long) max_ctx, (double) state_bytes_ / 1e9,
+                     (double) el_budget_ / 1e9,
+                     el_stream ? " - the streamed ring's rows are among them, backed slot by slot as the "
+                                 "conversation resolves them" : "");
+        if (el_stream && !kv_stream_setup(kv_cells, err)) return false;   // (G21) rows + maps over the ring
+        if (el_stream) {
+            // (G21) back the ring's resolve start now, before any kernel can run: its maps' clock is told the
+            // backed count as part of the grow, and from here every step of it - no resolve ever sees a slot
+            // the reservation has not mapped.  (The first decode's seq_grow would do it too; doing it at the
+            // load is what makes "backed before read" true from the first token.)
+            std::string gerr;
+            if (!seq_grow(0, 1, gerr)) { err = gerr; return false; }
+        }
     } else {
         if (!el_err.empty()) std::fprintf(stderr, "%s - static state\n", el_err.c_str());
         cudaError_t e_ = cudaMalloc(&state_, state_bytes_);

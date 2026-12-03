@@ -59,10 +59,19 @@ struct KvStreamMap {
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+
+/// [10] (G21, the GLM streamed state on the elastic reservation): the number of ring slots the reservation has
+/// BACKED.  A GLM resolve whose value is non-zero sweeps and claims slots below it only - past the backed prefix
+/// the ring's address space has no memory behind it, and a claim there would fault rather than OOM.  Zero is the
+/// whole ring: what a fresh (memset) map carries, what the static (cudaMalloc'd) ring runs on, and every user
+/// that does not know the slot - including the QSA `kv_stream_resolve` above, which never reads it.  `kv_stream_reset`
+/// leaves it alone: the backing outlives a conversation (the GLM side writes it at every grow, seq_release and load).
+inline constexpr int kKvCtlBacked = 10;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
-/// Every block evicted: page table all -1, slots free, counters zero.
+/// Every block evicted: page table all -1, slots free, counters zero - except ctl[kKvCtlBacked], which is the
+/// reservation's, not the conversation's (G21).
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from

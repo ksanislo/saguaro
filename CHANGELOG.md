@@ -23,6 +23,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since the 1.2.6 cut (1.2.7 was 1.2.6 + one fix).
 
+- **The elastic state works with `--kv-streaming`:** the two used to refuse each other (one stderr line switched
+  `glm elastic` off when the streamed caches asked for their own VRAM). Now one reservation carries both: the
+  resident window's latent rows are the VRAM ring, address space at the load and memory slot by slot as the
+  conversation resolves them (the resolve's clock only ever claims a backed slot), and the context's rows are the
+  host copy's granules, pinned as written - what a streamed 1M context holds of VRAM follows the conversation,
+  not the window plus the context. The split plan prices the ring out of the context budget like every other
+  growing region (CPU-checked sizing in `tests/glm_memory_test.cpp`).
 - **`./saguaro.sh monitor` shows the dashboard on a PC whose Saguaro runs as a service:** its library (Textual) went
   into Saguaro's .venv only when Saguaro was first started in a terminal, so a service-only PC got the plain "top"
   frames; the monitor now puts it in itself from the bundled wheels (offline, as the setup does).

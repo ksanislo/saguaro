@@ -949,15 +949,19 @@ public:
     // reserves address space for the whole context, its fixed part (KDA states, index rings) backed at once and its
     // context-sized DSA caches as positions are written, SAGUARO_GLM_ELASTIC_STEP tokens at a time, out of a budget per
     // card that every sequence shares (SAGUARO_GLM_ELASTIC_KV_GB; default: one whole context's).  Every sequence can
-    // reach the whole context; the cards hold what the conversations hold, not what they might.
+    // reach the whole context; the cards hold what the conversations hold, not what they might.  G21: this is true
+    // with --kv-streaming too - the latent regions of the reservation are then the resident RING (kv_resident_cells
+    // rows a layer, backed slot by slot as the resolve claims them, ctl[kKvCtlBacked] the clock's cap) and the
+    // context's latent rows are the host copy's granules (kv_stream_make's arena, pinned as written since P125g).
     struct Elastic;
     std::vector<Elastic*> el_;                             // per sequence; empty: static arenas
     size_t el_budget_ = 0, el_backed_ = 0;                 // this part's budget for context-sized caches, backed now
     std::mutex el_mu_;
     bool elastic() const { return !el_.empty(); }
     int seq_index() const { return seq_.empty() ? 0 : cur_seq_; }
-    // reserve (+ back the fixed part: state, rings, snapshots, when back_fixed); c's layout and snapshot pointers
-    bool el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed = true);
+    // reserve (+ back the fixed part: state, rings, snapshots, when back_fixed); c's layout and snapshot pointers.
+    // G21: ring_rows > 0 (--kv-streaming) lays the latent regions out as the resident ring instead of whole-context
+    bool el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed = true, int64_t ring_rows = 0);
     bool seq_activate(int s, std::string& err);                   // this part: s's fixed part backed (a slot taken)
     bool seq_active(int s) const;                                 // ... is it
     bool seq_holds(int s) const;                                  // s holds memory (beyond the first slot's fixed part)
@@ -968,6 +972,9 @@ public:
                                                                   // (all: its fixed part too - the slot is free)
     int64_t seq_backed(int s) const;                              // positions s has backed (this part)
     void el_destroy();
+    void kv_ctl_ring(int s);   // (G21) say to sequence s's streamed maps how many ring slots are backed now
+                               //  (ctl[kKvCtlBacked]); the resolve's clock claims below it. No-op unless el_ is the
+                               //  streamed layout (a part with ring-flagged grow regions) and s has a KvStream.
     // ... and the expert pool they take from (SAGUARO_GLM_ELASTIC_POOL, on with SAGUARO_GLM_ELASTIC): its main slots
     // are backed granule by granule, so a layer's top slots can be given up (lent, then unbacked) for a context's
     // caches - the coldest layer top first - and taken back when the contexts let go

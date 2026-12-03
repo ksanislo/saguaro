@@ -137,6 +137,39 @@ static void check_pool_rows() {
     }
 }
 
+// (G21) the streamed ring's backing on the elastic reservation (glm_multi.cu's seq_grow): how many ring slots a
+// sequence at `pos` positions must have mapped.  It starts at the resolve's own block (one clock sweep step must
+// never see a slot twice), steps in whole SAGUARO_GLM_ELASTIC_STEP pages, and never passes the ring's capacity.
+static void check_kv_ring_backed() {
+    using namespace maya::core::glmfast;
+    assert(kGlmKvRingStartSlots == 1024);   // (== glmf::kKvResolveBlock, pinned by glm_fast_state.hpp's static_assert;
+                                            //  the resolve could not be smaller)
+    assert(kGlmKvRingStepPositions == 4096);
+    // the house geometry: a slot is the indexer's pool (64 positions), a step covers 64 slots, ring 4096 slots
+    assert(glm_kv_ring_backed(0, 64, 4096, 4096) == 1024);        // an empty conversation: the resolve's floor
+    assert(glm_kv_ring_backed(1, 64, 4096, 4096) == 1024);
+    assert(glm_kv_ring_backed(65536, 64, 4096, 4096) == 1024);    // 1024 slots full: the floor covers them exactly
+    assert(glm_kv_ring_backed(65537, 64, 4096, 4096) == 1088);    // one position more: a whole step of slots
+    assert(glm_kv_ring_backed(100000, 64, 4096, 4096) == 1600);   // ceil(1563/64) = 25 steps
+    assert(glm_kv_ring_backed(1LL << 30, 64, 4096, 4096) == 4096);   // the ring's capacity, never past it
+    assert(glm_kv_ring_backed(100000, 64, 512, 4096) == 512);    // a ring smaller than the floor: the whole ring
+    assert(glm_kv_ring_backed(100000, 64, 0, 4096) == 0);        // no ring at all (streaming off)
+    assert(glm_kv_ring_backed(10, 0, 4096, 4096) == 4096);       // degenerate kpool: a position a page
+    assert(glm_kv_ring_backed(2000, 64, 4096, 0) == 1024);       // a zero step: the floor rules until the slots pass it
+    // any walk over the ring: never below what the positions fill, never above the ring, whole steps in between
+    for (const int kpool : {1, 4, 64}) {
+        for (const int64_t step : {256LL, 4096LL, 65536LL}) {
+            const int64_t ring = 4096, slots_a_step = std::max<int64_t>(1, step / kpool);
+            for (int64_t pos = 0; pos <= 1LL << 20; pos += 40991) {
+                const int64_t r = glm_kv_ring_backed(pos, kpool, ring, step);
+                const int64_t blocks = (pos + kpool - 1) / kpool;
+                assert(r >= std::min(blocks, ring) && r <= ring);
+                assert(r == ring || r == kGlmKvRingStartSlots || r % slots_a_step == 0);
+            }
+        }
+    }
+}
+
 // SAGUARO_GLM_ELASTIC's words (src/core/glm_model.cu's two gates): an explicit off turns it off, every other
 // value - "on" included - keeps it on, and only the off-reading is what an explicit request on HIP looks like.
 // (atoi's reading made "=on" mean off - the review's Low 2: the user enabling the feature got the static state.)
@@ -227,6 +260,7 @@ int main() {
     check_ram_plan();
     check_score_rows();
     check_pool_rows();
+    check_kv_ring_backed();
     check_elastic_words();
     check_hip_alloc_step();
     check_lend_keep_floor();
