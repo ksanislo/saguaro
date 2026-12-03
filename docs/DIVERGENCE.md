@@ -585,8 +585,35 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     ref/PERF-LEDGER.md:337-344, 359-379). Two more exact ports live on branches that never merged: the fused
     up+mix hyper-connection kernel (pr/qfn-upmix-sm75: -0.80 % reads, +0.55 % J/read, ref/PERF-LEDGER.md:764-768) and
     the PCIe fetch-overlap port (pr/qfn-fetch-overlap: exact, solo behind in 3/3 rotated pairs,
-    ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
-    n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+     ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
+     n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+ 17. **The q36 prompt MMQ's staged-expert size classes (the PolyStrata sweep).** Why: the Qwen3.6 prompt path runs a
+    chunk's routed experts as ONE grouped MMQ product launch over all 256 experts, and a launch's tiles are as wide
+    as the most rows one of its experts has - the median expert's rows compute against a hot expert's tile width
+    (upstream's RX 5700 XT evidence: 43 % of the computed columns useful).
+    Where: the host rules in `engines/qfn/include/strata/prefill/mmq_staged_tiles.hpp` (PolyStrata's
+    `STRATA_POLY_STAGED_TILES` parse, `tile_of()` and per-class bounds tables, MIT - NOTICE.md), the split in the
+    `SAGUARO_Q36_STAGED_TILES` branch of `moe()` in `engines/qfn/src/qwen35/q36_engine.cu` (rows go to xq class
+    after class, the scatter's cursors seeded from the same layout; one launch per class per product, `max_rows`
+    its own most), the CPU test `tests/prefill/mmq_staged_tiles_test.cpp`.
+    Switch and default: `SAGUARO_Q36_STAGED_TILES=8,16,32` (ascending row counts a comma apart), off; the card
+    must pass `whole_tiles()` (no stream-k K split on it) or the switch says once and the one launch answers, as
+    off; `INFO q36_staged_tiles=<spec>` at load and one "ran" line on the first chunk.
+    Gain: not yet measured - the T4/P40/9070-XT read A/B is with the card tests. Exact wherever it runs (a row's
+    product does not depend on the launch its tile is in; the gate above is what asserts that on the card).
+ 18. **Streaming stores for the prompt staging copies (the PolyStrata sweep).** Why: the stager threads' ~2 MB
+    host copies into the pinned upload ring (and the GGUF-in-place role-slice assembly that fills it) evict the
+    caches the CPU expert lanes read; a measured 8192-token chunk once spent 1.5 s of its 3.9 s on host staging.
+    Where: `engines/qfn/include/strata/core/stage_copy.hpp` (PolyStrata's `stage_copy_streaming` verbatim, MIT -
+    NOTICE.md), its use at the stager's ring copies in `engines/qfn/src/prefill/prefill.cpp` and down
+    `FileExpertSource`'s upload path (`copy_blobs_upload` / `copy_from_files(upload)` in `src/core/expert_source.*`),
+    the CPU test `tests/prefill/stage_copy_test.cpp`.
+    Switch and default: `SAGUARO_STREAM_STAGE=1`, off (plain memcpy); upload-only destinations only - buffers a
+    CPU expert is about to read never get the streaming stores, upstream's own rule for it. One gate line when
+    read, `INFO stream_stage=1` with the streamed job/byte counters once as the ran-proof. Non-x86 (SSE2-less)
+    CPU builds say so and keep the stock copies.
+    Gain: not yet measured (stager wall time under a long read is with the card tests). Bit-exact by
+    construction - the same bytes as memcpy; the CPU test pins it at every size and alignment.
 
 ## serve + web
 
