@@ -145,8 +145,8 @@ function Banners({m}) {
     const ta = tierAdvice(m.tiers.now, eng);
     if (ta) out.push(["info", ta]);
   }
-  // the memory-pressure line (ADDENDUM 7): the machine below the free-RAM floor the engine parks against,
-  // and the parked conversations over their budget
+  // the memory-pressure line (ADDENDUM 7): the machine under the free-RAM floor the engine parks against BY THE
+  // ENGINE'S OWN RULE (W2), and the parked conversations over their budget
   for (const [k, t] of memoryPressure(m)) out.push([k, t]);
   if (!out.length) return null;
   return html`<div class="banners">${out.map(([k, t]) => html`<div class=${`callout callout--${k}`} role=${k === "danger" ? "alert" : "status"}>
@@ -716,20 +716,43 @@ export function gpuAdvice(eng = {}, map) {
   }
   return "";
 }
-// memory pressure worth a line at the top (ADDENDUM 7), from readings the page already has: free RAM under the
-// floor this engine keeps free for parking conversations (engine.park_free_mib), and the conversations parked in
-// RAM grown over their budget. Both need a budget to mean anything: the engine prints its park floor on every
-// serve whatever --conversation-cache-mib is, and with 0 nothing can park - budget_bytes is its live budget, 0
-// then, so the low-RAM line keeps the same gate as the parked one instead of telling people to close programs
-// for a mechanism that cannot run. "Swapping" is deliberately not here: /metrics carries no swap reading (the
-// engine's park_swap_mib is a threshold, not a reading) - noted in the report. Pure: a page-logic test can run it.
+// memory pressure worth a line at the top (ADDENDUM 7), judged by the ENGINE's own rule (W2, PLAN-w2-ram-alert):
+// free RAM under the floor this engine keeps free for parking conversations (engine.park_free_mib) and the
+// conversations parked in RAM over their budget. The raw comparison cried wolf on every resident-RAM box: the
+// engine's rule (park_policy.hpp's pressure_need) credits back its own pinned RAM - the expert tier and the live
+// K/V pool (engine.park_pinned_mib) - a resident engine is meant to hold most of the host, and the parks cannot
+// change that; and the credit stops at the hard floor or while the swap moves (severe / swap_high), which the
+// engine reports as what it credits right now (engine.park_credit_mib: the share, or 0). The page has no swap
+// reading of its own, so the engine's figure is the honest source for the no-credit case (mortar 12-02: 91 GB
+// host, 81 GB used - 80 GB of it this engine's own - 10.5 GB free under the 11.5 GB floor: the engine parked
+// nothing and the page blamed the other programs forever). An engine that does not report its own share (the
+// other engines, older builds) gets no low-RAM line: without a share the page cannot tell the engine's RAM from
+// strangers', and silence beats a wrong accusation. Both lines still need a parkable engine: the engine prints
+// its park floor on every serve whatever --conversation-cache-mib is, and with 0 nothing can park - budget_bytes
+// is its live budget, 0 then, so the low-RAM line keeps the same gate as the parked one. When the line does
+// fire it says what is using RAM: "close other programs" only when the other programs' share is big enough to
+// lift the reading back over the floor. Pure: a page-logic test can run it.
 export function memoryPressure(m = {}) {
   const out = [], hw = m.hardware || {}, eng = m.engine || {}, pk = ((m.context || {}).parked) || {};
   const budget = +pk.budget_bytes > 0;
   const total = +hw.ram_total || 0, used = +hw.ram_used || 0, floor = (+eng.park_free_mib || 0) * (1 << 20);
-  if (budget && total && floor && total - used < floor)
-    out.push(["warn", `RAM is nearly full: ${gb(Math.max(0, total - used))} GB free, under the ${gb(floor)} GB this `
-      + "engine keeps free for parking conversations. Close other programs: as RAM runs short the engine parks more chats and streams more K/V, and answers slow down."]);
+  const pinned = eng.park_pinned_mib == null ? null : (+eng.park_pinned_mib || 0) * (1 << 20);
+  const credit = (+eng.park_credit_mib || 0) * (1 << 20);
+  if (budget && total && floor && pinned != null) {
+    const free = Math.max(0, total - used), short = floor - free - credit;
+    if (short > 0) {   // under the floor even with what the engine credits: its own rule would park against this
+      const other = Math.max(0, used - pinned);
+      out.push(["warn", other >= short
+        ? `RAM is nearly full: ${gb(free)} GB free, under the ${gb(floor)} GB this engine keeps free for parking `
+          + `conversations: other programs hold ${gb(other)} GB of the ${gb(used)} GB in use (the engine's own `
+          + `${gb(pinned)} GB). Close other programs: as RAM runs short the engine parks more chats and streams `
+          + `more K/V, and answers slow down.`
+        : `RAM is nearly full: ${gb(free)} GB free, under the ${gb(floor)} GB this engine keeps free for parking `
+          + `conversations. This engine's own resident model and cache hold ${gb(pinned)} GB of the ${gb(used)} GB `
+          + `in use; other programs only ${gb(other)} GB, and closing them cannot lift RAM back over the floor. `
+          + `As RAM runs short the engine parks more chats and streams more K/V.`]);
+    }
+  }
   if (budget && +pk.bytes > +pk.budget_bytes)
     out.push(["warn", `The conversations parked in RAM are over their budget: ${gb(+pk.bytes)} of ${gb(+pk.budget_bytes)} GB. `
       + "When RAM runs short, the parked conversations are what the engine drops first."]);
