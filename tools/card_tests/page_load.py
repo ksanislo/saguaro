@@ -36,8 +36,10 @@ is a FAIL, a 503 says the model is still loading and only notes it), and NEVER p
 no key to render its shell (the app asks for it inside), exactly as in tools/page_check.py.
 
 The wait to settle: playwright waits for load, then for the app's first frame (.shell or .start), then one
-short grace so a late console line lands before the verdict; the CLI's virtual-time budget does the same for
-chromium.  Neither waits on networkidle - the settled page asks /metrics once a second forever.
+short grace so a late console line lands before the verdict - a worst case near 2x WAIT_S plus the grace in
+wall time.  The CLI's virtual-time budget is the tighter cap: chromium itself stops at WAIT_S, the subprocess
+timeout one notch above at WAIT_S + 15.  Neither waits on networkidle - the settled page asks /metrics once
+a second forever.
 
 Exit code: 0 on PASS and SKIP, 1 on FAIL.  No GPU is anywhere near this check, and it never loads a model.
 
