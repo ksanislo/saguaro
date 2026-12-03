@@ -996,6 +996,23 @@ console.log(JSON.stringify(out));""")
                     self.assertAlmostEqual(pill["width"], 100 / n)      # (one segment wide: not from 0 up to it)
         self.assertEqual(got["glm-5.3-flash"][1][1]["at"], 25)            # Low: the second quarter only
 
+    def test_giveway_lines_say_the_cache_size_and_why(self):
+        # SAGUARO_VRAM_GIVEWAY: the Experts card's note per card - the cache now of its full size, what set it, the
+        # other programs on the card; no lines without the engine's GIVEWAY lines
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+console.log(JSON.stringify({none: mo.givewayLines({}), lines: mo.givewayLines({vram_giveway: [
+  {dev: 0, state: "others_grew", cache_mib: 7680, cache_full_mib: 10240, others_mib: 3277, gives: 1, takes: 0,
+   top: [{pid: 9, name: "game", mib: 3072}]},
+  {dev: 1, state: "holding", cache_mib: 9216, cache_full_mib: 10240, hold_left_s: 12, others_mib: 0, gives: 0},
+  {dev: 2, state: "steady", cache_mib: 0, cache_full_mib: 0}]})}));""")
+        self.assertEqual(got["none"], [])
+        self.assertEqual(len(got["lines"]), 2)
+        self.assertIn("expert cache 7.5 of 10.0 GB", got["lines"][0])
+        self.assertIn("gave VRAM to other programs", got["lines"][0])
+        self.assertIn("game 3.0 GB", got["lines"][0])
+        self.assertIn("waiting before it takes VRAM back (12 s)", got["lines"][1])
+
     def test_one_model_label_names_the_model_and_its_files(self):
         # item 9: the one label every page names a model with - the server's two fields, the quant exactly as named
         # ("Q8_0", never "Q8 0"); the {name, quant} pair where the quant gets a line of its own; a server without

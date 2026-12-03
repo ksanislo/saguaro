@@ -134,3 +134,37 @@ class Route(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Giveway(unittest.TestCase):
+    """SAGUARO_VRAM_GIVEWAY: the engine's GIVEWAY lines (one card's cache size now / full and why) reach the engine's
+    info (the Monitor's and /metrics' vram_giveway), newest per card, and never a request's token stream."""
+    LINE = ("GIVEWAY dev=0 state=others_grew cache_mib=7680 cache_full_mib=10240 cache_min_mib=900 slots=2900 "
+            "slots_full=3900 free_mib=3100 total_mib=16304 reserve_mib=3072 others_mib=3277 hold_s=45 hold_left_s=0 "
+            "gives=1 takes=0 gave_mib=2560 took_mib=0 moved=12 via=segments sampler=amdgpu top=4242:game:3072,77:Xorg:205\n")
+
+    def test_parse(self):
+        from serve.server import parse_giveway
+        c = parse_giveway(self.LINE)
+        self.assertEqual((c["dev"], c["state"], c["cache_mib"], c["cache_full_mib"], c["via"], c["sampler"]),
+                         (0, "others_grew", 7680, 10240, "segments", "amdgpu"))
+        self.assertEqual(c["top"], [{"pid": 4242, "name": "game", "mib": 3072}, {"pid": 77, "name": "Xorg", "mib": 205}])
+        self.assertEqual(parse_giveway(self.LINE.replace(" top=4242:game:3072,77:Xorg:205", " top=-"))["top"], [])
+        self.assertIsNone(parse_giveway("GIVEWAY dev=0 state=x\n"))      # (fields missing: not a reading)
+        self.assertIsNone(parse_giveway("T 5\n"))
+
+    def test_pump_keeps_the_newest_per_card(self):
+        e = StrataEngine("missing-executable", [], lazy=True)
+        e.proc = mock.Mock()
+        e.proc.stdout = iter([self.LINE, self.LINE.replace("dev=0", "dev=1"),
+                              self.LINE.replace("cache_mib=7680", "cache_mib=10240").replace("state=others_grew",
+                                                                                              "state=room_free"),
+                              "T 5\n"])
+        e.lines = queue.Queue()
+        e.slot_q = []
+        e._pump()
+        cards = e.info["vram_giveway"]
+        self.assertEqual([c["dev"] for c in cards], [0, 1])
+        self.assertEqual((cards[0]["state"], cards[0]["cache_mib"]), ("room_free", 10240))
+        self.assertEqual(e.lines.get_nowait(), "T 5\n")             # (the GIVEWAY lines never reach a request)
+        self.assertIsNone(e.lines.get_nowait())

@@ -1895,6 +1895,9 @@ class StrataEngine:
             if line.startswith("VRAM "):
                 self._vram_line(line)
                 continue
+            if line.startswith("GIVEWAY "):             # SAGUARO_VRAM_GIVEWAY (GLM): the expert pool's size per card, and why
+                self._giveway_line(line)
+                continue
             # END (maya-ds4, ahead of a request's DONE): a GPU's state is unknown and the engine ends once that DONE
             # is out - taken as ended now, so the next request, even one already waiting, starts a fresh engine
             # instead of writing to this one while it exits
@@ -1924,6 +1927,16 @@ class StrataEngine:
                 self.vram = [part if v.get("dev") == part["dev"] else v for v in self.vram]
             else:
                 self.vram = self.vram + [part]      # (a card that only appears at runtime: the map gains it)
+
+    def _giveway_line(self, line: str) -> None:
+        """A GIVEWAY line (the same line QFN prints, serve/qfn_engine.parse_giveway): newest per card in info."""
+        from serve.qfn_engine import parse_giveway
+        card = parse_giveway(line)
+        if card is None:
+            return
+        info = self.__dict__.setdefault("info", {})
+        cards = [c for c in (info.get("vram_giveway") or []) if c.get("dev") != card["dev"]]
+        info["vram_giveway"] = sorted(cards + [card], key=lambda c: c["dev"])
 
     _TAGGED = ("T ", "LP ", "PP ", "DONE ", "ERR ")
 
@@ -5851,7 +5864,27 @@ class Service:
             rows += [(f"maya:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
         return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
-                       for name, kind, help_, value in rows)
+                       for name, kind, help_, value in rows) + self._prom_giveway()
+
+    # SAGUARO_VRAM_GIVEWAY (QFN's GIVEWAY lines): key -> (kind, help), one sample per card (label dev)
+    PROM_GIVEWAY = {"cache_mib": ("gauge", "The expert cache's VRAM now, MiB (it gives way to other programs)"),
+                    "cache_full_mib": ("gauge", "The expert cache's full size, MiB"),
+                    "free_mib": ("gauge", "The card's free VRAM as the give-way read it, MiB"),
+                    "reserve_mib": ("gauge", "The free VRAM the give-way keeps for the desktop, MiB"),
+                    "others_mib": ("gauge", "VRAM the other processes on the card hold, MiB (-1: not known)"),
+                    "gives": ("counter", "Times the expert cache gave VRAM to other programs"),
+                    "takes": ("counter", "Times the expert cache took VRAM back")}
+
+    def _prom_giveway(self) -> str:
+        cards = [c for c in ((getattr(self.engine, "info", {}) or {}).get("vram_giveway") or []) if isinstance(c, dict)]
+        if not cards:
+            return ""
+        out = []
+        for key, (kind, help_) in self.PROM_GIVEWAY.items():
+            name = f"maya:vram_giveway_{key}{'_total' if kind == 'counter' else ''}"
+            out.append(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n")
+            out += [f'{name}{{dev="{int(c.get("dev", 0))}"}} {c.get(key, 0)}\n' for c in cards]
+        return "".join(out)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end

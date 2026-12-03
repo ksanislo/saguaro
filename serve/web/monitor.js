@@ -457,6 +457,27 @@ function ContextCard({m}) {
     ${facts}</section>`;
 }
 
+// SAGUARO_VRAM_GIVEWAY (QFN's GIVEWAY lines, m.engine.vram_giveway: one entry per card): the expert cache's size now
+// against its full size and why - it gives VRAM to other programs on the card and takes it back later. Pure: a
+// page-logic test runs it. One short line per card, null without the lines.
+const GW_STATE = {steady: "full size", full: "full size again", others_grew: "gave VRAM to other programs",
+  others_grew_at_floor: "gave all it can to other programs", at_floor: "at its smallest size, others still want more",
+  settling: "gave VRAM to other programs", holding: "waiting before it takes VRAM back",
+  no_room: "smaller: other programs hold the VRAM", room_free: "taking VRAM back", no_reading: "no reading"};
+export function givewayLines(eng = {}) {
+  const cards = Array.isArray(eng.vram_giveway) ? eng.vram_giveway : [];
+  return cards.filter((c) => c && +c.cache_full_mib > 0).map((c) => {
+    const g1 = (mib) => fmt(+mib / 1024, 1);
+    const who = (c.top || []).slice(0, 2).map((p) => `${p.name} ${g1(p.mib)} GB`).join(", ");
+    const parts = [`GPU ${c.dev}: expert cache ${g1(c.cache_mib)} of ${g1(c.cache_full_mib)} GB`,
+                   GW_STATE[c.state] || c.state];
+    if (c.state === "holding" && +c.hold_left_s > 0) parts[1] += ` (${fmt(+c.hold_left_s)} s)`;
+    if (+c.others_mib > 0) parts.push(`other programs ${g1(c.others_mib)} GB${who ? ` (${who})` : ""}`);
+    if (+c.gives > 0) parts.push(`gave way ${fmt(+c.gives)}×, took back ${fmt(+c.takes || 0)}×`);
+    return parts.join(" · ");
+  });
+}
+
 // ------------------------------------------------------------------ where the experts live (the engine's STAT lines)
 // GLM's engine: where each routed expert came from while the model writes; DeepSeek's (maya-ds4): the experts the CPU lane
 // computed, what the storage read, the cache's moves and the n-gram memory (Engram) a token; MiniMax's (maya-mm3): the
@@ -633,6 +654,8 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
       })}
     </div>
     ${helperNote ? html`<p class="card__note">${helperNote}</p>` : null}
+    ${givewayLines(eng).map((l) => html`<p class="card__note" key=${l}
+      title="SAGUARO_VRAM_GIVEWAY: the expert cache gives VRAM to other programs on the card at once and takes it back once they have left it free a while; the experts it gives up are computed from RAM meanwhile">${l}</p>`)}
   </section>`;
 }
 

@@ -630,6 +630,33 @@ def parse_batch_window_sample(line: str) -> dict | None:
     return {"windows": windows, "processed_rows": rows, "active_rows": active,
             "elapsed_ms": elapsed_ms}
 
+GIVEWAY_INTS = ("dev", "cache_mib", "cache_full_mib", "cache_min_mib", "slots", "slots_full", "free_mib",
+                "total_mib", "reserve_mib", "others_mib", "hold_s", "hold_left_s", "gives", "takes", "gave_mib",
+                "took_mib", "moved")
+def parse_giveway(line: str) -> dict | None:
+    """SAGUARO_VRAM_GIVEWAY's GIVEWAY line: one card's expert cache size now / full, the state that set it (why), the
+    card's free VRAM and the other processes on it (top: pid:name:MiB,...).  None for a line that is not one."""
+    if not line.startswith("GIVEWAY ") or len(line) > 1024:
+        return None
+    kv = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+    out = {}
+    try:
+        for k in GIVEWAY_INTS:
+            out[k] = int(float(kv[k]))
+    except (KeyError, ValueError):
+        return None
+    out["state"] = kv.get("state", "?")[:40]
+    out["via"] = kv.get("via", "?")[:20]
+    out["sampler"] = kv.get("sampler", "?")[:20]
+    top = []
+    for item in (kv.get("top") or "-").split(","):
+        f = item.split(":")
+        if len(f) == 3 and f[0].isdigit() and f[2].lstrip("-").isdigit():
+            top.append({"pid": int(f[0]), "name": f[1][:32], "mib": int(f[2])})
+    out["top"] = top[:4]
+    out["at"] = time.time()
+    return out
+
 def parse_stage_in_flight_sample(line: str) -> dict | None:
     """Read bounded PSTAT host scheduling spans; these are not GPU utilization."""
     if len(line) > 256 or re.fullmatch(
@@ -1046,6 +1073,12 @@ class StrataEngine:
                     cards = None
                 if cards and self.proc is proc:
                     self.info["slot_memory"] = cards
+                continue
+            if line.startswith("GIVEWAY "):           # SAGUARO_VRAM_GIVEWAY: the expert cache's live size per card, and why
+                card = parse_giveway(line)
+                if card is not None and self.proc is proc:
+                    cards = [c for c in (self.info.get("vram_giveway") or []) if c.get("dev") != card["dev"]]
+                    self.info["vram_giveway"] = sorted(cards + [card], key=lambda c: c["dev"])
                 continue
             if line.startswith("STAT "):              # the batch windows' Monitor line (tiers: vram_hit, the drafts):
                 self._parse_stat(line)                 # the Monitor's, never a request's line
