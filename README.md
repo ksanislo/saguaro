@@ -53,7 +53,7 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
 <details>
 <summary><b>See it run</b> - <code>./saguaro.sh monitor</code> on the 4x T4</summary>
 
-<img src="docs/media/monitor-4xT4.svg" width="860" alt="./saguaro.sh monitor on 4x Tesla T4: four agent chats writing at 96.6 tokens/s in total">
+<img src="docs/media/monitor-4xT4.svg" width="860" alt="./saguaro.sh monitor on 4x Tesla T4: eight agent chats writing at 121.6 tokens/s in total">
 
 <sub>A real moment, not staged: four coding agents working on Saguaro itself, Qwen3.8-Flash-Next UD-Q4_K_XL on 4x Tesla T4 (PCIe Gen3), 12-02.</sub>
 
