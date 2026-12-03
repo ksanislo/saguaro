@@ -35,15 +35,10 @@ namespace maya::ds4::q6k {
 constexpr int kBlockBytes = 210;                 // (ggml's block_q6_K, 256 values)
 constexpr int kLaneStep = 4 * kBlockBytes;       // (a lane's step: four superblocks, 1024 values, 840 bytes)
 
-// the one F16 -> F32 both bodies take: __half2float on a CUDA/HIP device (the generic body's h2f), f16_bits' exact
-// arithmetic everywhere else - the same bits for every F16 pattern
-DS4_Q6K_HD inline float f32_f16(uint16_t h) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return __half2float(__ushort_as_half(h));
-#else
-    return maya::kernels::f32_from_f16(h);
-#endif
-}
+// the one F16 -> F32 both bodies take: f16_bits' exact arithmetic, device and host - every F16 pattern's bits are
+// what __half2float gives (both are exact conversions; the generic body's h2f is __half2float) - and it needs no
+// CUDA/HIP header at this point of the include order
+DS4_Q6K_HD inline float f32_f16(uint16_t h) { return maya::kernels::f32_from_f16(h); }
 
 DS4_Q6K_HD inline uint32_t ld4w(const void* p) {   // 4 bytes from a 4-byte aligned address
 #if defined(__CUDACC__) || defined(__HIPCC__)
