@@ -25,16 +25,23 @@ recipe miss the Flash-Next core in every direction a kernel pins:
 
 That is a real blocker for A, for three reasons:
 
-1. The compiled shape is a build contract. Kernels `static_assert` their constants
-   against `kCompiledGeometry` (`include/strata/core/geometry.hpp`, e.g. `fused_gr.cu:39`,
-   `native_qsa_indexer.cu:37`, `qsa_decode_attn.cu:25`) across 54 CUDA files, 23 Metal
-   kernels and the HIP set, and `compiled_geometry_mismatch()`
-   (`include/strata/core/family_layout.hpp:104-142`) refuses each differing field on
-   purpose ("a model file of another shape is refused at load ... instead of
-   mis-running"). Running qwen35moe on this core means generalizing every pinned
-   dimension - QSA, HC, GDN, MoE tiles, graph capture, conversation snapshots - through
-   three kernel trees while holding Qwen3.8's bits exactly where they are (the identity
-   gate the CONTRIBUTING intake rule protects).
+1. The compiled shape is a build contract. `compiled_geometry_mismatch()`
+   (`include/strata/core/family_layout.hpp:104-142`) refuses a file of another shape at
+   load, by design ("a model file of another shape is refused at load ... instead of
+   mis-running", `include/strata/core/geometry.hpp:5-9`), and 12 of the 54 CUDA kernel
+   files pin the same shape with a `static_assert` against `kCompiledGeometry`
+   (`geometry.hpp`; e.g. `fused_gr.cu:39`, `native_qsa_indexer.cu:37`,
+   `qsa_decode_attn.cu:25`; likewise the CPU expert header
+   `include/strata/kernels/cpu/expert.hpp:39`, while `src/core/native_dense.cpp:159`
+   compares against it at run time). The Metal kernels never include that header (0 of
+   23 reference it; the tree's one `static_assert`, `moe_mm.metal:135`, is about quant
+   format units), and HIP compiles the same CUDA sources rather than carrying its own
+   kernel tree (`engines/qfn/CMakeLists.txt:74-79`) - the contract is the load-time
+   refusal, not the asserts. Running qwen35moe on this core means generalizing every
+   pinned dimension - QSA, HC, GDN, MoE tiles, graph capture, conversation snapshots -
+   through the CUDA kernels, the Metal kernels and the driver while holding Qwen3.8's
+   bits exactly where they are (the identity gate the CONTRIBUTING intake rule
+   protects).
 2. The Flash-Next driver (26,913 lines of `generate.cpp` plus session/mtp/verify/
    native_head/native_dense) is written against HC streams + QSA pools + PLE + a folder
    drafter. qwen35moe has none of those tensors; a "no-HC, no-QSA, no-PLE, MTP-in-file"

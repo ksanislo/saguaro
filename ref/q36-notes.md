@@ -62,11 +62,19 @@ one function, and it is by design (`geometry.hpp:1-11`).
 
 ## Path A evidence (qwen35moe on the Flash-Next core)
 
-- The compiled shape is a build contract: kernels `static_assert` their constants against
-  `kCompiledGeometry` (19 references; e.g. `src/kernels/cuda/fused_gr.cu:39` pins N=2560
-  and hc 4/320, `native_qsa_indexer.cu:37` pins the indexer, `qsa_decode_attn.cu:25` pins
-  heads); 54 CUDA kernel files (`src/kernels/cuda/`), 23 Metal kernels
-  (`engines/qfn/metal/kernels/`), plus the HIP set. `geometry.hpp:5-9`: "a model file of
+- The compiled shape is a build contract: 12 of the 54 CUDA kernel files
+  (`src/kernels/cuda/`) `static_assert` their constants against `kCompiledGeometry`
+  (13 assert lines; e.g. `fused_gr.cu:39` pins N=2560 and hc 4/320,
+  `native_qsa_indexer.cu:37` pins the indexer, `qsa_decode_attn.cu:25` pins heads). The
+  name appears 19 times in the tree besides its own definition (`geometry.hpp:6,71`):
+  those 13, plus `include/strata/kernels/cpu/expert.hpp:39` (assert),
+  `src/core/native_dense.cpp:159` and `gguf_reader.hpp:659,793` (run-time compares) and
+  2 in `tests/core/gguf_geometry_test.cpp`. The 23 Metal kernels
+  (`engines/qfn/metal/kernels/`) never include `geometry.hpp` (0 references; the tree's
+  single `static_assert`, `moe_mm.metal:135`, is about quant format units), and there is
+  no separate HIP kernel tree - HIP compiles the same CUDA sources
+  (`engines/qfn/CMakeLists.txt:74-79`). What keeps a foreign shape out before any kernel
+  runs is `compiled_geometry_mismatch()` (above) and `geometry.hpp:5-9`: "a model file of
   another shape is refused at load ... instead of mis-running".
 - The Flash-Next driver is the same shape end to end: `src/program/generate.cpp` (26,913
   lines) with session/mtp/verify/layer/native_head/native_dense, QSA pooled KV, HC streams,

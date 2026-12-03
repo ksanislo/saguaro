@@ -25,9 +25,11 @@ plan expected A "unless the diff shows a real blocker"; the diff does:
 
 - qwen35moe is 2048-dim / 40 layers (+1 in-file NextN MTP) / 16 heads / dense attention
   / plain pre-norm / 512-wide experts vs the compiled 2560 / 48 / 24 / QSA+DSA /
-  hyper-connections / 640. Every differing field is exactly what the kernels
-  `static_assert` against `kCompiledGeometry` across 54 CUDA + 23 Metal + the HIP set,
-  and `compiled_geometry_mismatch()` refuses by design. The Flash-Next driver
+  hyper-connections / 640. Every differing field is refused at load by
+  `compiled_geometry_mismatch()` by design, and 12 CUDA kernel files pin the compiled
+  shape with a `static_assert` against `kCompiledGeometry` (0 of the 23 Metal kernels
+  reference that header, and there is no separate HIP kernel tree - CMake builds the
+  CUDA sources for HIP). The Flash-Next driver
   (26.9K-line `generate.cpp` + session/mtp/verify/native_*) assumes HC/QSA/PLE and the
   folder drafter. llama.cpp's own qwen4exp graph is marked "pending reimplementation -
   do not use as a reference", and upstream itself built q36 "beside" Flash-Next so its
