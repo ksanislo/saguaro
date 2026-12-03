@@ -1732,6 +1732,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     a.reused = 0;
                 }
             }
+            // (the read starts where the state stands: prefill() never resets the KDA state for its pos0, it only
+            //  advances it by the tokens it is handed, so the caller must stand the state at pos0 first - solo's
+            //  `cur_pos = reused` does exactly that. Starting the first piece at 0 while reused > 0 would feed
+            //  the already-processed prefix a second time through the recurrent state, and would wrap the PP
+            //  line's tot_new below `reused`; the cut grid below is built against the base for the same reason)
+            a.cur_pos = a.reused;
             std::vector<ling::Model::Image> mimgs;
             if (!a.cli_pics.empty()) {
                 beat("vision_encode");
