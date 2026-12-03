@@ -2121,8 +2121,8 @@ class StrataEngine:
 
     @staticmethod
     def _pp_read_fields(f):
-        """(new_read, read_ms) of a PP line's key=value fields, or (None, None) (PLAN-s5-maya-new-read: GLM, DS4
-        and MiniMax append QFN's `new_read=<n> read_ms=<ms>` to their PP lines - this request's tokens read from
+        """(new_read, read_ms) of a PP line's key=value fields, or (None, None) (PLAN-s5-maya-new-read: GLM, DS4,
+        MiniMax and Hy4 append QFN's `new_read=<n> read_ms=<ms>` to their PP lines - this request's tokens read from
         where its read started, never the reused / restored base, over the time that read has actually run, not
         its waits or the other conversations' pieces between).  A line without them - or a figure that cannot
         parse - is an engine before the fields: the caller keeps the pos - reuse fallback."""
@@ -2415,7 +2415,7 @@ class StrataEngine:
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         if getattr(self, "_tls", None) is not None:
                             # (PLAN-s5-maya-new-read: a PP line that carries QFN's new_read=/read_ms= (GLM, DS4,
-                            #  MiniMax) states this request's own read outright - its counted tokens over its own
+                            #  MiniMax, Hy4) states this request's own read outright - its counted tokens over its own
                             #  running time - and the row and the read window take those, no pos-minus-reuse
                             #  subtraction and no RESUME base. An engine before the fields keeps the fallback.)
                             new, rms = self._pp_read_fields(f[5:])

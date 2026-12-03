@@ -114,7 +114,9 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
 - **Saved conversations are off unless you name a folder:** add `"HY4_SLOT_DIR": "<folder>"` (and `"HY4_SLOT_GB"`, 64
   by default) to the config's `env`. A conversation set aside by another, or at a restart or model switch, is then
   read back instead of read again: 10K tokens saved in 0.3 s (0.36 GB) and read back in 0.5-1.0 s on four T4s.
-  Conversations with pictures are not saved.
+  Conversations with pictures are not saved. This works with KV streaming, KV spill and a loaded drafter too:
+  the rows are saved by position and land back in whatever layout the new run uses, and the drafter's own cache
+  rides the file (a file saved without one re-derives it at the first draft step).
 - **No drafter is installed, and no Turbo.** On four Tesla T4s the model's MTP block was no faster (32-34 tok/s against
   32-33) and read prompts 35% slower; the DFly2 drafter does not load under tensor parallel. Both remain by hand
   (`--mtp`, `--dfly2`; the repo has the files).

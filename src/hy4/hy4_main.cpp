@@ -113,6 +113,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_conv.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 #include "maya/platform/fatal_trace.hpp"
@@ -759,14 +760,18 @@ struct Held {
     uint64_t hash;
 };
 
-// ---- saved conversations (HY4_SLOT_DIR; Model::state_ok): the conversation in the caches is written to the folder
-// when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and when the engine
-// ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier point of it its
-// ring rows still reach) further than the caches do reads it back instead of reading those tokens again - between
-// chats, across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and .meta (this model's
-// identity, the tokens), written under temporary names first; a newer save of a conversation removes its older,
-// shorter ones.  The folder's .bin files are kept under HY4_SLOT_GB (64), least recently used first out; older than
-// HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.  (maya-mm3's SlotStore.)
+// ---- saved conversations (HY4_SLOT_DIR; the conv2 file of hy4_conv.hpp): the conversation in the caches is written
+// to the folder when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and
+// when the engine ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier
+// point of it its ring rows still reach) further than the caches do reads it back instead of reading those tokens
+// again - between chats, across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and
+// .meta (this model's identity, the tokens), written under temporary names first; a newer save of a conversation
+// removes its older, shorter ones.  The folder's .bin files are kept under HY4_SLOT_GB (64), least recently used
+// first out; older than HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
+// KV streaming, KV spill and a loaded drafter save too (H5): the file holds the rows by position and the drafter's
+// mark; a start of either layout reads the other's file.  A drafter that ends an answer with rejected drafts' rows
+// left in the caches does not refuse the save either: the conversation is its rows up to its own length
+// (conv::save_on_displace, Model::state_save).  (maya-mm3's SlotStore.)
 struct SlotStore {
     struct Slot {
         std::string bin;
@@ -978,10 +983,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 break;
             }
     SlotStore slots;
-    if (const char* sd = std::getenv("HY4_SLOT_DIR"); sd != nullptr && *sd) {
-        if (m.state_ok()) slots.open(sd, m.state_id() + " pack=" + pack);
-        else SlotStore::note("conversations are not saved with KV streaming or a drafter loaded (HY4_SLOT_DIR ignored)");
-    }
+    // (H5: the file is the conversation's positions, not the start's layout - KV streaming, KV spill and the
+    //  drafter's rows ride it, so nothing left in the caches is a reason to leave a conversation unsaved)
+    if (const char* sd = std::getenv("HY4_SLOT_DIR"); sd != nullptr && *sd) slots.open(sd, m.state_id() + " pack=" + pack);
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
@@ -1071,8 +1075,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         if (from > 0 && !m.resumable((int64_t) from)) from = 0;   // (the windows before it gone: read it all again)
         if (slots.on && pics.empty()) {
             // the conversation in the caches, about to be dropped past `from`: saved first; then a saved one the
-            // request continues further than the caches do, read back
-            if (from + slots.min_tokens / 2 < state.size() && held.empty() && (int64_t) state.size() == m.end())
+            // request continues further than the caches do, read back.  (The card's gap: the rows condition is
+            // <=, not == - a loaded drafter leaves its rejected drafts' rows in the caches past the conversation,
+            // end ahead of its token count, and that used to refuse the save of every answer that ended on a
+            // step with a rejected draft; the file takes the conversation's rows either way, conv::save_on_displace)
+            if (hy4::conv::save_on_displace((int64_t) from, (int64_t) state.size(), m.end(),
+                                            (int64_t) slots.min_tokens, !held.empty()))
                 slots.save(m, state);
             std::vector<int> got;
             const int lr = slots.load(m, r.ids, from, got);
@@ -1084,6 +1092,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 from = 0;
             }
         }
+        // (parity 2, as MiniMax's read clock: the read's own clock starts here - the conversation save and read-back
+        //  above are not charged to this read; the PP lines' new_read= / read_ms= below report it, the positional
+        //  fields keep their t0 base)
+        const double tr0 = now() * 1e3;
         state.resize(from);
         held.clear();
         {
@@ -1128,8 +1140,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             state.insert(state.end(), r.ids.begin() + (long) a, r.ids.begin() + (long) a + T);
             a += (size_t) T;
             const double ms = now() * 1e3 - t0;
-            std::printf("PP %zu %zu %.1f %.1f %zu\n", a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0,
-                        from);
+            // (parity 1, as QFN's PP lines and as GLM, DeepSeek and MiniMax print: new_read= this read's tokens from
+            //  where it started (its reused base never counts) and read_ms= the time it has actually run, parity 2's
+            //  clock - appended key=value, an old server reads the positional fields exactly as before; the parity
+            //  audit a2's Hy4 gap "no new_read= / read_ms= - the server infers its read progress")
+            std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", a, r.ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0, from, a - from, now() * 1e3 - tr0);
             std::fflush(stdout);
             if (in.stop.load() && !last) {
                 cancel = true;

@@ -178,6 +178,14 @@ Based on Project Maya v1.1.88. 1.2.6 with one fix.
   hy4's and ik2's (`SAGUARO_GLM_HIP_VMM`); where a ROCm has no `hipMemCreate` / `hipMemMap` the static carve stays.
   The setup stops writing `SAGUARO_GLM_ELASTIC=0` into AMD configs (`tools/test_maya_hip.py` pins the new env);
   the card runs are owed (an AMD elastic-context start, grows across a long read, the give-back freeing VRAM).
+- **Hy4-Flash saves conversations with KV streaming, KV spill and a drafter too:** the folder named by
+  `HY4_SLOT_DIR` no longer leaves the interesting layouts unsaved - an indexed layer's rows are written by
+  position wherever they stand (VRAM, the pinned rows, or the spill tier plus the drive) and read back into
+  whatever layout the new start runs, and the file carries the MTP block's rows and mark with the conversation:
+  a restored conversation drafts on from the row the save stopped at, and one saved without a drafter re-derives
+  what it lacks at the next draft step from the head ring the file carries. Its PP lines carry the other
+  engines' `new_read=` / `read_ms=` pair too, so the server takes Hy4's read rate from the engine's own figures
+  instead of inferring it.
 
 ### Saguaro 1.2.6 (2026-12-02)
 

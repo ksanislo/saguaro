@@ -177,15 +177,18 @@ public:
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
     int64_t end() const;
-    /// A conversation set aside and taken up again (hy4_main's saved conversations): the caches' rows of the first n
-    /// positions - every indexed layer's latent rows and pooled keys, the newest ring of every sliding-window layer's
-    /// and of the indexer's value / gate rows - written from one copy (tensor parallel: member 0's) and read back
-    /// into every copy.  state_save: n = end().  state_load: the first n positions of a file of n_file (n < n_file:
-    /// only where its ring rows still reach the window before n - else false and nothing is touched; a read that
-    /// fails midway leaves an empty state); ids: the conversation's tokens (Engram's history).  The same bytes back in
-    /// the same rows: the next token is the uninterrupted conversation's.  state_ok(): not with KV streaming or a
-    /// drafter loaded.  state_id(): what a file must match.
-    bool state_ok() const;
+    /// A conversation set aside and taken up again (hy4_main's saved conversations, the conv2 file of
+    /// src/hy4/hy4_conv.hpp): the caches' rows of the first n positions - every indexed layer's latent rows
+    /// (by position, wherever they stand: VRAM, the pinned rows, or the spill tier and drive), the pooled keys,
+    /// the newest ring of every sliding-window layer's and of the indexer's value / gate rows, the MTP block's
+    /// rows when a drafter is loaded (valid to its mark, and the mark comes back with them - a file saved
+    /// without one re-derives them at the next draft step), and the head ring the block reads - written from
+    /// one copy (tensor parallel: member 0's) and read back into every copy, into whatever layout the loading
+    /// start runs.  state_save: n = end().  state_load: the first n positions of a file of n_file (n < n_file:
+    /// only where its ring rows still reach the window before n - else false and nothing is touched; a read
+    /// that fails midway leaves an empty state); ids: the conversation's tokens (Engram's history).  The same
+    /// bytes back in the same rows: the next token is the uninterrupted conversation's.  state_id(): what a
+    /// file must match.
     std::string state_id() const;
     bool state_save(int64_t n, std::FILE* f, std::string& err);
     bool state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file, const int* ids);

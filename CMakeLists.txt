@@ -441,6 +441,10 @@ if(MAYA_BUILD_TESTS)
   # every row it reads right (src/hy4/hy4_snap.hpp; no GPU)
   add_executable(hy4_snap_test tests/hy4_snap_test.cpp)
   add_test(NAME hy4_snap_test COMMAND hy4_snap_test)
+  # saguaro-hy4's saved conversations: the window the file carries, the header gate a start puts on it, and a
+  # streamed layer's rows gathered from tier and drive by position and scattered back (src/hy4/hy4_conv.hpp; no GPU)
+  add_executable(hy4_conv_test tests/hy4_conv_test.cpp)
+  add_test(NAME hy4_conv_test COMMAND hy4_conv_test)
   # maya-hy4's tensor-parallel Summer: immediate first dispatch after construction must not miss gen=1 (src/hy4/hy4_tp.cpp;
   # no GPU)
   add_executable(hy4_tp_summer_test tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp)
