@@ -14,7 +14,8 @@
 //   * the prompt read in chunks of --chunk tokens through the same driver (batched matmuls, ncols <= 8 per launch);
 //   * decode one token at a time from a captured graph (positions on the device), or with --no-graph eagerly.
 //
-// Modes: --serve (serve/server.py's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS [--n N]
+// Modes: --serve (serve/server.py's engine protocol: READY / GEN / T / DONE / STOP / PAUSE / PP / RESUME / QUIT:
+// a PAUSE cuts like a STOP and keeps the state, the READY says `stop pause keepread`), --tokens IDS [--n N]
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
@@ -28,6 +29,7 @@
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "q36_kernels.cuh"
+#include "q36_serve_wire.hpp"
 #if defined(SAGUARO_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -64,6 +66,7 @@ namespace {
 
 namespace K = strata::kernels;
 namespace MMQ = strata::prefill::mmq;
+namespace wire = strata::qwen35::wire;
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -3162,7 +3165,7 @@ struct Slot {
 /// steps with the MTP block), or with --batch N BGEN / BGENI <slot> (the request's prompt is read into that slot's
 /// session - the decode windows of the other slots go on between its chunks - then its tokens come as BT lines, one
 /// window for every slot decoding, until BDONE).  BSTOP <slot> ends a slot at its next window; STOP the request on the
-/// control lines.
+/// control lines; PAUSE cuts it the same way and says so (Q36-P3, see `paused`); QUIT ends the engine.
 struct Serve {
     Engine& E;
     std::mutex mu;
@@ -3170,6 +3173,16 @@ struct Serve {
     std::deque<std::string> lines;
     bool eof = false;
     std::atomic<bool> stop{false};
+    // PAUSE (Q36-P3, the line driver's fair slices and priority preemptions, as saguaro-ds4's and hy4's): the cut
+    // lands where a STOP lands - at the next token of the answer, at the next chunk of a read - and the state
+    // stays with it (a stopped read keeps what it read in its session, a stopped answer stands at the token it
+    // wrote: what a STOP already keeps here, and what the next request's RESUME reports), so `paused` only says
+    // that the PAUSE - not a plain cut - ended the request (its note goes to stderr).  `keep` (the first-slice
+    // form, the set-the-prompt-aside ask) is what this engine's kept conversation already is: nothing else
+    // changes.  A PAUSE arms only the request holding the control lines (`ctl_req`): batch slots stay BSTOP's
+    // business, as before.  QUIT ends the engine after the request or window in flight (serve/server.py's close
+    // writes STOP + QUIT; every driver's shutdown does).
+    std::atomic<bool> paused{false}, ctl_req{false}, quit{false};
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
@@ -3503,6 +3516,11 @@ struct Serve {
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
         stop.store(false);
+        paused.store(false);
+        // a PAUSE arms on the request holding the control lines, and only until it ends (batch slots are BSTOP's
+        // business; a QUIT waits for this request - see Serve::paused); the guard releases it on every exit
+        ctl_req.store(true);
+        struct CtlDone { std::atomic<bool>& f; ~CtlDone() { f.store(false); } } ctl_hold{ctl_req};
         // ---- the session: the held state continues when the request extends it (the recurrent state cannot step back)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
@@ -3528,6 +3546,12 @@ struct Serve {
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
+        // the base this read goes on from, over the pipe before its first PP (GLM's, saguaro-ds4's and Flash-Next's
+        // RESUME): the shared server reads it and carries this figure in the continue line of a read that was cut
+        // once its place is back (serve/server.py P124b); the session's held tokens are exactly this reused prefix,
+        // the part a PAUSE keeps of a prompt read
+        std::printf("RESUME %zu\n", reuse);
+        std::fflush(stdout);
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
@@ -3562,6 +3586,13 @@ struct Serve {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
             std::fflush(stdout);
+            // a PAUSE, not a plain STOP, cut this read: the note says who (the driver's lines stay on stdout -
+            // this engine adds no line to the request stream that it does not expect)
+            if (paused.load())
+                std::fprintf(stderr, "saguaro serve: session %d: prompt read paused at %lld of %lld tokens (%s)\n", s,
+                             (long long) got, (long long) fresh,
+                             cut ? "cut inside a picture: nothing is kept, the next read starts over"
+                                 : "the state keeps what it read, the next prompt of this conversation continues there");
             return;
         }
         std::mt19937_64 rng(smp.seed);
@@ -3660,17 +3691,40 @@ struct Serve {
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
+        // a PAUSE, not a plain STOP, ended the answer at its next token: the conversation stands at the token it
+        // wrote (the held tokens say so - the next prompt of this conversation continues from there, its RESUME
+        // reports it).  The note goes to stderr; the driver's stream keeps only the lines it reads.
+        if (paused.load() && std::strcmp(finish, "cancel") == 0)
+            std::fprintf(stderr, "saguaro serve: session %d: answer paused at %lld tokens, the conversation kept\n",
+                         s, produced);
     }
 
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
-        std::printf("READY %d stop\n", E.ctx);
+        // `stop`: a STOP ends the request on the control lines at its next boundary and the conversation stays
+        // with what it read or wrote; `pause` (Q36-P3): the same cut, said as a pause (the line driver's fair
+        // slices and priority preemptions send PAUSE / PAUSE keep on this word, serve/server.py:1724);
+        // `keepread`: a STOPped or PAUSEd prompt read keeps what it read (its session holds it; the next
+        // prompt of the conversation continues there and its RESUME says from where - P124u's own word).
+        std::printf("READY %d stop pause keepread\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
             std::string l;
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { stop.store(true); continue; }
+                // the control lines are armed out of band here and never queued (q36_serve_wire.hpp): the request
+                // on the lines sees the cut mid-read and mid-decode, and the driver's stream gets no line it
+                // would read mid-request (a PAUSE answered with an ERR was the P01 review's out-of-step shape)
+                const wire::ControlHit hit = wire::classify_control_line(l);
+                if (hit.kind == wire::Control::Stop) { stop.store(true); continue; }
+                if (hit.kind == wire::Control::Pause) {
+                    // the same cut a STOP arms, only on the request holding the control lines (batch slots stay
+                    // BSTOP's business); `keep` changes nothing here (the kept conversation IS the set-aside);
+                    // a PAUSE with nothing to cut is swallowed: it gets no answer on stdout, ever
+                    if (ctl_req.load()) { paused.store(true); stop.store(true); }
+                    continue;
+                }
+                if (hit.kind == wire::Control::Quit) { quit.store(true); cv.notify_one(); continue; }
                 std::lock_guard<std::mutex> lk(mu);
                 lines.push_back(l);
                 cv.notify_one();
@@ -3681,11 +3735,12 @@ struct Serve {
         });
         reader.detach();
         for (;;) {
+            if (quit.load()) return 0;   // (QUIT: end once the line or window just handled is through)
             std::string line;
             bool have = false;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
+                if (n_active == 0) cv.wait(lk, [&] { return eof || quit.load() || !lines.empty(); });
                 if (!lines.empty()) {
                     line = lines.front();
                     lines.pop_front();
@@ -3703,12 +3758,10 @@ struct Serve {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
-            } else if (line == "PAUSE" || line.rfind("PAUSE ", 0) == 0 || line == "RESUME" ||
-                       line.rfind("RESUME ", 0) == 0) {
-                // SAGUARO: pause mid-answer is scheduled by the server for the other engines and lands here in P3;
-                // this 1.3 text-only build says so rather than pretending (it already yields between windows).
-                std::printf("ERR PAUSE: this engine does not pause an answer yet (text-only in 1.3)\n");
-                std::fflush(stdout);
+            } else if (line.rfind("PAUSE", 0) == 0 || line.rfind("RESUME", 0) == 0 || line == "QUIT") {
+                // (the stdin reader arms these out of band and never queues them; if one ever came through,
+                //  swallow it quietly - an ERR on the control lines would land in some request's stream and the
+                //  driver would read it mid-request; RESUME is an engine line, QUIT ends the engine either way)
             } else if (line.rfind("SAVE", 0) == 0 || line.rfind("RESTORE", 0) == 0 || line.rfind("PARK", 0) == 0 ||
                        line.rfind("UNPARK", 0) == 0) {
                 // SAGUARO: saved/parked conversations arrive in P2; until then say the plain reason, not "expected GEN".
