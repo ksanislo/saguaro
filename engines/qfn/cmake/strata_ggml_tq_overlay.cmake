@@ -57,8 +57,11 @@ function(strata_ggml_tq_overlay LLAMA OUT)
   file(MAKE_DIRECTORY "${OUT}/include" "${OUT}/template-instances")
 
   # ---- the whole header set of ggml-cuda and ggml/include is copied: quote includes resolve next to the including file,
-  # so a header left in the pinned directory would pull the pinned mmq.cuh / ggml.h back in beside the patched ones -------
-  file(GLOB _all_cu "${_cu}/*.cuh" "${_cu}/*.h")
+  # so a header left in the pinned directory would pull the pinned mmq.cuh / ggml.h back in beside the patched ones.
+  # CONFIGURE_DEPENDS re-runs the configure when the glob's set changes - without it a build tree configured before a
+  # header appeared (a pin bump, or a folder added after the first configure) would keep an overlay that misses it,
+  # and the missed header's own includes would drag the vendored copy of ggml.h in a second time ----------------------
+  file(GLOB _all_cu CONFIGURE_DEPENDS "${_cu}/*.cuh" "${_cu}/*.h")
   foreach(_f IN LISTS _all_cu)
     get_filename_component(_n "${_f}" NAME)
     configure_file("${_f}" "${OUT}/${_n}" COPYONLY)
@@ -67,7 +70,7 @@ function(strata_ggml_tq_overlay LLAMA OUT)
   if(IS_DIRECTORY "${_cu}/vendors")
     file(COPY "${_cu}/vendors" DESTINATION "${OUT}")
   endif()
-  file(GLOB _all_inc "${_inc}/*.h")
+  file(GLOB _all_inc CONFIGURE_DEPENDS "${_inc}/*.h")
   foreach(_f IN LISTS _all_inc)
     get_filename_component(_n "${_f}" NAME)
     configure_file("${_f}" "${OUT}/include/${_n}" COPYONLY)
@@ -122,7 +125,7 @@ function(strata_ggml_tq_overlay LLAMA OUT)
   file(WRITE "${OUT}/tq-mmq-tiles.cuh" "${_tiles}")
 
   # ---- mmq-config-*.cuh: every IQ2_XS CASE line gets one copy per trellis type ---------------------------------------
-  file(GLOB _cfgs "${_cu}/mmq-config-*.cuh")
+  file(GLOB _cfgs CONFIGURE_DEPENDS "${_cu}/mmq-config-*.cuh")
   foreach(_c ${_cfgs})
     get_filename_component(_cn "${_c}" NAME)
     _tq_read(_t "${_c}")
