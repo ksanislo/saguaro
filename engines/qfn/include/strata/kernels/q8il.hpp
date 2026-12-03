@@ -44,8 +44,10 @@ namespace strata::kernels {
 
 /// One Q8_0 weight pair (w0, w1) against one column's activation pair (u0, u1) and the block scales: small_q8_dot's
 /// expression, the same operations in the same order, for the single-column kernel, the multi-column kernel's
-/// `apply` and the interleaved multi-row kernels' per-column `out[c]`.
-inline float q8il_dot(int w0, int w1, int u0, int u1, float d0, float d1) {
+/// `apply` and the interleaved multi-row kernels' per-column `out[c]`.  `STRATA_HD` (f16_bits.hpp's macro, from the
+/// include above) because both spaces call it: `__device__` from native_mmvq.cu's `IlQ8_0::apply`, host from
+/// q8il_rows_test - plain `inline` would make nvcc's device pass see a host function and refuse the call site.
+STRATA_HD inline float q8il_dot(int w0, int w1, int u0, int u1, float d0, float d1) {
     int sumi = STRATA_Q8IL_DP4A(w0, u0, 0);
     sumi = STRATA_Q8IL_DP4A(w1, u1, sumi);
     return d0 * d1 * (float) sumi;
