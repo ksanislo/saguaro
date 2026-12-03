@@ -104,7 +104,7 @@ def set_kv_streaming(cfg: dict, mode: str) -> None:
 
 
 def main(argv: list) -> int:
-    a = cardrun.parse_common("save-restore", argv, extra=[
+    a = cardrun.parse_common("save-restore", argv, desc=__doc__, extra=[
         (["--tokens"], {"type": int, "default": 3000,
                         "help": "turn 1's conversation size in tokens (default %(default)s)"}),
         (["--kv-streaming"], {"choices": ["on", "off"], "default": None,

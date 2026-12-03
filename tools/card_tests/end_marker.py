@@ -65,7 +65,7 @@ def end_marker_verdict(res: dict) -> tuple:
 
 
 def main(argv: list) -> int:
-    a = cardrun.parse_common("end-marker", argv, extra=[
+    a = cardrun.parse_common("end-marker", argv, desc=__doc__, extra=[
         (["--marker"], {"action": "append", "default": [],
                         "help": "an extra turn-marker text to fail on (repeatable)"}),
         (["--max-tokens"], {"type": int, "default": 600, "help": "each question's answer cap"}),

@@ -83,7 +83,7 @@ def pause_verdict(res: dict) -> tuple:
 
 
 def main(argv: list) -> int:
-    a = cardrun.parse_common("pause", argv, extra=[
+    a = cardrun.parse_common("pause", argv, desc=__doc__, extra=[
         (["--mode"], {"choices": ["answer", "read"], "default": "answer",
                       "help": "cut the low request mid-answer (its 30th token) or mid-read (3 s in)"}),
         (["--tokens"], {"type": int, "default": 8000,

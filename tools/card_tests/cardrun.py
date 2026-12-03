@@ -389,11 +389,14 @@ def write_test_config(cfg_path: Path, out: Path, port: int) -> tuple:
     return tc_path, tc, tc["exe"]
 
 
-def parse_common(tool: str, argv: list, extra=None):
+def parse_common(tool: str, argv: list, extra=None, desc: str | None = None):
     """The shared argument shape - CONFIG and --port are what the plan asks every check to take; --out moves
-    the run's folder (default scratch/<tool>).  Returns the argparse Namespace; exits 2 on a bad shape."""
+    the run's folder (default scratch/<tool>).  desc is the CALLING tool's docstring: cardrun's own first
+    line would describe the helper, not the tool, in every --help.  Returns the argparse Namespace; exits
+    2 on a bad shape."""
     import argparse
-    ap = argparse.ArgumentParser(prog=f"tools/card_tests/{tool}.py", description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(prog=f"tools/card_tests/{tool}.py",
+                                 description=desc.splitlines()[0] if desc else None)
     ap.add_argument("config", help="the run config JSON (the one the live server uses; it is only read)")
     ap.add_argument("--port", type=int, required=True, help="the port to run the test copy on")
     ap.add_argument("--out", default=f"scratch/{tool}", help="the run's folder (default scratch/%(default)s)")

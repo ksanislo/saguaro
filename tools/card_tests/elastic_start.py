@@ -139,7 +139,7 @@ def elastic_verdict(res: dict) -> tuple:
 
 
 def main(argv: list) -> int:
-    a = cardrun.parse_common("elastic-start", argv, extra=[
+    a = cardrun.parse_common("elastic-start", argv, desc=__doc__, extra=[
         (["--tokens"], {"type": int, "default": 8000,
                         "help": "the read's prompt size in tokens (default %(default)s)"}),
         (["--ctx"], {"type": int, "default": 0,

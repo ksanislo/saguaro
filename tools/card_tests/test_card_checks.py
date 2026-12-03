@@ -424,6 +424,24 @@ class ElasticParsing(unittest.TestCase):
         self.assertIsNone(elastic_start.vram_from_metrics({"gpu_map": None}))
 
 
+class ToolHelp(unittest.TestCase):
+    """--help describes the TOOL, not the helper (the nit: parse_common used cardrun's own docstring)."""
+
+    def test_each_help_names_its_tool(self):
+        import subprocess
+        root = Path(__file__).resolve().parents[2]
+        for tool, phrase in (("pause", "pause check as a tool"),
+                             ("save_restore", "save/restore check as a tool"),
+                             ("end_marker", "end-marker check as a tool"),
+                             ("elastic_start", "elastic-start check as a tool")):
+            with self.subTest(tool=tool):
+                r = subprocess.run([sys.executable, f"tools/card_tests/{tool}.py", "--help"],
+                                   capture_output=True, text=True, cwd=str(root), timeout=60)
+                self.assertEqual(r.returncode, 0)
+                self.assertIn(phrase, r.stdout)
+                self.assertNotIn("one helper", r.stdout)
+
+
 class ToolsCompile(unittest.TestCase):
     def test_the_card_check_modules_import_and_help(self):
         import py_compile
