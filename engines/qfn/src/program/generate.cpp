@@ -21919,9 +21919,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 lent_slot = -1;   // (the main session holds the parked conversation now)
                 // the server's log: a conversation coming back in, from RAM or (read before) from disk
                 const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                std::printf("INFO sess_event=restored sess_tokens=%lld sess_bytes=%zu sess_ms=%.0f sess_why=%s\n",
+                // (X3: SAGUARO_RESTORE_BATCH's own counter, read before the split is taken - the INFO line
+                //  proves the feature ran; with it off the field is not printed at all)
+                const long r_batched = strata::core::conversation_snapshot_batched_calls();
+                std::printf("INFO sess_event=restored sess_tokens=%lld sess_bytes=%zu sess_ms=%.0f sess_why=%s%s%s\n",
                             (long long) resume, incoming_bytes, restore_ms,
-                            ctx_from ? ctx_from : "ram");
+                            ctx_from ? ctx_from : "ram",
+                            r_batched > 0 ? " sess_copy_batched=" : "",
+                            r_batched > 0 ? std::to_string(r_batched).c_str() : "");
                 std::fflush(stdout);
                 // (read-stall instrumentation; wait = outside the split, as on the park line - the split of a
                 //  restore can no longer exceed the total printed with it, review F7)

@@ -1,8 +1,11 @@
 // src/core/conversation_host_copy_test.cpp - the threaded host memcpy worker (strata/core/host_copy.hpp), CPU only:
 // the bytes a park/restore K/V copy moves, job split, thread count, and two callers at once (X3, 12-03).
 #include "strata/core/host_copy.hpp"
+#include "strata/core/conversation_buffer.hpp"
 #include "strata/core/progress.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +15,8 @@
 using namespace strata::core;
 using strata::core::conversation_detail::CopyJob;
 using strata::core::conversation_detail::memcpy_jobs_on_threads;
+using strata::core::conversation_detail::memcpy_jobs_pooled;
+using strata::core::conversation_detail::copy_pool_threads;
 
 namespace {
 int checks = 0;
@@ -102,7 +107,76 @@ int main() {
 
     // empty: returns at once (transfer_jobs never calls it empty, but a caller must not hang)
     memcpy_jobs_on_threads({}, 8, true);
+    memcpy_jobs_pooled({}, 8);
     check(true, "empty job list returns");
+
+    // (b) the persistent pool (SAGUARO_RESTORE_BATCH): same bytes, threads reused, the batched gather shape
+    {
+        std::fill(dst.begin(), dst.end(), (uint8_t) 0);
+        memcpy_jobs_pooled(jobs, 4);
+        check(match(dst.data(), src.data(), total), "pooled copy");
+        const long threads1 = copy_pool_threads();
+        std::fill(dst.begin(), dst.end(), (uint8_t) 0);
+        memcpy_jobs_pooled(jobs, 8);          // grows the pool once; the next calls reuse it
+        check(match(dst.data(), src.data(), total), "pooled copy after growing");
+        std::fill(dst.begin(), dst.end(), (uint8_t) 0);
+        memcpy_jobs_pooled(jobs, 8);
+        check(match(dst.data(), src.data(), total), "pooled copy reuses the pool");
+        check(copy_pool_threads() == std::max(threads1, 8L), "the pool keeps its threads");
+        check(copy_pool_threads() < 100, "no threads leak per call");
+
+        // two callers at once: one holds the pool, the other takes fresh threads (fallback), both land
+        std::vector<uint8_t> s2(16u << 20), d2(16u << 20, 0);
+        fill(s2.data(), s2.size(), 41ull);
+        std::vector<CopyJob> jp{{d2.data(), s2.data(), s2.size()}};
+        std::vector<uint8_t> d3(16u << 20, 0);
+        std::vector<CopyJob> jq{{d3.data(), s2.data(), s2.size()}};
+        std::thread ta([&] { memcpy_jobs_pooled(jp, 4); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));   // (ta holds the pool: tb must take the fallback)
+        memcpy_jobs_pooled(jq, 4);
+        ta.join();
+        check(match(d2.data(), s2.data(), s2.size()) && match(d3.data(), s2.data(), s2.size()),
+              "pool caller and fallback caller both land");
+
+        // the batched RESTORE shape at the gather level: five parts of different sizes, ONE job list -
+        // the small parts ride the threads with the big ones (the 39 single memcpys batch away)
+        {
+            std::vector<ConversationBuffer> parts(5);
+            std::vector<std::vector<uint8_t>> pool(5);
+            const size_t sz[5] = {(4u << 20) + 12345, 4u << 20, 2u << 20, 2u << 20, 256u << 10};
+            std::vector<CopyJob> batch;
+            size_t bt = 0;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                parts[i].resize_for_overwrite(sz[i]);
+                pool[i].assign(sz[i], 0);
+                bt += sz[i];
+            }
+            // write the image bytes THROUGH the buffers (their segments), then gather
+            for (size_t i = 0; i < parts.size(); ++i)
+                parts[i].visit(0, sz[i], [&](uint8_t* p, size_t n, size_t at) {
+                    fill(p, n, 7700ull + i * 1000003ull + at);
+                    return true;
+                });
+            for (size_t i = 0; i < parts.size(); ++i)
+                parts[i].visit(0, sz[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    batch.push_back({pool[i].data() + at, p, n});
+                    return true;
+                });
+            memcpy_jobs_pooled(batch, 8);
+            bool ok = true;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                std::vector<uint8_t> want(sz[i]);
+                fill(want.data(), sz[i], 7700ull + i * 1000003ull);
+                size_t o = 0;
+                parts[i].visit(0, sz[i], [&](const uint8_t* p, size_t n, size_t) {
+                    if (std::memcmp(pool[i].data() + o, p, n) != 0) ok = false;
+                    o += n;
+                    return true;
+                });
+            }
+            check(ok && bt > 0, "batched layer parts land in place");
+        }
+    }
 
     std::printf("conversation_host_copy_test: %d checks passed\n", checks);
     return 0;

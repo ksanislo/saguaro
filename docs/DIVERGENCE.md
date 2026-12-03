@@ -587,6 +587,17 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
     the PCIe fetch-overlap port (pr/qfn-fetch-overlap: exact, solo behind in 3/3 rotated pairs,
     ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
     n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+17. **Batched restore copy on a persistent copy pool (X3).** Why: the 12-02 live log restored 2.5 GB at 1.2-2.8 GB/s
+    with the split saying `26 threaded / 39 single memcpy` - every K/V part is its own threaded call today, so a
+    13-layer image pays 65 calls, 39 of them one runtime memcpy each under the 4 MiB threshold, and every threaded
+    call spawns and joins its threads afresh. Where: `conversation_kv_restore[_prefix]`
+    (`engines/qfn/src/core/conversation_snapshot.cpp`), the shared worker and pool (`include/strata/core/host_copy.hpp`),
+    the INFO counter and split note in `generate.cpp` (`sess_copy_batched`, `batched <n> layers`); the off-engine
+    reproducer is `bench/micro/park_copy_bench.cpp`.
+    Switch and default: `SAGUARO_RESTORE_BATCH=1`, off; unset/`0` runs the per-part path exactly as before.
+    Gain: dev-box micro-bench (DDR4 dual-socket, not the live box): batched-on-pool 7-9 GB/s against the same
+    shape's warm 3.4-5.4 and cold 2.0-4.3 GB/s (scratch/bench, 12-03); the card numbers are the manager's.
+    Exact: the same bytes in the same order; the residency refresh and the restore's waits are untouched.
 
 ## serve + web
 

@@ -67,4 +67,89 @@ inline void memcpy_jobs_on_threads(const std::vector<CopyJob>& jobs, int nt, boo
     core::progress_beat();
 }
 
+/// X3 (SAGUARO_RESTORE_BATCH): the same copy on a PERSISTENT pool of copy threads.  One threaded call spawns and
+/// joins its threads; a 2.5 GB restore is many calls (per K/V part today, per layer with the batch), and at
+/// tens of microseconds each spawn the restores pay it again every request.  The pool's threads are created on
+/// first use, kept (leaked on purpose like the copy-handle pool), and each call hands them a job vector to work
+/// through the same way.  Never CUDA.  Concurrent callers: one holds the pool, the other copies on fresh threads
+/// (memcpy_jobs_on_threads) rather than queueing - the two shapes move the same bytes.
+struct CopyThreadPool {
+    std::mutex mu;
+    std::condition_variable work, done;
+    std::vector<std::thread> workers;
+    std::vector<CopyJob> jobs;                 // the current batch (stable while the workers run)
+    size_t generation = 0;                     // raised per batch; a worker's seen value lags it
+    size_t active = 0;                         // workers expected to report for this batch
+    std::atomic<size_t> next{0}, moved{0};
+    size_t finished = 0;                       // workers done with this batch (under mu)
+    bool busy = false;                         // a caller holds the pool
+};
+inline CopyThreadPool& copy_thread_pool() {
+    static CopyThreadPool* p = new CopyThreadPool;   // (leaked: workers outlive the statics)
+    return *p;
+}
+inline long copy_pool_threads() { return (long) copy_thread_pool().workers.size(); }
+
+/// How the pool's worker sees one batch: the 1 MiB beats (watchdog) identical to the spawned shape.
+inline void pool_worker_body(CopyThreadPool& P) {
+    constexpr size_t kStep = (size_t) 1 << 20;
+    for (size_t i; (i = P.next.fetch_add(1)) < P.jobs.size();) {
+        const CopyJob& j = P.jobs[i];
+        for (size_t o = 0; o < j.n; o += kStep) {
+            const size_t m = std::min(kStep, j.n - o);
+            std::memcpy(static_cast<uint8_t*>(j.dst) + o, static_cast<const uint8_t*>(j.src) + o, m);
+            P.moved.fetch_add(m, std::memory_order_relaxed);
+        }
+    }
+}
+
+inline void memcpy_jobs_pooled(const std::vector<CopyJob>& jobs, int nt) {
+    if (jobs.empty()) return;
+    CopyThreadPool& P = copy_thread_pool();
+    std::unique_lock<std::mutex> lk(P.mu);
+    if (nt < 1) nt = 1;
+    if (P.busy) {   // (a second threaded copy at once: fresh threads, no queueing)
+        lk.unlock();
+        memcpy_jobs_on_threads(jobs, nt, true);
+        return;
+    }
+    P.busy = true;
+    try {
+    while ((int) P.workers.size() < nt)
+        P.workers.emplace_back([&P] {
+            size_t seen = 0;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> wl(P.mu);
+                    P.work.wait(wl, [&] { return P.generation != seen; });
+                    seen = P.generation;
+                }
+                pool_worker_body(P);
+                std::lock_guard<std::mutex> gl(P.mu);
+                if (++P.finished == P.active) P.done.notify_all();
+            }
+        });
+    P.jobs = jobs;
+    P.next.store(0);
+    P.moved.store(0);
+    P.finished = 0;
+    P.active = P.workers.size();
+    ++P.generation;
+    P.work.notify_all();
+    // the caller beats while the batch runs (watchdog, #2049): same shape as the spawned worker's poll
+    size_t seen = 0;
+    while (P.finished < P.active) {
+        if (P.done.wait_for(lk, std::chrono::milliseconds(20), [&] { return P.finished >= P.active; })) break;
+        if (const size_t d = P.moved.load(std::memory_order_relaxed); d != seen) { seen = d; core::progress_beat(); }
+    }
+    P.jobs.clear();
+    P.busy = false;
+    core::progress_beat();
+    } catch (...) {   // (a thread this process cannot create: the pool must not stay claimed)
+        P.jobs.clear();
+        P.busy = false;
+        throw;
+    }
+}
+
 } // namespace strata::core::conversation_detail

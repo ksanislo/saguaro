@@ -154,15 +154,24 @@ int main(int argc, char** argv) {
         for (auto& st : image) for (auto& part : st.parts) for (const CopyJob& j : gather(part)) jobs.push_back(j);
         memcpy_jobs_on_threads(jobs, (int) thr, true);
     };
+    auto copy_pool_layer = [&] {   // SAGUARO_RESTORE_BATCH's exact shape: batch per layer, on the persistent pool
+        for (auto& st : image) {
+            std::vector<CopyJob> jobs;
+            for (auto& part : st.parts) for (const CopyJob& j : gather(part)) jobs.push_back(j);
+            memcpy_jobs_pooled(jobs, (int) thr);
+        }
+    };
 
     for (int64_t it = 0; it < iters; ++it) {
         auto t0 = std::chrono::steady_clock::now(); copy_per_part();  report("cold perpart", ms_since(t0), total);
         t0 = std::chrono::steady_clock::now(); copy_batch_all();      report("cold b-all", ms_since(t0), total);
+        auto t0p = std::chrono::steady_clock::now(); copy_pool_layer(); report("pool layer", ms_since(t0p), total);
         for (int64_t r = 0; r < 2; ++r) {
             t0 = std::chrono::steady_clock::now(); copy_single();      report("single", ms_since(t0), total);
             t0 = std::chrono::steady_clock::now(); copy_per_part();    report("warm perpart", ms_since(t0), total);
             t0 = std::chrono::steady_clock::now(); copy_batch_layer(); report("batch-layer", ms_since(t0), total);
             t0 = std::chrono::steady_clock::now(); copy_batch_all();   report("warm b-all", ms_since(t0), total);
+            t0 = std::chrono::steady_clock::now(); copy_pool_layer();  report("pool layer", ms_since(t0), total);
         }
     }
 

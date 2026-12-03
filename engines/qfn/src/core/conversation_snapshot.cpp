@@ -203,7 +203,7 @@ using conversation_detail::CopyJob;   // (and the worker itself: strata/core/hos
 using conversation_detail::park_fast;
 // jobs whose both ends are host memory, together 64 MiB or more, on N threads (default 8; 0 / 1: off).  The parked
 // image's buffers are 16 MiB segments, so a K/V part arrives as many jobs (one memcpy runs at one core's DDR3 speed).
-bool host_copy_threaded(const std::vector<CopyJob>& jobs) {
+bool host_copy_threaded(const std::vector<CopyJob>& jobs, bool pooled = false) {
     static const int nt = [] {
         const char* e = std::getenv("SAGUARO_SNAPSHOT_COPY_THREADS");
         return e != nullptr ? std::atoi(e) : 8;
@@ -220,7 +220,10 @@ bool host_copy_threaded(const std::vector<CopyJob>& jobs) {
             return false;
         }
     }
-    conversation_detail::memcpy_jobs_on_threads(jobs, nt, fast);
+    // (X3: the batched restore runs its one call on the persistent copy pool; everything else keeps the
+    //  per-call threads exactly as the 11-19 fix left them)
+    if (pooled) conversation_detail::memcpy_jobs_pooled(jobs, nt);
+    else conversation_detail::memcpy_jobs_on_threads(jobs, nt, fast);
     return true;
 }
 bool host_copy_threaded(void* dst, const void* src, size_t n) {
@@ -243,15 +246,18 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error, bool cpu
     return false;
 }
 // the jobs together on threads when they can be (host_copy_threaded), else one by one as transfer();
-// `cpu_ends` false (a prefix-mode elastic host copy: its pool end is a device base) keeps every thread off
-bool transfer_jobs(const std::vector<CopyJob>& jobs, std::string& error, bool cpu_ends = true) {
+// `cpu_ends` false (a prefix-mode elastic host copy: its pool end is a device base) keeps every thread off;
+// `batched` (X3) says this job list is a whole layer's parts (SAGUARO_RESTORE_BATCH): it runs on the copy pool
+// when it threads, and the split counts it.
+bool transfer_jobs(const std::vector<CopyJob>& jobs, std::string& error, bool cpu_ends = true, bool batched = false) {
     const auto t0 = std::chrono::steady_clock::now();   // (the park/restore split: output only)
     size_t total = 0;
     for (const CopyJob& j : jobs) total += j.n;
-    if (cpu_ends && host_copy_threaded(jobs)) {
+    if (cpu_ends && host_copy_threaded(jobs, batched)) {
         conversation_detail::snapshot_split().copy_ms += conversation_detail::split_ms(t0, std::chrono::steady_clock::now());
         conversation_detail::snapshot_split().copy_bytes += total;
         ++conversation_detail::snapshot_split().threaded;
+        if (batched) ++conversation_detail::snapshot_split().batched;
         return true;
     }
     for (const CopyJob& j : jobs)
@@ -300,6 +306,8 @@ std::string conversation_snapshot_take_split(double total_ms) {
 }
 
 void conversation_snapshot_reset_split() { (void) conversation_detail::take_snapshot_split(); }
+
+long conversation_snapshot_batched_calls() { return conversation_detail::snapshot_split().batched; }
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
@@ -466,6 +474,20 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: `dst` ends are device bases, no CPU memcpy - finding 5)
+#if !defined(SAGUARO_GPU_METAL)
+    // X3 (SAGUARO_RESTORE_BATCH): this state's five parts in ONE job list - one threaded call, one stream sync,
+    // the copy pool instead of per-call threads.  The same bytes as the per-part loop below, in the same order.
+    if (conversation_detail::restore_batch()) {
+        std::vector<CopyJob> jobs;
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    jobs.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                    return true;
+                })) return false;
+        if (!transfer_jobs(jobs, error, pool_cpu, true)) return false;
+        return refresh_residency(st, g, upto, error, restore_refresh_stream(), true);
+    }
+#endif
     for (size_t i = 0; i < src.size(); ++i)
     {
         std::vector<CopyJob> jobs;
@@ -492,6 +514,18 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
     const bool pool_cpu = host_end_is_cpu(st);   // (prefix mode: `dst` ends are device bases, no CPU memcpy - finding 5)
+#if !defined(SAGUARO_GPU_METAL)
+    if (conversation_detail::restore_batch()) {   // (X3: one batched threaded call, as in conversation_kv_restore)
+        std::vector<CopyJob> jobs;
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    jobs.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                    return true;
+                })) return false;
+        if (!transfer_jobs(jobs, error, pool_cpu, true)) return false;
+        return refresh_residency(st, g, upto, error, restore_refresh_stream(), true);
+    }
+#endif
     for (size_t i = 0; i < src.size(); ++i)
     {
         std::vector<CopyJob> jobs;
