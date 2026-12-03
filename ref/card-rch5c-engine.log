@@ -1,0 +1,102 @@
+2026-12-02 17:30:24.383 [saguaro] sampling defaults from the config: temperature=0.9, top_p=1.0
+loading the model (the first start takes a minute or two) ...
+2026-12-02 17:30:24.384 [saguaro] starting the engine: reading the model's weights ...
+saguaro hy4: GPU0 opened: AMD Radeon RX 9070 XT, gfx1201, 17.1 GB total, 16.8 GB free
+saguaro hy4: GPU0 VRAM budget: 0.93 GB placed, 3.68 GB reserved, 12.16 GB left of the 16.78 GB free at the open
+2026-12-02 17:30:44.388 [saguaro] still starting (20 s) - please wait ...
+2026-12-02 17:31:04.392 [saguaro] still starting (40 s) - please wait ...
+INFO the latent cache in 8-bit rows (--kv q8)
+INFO Engram: 4 layers, the table read from the disk a row at a time; norm eps 1.1920929e-07; row scales none
+INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%), the rest on 8 CPU threads from the model's file
+INFO HY4_HOT: the experts in VRAM follow the answers' routing (placed by Saguaro's shipped scores), moved between requests only - an answer runs on one placement; its file kept as it is (HY4_HOT_LEARN=1 or maya --speed-calibration learns it again)
+INFO prompt route: by the rates measured on this PC (2026-12-02: the CPU lane 10.49 us an expert-token, GPU 0 streams 123 us a MB; /storage/llm/sag-cardtest/var-test/hy4/hy4-prompt-route.txt)
+INFO saguaro-hy4: Hy4-flash, 42 layers, 512 experts (16 a token), context 32768, 15.4 GB of VRAM over 1 GPUs, loaded in 44.7 s
+INFO layers by GPU: GPU0:0-41
+INFO warmed up in 12.8 s (a prompt chunk, a token window, a draft)
+saguaro hy4 sessions: folder /storage/llm/sag-cardtest/rch5c/slots: 0 saved conversation(s)
+hy4: CUDA0: 704 MiB of VRAM free with everything loaded (the reserve 476 MiB)
+saguaro hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, PAUSE, WRAP, QUIT
+2026-12-02 17:31:21.895 [saguaro] INFO the latent cache in 8-bit rows (--kv q8)
+2026-12-02 17:31:21.895 [saguaro] INFO Engram: 4 layers, the table read from the disk a row at a time; norm eps 1.1920929e-07; row scales none
+2026-12-02 17:31:21.895 [saguaro] INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%), the rest on 8 CPU threads from the model's file
+2026-12-02 17:31:21.895 [saguaro] INFO HY4_HOT: the experts in VRAM follow the answers' routing (placed by Saguaro's shipped scores), moved between requests only - an answer runs on one placement; its file kept as it is (HY4_HOT_LEARN=1 or maya --speed-calibration learns it again)
+2026-12-02 17:31:21.895 [saguaro] INFO prompt route: by the rates measured on this PC (2026-12-02: the CPU lane 10.49 us an expert-token, GPU 0 streams 123 us a MB; /storage/llm/sag-cardtest/var-test/hy4/hy4-prompt-route.txt)
+2026-12-02 17:31:21.896 [saguaro] INFO saguaro-hy4: Hy4-flash, 42 layers, 512 experts (16 a token), context 32768, 15.4 GB of VRAM over 1 GPUs, loaded in 44.7 s
+2026-12-02 17:31:21.896 [saguaro] INFO layers by GPU: GPU0:0-41
+2026-12-02 17:31:21.896 [saguaro] INFO warmed up in 12.8 s (a prompt chunk, a token window, a draft)
+2026-12-02 17:31:21.896 [saguaro] sessions: folder /storage/llm/sag-cardtest/rch5c/slots: 0 saved conversation(s)
+2026-12-02 17:31:21.938 [saguaro] thinking level when a request names none: high
+2026-12-02 17:31:21.938 [saguaro] thinking budget: 32768 tokens (then the answer)
+2026-12-02 17:31:21.938 [saguaro] model management: on (/models/load, /models/unload, /models/sse)
+ready: http://127.0.0.1:8091/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, context 32768 tokens)
+       open http://127.0.0.1:8091/ in a browser to chat; close this window to stop the model
+2026-12-02 17:31:34.082 [saguaro] reading the prompt: 3,005 tokens, 10 s so far
+2026-12-02 17:31:44.082 [saguaro] reading the prompt: 3,005 tokens, 20 s so far
+2026-12-02 17:31:46.362 [saguaro] reading the prompt: 2,048 of 3,005 tokens, 22 s so far
+2026-12-02 17:31:47.363 [saguaro] reading the prompt: 2,048 of 3,005 tokens, 23 s so far
+2026-12-02 17:31:48.363 [saguaro] reading the prompt: 2,048 of 3,005 tokens, 24 s so far
+2026-12-02 17:31:49.364 [saguaro] reading the prompt: 2,048 of 3,005 tokens, 25 s so far
+2026-12-02 17:31:50.365 [saguaro] reading the prompt: 2,048 of 3,005 tokens, 26 s so far
+2026-12-02 17:31:51.509 [saguaro] thinking: 4 of max 48 tokens, 5.3 tok/s, 27 s
+2026-12-02 17:31:52.550 [saguaro] thinking: 10 of max 48 tokens, 5.6 tok/s, 28 s
+2026-12-02 17:31:53.666 [saguaro] thinking: 17 of max 48 tokens, 5.9 tok/s, 30 s
+2026-12-02 17:31:54.914 [saguaro] thinking: 23 of max 48 tokens, 5.5 tok/s, 31 s
+2026-12-02 17:31:55.206 [saguaro] thinking reached its budget (23 tokens): closed, answering
+2026-12-02 17:31:56.058 [saguaro] answering: 29 of max 48 tokens, 5.5 tok/s, 32 s
+2026-12-02 17:31:57.198 [saguaro] answering: 34 of max 48 tokens, 5.3 tok/s, 33 s
+2026-12-02 17:31:58.214 [saguaro] answering: 41 of max 48 tokens, 5.5 tok/s, 34 s
+2026-12-02 17:31:58.792 [saguaro] done: 45 tokens in 35 s (5.6 tok/s) (stop, cancel=False), expert cache 26.7% hit
+saguaro hy4 serve: prompt 3005 tokens = 0 reused + 3005 read in 26679 ms (112.6 tok/s), 45 generated in 8030 ms (5.60 tok/s)
+saguaro hy4 serve: streamed: GPU 0: 58772 MB in 36.14 s of passes (33.01 s filling the bounce)
+saguaro hy4 sessions: saved a conversation of 3049 tokens (0.14 GB) in 0.0 s
+2026-12-02 17:31:58.850 [saguaro] sessions: saved a conversation of 3049 tokens (0.14 GB) in 0.0 s
+2026-12-02 17:32:00.016 [saguaro] reading the prompt: 24 of 25 tokens, 1 s so far
+2026-12-02 17:32:01.086 [saguaro] thinking: 10 of max 40 tokens, 9.9 tok/s, 2 s
+2026-12-02 17:32:02.181 [saguaro] thinking: 19 of max 40 tokens, 9.0 tok/s, 3 s
+2026-12-02 17:32:02.307 [saguaro] thinking reached its budget (19 tokens): closed, answering
+2026-12-02 17:32:03.169 [saguaro] done: 28 tokens in 4 s (9.0 tok/s) (stop, cancel=False), expert cache 31.8% hit
+saguaro hy4 serve: prompt 25 tokens = 3 reused + 22 read in 1247 ms (17.6 tok/s), 28 generated in 3094 ms (9.05 tok/s)
+2026-12-02 17:32:06.203 [saguaro] stopping (SIGTERM): the engine ends
+saguaro hy4: HY4_HOT: 37 swaps in 2 rounds, 0.01 s; the generated tokens' routes of the CPU-lane layers 28.7% in VRAM
+2026-12-02 17:32:14.558 [saguaro] sampling defaults from the config: temperature=0.9, top_p=1.0
+loading the model (the first start takes a minute or two) ...
+2026-12-02 17:32:14.558 [saguaro] starting the engine: reading the model's weights ...
+saguaro hy4: GPU0 opened: AMD Radeon RX 9070 XT, gfx1201, 17.1 GB total, 16.8 GB free
+saguaro hy4: GPU0 VRAM budget: 0.93 GB placed, 3.68 GB reserved, 12.16 GB left of the 16.78 GB free at the open
+INFO the latent cache in 8-bit rows (--kv q8)
+INFO Engram: 4 layers, the table read from the disk a row at a time; norm eps 1.1920929e-07; row scales none
+INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%), the rest on 8 CPU threads from the model's file
+INFO HY4_HOT: the experts in VRAM follow the answers' routing (placed by Saguaro's shipped scores), moved between requests only - an answer runs on one placement; its file kept as it is (HY4_HOT_LEARN=1 or maya --speed-calibration learns it again)
+INFO prompt route: by the rates measured on this PC (2026-12-02: the CPU lane 10.49 us an expert-token, GPU 0 streams 123 us a MB; /storage/llm/sag-cardtest/var-test/hy4/hy4-prompt-route.txt)
+INFO saguaro-hy4: Hy4-flash, 42 layers, 512 experts (16 a token), context 32768, 15.4 GB of VRAM over 1 GPUs, loaded in 1.5 s
+INFO layers by GPU: GPU0:0-41
+INFO warmed up in 2.9 s (a prompt chunk, a token window, a draft)
+saguaro hy4 sessions: folder /storage/llm/sag-cardtest/rch5c/slots: 1 saved conversation(s)
+hy4: CUDA0: 704 MiB of VRAM free with everything loaded (the reserve 476 MiB)
+saguaro hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, PAUSE, WRAP, QUIT
+2026-12-02 17:32:18.902 [saguaro] INFO the latent cache in 8-bit rows (--kv q8)
+2026-12-02 17:32:18.902 [saguaro] INFO Engram: 4 layers, the table read from the disk a row at a time; norm eps 1.1920929e-07; row scales none
+2026-12-02 17:32:18.902 [saguaro] INFO CPU lane: 2501 of 20992 routed experts in VRAM (12%), the rest on 8 CPU threads from the model's file
+2026-12-02 17:32:18.902 [saguaro] INFO HY4_HOT: the experts in VRAM follow the answers' routing (placed by Saguaro's shipped scores), moved between requests only - an answer runs on one placement; its file kept as it is (HY4_HOT_LEARN=1 or maya --speed-calibration learns it again)
+2026-12-02 17:32:18.902 [saguaro] INFO prompt route: by the rates measured on this PC (2026-12-02: the CPU lane 10.49 us an expert-token, GPU 0 streams 123 us a MB; /storage/llm/sag-cardtest/var-test/hy4/hy4-prompt-route.txt)
+2026-12-02 17:32:18.902 [saguaro] INFO saguaro-hy4: Hy4-flash, 42 layers, 512 experts (16 a token), context 32768, 15.4 GB of VRAM over 1 GPUs, loaded in 1.5 s
+2026-12-02 17:32:18.902 [saguaro] INFO layers by GPU: GPU0:0-41
+2026-12-02 17:32:18.902 [saguaro] INFO warmed up in 2.9 s (a prompt chunk, a token window, a draft)
+2026-12-02 17:32:18.902 [saguaro] sessions: folder /storage/llm/sag-cardtest/rch5c/slots: 1 saved conversation(s)
+2026-12-02 17:32:18.935 [saguaro] thinking level when a request names none: high
+2026-12-02 17:32:18.935 [saguaro] thinking budget: 32768 tokens (then the answer)
+2026-12-02 17:32:18.935 [saguaro] model management: on (/models/load, /models/unload, /models/sse)
+ready: http://127.0.0.1:8091/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, context 32768 tokens)
+       open http://127.0.0.1:8091/ in a browser to chat; close this window to stop the model
+saguaro hy4 sessions: read back a saved conversation of 3005 tokens in 0.0 s
+2026-12-02 17:32:19.275 [saguaro] sessions: read back a saved conversation of 3005 tokens in 0.0 s
+2026-12-02 17:32:20.313 [saguaro] thinking: 9 of max 48 tokens, 21.4 tok/s, 1 s
+2026-12-02 17:32:21.178 [saguaro] thinking reached its budget (23 tokens): closed, answering
+2026-12-02 17:32:21.331 [saguaro] answering: 27 of max 48 tokens, 18.8 tok/s, 2 s
+2026-12-02 17:32:21.652 [saguaro] done: 33 tokens in 2 s (18.8 tok/s) (stop, cancel=False), expert cache 26.3% hit
+saguaro hy4 serve: prompt 3041 tokens = 3005 reused + 36 read in 630 ms (57.2 tok/s), 33 generated in 1760 ms (18.75 tok/s)
+saguaro hy4 serve: streamed: GPU 0: 10422 MB in 1.43 s of passes (0.58 s filling the bounce)
+2026-12-02 17:32:21.697 [saguaro] stopping (SIGTERM): the engine ends
+saguaro hy4 sessions: saved a conversation of 3073 tokens (0.15 GB) in 0.0 s
+saguaro hy4: HY4_HOT: 5 swaps in 1 rounds, 0.00 s; the generated tokens' routes of the CPU-lane layers 26.4% in VRAM
+2026-12-02 17:32:22.085 [saguaro] sessions: saved a conversation of 3073 tokens (0.15 GB) in 0.0 s

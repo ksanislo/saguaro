@@ -1,0 +1,11 @@
+2026-12-02 17:24:23 MST tree 9cc0c1797 test merge h5-hy4-stream-saves
+2026-12-02 17:24:36 MST HIP build rc=0
+2026-12-02 17:25:06 MST health: {"status": "ok", "max_context": 32768, "model": "Hy4-Flash-Maya-S-IQ2_S", "max_text_file": 524288, "
+2026-12-02 17:25:06 MST flags: INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0 in 2.4 s|INFO warmed up in 11.7 s (a prompt chunk, a token window, a draft)|saguaro hy4 sessions: folder /storage/llm/sag-cardtest/rch5/slots: 0 saved conversation(s)|2026-12-02 17:25:06.383 [saguaro] INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0 in 2.4 s|
+2026-12-02 17:25:29 MST turn 1: {"content": "The reference is a long, repetitive sequence of the NATO phonetic alphabet words from alpha through juliet.", "finish": "stop", "usage": 
+2026-12-02 17:25:58 MST health: {"status": "ok", "max_context": 32768, "model": "Hy4-Flash-Maya-S-IQ2_S", "max_text_file": 524288, "
+2026-12-02 17:26:14 MST turn 2 after restart: {"content": "Repeated NATO phonetic alphabet sequence.", "finish": "stop", "usage": {"prompt_tokens": 3041, "completion_tokens": 32, "total_tokens": 3073, "prompt_tokens_details": {"cached_tokens": 0}
+2026-12-02 17:26:14 MST saves: 0 files; log: 2026-12-02 17:25:06.383 [saguaro] sessions: folder /storage/llm/sag-cardtest/rch5/slots: 0 saved conversation(s)|saguaro hy4 sessions: folder /storage/llm/sag-cardtest/rch5/slots: 0 saved conversation(s)|2026-12-02 17:25:54.854 [saguaro] sessions: folder /storage/llm/sag-cardtest/rch5/slots: 0 saved conversation(s)|
+2026-12-02 17:26:14 MST errors /storage/llm/sag-cardtest/rch5/engine.log:0 /storage/llm/sag-cardtest/rch5/server.log:0 
+2026-12-02 17:29:56 MST Q4 back on :8080; h5 done
+2026-12-02 17:30:04 MST CLAIM removed, :8091 closed
