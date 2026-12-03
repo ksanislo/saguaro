@@ -18839,7 +18839,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // drain_jobs. Only this gate had no wake-up: it polled br_turn every 500 us and its hold counter
             // (br_holds) had lost both its decrement and its reader, so the pump could not see a parked stage either -
             // a wait whose signal was never wired. It is now a condition-variable wait signalled by every br_turn
-            // change (br_gate below), with br_holds counting parked stages for real; every other wait in the list is
+            // change (the br_gate static above), with br_holds counting parked stages for real; every other wait in the list is
             // named for the stall report (strata::core::progress_wait).
             if (br_dec_windows > 0 && !sp.between_chunks)
                 for (int k = 0; k < n_pipe; ++k)   // every stage, between its chunks: wait out a decode turn (bounded)
