@@ -1794,12 +1794,44 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             const long long v = std::strtoll(l.c_str() + p + 5, nullptr, 10);
             return v > 0 ? v : -1;
         };
+        // (the queued GEN lines a shutdown leaves behind never see a conversation: answer each where it sits with
+        //  the refusal pair admit's refuse gives - serve/server.py drains every caller's queue for its DONE
+        //  (serve/server.py:2694-2717) and would otherwise wait DRAIN_S for a line that never comes and then say
+        //  "the engine did not say it had ended")
+        auto refuse_queued = [&](const std::string& wl) {
+            ServeReq r;
+            const bool geni = wl.rfind("GENI ", 0) == 0;
+            if (!parse_serve_gen(wl, r) || (geni && r.file.empty())) {
+                std::printf("ERR %lld bad GEN syntax\nDONE %lld 0 0 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.rid);
+                std::fflush(stdout);
+                return;
+            }
+            if (r.rid <= 0) {   // (the same answer admit gives a GEN without rid=<id>: nothing to track, no DONE)
+                std::printf("ERR 0 --parallel needs rid=<id> on every GEN\n");
+                std::fflush(stdout);
+                return;
+            }
+            std::printf("ERR %lld the engine is shutting down\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid,
+                        r.rid, r.ids.size());
+            std::fflush(stdout);
+        };
+        // (every queued line, with its pending mark released: the request it waits for is never coming)
+        auto drain_waiting_refused = [&] {
+            while (!waiting.empty()) {
+                const std::string wl = waiting.front();
+                waiting.pop_front();
+                const long long pr = rid_of_line(wl);
+                if (pr > 0) in.unmark_pending(pr);
+                refuse_queued(wl);
+            }
+        };
         bool quit_seen = false;   // (QUIT: stop every request, drain their DONEs, then end - the server reads them)
         auto handle_line = [&](const std::string& l) -> int {   // 0 ok, 3 GPU fault (admit's restore)
             if (l == "QUIT") {
                 // (serve/server.py's close() writes a bare STOP then QUIT and reads the DONEs before it waits for
                 //  the process - so QUIT stops every request (the STOP already armed their cuts) and the loop keeps
-                //  turning until each has written its DONE, rather than leaving mid-air like a signal would)
+                //  turning until each has written its DONE, rather than leaving mid-air like a signal would.  The
+                //  GEN lines still queued get their ERR + DONE cancel at the loop's top, not a conversation)
                 quit_seen = true;
                 in.stop_all_and_arm();
                 return 0;
@@ -1847,7 +1879,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 if (g_sig_quit.load()) break;
             }
             if (rc == 3 || g_sig_quit.load()) break;
-            if (quit_seen && acts.empty()) break;      // (every request had its turn and wrote its DONE)
+            if (quit_seen) {
+                // (QUIT: the GEN lines still queued behind the live ones never get a conversation - answer each
+                //  with its ERR + DONE cancel pair now, so every caller's drain finds the line it waits for)
+                drain_waiting_refused();
+                if (acts.empty()) break;               // (every request had its turn and wrote its DONE)
+            }
             bool progress = false;
             for (size_t i = 0; i < acts.size(); ++i) { // answers: one step (its own round) every live request
                 Act& a = *acts[i];
