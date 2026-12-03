@@ -31,6 +31,10 @@ struct Progress {
     /// the stall report print it, so the next "finishing the chunk" line names its primitive.
     std::atomic<const char*> waiting{nullptr};
     std::atomic<int64_t> waiting_since_ms{0};   ///< when the named wait began (steady ms; 0: none)
+    /// B1: a wait parked past half the watchdog's limit says so once, from the watchdog thread, and clears on the
+    /// wait's end: a long but legitimate park (#2065's paging card drains a stream slowly) gets named at 30 s of
+    /// silence and still gets its full 60; a lost wake-up is identified by name while it is still killable.
+    std::atomic<bool> waiting_said{false};
 };
 
 inline int64_t progress_now_ms() {
@@ -72,11 +76,13 @@ inline void progress_wait(const char* what) {
     Progress& p = progress();
     p.waiting.store(what, std::memory_order_relaxed);
     p.waiting_since_ms.store(progress_now_ms(), std::memory_order_relaxed);
+    p.waiting_said.store(false, std::memory_order_relaxed);   // (a new wait is a new thing to say)
 }
 inline void progress_wait_end() {
     Progress& p = progress();
     p.waiting.store(nullptr, std::memory_order_relaxed);
     p.waiting_since_ms.store(0, std::memory_order_relaxed);
+    p.waiting_said.store(false, std::memory_order_relaxed);
 }
 /// RAII around one parked wait (a future's get(), a stream sync, a gate, a queue drain).
 struct ProgressWait {
