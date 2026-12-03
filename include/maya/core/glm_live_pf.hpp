@@ -20,7 +20,8 @@
 // calls this), and bit-identical answers with it on (the tiers, the tables and the plans are untouched).
 //
 // Switches (read by the engine, said at start): SAGUARO_GLM_IDLE_PREFETCH=1 opts in (default off);
-// _RATE (experts/s) and _BURST (experts) bound the link, _MAX the hands one pass (default 2 / 32 / 8),
+// _RATE (experts/s) and _BURST (experts) bound the link, _MAX the hands one pass (default 275 / 32 / 8,
+// the rate and burst chaining to their CONV_PREFETCH settings),
 // _LAYER caps one layer's share a pass (default 2, 0 = no cap), _LOG says a line every N copies (default 512).
 #pragma once
 
@@ -48,9 +49,9 @@ struct LivePfHand {
 
 // the card's one link-credit bucket, experts: what a pass after waiting `dt` seconds (already clamped to the
 // caller's dt_max by its caller) may spend - `prev` plus dt x `rate`, capped at `burst` (> 0: the cap; <= 0: none);
-// `kick` is a floor for the pass that starts something new (the engine keeps its prompt-read kick on the boundary
-// arm).  rate <= 0: no credit grows (a dt of 0 keeps what there was: two calls at one instant spend the same bucket
-// once).
+// `kick` is a floor for the pass that starts something new - the engine computes its prompt-read kick inline on the
+// boundary arm and no caller passes this today, it is here for the arm that would spend the bucket on a start.
+// rate <= 0: no credit grows (a dt of 0 keeps what there was: two calls at one instant spend the same bucket once).
 inline double live_pf_credit(double prev, double dt, double rate, double burst, double kick = 0.0) {
     double c = prev;
     if (rate > 0.0 && dt > 0.0) c += dt * rate;

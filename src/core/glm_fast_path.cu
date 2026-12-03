@@ -1116,8 +1116,8 @@ bool Glm5Model::fast_setup(std::string& err) {
                                  "the copy at %s, %s blocks, %s\n", dev_, F->max_pf,
                          std::atoi(pn) > F->max_pf ? " (SAGUARO_GLM_PREFETCH_N is at most 2)" : "",
                          at != nullptr && (std::strcmp(at, "fetch") == 0 || std::strcmp(at, "cpu") == 0) ? at : "route",
-                          bl != nullptr ? bl : "half the SMs'",
-                          rk != nullptr ? (std::string("prediction ranks 1-") + rk).c_str() : "any prediction rank");
+                         bl != nullptr ? bl : "half the SMs'",
+                         rk != nullptr ? (std::string("prediction ranks 1-") + rk).c_str() : "any prediction rank");
         }
     }
     // SAGUARO_GLM_IDLE_PREFETCH (X8): said at start too - the service thread's idle pass needs no buffers of its own
