@@ -504,7 +504,7 @@ class RealStaticPage(unittest.TestCase):
         # would report it as one, so probe the route first and skip when nothing arrives. A chromium that
         # hangs past the probe's timeout is precisely the pathological browser this probe exists to
         # tolerate, so it skips too (REVIEW-RESULT finding 3) - it must not escape as a test error.
-        preflight = Path(tempfile.gettempdir()) / "page-load-preflight"
+        preflight = Path(tempfile.mkdtemp(prefix="page-load-preflight-"))   # unique: two concurrent suite runs
         try:
             probe = subprocess.run([browser, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
                                     f"--user-data-dir={preflight}",
