@@ -273,7 +273,8 @@ def main(argv=None) -> int:
     key_note = ""
     if a.key_file:
         try:
-            key = open(a.key_file, encoding="utf-8-sig").read().strip()      # read once; never echoed
+            with open(a.key_file, encoding="utf-8-sig") as f:                # read once; never echoed
+                key = f.read().strip()
         except OSError as e:
             print(f"FAIL {base}: [{how}] the key file {a.key_file} cannot be read: {e}")
             return 1
