@@ -2853,6 +2853,12 @@ void Model::check_route_and_fault(const char* stage) {
         throw GpuFaultError(std::string("GPU kernel launch fault in ") + stage + " (first fault: " +
                             hy4::k::first_fault() + ")");
     }
+    // The graph fast path (SAGUARO_LING_DECODE_GRAPH) takes the per-token stream drain out of the decode step:
+    // the fault word's D2H is enqueued and left in flight, and its answer - the sampler (argmax / the logits
+    // copy; transfer_x on a layer split) has drained s by the time the next call here reads it - is judged one
+    // step late. A router NaN still takes the engine down the same way, one token later; normal tokens never
+    // stop the card to ask. Prefill and the window path keep the immediate check.
+    const bool defer = decode_graph_wanted() && !o_.tp && std::strcmp(stage, "decode") == 0;
     for (auto& gp : gpus_) {
         set_dev(gp.dev);
         const cudaError_t le = cudaGetLastError();
@@ -2860,6 +2866,20 @@ void Model::check_route_and_fault(const char* stage) {
             throw GpuFaultError(std::string("CUDA fault in ") + stage + " (last kernel: " +
                                 (last_kernel_.empty() ? stage : last_kernel_) + "): " + cudaGetErrorString(le));
         }
+        if (defer) {
+            if (gp.route_err_pending && *gp.h_route_err != 0) {
+                gp.route_err_pending = false;
+                *gp.h_route_err = 0;
+                CK(cudaMemsetAsync(gp.d_route_err, 0, sizeof(int), gp.s));
+                CK(cudaStreamSynchronize(gp.s));
+                throw RouteError(std::string("router produced NaN/Inf or out-of-range expert id during ") + stage +
+                                 " (read one step late - the graph fast path's deferred fault check)");
+            }
+            CK(cudaMemcpyAsync(gp.h_route_err, gp.d_route_err, sizeof(int), cudaMemcpyDeviceToHost, gp.s));
+            gp.route_err_pending = true;
+            continue;
+        }
+        gp.route_err_pending = false;   // (this path reads the word itself, right below)
         CK(cudaMemcpyAsync(gp.h_route_err, gp.d_route_err, sizeof(int), cudaMemcpyDeviceToHost, gp.s));
         CK(cudaStreamSynchronize(gp.s));
         if (*gp.h_route_err != 0) {
