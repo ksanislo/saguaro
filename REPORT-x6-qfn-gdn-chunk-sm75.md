@@ -128,7 +128,9 @@ Files changed on this branch: `engines/qfn/include/strata/prefill/gdn_chunk_sm75
    (`build_hip.sh`) - both changed CUDA TUs (`kernels.cu`, and via it the `.cuh`;
    `gdn_rec_parity.cu` includes the same `.cuh`); a sm_90/sm_75 + PRE75 TU compile
    spot-check covers the extraction (step 1 touched CUDA sources this box cannot
-   compile). The P40/sm_61 build needs CUDA 12.x.
+   compile). The P40/sm_61 build needs CUDA 12.x. The **full ctest on the card box**
+   belongs to this gate too: `pool_tasks_test` / `pool_cores_test` (the two failures
+   of §4, this container's NUMA shape) must show green there (review nit).
 2. **Parity**: `gdn_rec_parity` on a T4 - the bit checks (T = 1..4099), the sm75
    chunked checks at 2048/8192/32768 within 1e-4 of `gdn_rec_kh_kernel` (output and
    state, plus the non-finite poison check), and `--bench` for the per-token times.
