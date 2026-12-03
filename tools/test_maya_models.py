@@ -381,6 +381,47 @@ class DraftChoice(unittest.TestCase):
                          "f3569acb7f9cee95e66d24442d75536eb00ab842/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf")
         self.assertEqual(len(d["sha256"]), 64)
 
+    def test_the_sub80_switch_defaults_off(self):
+        """dflash_test_allowed: unset / "" / "0" are off; anything else is on."""
+        with patch.dict(maya.os.environ, {}, clear=True):
+            self.assertFalse(maya.dflash_test_allowed())             # unset
+        for val in ("", "0", "  "):
+            with patch.dict(maya.os.environ, {"SAGUARO_GLM_DFLASH_TEST": val}, clear=True):
+                self.assertFalse(maya.dflash_test_allowed(), f"{val!r} should be off")
+        for val in ("1", "on", "yes"):
+            with patch.dict(maya.os.environ, {"SAGUARO_GLM_DFLASH_TEST": val}, clear=True):
+                self.assertTrue(maya.dflash_test_allowed(), f"{val!r} should be on")
+
+    def test_off_the_setup_still_forces_mtp_below_sm80_and_on_hip(self):
+        """Switch off (the default): the two forced-"mtp" returns fire, choose is never asked - bit-identical to
+        before the switch existed."""
+        with patch.dict(maya.os.environ, {}, clear=True), patch.object(maya, "choose",
+                                                                       side_effect=AssertionError("asked")):
+            self.assertEqual(self.choose({"draft": "dflash2"}, pc={"backend": "cuda", "archs": [70]}, yes=False), "mtp")
+            self.assertEqual(self.choose({}, pc={"backend": "cuda", "archs": [86, 75]}, yes=False), "mtp")
+            rx = {"arch": "gfx1201", "name": "Radeon RX 9070 XT", "vram_gb": 16}
+            self.assertEqual(self.choose({"draft": "dflash2"}, pc={"backend": "hip", "gpus": [rx]}, yes=False), "mtp")
+
+    def test_on_a_card_below_sm80_is_asked(self):
+        """Switch on: a Pascal / Volta / Turing rig reaches the drafting question, so a hand --draft or an answer can
+        pick DFlash2 there; a --yes setup still keeps the default (mtp)."""
+        env = {"SAGUARO_GLM_DFLASH_TEST": "1"}
+        with patch.dict(maya.os.environ, env, clear=False):
+            with patch.object(maya, "choose", return_value=1):        # the operator picks DFlash2
+                self.assertEqual(self.choose({}, pc={"backend": "cuda", "archs": [70]}, yes=False), "dflash2")
+            with patch.object(maya, "choose", return_value=0):        # and can keep MTP
+                self.assertEqual(self.choose({}, pc={"backend": "cuda", "archs": [75]}, yes=False), "mtp")
+            self.assertEqual(self.choose({"draft": "mtp"}, pc={"backend": "cuda", "archs": [70]}), "mtp")  # --yes: default
+
+    def test_on_a_hip_gpu_is_asked(self):
+        """Switch on: a discrete RDNA4 card reaches the question too (the drafter runs on the RDNA GEMVs), and
+        --draft dflash2 still short-circuits ahead of the switch."""
+        rx = {"arch": "gfx1201", "name": "Radeon RX 9070 XT", "vram_gb": 16}
+        with patch.dict(maya.os.environ, {"SAGUARO_GLM_DFLASH_TEST": "1"}, clear=False):
+            with patch.object(maya, "choose", return_value=1):
+                self.assertEqual(self.choose({}, pc={"backend": "hip", "gpus": [rx]}, yes=False), "dflash2")
+            self.assertEqual(self.choose({}, pc={"backend": "hip", "gpus": [rx]}, draft="dflash2"), "dflash2")
+
 
 class Exl3Download(unittest.TestCase):
     """turboderp's EXL3 quant: every file of its branch downloaded and checked by size

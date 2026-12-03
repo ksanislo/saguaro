@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tools/card_tests/test_card_checks.py - the four card checks' argument handling and their PASS/FAIL
-parsing, on CPU, with no card, no server and no GPU (PLAN-c1-card-checks).
+"""tools/card_tests/test_card_checks.py - the card checks' argument handling and their PASS/FAIL
+parsing, on CPU, with no card, no server and no GPU (PLAN-c1-card-checks, plus the X12 DFlash2-vs-MTP check).
 
     /opt/llm/saguaro/.venv/bin/python tools/card_tests/test_card_checks.py     (or python3)
 
@@ -30,13 +30,14 @@ import pause            # noqa: E402
 import save_restore     # noqa: E402
 import end_marker       # noqa: E402
 import elastic_start    # noqa: E402
+import dflash_vs_mtp    # noqa: E402
 
 
 # ---------------------------------------------------------------- the arguments and the config surgery
 
 class Arguments(unittest.TestCase):
     def test_every_tool_wants_a_config_and_a_port(self):
-        for tool in ("pause", "save-restore", "end-marker", "elastic-start"):
+        for tool in ("pause", "save-restore", "end-marker", "elastic-start", "dflash-vs-mtp"):
             for argv in ([tool], [tool, "cfg.json"], [tool, "cfg.json", "8091"]):
                 with self.subTest(tool=tool, argv=argv):
                     with self.assertRaises(SystemExit) as cm:
@@ -433,6 +434,104 @@ class ElasticParsing(unittest.TestCase):
         self.assertIsNone(elastic_start.vram_from_metrics({"gpu_map": None}))
 
 
+class DflashVsMtp(unittest.TestCase):
+    """tools/card_tests/dflash_vs_mtp.py: the two runs' args, and the verdict pinned by RECORDED engine logs - the
+    INFO drafter flags (src/program/generate.cpp `mtp=%d dflash=%d`) and the DONE draft counters
+    (`DONE generated prompt_tokens prompt_ms decode_ms finish accepted offered reused`)."""
+
+    CODE = "code answer"
+    CHAT = "chat answer"
+    ANS = [(CODE, "stop"), (CHAT, "stop")]
+
+    def dflash_log(self, gen1=210, gen2=90, off1=150, off2=55, acc1=120, acc2=40, dm1=4000.0, dm2=1500.0):
+        return ("INFO context=32768 engine_kind=glm-fast experts=1024 mtp=0 dflash=1 vision_lend=0\n"
+                f"DONE {gen1} 100 500.0 {dm1} stop {acc1} {off1} 0 0 0\n"
+                f"DONE {gen2} 40 300.0 {dm2} stop {acc2} {off2} 0 0 0")
+
+    def mtp_log(self, mtp=1, dflash=0):
+        return ("INFO context=32768 engine_kind=glm-fast mtp=%d dflash=%d\n"
+                "DONE 150 100 200.0 3000.0 stop 0 0 0 0 0\n"
+                "DONE 150 40 150.0 1500.0 stop 0 0 0 0 0" % (mtp, dflash))
+
+    def test_drop_flag_takes_the_value_or_drops_alone(self):
+        self.assertEqual(dflash_vs_mtp.drop_flag(["a", "--dflash", "x.gguf", "b"], "--dflash"), ["a", "b"])
+        self.assertEqual(dflash_vs_mtp.drop_flag(["a", "--dflash", "--parallel", "1"], "--dflash"),
+                         ["a", "--parallel", "1"])            # valueless: only the flag goes
+        self.assertEqual(dflash_vs_mtp.drop_flag(["a"], "--dflash"), ["a"])
+
+    def test_variant_args_drops_then_sets_dflash(self):
+        va = dflash_vs_mtp.variant_args(["--max-context", "32768", "--dflash", "/old/gg", "--parallel", "1"], "/new")
+        self.assertEqual(va["mtp"], ["--max-context", "32768", "--parallel", "1"])
+        self.assertEqual(va["dflash2"], ["--max-context", "32768", "--parallel", "1", "--dflash", "/new"])
+        self.assertNotIn("--dflash", va["mtp"])
+
+    def test_baseline_label_follows_the_gpu_count(self):
+        self.assertEqual(dflash_vs_mtp.baseline_label({"gpu": [0]}), "no drafting")   # one card: MTP block is off
+        self.assertEqual(dflash_vs_mtp.baseline_label({}), "no drafting")
+        self.assertEqual(dflash_vs_mtp.baseline_label({"gpu": [0, 1]}), "the MTP block")
+
+    def test_max_context_of_reads_both_spellings(self):
+        self.assertEqual(dflash_vs_mtp.max_context_of(["--max-context", "65536"]), 65536)
+        self.assertEqual(dflash_vs_mtp.max_context_of(["--ctx", "131072"]), 131072)
+        self.assertEqual(dflash_vs_mtp.max_context_of(["--parallel", "1"]), 32768)
+
+    def test_parse_facts_reads_the_drafter_and_the_draft_counters(self):
+        f = dflash_vs_mtp.parse_facts(self.dflash_log(), self.ANS)
+        self.assertEqual((f["mtp"], f["dflash"]), (0, 1))
+        self.assertEqual((f["generated"], f["drafts_offered"], f["drafts_accepted"]), (300, 205, 160))
+        self.assertTrue(f["answered"])
+        self.assertAlmostEqual(dflash_vs_mtp.tok_s(f), 300 / 5.5, places=3)
+        self.assertIsNone(dflash_vs_mtp.tok_s({"generated": 0, "decode_ms": 0}))
+
+    def test_parse_facts_not_answered_without_a_clean_stop(self):
+        f = dflash_vs_mtp.parse_facts(self.dflash_log(), [(self.CODE, "stop"), (self.CHAT, "length")])
+        self.assertFalse(f["answered"])
+        self.assertFalse(dflash_vs_mtp.parse_facts(self.dflash_log(), [("", "stop"), (self.CHAT, "stop")])["answered"])
+
+    def test_pass_drafted_and_answered(self):
+        ok, line = dflash_vs_mtp.compare(dflash_vs_mtp.parse_facts(self.mtp_log(), self.ANS),
+                                         dflash_vs_mtp.parse_facts(self.dflash_log(), self.ANS), "the MTP block")
+        self.assertTrue(ok, line)
+        self.assertIn("DFlash2 54.5 vs the MTP block 66.7 tok/s", line)   # 300/5.5 against 300/4.5
+        self.assertIn("answers match", line)
+
+    def test_fail_the_drafter_never_ran(self):
+        d = dflash_vs_mtp.parse_facts(self.dflash_log().replace("dflash=1", "dflash=0"), self.ANS)
+        ok, line = dflash_vs_mtp.compare(dflash_vs_mtp.parse_facts(self.mtp_log(), self.ANS), d, "the MTP block")
+        self.assertFalse(ok)
+        self.assertIn("did not run on this card", line)
+
+    def test_fail_loaded_but_never_proposed(self):
+        d = dflash_vs_mtp.parse_facts(self.dflash_log(off1=0, off2=0, acc1=0, acc2=0), self.ANS)
+        ok, line = dflash_vs_mtp.compare(dflash_vs_mtp.parse_facts(self.mtp_log(), self.ANS), d, "the MTP block")
+        self.assertFalse(ok)
+        self.assertIn("drafted no tokens", line)
+
+    def test_fail_proposals_never_kept(self):
+        d = dflash_vs_mtp.parse_facts(self.dflash_log(acc1=0, acc2=0), self.ANS)
+        ok, line = dflash_vs_mtp.compare(dflash_vs_mtp.parse_facts(self.mtp_log(), self.ANS), d, "the MTP block")
+        self.assertFalse(ok)
+        self.assertIn("never matched", line)
+
+    def test_fail_baseline_still_has_the_drafter(self):
+        m = dflash_vs_mtp.parse_facts(self.mtp_log(mtp=0, dflash=1), self.ANS)
+        ok, line = dflash_vs_mtp.compare(m, dflash_vs_mtp.parse_facts(self.dflash_log(), self.ANS), "the MTP block")
+        self.assertFalse(ok)
+        self.assertIn("--dflash was not dropped", line)
+
+    def test_fail_answers_differ_drafting_must_be_lossless(self):
+        d = dflash_vs_mtp.parse_facts(self.dflash_log(), [(self.CODE, "stop"), ("different", "stop")])
+        ok, line = dflash_vs_mtp.compare(dflash_vs_mtp.parse_facts(self.mtp_log(), self.ANS), d, "the MTP block")
+        self.assertFalse(ok)
+        self.assertIn("answers differ", line)
+
+    def test_answers_not_compared_when_a_side_failed(self):
+        d = dflash_vs_mtp.parse_facts(self.dflash_log(), [(self.CODE, "stop"), (self.CHAT, "length")])
+        ok, line = dflash_vs_mtp.compare(dflash_vs_mtp.parse_facts(self.mtp_log(), self.ANS), d, "the MTP block")
+        self.assertFalse(ok)                       # the unfinished DFlash2 run fails on its own
+        self.assertIn("not compared", line)
+
+
 class ToolHelp(unittest.TestCase):
     """--help describes the TOOL, not the helper (the nit: parse_common used cardrun's own docstring)."""
 
@@ -442,7 +541,8 @@ class ToolHelp(unittest.TestCase):
         for tool, phrase in (("pause", "pause check as a tool"),
                              ("save_restore", "save/restore check as a tool"),
                              ("end_marker", "end-marker check as a tool"),
-                             ("elastic_start", "elastic-start check as a tool")):
+                             ("elastic_start", "elastic-start check as a tool"),
+                             ("dflash_vs_mtp", "the X12 card check as a tool")):
             with self.subTest(tool=tool):
                 r = subprocess.run([sys.executable, f"tools/card_tests/{tool}.py", "--help"],
                                    capture_output=True, text=True, cwd=str(root), timeout=60)
@@ -454,7 +554,8 @@ class ToolHelp(unittest.TestCase):
 class ToolsCompile(unittest.TestCase):
     def test_the_card_check_modules_import_and_help(self):
         import py_compile
-        for f in ("cardrun.py", "pause.py", "save_restore.py", "end_marker.py", "elastic_start.py"):
+        for f in ("cardrun.py", "pause.py", "save_restore.py", "end_marker.py", "elastic_start.py",
+                  "dflash_vs_mtp.py"):
             py_compile.compile(str(Path(__file__).resolve().parent / f), doraise=True)
 
 
