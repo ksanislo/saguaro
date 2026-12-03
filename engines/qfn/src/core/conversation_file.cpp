@@ -1298,12 +1298,13 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
+    // the pick's index vector is the one thing allocated here; the peak is summed from it, so a refusal copies
+    // nothing (a pointer list for session_save_peak_bytes would be one more allocation before the answer is in)
     const std::vector<size_t> save = session_checkpoint_indexes(chain);
-    std::vector<const ConversationCheckpoint*> sel;
-    sel.reserve(save.size());
-    for (const size_t i : save) sel.push_back(&chain[i]);
-    if (admit && !admit(session_save_peak_bytes(sel, live), why)) return false;
-    for (const ConversationCheckpoint* c : sel) out.push_back(*c);
+    uint64_t checkpoints_bytes = 0;
+    for (const size_t i : save) checkpoints_bytes = sat_add(checkpoints_bytes, (uint64_t) chain[i].bytes());
+    if (admit && !admit(session_save_peak_bytes_total(checkpoints_bytes, live), why)) return false;
+    for (const size_t i : save) out.push_back(chain[i]);
     return true;
 }
 

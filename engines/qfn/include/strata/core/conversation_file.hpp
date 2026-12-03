@@ -257,9 +257,12 @@ uint64_t session_save_peak_bytes(const std::vector<const ConversationCheckpoint*
 // The same with the saved checkpoints' bytes summed by the caller (`checkpoints_bytes`): the two copies of all of
 // them, the base parts as above.  Saturating.  No allocation, for the RAM preflight's own probes.
 uint64_t session_save_peak_bytes_total(uint64_t checkpoints_bytes, const SessionSaveLive& live);
-// The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes; only when it
-// agrees is the deepest checkpoint copied into `out`.  On a refusal nothing was allocated, `out` is empty, `chain`
-// and the live state are untouched and no file was opened.  Not a reservation.
+// The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes of the set the
+// file would carry (session_checkpoint_indexes' pick, its bytes summed with no copies); only when it agrees are the
+// checkpoints copied into `out`.  On a refusal `out` is empty, `chain` and the live state are untouched and no file
+// was opened - the only thing allocated before the answer is the pick's small index vector.  A caller that must not
+// allocate at all asks instead with session_save_selected + session_save_peak_bytes_total (what the reclaim probe
+// does).  Not a reservation.
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);
