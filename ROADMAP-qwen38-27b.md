@@ -46,9 +46,9 @@ same file, land 35B's version first (the 35B roadmap's risk 1).
 
 | | **A: dense branch in the q36 driver** | **B: port Basalt's dense core** | **C: keep serving it on the llama.cpp q27 branches** |
 | :-- | :-- | :-- | :-- |
-| Parity | The q36 driver already speaks the serve protocol (`q36_engine.cu:3161-3164`: GEN/GENI + `--batch` BGEN/BGENI slots), holds per-session GDN state and K/V cells (`:1307`), runs MTP (`:2143-2147`), and the 35B plan prices every remaining feature once. | Now readable: the dense stack *is* a complete parity engine - batch windows over a `kBatch` row budget (`internal.hpp:26,327-341`), GDN commit on a side stream (`:212-216`), disk checkpoints and parked slots, idle sleep that hands back its whole GPU state (`qwen38-27b.md:165`), a second card that reads long prompts or later layers (`:82-149`). But it is Blackwell-only end to end (NVFP4 planes + FP4 activations, `internal.hpp:107-127`), it reads no `SAGUARO_*` env, speaks no Saguaro serve protocol, and would be a third engine beside Flash-Next and q36 - the same "write a third dense core" mistake the first pass rejected, now with its insides read. | Parity is a non-starter: one request at a time, no pause, no park, no GDN-aware save/restore, no elastic. It stays the bar, the fallback, and the ground truth (`tests/q35/q38check.py` lineage). |
+| Parity | The q36 driver already speaks the serve protocol (`q36_engine.cu:3161-3164`: GEN/GENI + `--batch` BGEN/BGENI slots), holds per-session GDN state and K/V cells (`:1455-1457`), runs MTP (`:2143-2147`), and the 35B plan prices every remaining feature once. | Now readable: the dense stack *is* a complete parity engine - batch windows over a `kBatch` row budget (`internal.hpp:26,327-341`), GDN commit on a side stream (`:212-216`), disk checkpoints and parked slots, idle sleep that hands back its whole GPU state (`qwen38-27b.md:165`), a second card that reads long prompts or later layers (`:82-149`). But it is Blackwell-only end to end (NVFP4 planes + FP4 activations, `internal.hpp:107-127`), it reads no `SAGUARO_*` env, speaks no Saguaro serve protocol, and would be a third engine beside Flash-Next and q36 - the same "write a third dense core" mistake the first pass rejected, now with its insides read. | Parity is a non-starter: one request at a time, no pause, no park, no GDN-aware save/restore, no elastic. It stays the bar, the fallback, and the ground truth (`tests/q35/q38check.py` lineage). |
 | T4 speed | Dense decode is bandwidth-bound: one token streams every resident weight byte. The q27 branch prices the bar exactly: llama.cpp's Q8_0 MMVQ retuned on T4 at **this model's per-device shapes** reaches ~246-269 GB/s (`q27-mmvq-turing.diff:244040-244043`), its par-launch + NCCL `-sm tensor` is the config we must beat (`q27-par-launch.diff:219210-219221`). Our sm_75 series made Flash-Next ~4x llama.cpp at Q4 / ~3.7x at Q8 on this box (`docs/DIVERGENCE.md:485`); the same bitwise kernels ride the dense branch. | Kernels cannot ship: Blackwell sm_120 + NVFP4 only. Porting its kernels to sm_75/sm_61 is the whole engine job with none of the parity credit. | It *is* the bar; the branch is ours, so its CUDA work is intake-able as a lesson, and only as a lesson - wrapping llama.cpp buys none of the parity rows. |
-| Drafting | MTP is in the file and the q36 driver runs it (greedy today; 35B P6 lands sampled MTP for both families). DFlash 2: **the 27B pack exists** - `z-lab/Qwen3.8-27B-DFlash2` (`basalt/qwen38-27b.md:9`); Basalt's block-drafter mechanics (`internal.hpp:28-30,376-419`) are the model logic for our P7. | The drafter is Blackwell-bound too. | MTP works (mangonel serves it); DFlash under `-sm tensor` stays the split-blocked story from the first pass. |
+| Drafting | MTP is in the file and the q36 driver runs it (greedy today; 35B P6 lands sampled MTP for both families). DFlash 2: **the 27B pack exists** - `z-lab/Qwen3.8-27B-DFlash2` (`basalt/qwen38-27b.md:9`); Basalt's block-drafter mechanics (`internal.hpp:28-30,376-419`) are the model logic for our P8. | The drafter is Blackwell-bound too. | MTP works (mangonel serves it); DFlash under `-sm tensor` stays the split-blocked story from the first pass. |
 | Pictures / video | q36 already has `--vision` + M-RoPE rows for the family (`q36_engine.cu:3762`, `:1202` rotary-offset accounting); the 27B's interleaved M-RoPE pair recipe is stated line-by-line in `basalt/qwen35/meta.hpp:96-102`. Video = the server's CPU frame decode (the shape Basalt chose, `qwen38-27b.md:156-159`). | Same features, wrong tree. | mtmd works today. |
 
 ## The model, and the shapes we can already name
@@ -85,8 +85,9 @@ what it must relax is the FFN shape (experts -> dense) and the prefix (`:976`).
 
 ## The hot paths, and which source's kernel runs on which card
 
-The plan's revision frame: five hot paths, each named at its current in-tree kernel,
-its reference-source kernel, and its status per target. sm_75 = T4 (the box the bar
+The plan's revision frame: the five hot paths (GDN shown twice - the decode step and
+the prompt scan are different kernel decisions), each named at its current in-tree
+kernel, its reference-source kernel, and its status per target. sm_75 = T4 (the box the bar
 was measured on), sm_61 = P40, HIP = RDNA3/4 (the qfn engine compiles the same .cu
 sources, `engines/qfn/CMakeLists.txt:74-79`; gfx906 rides a wave64 compat layer with
 `SAGUARO_HIP_GFX906`, same file). Metal is the Flash-Next core's engine only today:
@@ -111,8 +112,8 @@ a token - the dense model's largest per-token kernel count.
   path stay unchanged").
 - **Metal**: the Flash-Next engine's lane (`metal/src/engine/stream.cpp`), not the
   q35 driver's - P8.
-- Basalt: decode is the shared family kernel ("the GDN and attention kernels are
-  shared with Flash-Next", `basalt/qwen38-27b.md:27") - Blackwell; nothing to port.
+- Basalt: decode is the shared family kernel - "the GDN and attention kernels are
+  shared with Flash-Next" (`basalt/qwen38-27b.md:27`) - Blackwell; nothing to port.
 
 ### 2. GDN prompt (the 48-layer chunked scan)
 
@@ -153,8 +154,9 @@ a token - the dense model's largest per-token kernel count.
   with the parity rule the 35B gates use: same bits as f16 KV within the family's
   KL check, refused above it.
 - **sm_75 prompt**: q36's chunked softmax path (`k_attn_softmax16` `:440`,
-  `k_kv_f16` `:429`). The bar's answer is flash-attention with Turing MMA
-  (`fattn-mma-f16.cuh` hunks at `q27-mmvq-turing.diff:231547-231583`).
+  `k_kv_f16` `:429`). The bar's answer is flash-attention with Turing MMA - both
+  branch diffs carry that path's current form (`fattn-mma-f16.cuh` hunks at
+  `q27-mmvq-turing.diff:231547-231583`).
   PolyStrata takes the middle road this plan copies: reuse the llama.cpp flash
   kernel through a small shim (`polystrata/qwen35.cpp:1046`: `fattn_q8` /
   `fattn_f16`, `STRATA_FATTN=0` turns it off) - MIT, and it prices the gap against
@@ -185,8 +187,8 @@ a token - the dense model's largest per-token kernel count.
   SwiGLU/q8_1 stack's target.
 - **sm_61**: the named lane exists: `kernels/cuda/q8_sm60.cuh` (GP100 packed-plane
   Q8_0 GEMV, `SAGUARO_Q8_SM60=1`, ~137 -> 220-270 GB/s measured on PH402,
-  `:1-9`) - the P40 row of this table is that kernel at 17408 x 5120 shapes; IQ
-  quants ride `iq_kernels.cu`'s SIMT fallback.
+   `:1-9`) - the P40 dense rows ride that kernel at the 17408 x 5120 shapes; IQ
+   quants ride `iq_kernels.cu`'s SIMT fallback.
 - **HIP**: native_mmvq's GCN lane (RDNA3/4 are the q36 engine's measured cards,
   35B P1); gfx906 via the compat layer as configured (CMake `:74-79`), status per
   35B P7's honest-text rule.
@@ -226,7 +228,7 @@ a token - the dense model's largest per-token kernel count.
   speculative sampling that keeps drafts exactly on the model's distribution
   (`:28-30`, `qwen38-27b.md:70-80`), suffix draft, and it all reports identical
   greedy output with drafting on or off (`:77`) - the same identity rule our
-  MTP gates hold. DFlash 2 P7: the 27B pack exists (`z-lab/Qwen3.8-27B-DFlash2`,
+  MTP gates hold. DFlash 2 (P8): the 27B pack exists (`z-lab/Qwen3.8-27B-DFlash2`,
   `basalt/qwen38-27b.md:9`), the block-drafter mechanics exist in `engines/qfn`
   (`dflash2.cpp` lineage), and our TP owns both sides so the llama.cpp tensor-split
   block does not bind (first pass, unchanged).
@@ -250,8 +252,8 @@ device's subgraphs **and its rank of the NCCL AllReduce** (`GGML_META_PAR_LAUNCH
 `q27-par-launch.diff:219210-219221`), with two hard-earned facts: lazy CUDA module
 loading can deadlock a device spinning in AllReduce against a device still loading
 (it requires `CUDA_MODULE_LOADING=EAGER`, warn at `:219354`), and worker spinning
-was **no faster** on 4x T4 / Qwen3.8-27B at 2000 us (`:219219-219220` - the launch
-tax is per pass, not per spin). Its CUDA-graph chunking (512 ggml nodes per graph
+was **no faster** on 4x T4 / Qwen3.8-27B at 2000 us (`:219219-219220` - workers
+sleep at once by default: spinning buys nothing and costs n-1 busy cores). Its CUDA-graph chunking (512 ggml nodes per graph
 by default, `GGML_CUDA_GRAPH_CHUNK_SIZE`, `:235861-235862`) is the same
 launch-latency lever our per-member per-turn graphs take further. PDL exists in the
 branch but gates at Hopper (`:234760`): nothing to take for T4. Basalt's
@@ -288,7 +290,8 @@ the IQ3_S row is ours by default.
 Merge-sized; each names its CPU checks (one module at a time, headless) and its
 card rows - card work is the manager's via `tools/card_tests/` (`cardrun.py` /
 `SAGUARO_TEST_EXE` names the candidate engine). Land the 35B plan's P0 (Strata
-0.2.24 q36 intake) before P1 here; P2-P6 below share the 35B plan's P2-P6 parity
+0.2.24 q36 intake) before P1 here; the parity phases below (P4's batch/pause, P6's
+sessions/park/elastic, and the drafting rows of P3/P8) are the 35B plan's P2-P6
 work - one payment, both families.
 
 - **P0 - facts, files, the bar.** Pin the artifacts: the 27B GGUF listing and which
