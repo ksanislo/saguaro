@@ -64,6 +64,7 @@ import page_check as PC                                              # noqa: E40
 WAIT_S = 30                     # the wait for the app to draw (page_check's RENDER_S)
 GRACE_MS = 750                  # playwright's settle after the first frame: late console lines
 FAILED_RES = re.compile(r"failed to load resource", re.I)     # chromium's own wording of a dead request
+UNCAUGHT = re.compile(r"^\s*Uncaught\b")     # chromium's console copy of a throw - pageerror already has it
 
 # the main panels of the chat page, as serve/web writes them today (pinned by tools/card_tests/test_page_load.py):
 # the chat box (chat-view.js Composer), the model line (the greeting's ModelCard - the page opens on an empty chat)
@@ -227,8 +228,10 @@ def load_playwright(url: str, timeout: float) -> tuple[str, list[str], list[dict
             page = browser.new_page()
             page.on("pageerror", lambda e: errors.append(str(e)))
             # "Failed to load resource" lines are the network's copy of an event the response/requestfailed
-            # listeners already record - keeping them would count one break twice
-            page.on("console", lambda m: errors.append(m.text) if m.type == "error" and not FAILED_RES.search(m.text) else None)
+            # listeners already record, and an "Uncaught ..." line is the console's copy of the throw the
+            # pageerror listener records - keeping either would count one break twice (REVIEW-RESULT 2)
+            page.on("console", lambda m: errors.append(m.text) if m.type == "error"
+                    and not FAILED_RES.search(m.text) and not UNCAUGHT.match(m.text) else None)
             page.on("response", lambda r: failed.append({"url": r.url, "status": r.status}) if r.status >= 400 else None)
             page.on("requestfailed", lambda rq: failed.append({"url": rq.url, "error": rq.failure or "request failed"}))
             page.goto(url if urllib.parse.urlsplit(url).path else url + "/",

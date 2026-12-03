@@ -34,6 +34,10 @@ What is pinned here:
                    launch, leaking the process), a failing launch closes nothing, and a clean load returns
                    the (dom, [], [], "") tuple.
 
+  PlaywrightErrorDedup - one uncaught throw reaches playwright twice (the pageerror event AND chromium's
+                   console "Uncaught ..." line): the load counts it once, the way the network's copy of a
+                   dead request is already dropped - while a real console.error() still counts.
+
   Panels         - the three panel markers against what serve/web really writes today (a renamed root class
                    or link must trip here, not turn the smoke green over a page it no longer reads), the
                    near-miss class names that are not the panels, and the clean_shell recording drawing them.
@@ -239,47 +243,49 @@ class BrowserChoice(unittest.TestCase):
         self.assertEqual(PC.BROWSERS, ("chromium", "chromium-browser", "google-chrome"))
 
 
+@contextlib.contextmanager
+def stub_playwright(browser=None, launch_error=None):
+    """install a fake playwright.sync_api whose chromium.launch() hands back `browser` (or throws) -
+    this box has no playwright, so load_playwright is otherwise never runnable in a test."""
+    pw = mock.MagicMock()
+    pw.__enter__.return_value = pw
+    if launch_error is not None:
+        pw.chromium.launch.side_effect = launch_error
+    else:
+        pw.chromium.launch.return_value = browser
+    mod = types.ModuleType("playwright.sync_api")
+    mod.sync_playwright = mock.Mock(return_value=pw)
+    pkg = types.ModuleType("playwright")
+    pkg.sync_api = mod
+    names = ("playwright", "playwright.sync_api")
+    saved = {n: sys.modules.get(n) for n in names}
+    sys.modules.update({names[0]: pkg, names[1]: mod})
+    try:
+        yield
+    finally:
+        for n, old in saved.items():
+            if old is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = old
+
+
 class PlaywrightBrowserLeak(unittest.TestCase):
     """load_playwright over a stubbed playwright.sync_api (this box has no playwright, so the real one is
     never importable here): a launch() that succeeded but a new_page() that throws must still close the
     launched browser - the try/finally used to start after the launch (REVIEW-RESULT finding 2), and the
     exception still reaches check_page's fallback catch."""
 
-    @contextlib.contextmanager
-    def _stubbed_playwright(self, browser=None, launch_error=None):
-        """install a fake playwright.sync_api whose chromium.launch() hands back `browser` (or throws)."""
-        pw = mock.MagicMock()
-        pw.__enter__.return_value = pw
-        if launch_error is not None:
-            pw.chromium.launch.side_effect = launch_error
-        else:
-            pw.chromium.launch.return_value = browser
-        mod = types.ModuleType("playwright.sync_api")
-        mod.sync_playwright = mock.Mock(return_value=pw)
-        pkg = types.ModuleType("playwright")
-        pkg.sync_api = mod
-        names = ("playwright", "playwright.sync_api")
-        saved = {n: sys.modules.get(n) for n in names}
-        sys.modules.update({names[0]: pkg, names[1]: mod})
-        try:
-            yield
-        finally:
-            for n, old in saved.items():
-                if old is None:
-                    sys.modules.pop(n, None)
-                else:
-                    sys.modules[n] = old
-
     def test_a_throwing_new_page_still_closes_the_browser(self):
         browser = mock.MagicMock()
         browser.new_page.side_effect = RuntimeError("new_page exploded")
-        with self._stubbed_playwright(browser), self.assertRaises(RuntimeError):
+        with stub_playwright(browser), self.assertRaises(RuntimeError):
             PL.load_playwright("http://h:1", 1)
         browser.close.assert_called_once()
 
     def test_a_failing_launch_has_nothing_to_close(self):
         browser = mock.MagicMock()
-        with self._stubbed_playwright(launch_error=RuntimeError("no browser installed")), \
+        with stub_playwright(launch_error=RuntimeError("no browser installed")), \
              self.assertRaises(RuntimeError):
             PL.load_playwright("http://h:1", 1)
         browser.close.assert_not_called()
@@ -287,10 +293,56 @@ class PlaywrightBrowserLeak(unittest.TestCase):
     def test_launch_success_returns_the_clean_load(self):
         browser = mock.MagicMock()
         browser.new_page.return_value.content.return_value = '<div class="start"></div>'
-        with self._stubbed_playwright(browser):
+        with stub_playwright(browser):
             dom, errors, failed, problem = PL.load_playwright("http://h:1", 1)
         self.assertEqual((dom, errors, failed, problem), ('<div class="start"></div>', [], [], ""))
         browser.close.assert_called_once()
+
+
+class PlaywrightErrorDedup(unittest.TestCase):
+    """one uncaught throw reaches playwright TWICE - the pageerror event and chromium's console
+    "Uncaught ..." line - and the one line must count it once, the way the FAILED_RES filter already
+    counts a dead request once (REVIEW-RESULT finding 2): the console listener drops the console copies
+    of throws (pageerror owns them) and of failed resources, while real console.error()s still count."""
+
+    def _load_firing(self, events):
+        """load_playwright over the stub, firing (event, arg) pairs while the page "navigates"."""
+        browser = mock.MagicMock()
+        page = browser.new_page.return_value
+        page.content.return_value = '<div class="shell"></div>'
+
+        def fire(*_a, **_k):
+            handlers = {call.args[0]: call.args[1] for call in page.on.call_args_list}
+            for name, arg in events:
+                handlers[name](arg)
+
+        page.goto.side_effect = fire
+        with stub_playwright(browser):
+            return PL.load_playwright("http://h:1", 1)
+
+    @staticmethod
+    def _msg(text, type_="error"):
+        return types.SimpleNamespace(type=type_, text=text)
+
+    def test_one_throw_is_one_console_error(self):
+        # the same Uncaught TypeError seen as a pageerror AND as chromium's console line: counted once
+        dom, errors, failed, problem = self._load_firing([
+            ("pageerror", "TypeError: Cannot read properties of undefined (reading 'x')"),
+            ("console", self._msg("Uncaught TypeError: Cannot read properties of undefined (reading 'x')")),
+        ])
+        self.assertEqual(errors, ["TypeError: Cannot read properties of undefined (reading 'x')"])
+
+    def test_real_console_errors_still_count(self):
+        # a console.error() the app itself logs is no one else's copy - it stays, and in order;
+        # the "Failed to load resource" copy of a dead request stays dropped (the network owns it)
+        dom, errors, failed, problem = self._load_firing([
+            ("pageerror", "TypeError: boom"),
+            ("console", self._msg("Uncaught TypeError: boom")),
+            ("console", self._msg("the app logged its own problem")),
+            ("console", self._msg("Failed to load resource: the server responded with a status of 404")),
+            ("console", self._msg("a word of warning", "warning")),
+        ])
+        self.assertEqual(errors, ["TypeError: boom", "the app logged its own problem"])
 
 
 class CheckPage(unittest.TestCase):
