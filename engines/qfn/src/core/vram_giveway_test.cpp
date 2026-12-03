@@ -72,7 +72,9 @@ int main() {
     }
     {
         Policy p;
-        Decision d = p.decide(at(0, 10 * G, 3 * G), cache(10 * G));   // 1 GiB free: give 2 GiB
+        Decision d = p.decide(at(-1, 10 * G, 0), cache(10 * G));      // the first reading: 4 GiB free
+        check(d.act == Act::None && p.reserve_now() == 3 * G, "the configured reserve when the start left more");
+        d = p.decide(at(0, 10 * G, 3 * G), cache(10 * G));             // 1 GiB free: give 2 GiB
         check(d.act == Act::Give && d.target_b == 8 * G, "give 2 GiB");
         p.applied(d, 0, 10 * G, 8 * G);
         // the game exits: 6 GiB free -> room past reserve + margin, but the hold runs first
@@ -101,6 +103,18 @@ int main() {
         check(p.hold_now_s() == 45.0, "a long quiet stretch halves the hold");
     }
     {
+        // the engine's own late allocations took 600 MiB of the load's reserve: the first full-size reading's free
+        // VRAM is the reserve from then on - nothing given at the start, the others' growth past it is
+        Policy p;
+        Decision d = p.decide(at(0, 10 * G, 0, 3672 * M), cache(10 * G));
+        check(d.act == Act::None && p.reserve_now() == 2472 * M, "the first reading's free VRAM is the reserve");
+        d = p.decide(at(1, 10 * G, 1 * G, 3672 * M), cache(10 * G));
+        check(d.act == Act::Give && d.target_b == 9 * G, "others' 1 GiB is given back, the start's 600 MiB is not");
+        Policy q;   // never below the floor reserve
+        d = q.decide(at(0, 10 * G, 0, 5900 * M), cache(10 * G));
+        check(q.reserve_now() == 512 * M && d.act == Act::Give, "a first reading under the floor keeps the floor");
+    }
+    {
         Policy p;
         // room for less than a whole segment: no take; the last, shorter step of the arena is taken whole
         Cache k{9900 * M, 10 * G, 1 * G, 512 * M};
@@ -116,9 +130,11 @@ int main() {
         d = p.decide(s, cache(9 * G));
         check(d.act == Act::None && d.why == Why::NoReading, "no reading");
         // others unknown (-1): the free figure alone decides
+        Policy p2;
+        (void) p2.decide(at(69, 10 * G, 0), cache(10 * G));
         Sample u = at(70, 10 * G, 3 * G);
         u.others_b = -1;
-        d = p.decide(u, cache(10 * G));
+        d = p2.decide(u, cache(10 * G));
         check(d.act == Act::Give, "others unknown: free decides");
     }
     // ---- the fdinfo parser

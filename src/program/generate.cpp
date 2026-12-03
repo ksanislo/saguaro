@@ -3837,7 +3837,7 @@ static int glm_pack_generate(const Options& o) {
                     std::fprintf(stderr, "saguaro serve: VRAM give-way on CUDA%d: %s: %lld MiB free, %lld kept for the "
                                          "desktop%s%s: the expert pool %s %lld MiB (%lld -> %lld MiB)\n", m.dev_,
                                  d.act == gwns::Act::Give ? "other programs grew" : "the card has had room",
-                                 (long long) (d.free_b >> 20), (long long) (p.pol.config().reserve_b >> 20),
+                                 (long long) (d.free_b >> 20), (long long) (p.pol.reserve_now() >> 20),
                                  who.empty() ? "" : "; others: ", who.c_str(),
                                  d.act == gwns::Act::Give ? "gives" : "takes back",
                                  (long long) (std::abs(after - k.now_b) >> 20), (long long) (k.now_b >> 20),
@@ -3864,7 +3864,7 @@ static int glm_pack_generate(const Options& o) {
                         m.dev_, gwns::why_name(d.why), (long long) (after >> 20),
                         (long long) ((after + (int64_t) m.gw_away_) >> 20), (long long) (k.min_b >> 20),
                         (long long) (d.free_b >= 0 ? d.free_b >> 20 : -1), (long long) (p.total >> 20),
-                        (long long) (p.pol.config().reserve_b >> 20), (long long) (p.others >= 0 ? p.others >> 20 : -1),
+                        (long long) (p.pol.reserve_now() >> 20), (long long) (p.others >= 0 ? p.others >> 20 : -1),
                         p.pol.hold_now_s(), d.hold_left_s, (long long) p.pol.gives(), (long long) p.pol.takes(),
                         (long long) (p.gave >> 20), (long long) (p.took >> 20), p.smp_ok ? p.smp->kind_name() : "runtime",
                         top.empty() ? "-" : top.c_str());

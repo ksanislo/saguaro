@@ -14784,6 +14784,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // card k's cache takes up to `n` free budget chunks back and refills the slots they complete with its layers'
         // hottest experts the card does not hold; the card is quiet and nothing of its cache is lent
+        bool gw_take_fresh = false;   // SAGUARO_VRAM_GIVEWAY: take_back maps new driver chunks, not the slot budget's
         auto take_back = [&](size_t k, int64_t n) -> bool {
             Give& v = gv[k];
             strata::core::ExpertCache& xc = *v.cache;
@@ -14803,8 +14804,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t holes = 0;
             for (int64_t c = c0; c < c1; ++c) holes += r.mapped(c) ? 0 : 1;
             std::vector<strata::core::VmmChunk> got;
-            strata::core::qsa_slot_budget_take(v.dev, std::min(n, holes), got);
-            int64_t cend = c0, want = (int64_t) got.size();   // one run from the lowest hole, as many holes as chunks taken
+            if (!gw_take_fresh) strata::core::qsa_slot_budget_take(v.dev, std::min(n, holes), got);
+            // one run from the lowest hole, as many holes as chunks taken (fresh: map_range makes them)
+            int64_t cend = c0, want = gw_take_fresh ? std::min(n, holes) : (int64_t) got.size();
             while (cend < c1 && want > 0) want -= r.mapped(cend++) ? 0 : 1;
             if (strata::core::slot_give_guard_on())   // a hole the K/V handed out is not this budget's to refill
                 strata::core::slot_give_guard(v.cache, {v.gpath.c_str(), "maps budget chunks back into the cache",
@@ -15281,6 +15283,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     gwns::Config cf = base;
                     const int64_t later = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
                     cf.reserve_b = (reserve_env > 0 ? reserve_env : (k == 0 ? (int64_t) o.vram_reserve_mib : later)) << 20;
+                    cf.min_reserve_b = (int64_t) strata::core::vram::safe_floor_mib() << 20;   // (the paging floor)
                     c.pol = gwns::Policy(cf);
                     char bus[32] = "";
                     std::string why;
@@ -15290,10 +15293,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     c.smp_ok = c.smp->open(bus, self_pid, why);
                     std::fprintf(stderr, "saguaro serve: SAGUARO_VRAM_GIVEWAY on CUDA%d (%s): keeps %lld MiB free for the "
-                                         "desktop; gives the expert cache back at once as other programs grow, takes it "
-                                         "back after %.0f s of room past %lld MiB more; resizes through %s; reads the card "
+                                         "desktop (less if the start left less, never under %lld); gives the expert cache back at once as other "
+                                         "programs grow, takes it back after %.0f s of room past %lld MiB more; resizes through %s; reads the card "
                                          "through %s\n", c.dev, bus[0] ? bus : "-", (long long) (cf.reserve_b >> 20),
-                                 cf.hold_s, (long long) (cf.margin_b >> 20),
+                                 (long long) (cf.min_reserve_b >> 20), cf.hold_s, (long long) (cf.margin_b >> 20),
                                  gw_seg ? "--vram-elastic's segments" : "the give path's VMM arena",
                                  c.smp_ok ? why.c_str() : ("the runtime's free figure (" + why + ")").c_str());
                     gw.push_back(std::move(c));
@@ -15396,8 +15399,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                             ok = false;
                             e = "a prompt's loan is out";
                         } else {
-                            const uint64_t made = strata::core::qsa_slot_budget_add(v.dev, (uint64_t) (d.target_b - ck.now_b));
-                            if (made > 0) (void) take_back(c.k, (int64_t) (made / (uint64_t) G));
+                            gw_take_fresh = true;   // (new chunks straight from the driver: the slots' budget is not grown)
+                            (void) take_back(c.k, (d.target_b - ck.now_b) / G);
+                            gw_take_fresh = false;
                             after = rg.mapped_count() * G;
                             ok = after > ck.now_b;
                             if (!ok) e = std::string("the driver gave no VRAM: ") + strata::core::vmm_last_error();
@@ -15418,7 +15422,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                          "desktop%s%s: the expert cache %s %lld MiB (%lld -> %lld of %lld MiB, %lld of %lld "
                                          "slots%s) in %.0f ms%s\n", c.dev,
                                  d.act == gwns::Act::Give ? "other programs grew" : "the card has had room",
-                                 (long long) (d.free_b >> 20), (long long) (c.pol.config().reserve_b >> 20),
+                                 (long long) (d.free_b >> 20), (long long) (c.pol.reserve_now() >> 20),
                                  who.empty() ? "" : "; others: ", who.c_str(),
                                  d.act == gwns::Act::Give ? "gives" : "takes back",
                                  (long long) (std::abs(after - ck.now_b) >> 20), (long long) (ck.now_b >> 20),
@@ -15448,7 +15452,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         "top=%s\n", c.dev, gwns::why_name(d.why), (long long) (after >> 20), (long long) (ck.max_b >> 20),
                         (long long) (ck.min_b >> 20), (long long) live, (long long) full,
                         (long long) (d.free_b >= 0 ? d.free_b >> 20 : -1), (long long) (c.r.total_b >> 20),
-                        (long long) (c.pol.config().reserve_b >> 20),
+                        (long long) (c.pol.reserve_now() >> 20),
                         (long long) (c.r.others_b >= 0 ? c.r.others_b >> 20 : -1), c.pol.hold_now_s(), d.hold_left_s,
                         (long long) c.pol.gives(), (long long) c.pol.takes(), (long long) (c.gave_b >> 20),
                         (long long) (c.took_b >> 20), (long long) c.moved, gw_seg ? "segments" : "give_path",
@@ -15461,7 +15465,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (GwCard& c : gw) giveway_card(c, gives_only);
         };
         if (!gw.empty() && !gw_seg)
-            gw_settle = [&](size_t k) { for (GwCard& c : gw) if (c.k == k) giveway_card(c, false); };
+            gw_settle = [&](size_t k) {
+                if (std::this_thread::get_id() != vlen_thread) return;   // (an allocation hook may settle a card too)
+                for (GwCard& c : gw) if (c.k == k) giveway_card(c, false);
+            };
         // an admission into slot b (everything drained): it is trimmed to its new conversation and backed for it; when the
         // budget is short, idle slots give their memory back and drop the conversations they keep (parked reads last)
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)

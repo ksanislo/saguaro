@@ -4,7 +4,9 @@
 //
 // THE RULE.  The card keeps `reserve` bytes free for the desktop (the engine's --vram-reserve-mib, the setup's
 // display rule).  When other programs grow into that space the cache gives the difference back AT ONCE, in whole
-// segments, never below its floor (the prompt path's buffers).  It takes VRAM back only after the card has had room
+// segments, never below its floor (the prompt path's buffers).  The reserve it keeps is what the card had free at the
+// first full-size reading, when that is less (the engine's own late allocations - graphs, workspaces - came out of the
+// load's reserve; they are no other program's growth), never below `min_reserve` (the paging floor, vram_policy.hpp).  It takes VRAM back only after the card has had room
 // past reserve + margin for `hold` seconds in a row with the others not growing, at most `take_max` a round.  A give
 // that comes soon after a take (the other program wanted that VRAM after all) doubles the hold, up to `hold_max`; a
 // long quiet stretch halves it again.  No driver on either vendor pushes a signal, hence the sampling.
@@ -19,6 +21,7 @@ inline constexpr int64_t kMiB = int64_t(1) << 20;
 
 struct Config {
     int64_t reserve_b = 3072 * kMiB;        ///< free VRAM kept for the desktop
+    int64_t min_reserve_b = 512 * kMiB;     ///< ...at least, whatever the first reading found
     int64_t margin_b = 512 * kMiB;          ///< a take-back only maps VRAM free past reserve + margin (hysteresis)
     double hold_s = 45.0;                   ///< room must last this long before a take-back
     double hold_max_s = 600.0;              ///< the hold's ceiling after repeated give/take
@@ -88,6 +91,8 @@ public:
 
     const Config& config() const { return c_; }
     double hold_now_s() const { return hold_; }
+    /// The reserve in force: the configured one, or the first full-size reading's free VRAM when that was less.
+    int64_t reserve_now() const { return reserve_ >= 0 ? reserve_ : c_.reserve_b; }
     int64_t gives() const { return gives_; }
     int64_t takes() const { return takes_; }
 
@@ -109,7 +114,10 @@ public:
             if (last_others_ >= 0 && s.others_b - last_others_ >= c_.others_jump_b) calm_since_ = -1.0;
             last_others_ = s.others_b;
         }
-        int64_t short_b = c_.reserve_b - free_b;
+        if (reserve_ < 0 && k.now_b >= k.max_b)
+            reserve_ = std::max(std::min(c_.min_reserve_b, c_.reserve_b), std::min(free_b, c_.reserve_b));
+        const int64_t reserve = reserve_now();
+        int64_t short_b = reserve - free_b;
         if (short_b > 0) {
             calm_since_ = -1.0;
             if (last_give_t_ >= 0.0 && s.t_s - last_give_t_ < c_.settle_s) {
@@ -134,7 +142,7 @@ public:
             d.why = gives_ == 0 ? Why::Steady : Why::Full;
             return d;
         }
-        const int64_t room = free_b - c_.reserve_b - c_.margin_b;
+        const int64_t room = free_b - reserve - c_.margin_b;
         const int64_t gap = k.max_b - k.now_b;
         if (room < std::min(step, gap)) {
             calm_since_ = -1.0;
@@ -176,6 +184,7 @@ public:
 private:
     Config c_;
     double hold_;
+    int64_t reserve_ = -1;   // (set at the first full-size reading)
     double calm_since_ = -1.0;
     double last_give_t_ = -1.0;
     double last_take_t_ = -1.0;

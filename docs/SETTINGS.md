@@ -493,7 +493,9 @@ and both stall; NVIDIA's refuses the other program's allocation). With the give-
 once a second - AMD through the kernel's counters (`mem_info_vram_used`, and each process's `drm-memory-vram` in
 `/proc/<pid>/fdinfo`: the HIP runtime's own free figure does not count a game's graphics buffers), NVIDIA through NVML
 (opened at run time; without it the runtime's free figure) - and keeps the reserve (`--vram-reserve-mib`, the setup's
-3072 MiB where a desktop may run) free for the other programs:
+3072 MiB where a desktop may run) free for the other programs. Where the start itself left less free (the engine's
+own graphs and workspaces come out of the load's reserve), what it left is the reserve from then on - never under
+512 MiB (1024 on Windows), the paging floor:
 
 - **Give, at once:** when they grow into the reserve the cache gives the shortfall back in whole pieces (512 MiB
   segments, or 256 MiB on the give path) - the hottest experts of what it gives up first move into the slots of the
