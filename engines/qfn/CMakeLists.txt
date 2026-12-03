@@ -902,6 +902,8 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # P4: the elastic K/V's address ranges (src/core/vmm.cpp: CUDA / HIP virtual memory management)
+  target_link_libraries(strata_qwen35 PRIVATE strata_engine)
   if(SAGUARO_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)

@@ -17,6 +17,7 @@
 // Modes: --serve (serve/server.py's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS [--n N]
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/vmm.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -26,6 +27,8 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/engine.hpp"
+#include "strata/qwen35/kv_elastic.hpp"
+#include "strata/qwen35/rope_level.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "q36_kernels.cuh"
 #if defined(SAGUARO_Q36_CPU_POOL)
@@ -59,6 +62,10 @@
 #include <tuple>
 #include <type_traits>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -253,16 +260,18 @@ struct RowSel {
 /// Rotary position of a cell: the cell itself (text) plus *rdelta (what the pictures before a text run did not use
 /// of their cells, see mrope), or, with `mtab` (a request's prompt cells, device int32 [cell][3] = t, h, w), the
 /// interleaved M-RoPE position (llama.cpp's IMROPE with sections 11 / 11 / 10: pair p takes stream p % 3).
+/// The offset word also carries the conversation's RoPE level (rope_level.hpp): level 1 rotates by `ry` (YaRN).
 /// grid (H + HKV, T), block 256 (HD <= 256).
 __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                             float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
                             const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
-                            const int32_t* mtab, RowSel rs) {
+                            const int32_t* mtab, RowSel rs, strata::kernels::RopeKernelArgs ry) {
     __shared__ float sh[kThreads];
     __shared__ float buf[256];
     const int head = blockIdx.x, t = blockIdx.y;
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
-    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    bool scaled = false;
+    const int dl = strata::qwen35::rope_word_delta(rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0), scaled);
     if (rs.kc) {
         kc = rs.kc[rs.slot[t]];
         vc = rs.vc[rs.slot[t]];
@@ -281,9 +290,8 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
-        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        strata::qwen35::rope_cs(rp, p, n_rot, base, scaled, ry, cs, sn);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
@@ -298,9 +306,10 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
 
 /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
 /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
-/// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
+/// nothing (the merge stops before them).  The partials are chunk-major (chunk c's rows at c * n_rows), so the cells
+/// a conversation reaches back a prefix of them (the elastic K/V).  grid (n_chunk, n_rows), block 256, HD == 256.
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
-                            int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+                            int HKV, int ctx, float scale, int n_rows, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
@@ -331,7 +340,7 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     float acc = 0.f;
     const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
     for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
-    const size_t o = (size_t) row * n_chunk + c;
+    const size_t o = (size_t) c * n_rows + row;
     pacc[o * HD + j] = acc;
     if (j == 0) {
         pm[o] = m;
@@ -340,16 +349,16 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
 }
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
 __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
-                             const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
+                             const int32_t* pos0, int t0, int H, int n_rows, float* out, RowSel rs) {
     constexpr int HD = 256;
     const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     const int nc = (npos + kChunkCells - 1) / kChunkCells;
     float M = -INFINITY;
-    for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) row * n_chunk + c]);
+    for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) c * n_rows + row]);
     float num = 0.f, den = 0.f;
     for (int c = 0; c < nc; ++c) {
-        const size_t o = (size_t) row * n_chunk + c;
+        const size_t o = (size_t) c * n_rows + row;
         const float w = expf(pm[o] - M);
         num += w * pacc[o * HD + d];
         den += w * pl[o];
@@ -456,6 +465,23 @@ __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int
 __global__ void k_gate_mul(float* att, const float* gate, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) att[i] *= sigm(gate[i]);
+}
+/// SAGUARO_YARN_ELASTIC's move: the stored keys of cells [0, n) from level 0 to level 1, each pair at the rotary position
+/// it was written at (`mtab` [cell][3] below mt_cells, else cell + rdelta).  grid (ceil(n / 8), HKV), block (n_rot / 2, 8).
+__global__ void k_kv_rerotate(float* kc, int stride, int HD, int n_rot, int64_t n, float base,
+                              strata::kernels::RopeKernelArgs ry, const int32_t* mtab, int64_t mt_cells, int32_t rdelta) {
+    const int half = n_rot / 2, p = threadIdx.x;
+    const int64_t c = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (c >= n || p >= half) return;
+    const int rp = mtab && c < mt_cells ? mtab[c * 3 + p % 3] : (int) (c + rdelta);
+    float c0, s0, c1, s1;
+    strata::qwen35::rope_cs(rp, p, n_rot, base, false, ry, c0, s0);
+    strata::qwen35::rope_cs(rp, p, n_rot, base, true, ry, c1, s1);
+    float* k = kc + ((size_t) blockIdx.y * stride + c) * HD;
+    float a = k[p], b = k[p + half];
+    strata::qwen35::rerotate_pair(a, b, c0, s0, c1, s1);
+    k[p] = a;
+    k[p + half] = b;
 }
 
 /// Picture rows over the embeddings of a chunk: x[r] = img[map[r]] for the rows with map[r] >= 0 (the rows of a picture's
@@ -873,6 +899,10 @@ struct Model {
     int64_t top_k = 8;
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
+    // P4: the trained context and the file's own rope scaling keys (resolved with the flags by rope_level.hpp)
+    int64_t trained = 0;
+    std::string rope_type;
+    double rope_factor = 0, rope_orig = 0;
     std::vector<Layer> layers;
     const float* out_norm = nullptr;
     Mat head;
@@ -977,6 +1007,10 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    if (const strata::MetaValue* v = gm.meta().get(p + "context_length")) m.trained = (int64_t) v->u;
+    if (const strata::MetaValue* v = gm.meta().get(p + "rope.scaling.type")) m.rope_type = v->s;
+    if (const strata::MetaValue* v = gm.meta().get(p + "rope.scaling.factor")) m.rope_factor = v->num();
+    if (const strata::MetaValue* v = gm.meta().get(p + "rope.scaling.original_context_length")) m.rope_orig = v->num();
     uint64_t bytes = 0;
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &s);
@@ -1137,6 +1171,14 @@ template <class T> T* dalloc_t(size_t n) {
 }
 
 /// A picture in a prompt: its first cell, its rows, and the hash the conversation cache compares it by.
+/// A SAGUARO_* switch: "0" off, anything else on, unset the default.
+bool q36_env_on(const char* name, bool def) {
+    const char* v = std::getenv(name);
+    return v != nullptr && *v ? v[0] != '0' : def;
+}
+/// SAGUARO_KV_VRAM_ELASTIC (on) where the card has virtual memory management: the K/V backed as the context is used.
+bool q36_kv_elastic_wanted() { return q36_env_on("SAGUARO_KV_VRAM_ELASTIC", true) && strata::core::vmm_available(); }
+
 struct ImgKey {
     int64_t cell = 0, n = 0;
     uint64_t hash = 0;
@@ -1195,11 +1237,23 @@ struct Engine {
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
+    // P4: one session's K or V of one attention layer: chunks of a reserved VRAM range mapped as the conversation
+    // grows, or - when the card had no room - pinned host pages the kernels read over the bus (kv_elastic.hpp)
+    struct KvArr {
+        strata::core::VmmRange vr;
+        uint8_t* host = nullptr;   // the host reservation (planes cstride cells apart), once it moved there
+        size_t host_len = 0;
+        int64_t host_cells = 0;    // cells pinned in each plane
+        bool on_host = false;
+        float* base() const { return on_host ? (float*) host : (float*) vr.base(); }
+    };
     struct Sess {
         std::vector<float*> conv, S, kc, vc;
+        std::vector<std::unique_ptr<KvArr>> ka;   // per state index: K at 2 li, V at 2 li + 1 (null: GDN, or not elastic)
+        int64_t kv_backed = 0;                    // cells every K / V array of it is backed for
         float* hlast = nullptr;
         int64_t pos = 0;
-        int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
+        strata::qwen35::ConvRope rope;      // its RoPE level and rotary offset (see k_attn_prep), carried by every copy
         std::vector<int32_t> live;          // the tokens whose state it holds (cell i = live[i])
         std::vector<ImgKey> imgs;           // the pictures among them
         bool active = false;                // a batch slot is decoding in it
@@ -1288,29 +1342,487 @@ struct Engine {
         }
     }
 
-    void alloc_session(Sess& ss) const {
+    // ---- P4: the RoPE past the trained context (rope_level.hpp) and the elastic K/V (kv_elastic.hpp)
+    strata::qwen35::RopeMode rope;      // resolved from the flags and the file before init
+    uint64_t rope_id = 0;               // rope_sig: the identity a level-1 conversation's save must match (P2)
+    int cstride = 0;                    // cells between two kv heads' planes of a K / V array (ctx rounded to a chunk)
+    bool kv_el = false;                 // SAGUARO_KV_VRAM_ELASTIC: the K/V backed as used (CUDA / HIP VMM)
+    bool kv_host_ok = false;            // SAGUARO_Q36_KV_HOST: arrays may move to pinned host memory
+    bool kv_give_ok = true;             // SAGUARO_Q36_KV_GIVE: the hybrid expert slots give way to the context
+    int64_t kv_start = 32768;           // SAGUARO_KV_VRAM_START: the cells a session backs at load
+    uint64_t kv_reserve = (uint64_t) 256 << 20;   // VRAM a grow leaves free (cuBLAS, the driver)
+    uint64_t gran = 0;
+    int64_t eng_cells = 0;              // cells the shared attention buffers (partials, FP16 copies) are backed for
+    strata::core::VmmRange r_pacc, r_pm, r_pl, r_k16, r_v16;
+    // the hybrid slots as VMM arenas (place_experts, when the experts give way): per state index, the slots loaded
+    Model* mw = nullptr;
+    std::vector<std::unique_ptr<strata::core::VmmRange>> slot_vr;
+    int slot_full = 0, slot_floor = 8;
+    long long kv_grows = 0, kv_gives = 0, kv_spills = 0;
+
+    uint64_t kv_row() const { return (uint64_t) m->g.head_dim * 4; }
+    int64_t kv_step() const { return std::max<int64_t>(1, (int64_t) (gran / kv_row())); }
+    uint64_t arr_full_bytes() const { return (uint64_t) m->g.n_head_kv * (uint64_t) cstride * kv_row(); }
+    int64_t spos(int s) const { return s == cur ? pos : sess[(size_t) s].pos; }
+
+    /// Maps array a's VRAM chunks for the first `cells` cells of every plane; false: the card has no room.
+    bool arr_map(KvArr& a, int64_t cells) {
+        for (int kh = 0; kh < (int) m->g.n_head_kv; ++kh) {
+            int64_t lo = 0, hi = 0;
+            strata::qwen35::kv::plane_chunks(kh, cstride, cells, kv_row(), gran, lo, hi);
+            if (!a.vr.map_range(lo, hi, [] { return strata::core::VmmChunk(0); })) return false;
+        }
+        return true;
+    }
+    /// The VRAM bytes array a still has to map for `cells` cells.
+    uint64_t arr_need(const KvArr& a, int64_t cells) const {
+        uint64_t n = 0;
+        for (int kh = 0; kh < (int) m->g.n_head_kv; ++kh) {
+            int64_t lo = 0, hi = 0;
+            strata::qwen35::kv::plane_chunks(kh, cstride, cells, kv_row(), gran, lo, hi);
+            for (int64_t i = lo; i < hi; ++i) n += a.vr.mapped(i) ? 0 : gran;
+        }
+        return n;
+    }
+    /// Unmaps array a's chunks past the first `cells` cells of every plane (they go back to the driver).
+    void arr_unmap(KvArr& a, int64_t cells) {
+        for (int kh = 0; kh < (int) m->g.n_head_kv; ++kh) {
+            int64_t lo = 0, hi = 0, flo = 0, fhi = 0;
+            strata::qwen35::kv::plane_chunks(kh, cstride, cells, kv_row(), gran, lo, hi);
+            strata::qwen35::kv::plane_chunks(kh, cstride, cstride, kv_row(), gran, flo, fhi);
+            for (int64_t i = std::max(hi, flo); i < fhi; ++i)
+                if (a.vr.mapped(i)) strata::core::vmm_chunk_free(a.vr.unmap(i));
+        }
+    }
+#if !defined(_WIN32)
+    /// Every plane's first `cells` cells pinned and mapped for the card at their host address (the kernels index the
+    /// planes from one base, so the card must read registered memory at its host address).
+    bool host_pin(KvArr& a, int64_t cells) {
+        if (!a.host) {
+            a.host_len = (size_t) arr_full_bytes();
+            void* p = mmap(nullptr, a.host_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) return false;
+            a.host = (uint8_t*) p;
+        }
+        if (cells == a.host_cells) return true;
+        CK(cudaDeviceSynchronize());
+        for (int kh = 0; kh < (int) m->g.n_head_kv; ++kh) {
+            uint8_t* pl = a.host + (size_t) kh * cstride * kv_row();
+            if (a.host_cells > 0) (void) cudaHostUnregister(pl);
+            if (cells < a.host_cells)   // a shrink: the pages past it go back to the OS
+                madvise(pl + (size_t) cells * kv_row(), (size_t) (a.host_cells - cells) * kv_row(), MADV_DONTNEED);
+            if (cells == 0) continue;
+            const unsigned fl = cudaHostRegisterMapped | cudaHostRegisterPortable;
+            bool ok = cudaHostRegister(pl, (size_t) cells * kv_row(), fl) == cudaSuccess;
+            void* dp = nullptr;
+            if (ok && (cudaHostGetDevicePointer(&dp, pl, 0) != cudaSuccess || dp != (void*) pl)) {
+                (void) cudaHostUnregister(pl);   // (the card reads it elsewhere: the planes' one base would be wrong)
+                ok = false;
+            }
+            if (!ok) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "saguaro q36: elastic: pinning %lld cells of host memory for a K/V array failed\n",
+                             (long long) cells);
+                if (a.host_cells > 0 && cells > a.host_cells) (void) cudaHostRegister(pl, (size_t) a.host_cells * kv_row(), fl);
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
+        a.host_cells = cells;
+        return true;
+    }
+#else
+    bool host_pin(KvArr&, int64_t) { return false; }   // (Windows: no host spill; a conversation ends at the card's room)
+#endif
+    /// Array a to host memory: its first `copy` cells kept, `cells` cells pinned; its VRAM back to the driver.
+    bool arr_to_host(KvArr& a, int64_t copy, int64_t cells) {
+        if (!host_pin(a, cells)) return false;
+        const size_t rb = (size_t) kv_row();
+        for (int kh = 0; kh < (int) m->g.n_head_kv && copy > 0; ++kh)
+            CK(cudaMemcpy(a.host + (size_t) kh * cstride * rb, a.vr.base() + (size_t) kh * cstride * rb, (size_t) copy * rb,
+                          cudaMemcpyDeviceToHost));
+        arr_unmap(a, 0);
+        a.on_host = true;
+        return true;
+    }
+    /// Array a back to VRAM (a trim made room): its first `copy` cells kept, `cells` cells mapped.
+    bool arr_to_vram(KvArr& a, int64_t copy, int64_t cells) {
+        if (!arr_map(a, cells)) {
+            arr_unmap(a, 0);
+            (void) cudaGetLastError();
+            return false;
+        }
+        const size_t rb = (size_t) kv_row();
+        for (int kh = 0; kh < (int) m->g.n_head_kv && copy > 0; ++kh)
+            CK(cudaMemcpy(a.vr.base() + (size_t) kh * cstride * rb, a.host + (size_t) kh * cstride * rb, (size_t) copy * rb,
+                          cudaMemcpyHostToDevice));
+        host_pin(a, 0);
+        a.on_host = false;
+        return true;
+    }
+    /// After array li of session s moved: the pointers every reader takes (the engine's current set, the batch rows'
+    /// device tables) follow, and that session's decode graphs, which hold them as arguments, are made again.
+    void rebind(int s, size_t li) {
+        Sess& ss = sess[(size_t) s];
+        ss.kc[li] = ss.ka[2 * li]->base();
+        ss.vc[li] = ss.ka[2 * li + 1]->base();
+        if (s == cur) {
+            kc[li] = ss.kc[li];
+            vc[li] = ss.vc[li];
+        }
+        if (d_kc_tab) {
+            CK(cudaMemcpy(d_kc_tab + li * n_sess + s, &ss.kc[li], sizeof(float*), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_vc_tab + li * n_sess + s, &ss.vc[li], sizeof(float*), cudaMemcpyHostToDevice));
+        }
+        GSet& gset = gsets[(size_t) s];
+        for (cudaGraphExec_t* gx : {&gset.g1, &gset.gm1})
+            if (*gx) { CK(cudaGraphExecDestroy(*gx)); *gx = nullptr; }
+        for (auto& gx : gset.gv)
+            if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
+    }
+    /// One more attention layer of session s (the last one still in VRAM) to host memory, `cells` cells pinned.
+    bool spill_one(int s, int64_t cells) {
+        Sess& ss = sess[(size_t) s];
+        for (size_t li = ss.kc.size(); li-- > 0;) {
+            if (!ss.ka[2 * li] || ss.ka[2 * li]->on_host) continue;
+            const int64_t keep = std::min(spos(s), ss.kv_backed);
+            if (!arr_to_host(*ss.ka[2 * li], keep, cells) || !arr_to_host(*ss.ka[2 * li + 1], keep, cells)) return false;
+            rebind(s, li);
+            ++kv_spills;
+            std::fprintf(stderr, "saguaro q36: elastic: session %d's layer %zu K/V (%lld cells) moves to pinned host memory - "
+                         "the card has no room left for its context; its attention reads it over the bus\n", s, li,
+                         (long long) keep);
+            return true;
+        }
+        return false;
+    }
+
+    // ---- the hybrid slots give way (their arenas are VMM ranges then) and take it back
+    Layer& layer_w(size_t li) { return li < mw->layers.size() ? mw->layers[li] : mw->mtp; }
+    bool can_give() const { return kv_give_ok && mw != nullptr && !slot_vr.empty(); }
+    uint64_t slot_bytes() const {   // one slot of every giving layer
+        uint64_t b = 0;
+        for (size_t li = 0; li < slot_vr.size(); ++li)
+            if (slot_vr[li]) b += layer_at((int) li).stride;
+        return b;
+    }
+    int slots_now() const {
+        int n = 0;
+        for (size_t li = 0; li < slot_vr.size(); ++li)
+            if (slot_vr[li]) n = std::max(n, layer_at((int) li).n_slots);
+        return n;
+    }
+    /// The zeroed tail after a layer's last slot (MMQ reads a little past a matrix).
+    void slot_tail(const Layer& L) {
+        CK(cudaMemsetAsync(L.blobs + (size_t) L.n_slots * L.stride, 0, kMmqTail, st));
+    }
+    void give_slots(int64_t k) {
+        CK(cudaDeviceSynchronize());
+        const int64_t ne = m->g.n_expert;
+        int left = 0;
+        uint64_t freed = 0;
+        for (size_t li = 0; li < slot_vr.size(); ++li) {
+            if (!slot_vr[li]) continue;
+            Layer& L = layer_w(li);
+            Hy& H = hy[li];
+            const int S = L.n_slots, S2 = (int) std::max<int64_t>(std::min(slot_floor, S), S - k);
+            left = S2;
+            if (S2 >= S) continue;
+            for (int sl = S2; sl < S; ++sl) H.slot_of[(size_t) H.exp_in_slot[(size_t) sl]] = -1;
+            H.exp_in_slot.resize((size_t) S2);
+            CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
+            L.n_slots = S2;
+            slot_tail(L);
+            const int64_t keep = strata::qwen35::kv::slot_chunks_kept(S2, L.stride, kMmqTail, gran);
+            for (int64_t i = keep; i < slot_vr[li]->chunks(); ++i)
+                if (slot_vr[li]->mapped(i)) {
+                    strata::core::vmm_chunk_free(slot_vr[li]->unmap(i));
+                    freed += gran;
+                }
+        }
+        CK(cudaDeviceSynchronize());
+        ++kv_gives;
+        std::fprintf(stderr, "saguaro q36: elastic: the experts give way: %lld slots of every hybrid layer (%.0f MiB) to the "
+                     "context cache, %d left\n", (long long) k, (double) freed / (1 << 20), left);
+    }
+    /// Slots given away come back once the conversations let go (after a trim), the most routed experts first.
+    void take_back() {
+        if (!can_give()) return;
+        const int S0 = slots_now();
+        if (S0 >= slot_full) return;
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        int arrays = 0;   // (the room one grow step of one conversation takes stays free)
+        for (const auto& a : sess[0].ka) arrays += a != nullptr;
+        const uint64_t keep_free = (uint64_t) kv_step() * kv_row() * m->g.n_head_kv * (uint64_t) arrays;
+        const int64_t k = strata::qwen35::kv::take_back_slots(fr, kv_reserve, keep_free, slot_bytes(), slot_full - S0);
+        if (k <= 0) return;
+        CK(cudaDeviceSynchronize());
+        const int64_t ne = m->g.n_expert;
+        int now = S0;
+        for (size_t li = 0; li < slot_vr.size(); ++li) {
+            if (!slot_vr[li]) continue;
+            Layer& L = layer_w(li);
+            Hy& H = hy[li];
+            const int S = L.n_slots;
+            int S2 = (int) std::min<int64_t>(slot_full, S + k);
+            if (!slot_vr[li]->map_range(0, strata::qwen35::kv::slot_chunks_kept(S2, L.stride, kMmqTail, gran),
+                                        [] { return strata::core::VmmChunk(0); })) {
+                (void) cudaGetLastError();
+                S2 = S;   // (the driver said no: this layer keeps what it has)
+            }
+            std::vector<int> order((size_t) ne);
+            for (int x = 0; x < ne; ++x) order[(size_t) x] = x;
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return H.score[(size_t) a] > H.score[(size_t) b]; });
+            int sl = S;
+            for (int x : order) {
+                if (sl >= S2) break;
+                if (H.slot_of[(size_t) x] >= 0) continue;
+                H.slot_of[(size_t) x] = sl;
+                H.exp_in_slot.push_back(x);
+                CK(cudaMemcpy(L.blobs + (size_t) sl * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
+                              cudaMemcpyHostToDevice));
+                ++sl;
+            }
+            L.n_slots = sl;
+            slot_tail(L);
+            CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
+            now = sl;
+        }
+        CK(cudaDeviceSynchronize());
+        std::fprintf(stderr, "saguaro q36: elastic: the experts take back %d slots of every hybrid layer (%d of %d)\n",
+                     now - S0, now, slot_full);
+    }
+
+    // ---- growing and trimming the context
+    /// The bytes the shared attention buffers (the decode partials, the prompt's FP16 copies) take for `t` cells.
+    void eng_bytes(int64_t t, uint64_t want[5]) const {
+        const auto& g = m->g;
+        const uint64_t nc = (uint64_t) ((t + kChunkCells - 1) / kChunkCells);
+        const uint64_t f16 = (uint64_t) g.n_head_kv * (uint64_t) t * g.head_dim * 2;
+        want[0] = nc * att_rows * g.head_dim * 4;
+        want[1] = want[2] = nc * att_rows * 4;
+        want[3] = want[4] = f16;
+    }
+    /// The VRAM those buffers still have to map to cover `cells` cells.
+    uint64_t eng_missing(int64_t cells) {
+        if (!kv_el || cells <= eng_cells) return 0;
+        uint64_t want[5];
+        eng_bytes(strata::qwen35::kv::grow_cells(eng_cells, cells, kv_start, kv_step(), ctx), want);
+        strata::core::VmmRange* rs[5] = {&r_pacc, &r_pm, &r_pl, &r_k16, &r_v16};
+        uint64_t missing = 0;
+        for (int i = 0; i < 5; ++i)
+            for (int64_t c = 0; c < (int64_t) ((want[i] + gran - 1) / gran); ++c) missing += rs[i]->mapped(c) ? 0 : gran;
+        return missing;
+    }
+    /// The shared attention buffers backed for `cells` cells.
+    bool eng_back(int64_t cells) {
+        if (!kv_el || cells <= eng_cells) return true;
+        const int64_t t = strata::qwen35::kv::grow_cells(eng_cells, cells, kv_start, kv_step(), ctx);
+        strata::core::VmmRange* rs[5] = {&r_pacc, &r_pm, &r_pl, &r_k16, &r_v16};
+        uint64_t want[5];
+        eng_bytes(t, want);
+        for (int round = 0; round < 3; ++round) {
+            const uint64_t missing = eng_missing(cells);
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            const auto plan = strata::qwen35::kv::plan_grow(missing, fr, kv_reserve, slot_bytes(), slots_now(),
+                                                            std::min(slot_floor, slots_now()), can_give(), 0, 0, false);
+            if (plan.give_slots > 0) give_slots(plan.give_slots);
+            if (!plan.ok) break;
+            bool ok = true;
+            for (int i = 0; i < 5 && ok; ++i)
+                ok = rs[i]->map_range(0, (int64_t) ((want[i] + gran - 1) / gran), [] { return strata::core::VmmChunk(0); });
+            if (ok) {
+                eng_cells = t;
+                return true;
+            }
+            (void) cudaGetLastError();
+        }
+        return false;
+    }
+    void eng_trim() {
+        if (!kv_el) return;
+        int64_t t = 0;
+        for (const Sess& ss : sess) t = std::max(t, ss.kv_backed);
+        if (t >= eng_cells) return;
+        uint64_t want[5];
+        eng_bytes(t, want);
+        strata::core::VmmRange* rs[5] = {&r_pacc, &r_pm, &r_pl, &r_k16, &r_v16};
+        for (int k = 0; k < 5; ++k)
+            for (int64_t i = (int64_t) ((want[k] + gran - 1) / gran); i < rs[k]->chunks(); ++i)
+                if (rs[k]->mapped(i)) strata::core::vmm_chunk_free(rs[k]->unmap(i));
+        eng_cells = t;
+    }
+    /// Session s's K/V backed for its first `need` cells: grown in steps; when the card is short the hybrid experts give
+    /// way, then whole layers of this conversation move to pinned host memory.  False: no room anywhere.
+    bool kv_back(int s, int64_t need) {
+        if (need > ctx) return false;
+        if (!kv_el) return true;
+        Sess& ss = sess[(size_t) s];
+        if (need <= ss.kv_backed) return eng_back(need);
+        const auto& g = m->g;
+        const int64_t t = strata::qwen35::kv::grow_cells(ss.kv_backed, need, kv_start, kv_step(), ctx);
+        CK(cudaStreamSynchronize(st));
+        for (int round = 0; round < 4; ++round) {
+            uint64_t want = eng_missing(t);   // (the shared buffers grow with it, and they stay on the card)
+            int in_vram = 0;
+            for (const auto& a : ss.ka)
+                if (a && !a->on_host) { want += arr_need(*a, t); ++in_vram; }
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            const uint64_t after = 2 * strata::qwen35::kv::array_bytes((int) g.n_head_kv, cstride, t, kv_row(), gran);
+            const auto plan = strata::qwen35::kv::plan_grow(want, fr, kv_reserve, slot_bytes(), slots_now(),
+                                                            std::min(slot_floor, slots_now()), can_give(), after,
+                                                            in_vram / 2, kv_host_ok);
+            if (plan.give_slots > 0) give_slots(plan.give_slots);
+            for (int k = 0; k < plan.spill_arrays; ++k)
+                if (!spill_one(s, t)) break;
+            if (!plan.ok) break;
+            bool ok = true;
+            for (size_t i = 0; i < ss.ka.size() && ok; ++i)
+                if (ss.ka[i]) ok = ss.ka[i]->on_host ? host_pin(*ss.ka[i], t) : arr_map(*ss.ka[i], t);
+            if (ok) {
+                ++kv_grows;
+                int on_host = 0;
+                uint64_t vram = 0;
+                for (const auto& a : ss.ka)
+                    if (a) { on_host += a->on_host; vram += a->on_host ? 0 : (uint64_t) a->vr.mapped_count() * gran; }
+                std::fprintf(stderr, "saguaro q36: elastic: session %d's context grows to %lld cells (%.2f GiB of K/V on the "
+                             "card%s)\n", s, (long long) t, (double) vram / (1 << 30),
+                             on_host ? (", " + std::to_string(on_host / 2) + " layers in host memory").c_str() : "");
+                ss.kv_backed = t;
+                return eng_back(t);
+            }
+            (void) cudaGetLastError();   // (the driver said no where the numbers said yes: plan again with what is free now)
+        }
+        std::fprintf(stderr, "saguaro q36: elastic: session %d's context cannot grow to %lld cells (the card is full%s)\n", s,
+                     (long long) t, kv_host_ok ? " and host memory refused" : ", host spill off");
+        return false;
+    }
+    /// Session s takes a new conversation of `keep` cells: what the last one held past that goes back (its host layers
+    /// return to the card when there is room), and the experts take back what they gave.
+    void kv_trim(int s, int64_t keep) {
+        if (!kv_el) return;
+        Sess& ss = sess[(size_t) s];
+        const int64_t t = strata::qwen35::kv::trim_cells(ss.kv_backed, keep, kv_start, kv_step());
+        bool host = false;
+        for (const auto& a : ss.ka) host = host || (a && a->on_host);
+        if (t >= ss.kv_backed && !host) return;
+        CK(cudaStreamSynchronize(st));
+        for (const auto& a : ss.ka)
+            if (a && !a->on_host) arr_unmap(*a, t);
+        for (size_t li = 0; li < ss.kc.size(); ++li) {
+            if (!ss.ka[2 * li] || !ss.ka[2 * li]->on_host) continue;
+            const int64_t held = std::min(spos(s), t);
+            if (arr_to_vram(*ss.ka[2 * li], held, t) && arr_to_vram(*ss.ka[2 * li + 1], held, t)) rebind(s, li);
+            else if (!ss.ka[2 * li]->on_host || !ss.ka[2 * li + 1]->on_host) {   // (half came back: both go out again)
+                for (int w = 0; w < 2; ++w)
+                    if (!ss.ka[2 * li + w]->on_host) arr_to_host(*ss.ka[2 * li + w], held, t);
+                rebind(s, li);
+            } else {
+                host_pin(*ss.ka[2 * li], t);
+                host_pin(*ss.ka[2 * li + 1], t);
+            }
+        }
+        if (t < ss.kv_backed)
+            std::fprintf(stderr, "saguaro q36: elastic: session %d trims its context to %lld cells (was %lld)\n", s, (long long) t,
+                         (long long) ss.kv_backed);
+        ss.kv_backed = t;
+        eng_trim();
+        take_back();
+    }
+    /// SAGUARO_YARN_ELASTIC's move: session s's `held` cells (every attention layer's keys, the MTP block's among them)
+    /// from plain RoPE to YaRN, each at the rotary position it was written at.
+    std::string yarn_move(int s, int64_t held) {
+        Sess& ss = sess[(size_t) s];
+        if (!ss.rope.movable(held))
+            return "its pictures' rotary positions are not known (a restored conversation), so its keys cannot move to YaRN";
+        const auto t0 = Clock::now();
+        CK(cudaStreamSynchronize(st));
+        int32_t* dm = nullptr;
+        const int64_t mt = (int64_t) (ss.rope.mrope.size() / 3);
+        if (mt > 0) {
+            CK(cudaMalloc((void**) &dm, ss.rope.mrope.size() * 4));
+            CK(cudaMemcpy(dm, ss.rope.mrope.data(), ss.rope.mrope.size() * 4, cudaMemcpyHostToDevice));
+        }
+        int n = 0;
+        for (size_t li = 0; li < ss.kc.size() && held > 0; ++li) {
+            if (!ss.kc[li]) continue;
+            k_kv_rerotate<<<dim3((unsigned) ((held + 7) / 8), (unsigned) m->g.n_head_kv), dim3((unsigned) (m->n_rot / 2), 8), 0,
+                            st>>>(ss.kc[li], cstride, (int) m->g.head_dim, m->n_rot, held, m->rope_base, rope.args, dm, mt,
+                                  ss.rope.rdelta);
+            ++n;
+        }
+        CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(st));
+        if (dm) CK(cudaFree(dm));
+        ss.rope.level = 1;
+        if (s == cur) set_delta(ss.rope.rdelta);
+        std::fprintf(stderr, "saguaro q36: SAGUARO_YARN_ELASTIC: session %d reaches past %lld tokens: its %lld cells (%d key "
+                     "arrays%s) moved to YaRN in %.0f ms\n", s, (long long) rope.thr, (long long) held, n,
+                     m->has_mtp ? ", the MTP block's among them" : "", ms_since(t0));
+        return "";
+    }
+    /// Session s is about to write cells below `need`: its K/V backed and its RoPE level decided - a held plain
+    /// conversation that would pass the trained context moves to YaRN first.  "" or why it cannot.
+    std::string prepare(int s, int64_t need) {
+        Sess& ss = sess[(size_t) s];
+        const int64_t held = spos(s);
+        if (need > ctx) return "past the context (" + std::to_string(ctx) + " cells)";
+        if (held == 0) kv_trim(s, need);
+        if (!kv_back(s, need)) return "no memory for its context at " + std::to_string(need) + " cells";
+        const strata::qwen35::LevelStep st_ = strata::qwen35::level_step(rope, ss.rope.level, held, need);
+        if (st_.move) {
+            const std::string e = yarn_move(s, held);
+            if (!e.empty()) return e;
+        } else if (st_.level != ss.rope.level) {
+            ss.rope.level = st_.level;
+            if (s == cur) set_delta(ss.rope.rdelta);
+        }
+        return "";
+    }
+
+    void alloc_session(Sess& ss) {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
+        auto kv = [&] {   // a state index's K and V
+            ss.conv.push_back(nullptr);
+            ss.S.push_back(nullptr);
+            if (!kv_el) {
+                ss.ka.push_back(nullptr);
+                ss.ka.push_back(nullptr);
+                ss.kc.push_back(dalloc((size_t) g.n_head_kv * cstride * g.head_dim));
+                ss.vc.push_back(dalloc((size_t) g.n_head_kv * cstride * g.head_dim));
+                return;
+            }
+            for (int w = 0; w < 2; ++w) {
+                auto a = std::make_unique<KvArr>();
+                a->vr.set_va_tag(w ? "q36 v" : "q36 k");
+                if (!a->vr.reserve(arr_full_bytes())) {
+                    std::fprintf(stderr, "saguaro q36: elastic: could not reserve the context's address space (%s)\n",
+                                 strata::core::vmm_last_error());
+                    std::exit(1);
+                }
+                (w ? ss.vc : ss.kc).push_back((float*) a->vr.base());
+                ss.ka.push_back(std::move(a));
+            }
+        };
         for (const Layer& L : m->layers) {
             if (L.attn) {
-                ss.conv.push_back(nullptr);
-                ss.S.push_back(nullptr);
-                ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-                ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
+                kv();
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
                 ss.kc.push_back(nullptr);
                 ss.vc.push_back(nullptr);
+                ss.ka.push_back(nullptr);
+                ss.ka.push_back(nullptr);
             }
         }
-        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
-            ss.conv.push_back(nullptr);
-            ss.S.push_back(nullptr);
-            ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-            ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-        }
+        if (m->has_mtp) kv();   // the MTP block's own K / V (an attention layer at index n_layers)
         ss.hlast = dalloc((size_t) g.n_embd);
+        ss.kv_backed = kv_el ? 0 : ctx;
     }
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
@@ -1326,13 +1838,15 @@ struct Engine {
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
-        set_delta(ss.rdelta);
+        set_delta(ss.rope.rdelta);
     }
-    /// The rotary offset the decode graphs read (a device scalar), for the current session.
+    /// The rotary word the decode graphs read (a device scalar) for the current session: its picture offset `d` and its
+    /// RoPE level.
     void set_delta(int32_t d) {
-        sess[(size_t) cur].rdelta = d;
+        Sess& ss = sess[(size_t) cur];
+        ss.rope.rdelta = d;
         if (!d_delta) return;
-        hpin[60] = d;
+        hpin[60] = ss.rope.word();
         CK(cudaMemcpyAsync(d_delta, hpin + 60, 4, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
     }
@@ -1346,6 +1860,47 @@ struct Engine {
         const auto& g = m->g;
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
+        {   // P4: the elastic K/V (kv_elastic.hpp) - said in one line, ON or why OFF (tools/card_tests/elastic_start.py)
+            const bool want = q36_env_on("SAGUARO_KV_VRAM_ELASTIC", true);
+            kv_el = want && strata::core::vmm_available();
+            gran = kv_el ? strata::core::vmm_granularity() : 0;
+            if (kv_el && (gran == 0 || gran % kv_row() != 0)) kv_el = false;
+            cstride = kv_el ? (int) strata::qwen35::kv::plane_stride(ctx, kv_row(), gran) : ctx;
+            if (const char* v = std::getenv("SAGUARO_KV_VRAM_START"); v && std::atoll(v) > 0) kv_start = std::atoll(v);
+            kv_start = std::min<int64_t>(ctx, std::max<int64_t>(kv_start, tmax));
+            if (const char* v = std::getenv("SAGUARO_Q36_KV_RESERVE_MIB"); v && std::atoll(v) >= 0)
+                kv_reserve = (uint64_t) std::atoll(v) << 20;
+            if (const char* v = std::getenv("SAGUARO_Q36_KV_SLOT_FLOOR"); v && std::atoi(v) >= 0) slot_floor = std::atoi(v);
+            kv_give_ok = q36_env_on("SAGUARO_Q36_KV_GIVE", true);
+            int dev = 0, host_ptr = 0;
+            CK(cudaGetDevice(&dev));
+            if (cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess) host_ptr = 0;
+            (void) cudaGetLastError();
+#if defined(_WIN32)
+            host_ptr = 0;
+#endif
+            kv_host_ok = kv_el && host_ptr != 0 && q36_env_on("SAGUARO_Q36_KV_HOST", true);
+            const char* el_off = want ? strata::core::vmm_reason() : "SAGUARO_KV_VRAM_ELASTIC=0";
+            int n_attn = m->has_mtp ? 1 : 0;
+            for (const Layer& L : m->layers) n_attn += L.attn ? 1 : 0;
+            if (kv_el)
+                std::fprintf(stderr, "saguaro q36: elastic kv=on: a session backs %lld cells at load and grows in %lld-cell "
+                             "steps up to %d (%.0f KiB a cell); the hybrid experts give way: %s; host memory past the card: "
+                             "%s\n", (long long) kv_start, (long long) kv_step(), ctx,
+                             (double) (kv_row() * g.n_head_kv * 2 * (uint64_t) n_attn) / 1024.0, kv_give_ok ? "yes" : "no (SAGUARO_Q36_KV_GIVE=0)",
+                             kv_host_ok ? "yes" : host_ptr == 0 ? "no (the card cannot read registered memory at its host "
+                                                                  "address)" : "no (SAGUARO_Q36_KV_HOST=0)");
+            else
+                std::fprintf(stderr, "saguaro q36: elastic kv=off (%s): every session's K/V is carved for %d cells at load\n",
+                             el_off, ctx);
+            if (rope.cfg.type != strata::kernels::RopeScalingType::None)
+                std::fprintf(stderr, "saguaro q36: rope scaling %s factor %.6g (freq_scale %.6g, mscale %.4f) over the "
+                             "trained %lld%s\n", rope.cfg.type == strata::kernels::RopeScalingType::YaRN ? "YaRN" : "linear",
+                             rope.cfg.factor, rope.cfg.freq_scale(), rope.cfg.mscale(), (long long) rope.thr,
+                             rope.elastic ? ", elastic yarn=on: a conversation reads plain RoPE until a write of it passes "
+                                            "the trained context (SAGUARO_YARN_ELASTIC)"
+                                          : ", for every conversation from its first token");
+        }
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
@@ -1368,8 +1923,20 @@ struct Engine {
         att_s = dalloc(kAttScoreFloats);
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
-        k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
-        v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+        if (kv_el) {   // (backed as the conversations grow: eng_back)
+            r_k16.set_va_tag("q36 k16");
+            r_v16.set_va_tag("q36 v16");
+            if (!r_k16.reserve((uint64_t) g.n_head_kv * ctx * g.head_dim * 2) ||
+                !r_v16.reserve((uint64_t) g.n_head_kv * ctx * g.head_dim * 2)) {
+                std::fprintf(stderr, "saguaro q36: elastic: could not reserve the prompt attention's address space\n");
+                std::exit(1);
+            }
+            k16 = (__half*) r_k16.base();
+            v16 = (__half*) r_v16.base();
+        } else {
+            k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+            v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+        }
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
         use_mmq = MMQ::built() && std::getenv("SAGUARO_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
@@ -1426,10 +1993,24 @@ struct Engine {
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
         CK(cudaHostAlloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
         n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
-        pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
-        pm = dalloc((size_t) att_rows * n_chunk);
-        pl = dalloc((size_t) att_rows * n_chunk);
+        // the split-K path takes the windows of <= kGemmT rows (the prompt chunks go to the GEMMs): kVerify query
+        // tokens per batch; its partials chunk-major, so a context backs the prefix of them it reaches
+        att_rows = (int) (g.n_head * kVerify);
+        if (kv_el) {
+            r_pacc.set_va_tag("q36 partials");
+            if (!r_pacc.reserve((uint64_t) att_rows * n_chunk * g.head_dim * 4) || !r_pm.reserve((uint64_t) att_rows * n_chunk * 4) ||
+                !r_pl.reserve((uint64_t) att_rows * n_chunk * 4)) {
+                std::fprintf(stderr, "saguaro q36: elastic: could not reserve the attention partials' address space\n");
+                std::exit(1);
+            }
+            pacc = (float*) r_pacc.base();
+            pm = (float*) r_pm.base();
+            pl = (float*) r_pl.base();
+        } else {
+            pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
+            pm = dalloc((size_t) att_rows * n_chunk);
+            pl = dalloc((size_t) att_rows * n_chunk);
+        }
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -1454,7 +2035,8 @@ struct Engine {
             // the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * (size_t) ctx * n_attn +
+            const int64_t cells0 = kv_el ? kv_start : ctx;   // (elastic: what a session backs at load)
+            const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * (size_t) cells0 * n_attn +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
@@ -1470,6 +2052,22 @@ struct Engine {
             }
         }
         for (Sess& ss : sess) alloc_session(ss);
+        if (kv_el) {   // every session's start span, and the shared buffers' (no experts to give way yet)
+            for (Sess& ss : sess) {
+                for (auto& a : ss.ka)
+                    if (a && !arr_map(*a, kv_start)) {
+                        std::fprintf(stderr, "saguaro q36: elastic: no VRAM for the sessions' start span of %lld cells: use "
+                                     "fewer slots (\"parallel\" / --batch) or a smaller SAGUARO_KV_VRAM_START\n",
+                                     (long long) kv_start);
+                        std::exit(1);
+                    }
+                ss.kv_backed = kv_start;
+            }
+            if (!eng_back(kv_start)) {
+                std::fprintf(stderr, "saguaro q36: elastic: no VRAM for the attention buffers' start span\n");
+                std::exit(1);
+            }
+        }
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
             std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc);
@@ -1521,6 +2119,7 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         pos = 0;
         sess[(size_t) cur].pos = 0;
+        sess[(size_t) cur].rope.reset();   // a new conversation starts plain (its prompt's prepare() decides)
         set_delta(0);
     }
 
@@ -1940,8 +2539,8 @@ struct Engine {
                 rs.vc = d_vc_tab + li * n_sess;
             }
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
-                                                              rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
-                                                              m->rope_base, m->eps, d_delta, mtab_now, rs);
+                                                              rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, cstride,
+                                                              m->rope_base, m->eps, d_delta, mtab_now, rs, rope.args);
             if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
@@ -1951,7 +2550,7 @@ struct Engine {
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
+                k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, cstride, P, HD, HKV);
                 k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
                 for (int t0 = 0; t0 < T; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
@@ -1992,9 +2591,9 @@ struct Engine {
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
-                                                                         rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, ctx,
-                                                                         1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
-                    k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
+                                                                         rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, cstride,
+                                                                         1.0f / sqrtf((float) HD), att_rows, pacc, pm, pl, rs);
+                    k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, att_rows, att, rs);
                 }
             }
             mm(L.wo, att, y, T);
@@ -2398,6 +2997,8 @@ struct Engine {
         img_map = cell_row;
         img_prompt_cells = n_prompt;
         img_active = true;
+        sess[(size_t) cur].rope.pictures = true;   // (a later move to YaRN re-rotates these cells at these positions)
+        sess[(size_t) cur].rope.mrope = mrope;
         set_delta(delta);
     }
     void clear_images() {
@@ -2406,6 +3007,8 @@ struct Engine {
         img_prompt_cells = 0;
         mtab_now = nullptr;
         map_on = false;
+        sess[(size_t) cur].rope.pictures = false;
+        sess[(size_t) cur].rope.mrope.clear();
         set_delta(0);
     }
     /// A forward over the cells [c0, c0 + T): the picture rows of its cells, and the table when it is a prompt's.
@@ -2524,7 +3127,7 @@ struct Engine {
                 hrow[T] = gr[g].tok[j];
                 hrow[8 + T] = (int32_t) (ss.pos + j);
                 hrow[16 + T] = gr[g].slot;
-                hrow[24 + T] = ss.rdelta;
+                hrow[24 + T] = ss.rope.word();
                 ++T;
             }
             pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
@@ -2610,7 +3213,7 @@ struct Engine {
             hrow[r] = rows[r].tok;
             hrow[8 + r] = (int32_t) rows[r].cell;
             hrow[16 + r] = rows[r].slot;
-            hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
+            hrow[24 + r] = sess[(size_t) rows[r].slot].rope.word();
             pmax = std::max<int64_t>(pmax, rows[r].cell);
             CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * N, rows[r].seed, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         }
@@ -2648,15 +3251,26 @@ struct Engine {
     }
 
     /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
-    /// pictures' offset (for a conversation read in one session that continues in another).
-    void copy_session(int src, int dst) {
-        if (src == dst) return;
+    /// pictures' offset and the RoPE level (for a conversation read in one session that continues in another).  False:
+    /// dst's K/V had no room - dst then holds nothing.
+    bool copy_session(int src, int dst) {
+        if (src == dst) return true;
         sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
+        b.pos = 0;   // (what dst held is replaced: none of it is kept by the trim)
+        if (dst == cur) pos = 0;
+        kv_trim(dst, a.pos);
+        if (!kv_back(dst, std::max<int64_t>(a.pos, 1))) {
+            b.live.clear();
+            b.imgs.clear();
+            b.rope.reset();
+            if (dst == cur) load_cur();
+            return false;
+        }
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * g.head_dim * 4;
+        const size_t row = (size_t) cstride * g.head_dim * 4;
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
@@ -2664,19 +3278,21 @@ struct Engine {
                                    cudaMemcpyDeviceToDevice, st));
             }
             if (a.kc[l] && a.pos > 0) {
+                // (cudaMemcpyDefault: either side may be pinned host memory - the elastic K/V's spill)
                 CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
+                                     cudaMemcpyDefault, st));
                 CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
+                                     cudaMemcpyDefault, st));
             }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
         CK(cudaStreamSynchronize(st));
         b.pos = a.pos;
-        b.rdelta = a.rdelta;
+        b.rope = a.rope;
         b.live = a.live;
         b.imgs = a.imgs;
         if (dst == cur) load_cur();
+        return true;
     }
     int hybrid_swaps_after_prompt = 2048;
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
@@ -2759,7 +3375,7 @@ struct Engine {
         const auto t0 = Clock::now();
         warming = true;
         const int32_t filler = 198;   // a newline: any token works
-        std::vector<int32_t> toks((size_t) tmax, filler);
+        std::vector<int32_t> toks((size_t) std::min(tmax, ctx - 32), filler);   // (the steps below stay inside the context)
         process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
         if (tmax > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
@@ -2934,6 +3550,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t off = 0;
     E.hy.resize(all.size());
+    E.slot_vr.resize(all.size());   // P4: the slots of a layer that gives way to the context (VMM arenas)
+    E.mw = &m;
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
@@ -2953,7 +3571,18 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
         L.n_slots = S;
         if (S > 0) {
-            CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
+            if (E.kv_el && E.kv_give_ok) {   // (a range whose chunks past a smaller slot count can go back to the driver)
+                auto r = std::make_unique<strata::core::VmmRange>();
+                r->set_va_tag("q36 expert slots");
+                const uint64_t bytes = L.stride * (size_t) S + kMmqTail;
+                if (r->reserve(bytes) && r->map_range(0, r->chunks(), [] { return strata::core::VmmChunk(0); })) {
+                    L.blobs = r->base();
+                    E.slot_vr[li] = std::move(r);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (!E.slot_vr[li]) CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
             CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
         }
@@ -2994,6 +3623,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
     }
     E.pool = std::make_unique<C::ExpertPool>(threads);
+    E.slot_full = S;
     CK(cudaDeviceSynchronize());
     if (mtp_only)
         std::fprintf(stderr, "saguaro q36: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
@@ -3197,6 +3827,22 @@ struct Serve {
         }
     }
 
+    /// P4: slot b's next window writes below `need`: its K/V backed and its RoPE level decided (a slot passing the trained
+    /// context moves to YaRN first).  False: no room for it - the slot ends there (BDONE ... length).
+    bool slot_room(int b, int64_t need) {
+        const std::string why = E.prepare(b, std::min<int64_t>(need, E.ctx));
+        if (why.empty()) return true;
+        Slot& sl = slots[(size_t) b];
+        Engine::Sess& ss = E.sess[(size_t) b];
+        std::fprintf(stderr, "saguaro batch: slot %d ends at %lld tokens: %s\n", b, (long long) ss.pos, why.c_str());
+        std::printf("BDONE %d %lld length %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+        std::fflush(stdout);
+        sl.active = false;
+        ss.active = false;
+        --n_active;
+        return false;
+    }
+
     /// One decode window with MTP proposals (--batch-mtp): every active slot's next token, and for up to kVerify - S of the
     /// slots (the greedy ones, in turn) also the proposal its MTP block made: the window verifies both at once.  A slot whose
     /// proposal the main model confirms moves two tokens in the window.  The proposals for the next window come right after
@@ -3207,7 +3853,7 @@ struct Serve {
         const int N = (int) E.m->g.n_embd;
         std::vector<int> act;
         for (int b = 0; b < E.n_sess; ++b)
-            if (slots[(size_t) b].active) act.push_back(b);
+            if (slots[(size_t) b].active && slot_room(b, E.sess[(size_t) b].pos + 2)) act.push_back(b);
         const int S = (int) act.size();
         if (S == 0) return;
         // who verifies a proposal this window: the greedy slots in turn, as many as fit beside one row per slot
@@ -3216,7 +3862,11 @@ struct Serve {
         int nc = 0;
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
-            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits()) { cand[(size_t) i] = 1; ++nc; }
+            // (a proposal row writes the cell after the slot's next one: only where that cell is inside the context)
+            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits() && E.sess[(size_t) act[(size_t) i]].pos + 2 <= E.ctx) {
+                cand[(size_t) i] = 1;
+                ++nc;
+            }
         }
         ++mtp_turn;
         // a candidate without a proposal gets its first one from the state its last row left
@@ -3351,7 +4001,7 @@ struct Serve {
     void window_plain() {
         std::vector<Engine::Row> rows;
         for (int b = 0; b < E.n_sess; ++b)
-            if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
+            if (slots[(size_t) b].active && slot_room(b, E.sess[(size_t) b].pos + 1)) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
         E.step_rows(rows.data(), (int) rows.size());
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
@@ -3515,10 +4165,7 @@ struct Serve {
                 const size_t l = match_len(E.sess[(size_t) i], ids, ir.imgs);
                 if (l > best) { best = l; src = i; }
             }
-            if (src >= 0) {
-                E.copy_session(src, s);
-                reuse = best;
-            }
+            if (src >= 0) reuse = E.copy_session(src, s) ? best : 0;
         }
         E.select(s);
         if (reuse == 0) {
@@ -3528,6 +4175,21 @@ struct Serve {
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
+        {   // P4: the prompt's cells backed and its RoPE level decided (a held plain conversation passing the trained
+            // context moves to YaRN before the read)
+            const int lv0 = ss.rope.level;
+            const std::string why = E.prepare(s, (int64_t) ids.size());
+            if (!why.empty()) {
+                std::fprintf(stderr, "saguaro serve: session %d: a prompt of %zu tokens is refused: %s\n", s, ids.size(),
+                             why.c_str());
+                std::printf("ERR the conversation cannot grow to %zu tokens: %s\n", ids.size(), why.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            if (reuse > 0 && ss.rope.level == 1)
+                std::fprintf(stderr, "saguaro serve: SAGUARO_YARN_ELASTIC: session %d's prompt is %zu tokens, resumes %zu at "
+                             "level %d -> 1\n", s, ids.size(), reuse, lv0);
+        }
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
@@ -3574,6 +4236,14 @@ struct Serve {
         const bool spec = E.mtp_d > 0 && !smp.needs_logits() && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
+        // P4: the next step's cells backed (and the level moved when it passes the trained context); false: it ends here
+        auto room = [&](int64_t need) {
+            const std::string why = E.prepare(E.cur, need);
+            if (why.empty()) return true;
+            std::fprintf(stderr, "saguaro serve: session %d ends at %lld tokens: %s\n", s, (long long) E.pos, why.c_str());
+            finish = "length";
+            return false;
+        };
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
             if (smp.needs_logits()) {
@@ -3627,6 +4297,7 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
+                if (!room(E.pos + E.mtp_d + 1)) break;
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
                 offered += E.mtp_d;
                 accepted += a;
@@ -3645,6 +4316,7 @@ struct Serve {
                 continue;
             }
             if (E.pos + 1 > E.ctx) break;
+            if (!room(E.pos + 1)) break;
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
             ss.live.push_back(nx);
@@ -3743,6 +4415,7 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    strata::qwen35::RopeInputs ri;   // P4: QFN's rope flags (rope_level.hpp resolves them with the file's keys)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -3758,6 +4431,15 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
         else if (a == "--serve") serve_mode = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
+        else if (a == "--rope-scaling") ri.cli_type = next();
+        else if (a == "--rope-scale") ri.rope_scale = std::atof(next().c_str());
+        else if (a == "--rope-freq-base") ri.freq_base = std::atof(next().c_str());
+        else if (a == "--rope-freq-scale") ri.freq_scale = std::atof(next().c_str());
+        else if (a == "--yarn-orig-ctx") ri.yarn_orig_ctx = std::atof(next().c_str());
+        else if (a == "--yarn-ext-factor") ri.yarn_ext_factor = std::atof(next().c_str());
+        else if (a == "--yarn-attn-factor") ri.yarn_attn_factor = std::atof(next().c_str());
+        else if (a == "--yarn-beta-fast") ri.yarn_beta_fast = std::atof(next().c_str());
+        else if (a == "--yarn-beta-slow") ri.yarn_beta_slow = std::atof(next().c_str());
         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
         else if (a == "--n") n_gen = std::atoi(next().c_str());
@@ -3792,7 +4474,9 @@ int strata::qwen35::run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "usage: strata-q36 --model GGUF [--max-context 32768 (up to 4194304)] [--chunk 512] [--no-graph]\n"
+                         "       [--rope-scaling none|linear|yarn] [--rope-scale F] [--yarn-orig-ctx N] [--yarn-ext-factor F]\n"
+                         "       [--yarn-attn-factor F] [--yarn-beta-fast F] [--yarn-beta-slow F] [--rope-freq-base F]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -3809,7 +4493,10 @@ int strata::qwen35::run(int argc, char** argv) {
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) _putenv_s("CUDA_MODULE_LOADING", "EAGER");
 #endif
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "saguaro q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
-    if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "saguaro q36: bad --chunk / --max-context\n"); return 2; }
+    if (chunk < 0 || chunk > 4096 || ctx < 256 || ctx > (4 << 20)) {
+        std::fprintf(stderr, "saguaro q36: bad --chunk / --max-context (256 .. 4194304)\n");
+        return 2;
+    }
     Model m;
     std::string err;
     try {
@@ -3820,6 +4507,27 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     Engine E;
     E.use_graph = graph;
+    {   // P4: the RoPE past the trained context
+        ri.ctx = ctx;
+        ri.trained = m.trained;
+        ri.gguf_base = m.rope_base;
+        ri.gguf_type = m.rope_type;
+        ri.gguf_factor = m.rope_factor;
+        ri.gguf_orig = m.rope_orig;
+        ri.n_rot = m.n_rot;
+        ri.env_elastic = std::getenv("SAGUARO_YARN_ELASTIC");
+        ri.env_thr = std::getenv("SAGUARO_YARN_ELASTIC_THR");
+        E.rope = strata::qwen35::resolve_rope(ri);
+        if (!E.rope.err.empty()) {
+            std::fprintf(stderr, "saguaro q36: invalid rope scaling: %s\n", E.rope.err.c_str());
+            return 2;
+        }
+        if (!E.rope.note.empty()) std::fprintf(stderr, "saguaro q36: note: %s\n", E.rope.note.c_str());
+        m.rope_base = (float) E.rope.cfg.freq_base;
+        E.rope_id = strata::qwen35::rope_sig(E.rope, m.n_rot);
+        std::fprintf(stderr, "saguaro q36: trained context %lld (%s), --max-context %d\n", (long long) E.rope.thr,
+                     m.trained > 0 ? "the file's" : "assumed", ctx);
+    }
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -3846,7 +4554,8 @@ int strata::qwen35::run(int argc, char** argv) {
             // every expert and the 0.77 GiB reserve, or place_experts gives the packed decode copies back - slower decode - or goes hybrid)
             const int ns = std::max(1, batch);
             const double kv_one = 45056.0, kv_shared = 5120.0;   // per cell: a session's K / V, and the fp16 copies the prompt attention keeps
-            const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
+            const double cells0 = q36_kv_elastic_wanted() ? std::min<double>(ctx, 32768.0) : (double) ctx;   // (elastic: the start)
+            const double sess_extra = std::max(0.0, cells0 * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})
                 if (c <= cap && (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * 1048576.0 + sess_extra <= (double) fr_raw) {   // (no give-back of the packed decode copies for a bigger chunk)
@@ -3898,6 +4607,10 @@ int strata::qwen35::run(int argc, char** argv) {
         for (auto& t : toks) t = (int32_t) (rng() % 200000u);
         for (int rep = 0; rep < 3; ++rep) {
             E.reset();
+            if (const std::string why = E.prepare(E.cur, (int64_t) toks.size() + bench_tg); !why.empty()) {
+                std::fprintf(stderr, "saguaro q36: bench: %s\n", why.c_str());
+                return 1;
+            }
             const auto t0 = Clock::now();
             E.process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
             CK(cudaStreamSynchronize(E.st));
@@ -3932,6 +4645,13 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "saguaro q36: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
+    // P4: --tokens backs the prompt and decides its level like a served request; each step below does the same
+    auto room = [&](int64_t need) {
+        const std::string why = E.prepare(E.cur, need);
+        if (!why.empty()) std::fprintf(stderr, "saguaro q36: the sequence ends at %lld tokens: %s\n", (long long) E.pos, why.c_str());
+        return why.empty();
+    };
+    if (!room((int64_t) prompt.size())) return 1;
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
@@ -3944,6 +4664,7 @@ int strata::qwen35::run(int argc, char** argv) {
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
+            if (!room(E.pos + E.mtp_d + 1)) break;
             const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
             offered += E.mtp_d;
             accepted += a;
@@ -3969,6 +4690,7 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fwrite(lg.data(), 4, lg.size(), ff);
         }
         if (i + 1 == n_gen) break;
+        if (!room(E.pos + 1)) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
         E.process(&nx, 1, [](int64_t) {});
     }
