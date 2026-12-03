@@ -1,5 +1,5 @@
 // src/ik2/ik2_iq_tables.h - the IQ grids (iq3xxs_grid, iq2xxs_grid, iq1s_grid ..), IQ4_XS's values: ggml's tables, from
-// the copy Maya's other engines build with (third_party/ggml/ggml-common.h, MIT, third_party/ggml/LICENSE), not a
+// the copy Maya's other engines build with (third_party/ggml/ggml/src/ggml-common.h, MIT, third_party/ggml/LICENSE), not a
 // second copy.  The header's tables are read twice, through its own CUDA and C++ branches: ik2_iq::dev (a device
 // copy, read with __ldg - lanes index it divergently) and ik2_iq::host (the host's decode and the tests).  Include
 // this before any other ggml-common.h.

@@ -1,1 +1,40 @@
-3cf03257f219afbe7334045ff7c6a06ac68c627d Sun Sep 20 16:08:11 2026 +0800
+ggml vendored from ggml-org/llama.cpp at commit
+3cf03257f219afbe7334045ff7c6a06ac68c627d (Sun Sep 20 16:08:11 2026 +0800).
+
+The engines (top-level CMakeLists.txt, engines/qfn) build ggml from this folder:
+-MAYA_GGML_DIR / -DSAGUARO_GGML_DIR with a llama.cpp checkout still overrides.
+Nothing here is fetched at build time: no network, no git clone.
+
+File-list rule: exactly what the builds compile, from the commit above - add a
+file only when a build proves it is needed, and drop what no build compiles.
+No llama.cpp proper, no ggml backend that is never built (Metal's build uses a
+full checkout, -DMAYA_GGML_DIR, and the *.patch files; its ggml-metal is not
+vendored).  tools/vendor_ggml.py <commit|path> re-copies the list and rewrites
+this file; tools/test_vendor_ggml.py checks the folder against the list below.
+
+One file is NOT from the commit above: ggml/src/ggml-common-tq.h is the trellis
+(APR) block formats of agentionai/llama.cpp 073bc9e68 (also MIT) - the one file
+of that fork the engines compile; it is listed here and kept by both tools.
+
+Files:
+LICENSE
+VERSION.txt
+*.patch
+ggml/CMakeLists.txt
+ggml/cmake/common.cmake
+ggml/cmake/ggml-config.cmake.in
+ggml/include/ggml-alloc.h
+ggml/include/ggml-backend.h
+ggml/include/ggml-cpp.h
+ggml/include/ggml-cpu.h
+ggml/include/ggml-cuda.h
+ggml/include/ggml.h
+ggml/include/ggml-opt.h
+ggml/include/gguf.h
+ggml/src/CMakeLists.txt
+ggml/src/*.c
+ggml/src/*.cpp
+ggml/src/*.h
+ggml/src/*.h.in
+ggml/src/ggml-cpu/**
+ggml/src/ggml-cuda/**
