@@ -8,8 +8,8 @@
 //     widths; the few fixed numbers are the limits below), so a new size is a table row and no rebuild.
 // kGeometryRows names the shapes we know.  A file of an unlisted shape still runs on the runtime path when it is
 // inside that path's limits; otherwise it is refused with its own dims.  SAGUARO_QWEN4_PATH=runtime forces a
-// Flash-Next-sized qwen4exp file onto the runtime driver (day-one fallback).  A Flash-Next-sized file whose indexer
-// is not the compiled one (128 wide, 4 heads) runs on the runtime driver, PLE included.
+// Flash-Next-sized qwen4exp file onto the runtime driver (day-one fallback).  The compiled engine takes two indexer
+// widths (128 and 256, core::compiled_indexer_ok), PLE on or off.
 //
 // Header-only and GPU-free: the engine, the q36 driver and tests/core/geometry_table_test.cpp share it.
 #pragma once
@@ -60,10 +60,12 @@ constexpr ModelGeometry qwen36_35b_a3b() {
     return g;
 }
 
-/// Qwen4 at Flash-Next's size with the Qwen4 MoE config's indexer (256 wide): the compiled indexer kernels are 128 wide.
+/// Qwen4 at Flash-Next's size with the transformers config's indexer (16 heads x 256): the compiled engine's second
+/// indexer width (the MoE config's 4 x 256 runs there too, off the table).
 constexpr ModelGeometry qwen4_flash_wide_indexer() {
     ModelGeometry g;
     g.idx_key_dim = 256;
+    g.idx_q_heads = 16;
     return g;
 }
 
@@ -77,7 +79,7 @@ struct GeometryRow {
 /// runtime row needs no rebuild, a new compiled row is a second kernel build (not offered yet).
 inline constexpr GeometryRow kGeometryRows[] = {
     {"Qwen3.8-Flash-Next / Qwen4 at Flash-Next's size", GeometryPath::Compiled, kCompiledGeometry},
-    {"Qwen4 at Flash-Next's size, indexer 256", GeometryPath::Runtime, qwen4_flash_wide_indexer()},
+    {"Qwen4 at Flash-Next's size, indexer 16 x 256", GeometryPath::Compiled, qwen4_flash_wide_indexer()},
     {"Qwen4-35B-A3B", GeometryPath::Runtime, qwen4_35b_a3b()},
     {"Qwen3.6-35B-A3B", GeometryPath::Runtime, qwen36_35b_a3b()},
 };

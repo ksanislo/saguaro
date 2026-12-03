@@ -4815,6 +4815,25 @@ int main(int argc, char** argv) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        // a Qwen4 file carries its own hash constants (the same structure, checked by compiled_geometry_mismatch): use them
+        try {
+            const strata::GgufFile pm(o.native_shards.front());
+            auto take = [&](const char* key, uint64_t* dst, int n) {
+                const strata::MetaValue* v = pm.get(std::string("qwen4exp.") + key);
+                if (!v || v->type != strata::MetaType::ARRAY || (int) v->items.size() < n) return false;
+                for (int i = 0; i < n; ++i) dst[i] = v->items[(size_t) i].u;
+                return true;
+            };
+            strata::kernels::PleConsts fc = ss.ple.consts;
+            if (take("ple.layer_multipliers", fc.mult, strata::kernels::NGRAM_SIZE) &&
+                take("ple.head_vocab_sizes", fc.vocab, strata::kernels::PLE_N_HEADS) &&
+                take("ple.head_offsets", fc.offset, strata::kernels::PLE_N_HEADS)) {
+                if (std::memcmp(&fc, &ss.ple.consts, sizeof fc) != 0)
+                    std::fprintf(stderr, "saguaro generate: the model's PLE hash constants differ from Flash-Next's: using the "
+                                         "file's\n");
+                ss.ple.consts = fc;
+            }
+        } catch (const std::exception&) {}
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -6285,7 +6304,9 @@ int main(int argc, char** argv) {
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry{};
+    draft_geometry.idx_key_dim = g.idx_key_dim;   // the trunk's indexer (Qwen4: 256 wide); the rest canonical
+    draft_geometry.idx_q_heads = g.idx_q_heads;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {

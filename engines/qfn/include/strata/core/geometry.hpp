@@ -61,6 +61,13 @@ struct ModelGeometry {
 
     // appended for Qwen4 (qwen4exp at other sizes); read by geometry_from_gguf, not compared by the compiled guard
     int64_t n_ple_layers = 1;       ///< the ple.layers count (Flash-Next 1; Qwen4 files may carry none)
+    // the PLE structure the compiled engine fixes (kernels/ngram.hpp); read when the file has PLE
+    int64_t ple_layer = 1;          ///< ple.layers[0]
+    int64_t ple_ngram = 3;          ///< ple.ngram_size
+    int64_t ple_heads_per_ngram = 8;   ///< ple.heads_per_ngram
+    int64_t ple_conv = 4;           ///< ple.conv_kernel
+    int64_t ple_dim = 160;          ///< embedding_length_per_layer_input (a table row)
+    int64_t ple_eos = 248044;       ///< ple.eos_token_id
     double expert_weights_scale = 1.0;   ///< expert_weights_scale (1: the routed weights as the softmax gives them)
 
     constexpr bool is_dense() const { return n_expert == 0; }                   ///< Qwen4 dense: n_ff is the FFN width
@@ -75,6 +82,12 @@ struct ModelGeometry {
 
 /// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
 inline constexpr ModelGeometry kCompiledGeometry{};
+
+/// The indexer shapes the compiled kernels take: Flash-Next's 128 x 4, and the wide scorer's 256 x {4, 8, 16} and
+/// 128 x {8, 16} (kernels/cuda/qsa_select.cu scores_wide, native_qsa_indexer's D = 128 | 256).
+constexpr bool compiled_indexer_ok(int64_t dim, int64_t heads) {
+    return (dim == 128 && (heads == 4 || heads == 8 || heads == 16)) || (dim == 256 && (heads == 4 || heads == 8 || heads == 16));
+}
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.

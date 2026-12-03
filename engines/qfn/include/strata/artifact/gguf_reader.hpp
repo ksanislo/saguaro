@@ -816,10 +816,15 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
         {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
     };
-    for (const Pin& pin : pins)
+    for (const Pin& pin : pins) {
+        // the indexer's width and heads: any pair the compiled kernels take (core::compiled_indexer_ok)
+        if ((pin.field == &core::ModelGeometry::idx_q_heads || pin.field == &core::ModelGeometry::idx_key_dim) &&
+            core::compiled_indexer_ok(g.idx_key_dim, g.idx_q_heads))
+            continue;
         if (g.*pin.field != c.*pin.field)
             return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
                    ", the kernels are compiled for " + std::to_string(c.*pin.field);
+    }
     // one constant in the norm kernels; the files carry it as an f32, so compare at f32 precision
     if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps) {
         char buf[160];

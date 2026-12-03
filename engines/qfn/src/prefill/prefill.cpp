@@ -1260,7 +1260,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok);
+    a.take<float>(T * (size_t) s.idx_dim, ok); a.take<float>(T * (size_t) (s.idx_n_head * s.idx_dim), ok); a.take<float>(T * ZV, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
@@ -1770,7 +1770,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
-        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
+        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * (size_t) s.idx_dim, ok);
+        m.q_idx = b.take<float>(T * (size_t) (s.idx_n_head * s.idx_dim), ok);   // (Flash-Next 128 / 4 x 128; Qwen4 256 wide)
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
@@ -3879,7 +3880,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t rp0 = p0 + yb;
                         const core::QsaState& st = sg.ss->qsa_states[qsa_index];
                         float *const Kc = m.Kc + r0 * 512, *const Vc = m.Vc + r0 * 512, *const Qf = m.Qf + r0 * 12288;
-                        float *const q = m.q + r0 * ZV, *const idx_raw = m.idx_raw + r0 * 128, *const q_idx = m.q_idx + r0 * 512;
+                        float *const q = m.q + r0 * ZV, *const idx_raw = m.idx_raw + r0 * s.idx_dim,
+                                     *const q_idx = m.q_idx + r0 * s.idx_n_head * s.idx_dim;
                         float* const attn = m.attn + r0 * ZV;
                         int32_t* const sel_ids = m.sel_ids + r0 * m.cap;
                         const int32_t* const steps_dev = m.steps_dev + r0 * strata::kernels::kStepCount;
@@ -4028,8 +4030,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rms_rows(q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
                         rope(q, T, 24, 256, 6144, rp0, strata::kernels::rope_scaling(), m.cs);
                         if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(q, T * 24, m.cs);
-                        rms_rows(q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
-                        rope(q_idx, T, 4, 128, 512, rp0, strata::kernels::rope_scaling(), m.cs);
+                        rms_rows(q_idx, (const float*) wiqn->data, T * s.idx_n_head, (int) s.idx_dim, (int) s.idx_dim, EPS, m.cs);
+                        rope(q_idx, T, (int) s.idx_n_head, (int) s.idx_dim, (int) (s.idx_n_head * s.idx_dim), rp0,
+                             strata::kernels::rope_scaling(), m.cs);
                         // the indexer appends, token by token; then scores + selection for many queries at once:
                         // a query reads completed blocks (final once completed) and `dead` for its own tail block
                         const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
@@ -4045,7 +4048,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             for (int64_t t = 0; per_token && t < T; ++t) {
                                 const int32_t* step_t = steps_dev + t * strata::kernels::kStepCount;
-                                strata::kernels::native_qsa_indexer_append(idx_raw + t * 128, step_t + strata::kernels::kStepPos, yb,
+                                strata::kernels::native_qsa_indexer_append(idx_raw + t * s.idx_dim, step_t + strata::kernels::kStepPos, yb,
                                                                            (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                                            strata::kernels::rope_scaling(), m.cs);
                             }
@@ -4061,10 +4064,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // else the FP32 tiled kernel with SAGUARO_SELECT_SIMT=1;
                             // SAGUARO_SELECT_OLD=1: the warp kernel
                             static const bool old_sel = std::getenv("SAGUARO_SELECT_OLD") != nullptr;
-                            if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, q_idx + t0 * 512,
+                            if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, q_idx + t0 * s.idx_n_head * s.idx_dim,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  m.cs, active))
-                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_idx + t0 * 512, steps0, nb,
+                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_idx + t0 * s.idx_n_head * s.idx_dim, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, m.cs, active);
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             sel_ids + t0 * m.cap, m.cs, active);
@@ -4111,7 +4114,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                                 const int64_t nb = std::min(m.sel_batch, T - t0);
                                 const int32_t* steps0 = steps_dev + t0 * strata::kernels::kStepCount;
-                                strata::kernels::qsa_block_scores(pooled16, dead16, q_idx + t0 * 512, steps0, nb,
+                                strata::kernels::qsa_block_scores(pooled16, dead16, q_idx + t0 * s.idx_n_head * s.idx_dim, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, m.cs);
                                 strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                                 ids16 + t0 * m.cap, m.cs);

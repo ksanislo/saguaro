@@ -104,6 +104,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
             g.expert_weights_scale = v->num();
         const strata::MetaValue* pl = meta.get(p + "ple.layers");
         g.n_ple_layers = pl == nullptr ? 0 : pl->type == strata::MetaType::ARRAY ? (int64_t) pl->count : 1;
+        if (pl && pl->type == strata::MetaType::ARRAY && !pl->items.empty()) g.ple_layer = (int64_t) pl->items[0].u;
+        num("ple.ngram_size", g.ple_ngram);
+        num("ple.heads_per_ngram", g.ple_heads_per_ngram);
+        num("ple.conv_kernel", g.ple_conv);
+        num("embedding_length_per_layer_input", g.ple_dim);
+        num("ple.eos_token_id", g.ple_eos);
         // the pooling block: the non-zero compress_ratios entries (the trunk's; all equal), each on an attention layer
         if (const strata::MetaValue* v = meta.get(p + "attention.compress_ratios");
             v && v->type == strata::MetaType::ARRAY && v->items.size() >= (size_t) (block_count - g.n_mtp_layers)) {
@@ -153,7 +159,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    ModelGeometry c;
+    // the second compiled indexer (Qwen4: 256 wide; the wide scorer takes 4 / 8 / 16 heads): the first pair as the default
+    if (compiled_indexer_ok(g.idx_key_dim, g.idx_q_heads)) {
+        c.idx_key_dim = g.idx_key_dim;
+        c.idx_q_heads = g.idx_q_heads;
+    }
     if (g.is_dense()) return "the model is dense (no experts), this engine's kernels are built for a MoE";
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
@@ -186,6 +197,19 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"the pooling block (attention.compress_ratios)", g.idx_block, c.idx_block},
         {"attention.indexer.top_k", g.idx_top_k, c.idx_top_k},
     };
+    if (g.n_ple_layers > 0) {   // the PLE structure kernels/ngram.hpp fixes (the hash constants are read from the file)
+        const F pf[] = {{"ple.layers[0]", g.ple_layer, c.ple_layer}, {"ple.ngram_size", g.ple_ngram, c.ple_ngram},
+                        {"ple.heads_per_ngram", g.ple_heads_per_ngram, c.ple_heads_per_ngram},
+                        {"ple.conv_kernel", g.ple_conv, c.ple_conv}, {"embedding_length_per_layer_input", g.ple_dim, c.ple_dim},
+                        {"ple.eos_token_id", g.ple_eos, c.ple_eos}, {"the PLE layer count", g.n_ple_layers, 1}};
+        for (const F& f : pf)
+            if (f.got != f.want) {
+                char buf[256];
+                std::snprintf(buf, sizeof buf, "%s is %lld, this engine's PLE kernels are built for %lld", f.what,
+                              (long long) f.got, (long long) f.want);
+                return buf;
+            }
+    }
     for (const F& f : fields)
         if (f.got != f.want) {
             char buf[256];

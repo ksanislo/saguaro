@@ -47,7 +47,7 @@ struct TempDir {
 struct Q4 {   // a qwen4exp file's metadata values (0: the key is left out)
     uint64_t layers = 40, embd = 2048, heads = 16, heads_kv = 2, key = 256, experts = 512, used = 10, ff = 512, ff_sh = 512,
              dense_ff = 0, conv = 4, state = 128, groups = 16, v_heads = 32, interval = 4, hc = 4, hc_lr = 320,
-             idx_heads = 4, idx_key = 256, top_k = 2048, ratio = 4, rot = 64, ple = 0, nextn = 0;
+             idx_heads = 4, idx_key = 256, top_k = 2048, ratio = 4, rot = 64, ple = 0, nextn = 0, ple_eos = 248044;
 };
 
 std::vector<fixture::Kv> metadata(const Q4& d, uint64_t vocab) {
@@ -79,7 +79,14 @@ std::vector<fixture::Kv> metadata(const Q4& d, uint64_t vocab) {
     }
     if (d.dense_ff) kv.push_back(fixture::u32(p + "feed_forward_length", d.dense_ff));
     if (d.nextn) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    if (d.ple) kv.push_back(fixture::u32s(p + "ple.layers", std::vector<uint64_t>(d.ple, 1)));
+    if (d.ple) {
+        kv.push_back(fixture::u32s(p + "ple.layers", std::vector<uint64_t>(d.ple, 1)));
+        kv.push_back(fixture::u32(p + "ple.ngram_size", 3));
+        kv.push_back(fixture::u32(p + "ple.heads_per_ngram", 8));
+        kv.push_back(fixture::u32(p + "ple.conv_kernel", 4));
+        kv.push_back(fixture::u32(p + "embedding_length_per_layer_input", 160));
+        kv.push_back(fixture::u32(p + "ple.eos_token_id", d.ple_eos));
+    }
     std::vector<uint64_t> ratios;
     for (uint64_t l = 0; l < d.layers + d.nextn; ++l) ratios.push_back(l >= d.layers || l % d.interval == d.interval - 1 ? d.ratio : 0);
     kv.push_back(fixture::u32s(p + "attention.compress_ratios", ratios));
@@ -190,11 +197,31 @@ int main(int argc, char** argv) {
                 v.ple = (uint64_t) ple;
                 v.idx_key = w;
                 const Read r = read(d.path, v);
-                const GeometryPath want = w == 128 ? GeometryPath::Compiled : GeometryPath::Runtime;
+                const GeometryPath want = GeometryPath::Compiled;   // both widths are compiled (round 3)
                 check(r.ok && r.c.path == want && r.g.n_ple_layers == ple,
                       std::string("Flash-Next's size, PLE ") + (ple ? "on" : "off") + ", indexer " + std::to_string(w) +
                           " -> " + strata::core::geometry_path_name(want));
             }
+        for (uint64_t hds : {4, 8, 16}) {
+            Q4 v = flash_next();
+            v.idx_key = 256;
+            v.idx_heads = hds;
+            const Read r = read(d.path, v);
+            check(r.ok && r.c.path == GeometryPath::Compiled && (hds != 16 || (r.c.row && std::string(r.c.row->name).find("16 x 256") != std::string::npos)),
+                  "Flash-Next's size, indexer " + std::to_string(hds) + " x 256 -> compiled" + (r.ok ? "" : ": " + r.err));
+            fixture::write(d.path / "wide.gguf", metadata(v, 8), {});
+            check(strata::check_architecture(strata::GgufFile((d.path / "wide.gguf").string())).empty(),
+                  "  and the compiled engine's own guard takes it");
+        }
+        Q4 i12 = flash_next();
+        i12.idx_heads = 12;
+        const Read r12 = read(d.path, i12);
+        check(r12.ok && r12.c.path == GeometryPath::Runtime, "an indexer the compiled kernels do not take (12 heads) -> runtime");
+        Q4 pe = flash_next();
+        pe.ple_eos = 7;
+        const Read rpe = read(d.path, pe);
+        check(rpe.ok && rpe.c.path == GeometryPath::Runtime && has(strata::core::compiled_geometry_mismatch(rpe.g), "ple.eos_token_id"),
+              "another PLE end token -> runtime (the compiled PLE fixes it), naming the key");
         Q4 two = flash_next();
         two.ple = 2;
         two.idx_key = 256;
