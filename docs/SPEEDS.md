@@ -26,6 +26,14 @@ row yet: the Arc intake ships its build machinery, setup and Monitor this round,
 kernel port lands (REPORT-u90-merge) the setup refuses `--backend intel` in one plain line before building
 anything; the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
 
+## Reported by users
+
+Same cell format (writing / reading an 8K prompt, tokens per second), from users' own `--bench` runs; the link is the report.
+
+| Machine | Qwen3.8-Flash-Next | Report |
+| :-- | :-: | :-- |
+| **2x Tesla P40** 24 GB<br><sub>2x Xeon E5-2697 v2, 256 GB RAM, 125 W cap</sub> | **30.8** / 302<br><sub>Q4_K_M</sub><br>**18.1** / 339<br><sub>Q8_0</sub> | [#1](https://github.com/ksanislo/saguaro/issues/1) |
+
 ## Several conversations at once
 
 On the 4x Tesla T4, Qwen3.8-Flash-Next UD-Q4_K_XL writes **37.3** tokens/s for one conversation, **61.1** for two and
