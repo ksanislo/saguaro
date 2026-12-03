@@ -134,8 +134,8 @@ R2T=0; R2PP=0; R2DONE=0
 while IFS= read -r -t 900 line <&"${ENG[0]}"; do
   case $line in
     T\ 2\ *)      R2T=1 ;;
-    PP\ 2\ *)     read -r _ _ _ _ _ ru _ _ <<< "$line"; [[ ${ru:-0} -ge 1 ]] && R2PP=1 ;;
-    DONE\ 2\ *)   read -r _ _ _ _ _ _ _ _ ru _ _ <<< "$line"
+    PP\ 2\ *)     read -r _ _ _ _ _ _ ru _ _ <<< "$line"; [[ ${ru:-0} -ge 1 ]] && R2PP=1 ;;   # (reused: 7th field)
+    DONE\ 2\ *)   read -r _ _ _ _ _ _ _ _ _ ru _ _ <<< "$line"                                # (reused: 10th field)
                   [[ ${ru:-0} -ge 1 ]] && R2DONE=1; break ;;
   esac
 done
@@ -147,6 +147,47 @@ printf 'QUIT\n' >&"${ENG[1]}" 2>/dev/null
 for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$ENG_PID" 2>/dev/null || break; sleep 2; done
 kill "$ENG_PID" 2>/dev/null
 wait "$ENG_PID" 2>/dev/null
+
+# section 10 proves the reused read HAPPENS; RF1 was what it read FROM: the first piece started at token 0 and
+# ran the already-processed prefix through the KDA state a second time, so the turn still answered, PP and DONE
+# still said reused > 0, and only the answer TEXT diverged (and finish_act stored that state into the restore
+# points). temp 0, drafting off, no restore dir: the reused turn's tokens must equal the same two-turn prompt
+# read from zero in a solo engine, and every reused-read PP line must show new_read= as done_abs - reused
+# (double-feeding from 0 wrapped it huge while done_rel < reused).
+say "11. reused-turn answer parity (RF1): the continued turn answers exactly as the same chat read fresh solo"
+coproc ENG2 { "$EXE" --gguf "$MODEL" "${V[@]}" --serve --parallel 2 --gpus "$CARD" --max-context "$CTX" \
+              --restore-dir '' --drafting off 2>"$RD/par.err"; }
+A1=""
+printf 'GEN 8 rid=1 %s\n' "$IDS_A" >&"${ENG2[1]}" 2>/dev/null
+while IFS= read -r -t 900 line <&"${ENG2[0]}"; do
+  [[ $line == T\ 1\ * ]] && A1="$A1,${line##* }"
+  [[ $line == DONE\ 1\ * ]] && break
+done
+[[ -n $A1 ]] || bad "RF1 parity: rid 1 answered no tokens (nothing for its next turn to continue from)"
+TURN2="$IDS_A$A1,$IDS_B"
+B2="" RU2=0 PPBAD=0
+printf 'GEN 8 rid=2 %s\n' "$TURN2" >&"${ENG2[1]}" 2>/dev/null
+while IFS= read -r -t 900 line <&"${ENG2[0]}"; do
+  case $line in
+    T\ 2\ *)    B2="$B2${line##* } " ;;
+    PP\ 2\ *)   read -r _ _ dabs _ _ _ ru nrest _ <<< "$line"
+                [[ ${ru:-0} -ge 1 ]] && RU2=1
+                nr=${nrest#new_read=}
+                (( dabs >= ru && dabs - ru == nr )) || PPBAD=1 ;;
+    DONE\ 2\ *) break ;;
+  esac
+done
+printf 'QUIT\n' >&"${ENG2[1]}" 2>/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$ENG2_PID" 2>/dev/null || break; sleep 2; done
+kill "$ENG2_PID" 2>/dev/null
+wait "$ENG2_PID" 2>/dev/null
+[[ $RU2 == 1 ]]   || bad "RF1 parity: the continued turn reused nothing - the check compared a fresh read, not a reused one"
+[[ $PPBAD == 0 ]] || bad "RF1 parity: a PP 2 line's new_read= is not done_abs - reused (the read started under its base, RF1)"
+printf 'GEN 8 %s\nQUIT\n' "$TURN2" | "$EXE" --gguf "$MODEL" "${V[@]}" --serve --gpus "$CARD" \
+  --max-context "$CTX" --drafting off --restore-dir "$RD/r11" >"$RD/par_solo.out" 2>/dev/null \
+  || bad "RF1 parity: the solo comparison run died"
+C=$(awk '$1=="T" {printf "%s ", $2}' "$RD/par_solo.out")
+[[ -n $B2 && $B2 == "$C" ]] || bad "RF1 parity: the reused turn's answer diverges from the same two-turn chat run solo (KDA double-feed)"
 
 printf '\n%s\n' "$([[ $NG == 0 ]] && echo 'card test passed' || echo "$NG failure(s) - report them against the L9 commits")"
 exit "$NG"
