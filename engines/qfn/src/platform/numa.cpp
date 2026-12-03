@@ -125,10 +125,12 @@ bool numa_bind(void* p, uint64_t bytes, int node, bool strict, std::string* err,
         return false;
     }
     // (X3: mbind wants a PAGE-aligned address - EINVAL otherwise; an allocator block starts 16-byte aligned,
-    //  so round the range inward to whole pages: the odd pages at the two ends keep the old policy)
+    //  so align the START up; the END rounds up whole pages as the kernel's own length rounding always did -
+    //  a page-aligned base with a non-multiple span binds its last partial page, exactly as before this fix.
+    //  (review finding 3: rounding the end down would have silently kept that page off the policy))
     const uint64_t page = 4096;
     const uint64_t start = ((uint64_t) p + page - 1) / page * page;
-    const uint64_t end = ((uint64_t) p + bytes) / page * page;
+    const uint64_t end = ((uint64_t) p + bytes + page - 1) / page * page;
     if (start >= end) {
         if (err) *err = "range smaller than a page";
         return false;
