@@ -25,8 +25,10 @@ plan expected A "unless the diff shows a real blocker"; the diff does:
 
 - qwen35moe is 2048-dim / 40 layers (+1 in-file NextN MTP) / 16 heads / dense attention
   / plain pre-norm / 512-wide experts vs the compiled 2560 / 48 / 24 / QSA+DSA /
-  hyper-connections / 640. Every differing field is refused at load by
-  `compiled_geometry_mismatch()` by design, and 12 CUDA kernel files pin the compiled
+  hyper-connections / 640. Every *bolded geometry field* is refused at load by
+  `compiled_geometry_mismatch()` by design (expert count and top-k are deliberately
+  run-time sizes, `family_layout.hpp:103`, and the check has no PLE field, `:113-133`),
+  and 12 CUDA kernel files pin the compiled
   shape with a `static_assert` against `kCompiledGeometry` (0 of the 23 Metal kernels
   reference that header, and there is no separate HIP kernel tree - CMake builds the
   CUDA sources for HIP). The Flash-Next driver

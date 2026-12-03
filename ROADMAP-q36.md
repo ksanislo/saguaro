@@ -27,9 +27,13 @@ That is a real blocker for A, for three reasons:
 
 1. The compiled shape is a build contract. `compiled_geometry_mismatch()`
    (`include/strata/core/family_layout.hpp:104-142`) refuses a file of another shape at
-   load, by design ("a model file of another shape is refused at load ... instead of
-   mis-running", `include/strata/core/geometry.hpp:5-9`), and 12 of the 54 CUDA kernel
-   files pin the same shape with a `static_assert` against `kCompiledGeometry`
+   load, one checked field at a time, by design ("a model file of another shape is
+   refused at load ... instead of mis-running", `include/strata/core/geometry.hpp:5-9`)
+   - that is the *bolded geometry fields* of the table above; expert count and top-k are
+   deliberately run-time sizes (`family_layout.hpp:103`, and q36's own caps accept 256
+   experts / top-8 anyway, `src/qwen35/q36_engine.cu:972`), and PLE presence is not one
+   of the checked fields (`:113-133`). 12 of the 54 CUDA kernel files pin the same shape
+   with a `static_assert` against `kCompiledGeometry`
    (`geometry.hpp`; e.g. `fused_gr.cu:39`, `native_qsa_indexer.cu:37`,
    `qsa_decode_attn.cu:25`; likewise the CPU expert header
    `include/strata/kernels/cpu/expert.hpp:39`, while `src/core/native_dense.cpp:159`
