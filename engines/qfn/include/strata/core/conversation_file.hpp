@@ -148,8 +148,9 @@ struct SessionWriteOptions {
     // write starts.  Not a reservation: other writers can take the space afterwards.
     uint64_t min_free_bytes = 0;
     bool durable = true;            // flush the file before the rename and (POSIX) the folder after it
-    // write only the deepest checkpoint (by token count) of the image, and the same one of every stage image; none
-    // when the stages' checkpoint lists do not line up.  A parked image holds its whole chain; a file needs one.
+    // write only the checkpoints a file carries (session_checkpoint_indexes: the deepest one by token count, or with
+    // SAGUARO_CKPT_SPREAD on the spread set), and the same ones of every stage image; none when the stages'
+    // checkpoint lists do not line up.  A parked image holds its whole chain; a file needs the kept set.
     bool deepest_checkpoint_only = false;
     SessionProgress progress;
     // "flush" (the file's flush, `bytes` = the file) and "publish" (rename and folder flush), before each starts

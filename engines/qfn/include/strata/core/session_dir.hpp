@@ -83,7 +83,8 @@ public:
     // Low RAM: write a conversation NOW from streamed sources (no host copy of its K/V: conversation_snapshot_sources;
     // one list per stage image in stage_kv), on the caller's thread; indexed and superseding like a parked image.
     // `chain`: the conversation's whole checkpoint chain (token ids and images are used), for deciding which older
-    // files it supersedes - the file itself holds only the deepest checkpoint (meta.checkpoints).
+    // files it supersedes - the file itself holds what meta.checkpoints carries (SAGUARO_CKPT_SPREAD's spread set,
+    // the deepest checkpoint alone with the knob off).
     bool write_now(const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
                    const std::vector<std::vector<SessionKvSource>>& stage_kv, size_t& bytes, std::string& error,
                    const std::vector<ConversationCheckpoint>* chain = nullptr);

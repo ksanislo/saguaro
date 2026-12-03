@@ -11197,8 +11197,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         // --session-dir when parking is off or refuses (low RAM): the active conversation straight from the device and
-        // the pinned K/V pool into a session file - the deepest checkpoint and the running state are the only host
-        // copies.  On the request's path (it is what lets a low-RAM machine switch conversations without losing one).
+        // the pinned K/V pool into a session file - the checkpoints it carries (disk_checks_of) and the running state
+        // are the only host copies.  On the request's path (it is what lets a low-RAM machine switch conversations
+        // without losing one).
         // set by a request around its park: the prompt continues this same conversation from a checkpoint near its end
         // (the client re-rendered the last reply) - parking keeps that old tail in RAM cheaply, a synchronous disk
         // write of the whole conversation for it is not worth it; a real switch resumes far earlier (or not at all)
@@ -11221,13 +11222,70 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto park_draft = [&](const ParkFrom& f) -> const strata::core::QsaState* {
             return f.slot >= 0 && batch_mtp ? &slot_mtp[(size_t) f.slot]->kv_state() : &mtp.kv_state();
         };
+        // the checkpoints a session-dir write of `f` carries.  With SAGUARO_CKPT_SPREAD on: the whole SPREAD set
+        // (core::spread_keep's choice through session_checkpoint_indexes) - a conversation that reaches disk and is
+        // restored after a restart then re-reads at most ~the spacing wherever its client diverged, instead of the
+        // whole conversation again (Q11: the default turn-save/spill flow is what a --session-dir box restarts into).
+        // The spill is the low-RAM path and the set is ~T/spacing checkpoints (~118 MB each), so it is asked for
+        // through the same RAM preflight a SAVE runs; when the host cannot hold it the file still gets the deepest
+        // checkpoint alone - the old choice, better than no file at all.  Knob off: exactly the old one-checkpoint
+        // write, with no preflight; an empty chain (a layer-split park holds its checkpoints in the split while it
+        // runs) writes none, as before.
+        auto disk_checks_of = [&](const ParkFrom& f, const char* who) {
+            std::vector<ConvCheckpoint> out;
+            const auto one = [&] {
+                if (const ConvCheckpoint* d = strata::core::session_deepest_checkpoint(f.checks)) out.push_back(*d);
+                return out;
+            };
+            if (f.checks.empty() || strata::core::checkpoint_spread_tokens() <= 0) return one();
+            // what the write copies besides the checkpoints, as the SAVE's preflight counts it
+            strata::core::SessionSaveLive sl;
+            {
+                strata::core::ConversationStateSizes z;
+                std::string why;
+                auto state_of = [&](const strata::core::SessionState& s_) -> uint64_t {
+                    if (!strata::core::conversation_session_sizes(g, s_, z, why)) return UINT64_MAX;
+                    const uint64_t q = (uint64_t) std::max<int64_t>(s_.qsa_alloc, 0);
+                    const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
+                    if (q != 0 && per > (UINT64_MAX - z.gdn - z.ple) / q) return UINT64_MAX;
+                    return z.gdn + z.ple + q * per;
+                };
+                uint64_t state = state_of(park_ss(f, 0)), kv_layers = (uint64_t) std::max<int64_t>(park_ss(f, 0).qsa_alloc, 0) + 1;
+                for (size_t k = 0; k < stages.size(); ++k) {   // every stage's running state is copied too
+                    const uint64_t b = state_of(park_ss(f, k + 1));
+                    state = b == UINT64_MAX || state > UINT64_MAX - b ? UINT64_MAX : state + b;
+                    kv_layers += (uint64_t) std::max<int64_t>(park_ss(f, k + 1).qsa_alloc, 0);
+                }
+                sl.state_bytes = state;
+                sl.tokens = f.ids.size();
+                sl.images = f.imgs.size();
+                sl.kv_layers = kv_layers;
+            }
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+            auto admit = [&](uint64_t need, std::string& why) {
+                const auto mem = strata::core::sample_host_memory();
+                const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                why = "not enough RAM for the spread set (" +
+                      (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) + " MiB plus a floor of " +
+                      std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                return false;
+            };
+            std::string why;
+            if (!strata::core::session_save_checkpoints(f.checks, sl, admit, out, why)) {
+                std::fprintf(stderr, "saguaro serve: session dir: %s carries the deepest checkpoint of %zu (%s)\n",
+                             who, f.checks.size(), why.c_str());
+                out.clear();
+                return one();
+            }
+            return out;
+        };
         auto spill_from = [&](const ParkFrom& f) {
             if (!sdir || f.ids.empty()) return;
             std::string e;
             try {
                 const size_t n_st = stages.size();
-                std::vector<ConvCheckpoint> disk_checks;
-                if (const ConvCheckpoint* d = strata::core::session_deepest_checkpoint(f.checks)) disk_checks.push_back(*d);
+                std::vector<ConvCheckpoint> disk_checks = disk_checks_of(f, "spill");
                 strata::core::ConversationCheckpointSplit dcs;
                 if (n_st > 0) dcs = strata::core::conversation_checkpoints_split(std::move(disk_checks), n_st);
                 const strata::core::ConversationView view{f.ids, f.imgs, n_st > 0 ? dcs.stage0 : disk_checks, f.cvec};
@@ -11311,8 +11369,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::string e;
             try {
                 const size_t n_st = stages.size();
-                std::vector<ConvCheckpoint> disk_checks;
-                if (const ConvCheckpoint* d = strata::core::session_deepest_checkpoint(f.checks)) disk_checks.push_back(*d);
+                std::vector<ConvCheckpoint> disk_checks = disk_checks_of(f, "turn save");
                 strata::core::ConversationCheckpointSplit dcs;
                 if (n_st > 0) dcs = strata::core::conversation_checkpoints_split(std::move(disk_checks), n_st);
                 const strata::core::ConversationView view{f.ids, f.imgs, n_st > 0 ? dcs.stage0 : disk_checks, f.cvec};
