@@ -23,6 +23,12 @@ What is pinned here:
   BrowserChoice  - playwright wins when importable, the CLI chromium otherwise, the fallback when playwright
                    cannot launch, SKIP (exit 0) when nothing can load a page.
 
+  CheckPage      - the REAL check_page over stubbed loaders - both branches hand the loader's verdict back
+                   as the (ok, reason, problem) triple main() prints (the playwright branch once threw the
+                   load's fourth value away and died with an UnboundLocalError on every box where the page
+                   loaded), a raising playwright is the fallback signal, and main() over the real check_page
+                   prints its one line.
+
   Panels         - the three panel markers against what serve/web really writes today (a renamed root class
                    or link must trip here, not turn the smoke green over a page it no longer reads), the
                    near-miss class names that are not the panels, and the clean_shell recording drawing them.
@@ -224,6 +230,57 @@ class BrowserChoice(unittest.TestCase):
     def test_the_browsers_are_the_ones_page_check_knows(self):
         # one shared browser list for both page tools: chromium, chromium-browser, google-chrome
         self.assertEqual(PC.BROWSERS, ("chromium", "chromium-browser", "google-chrome"))
+
+
+class CheckPage(unittest.TestCase):
+    """the REAL check_page over stubbed loaders: both branches must hand the loader's verdict back as the
+    (ok, reason, problem) triple main() prints - the playwright branch once threw the load's fourth value
+    away (into _) and raised UnboundLocalError on every box where the page loaded (REVIEW-RESULT finding 1,
+    hidden until then by every test mocking check_page wholesale)."""
+
+    @staticmethod
+    def _clean():
+        return (DATA / "clean_shell" / "dom.html").read_text(encoding="utf-8")
+
+    def test_playwright_success_returns_the_loaders_verdict(self):
+        with mock.patch.object(PL, "load_playwright", return_value=(self._clean(), [], [], "")):
+            ok, reason, problem = PL.check_page("http://h:1", "playwright", None)
+        self.assertTrue(ok, reason)
+        self.assertIn("chat box, model line and Models link drew", reason)
+        self.assertEqual(problem, "")                     # load_playwright's own clean-run note
+
+    def test_playwright_console_error_fails_the_page(self):
+        with mock.patch.object(PL, "load_playwright",
+                               return_value=(self._clean(), ["Uncaught TypeError: x"], [], "")):
+            ok, reason, problem = PL.check_page("http://h:1", "playwright", None)
+        self.assertFalse(ok)
+        self.assertIn("1 console error(s), first: Uncaught TypeError: x", reason)
+        self.assertEqual(problem, "")
+
+    def test_chromium_branch_carries_the_problem_note(self):
+        with mock.patch.object(PL, "load_chromium", return_value=("", [], [], "chromium exited 1")):
+            ok, reason, problem = PL.check_page("http://h:1", "chromium", "/usr/bin/chromium")
+        self.assertFalse(ok)
+        self.assertIn("neither the app shell nor the loading screen drew", reason)
+        self.assertEqual(problem, "chromium exited 1")
+
+    def test_playwright_that_raises_is_the_fallback_signal(self):
+        with mock.patch.object(PL, "load_playwright", side_effect=Exception("no browser installed")):
+            ok, reason, problem = PL.check_page("http://h:1", "playwright", None)
+        self.assertIsNone(ok)                             # main()'s cue for the CLI chromium / the SKIP
+        self.assertIn("playwright could not load the page (no browser installed)", reason)
+        self.assertEqual(problem, "")
+
+    def test_main_over_the_real_check_page_prints_its_one_line(self):
+        # the whole pipeline this module never ran before: only the loader stubbed, check_page real
+        out = io.StringIO()
+        with mock.patch.object(PL, "pick_browser", return_value=("playwright", None)), \
+             mock.patch.object(PL, "load_playwright", return_value=(self._clean(), [], [], "")), \
+             contextlib.redirect_stdout(out):
+            rc = PL.main(["http://h:1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(),
+                         "PASS http://h:1: [playwright] chat box, model line and Models link drew\n")
 
 
 class Panels(unittest.TestCase):

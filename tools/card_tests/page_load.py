@@ -247,7 +247,7 @@ def check_page(base: str, how: str, handle) -> tuple[bool, str, str]:
     """load the page once and judge it: (ok, the reason, a note - the problem text, "" when the run was clean)"""
     if how == "playwright":
         try:
-            dom, errors, failed, _ = load_playwright(base, WAIT_S)
+            dom, errors, failed, problem = load_playwright(base, WAIT_S)      # "" when the load ran clean
         except Exception as e:                        # playwright importable but no browser for it, a refused launch...
             return None, f"playwright could not load the page ({e})", ""
     else:
