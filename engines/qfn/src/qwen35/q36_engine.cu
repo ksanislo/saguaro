@@ -3191,6 +3191,35 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
 
 // ------------------------------------------------------------------------------------------------ serve
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
+/// The conversation cache (Q36-P2 park/unpark): QFN's argument names and SAGUARO_PARK_MIB env, its meaning here -
+/// conversations the engine put aside go to host RAM instead of being re-read, and come back when a prompt
+/// continues one.  --conversation-cache-mib -1: sized from the free RAM when the model is loaded (up to 8192,
+/// QFN's rule), 0: off.  The RAM floor is checked before a park (MemAvailable under the min-free floor refuses).
+struct CacheOpts {
+    int64_t cache_mib = -1;
+    int cache_slots = 4;
+    int64_t cache_min_free_mib = 2560;
+    int64_t cache_min_tokens = 0;
+    std::string session_dir;   // P2: parked conversations persisted to disk, one file each (step 4)
+};
+
+/// MemAvailable in MiB, or -1 where the host does not say (non-Linux): the park floor check skips there rather
+/// than guessing (QFN's sample_host_memory, the small version).
+long long q36_host_free_mib() {
+#if defined(__linux__)
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long long kb = -1;
+    while (std::fgets(line, sizeof line, f))
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) { kb = std::atoll(line + 13); break; }
+    std::fclose(f);
+    return kb < 0 ? -1 : kb >> 10;
+#else
+    return -1;
+#endif
+}
+
 struct Slot {
     bool active = false, stop = false;
     int32_t x = 0;
@@ -3222,9 +3251,24 @@ struct Serve {
     // decode windows of the other slots between two chunks of a prompt read: SAGUARO_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
+    // ---- the conversation cache (P2 park/unpark): conversations a request displaces go to host RAM (their state
+    // captured in session_file.hpp's layout) and come back when a later prompt continues one.  QFN's log shape:
+    // "conversation cache: parked|restored N tokens in T ms; parked=P bytes=B evictions=E ..." (park.sh reads it).
+    struct Parked {
+        std::vector<uint8_t> payload;   // the state, session_file.hpp's order
+        Q36::Q36SessionHeader h;        // tokens, pictures, pos, rdelta
+        uint64_t used = 0;              // park clock at park time (the LRU pick among parked)
+    };
+    CacheOpts cache;
+    std::vector<Parked> parked;
+    uint64_t parked_bytes = 0, park_evictions = 0, park_clock_ = 0;
 
-    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
+    explicit Serve(Engine& e, const CacheOpts& co = {}) : E(e), slots((size_t) e.n_sess), cache(co) {
         if (const char* v = std::getenv("SAGUARO_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+        if (cache.cache_mib < 0) {   // QFN's rule: size the cache from the RAM free now the model is loaded, up to 8192
+            const long long free_mib = q36_host_free_mib();
+            cache.cache_mib = free_mib < 0 ? 4096 : std::min<int64_t>(8192, free_mib / 2);
+        }
     }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
@@ -3555,6 +3599,18 @@ struct Serve {
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
         size_t reuse = match_len(ss, ids, ir.imgs);
+        if (!adm) {
+            // P2 park/unpark: the conversation this session holds is being displaced - park it in RAM first; and a
+            // parked conversation this prompt continues comes back before anything is read (the next turn pays
+            // only for what is new).  Only completed turns park: the GDN state cannot be rewound.
+            if (reuse == 0 && !ss.live.empty()) park_session(s);
+            const int pk = best_parked(ids, ir.imgs);
+            if (pk >= 0 && parked[(size_t) pk].h.tokens.size() > reuse) {
+                const size_t pl = parked[(size_t) pk].h.tokens.size();
+                unpark_session(pk, s);
+                reuse = pl;
+            }
+        }
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
             int src = -1;
             size_t best = reuse;
@@ -3712,6 +3768,160 @@ struct Serve {
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
+    }
+
+    // ---- the conversation cache (P2 park/unpark).  A request that displaces a completed conversation parks it
+    // (state captured to host RAM, budget and RAM floor as QFN's --conversation-cache-* rules); a request whose
+    // prompt continues a parked conversation unparks it first, so the next turn pays only for what is new.  The
+    // GDN state cannot be rewound, so only completed turns park - the same rule as the session files.
+    static std::vector<Q36::Q36ImgKey> q36_imgs_of(const std::vector<ImgKey>& imgs) {
+        std::vector<Q36::Q36ImgKey> qi;
+        for (const ImgKey& k : imgs) qi.push_back({k.cell, k.n, k.hash});
+        return qi;
+    }
+    /// the parked conversation this prompt continues the most (its held tokens a proper start with the same
+    /// pictures), or -1: the identity rule of session_file.hpp, the same one the session files match by
+    int best_parked(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) const {
+        const std::vector<Q36::Q36ImgKey> qi = q36_imgs_of(imgs);
+        int best = -1;
+        size_t bl = 0;
+        for (size_t i = 0; i < parked.size(); ++i) {
+            const size_t l = Q36::q36_session_match(parked[i].h, ids, qi);
+            if (l > bl) { bl = l; best = (int) i; }
+        }
+        return best;
+    }
+    /// session s's state into a host buffer, session_file.hpp's payload order (the same streaming as a save)
+    bool capture_payload(int s, std::vector<uint8_t>& out) {
+        const Q36::Q36Geom geom = E.q36_geom();
+        const Q36::Q36StateSizes z = Q36::q36_state_sizes(geom);
+        Engine::Sess& ss = E.sess[(size_t) s];
+        out.clear();
+        out.reserve((size_t) Q36::q36_payload_bytes(geom, (uint64_t) ss.pos));
+        std::vector<uint8_t> stage;
+        auto sink = [&](const void* d, size_t n) {
+            const uint8_t* p = (const uint8_t*) d;
+            out.insert(out.end(), p, p + n);
+            return true;
+        };
+        if (!stream_out(ss.hlast, z.hlast, sink, stage)) return false;
+        for (size_t li = 0; li < ss.conv.size(); ++li) {
+            if (ss.conv[li]) {
+                if (!stream_out(ss.conv[li], z.conv_row, sink, stage)) return false;
+                if (!stream_out(ss.S[li], z.s_row, sink, stage)) return false;
+            } else {
+                if (!stream_kv_out(ss.kc[li], (size_t) geom.n_head_kv, ss.pos, (size_t) geom.head_dim,
+                                   (size_t) geom.ctx, sink, stage)) return false;
+                if (!stream_kv_out(ss.vc[li], (size_t) geom.n_head_kv, ss.pos, (size_t) geom.head_dim,
+                                   (size_t) geom.ctx, sink, stage)) return false;
+            }
+        }
+        return true;
+    }
+    void park_session(int s) {
+        if (cache.cache_mib == 0) return;
+        Engine::Sess& ss = E.sess[(size_t) s];
+        if (ss.live.empty() || !ss.complete) return;   // an unfinished conversation is dropped, not parked (QFN)
+        if ((int64_t) ss.live.size() < cache.cache_min_tokens) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%zu tokens, below the %lld "
+                                 "token minimum)\n", ss.live.size(), (long long) cache.cache_min_tokens);
+            return;
+        }
+        const auto t0 = Clock::now();
+        const Q36::Q36Geom geom = E.q36_geom();
+        const uint64_t pb = Q36::q36_payload_bytes(geom, (uint64_t) ss.pos);
+        const long long free_mib = q36_host_free_mib();
+        if (free_mib >= 0 && free_mib < cache.cache_min_free_mib) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor: %lld MiB free, "
+                                 "%lld MiB wanted)\n", free_mib, (long long) cache.cache_min_free_mib);
+            return;
+        }
+        // the budget: the oldest parked conversation goes first, QFN's admission line shape (park.sh's FAIL grep
+        // names releases for pressure - an ordinary budget eviction is not one)
+        while ((cache.cache_slots > 0 && parked.size() >= (size_t) cache.cache_slots) ||
+               (cache.cache_mib > 0 && parked_bytes + pb > ((uint64_t) cache.cache_mib << 20))) {
+            if (parked.empty()) {
+                std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (snapshot %llu MiB exceeds "
+                                     "the %lld MiB budget)\n", (unsigned long long) (pb >> 20),
+                             (long long) cache.cache_mib);
+                return;
+            }
+            size_t oldest = 0;
+            for (size_t i = 1; i < parked.size(); ++i)
+                if (parked[i].used < parked[oldest].used) oldest = i;
+            std::fprintf(stderr, "saguaro serve: conversation cache: evicted 1 parked conversation to admit this "
+                                 "snapshot (%llu MiB plus %lld MiB floor)\n", (unsigned long long) (pb >> 20),
+                         (long long) cache.cache_min_free_mib);
+            parked_bytes -= parked[oldest].payload.size();
+            parked.erase(parked.begin() + (long) oldest);
+            ++park_evictions;
+        }
+        Parked p;
+        p.h.geom = geom; p.h.pos = ss.pos; p.h.rdelta = ss.rdelta; p.h.tokens = ss.live;
+        p.h.imgs = q36_imgs_of(ss.imgs);
+        try {
+            if (!capture_payload(s, p.payload)) return;
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: allocation failed; skip parking\n");
+            return;
+        }
+        p.used = ++park_clock_;
+        parked_bytes += p.payload.size();
+        parked.push_back(std::move(p));
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "saguaro serve: conversation cache: parked %zu tokens in %.1f ms; parked=%zu bytes=%zu "
+                             "evictions=%zu snapshot_bytes=%zu reused_kv_bytes=0; slot=%d\n",
+                     ss.live.size(), ms, parked.size(), parked_bytes, park_evictions, pb, s);
+        std::printf("INFO sess_event=parked sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=ram\n",
+                    ss.live.size(), pb, ms);
+        std::fflush(stdout);
+    }
+    void unpark_session(int pk, int s) {
+        const auto t0 = Clock::now();
+        Parked& p = parked[(size_t) pk];
+        const Q36::Q36Geom geom = E.q36_geom();
+        const Q36::Q36StateSizes z = Q36::q36_state_sizes(geom);
+        Engine::Sess& ss = E.sess[(size_t) s];
+        size_t off = 0;
+        auto in = [&](float* d, size_t n) {
+            CK(cudaMemcpyAsync(d, p.payload.data() + off, n, cudaMemcpyHostToDevice, E.st));
+            off += n;
+        };
+        in(ss.hlast, z.hlast);
+        for (size_t li = 0; li < ss.conv.size(); ++li) {
+            if (ss.conv[li]) {
+                in(ss.conv[li], z.conv_row);
+                in(ss.S[li], z.s_row);
+            } else {
+                const size_t row_file = (size_t) p.h.pos * geom.head_dim * 4;
+                for (int part = 0; part < 2; ++part) {
+                    float* d = part ? ss.vc[li] : ss.kc[li];
+                    for (size_t hh = 0; hh < (size_t) geom.n_head_kv; ++hh) {
+                        CK(cudaMemcpyAsync(d + hh * (size_t) geom.ctx * geom.head_dim, p.payload.data() + off,
+                                           row_file, cudaMemcpyHostToDevice, E.st));
+                        off += row_file;
+                    }
+                }
+            }
+        }
+        CK(cudaStreamSynchronize(E.st));
+        ss.pos = p.h.pos;
+        ss.rdelta = p.h.rdelta;
+        ss.live = p.h.tokens;
+        ss.imgs.clear();
+        for (const Q36::Q36ImgKey& k : p.h.imgs) ss.imgs.push_back({k.cell, k.n, k.hash});
+        ss.complete = true;
+        if (s == E.cur) E.load_cur();
+        const size_t n_tok = ss.live.size();
+        const size_t n_bytes = p.payload.size();
+        parked_bytes -= n_bytes;
+        parked.erase(parked.begin() + pk);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "saguaro serve: conversation cache: restored %zu tokens (live) in %.1f ms; parked=%zu "
+                             "bytes=%zu; slot=%d\n", n_tok, ms, parked.size(), parked_bytes, s);
+        std::printf("INFO sess_event=restored sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=ram\n",
+                    n_tok, n_bytes, ms);
+        std::fflush(stdout);
     }
 
     // ---- Disk sessions (Q36-P2): `SAVE <path>` / `RESTORE <path>` between requests, in QFN's protocol shape (the
@@ -3892,6 +4102,11 @@ struct Serve {
 
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        if (cache.cache_mib != 0) {   // the conversation cache's facts (the Monitor's park lines read these keys)
+            std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", cache.cache_slots,
+                        (long long) cache.cache_mib, (long long) cache.cache_min_free_mib);
+            std::fflush(stdout);
+        }
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
@@ -3962,8 +4177,8 @@ struct Serve {
     }
 };
 
-int serve(Engine& E) {
-    Serve sv(E);
+int serve(Engine& E, const CacheOpts& co) {
+    Serve sv(E, co);
     return sv.run();
 }
 
@@ -3976,6 +4191,7 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    CacheOpts cache;   // the conversation cache + session dir (P2): QFN's argument names
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -4016,6 +4232,17 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        // the conversation cache + saved conversations (P2): QFN's names where the meaning is the same
+        else if (a == "--conversation-cache-mib") {
+            const std::string v = next();
+            cache.cache_mib = v == "auto" ? -1 : std::max<int64_t>(0, (int64_t) std::atof(v.c_str()));
+        }
+        else if (a == "--conversation-cache-slots") cache.cache_slots = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--conversation-cache-min-free-mib")
+            cache.cache_min_free_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
+        else if (a == "--conversation-cache-min-tokens")
+            cache.cache_min_tokens = std::max<int64_t>(0, std::atoll(next().c_str()));
+        else if (a == "--session-dir") cache.session_dir = next();
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -4124,7 +4351,12 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("SAGUARO_BATCH_MTP") != nullptr && std::string(std::getenv("SAGUARO_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "saguaro q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E);
+    // SAGUARO_PARK_MIB / SAGUARO_PARK_FREE_MIB: the same names QFN's serve answers to (auto = size from the free RAM)
+    if (const char* v = std::getenv("SAGUARO_PARK_MIB"); v != nullptr && *v != 0)
+        cache.cache_mib = std::strcmp(v, "auto") == 0 ? -1 : std::max<int64_t>(0, std::atoll(v));
+    if (const char* v = std::getenv("SAGUARO_PARK_FREE_MIB"); v != nullptr && *v != 0)
+        cache.cache_min_free_mib = std::max<int64_t>(0, std::atoll(v));
+    if (serve_mode) return serve(E, cache);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
