@@ -598,6 +598,22 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
      SAVE/RESTORE/PARK/UNPARK and ELASTIC, each answered with an `ERR <verb>: ...` line so the request fails fast.
      Gain: none - it is a refusal, not a feature; text answers, the engine protocol and the identity gate are
      untouched.
+ 18. **q36: elastic YaRN past the trained context and the elastic K/V (roadmap P4).** Why: Qwen3.6-35B-A3B is trained
+     to 262144 tokens and the driver carved every slot's fp32 K/V for the whole `--max-context` at load (44 KiB a
+     cell: 1M would be 44 GiB a slot). QFN's design, ported: `include/strata/qwen35/rope_level.hpp` resolves QFN's
+     flags against the file and decides a conversation's level (plain until a write passes the trained length, then
+     its keys - the MTP block's too - re-rotate to YaRN, `k_kv_rerotate`; the level rides in the rotary offset word
+     the kernels and the decode graphs already read, so no graph is captured again); `include/strata/qwen35/
+     kv_elastic.hpp` sizes the elastic K/V (CUDA/HIP VMM ranges, `src/core/vmm.cpp`): a 32K start, doubling grows,
+     trims, the hybrid slots giving way (their arenas are VMM ranges then) and whole layers moving to pinned host
+     memory. The split-K partials became chunk-major (the same values, the same merge order: the bits do not move)
+     and their rows `H x kVerify` (the path only ever takes <= 8 rows). Where: `src/qwen35/q36_engine.cu` (the
+     `P4` blocks: `prepare`, `kv_back`, `kv_trim`, `yarn_move`, `give_slots`/`take_back`, `slot_room`), the two
+     headers, `strata_qwen35` linking `strata_engine` for the VMM ranges. Switches and defaults:
+     `SAGUARO_KV_VRAM_ELASTIC` on (0: every array whole at load, as before), `SAGUARO_YARN_ELASTIC` as QFN's (and on
+     when `--max-context` passes the trained length with no rope flag), `SAGUARO_Q36_KV_GIVE` / `SAGUARO_Q36_KV_HOST`
+     on. Gain: contexts to 1M and memory proportional to use; text inside the trained context at level 0 is the
+     plain-RoPE text bit for bit (`rope_cs` is the old expression). Not card-tested at the time of writing.
 
 ## serve + web
 

@@ -2476,6 +2476,30 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
+## Qwen3.6-35B-A3B: long contexts and memory (the q36 engine)
+
+Qwen3.6-35B-A3B and Ornith-1.5-35B (arch `qwen35moe`) run on their own driver inside `saguaro-qfn`
+(`engines/qfn/src/qwen35`). Its context reaches 1M the way Flash-Next's does, with the same flag names: the config's
+`"args"` carry `--max-context N`, and past the model's trained 262144 (the engine reads the file's own and says it at
+load) `--rope-scaling yarn --rope-scale <N / 262144> --yarn-orig-ctx 262144` with `SAGUARO_YARN_ELASTIC=1` in the
+`"env"` - `saguaro.py`'s `q36_context_args` writes exactly that. A conversation reads plain RoPE until a write of it
+would pass the trained context; then its stored keys (every attention layer's and the MTP block's) move to YaRN in
+one pass and it stays there - the engine log says `SAGUARO_YARN_ELASTIC: session N reaches past ...`, and a later
+request that goes on with it says `... resumes N at level 1 -> 1`. Short chats never feel the extension: inside the
+trained context their tokens are the plain-RoPE tokens bit for bit. The context's memory follows its use: each
+conversation backs 32K cells of K/V at load whatever the max (~44 KiB a cell, fp32) and grows in doubling steps.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `--max-context N` | 32768 | the longest conversation, 256 .. 4194304; past the trained context with no rope flag the engine takes YaRN at the factor it needs, per conversation (as Ling does) |
+| `--rope-scaling none\|linear\|yarn`, `--rope-scale F`, `--yarn-orig-ctx N`, `--yarn-ext-factor F`, `--yarn-attn-factor F`, `--yarn-beta-fast F`, `--yarn-beta-slow F`, `--rope-freq-base F` | the file's keys, else none | Flash-Next's flags, the same meaning and checks; `--rope-scaling yarn` without `SAGUARO_YARN_ELASTIC=1` scales every conversation from its first token (as QFN). Changes the tokens past the trained context by design |
+| `SAGUARO_YARN_ELASTIC` | off (on when `--max-context` alone passes the trained context) | per conversation: plain RoPE until a write passes `--yarn-orig-ctx`, then YaRN; `0` scales every conversation; `SAGUARO_YARN_ELASTIC_THR` moves the threshold (tests) |
+| `SAGUARO_KV_VRAM_ELASTIC` | on (where the card has virtual memory management) | the K/V is backed as each conversation grows instead of carved for `--max-context` per slot at load; `0`: carved whole, as before. The same tokens |
+| `SAGUARO_KV_VRAM_START` | 32768 | the cells a conversation backs at load |
+| `SAGUARO_Q36_KV_GIVE` | on | when the card has no room for a grow, the hybrid expert slots (a model that does not fit the card) give whole slots of every layer to the context, never below `SAGUARO_Q36_KV_SLOT_FLOOR` (8), and take them back when the conversation lets go. The same tokens |
+| `SAGUARO_Q36_KV_HOST` | on (Linux, a card that reads registered memory at its host address) | what is still short moves whole layers of that conversation to pinned host memory, read over the bus - slow, but a 1M conversation on a 16 GB card goes on; `0`: the conversation ends there (`length`). The same tokens |
+| `SAGUARO_Q36_KV_RESERVE_MIB` | 256 | VRAM a grow leaves free for the driver and cuBLAS |
+
 ## Ling-3.2-air (saguaro-ling)
 
 Engine `saguaro-ling` (`src/ling`), run and set up per [LING.md](LING.md). The elastic knobs go in the config's

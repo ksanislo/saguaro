@@ -33,6 +33,17 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   by the setup**: the catalog row, the `FAMILIES` / `docs/MODELS.md` / README rows and the loader-types test are gated
   on landing Strata 0.2.24's current `engine/src/qwen35` and its headers, which this build does not carry - the
   family's manager-run gates are described in `tools/qwen35/README.md`.
+- **Qwen3.6-35B-A3B: context to 1M, memory as used (roadmap P4, not card-tested yet):** the q36 engine takes QFN's
+  `--rope-scaling` / `--rope-scale` / `--yarn-*` flags and `SAGUARO_YARN_ELASTIC=1` with the same meaning - a
+  conversation reads plain RoPE until a write of it passes the trained 262144 (read from the file), then its stored
+  keys, the MTP block's among them, move to YaRN and it stays there, mid-reply too - and a `--max-context` past the
+  trained length alone turns that on with the factor it needs. Its K/V is no longer carved for the whole context per
+  slot: each session backs 32K cells at load whatever the max and grows as it is used (`SAGUARO_KV_VRAM_ELASTIC`, on
+  where the card has virtual memory management); when the card is full the hybrid expert slots give way and take it
+  back after the conversation lets go, then whole layers of that conversation move to pinned host memory (read over
+  the bus: slow, but the conversation goes on). `saguaro.py` carries the family's contexts (`Q36_CONTEXTS`, to 1M) and
+  the config arguments for one (`q36_context_args`); the family is still not offered by the setup (step 1 above).
+  `docs/SETTINGS.md` has the switches; `docs/DIVERGENCE.md` QFN entry 18.
 
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
