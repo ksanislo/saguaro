@@ -99,6 +99,15 @@ class Arguments(unittest.TestCase):
         self.assertIsNone(srv.serve_mark)      # marks exist only once start() has run: a tool that
         self.assertEqual(srv.read_serve_log(), "")   # reads before a start sees nothing, not an old log
 
+    def test_a_bare_session_dir_does_not_indexerror(self):
+        cfg = {"exe": "bin/saguaro-qfn", "args": ["--pack", "p", "--session-dir"]}
+        tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)   # the config's own bad shape: left
+        self.assertEqual(tc["args"], ["--pack", "p", "--session-dir"])   # for the engine, not an IndexError
+        q = {"exe": "bin/saguaro-qfn", "args": ["--session-dir"]}  # save_restore's slot step gives it
+        slot = cardrun.ensure_slot_dir(q, Path("scratch/out"))     # its value, no IndexError
+        self.assertEqual(slot, "scratch/out/sessions")
+        self.assertEqual(q["args"], ["--session-dir", "scratch/out/sessions"])
+
     def test_ensure_slot_dir_sets_the_family_folder(self):
         cfg = {"exe": "bin/saguaro-hy4", "args": []}
         slot = cardrun.ensure_slot_dir(cfg, Path("scratch/out"))

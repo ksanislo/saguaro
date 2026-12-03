@@ -97,7 +97,9 @@ def test_config(cfg: dict, out_dir: Path, port: int, exe: str | None = None) -> 
     c["log"] = str(Path(out_dir) / "engine.log")
     args = list(c.get("args") or [])
     if "--session-dir" in args:              # QFN's saved conversations
-        args[args.index("--session-dir") + 1] = str(Path(out_dir) / "sessions")
+        i = args.index("--session-dir")
+        if i + 1 < len(args):                # a bare --session-dir is the config's own bad shape: leave
+            args[i + 1] = str(Path(out_dir) / "sessions")   # it for the engine's words, do not IndexError
     c["args"] = args
     env = dict(c.get("env") or {})
     for fam, var in SLOT_ENV.items():
@@ -121,7 +123,12 @@ def ensure_slot_dir(cfg: dict, out_dir: Path) -> str:
         if "--session-dir" not in args:
             args += ["--session-dir", str(out_dir / "sessions")]
             cfg["args"] = args
-        return args[args.index("--session-dir") + 1]
+            return str(out_dir / "sessions")
+        i = args.index("--session-dir")
+        if i + 1 >= len(args) or str(args[i + 1]).startswith("-"):
+            args.insert(i + 1, str(out_dir / "sessions"))   # a bare flag gets its value (the --kv-
+            cfg["args"] = args                              # streaming lesson): no IndexError
+        return args[i + 1]
     var = SLOT_ENV.get(fam)
     if var is None:
         raise ValueError(f"{fam}: this engine saves no conversations - save_restore.py has nothing to check")
