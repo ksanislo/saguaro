@@ -1,116 +1,145 @@
-# REVIEW-RESULT.md - X11 (tuned Q6_K dense mat-vec + requant recipe), diff 63c8b66cc..95a8882d6
+# REVIEW-RESULT.md - X11 round 2 (tuned Q6_K dense mat-vec + requant recipe), diff 63c8b66cc..6e338f393
 
-FIX-FIRST - the arithmetic, the switch and the recipe are right and every CPU module passes here, but both new
-CMake targets fail to compile in any real build (the ctest the plan requires cannot build; neither can the
-manager's bench), and the bench's timing maths misreports its numbers. Fix H1/H2/M1/M2; nothing else found blocks.
+MERGE-WITH-NITS - every FIX-FIRST finding of the first round (bf6eb1132) is fixed and re-verified here, both new
+CMake targets now carry the include dirs they need, the bench's timings are the true times, all CPU modules pass
+again, and the OFF path, the locks/threads/stdout and the generated-file rule check out; what is left is one
+acceptance-coverage gap (the listed bench shapes never exercise the kernel's partial-row guard) and three small
+nits, none blocking. The GPU gate (builds + bench) stays the manager's, as the plan has it.
 
 ## Run here (CPU only; no GPU touched, no nvcc/hipcc in this sandbox)
 
-- tests/ds4_q6k_mmv_test.cpp - g++ -std=c++17 and -std=c++20, -O2 -ffp-contract=off -Wall -Wextra -Iinclude: clean,
-  **OK** - 1024 sub-blocks bit-identical (shifts 0/8/16/24 all seen), 2304 ggml-order values, 48 rows (tuned vs
-  generic bit-exact, in tolerance of the double reference), lane invariants. (Needs -Iinclude: see H1.)
-- tools/ds4/requant_q6k.py --self-test scratch/requant_q6k_self: **SELF-TEST PASS** (rms 2.838% plain, 2.479%
-  imatrix, max 2.39% of absmax - the REPORT's numbers); py_compile clean.
-- tools/check_hip_compat.py .: **exit 0**; output byte-identical to the same tool run against base 63c8b66cc (a
-  scratch worktree) - the one `<string>` SyntaxWarning is proven pre-existing, the new header adds nothing.
-- tools/check_pre75.py .: **exit 0**, 167 Pascal-tier sources.
-- Diff review: OFF path, locks/threads/stdout, the generated-file rule, paths/secrets - see V and L below.
-- GPU tests were not run and cannot be here; the manager's list stands (below).
+- `g++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -Iinclude tests/ds4_q6k_mmv_test.cpp` and the same with
+  `-std=c++20`: clean builds, both run **OK** - 1024 sub-blocks bit-identical (shifts 0/8/16/24 each seen 384
+  times), 2304 ggml-order values, 48 rows (tuned vs generic bit-exact, in tolerance of the double reference),
+  lane invariants.
+- Negative control for the H1 fix: the same compile **without** `-Iinclude` dies at
+  `src/ds4/ds4_q6k_mmv.hpp:21: fatal error: maya/kernels/f16_bits.hpp` - the mechanism the first round named, and
+  CMakeLists.txt:979 now supplies the dir.
+- `tools/ds4/requant_q6k.py --self-test scratch/requant_q6k_self`: **SELF-TEST PASS** (rms 2.838% plain, 2.479%
+  imatrix, max 2.39% of absmax; scratch removed on PASS); `py_compile` clean.
+- `tools/check_hip_compat.py .`: **exit 0**. The `<string>` SyntaxWarning is not from this work: the same tool
+  over `src/ds4` (which includes the new `ds4_q6k_mmv.hpp` and the touched `ds4_iq.cu`) prints the verdict line
+  with no warning; the first round additionally proved it byte-identical at base.
+- `tools/check_pre75.py .`: **exit 0**, 167 Pascal-tier sources.
+- `cmake -S . -B scratch/cmbuild-review -G Ninja`: **exit 0** (43 s, CPU configure) - CMakeLists parses with both
+  new `target_include_directories` lines; their real effect needs the manager's GPU configure.
+- Diff review: OFF path, locks/threads/stdout, generated file, paths/secrets - see V below.
 
-## High
+## First round -> this diff (all re-checked in code, not only in the FIX-REPORT)
 
-H1. CMakeLists.txt:976 - `add_executable(ds4_q6k_mmv_test tests/ds4_q6k_mmv_test.cpp)` gets no include path to the
-    repo's `include/`: the test reaches `maya/kernels/f16_bits.hpp` through src/ds4/ds4_q6k_mmv.hpp:21 (an
-    angle-include) and nothing supplies it - no target_include_directories, and no linked target (every sibling
-    host test links `maya_kernels_cpu`, whose `PUBLIC include` is the mechanism - CMakeLists.txt:970 and :1961;
-    this target links nothing). Reproduced: the target's own compile line minus -Iinclude fails with
-    `fatal error: maya/kernels/f16_bits.hpp: No such file or directory`. The ctest cannot build in the real tree
-    (the whole ds4 test block needs CUDA/HIP to configure - cmake was configured here in scratch/cmbuild and the
-    block, including this target, only exists in a GPU configure; so this was never compile-tested). The plan's
-    "CPU tests for the logic" deliverable is otherwise genuinely good (it passes here). One-line fix: link
-    maya_kernels_cpu or add `include`.
+- H1 fixed: `target_include_directories(ds4_q6k_mmv_test PRIVATE include)` - CMakeLists.txt:979.
+- H2 fixed: the bench's include is now the relative `../src/ds4/ds4_iq.cuh` (tests/ds4_q6k_mmv_bench.cu:10) and
+  the target gets `include src/ds4` (CMakeLists.txt:1003-1004), the ds4_multi_attn_test way; `maya_mmq` stays the
+  HIP link (CMakeLists.txt:1006-1008), so `moe_mmq.cu` and `moe_fused_rdna4.cu` (CMakeLists.txt:2255-2256) resolve
+  there. CUDA-side link closure of the standalone `ds4_iq.cu` TU cannot be proven without nvcc - it is the
+  manager's build item, as before.
+- M1/M2 fixed: one `* 1000` (tests/ds4_q6k_mmv_bench.cu:143), `us0 = g0 / ncol` with the comment (:161), gate
+  `r >= rounds / 2` against divisor `rounds - rounds / 2` = 3 of 5 (:139-148). Replayed: correct us a launch and
+  GiB/s = GiB per launch / (us/1e6).
+- L1 fixed: `metadata_bytes` walks the header's `n_kv` (tools/ds4/requant_q6k.py:264-285), raises on a dict
+  mismatch, and `_skip_value` names array-of-arrays / unknown types (:243-261); the slice resolves before
+  `dst.open` (:316, :332).
+- L2 fixed: imatrix entry lengths validated against exactly what `quantize_q6_k` accepts, before any write
+  (:322-330, mirroring :163-171); the write loop passes an entry only when usable (:361).
+- L3 fixed: the lane's first block clamps to the row's last (src/ds4/ds4_iq.cu:1458). Verified a no-op for live
+  lanes: `mv()` requires `k % block_values(t) == 0` (ds4_iq.cu:2710, block_values(kQ6_K)=256 per ds4_iq.cuh:47),
+  so `nsb % 8 == 0`, a live lane has `lane < nsb` hence `lane >> 3 <= (nsb >> 3) - 1 < nsb >> 3`, and only the
+  dead lanes' never-read `ln[r]` state moves.
+- L5 fixed: `q6k_mmv_on()` decides, `q6k_mmv_note(nj)` counts after `pdl_launch` (ds4_iq.cu:1511-1536,
+  :2052-2062) - the off path is still one relaxed load of `g_q6k_mmv_set` plus the magic-static bool, and the
+  fetch_add-unique `n` / INFO cadence are unchanged.
+- L4 (sNaN-only `f32_from_f16` vs `__half2float`) and L6 (the kernel frame is pinned by the bench, not the CPU
+  test) - the declined reasons are sound; both carry their line references (ds4_q6k_mmv.hpp:41, ds4_iq.cu:1437).
 
-H2. CMakeLists.txt:997-999 - `ds4_q6k_mmv_bench` cannot compile on CUDA or HIP. (a) tests/ds4_q6k_mmv_bench.cu:10
-    `#include "ds4_iq.cuh"` is bare from tests/, and the target's include dirs (CMakeLists.txt:998: the toolkit
-    dir + third_party/ggml) contain no src/ds4; nothing linked supplies it either (ds4_gguf_test at :990 links
-    maya_kernels_cpu; maya_mmq's include dirs are PRIVATE - CMakeLists.txt:2216 - linking does not export them).
-    (b) src/ds4/ds4_iq.cu compiled into the target needs `include/` for `<maya/kernels/lane_xor.hpp>`
-    (ds4_iq.cu:8), the new `<maya/kernels/f16_bits.hpp>` (ds4_q6k_mmv.hpp:21) and the HIP arm's
-    `<maya/prefill/moe_mmq.hpp>` (ds4_iq.cu:10). Compare ds4_multi_attn_test (CMakeLists.txt:1006-1008), which
-    adds `include` explicitly. This is the REPORT's card-acceptance tool (items 2-3) - as shipped the manager
-    stops at the first build. Fix like ds4_multi_attn_test: add `include src/ds4` to the target's
-    target_include_directories (or link maya_kernels_cpu) and make the bench's include relative.
+## Findings (this round; none blocking)
 
-## Medium
-
-M1. tests/ds4_q6k_mmv_bench.cu:143 and :161 - printed us and GiB/s are 1000x off: :143 already converts ms to us
-    (`g0 += m0 / reps * 1000.0`), and :161 multiplies by 1000 again (`us0 = g0 * 1000.0 / ncol`). The bit compare
-    and the relative % between the arms are unaffected, but every absolute us / GiB/s figure the manager would
-    record into SETTINGS.md is wrong.
-M2. tests/ds4_q6k_mmv_bench.cu:142 vs :147 - `if (r + 1 >= rounds / 2)` keeps 4 of the 5 rounds while the
-    average divides by `rounds - rounds / 2` = 3: all times inflated by 4/3 (both arms alike, so the % survives).
-    Fix either line, and drop one of the two x1000s from M1.
-
-## Low / nits
-
-L1. tools/ds4/requant_q6k.py:262 - metadata_bytes copies `len(g.metadata)` KVs (a dict): a GGUF with duplicate
-    metadata keys (malformed, but) would silently truncate the copied KV region and desync the tensor directory;
-    and _skip_value (:252/:254) KeyErrors on a nested array (array-of-arrays) or unknown type - after dst is
-    opened at :297, leaving a partial .gguf. Validate against the header's n_kv and the value types before
-    opening the output.
-L2. tools/ds4/requant_q6k.py:326 - an imatrix entry whose length is neither n_in (shape[0]) nor the tensor's
-    value count is silently ignored (that tensor requantizes unweighted, no note); the size mismatch that
-    quantize_q6_k does reject (:171) surfaces mid-write. Fail fast before writing.
-L3. src/ds4/ds4_iq.cu:1455 - `q6kmm::q6k_lane` is formed from block `lane >> 3` for every live row: with a short
-    row (nsb < 8 - none exist in DS4) or the matrix's last row that forms addresses up to 3 superblocks past the
-    allocation. Never dereferenced (the `kb < nsb` loop guards it), and CUDA code forms past-end pointers freely,
-    but mv_kernel never does - the header's "reads' envelope unchanged" claim (:15-18) holds for reads only.
-L4. src/ds4/ds4_q6k_mmv.hpp:41 - the tuned body converts the block scale with `f32_from_f16` while the device
-    generic body uses `__half2float` (ds4_iq.cu:136): identical for every finite, subnormal, inf and quiet-NaN
-    pattern; only an sNaN scale word could differ if the cvt quieted it, and the CPU test cannot see that
-    divergence because both bodies share f32_f16. Unreachable for real data (d = F16(amax/63)); informational.
-L5. src/ds4/ds4_iq.cu:1517 - q6k_mmv_take counts the launch before pdl_launch, so a failed launch still counts
-    and logs. Trivial.
-L6. The kernel's own frame (the kb loop, the live[] gate, the PK write in ds4_iq.cu:1438-1500) shares no code
-    with the CPU-pinned header - only the same q6k_* helpers. That is the documented design, and the frame is
-    line-for-line mv_kernel's (V below), but it means the card bench is the only pin of the frame, so H2 is
-    load-bearing, not cosmetic.
+M1. tests/ds4_q6k_mmv_bench.cu (shapes) + src/ds4/ds4_iq.cu:1442/1450-1461/1493-1503 - the acceptance shapes the
+    REPORT/FIX-REPORT list (7168 2048, 2048 7168, 7168 7168, 1536 7168) all have `n % (kWarps * R) == 0`
+    (n divisible by 16), so on the card `row0 >= b.n` never fires and `live[r]` is never false: the new kernel's
+    partial-row guard and early return - and with `k >= 1024` the dead-lane clamp at :1458 too - are never
+    exercised, and by L6 the CPU test cannot cover the frame either. The guards read identical to mv_kernel's
+    (:1374, :1386, :1404-1423) and I verified them by inspection, but one odd-n run closes it cheaply: add
+    `ds4_q6k_mmv_bench 7168 2047` (R 2 then hits `live[1] == false` on the last row; expect "0 of ... outputs
+    differ") to the manager's step 3, optionally a `512 256` run to drive the clamp.
+L1. tools/ds4/requant_q6k.py:346-363 - the last partial-file window the L1/L2 fixes did not close: a *selected*
+    tensor whose element count is not a multiple of 256 raises from `elem_bytes("Q6_K", ...)`/`quantize_q6_k`
+    (:156-157) inside the write loop, after `dst.open` (:332) - `--match` makes it user-reachable (default DS4
+    dims are all multiples of 7168/256, so the default path is safe, and `--dry-run` already trips on it at :304).
+    A per-selected-tensor check next to the imatrix walk (:322-330) would match the other fail-fast cases.
+L2. src/ds4/ds4_iq.cu:1482 - the step after the *last* sub-block still forms the lane's next pointers
+    (`q6k_lane_step`: +840 a pointer), up to ~630 bytes past the row and, for the matrix's last row, past the
+    allocation - never dereferenced, and CUDA traps nothing, but mv_kernel forms no such address, so the header's
+    envelope paragraph (ds4_q6k_mmv.hpp:15-18) is honest for reads and the prologue (post-L3) but not for this
+    trailing step. `if (kb + 32 < nsb) ... step` or a comment noting the never-dereferenced past-end pointer would
+    finish what d415262ae started.
+L3. src/ds4/ds4_q6k_mmv.hpp (design, = the REPORT's open question 3) - the tuned body always takes the
+    funnel-shift window form; a `DS4_IQ_Q6_LD2` build's generic arm (ds4_iq.cu:420/437) reads no bytes before a
+    block while the mmv arm may (align-4 windows). Same values, so the bit-identity is intact; the "reads'
+    envelope unchanged" claim then describes the CUDA default only. Fine for the sm_61/sm_75 targets the feature
+    is for - one sentence in the header's envelope paragraph would document it.
+L4. tests/ds4_q6k_mmv_bench.cu:52 - `reps` from argv is not floored: `reps 0` divides by zero at :143 and prints
+    inf. Bench-only, trivial.
 
 ## Verified good (V)
 
-- Bit-exactness of the two bodies: q6k_codes is decode<kQ6_K>'s expression verbatim (ds4_iq.cu:430-441);
-  q6k_sub_dot == sub_dot's Q6_K case (Ty<kQ6_K>::MIN = 0 - ds4_iq.cu:83, 511-533; `mul_rn` == fmul_no_fma's
-  value, `fmaf` the same accumulator step); the lane walk starts at row + (lane>>3)*210 and steps 840 (kb =
-  lane + 32t gives kb>>3 = 4t + (lane>>3) and 840 % 4 = 0, so quarter, funnel shift, windows, scale pair and d
-  are loop-invariant - and the invariants test checks the carried state against per-kb recomputation at every
-  lane/offset); q6k_row's butterfly reproduces warp_sum's xor order 16/8/4/2/1 with the same self-first add; the
-  kernel body matches mv_kernel's (same `if (row0 >= b.n) return`, xp/xd addressing :1389 vs :1466, live[] ==
-  the row0 + r < b.n guards, identical warp_sum_n/mv_held/write branches). Dropping the tab/__syncthreads is
-  sound (Ty<kQ6_K>::TAB = 0).
-- Switch OFF: q6k_mmv_take returns on one relaxed atomic load + static bool and MVL_ launches mv_kernel exactly
-  as before - no added instruction on the off path beyond the branch; `break` inside the do-while is correct;
-  `if constexpr` keeps other types untouched; mv() groups jobs by type (ds4_iq.cu:2700-2701) so a Q6_K launch
-  can carry nothing else; env pattern (SAGUARO_DS4_Q6K_MMV first, DS4_Q6K_MMV alias, read once, set_q6k_mmv
-  override) matches the house knob style (cf. persist, ds4_iq.cu:1772).
-- Locks/threads/stdout: no mutex added, nothing nested; the counters are atomics and a function-local static
-  (thread-safe init); the INFO lines are single fprintf(stderr) calls (house style), once + every 8192 with
-  fetch_add-unique n so no duplicated/thundering lines.
-- Generated file: serve/qfn_engine.py and engines/qfn are not in the diff - ds4 engine only, no
-  extract_qfn_engine.py re-extraction owed (the REPORT's claim, confirmed against the diff's file list).
-- requant_q6k.py: the Q6_K layout (ql nibble placement per quarter `4*(qt>>1)`, qh 2-bit placement `2*qt`,
-  scale group order `8h + 2t + half`, d last) matches decode<kQ6_K> and ggml's dequantize_row_q6_K, checked
-  against ds4_iq.cu:408-444 and the test's independent ggml_row; the recipe (d = F16(amax/63), s =
-  ceil(group_absmax/(31 d)) clamped, q = round(x/(d s)) + 32) cannot clip (31 d s >= group absmax); the f16
-  bit converters mirror f16_bits.hpp's rules; the GGUF rewrite re-emits header/KVs/tensor-info with an offsets
-  walk identical to the write-and-pad walk; unchosen tensors stream byte-identically; self-test pins types,
-  copied bytes and the metadata slice.
-- No secrets, no URLs, no paths outside the repo in the diff; scratch default is in-repo. Commits are one per
-  plan step with no Co-Authored-By / Claude-Session / Assisted-by lines.
+- Bit-exactness of the two bodies, re-checked line by line at these HEAD lines: `q6k_codes`
+  (ds4_q6k_mmv.hpp:105-113) is decode<kQ6_K>'s expression verbatim (ds4_iq.cu:430-441, same
+  `4*(qt>>1)` / `2*qt` shifts, same `0x0f0f0f0f`/`0x03030303` masks, same `v ^ 0x20.. | lo<<1 | lo<<2`);
+  `q6k_sub_generic` (:118-137) the same addresses/shifts/loads/scales/d (the device `ld4w` is the generic body's
+  plain word load, the host branch the memcpy for strict aliasing); `q6k_sub_dot` (:186-198) = `sub_dot`/
+  `sub_dot_s`'s Q6_K case (`Ty<kQ6_K>::MIN = 0` at ds4_iq.cu:83 - no minimum term; `mul_rn` = `fmul_no_fma`'s
+  `__fmul_rn`, dp4a chain in the same order, the same `(float)(s0*lo + s1*hi)`); the accumulator step is the same
+  plain `fmaf` the generic kernel uses (:1478 vs :1393/:1399). Lane invariance math holds: `kb = lane + 32t` pins
+  `kb & 7`, block `(lane >> 3) + 4t`, and a block's byte-3 residue is constant along a lane because the step is
+  4 blocks = 840 bytes (210 % 4 = 2, 4t steps keep the parity), so the funnel shift, both window addresses, the
+  scale pair and d never move - the invariants test checks exactly this against per-kb recomputation.
+- Kernel frame vs mv_kernel: same `pdl_wait/pdl_trigger`, same `row0/lane/nsb` derivation, same
+  `if (row0 >= b.n) return`, same xp/xd addressing (`b.xd[c * nsb + kb]`), same r/c order of the `fmaf`, same
+  `PK && R*NC > 1` `warp_sum_n`/`mv_held`/write and the same non-PK `warp_sum`/`lane == 0` branches, and dropping
+  `tab`/`__syncthreads` is sound (`Ty<kQ6_K>::TAB = 0`, load_tab is a no-op). The reduction the CPU test emulates
+  (xor butterfly 16/8/4/2/1, self-first add, ds4_q6k_mmv.hpp:214-218) matches `warp_sum` (ds4_iq.cu:720-751)
+  bit for bit.
+- Switch OFF: `MVL_` (ds4_iq.cu:2052-2062) compiles the mmv branch out for every `T != kQ6_K`
+  (`if constexpr`) and every `RR > 2`; with `T == kQ6_K, RR <= 2` and the switch off it is one relaxed load +
+  the env-read-once static bool, then exactly the old `pdl_launch(mv_kernel<T, ...>, grid, kThreads, 0, s, J)`;
+  `break` inside the `do { } while (0)` is correct, and `nj`/`grid`/`J` are mv_nc's own (macro used nowhere else,
+  :2052-2080). `mv()` groups jobs by type and rejects `k % 256 != 0` (:2703-2710), so a tuned launch carries only
+  Q6_K jobs with `nsb % 8 == 0`. Env style (SAGUARO_ first, short alias, read once, `set_q6k_mmv` override,
+  :1511-1521/:2795-2797) matches the persist knob (:1772-1785).
+- Locks/threads/stdout: no mutex anywhere in the diff (nothing to nest); the counters are relaxed atomics and a
+  function-local magic static (thread-safe init); `q6k_mmv_note` is called after `pdl_launch` so a launch that
+  failed to start does not count; the only new output is two single-call `fprintf(stderr, ...)` lines (once,
+  every 8192, ds4_iq.cu:1530-1535) - the house pattern (:2621-2622), and no new stdout writes in src/.
+- Generated file: `serve/qfn_engine.py` and `engines/qfn/serve/server.py` are not in the diff's 12-file list and
+  hold no `q6k_mmv` reference - ds4-only change, no `tools/saguaro/extract_qfn_engine.py` re-extraction owed
+  (the REPORT's claim confirmed).
+- requant_q6k.py: the packer/dequantizer layout (`ql` byte `h*64 + (qt&1)*32 + l` with nibble shift `4*(qt>>1)`,
+  `qh` byte `h*32 + l` with 2-bit shift `2*qt`, scale group `h*8 + 2*qt + half`, `d` last, `add.at` combining the
+  nibble pairs) matches decode<kQ6_K> and ggml's dequantize_row_q6_K, and agrees with the test's independent
+  `ggml_row` and the self-test's hand-decoded first value; the recipe cannot clip (`ceil` scale covers the group
+  absmax at code 31); the f16 bit converters mirror f16_bits.hpp (the subnormal path included, IEEE ties-to-even
+  overflow to inf checked at the 65520 corner); the GGUF rewrite emits a header/KV/directory byte length
+  identical to the source's, the offsets walk equals the write-and-pad walk, unchosen tensors stream verbatim,
+  and the self-test pins types, copied bytes and the metadata slice.
+- No secrets, no URLs, no paths outside the repo in the diff (the only absolute-ish strings are in the report
+  prose and test metadata names); scratch defaults stay in-repo. Commits: one per step/finding, staged files
+  match each message, no Co-Authored-By / Claude-Session / Assisted-by lines anywhere in 63c8b66cc..HEAD.
+- Docs: the SETTINGS row (docs/SETTINGS.md:780) states default-off, the alias, `R > 2` staying generic, and the
+  proof lines; the CHANGELOG bullet (1.2.9 draft) matches the behaviour. `q6k_mmv_enabled()/taken()` are public
+  but not yet called by the engine - additive, and the manager's step-4 smoke is the first caller.
 
-## For the manager (GPU - unchanged from the REPORT, plus)
+## For the manager (GPU - the REPORT's 1-6 and FIX-REPORT's 0 unchanged, plus this round's M1)
 
-1-6 as REPORT-x11-ds4-q6k.md lists them: sm_75 + sm_61 CUDA builds, HIP build + hip_syntax_check/test_hip_compat;
-ctest ds4_q6k_mmv_test; ds4_q6k_mmv_bench at 7168 2048, 2048 7168, 7168 7168, 1536 7168 on the T4 and the P40
-("0 outputs differ", `mmv launches taken: > 0`); the ON/OFF identical-answer smoke on a Q6_K-dense pack; the
-280 GB copy + requant (start --dry-run) + pack + KL/needle + tok/s; the exact-but-no-win flip rule.
-Add: H1/H2 must be fixed before step 2-3 can even build, and M1/M2 before any us/GiB/s row is recorded.
+1. sm_75 and sm_61 CUDA builds + the HIP build with hip_syntax_check / tools/test_hip_compat.py (ROCm, outside
+   this worktree).
+2. `ctest -R ds4_q6k_mmv_test` (the block exists only in a GPU configure; the binary is host code and passes
+   here standalone).
+3. `ds4_q6k_mmv_bench` at 7168 2048, 2048 7168, 7168 7168, 1536 7168 **and 7168 2047** (the odd n exercises the
+   partial-row guard - this round's M1; optionally 512 256 for the dead-lane clamp) on the T4 and the P40:
+   "0 of ... outputs differ", `mmv launches taken: > 0`; record the SETTINGS us/GiB/s rows only from a bench
+   built at or after 5016b8765.
+4. ON/OFF identical-answer smoke on a Q6_K-dense pack (`SAGUARO_DS4_Q6K_MMV=1` vs unset; the first-run INFO line
+   and `iq::q6k_mmv_taken()` prove the arm ran), then the house card checks.
+5. The 280 GB copy + `tools/ds4/requant_q6k.py` (start `--dry-run`) + pack + KL/needle + tok/s A/B.
+6. Exact-but-no-win rule: default stays off, the row goes to FUTURE-IMPROVEMENTS' "may win on other cards"
+   (the file is absent from this worktree - the REPORT's open question stands).
