@@ -649,9 +649,12 @@ private:
     static bool decode_graph_wanted();     // the env switch, read per call (a test can flip it in one process)
     bool lane_graph_take() const;          // single-GPU-style lane decode: kCpu / kMix, or kGpu whose layers are
                                            // not all pinned; never tp, seam dumps or --repeatable
-    int moe_decode_branch(const Layer& l) const;   // 0: every expert resident, 1: GPU fetch, 2: CPU lane (host tail)
-    void ffn_moe_decode_dev(Gpu& gp, Layer& l, int il, bool seam, int branch, bool fused_pack, bool graph_join);
-    void ffn_moe_decode_tail(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial);
+    int moe_decode_branch(const Layer& l, int il) const;   // 0: every expert resident, 1: GPU fetch, 2: CPU lane (host tail)
+    int lane_k_gpu(const Layer& l) const;                  // the lane's per-layer GPU-fetched misses (a graph key field)
+    void ffn_moe_decode_dev(Gpu& gp, Layer& l, int il, bool seam, int branch, const float* next_norm,
+                            bool tp_partial, bool fused_pack, bool graph_mode);
+    void ffn_moe_decode_tail(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial,
+                             int k_gpu);
     void kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
     void mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
     void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);

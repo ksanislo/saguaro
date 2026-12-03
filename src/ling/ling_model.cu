@@ -2428,6 +2428,13 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                   total_vram_gb_, ram_slots_cnt, total_ram_gb_, ssd_slots_cnt, total_ssd_gb_,
                   o_.kv_q8 ? "q8" : "f16", o_.repeatable ? 1 : 0);
     info_ = buf;
+
+    if (decode_graph_wanted() && o_.use_graph && !o_.tp && o_.seam_dir.empty() &&
+        (active_offload_ != OffloadMode::kGpu || any_host_unpinned_))
+        std::fprintf(stderr,
+                     "ling decode graphs: on (SAGUARO_LING_DECODE_GRAPH): the lane decode replays %d layers a "
+                     "token as CUDA graphs, packs the route in the resolver launch, and reads the router fault "
+                     "check one step late\n", c_.n_layers);
 }
 
 Model::~Model() {
@@ -3153,7 +3160,57 @@ void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* 
     }
 }
 
+// SAGUARO_LING_DECODE_GRAPH (docs/SETTINGS.md, docs/LING.md): the LANE decode - kCpu and kMix, the modes where a
+// whole-step CUDA graph is impossible because every MoE layer answers its non-resident experts on the host (the
+// eventSynchronize on ev_d2h splits the step) - replays each layer's DEVICE side from a graph, one a layer
+// (ling_lane_graphs.hpp), with the host tail launched direct between them. The P40 survey (12-03): Ling solo is
+// 27.3 tok/s with the card 51% busy and the host inside the launch gaps - ~700 direct driver calls a token, one
+// event wait and one 40 KB + 96 B host round trip a MoE layer. Graphs cut the calls to one replay a layer plus
+// the tail's handful, and the route pack rides the resolver launch (ling_kernels.cu). 1 = on, 0 = off; unset:
+// OFF - the card test names the arch first (sm_61/P40 and the 9070 XT), and the default flips there once it has
+// (same rule as SAGUARO_DS4_Q6K_MMV). Read at every call, as GLM's SAGUARO_GLM_KDA_GRAPH.
+bool Model::decode_graph_wanted() {
+    const char* e = std::getenv("SAGUARO_LING_DECODE_GRAPH");
+    return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+}
+
+// The branch the layer's MoE takes this token - ffn_moe_decode's own test, factored out so a graphed segment can
+// key its graph and know whether a host tail follows without re-deriving it. 0: every expert resident (the VRAM
+// cache fast path, one graph covers the whole layer); 1: the GPU fetches misses over PCIe (the shared expert
+// fork joins back through ev_sh, so this body captures too); 2: the CPU lane (a host wait after the launch -
+// graph the device side, run the tail direct).
+int Model::moe_decode_branch(const Layer& l, int il) const {
+    if (l.n_res == c_.n_expert) return 0;
+    const bool is_mtp = (il >= c_.n_layers);
+    const bool tp_slave = !is_mtp && o_.tp && gpus_.size() > 1 && l.dev_idx > 0;
+    const bool use_lane = !tp_slave && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
+                          (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix ||
+                           !l.host_pinned);
+    return use_lane ? 2 : 1;
+}
+
+// kMix's GPU-side misses a lane layer fetches this token (baked into the resolver's arguments, hence a graph key
+// field; it moves only with mix_k_gpu / the measured busy_pc_shift_ - a handful of graphs at most).
+int Model::lane_k_gpu(const Layer& l) const {
+    return (!o_.repeatable && l.host_pinned && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
+               ? std::max(o_.mix_k_gpu, busy_pc_shift_)
+               : 0;
+}
+
 void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial) {
+    const int br = moe_decode_branch(l, il);
+    ffn_moe_decode_dev(gp, l, il, seam, br, next_norm, tp_partial, false, false);
+    if (br == 2) ffn_moe_decode_tail(gp, l, il, seam, next_norm, tp_partial, lane_k_gpu(l));
+}
+
+// The device side of one MoE decode layer - everything ffn_moe_decode launched on the GPU's streams, up to the
+// shared expert. With branch from moe_decode_branch, so the wrapper and a capture body take the same path:
+// fused_pack asks the resolver to write the RoutePack in its own launch instead of a separate pack_route_cpu
+// (the same values), and graph_mode drops the inline promo-completion (a host branch a capture cannot hold: the
+// graphed segment completes pending promotions up front, before layer 0, which keeps the slot-table update
+// ahead of every resolve exactly as it was) plus the host-side ev_d2h wait - that is the tail's.
+void Model::ffn_moe_decode_dev(Gpu& gp, Layer& l, int il, bool seam, int branch, const float* next_norm,
+                               bool tp_partial, bool fused_pack, bool graph_mode) {
     const Config& c = c_;
     const bool is_mtp = (il >= c.n_layers);
     const int E = c.n_embd, FE = c.n_ff_exp, FS = is_mtp ? c.n_ff_shexp : gp.tp_sh, NU = c.n_used;
@@ -3244,7 +3301,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     a.act = iq::kActSwiglu;
     a.pexp = o_.lane_parity ? 1 : 0;
 
-    if (l.n_res == c.n_expert) {
+    if (branch == 0) {
         hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
         if (seam && c.clamp_exp[il] > 1e-6f)
@@ -3259,7 +3316,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         return;
     }
 
-    if (!use_lane) {
+    if (branch == 1) {
         if (tp_slave && l.n_res == 0) {
             CK(cudaMemsetAsync(gp.moe, 0, (size_t) E * sizeof(float), s));
             run_shared(s);
@@ -3283,8 +3340,10 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         return;
     }
 
-    // Complete any finished race-free async background VRAM promotion from an earlier token (zero stall!)
-    if (l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
+    // Complete any finished race-free async background VRAM promotion from an earlier token (zero stall!).
+    // (graph_mode: a capture body cannot carry this host branch - the graphed segment completes pending
+    //  promotions once, before layer 0, ahead of every resolve the same way this inline copy is.)
+    if (!graph_mode && l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
         const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
         l.h_slot[(size_t) pe] = psl;
         l.h_owner[(size_t) psl] = pe;
@@ -3295,12 +3354,11 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
-                          ? std::max(o_.mix_k_gpu, busy_pc_shift_)
-                          : 0;
+    const int k_gpu = lane_k_gpu(l);
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
-    k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
+    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s,
+                          fused_pack ? gp.d_w : nullptr, fused_pack ? gp.d_route_pack : nullptr);
+    if (!fused_pack) k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
     CK(cudaEventRecord(gp.ev_route, s));
 
     // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
@@ -3322,6 +3380,42 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         CK(cudaMemsetAsync(gp.moe, 0, (size_t) E * sizeof(float), s));
     }
     run_shared(s);
+    if (graph_mode) {
+        // Rejoin the s_d2h fork into the capture stream (a capture must end joined) - at the body's END, so the
+        // fetches and expert rows above still ran alongside the copies. ev_d2h (set inside the graph on replay)
+        // is what the tail waits; ev_ljoin only closes the fork.
+        CK(cudaEventRecord(gp.ev_ljoin, gp.s_d2h));
+        CK(cudaStreamWaitEvent(s, gp.ev_ljoin, 0));
+    }
+}
+
+// The host tail of a CPU-lane MoE layer (branch 2 of ffn_moe_decode): the route wait, the host's expert rows,
+// the lookahead bookkeeping, the promo scoring, and the residual add. The wrapper runs it straight after dev
+// (today's exact order); the graphed segment runs it after the layer's graph replay, so the CPU work overlaps
+// the card chewing the queued tail of the previous layer while the next layer's graph waits to be launched.
+void Model::ffn_moe_decode_tail(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial,
+                                int k_gpu) {
+    const Config& c = c_;
+    const bool is_mtp = (il >= c.n_layers);
+    const int E = c.n_embd, NU = c.n_used;
+    cudaStream_t s = gp.s;
+
+    auto finish_add = [&] {
+        if (tp_partial) {
+            CK(cudaMemcpyAsync(gp.out, gp.moe, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            hy::add(gp.out, gp.shout, (size_t) E, s);
+            return;
+        }
+        if (seam) {
+            dump_seam_f32(gp, "ffn_moe_out-" + std::to_string(il), gp.moe, (size_t) E);
+            dump_seam_f32(gp, "ffn_shexp-" + std::to_string(il), gp.shout, (size_t) E);
+        }
+        if (next_norm != nullptr && !seam) {
+            k::add2_rmsnorm_q8(gp.x, gp.moe, gp.shout, next_norm, 1, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+        } else {
+            k::add2(gp.x, gp.moe, gp.shout, E, s);
+        }
+    };
 
     CK(cudaEventSynchronize(gp.ev_d2h));
     const k::RoutePack& rp = *gp.h_route_pack;
@@ -3489,6 +3583,99 @@ void Model::decode_segment(int gi, bool capture_safe) {
         }
         if (mtp_loaded_) CK(cudaMemcpyAsync(gp.hn, gp.cur, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
         if (seam) dump_seam_f32(gp, "result_norm", gp.cur, (size_t) E);
+        iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, 1, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
+                    nullptr, 1.0f};
+        if (!iq::mv(&j, 1, s)) throw std::runtime_error("output: type not supported");
+    }
+}
+
+// The graphed lane step (SAGUARO_LING_DECODE_GRAPH): decode_segment's exact layer sequence, but each layer's
+// device side is one CUDA graph replay (one a layer per shape, held in the bound conversation's GraphSet), and
+// only the CPU lane's host tail - the route wait, the host's expert rows, the promo scoring, the residual add -
+// launches direct between the replays. No answer changes: the same kernels, the same arguments, the same order
+// on the same streams; a replay just carries a layer's worth of launches as one driver call, so the launch gaps
+// the P40 survey measured (51% card busy solo, +24% when a second chat fills them) shrink and the queue ahead
+// of the card stays deeper across each layer's host wait. The lane's ev_d2h wait itself stays: reading the route
+// on the host IS the CPU lane - what goes away is everything around it.
+void Model::decode_segment_graphed(int gi) {
+    Gpu& gp = gpus_[(size_t) gi];
+    const Config& c = c_;
+    const int E = c.n_embd;
+    cudaStream_t s = gp.s;
+    Gpu::GraphSet& gs = gp.gsets[(size_t) bound_conv_];   // (--parallel: the bound conversation's set, as the pair)
+
+    if (gi == 0) {
+        if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_step, 1, gp.x, s))
+            throw std::runtime_error("emb_rows: type not supported");
+    }
+
+    // Complete finished background promotions up front, once (the inline block the lane path runs between
+    // resolve and nothing else; a capture body cannot hold a host branch, and this keeps every slot-table
+    // update ahead of every resolve in the segment, exactly as the inline copy kept it ahead of its layer's).
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        if (l.promo_pending_e < 0 || cudaEventQuery(l.ev_promo) != cudaSuccess) continue;
+        const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
+        l.h_slot[(size_t) pe] = psl;
+        l.h_owner[(size_t) psl] = pe;
+        CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, s));
+        l.promo_pending_e = -1;
+        l.promo_pending_v = -1;
+        l.promo_pending_sl = -1;
+        ++cpu_admitted_;
+    }
+
+    bool normed = false;
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        const bool dense = il < c.n_dense_lead;
+        const int br = dense ? 0 : moe_decode_branch(l, il);
+        const int kg = (!dense && br == 2) ? lane_k_gpu(l) : 0;
+        const bool norm_in = normed;
+        const float* next_norm = nullptr;
+        if (!o_.repeatable && !o_.lane_parity) {
+            if (il + 1 < gp.l1) next_norm = layers_[(size_t) (il + 1)].attn_norm;
+            else if (gi == (int) gpus_.size() - 1) next_norm = out_norm_;
+        }
+
+        auto body = [&]() -> bool {
+            if (!norm_in)
+                hy::rmsnorm(gp.x, (size_t) E, 1, E, l.attn_norm, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+            if (l.kda) kda_decode(gp, l, il, false, false);
+            else mla_decode(gp, l, il, false, false);
+            k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, 1, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+            if (dense) ffn_dense_decode(gp, l, il, false, next_norm);
+            else ffn_moe_decode_dev(gp, l, il, false, br, next_norm, false, true, true);
+            return true;
+        };
+
+        bool ran_graph = false;
+        if (!lane_graph_broken_) {
+            const fast::LaneKey key{il, kg, (!dense && br == 2) ? 1 : 0, norm_in ? 1 : 0};
+            bool replayed = false;
+            std::string gerr;
+            if (gs.lane.enqueue(key, s, body, replayed, gerr)) {
+                ran_graph = true;
+            } else if (!gs.lane.capture_failed) {
+                throw std::runtime_error(gerr);   // (a replay launch refused: an error, not a capture failure)
+            } else {
+                gs.lane.capture_failed = false;
+                lane_graph_broken_ = true;   // (a capture that failed once: direct launches for this engine's
+                std::fprintf(stderr,           //  life, as GLM's kda graphs fall back)
+                             "ling decode graphs: capture failed (layer %d: %s) - decoding with direct launches\n",
+                             il, gerr.c_str());
+            }
+        }
+        if (!ran_graph) body();   // (direct: a failed capture enqueued nothing, so this is the layer whole)
+        if (!dense && br == 2) ffn_moe_decode_tail(gp, l, il, false, next_norm, false, kg);
+        normed = (next_norm != nullptr);
+    }
+
+    if (gi == (int) gpus_.size() - 1) {
+        if (!normed) {
+            hy::rmsnorm(gp.x, (size_t) E, 1, E, out_norm_, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+        }
+        if (mtp_loaded_) CK(cudaMemcpyAsync(gp.hn, gp.cur, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
         iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, 1, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
                     nullptr, 1.0f};
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output: type not supported");
@@ -3664,6 +3851,12 @@ const float* Model::step(int token, int pos) {
     }
     const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
                           o_.seam_dir.empty();
+    // SAGUARO_LING_DECODE_GRAPH: the lane decode's layer graphs (decode_segment_graphed) - the modes where the
+    // whole-step graph above cannot run because the CPU lane splits it: kCpu / kMix, or a kGpu whose pool keeps
+    // unpinned layers (those take the lane branch layer by layer). Never under --tp, --repeatable or seam dumps.
+    const bool lane_graph = !graph_ok && o_.use_graph && decode_graph_wanted() && !lane_graph_broken_ &&
+                            !o_.tp && !o_.repeatable && o_.seam_dir.empty() &&
+                            (active_offload_ != OffloadMode::kGpu || any_host_unpinned_);
 
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
@@ -3690,6 +3883,8 @@ const float* Model::step(int token, int pos) {
             } else {
                 CK(cudaGraphLaunch(gs.graph_exec, gp.s));
             }
+        } else if (lane_graph) {
+            decode_segment_graphed(gi);
         } else {
             decode_segment(gi, false);
         }
@@ -3701,7 +3896,10 @@ const float* Model::step(int token, int pos) {
         if ((int) mtp_tokens_.size() <= pos) mtp_tokens_.resize((size_t) (pos + 1), 0);
         mtp_tokens_[(size_t) pos] = token;
     }
-    launches_per_tok_ = graph_ok ? (unsigned long long) ngpu * 2ULL : (unsigned long long) c_.n_layers * 14ULL;
+    launches_per_tok_ = graph_ok ? (unsigned long long) ngpu * 2ULL
+                    : lane_graph ? (unsigned long long) c_.n_layers * 10ULL   // (one replay a layer + the tails'
+                                                                                       //  handful + the step's own few)
+                    : (unsigned long long) c_.n_layers * 14ULL;
     check_route_and_fault("decode");
     return gpus_.back().logits;
 }
