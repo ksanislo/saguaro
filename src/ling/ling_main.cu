@@ -753,9 +753,19 @@ struct ServeLines {
         }).detach();
     }
 
+    // (a bare STOP, multi: stop_all stands, every request is cut and every later one would be cut the moment it
+    //  is admitted - the loop's close shape after it is the QUIT's: end once every request has written its DONE.
+    //  serve/server.py writes the bare forms only on stop/restart paths; a manual or third-party writer of one
+    //  gets an engine that ends instead of one that stays live and deaf)
+    bool closing() {
+        std::lock_guard<std::mutex> lk(mu);
+        return multi.load() && stop_all;
+    }
+
     bool next(std::string& out) {
         std::unique_lock<std::mutex> lk(mu);
-        while (q.empty() && !eof && !g_sig_quit.load()) {
+        // (stop_all under the same lock: an idle multi loop must wake for a bare STOP too; solo never sets it)
+        while (q.empty() && !eof && !g_sig_quit.load() && !(multi.load() && stop_all)) {
             cv.wait_for(lk, std::chrono::milliseconds(50));
         }
         if (q.empty()) return false;
@@ -1879,9 +1889,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 if (g_sig_quit.load()) break;
             }
             if (rc == 3 || g_sig_quit.load()) break;
-            if (quit_seen) {
-                // (QUIT: the GEN lines still queued behind the live ones never get a conversation - answer each
-                //  with its ERR + DONE cancel pair now, so every caller's drain finds the line it waits for)
+            if (quit_seen || in.closing()) {
+                // (QUIT, or a bare STOP: the GEN lines still queued behind the live ones never get a
+                //  conversation - answer each with its ERR + DONE cancel pair now, so every caller's drain
+                //  finds the line it waits for - and the engine ends once every request has written its DONE.
+                //  The live requests see their cuts (STOP <rid> armed them, a bare STOP every one) and write
+                //  their own DONEs on the turns between here and the break)
                 drain_waiting_refused();
                 if (acts.empty()) break;               // (every request had its turn and wrote its DONE)
             }
