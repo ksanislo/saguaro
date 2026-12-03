@@ -47,7 +47,8 @@ from gguf_reader import BLOCK_GEOMETRY, GGUFFile  # noqa: E402
 
 T_Q6_K = 14
 SRC_TYPES = ("Q8_0", "BF16", "F16", "F32")
-DEFAULT_MATCH = (r"(?:^|\.)blk\.\d+\.attn_", r"(?:^|\.)blk\.\d+\.ffn\.shared_experts\.", r"(?:^|\.)output$")
+DEFAULT_MATCH = (r"(?:^|\.)blk\.\d+\.attn_", r"(?:^|\.)blk\.\d+\.ffn\.shared_experts\.",
+                 r"(?:^|\.)output(\.weight)?$")   # (the GGUF's head is output.weight: pack_gguf.py maps it to head.weight)
 ALIGN_DEFAULT = 32
 CHUNK = 64 << 20
 
@@ -407,6 +408,7 @@ def self_test(out_dir: pathlib.Path) -> int:
     w.bf16("blk.1.attn_q_b.weight", b)
     w.q8("blk.0.ffn_gate_exps.weight", c)     # (routed: no match)
     w.bf16("token_embd.weight", b)            # (no match by the default patterns)
+    w.bf16("output.weight", b)                # (the head: matches)
     w.write(src)
 
     ok = True
@@ -421,7 +423,8 @@ def self_test(out_dir: pathlib.Path) -> int:
         ok = False
     got_types = {t.name: t.type_name for t in g.tensors}
     if got_types["blk.0.ffn.shared_experts.w1.weight"] != "Q6_K" or got_types["blk.1.attn_q_b.weight"] != "Q6_K" \
-            or got_types["blk.0.ffn_gate_exps.weight"] != "Q8_0" or got_types["token_embd.weight"] != "BF16":
+            or got_types["blk.0.ffn_gate_exps.weight"] != "Q8_0" or got_types["token_embd.weight"] != "BF16" \
+            or got_types["output.weight"] != "Q6_K":
         print(f"  FAIL: tensor types after the rewrite: {got_types}")
         ok = False
     with dst.open("rb") as fh, src.open("rb") as fs:
