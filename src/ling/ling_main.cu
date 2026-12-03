@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <thread>
@@ -619,9 +620,36 @@ struct ServeLines {
     // so a prompt piece mid-air aborts at its next block exactly as solo's &in.stop does, and a decode tick sees
     // it at its next token.  armed while the request lives; forget() lets a late line of a finished one go by.
     std::map<long long, std::atomic<bool>*> cut_flags;
+    // The rids of the GEN lines the loop has queued (`waiting`) but not admitted yet: the queue's own half of
+    // "which requests exist", the loop marking them in when a line joins the queue and out when its admit runs.
+    // Together with cut_flags and the still-unread lines of `q` they answer the reader's question - is a
+    // `STOP <rid>` / `PAUSE <rid>` naming a request that exists? - so a late line of an already-released one
+    // (serve/server.py writes exactly such a STOP when a consumer stops early) cannot sit in the lists for the
+    // engine's life.  A line naming nobody gets dropped where it lands; one that falls in the hair-thin window
+    // between a GEN leaving `q` and its rid being marked is lost the way an engine not honouring a STOP loses
+    // it (serve/server.py's bounded drain then reads the request's own DONE when it finishes normally).
+    std::set<long long> pending_rids;
     void arm(long long rid, std::atomic<bool>* f) {
         std::lock_guard<std::mutex> lk(mu);
         cut_flags[rid] = f;
+    }
+    void mark_pending(long long rid) {
+        std::lock_guard<std::mutex> lk(mu);
+        pending_rids.insert(rid);
+    }
+    void unmark_pending(long long rid) {
+        std::lock_guard<std::mutex> lk(mu);
+        pending_rids.erase(rid);
+    }
+    bool rid_known_locked(long long rid) {   // (the reader, holding mu: live, queued by the loop, or its GEN
+                                             //  is still a line of q - the server numbers rids from 1 and
+                                             //  never reuses one, so a name none of them holds is gone)
+        if (cut_flags.count(rid) || pending_rids.count(rid)) return true;
+        const std::string pat = " rid=" + std::to_string(rid);
+        for (const std::string& l : q)
+            if ((l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) && l.find(pat) != std::string::npos)
+                return true;
+        return false;
     }
     bool stopped(long long rid) {
         std::lock_guard<std::mutex> lk(mu);
@@ -686,8 +714,11 @@ struct ServeLines {
                     if (hit.kind == ling::wire::Control::Stop) {
                         if (multi.load()) {   // (--parallel: STOP <rid> ends that request alone; a bare STOP every one)
                             std::lock_guard<std::mutex> lk(mu);
+                            // (a rid no live, queued or still-unread request carries is a request that is already
+                            //  over: the cut goes nowhere, and queueing the name would keep it for the engine's
+                            //  life - drop the line where it lands, say nothing (this thread writes no output))
                             if (hit.rid == 0) stop_all = true;
-                            else stop_rids.push_back(hit.rid);
+                            else if (rid_known_locked(hit.rid)) stop_rids.push_back(hit.rid);
                             arm_cut_locked(hit.rid);
                         } else {
                             stop.store(true);
@@ -698,7 +729,7 @@ struct ServeLines {
                         if (multi.load()) {   // (--parallel: PAUSE <rid> [keep] pauses that one request; the state
                             std::lock_guard<std::mutex> lk(mu);   //  rule is the bare PAUSE's, per request)
                             if (hit.rid == 0) { pause_all = true; pause_all_keep = hit.keep; }
-                            else pause_rids[hit.rid] = hit.keep;
+                            else if (rid_known_locked(hit.rid)) pause_rids[hit.rid] = hit.keep;   // (gone rid: dropped)
                             arm_cut_locked(hit.rid);   // (the pause's cut lands as a STOP too, per request)
                         } else {
                             pause_keep.store(hit.keep);
@@ -1754,6 +1785,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             }
             acts.resize(w);
         };
+        // (the rid=<id> a GEN line carries, read without parsing the token list: ServeLines' pending set keeps a
+        //  STOP/PAUSE <rid> for a queued request while its line waits, and lets go of one for a request that is
+        //  gone; -1: the line names no request, admit refuses it for that)
+        auto rid_of_line = [](const std::string& l) -> long long {
+            const size_t p = l.find(" rid=");
+            if (p == std::string::npos) return -1;
+            const long long v = std::strtoll(l.c_str() + p + 5, nullptr, 10);
+            return v > 0 ? v : -1;
+        };
         bool quit_seen = false;   // (QUIT: stop every request, drain their DONEs, then end - the server reads them)
         auto handle_line = [&](const std::string& l) -> int {   // 0 ok, 3 GPU fault (admit's restore)
             if (l == "QUIT") {
@@ -1780,9 +1820,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 return 0;
             }
             if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                // (the rid stands as pending from the moment the loop takes the line: a STOP/PAUSE <rid> that
+                //  lands while the GEN waits behind a full set of conversations is a request that exists; the
+                //  admit's arm takes the name over, the queue keeps it until its admit runs)
+                const long long pr = rid_of_line(l);
+                if (pr > 0) in.mark_pending(pr);
                 if (!waiting.empty()) { waiting.push_back(l); return 0; }   // (arrival order behind the queue)
                 const int ar = admit(l);
                 if (ar == 1) waiting.push_back(l);
+                else if (pr > 0) in.unmark_pending(pr);   // (admitted (cut_flags holds it now) or refused)
                 return ar == 3 ? 3 : 0;
             }
             std::printf("ERR unsupported command '%s'\n", l.substr(0, l.find(' ')).c_str());
@@ -1822,10 +1868,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (rc == 3) break;
             erase_done();
             while (!waiting.empty()) {                 // the conversations the finished left go to the queue
-                const int ar = admit(waiting.front());
-                if (ar == 3) { waiting.pop_front(); rc = 3; break; }
+                const long long pr = rid_of_line(waiting.front());   // (its pending mark goes when its admit ran:
+                const int ar = admit(waiting.front());               //  admitted (cut_flags) or refused)
+                if (ar == 3) { waiting.pop_front(); if (pr > 0) in.unmark_pending(pr); rc = 3; break; }
                 if (ar == 1) break;                    // (still none free: the queue waits, arrival order)
                 waiting.pop_front();
+                if (pr > 0) in.unmark_pending(pr);
                 progress = true;
             }
             if (rc == 3) break;
