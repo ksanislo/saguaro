@@ -21,23 +21,32 @@
 
 #include "strata/kernels/f16_bits.hpp" // f32_from_f16 (host and device)
 
-// __dp4a on the device (dp4a.hpp: native from sm_61, the exact vmad emulation below it - the CUDA-only header
-// native_mmvq.cu already includes); the byte-wise signed form it performs (dp4a.hpp's fallback reference) on the
-// host, where a CPU test runs the same body.
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+// __dp4a in CUDA's device pass (dp4a.hpp: native from sm_61, the exact vmad emulation below it - the CUDA-only
+// header native_mmvq.cu already includes before this one); the byte-wise signed form dp4a itself performs
+// (dp4a.hpp's fallback reference, and the test's own scalar reference) everywhere else, where a CPU test or another
+// pass runs the same body.
+//
+// CUDA's pass only, on purpose - `__CUDA_ARCH__` alone, NOT f16_bits.hpp's `|| __HIP_DEVICE_COMPILE__`.  A HIP
+// device pass that takes the upper branch gets dp4a.hpp's `STRATA_DP4A` = `__dp4a`, and at native_mmvq.cu:28 (this
+// include, ahead of the shimmed <cuda_fp16.h>/<cuda_runtime.h> at :39-40) hip_compat has not defined that name
+// yet, so the file would not compile; f16_bits' guard pattern does not carry here, because f16_bits names no
+// device-only intrinsic.  IL is CUDA-only anyway (native_mmvq.cu's `#else  // HIP: no interleaved path`), so the
+// HIP pass only ever compiles this header's other form - marked STRATA_HD so it stays callable from `q8il_dot`'s
+// device half and the file builds.
+#if defined(__CUDA_ARCH__)
 #ifndef STRATA_DP4A
 #include "strata/kernels/dp4a.hpp"
 #endif
 #define STRATA_Q8IL_DP4A(a, b, c) STRATA_DP4A((a), (b), (c))
 #else
-inline int strata_q8il_dp4a_host(int a, int b, int c) {
+STRATA_HD inline int strata_q8il_dp4a_ref(int a, int b, int c) {
     const unsigned ua = (unsigned) a, ub = (unsigned) b;
     int r = c;
     for (int i = 0; i < 4; ++i)
         r += (int) (signed char) ((ua >> (8 * i)) & 0xFFu) * (int) (signed char) ((ub >> (8 * i)) & 0xFFu);
     return r;
 }
-#define STRATA_Q8IL_DP4A(a, b, c) strata_q8il_dp4a_host((a), (b), (c))
+#define STRATA_Q8IL_DP4A(a, b, c) strata_q8il_dp4a_ref((a), (b), (c))
 #endif
 
 namespace strata::kernels {
