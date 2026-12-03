@@ -38,7 +38,7 @@ plan requirement, verified against the base tree before writing anything:
 |---|---|---|
 | chunked WY on sm_75 | present | `engines/qfn/src/prefill/gdn_chunk_sm75.cuh` (prep + scan, mma.m16n8k8 hi/lo) |
 | `SAGUARO_*` switch, default OFF | present, off | `kernels.cu` static `chunked75` from `SAGUARO_GDN_CHUNKED_SM75`, unset = false |
-| off = byte-identical | holds | env unset: the `else if` falls through to today's `gdn_rec_kh_kernel`/pipe path; `gdn_recurrence_reserve()` returns at the env test (`prefill.cpp:1545`) |
+| off = byte-identical | holds | env unset: the `else if` falls through to today's `gdn_rec_kh_kernel`/pipe path; `gdn_recurrence_reserve()` (called at `prefill.cpp:1545`) returns at the env test (`kernels.cu:2789-2790`) before touching CUDA |
 | INFO counters that prove it ran | present | per-device gate line ("GDN prompt recurrence chunked on tensor cores ... on/off", scan occupancy); "GDN sm75 recurrence ran: N tokens in M calls" at the first call and every token doubling from 64K; one-line refusal when the gate says no |
 | fallback exact | holds | `gdn_rec_chunked_sm75` returns `cudaErrorNotSupported` before sm_75 / `cudaErrorMemoryAllocation` without scratch -> the default kernel; `T < kGdnChunkedMin` (128) -> the scan |
 | HIP builds (`check_hip_compat`) | holds | the .cuh's CUDA bodies and wiring sit in `#if !defined(__HIPCC__)` - since X6 step 1 the one thing outside the guard is its include of the host-rules header, which names no CUDA in code (comments only); `tools/check_hip_compat.py` rc 0 before and after this branch's edits |
