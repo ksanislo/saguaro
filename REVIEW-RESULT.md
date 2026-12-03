@@ -1,144 +1,167 @@
-# Review result - X8 GLM idle-link expert prefetch (SAGUARO_GLM_IDLE_PREFETCH)
+# Review result (round 2) - X8 GLM idle-link expert prefetch (SAGUARO_GLM_IDLE_PREFETCH)
 
-`git diff c13dfb56108862064c95b5e97d7993a464574da8..HEAD` (48deab622..c6b0e58d5) vs PLAN-x8-glm-prefetch.md / REPORT-x8-glm-prefetch.md.
+`git diff c13dfb56108862064c95b5e97d7993a464574da8..HEAD` (48deab622..8ae837018, the four steps + round-1
+review 2958deaed + fixes ad05e1536/17f9c24d9/c1720c5aa/9f74d786c/9d907b1e4 + FIX-REPORT) vs
+PLAN-x8-glm-prefetch.md / REPORT-x8-glm-prefetch.md.
 
-## FIX-FIRST
+## MERGE-WITH-NITS
 
-One ON-mode race (F1) can abort a prompt read with an engine error, and it fires in exactly the
-window the feature targets (a request arriving after a turn gap, while the idle pass is streaming).
-Everything else checks out: the OFF path is byte-identical, the answers-exact-by-construction claims
-hold, locks are clean, the CPU test really pins the new rules, and the report's runs reproduce.
+All five round-1 findings are verifiably fixed (re-checked independently below, not taken on the
+FIX-REPORT's word); the OFF path is byte-identical; answers are exact-by-construction ON; locks,
+threads and stdout are clean; the CPU tests reproduce. What remains is two LOW/nit behavioural
+asymmetries that only bite under degenerate or WARM settings, for the manager's sweep - none blocks a
+default-OFF merge. The GPU list below stays the acceptance gate.
 
 ## Findings by severity
 
-1. **HIGH (ON mode, feature switch on only) - an idle hand in flight at prompt read-start aborts the
-   pool lending, and the read fails with "glm lending: tier moves were not retired".**
-   `lend_slots` (src/core/glm_prefill.cu:1882-1893) retires in-flight tier moves before lending:
-   set `bg_hold` (1884), `conv_preload_sync()` the preload stream (1885), `cudaStreamSynchronize
-   (F->copy)` + `fast_boundary` (1887), then the safety check `!F->bg.empty()` -> abort (1889-1892).
-   That discipline holds only while every mover is inside `fast_boundary`, gated by `bg_hold` which
-   the same thread set before its first lock. X8 adds a mover outside that discipline: the service
-   thread's `idle_preload_locked` (src/core/glm_fast_path.cu:6560-6652) can push a `BgMove` (6639)
-   after the 1885/1887 syncs and before the drain (7134-7194) - its event is NotReady, the move is
-   kept, 1889 aborts, `prefill_lend` returns false (1764), `prefill_begin` fails the request
-   (src/core/glm_prefill.cu:4570-4591). Concrete exposures:
-   * `SAGUARO_GLM_IDLE_PREFETCH=1` with `SAGUARO_GLM_CONV_PREFETCH=0`: `conv_preload_sync()` is
-     gated on `conv_pf_on()` (src/core/glm_fast_path.cu:281-284), so idle-arm moves are never
-     synced before the drain - any read that starts while the pass streams aborts. The SETTINGS
-     row offers this combination as supported ("with CONV_PREFETCH's **target** (`CONV_EXPERTS`'
-     allocation or `CONV_SHADOW`'s)", docs/SETTINGS.md:148).
-   * `CONV_EXPERTS` without `CONV_SHADOW`/`CONV_UNION`: `g_conv_reading` is only ever set for
-     shadow/uni (src/program/generate.cpp:2848-2853, 3494-3500), and `pf_bg` is set only by
-     *background* readers and only **after** the lending (src/core/glm_prefill.cu:4573 vs 4599), so
-     neither gate at src/core/glm_fast_path.cu:6563-6564 covers a read - the idle arm runs beside
-     the read and its moves hit the window above (and the doc's "never beside a prompt read",
-     docs/SETTINGS.md:148, is not then enforced).
-   * Intended config (`CONV_EXPERTS=1 CONV_SHADOW=1 CONV_PREFETCH=1`): `g_conv_reading` gates most
-     of it, but a pass that entered before admission set the flag holds F->mu through its ~ms scan
-     + push while `lend_slots` sits in its un-locked 1885-1887 syncs - the push lands after the
-     sync, same abort. The report's own A/B scenario (2-chat turn gaps, the resumed request
-     arriving exactly when a freshly re-published target starts streaming) is this race.
-   `pool_give` (the elastic give, same `lend_slots`, src/core/glm_prefill.cu:1879) shares it.
-   Fix directions (either side is small): make `conv_preload_sync` also sync when `idle_pf_on()`
-   and `g_conv_pf_stream != nullptr` (the stream stays null with both switches off, so OFF stays
-   byte-identical); and/or set `bg_hold` under F->mu (or make it atomic) and re-check it + the
-   reading flags inside `idle_preload_locked` after the scan, under the same lock, before pushing;
-   and/or consider the arm gated on the target config that actually sets the reading counters.
+1. **LOW (ON mode, degenerate settings) - the two arms disagree on what burst <= 0 means, on the
+   ONE bucket they share.** The boundary arm clamps unconditionally -
+   `credit = min(pf_burst, credit + dt*rate)` (src/core/glm_fast_path.cu:6461-6462) - so
+   `SAGUARO_GLM_CONV_PREFETCH_BURST=0` means "boundary preload off"; the idle arm's
+   `live_pf_credit` treats `burst <= 0` as **no cap** (include/maya/core/glm_live_pf.hpp:57-63, and
+   the test pins it: tests/glm_live_pf_test.cpp:31). With burst 0 inherited (glm_fast_path.cu:6574-
+   6575 chains the CONV default) the idle arm still hands (rate-limited, capped only by `_MAX` per
+   look) and each boundary's clamp then wipes the credit it banked - inconsistent, not unsafe. Same
+   family as REPORT open q2 (the shared bucket is the one coupling). Card sweep row: the off-sentinel
+   env values (RATE/BURST 0); or align the idle arm to clamp when CONV's burst is 0.
+2. **NIT - the idle pass ignores the CONV_SHADOW_WARM window**: the boundary arm returns while a WARM
+   config has no window open (`warm && !warm_on_`, src/core/glm_fast_path.cu:6434-6435), the idle arm
+   has no such gate (6567-6571) and marks `g_warm_in` whenever `conv_warm_on()` (6636-6640) - so in a
+   `CONV_SHADOW_WARM` config experts move between events (WARM's "released - the live rules alone
+   until the next event" intent is diluted; the window's in-window counters then credit them).
+   Answers untouched (free-slot + landing rules unchanged); `CONV_SHADOW_WARM` defaults off.
+   The idle pass also never sets `g_warm_landed` on an empty scan (the boundary does, 6484) -
+   harmless (the next boundary sets it), noted for completeness.
+3. **NIT (consistency)**: `pass_last` is a function-local `static [64]` (6584) while every other
+   per-device idle/bucket state sits at file scope (177-180) - fine (only the card's service thread
+   touches its element) but the split placement invites a future mistake; and the ignored return
+   values of `cudaMemcpyAsync`/`cudaStreamCreateWithPriority`/`cudaEventRecord` (6603, 6643-6646)
+   mirror the boundary arm exactly (6463, 6422-6425, 6524-6527) - house pattern, not a new delta.
+   The idle arm's lack of the boundary's `cudaStreamQuery(F->copy)` gate (6466 vs 6603) is the
+   REPORT's stated design (the pass exists to ride the link while the card computes; rate/burst are
+   the brake) - unchanged here, one of the card rows.
 
-2. **MEDIUM - data race on `F->bg_hold`** (the mechanism of F1's last bullet): a plain `bool`
-   (src/core/glm_fast_state.hpp:773) written with no lock at src/core/glm_prefill.cu:1884 and read
-   under F->mu by a new cross-thread caller at src/core/glm_fast_path.cu:6562/6576. The boundary
-   arm's reads all sat inside `fast_boundary` (same mutex as its writers); the idle arm reads it
-   from the service thread with no happens-before edge for that store. Formal UB today, and the
-   reason F1's window exists even in the shadow config. Same treatment: atomic (acquire/release,
-   like `pf_bg` at glm_fast_state.hpp:482) or write it under F->mu.
+## Round-1 findings -> verified fixed
 
-3. **LOW - the in-flight cap is checked once a pass, not per move**: src/core/glm_fast_path.cu:6576
-   checks `F->bg.size() >= inflight` before the plan, but a pass can then push up to
-   `SAGUARO_GLM_IDLE_PREFETCH_MAX` (8); the boundary arm re-checks before every move (6480-6481,
-   with the union's "lending waits for these" comment). A pass can exceed
-   `SAGUARO_GLM_CONV_PREFETCH_INFLIGHT` by up to 7 - and F1 shows what an oversized bg vector does
-   to a concurrent lending. Cheap: mirror the per-move re-check in the hands loop (6620).
-
-4. **LOW (ON mode) - the pass runs in every quiet phase, including the ones the sleeps were
-   written to silence**: the branch at src/core/glm_fast_path.cu:5634 fires for `idle >= 1`, i.e.
-   also `idle == 2` (2 ms sleeps) and `idle == 3` (the deep-idle gate whose whole point is ~10
-   wakeups/s and no work, 5540-5549, issue #685). Every `_MS` then costs the full-table scan
-   (6600-6617: ~layers x n_expert `conv_level` loads + per-layer slot scans) on an otherwise idle
-   machine - re-adding the CPU the poll redesign took out. REPORT open question 3 (deep-idle-only
-   variant) is the right knob; worth deciding before cards, or the "2x V100 CPU idle" regression
-   returns for opt-in users.
-
-5. **NIT - whitespace-only edit to an unrelated fprintf continuation** in `fast_setup`
-   (src/core/glm_fast_path.cu:1116-1117): two continuation lines re-indented by one space -
-   gratuitous diff noise in an otherwise clean commit.
-
-6. **NIT - header comment slightly wrong**: include/maya/core/glm_live_pf.hpp:50-52 says "the
-   engine keeps its prompt-read kick on the boundary arm" - the boundary arm does not call
-   `live_pf_credit` at all (mode 2 computes the kick inline, src/core/glm_fast_path.cu:6454); the
-   `kick` parameter currently has no caller. Wording only.
+* **F1 (HIGH, the ON-mode read abort) - FIXED, re-derived, not trusted.** `lend_slots` sets
+  `bg_hold = true` under F->mu (src/core/glm_prefill.cu:1886-1889), the abort path (1896-1899) and
+  the success path (2061-2064) clear it under the same lock. Every idle push happens inside the one
+  F->mu critical section that starts at the `bg_hold` check (src/core/glm_fast_path.cu:6569) and
+  ends after `F->bg.push_back` (6647), so the ON-store either loses (the pass finished first and its
+  moves ride `g_conv_pf_stream`, which `conv_preload_sync` now syncs with `idle_pf_on()` too -
+  glm_fast_path.cu:281-288, stream set by the idle arm alone at 6604) or wins (the pass' entry check
+  returns). The happens-before for the lend thread's unlocked read of `g_conv_pf_stream` at 285 is
+  the very F->mu acquire at glm_prefill.cu:1887 (any stream write either precedes it - visible - or
+  would come from a pass that then sees the hold), so the sync cannot miss an armed stream.
+  Exposure 2: `conv_reading_set` now fires for `conv.on` (src/program/generate.cpp:2848-2853,
+  3497-3499) - I confirmed `conv.on` is `CONV_EXPERTS` and `uni`/`shadow` each require it
+  (generate.cpp:715, 732-733), so shadow/uni stores are unchanged and the allocation target now
+  publishes reads; the engine's other readers of `g_conv_reading` are shadow_token
+  (glm_fast_path.cu:4771, only called under `conv.shadow`, generate.cpp:3008), conv_preload_into's
+  read_off (6403-6404) and conv_preload_locked's gate (6449) - both behind `conv_target_set()`
+  (=union||shadow, 4723), which stays false for an allocation target: nothing else can observe the
+  new stores with the switch off.
+* **F2 (bg_hold race) - FIXED**: `std::atomic<bool>` (src/core/glm_fast_state.hpp:773-776), all
+  writes under F->mu, all seven readers already read it under F->mu (glm_fast_path.cu:2884, 6396,
+  6433, 6569, 6981, 7204, 7245; 7206 sits in the boundary's lock too).
+* **F3 (per-move in-flight cap) - FIXED**: the hands loop breaks on
+  `F->bg.size() >= inflight` before every move (6628-6629), mirroring the boundary's 6487.
+* **F4 (deep-idle pass) - FIXED (decided)**: gate `idle >= 1 && idle < 3` (5641); phase 3's
+  work-free ~10 wakeups/s stay work-free, phases 1-2 (the between-turns window) keep the pass -
+  REPORT open q3 decided, the SETTINGS row says it (docs/SETTINGS.md:148).
+* **Nits 5+6 - FIXED**: the fast_setup fprintf continuation lines are byte-identical to base again
+  (no hunk touches 1115-1121 in the range diff); glm_live_pf.hpp's kick comment now states the
+  boundary arm computes its kick inline and names the parameter's purpose (50-53), and the stale
+  defaults line reads the real 275 / 32 / 8 with the CONV_PREFETCH chain (22-24).
 
 ## Checked and clean (with evidence)
 
-* **OFF is byte-identical**: the only new statement on any always-on path is the env-cached bool
-  test at src/core/glm_fast_path.cu:5634 (short-circuits, no lock taken, house pattern like
-  `conv_pair_on()` at 231-234); `conv_preload_locked`'s bucket/stream statics moved to file scope
-  (`pf_credit`/`pf_last`/`pf_stream_dev`, 177-180) are re-bound to their old names by references
-  (6445-6447) - same objects, same zero-init, same single-writer-under-F->mu; `idle_pf_on` is false
-  everywhere else, so nothing reads, allocates or prints. Verified against the pre-diff function
-  (git show 170281461^): statement-for-statement unchanged apart from the binds.
-* **No nested locks**: the service-thread poll branch (5634-5637) holds no lock (the route lock at
-  5696 is a sibling branch), acquires F->mu once, and `idle_preload_locked` calls nothing that
-  takes it (`conv_level` 252-256 and `el_live` read lock-free tables; `get_event`
-  (glm_fast_state.hpp:1021) pops a pool; the cuda calls match the boundary body's). No
-  plan_mu/ah_mu in the idle path, no lock-order cycle. The F->mu scope is not re-entered by
-  `continue` (guard dies at 5637).
-* **Answers cannot change (ON)**: hands take only `kFree` slots inside `min(n_main, el_live)` -
-  the same selector as the boundary arm (6605 vs 6491) and disjoint from lending's tail slots
-  (`s >= n_main`, glm_prefill.cu:1866-1872); a `kLanding` slot (enum glm_fast_state.hpp:623) is
-  invisible to every other slot picker (6395, 6494, 7296 check `kFree`); `kRPin` RAM slots are
-  only ever released by the move's landing (7154, 7166); no table edit - the route that fetches
-  the expert first keeps its RAM entry (rtab stays valid, 6937) and the landing's duplicate rule
-  frees the later copy (7144-7159), exactly as the report claims; `BgMove{il, slot, key, rc, rs,
-  true, ev, true}` matches the field order (glm_fast_state.hpp:766-771).
-* **Shared-bucket plumbing**: both arms fill/read `pf_credit[dev_]` under F->mu; the idle arm
-  stamps `pf_last` (6588-6589) - the dt-stealing from the boundary arm is the documented coupling
-  (REPORT open q2); the boundary arm's own credit math (6454-6455) is untouched.
-* **stdout interleaving / counters**: every new line is one `fprintf(stderr, ...)` (1122-1125,
-  6646-6650) - house style; the `%llu` args are cast; `g_idle_pf[0..3]` (passes, copies, bytes,
-  dry-bucket) matches the SETTINGS row and the moves additionally ride `g_conv_pf[0]`/`_dev` so
-  the existing `glm conv: ... preload` line counts them (verified 6640-6641 against 6420/6522).
-* **Generated file rule**: `serve/qfn_engine.py`, `serve/server.py` and `tools/` are not in the
-  diff (`git diff --stat` over serve/ tools/ src/metal/ is empty) and no server.py change was
-  made, so none was owed; nothing was hand-edited. Metal (src/metal) untouched.
-* **Tests exercise the change**: tests/glm_live_pf_test.cpp pins both pure rules the engine calls
-  verbatim (`live_pf_credit` 6590, `live_pf_plan` 6619) - bucket edges (dt/rate/burst/kick/clamp)
-  and hand order/caps (level down, ties layer-then-expert, per-pass/per-layer caps, slot-list
-  order, out-replaced); registered house-shape (CMakeLists.txt:525-533: EXCLUDE_FROM_ALL +
-  maya_warnings + add_test, beside idle_gate_test).
-* **Docs match code**: docs/SETTINGS.md:148 and the CHANGELOG 1.2.9-draft bullet list the switch,
-  defaults (rate/burst chain CONV's 275/32, MAX 8, LAYER 2, MS 10, LOG 512 - verified against
-  6565-6575) and the counters; tools/test_settings_doc passes.
-* **Paths/secrets**: nothing outside the repo, no URLs/keys anywhere in the diff or docs.
-* **HIP / Pascal**: host-only change; every cuda* call used was already in this TU
-  (check_hip_compat passes); the GLM engine is not in the sm_61 source set (check_pre75 passes),
-  matching the report's P40 note.
+* **OFF byte-identical**: the only new statements on always-on paths are two env-cached bool tests -
+  the poll branch (src/core/glm_fast_path.cu:5641, short-circuits, no lock) and conv_preload_sync's
+  `|| idle_pf_on()` (285) - plus the brief F->mu scopes around `bg_hold` stores (a bool store's
+  lock, no CUDA-order/print/alloc change: the lend sequence is statement-for-statement the old one),
+  and `conv_reading_set` stores into a counter no engine path reads outside `conv_target_set()`/
+  `conv.shadow` (above). The bucket/stream statics moved to file scope (177-180) are re-bound by
+  references (6450-6454) - same objects, same zero-init, body untouched. Both switches off keep
+  `g_conv_pf_stream` null (only 6464/6604 set it).
+* **Locks/threads**: no nested acquire anywhere - the poll branch holds nothing before 5642 (the
+  route lock at 5703 is the sibling branch); `idle_preload_locked` calls nothing that takes F->mu;
+  `lend_slots`' new acquires are at call sites that hold no lock (prefill_lend from prefill_begin
+  src/core/glm_prefill.cu:4584/1764, vision_lend from src/program/generate.cpp:5132, pool_give from
+  src/core/glm_multi.cu:625 -> :538 - and lend_slots already took F->mu at 1904 before this change,
+  so no new lock order; fast_boundary's processed-wait (6760) precedes its F->mu (6762), and no
+  thread holds F->mu across a wait - the idle pass enqueues only, never syncs.
+* **Answers exact ON**: hands take only `kFree` slots inside `min(n_main, el_live)` (6612-6614), the
+  boundary arm's own selector (6498-6503); `kLanding` is neither `kFree` nor `kResident`, so the
+  spare filler (6996), the boundary picker (6501/6505), the refill (7259) and `conv_preload_into`
+  (6402) skip it; lending's slots are `s >= n_main` (glm_prefill.cu:1870-1872) or the elastic top
+  above the floor (glm_multi.cu:504/536) - disjoint. RAM source pinned `kRPin` is skipped by
+  ram_victim (6882) and lend's park victim scan (glm_prefill.cu:1959) and released only by the
+  landing (7162-7166/7174-7177) incl. the duplicate rule that frees the later copy (7152-7167); no
+  table edit before landing; `BgMove{il, vslot, key, rclass, rslot, up, ev, pf}` matches the field
+  order (glm_fast_state.hpp:766-771); a step-5-retired idle move lands exactly like the boundary's.
+  A re-check before each hand (6634-6635) makes a state that moved after the scan miss a hand, never
+  a wrong copy. The device only ever writes kLanding bytes itself (the route's promo writes target
+  `kSpare` slots, answered at 5767-5777).
+* **Bucket**: both arms touch `pf_credit`/`pf_last` only under F->mu; idle's dt-steal from the
+  boundary is the documented coupling (REPORT open q2); kick default 0, engine passes none (the
+  boundary computes its mode-2 kick inline, 6461).
+* **stdout/counters**: one `fprintf(stderr, ...)` per line (start line 1124-1127 beside its stderr
+  siblings; the `_LOG` line 6654-6658 casts its `%llu`s); `g_idle_pf[0..3]` = passes (throttled
+  looks), copies, bytes, dry-bucket looks, and the moves additionally ride `g_conv_pf[0]`/`_dev`
+  (6648-6649) with `pf=true` so step 5's `g_conv_pf[2]/[3]` (7181-7184) and the existing
+  `glm conv: rN end: preload` line count them.
+* **Generated file rule**: `git diff c13dfb5..HEAD -- serve/ tools/ engines/ src/metal/` is empty -
+  `serve/qfn_engine.py` untouched, no `serve/server.py` change, so no extraction owed and nothing
+  hand-edited; Metal has no FastState and is untouched.
+* **Tests exercise the change (the CPU-testable half)**: the engine calls the two pinned rules
+  verbatim (`live_pf_credit` 6597, `live_pf_plan` 6626); the module covers bucket edges (dt/rate/
+  burst/kick/clamp/dt-0/rate-0/burst-0) and hand rules (order level-down ties layer-then-expert,
+  repeatability, per-pass and per-layer caps, slot-list order/exhaustion, out-replaced,
+  no-candidate/level-0/out-of-table cases). Registration is the house shape (CMakeLists.txt:525-533
+  EXCLUDE_FROM_ALL + maya_warnings + add_test, beside idle_gate_test). The engine body itself has
+  no automated coverage here (a CUDA TU - the manager's builds and card rows cover it); the
+  verbatim-extraction harness lived in scratch/ and is not reproducible from the tree.
+* **Docs match code**: docs/SETTINGS.md:148 + the CHANGELOG 1.2.9-draft bullet state the defaults
+  verified at 6572-6582 (rate/burst chain CONV's 275/32, MAX 8, LAYER 2, MS 10, LOG 512), the
+  free-slot/no-table-edit/no-read-beside rules, the deep-idle exclusion, and where the counters are.
+* **HIP / Pascal**: host-only; every cuda* call the new code makes was already in this TU and
+  mapped (check_hip_compat exit 0); the GLM engine is not in the 167-source Pascal-tier set
+  (check_pre75 exit 0) - the P40/sm_61 rule lands on the other engines, which this diff does not
+  touch; no device code changed, no inline PTX.
+* **Paths/secrets**: nothing outside the repo in the diff, no URLs/keys; test/build output stayed
+  under ./scratch/.
 
-## What I ran (CPU only, one at a time; no GPU touched)
+## What I ran (CPU only, one at a time; no GPU touched - no CUDA/HIP binary, no engine, no nvidia-smi)
 
-* `g++ -std=c++20 -Wall -Wextra -Iinclude tests/glm_live_pf_test.cpp` -> clean -> `OK`
-* CPU-only `cmake -S . -B scratch/build-cpu -DMAYA_BUILD_TESTS=ON` +
-  `--target glm_live_pf_test` + `ctest -R ^glm_live_pf_test$` -> 1/1 Passed
+* `g++ -std=c++20 -Wall -Wextra -Iinclude tests/glm_live_pf_test.cpp` -> clean -> `OK` (exit 0)
+* CPU-only `cmake -S . -B scratch/build-review -DMAYA_BUILD_TESTS=ON` -> exit 0;
+  `cmake --build scratch/build-review --target glm_live_pf_test` -> clean;
+  `ctest -R ^glm_live_pf_test$` -> 1/1 Passed
 * `tools/check_hip_compat.py` -> exit 0 (pre-existing SyntaxWarning only)
 * `tools/check_pre75.py` -> exit 0 (167 Pascal-tier sources, GLM not among them)
 * `tools/test_settings_doc.py` -> 5 OK
 
 ## Left to the manager (GPU - I did not run these)
 
-As the report's list: the CUDA (sm_75 stack) and HIP builds + full ctest on the card box; the
-4x T4 A/B in the live shadow config with `IDLE_PREFETCH=0/1` (solo / 2-chat turn gaps /
-long-read-beside), the bit-identical-answers gate, the counter lines (start line, `glm idle
-prefetch`, `glm conv: end: preload` deltas), the `SAGUARO_GLM_BOUNDARY_TIMING=1` burst rows and
-the decode-beside-idle-pass tok/s row - **plus a row for F1**: a read admitted a few ms after a
-freshly published target starts streaming (2-chat resume) with IDLE=1, watching for
-"glm lending: tier moves were not retired" / failed reads, and the same with CONV_PREFETCH=0.
+Unchanged from the report + FIX-REPORT, i.e. the round-1 list plus the acceptance rows:
+
+1. CUDA builds (sm_75 stack; GLM's minimum is sm_75, so no GLM binary on P40/sm_61 - the sm_61
+   builds of the other engines are untouched by a host-only diff) + full ctest incl.
+   glm_live_pf_test on the card box; HIP build (the new atomic + same calls compile into the TU).
+2. 4x T4 A/B in the live shadow config (CONV_EXPERTS=1 CONV_SHADOW=1 CONV_PREFETCH=1) with
+   IDLE_PREFETCH=0/1: solo, 2-chat turn gaps (the window this closes), long-read-beside; the
+   bit-identical-answers gate on/off; counters (start line, `glm idle prefetch` rows,
+   `glm conv: ... end: preload` deltas, vram_hits); `SAGUARO_GLM_BOUNDARY_TIMING=1` burst rows;
+   decode-beside-idle-pass tok/s.
+3. F1 acceptance: a read admitted a few ms into a freshly re-published target's stream (IDLE=1),
+   and the same with CONV_PREFETCH=0 (the conv_preload_sync path) - no "glm lending: tier moves
+   were not retired", no failed reads; an elastic give (pool_give) landing during an idle pass.
+4. Exposure-2 row: CONV_EXPERTS=1 CONV_SHADOW=0 IDLE=1 - passes counter flat during a long read,
+   reads succeed. F4 row: quiet past SERVICE_DEEP_S - passes counter flat, idle CPU at the #685
+   baseline, first resumed turn prefetched in phases 1-2. (Optional F3 row: small
+   CONV_PREFETCH_INFLIGHT beside an idle burst - no cap overshoot by a pass's hands.)
+5. New sweep rows from this round: finding 1 (the RATE/BURST 0 off-sentinels on the shared bucket)
+   and finding 2 (a CONV_SHADOW_WARM config with IDLE=1 - is moving between events wanted?);
+   plus the standing break-even rule -> logs/strata/FUTURE-IMPROVEMENTS.md "may win on other
+   cards" (the manager's tree, not in this worktree).
