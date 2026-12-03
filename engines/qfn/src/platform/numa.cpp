@@ -119,14 +119,24 @@ std::map<void*, uint64_t>& owned() {
 }
 }  // namespace
 
-bool numa_bind(void* p, uint64_t bytes, int node, bool strict, std::string* err) {
+bool numa_bind(void* p, uint64_t bytes, int node, bool strict, std::string* err, bool move) {
     if (p == nullptr || bytes == 0 || node < 0 || node >= 64) {
         if (err) *err = "nothing to bind";
         return false;
     }
+    // (X3: mbind wants a PAGE-aligned address - EINVAL otherwise; an allocator block starts 16-byte aligned,
+    //  so round the range inward to whole pages: the odd pages at the two ends keep the old policy)
+    const uint64_t page = 4096;
+    const uint64_t start = ((uint64_t) p + page - 1) / page * page;
+    const uint64_t end = ((uint64_t) p + bytes) / page * page;
+    if (start >= end) {
+        if (err) *err = "range smaller than a page";
+        return false;
+    }
     unsigned long mask = 1ul << node;
-    const long r = syscall(SYS_mbind, p, (unsigned long) bytes, strict ? MPOL_BIND : MPOL_PREFERRED, &mask,
-                           (unsigned long) (8 * sizeof mask + 1), 0ul);
+    const unsigned long flags = move ? 2ul /* MPOL_MF_MOVE: migrate already-resident pages too */ : 0ul;
+    const long r = syscall(SYS_mbind, (void*) start, (unsigned long) (end - start), strict ? MPOL_BIND : MPOL_PREFERRED,
+                           &mask, (unsigned long) (8 * sizeof mask + 1), flags);
     if (r != 0 && err) *err = std::string("mbind: ") + std::strerror(errno);
     return r == 0;
 }
