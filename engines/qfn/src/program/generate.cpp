@@ -2961,6 +2961,15 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+    // `--print-path GGUF`: which engine path runs the file (compiled / runtime / refused + why), headers only
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--print-path") == 0) {
+#if defined(SAGUARO_HAVE_QWEN35)
+            return strata::core::print_geometry_path(argv[i + 1], true, stdout);
+#else
+            return strata::core::print_geometry_path(argv[i + 1], false, stdout);
+#endif
+        }
 #if defined(SAGUARO_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file

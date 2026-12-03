@@ -97,4 +97,35 @@ inline void hc_combine(std::vector<float>& X, int hc, int N, const std::vector<f
     }
 }
 
+/// PLE's table rows for T tokens (llama.cpp llm_graph_input_ple::set_input): token i's n-gram windows over `prev`
+/// (the earlier tokens, oldest first) and toks[0..i); an EOS or a missing predecessor cuts the window to EOS (the
+/// token's own EOS does not).  out[i * n_heads + h] = mixed_n % vocab[h] + offs[h], h = (n - 2) * per_gram + g.  The
+/// engine runs this on the host and the driver's ple_stage calls it; the test checks the cut rules.
+inline void ple_rows(const int32_t* toks, int T, const std::vector<int32_t>& prev, int ngram, int per_gram, int64_t eos,
+                     const std::vector<uint64_t>& mult, const std::vector<uint64_t>& offs,
+                     const std::vector<uint64_t>& vocab, std::vector<int32_t>& out) {
+    const int n_heads = (ngram - 1) * per_gram;
+    out.assign((size_t) T * n_heads, 0);
+    std::vector<int64_t> ctx((size_t) ngram);
+    for (int i = 0; i < T; ++i) {
+        ctx[0] = toks[i];
+        bool cut = false;
+        for (int k = 1; k < ngram; ++k) {
+            const int64_t j = (int64_t) prev.size() + i - k;   // in prev ++ toks
+            int64_t t = -1;
+            if (!cut && j >= 0) t = j < (int64_t) prev.size() ? prev[(size_t) j] : toks[j - (int64_t) prev.size()];
+            cut = cut || t < 0 || t == eos;
+            ctx[(size_t) k] = cut ? eos : t;
+        }
+        for (int n = 2; n <= ngram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * mult[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[(size_t) j] * mult[(size_t) j];
+            for (int g = 0; g < per_gram; ++g) {
+                const int h = (n - 2) * per_gram + g;
+                out[(size_t) i * n_heads + h] = (int32_t) (mixed % vocab[(size_t) h] + offs[(size_t) h]);
+            }
+        }
+    }
+}
+
 }  // namespace strata::qwen35::q4ref

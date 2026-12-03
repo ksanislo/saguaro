@@ -27,8 +27,10 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   picks the path from the file's own dims: Flash-Next's shape (a Qwen4 file of that size too, PLE now optional) stays on the
   compiled Flash-Next engine; Qwen4-35B-A3B, a dense Qwen4 (no experts: llama.cpp's SwiGLU FFN) and any other size inside its
   limits run on the runtime-geometry driver (src/qwen35, Qwen3.6's) with hyper-connections, the QSA indexer and selection,
-  and the sigmoid GDN gate; a shape outside both is refused with its dims. Not on the runtime driver yet: Qwen4 MTP
-  drafting, pictures, several conversations at once, PLE, a layer split over cards.
+  and the sigmoid GDN gate, PLE n-gram embeddings (so a Flash-Next-sized Qwen4 whose indexer the compiled kernels do not
+  take still runs), several conversations at once (`--batch`), and for a dense Qwen4 a layer split over cards
+  (`--split-gpus N`); a shape outside both is refused with its dims. `saguaro-qfn --print-path GGUF` says which path a
+  file takes. Not on the runtime driver yet: Qwen4 MTP drafting, pictures.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.

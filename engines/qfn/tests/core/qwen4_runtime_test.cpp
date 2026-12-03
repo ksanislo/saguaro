@@ -182,7 +182,24 @@ int main(int argc, char** argv) {
         check(fr.ok && fr.c.path == GeometryPath::Runtime && has(fr.c.why, "SAGUARO_QWEN4_PATH"),
               "SAGUARO_QWEN4_PATH=runtime moves it to the runtime driver");
         const Read fp = read(d.path, flash_next(), "runtime");
-        check(fp.ok && fp.c.path == GeometryPath::Compiled, "... but not a file with PLE (the runtime driver has none)");
+        check(fp.ok && fp.c.path == GeometryPath::Runtime, "... a file with PLE too (the runtime driver runs PLE)");
+        // Flash-Next's size: PLE on / off x indexer 128 / 256
+        for (int ple : {0, 1})
+            for (uint64_t w : {128, 256}) {
+                Q4 v = flash_next();
+                v.ple = (uint64_t) ple;
+                v.idx_key = w;
+                const Read r = read(d.path, v);
+                const GeometryPath want = w == 128 ? GeometryPath::Compiled : GeometryPath::Runtime;
+                check(r.ok && r.c.path == want && r.g.n_ple_layers == ple,
+                      std::string("Flash-Next's size, PLE ") + (ple ? "on" : "off") + ", indexer " + std::to_string(w) +
+                          " -> " + strata::core::geometry_path_name(want));
+            }
+        Q4 two = flash_next();
+        two.ple = 2;
+        two.idx_key = 256;
+        const Read tw = read(d.path, two);
+        check(tw.ok && tw.c.path == GeometryPath::Refused && has(tw.c.why, "one PLE layer"), "two PLE layers -> refused");
         Q4 mtp = flash_next();
         mtp.nextn = 1;
         const Read fm = read(d.path, mtp);
@@ -227,7 +244,7 @@ int main(int argc, char** argv) {
         Q4 ple = Q4{};
         ple.ple = 1;
         const Read pl = read(d.path, ple);
-        check(pl.ok && pl.c.path == GeometryPath::Refused && has(pl.c.why, "PLE"), "Qwen4-35B-A3B with PLE -> refused, naming PLE");
+        check(pl.ok && pl.c.path == GeometryPath::Runtime && pl.c.row, "Qwen4-35B-A3B with PLE -> the runtime driver, its row");
         // an irregular layer pattern
         std::vector<fixture::Kv> kv = metadata(Q4{}, 8);
         for (auto& k : kv)
@@ -239,6 +256,33 @@ int main(int argc, char** argv) {
         check(!strata::core::geometry_from_gguf(strata::GgufFile((d.path / "irr.gguf").string()), g, k, err, false) &&
                   has(err, "irregular"),
               "compress_ratios off the interval pattern is refused");
+    }
+    {
+        // --print-path's line
+        auto line = [&](const Q4& v, bool runtime, int& rc) {
+            static int n = 0;
+            const fs::path f = d.path / ("pp-" + std::to_string(n++) + ".gguf"), o = d.path / "pp.txt";
+            fixture::write(f, metadata(v, 8), {});
+            std::FILE* out = std::fopen(o.string().c_str(), "w");
+            rc = strata::core::print_geometry_path(f.string(), runtime, out);
+            std::fclose(out);
+            std::FILE* in = std::fopen(o.string().c_str(), "r");
+            char buf[2048] = {};
+            const size_t got = std::fread(buf, 1, sizeof buf - 1, in);
+            std::fclose(in);
+            return std::string(buf, got);
+        };
+        int rc = 0;
+        const std::string a = line(flash_next(), true, rc);
+        check(rc == 0 && has(a, "\"path\": \"compiled\"") && has(a, "hidden 2560"), "--print-path: Flash-Next -> compiled");
+        const std::string b = line(Q4{}, true, rc);
+        check(rc == 0 && has(b, "\"path\": \"runtime\"") && has(b, "\"row\": \"Qwen4-35B-A3B\""), "--print-path: 35B-A3B -> runtime");
+        const std::string c = line(Q4{}, false, rc);
+        check(rc == 1 && has(c, "\"path\": \"refused\"") && has(c, "no runtime driver"), "--print-path: a build without the driver refuses it");
+        Q4 hd;
+        hd.key = 128;
+        const std::string e = line(hd, true, rc);
+        check(rc == 1 && has(e, "attention heads of 256"), "--print-path: a refusal says why");
     }
     {
         // the layout tables, tiny files
@@ -310,6 +354,29 @@ int main(int argc, char** argv) {
         check(f == std::vector<int>({8, 9, 10, 11, 40, 41, 42}) &&
                   g == std::vector<int>({0, 1, 2, 3, 4, 8, 9, 10, 11, 40, 41}),
               "selection: a budget of one block; the last block cut to the remainder (its lowest cell)");
+    }
+    {
+        // the PLE rows: the window cut by an EOS or the sequence start, the session's earlier tokens carried
+        const std::vector<uint64_t> mult = {3, 5, 7}, offs = {0, 100, 200, 300}, vocab = {97, 89, 83, 79};
+        const int64_t eos = 9;
+        std::vector<int32_t> a, b, c;
+        const int32_t t1[] = {4, 6, 9, 2};
+        strata::qwen35::q4ref::ple_rows(t1, 4, {}, 3, 2, eos, mult, offs, vocab, a);
+        auto row = [&](int64_t c0, int64_t c1, int64_t c2, int n, int h) {
+            uint64_t m = (uint64_t) c0 * 3 ^ (uint64_t) c1 * 5;
+            if (n == 3) m ^= (uint64_t) c2 * 7;
+            return (int32_t) (m % vocab[(size_t) h] + offs[(size_t) h]);
+        };
+        const bool start = a[0] == row(4, eos, 0, 2, 0) && a[2] == row(4, eos, eos, 3, 2);
+        const bool mid = a[4] == row(6, 4, 0, 2, 0) && a[6] == row(6, 4, eos, 3, 2);
+        const bool own_eos = a[8] == row(9, 6, 0, 2, 0) && a[10] == row(9, 6, 4, 3, 2);
+        const bool after = a[12] == row(2, eos, 0, 2, 0) && a[14] == row(2, eos, eos, 3, 2);
+        check(start && mid && own_eos && after, "PLE rows: the start and an EOS cut the window, the token's own EOS does not");
+        const int32_t p1[] = {4, 6}, p2[] = {9, 2};
+        strata::qwen35::q4ref::ple_rows(p1, 2, {}, 3, 2, eos, mult, offs, vocab, b);
+        strata::qwen35::q4ref::ple_rows(p2, 2, {4, 6}, 3, 2, eos, mult, offs, vocab, c);
+        b.insert(b.end(), c.begin(), c.end());
+        check(a == b, "PLE rows: a prompt in two chunks gives the rows of one");
     }
     {
         // the mixer

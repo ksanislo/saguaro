@@ -53,7 +53,17 @@ __global__ void k_scale(float* v, int64_t n, float s) {
 }
 
 // ---- the QSA indexer
-__device__ __forceinline__ int q4_pos(const int32_t* pos0, int t) { return *pos0 + t; }
+/// Batch rows (several sessions, one token each): row t is session slot[t]'s cell cell[t], its caches from the tables.
+/// Every field null: one session, the rows its consecutive cells *pos0 + t.
+struct Q4Rows {
+    const int32_t* cell = nullptr;
+    const int32_t* slot = nullptr;
+    float* const* kidx = nullptr;   // [n_sessions]: this layer's raw indexer keys of each session
+    float* const* kpool = nullptr;  // ... its pooled block keys
+};
+__device__ __forceinline__ int q4_pos(const int32_t* pos0, int t, const Q4Rows& rs) { return rs.cell ? rs.cell[t] : *pos0 + t; }
+__device__ __forceinline__ float* q4_kidx(float* own, int t, const Q4Rows& rs) { return rs.kidx ? rs.kidx[rs.slot[t]] : own; }
+__device__ __forceinline__ float* q4_kpool(float* own, int t, const Q4Rows& rs) { return rs.kpool ? rs.kpool[rs.slot[t]] : own; }
 /// NEOX rope of buf[0 .. n_rot) at position p, in place (thread i < n_rot / 2 owns the pair (i, i + n_rot / 2)).
 __device__ void q4_rope(float* buf, int n_rot, int p, float base) {
     const int half = n_rot / 2;
@@ -69,7 +79,7 @@ __device__ void q4_rope(float* buf, int n_rot, int p, float base) {
     __syncthreads();
 }
 /// The indexer queries in place: q[t][h][:] = rope(rms(q) * w) at the row's position.  grid (Hi, T), block 256.
-__global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_t* pos0, float base, float eps) {
+__global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_t* pos0, float base, float eps, Q4Rows rs) {
     __shared__ float sh[kThreads];
     __shared__ float buf[1024];
     float* r = q + ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * D;
@@ -78,22 +88,25 @@ __global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_
     s = block_sum(s, sh);
     const float sc = rsqrtf(s / (float) D + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = r[i] * sc * w[i];
-    q4_rope(buf, n_rot, q4_pos(pos0, blockIdx.y), base);
+    q4_rope(buf, n_rot, q4_pos(pos0, blockIdx.y, rs), base);
     for (int i = threadIdx.x; i < D; i += blockDim.x) r[i] = buf[i];
 }
 /// The raw indexer keys into the cache: kidx[cell][:] = kraw[t][:].  grid T, block 256.
-__global__ void k_idx_store(const float* kraw, float* kidx, int D, const int32_t* pos0) {
+__global__ void k_idx_store(const float* kraw, float* kidx, int D, const int32_t* pos0, Q4Rows rs) {
     const int t = blockIdx.x;
-    const size_t c = (size_t) q4_pos(pos0, t);
+    const size_t c = (size_t) q4_pos(pos0, t, rs);
+    kidx = q4_kidx(kidx, t, rs);
     for (int i = threadIdx.x; i < D; i += blockDim.x) kidx[c * D + i] = kraw[(size_t) t * D + i];
 }
 /// Row t's cell completes block b = cell / R: pool[b] = rope(rms(mean of its R raw keys) * w) at position b * R (the
 /// pooled key is normed and rotated after the mean; llama.cpp's build_qsa_top_k).  grid T, block 256.
-__global__ void k_idx_pool(const float* kidx, float* pool, const float* w, int D, int R, int n_rot, const int32_t* pos0,
-                           float base, float eps) {
+__global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int R, int n_rot, const int32_t* pos0,
+                           float base, float eps, Q4Rows rs) {
     __shared__ float sh[kThreads];
     __shared__ float buf[1024];
-    const int cell = q4_pos(pos0, blockIdx.x);
+    const int cell = q4_pos(pos0, blockIdx.x, rs);
+    kidx = q4_kidx(kidx, blockIdx.x, rs);
+    pool = q4_kpool(pool, blockIdx.x, rs);
     if ((cell + 1) % R != 0) return;
     const int b = cell / R;
     float s = 0.f;
@@ -115,10 +128,11 @@ __device__ __forceinline__ int q4_width(int n_kv, int topk, int R) { return min(
 /// Block scores of rows t0 .. t0 + gridDim.y - 1: sc[row][b] = sum_h relu(q[t][h] . pool[b]) for the complete blocks
 /// b < n_kv / R; rows that see no more cells than their width (everything is selected) are skipped.  grid
 /// (ceil(maxb / 8), rows), block 256 (a warp per block).
-__global__ void k_idx_score(const float* q, const float* pool, float* sc, int maxb, int Hi, int D, int R, int topk,
-                            const int32_t* pos0, int t0) {
+__global__ void k_idx_score(const float* q, float* pool, float* sc, int maxb, int Hi, int D, int R, int topk,
+                            const int32_t* pos0, int t0, Q4Rows rs) {
     const int t = t0 + blockIdx.y;
-    const int n_kv = q4_pos(pos0, t) + 1;
+    const int n_kv = q4_pos(pos0, t, rs) + 1;
+    pool = q4_kpool(pool, t, rs);
     if (n_kv <= topk + R - 1) return;   // everything is selected
     const int b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n_kv / R || b >= maxb) return;
@@ -143,12 +157,12 @@ __device__ __forceinline__ uint32_t q4_key(float s) {
 /// lower block first), the last block cut to the budget's remainder (its lowest cells).  Everything when the row sees
 /// no more cells than its width.  grid rows, block 1024.
 __global__ void __launch_bounds__(1024) k_idx_select(const float* sc, int maxb, int R, int topk, const int32_t* pos0,
-                                                     int t0, int32_t* sel, int32_t* nsel, int cap) {
+                                                     int t0, int32_t* sel, int32_t* nsel, int cap, Q4Rows rs) {
     __shared__ int hist[256];
     __shared__ int s_digit, s_above;
     __shared__ int part[1024];
     const int t = t0 + blockIdx.x;
-    const int n_kv = q4_pos(pos0, t) + 1;
+    const int n_kv = q4_pos(pos0, t, rs) + 1;
     const int width = q4_width(n_kv, topk, R);
     int32_t* out = sel + (size_t) t * cap;
     const int tid = threadIdx.x, NT = blockDim.x;
@@ -229,7 +243,7 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* sc, int maxb, 
 /// block 256, HD == 256.
 __global__ void k_attn_part_sel(const float* q, const float* kc, const float* vc, const int32_t* sel, const int32_t* nsel,
                                 int cap, int t0, int H, int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm,
-                                float* pl) {
+                                float* pl, RowSel rsel) {
     constexpr int HD = 256;
     __shared__ float qs[HD], scs[kChunkCells], sh[kThreads];
     __shared__ int cid[kChunkCells];
@@ -238,6 +252,10 @@ __global__ void k_attn_part_sel(const float* q, const float* kc, const float* vc
     const int n = nsel[t];
     const int p0 = c * kChunkCells;
     if (p0 >= n) return;
+    if (rsel.kc) {
+        kc = rsel.kc[rsel.slot[t]];
+        vc = rsel.vc[rsel.slot[t]];
+    }
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     const bool live = p0 + j < n;
@@ -281,4 +299,78 @@ __global__ void k_attn_merge_sel(const float* pacc, const float* pm, const float
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
     out[gi] = num / den * sigm(gate[gi]);
+}
+
+// ---- PLE (llama.cpp qwen4exp build_ple): one linear-attention layer adds a gated n-gram embedding to the streams
+/// gate[t][c] = sigmoid(sgn(s) sqrt(max(|s|, 1e-6))), s = (rms(key[t][c]) wk[c]) . (rms(X[t][c]) wq[c]) / sqrt(N).
+/// grid (hc, T), block 256.
+__global__ void k_ple_gate(const float* key, const float* X, const float* wk, const float* wq, float* gate, int N, float eps) {
+    __shared__ float sh[kThreads];
+    const int c = blockIdx.x, hc = gridDim.x;
+    const size_t o = ((size_t) blockIdx.y * hc + c) * N;
+    float sk = 0.f, sx = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        sk += key[o + i] * key[o + i];
+        sx += X[o + i] * X[o + i];
+    }
+    sk = block_sum(sk, sh);
+    sx = block_sum(sx, sh);
+    const float rk = rsqrtf(sk / (float) N + eps), rx = rsqrtf(sx / (float) N + eps);
+    float d = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x)
+        d += (key[o + i] * rk * wk[(size_t) c * N + i]) * (X[o + i] * rx * wq[(size_t) c * N + i]);
+    d = block_sum(d, sh);
+    if (threadIdx.x == 0) {
+        const float sv = d / sqrtf((float) N);
+        const float mag = sqrtf(fmaxf(fabsf(sv), 1e-6f));
+        const float sg = sv > 0.f ? 1.f : sv < 0.f ? -1.f : 0.f;
+        gate[(size_t) blockIdx.y * hc + c] = sigm(sg * mag);
+    }
+}
+/// pn[t][c][:] = rms(value[t] * gate[t][c]) * wc[c] (the conv's input).  grid (hc, T), block 256.
+__global__ void k_ple_norm(const float* value, const float* gate, const float* wc, float* pn, int N, float eps) {
+    __shared__ float sh[kThreads];
+    const int c = blockIdx.x, hc = gridDim.x, t = blockIdx.y;
+    const float gt = gate[(size_t) t * hc + c];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        const float v = value[(size_t) t * N + i] * gt;
+        s += v * v;
+    }
+    s = block_sum(s, sh);
+    const float r = rsqrtf(s / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x)
+        pn[((size_t) t * hc + c) * N + i] = value[(size_t) t * N + i] * gt * r * wc[(size_t) c * N + i];
+}
+/// Per channel ch of the hc N streams: the causal depthwise conv (kern taps, dilation dil) over the history then pn,
+/// SiLU; X[t][ch] += value * gate + conv; the history keeps the last `hl` inputs.  grid1(hc N), the tokens in order.
+__global__ void k_ple_conv(const float* pn, const float* value, const float* gate, const float* w, float* hist, float* X,
+                           int T, int N, int hc, int kern, int dil, int hl, float* const* hist_tab = nullptr,
+                           const int32_t* slot = nullptr) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int H = N * hc;
+    if (ch >= H) return;
+    const int c = ch / N, i = ch % N;
+    if (hist_tab) {   // batch rows: each row is one token of its own session (its own history)
+        for (int t = 0; t < T; ++t) {
+            float* hs = hist_tab[slot[t]];
+            float a = 0.f;   // the taps in the single-session order
+            for (int k = 0; k < kern; ++k)
+                a += w[(size_t) ch * kern + k] *
+                     (k == kern - 1 ? pn[(size_t) t * H + ch] : hs[(size_t) (hl - (kern - 1 - k) * dil) * H + ch]);
+            X[(size_t) t * H + ch] += value[(size_t) t * N + i] * gate[(size_t) t * hc + c] + silu(a);
+            for (int j = 0; j + 1 < hl; ++j) hs[(size_t) j * H + ch] = hs[(size_t) (j + 1) * H + ch];
+            if (hl > 0) hs[(size_t) (hl - 1) * H + ch] = pn[(size_t) t * H + ch];
+        }
+        return;
+    }
+    float old[64];
+    for (int j = 0; j < hl; ++j) old[j] = hist[(size_t) j * H + ch];
+    auto in = [&](int t) { return t < 0 ? old[hl + t] : pn[(size_t) t * H + ch]; };
+    for (int t = 0; t < T; ++t) {
+        float a = 0.f;
+        for (int k = 0; k < kern; ++k) a += w[(size_t) ch * kern + k] * in(t - (kern - 1 - k) * dil);
+        X[(size_t) t * H + ch] += value[(size_t) t * N + i] * gate[(size_t) t * hc + c] + silu(a);
+    }
+    for (int j = 0; j < hl; ++j) hist[(size_t) j * H + ch] = in(T - hl + j);
 }

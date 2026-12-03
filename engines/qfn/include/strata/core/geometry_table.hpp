@@ -7,8 +7,9 @@
 //   * Runtime: the src/qwen35 driver.  Every dimension is a run-time value (its kernels loop over n_embd, heads and
 //     widths; the few fixed numbers are the limits below), so a new size is a table row and no rebuild.
 // kGeometryRows names the shapes we know.  A file of an unlisted shape still runs on the runtime path when it is
-// inside that path's limits; otherwise it is refused with its own dims.  SAGUARO_QWEN4_PATH=runtime|compiled forces
-// a path for a Flash-Next-sized qwen4exp file (day-one fallback).
+// inside that path's limits; otherwise it is refused with its own dims.  SAGUARO_QWEN4_PATH=runtime forces a
+// Flash-Next-sized qwen4exp file onto the runtime driver (day-one fallback).  A Flash-Next-sized file whose indexer
+// is not the compiled one (128 wide, 4 heads) runs on the runtime driver, PLE included.
 //
 // Header-only and GPU-free: the engine, the q36 driver and tests/core/geometry_table_test.cpp share it.
 #pragma once
@@ -59,6 +60,13 @@ constexpr ModelGeometry qwen36_35b_a3b() {
     return g;
 }
 
+/// Qwen4 at Flash-Next's size with the Qwen4 MoE config's indexer (256 wide): the compiled indexer kernels are 128 wide.
+constexpr ModelGeometry qwen4_flash_wide_indexer() {
+    ModelGeometry g;
+    g.idx_key_dim = 256;
+    return g;
+}
+
 struct GeometryRow {
     const char* name;
     GeometryPath path;
@@ -69,6 +77,7 @@ struct GeometryRow {
 /// runtime row needs no rebuild, a new compiled row is a second kernel build (not offered yet).
 inline constexpr GeometryRow kGeometryRows[] = {
     {"Qwen3.8-Flash-Next / Qwen4 at Flash-Next's size", GeometryPath::Compiled, kCompiledGeometry},
+    {"Qwen4 at Flash-Next's size, indexer 256", GeometryPath::Runtime, qwen4_flash_wide_indexer()},
     {"Qwen4-35B-A3B", GeometryPath::Runtime, qwen4_35b_a3b()},
     {"Qwen3.6-35B-A3B", GeometryPath::Runtime, qwen36_35b_a3b()},
 };
@@ -127,9 +136,8 @@ inline std::string runtime_geometry_unsupported(const ModelGeometry& g, int64_t 
             return no("an indexer of 1..64 heads x a width in 32s up to 1024, at least the rope slice");
         if (g.idx_block < 1 || g.idx_block > 64 || g.idx_top_k < g.idx_block || g.idx_top_k % g.idx_block)
             return no("a pooling block of 1..64 cells and a budget in whole blocks");
-        if (g.n_ple_layers > 0)
-            return no("no PLE n-gram embeddings yet (the file has " + std::to_string(g.n_ple_layers) +
-                      " PLE layer(s); at Flash-Next's size the compiled engine runs them)");
+        if (g.n_ple_layers > 1)
+            return no("one PLE layer, as llama.cpp (the file lists " + std::to_string(g.n_ple_layers) + ")");
     }
     return {};
 }
@@ -181,6 +189,43 @@ inline GeometryChoice choose_geometry_for(const strata::GgufFile& meta, ModelGeo
         return c;
     }
     return choose_geometry(g, top_k, std::getenv("SAGUARO_QWEN4_PATH"));
+}
+
+/// `saguaro-qfn --print-path GGUF`'s answer: one JSON line {"path", "row", "reason", "dims"} for the front end; `runtime`
+/// false (a build without the runtime driver) turns a runtime choice into a refusal.  Exit code: 0 runs, 1 refused.
+inline int print_geometry_path(const std::string& gguf, bool runtime, std::FILE* out) {
+    auto esc = [](const std::string& s) {
+        std::string r;
+        for (char ch : s) {
+            if (ch == '"' || ch == '\\') r += '\\';
+            if ((unsigned char) ch >= 0x20) r += ch;
+        }
+        return r;
+    };
+    ModelGeometry g;
+    int64_t k = 0;
+    GeometryChoice c;
+    std::string dims;
+    try {
+        const strata::GgufFile meta(gguf);
+        if (model_family(meta) == ModelFamily::Unknown) {
+            c.why = check_architecture(meta);
+        } else {
+            c = choose_geometry_for(meta, g, k);
+            if (c.path != GeometryPath::Refused || g.n_embd > 0) dims = describe_geometry(g, k);
+        }
+    } catch (const std::exception& e) {
+        c.path = GeometryPath::Refused;
+        c.why = e.what();
+    }
+    if (c.path == GeometryPath::Runtime && !runtime) {
+        c.path = GeometryPath::Refused;
+        c.why = "this build has no runtime driver (src/qwen35): " + c.why;
+    }
+    const char* name = c.path == GeometryPath::Compiled ? "compiled" : c.path == GeometryPath::Runtime ? "runtime" : "refused";
+    std::fprintf(out, "{\"path\": \"%s\", \"row\": \"%s\", \"reason\": \"%s\", \"dims\": \"%s\"}\n", name,
+                 c.row ? esc(c.row->name).c_str() : "", esc(c.why).c_str(), esc(dims).c_str());
+    return c.path == GeometryPath::Refused ? 1 : 0;
 }
 
 }  // namespace strata::core

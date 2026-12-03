@@ -27,6 +27,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/engine.hpp"
+#include "strata/qwen35/q4_ref.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "q36_kernels.cuh"
 #if defined(SAGUARO_Q36_CPU_POOL)
@@ -881,7 +882,23 @@ struct Model {
     const float* hch_norm = nullptr;   // q4: the final mixer (the output norm)
     Lin hch_down, hch_up;
     int f32_out_max = 0;      // the widest f32 projection (f32mm's split-K scratch)
+    // q4 PLE (llama.cpp qwen4exp build_ple): n-gram hash rows of a host-mapped table, a gated key / value, a dilated conv
+    struct Ple {
+        int layer = -1, ngram = 0, per_gram = 0, n_heads = 0, kern = 0, head_dim = 0, hist = 0;
+        int64_t eos = 0, img = 0;
+        std::vector<uint64_t> mult, offs, vocab;
+        const uint8_t* table = nullptr;   // the mapped file's rows
+        int ttype = -1;
+        size_t trow = 0;                  // bytes per row
+        bool gpu_dequant = false;         // the i-quant / BF16 rows dequantized on the device; else on the host
+        Lin key, value;
+        const float *nkey = nullptr, *nquery = nullptr, *nconv = nullptr, *conv = nullptr;   // conv [hc_dim][kern]
+    } ple;
     int lin_in_max = 0;       // the widest input of a Lin (the activation images)
+    // dense Qwen4 over several GPUs (--split-gpus N): layer l's weights and state on layer_dev[l]; the embedding on the
+    // first, the head on the last
+    int n_split = 1;
+    std::vector<int> layer_dev;
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
@@ -977,6 +994,75 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     CK(cudaMalloc(&d, h.size() * 4));
     CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
     return d;
+}
+
+/// q4: the PLE layer's constants, table and weights (one PLE layer, as llama.cpp supports).
+template <class F32N, class LIN>
+bool load_ple(Model& m, const strata::GgufModel& gm, std::string& err, F32N& f32n, LIN& lin) {
+    const auto& g = m.g;
+    auto& P = m.ple;
+    const auto& meta = gm.meta();
+    auto num = [&](const char* k, int64_t dflt) -> int64_t {
+        const strata::MetaValue* v = meta.get(std::string("qwen4exp.") + k);
+        return v && v->is_num() ? (int64_t) v->u : dflt;
+    };
+    auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+        const strata::MetaValue* v = meta.get(std::string("qwen4exp.") + k);
+        if (!v || v->type != strata::MetaType::ARRAY) return false;
+        for (const strata::MetaValue& it : v->items) out.push_back(it.u);
+        return true;
+    };
+    std::vector<uint64_t> layers;
+    if (!arr("ple.layers", layers) || layers.size() != 1) {
+        err = "qwen4exp.ple.layers must list one layer (as llama.cpp supports)";
+        return false;
+    }
+    P.layer = (int) layers[0];
+    P.ngram = (int) num("ple.ngram_size", 0);
+    P.per_gram = (int) num("ple.heads_per_ngram", 0);
+    P.kern = (int) num("ple.conv_kernel", 0);
+    P.eos = num("ple.eos_token_id", 0);
+    P.img = num("ple.image_token_id", P.eos);
+    P.n_heads = (P.ngram - 1) * P.per_gram;
+    P.hist = (P.kern - 1) * P.ngram;
+    if (!arr("ple.layer_multipliers", P.mult) || !arr("ple.head_offsets", P.offs) || !arr("ple.head_vocab_sizes", P.vocab) ||
+        P.ngram < 2 || P.per_gram < 1 || P.kern < 1 || P.hist > 64 || (int) P.mult.size() < P.ngram ||
+        (int) P.offs.size() < P.n_heads || (int) P.vocab.size() < P.n_heads || P.layer < 0 || P.layer >= g.n_layers ||
+        strata::core::is_qsa_layer(g, P.layer)) {
+        err = "the PLE keys are incomplete or out of range (ngram, heads, conv kernel <= 64 history, the hash constants, a "
+              "linear-attention layer)";
+        return false;
+    }
+    for (int h = 0; h < P.n_heads; ++h)
+        if (P.vocab[(size_t) h] == 0) { err = "a PLE head has an empty vocabulary"; return false; }
+    size_t s = 0;
+    const strata::TensorInfo* t = gm.find("per_layer_token_embd.weight", &s);
+    if (!t || t->shape.size() != 2) { err = "per_layer_token_embd.weight is missing"; return false; }
+    P.head_dim = (int) t->shape[0];
+    P.ttype = (int) t->type;
+    P.trow = row_bytes(P.ttype, P.head_dim);
+    P.table = gm.shard(s).tensor_data(*t);
+    const int64_t E = (int64_t) P.n_heads * P.head_dim;
+    P.gpu_dequant = K::embed_type_supported(P.ttype) && P.trow > 0;
+    const bool host_ok = P.ttype == 0 || P.ttype == 1 || P.ttype == 8 || P.ttype == 30;
+    if (P.trow == 0 || (!P.gpu_dequant && !host_ok) || (P.gpu_dequant && E % 256)) {
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + " x " + std::to_string(P.head_dim) +
+              ", which this driver does not read (an i-quant / BF16 with rows of whole blocks, or F32 / F16 / Q8_0)";
+        return false;
+    }
+    for (int h = 0; h < P.n_heads; ++h)
+        if (P.offs[(size_t) h] + P.vocab[(size_t) h] > t->shape[1]) { err = "a PLE head's rows run past the table"; return false; }
+    const int64_t H = g.hc_dim();
+    auto L = [&](const char* n) { return "blk." + std::to_string(P.layer) + "." + n; };
+    P.key = lin(L("ple_key.weight"), E, H);
+    P.value = lin(L("ple_value.weight"), E, g.n_embd);
+    P.nkey = f32n(L("ple_norm_key.weight"), H);
+    P.nquery = f32n(L("ple_norm_query.weight"), H);
+    P.nconv = f32n(L("ple_norm_conv.weight"), H);
+    P.conv = f32n(L("ple_conv1d.weight"), H * P.kern);
+    std::fprintf(stderr, "saguaro q36: PLE on layer %d: %d-gram x %d heads of %d (%s, %s dequant), conv %d dilated %d\n",
+                 P.layer, P.ngram, P.n_heads, P.head_dim, t->type_name(), P.gpu_dequant ? "GPU" : "host", P.kern, P.ngram);
+    return true;
 }
 
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
@@ -1104,8 +1190,17 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
     m.has_mtp = g.n_mtp_layers > 0;
+    if (m.n_split > 1) {
+        if (!m.q4 || !g.is_dense() || g.n_ple_layers > 0) {
+            err = "--split-gpus takes a dense Qwen4 without PLE (a MoE keeps its experts beside one GPU: --expert-vram)";
+            return false;
+        }
+        m.layer_dev.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) m.layer_dev[(size_t) l] = (int) (l * m.n_split / g.n_layers);
+    }
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
+        if (m.n_split > 1) CK(cudaSetDevice(m.layer_dev[(size_t) l]));
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
         if (m.q4) {
@@ -1194,6 +1289,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_hnorm = f32(L(l, "nextn.hnorm.weight"));
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
+    if (m.q4 && g.n_ple_layers > 0 && !load_ple(m, gm, err, f32n, lin)) return false;
+    if (m.n_split > 1) CK(cudaSetDevice(m.n_split - 1));   // the head on the last GPU
     if (m.q4) {   // the final mixer is the output norm; an untied head or the embedding (tied)
         const int64_t H = g.hc_dim();
         m.hch_norm = f32n("output_hc_norm.weight", H);
@@ -1204,6 +1301,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.out_norm = f32("output_norm.weight");
         m.head = mat("output.weight");
     }
+    if (m.n_split > 1) CK(cudaSetDevice(0));   // the embedding on the first
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
@@ -1276,6 +1374,25 @@ struct Engine {
     int32_t *sel4 = nullptr, *nsel4 = nullptr;
     int sel_cap = 0, maxb4 = 0, sc_rows = 0, sel_chunks = 0;
     float* moe_dst = nullptr;   // moe_end's residual (null: x); q4 sums the FFN output into fo4 instead
+    // --split-gpus: this engine runs layers [lo, hi) on GPU `dev`; the first one's `parts` the rest, in order
+    int dev = 0;
+    int64_t lo = 0, hi = -1;
+    std::vector<Engine*> parts;
+    cudaEvent_t ev_x = nullptr;
+    bool in_range(size_t li) const { return (int64_t) li >= lo && (hi < 0 || (int64_t) li < hi); }
+    /// q4: layers [a, b) for T rows; each block's input from its mixer.
+    void q4_layers(size_t a, size_t b, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify) {
+        for (size_t l = a; l < b; ++l) {
+            const Layer& L = m->layers[l];
+            if ((int) l == m->ple.layer) ple_apply(T);
+            hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h);
+            layer(L, l, T, p0, dpos, graph_mode, verify, nullptr, nullptr);
+        }
+    }
+    // q4 PLE: the rows of the next forward (staged by the host before it), the layer's scratch, the current session's history
+    float *pemb = nullptr, *pkey = nullptr, *pval = nullptr, *pgate = nullptr, *pnorm = nullptr, *ple_hist = nullptr;
+    uint8_t *ple_raw = nullptr, *ple_pin = nullptr;   // device / pinned: T x n_heads rows (raw blocks, or f32 on the host path)
+    std::vector<int32_t> ple_row_ids;
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1312,6 +1429,8 @@ struct Engine {
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
         std::vector<float*> conv, S, kc, vc, kidx, kpool;
+        float* ple_hist = nullptr;          // q4 PLE: the conv's last inputs [hist][hc N]
+        std::vector<int32_t> ple_prev;      // q4 PLE: the last ngram - 1 tokens, oldest first
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1325,6 +1444,7 @@ struct Engine {
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr, **d_kc_tab = nullptr, **d_vc_tab = nullptr;
+    float **d_kidx_tab = nullptr, **d_kpool_tab = nullptr, **d_plehist_tab = nullptr;   // q4: the same per session
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
@@ -1407,6 +1527,10 @@ struct Engine {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
         for (const Layer& L : m->layers) {
+            if (!in_range((size_t) (&L - m->layers.data()))) {   // another GPU's layer (--split-gpus)
+                for (auto* v : {&ss.kidx, &ss.kpool, &ss.conv, &ss.S, &ss.kc, &ss.vc}) v->push_back(nullptr);
+                continue;
+            }
             const bool idx = m->q4 && L.attn;
             ss.kidx.push_back(idx ? dalloc((size_t) ctx * g.idx_key_dim) : nullptr);
             ss.kpool.push_back(idx ? dalloc((size_t) (ctx / g.idx_block + 1) * g.idx_key_dim) : nullptr);
@@ -1431,6 +1555,7 @@ struct Engine {
             ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
         }
         ss.hlast = dalloc((size_t) g.n_embd);
+        if (m->ple.layer >= 0) ss.ple_hist = dalloc((size_t) m->ple.hist * g.hc_dim() + 1);
     }
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
@@ -1443,7 +1568,7 @@ struct Engine {
     void load_cur() {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
-        kidx = ss.kidx; kpool = ss.kpool;
+        kidx = ss.kidx; kpool = ss.kpool; ple_hist = ss.ple_hist;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -1468,6 +1593,8 @@ struct Engine {
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_x, cudaEventDisableTiming));
+        CK(cudaGetDevice(&dev));
         x = dalloc(T * N * (m->q4 ? (size_t) g.hc : 1)); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
@@ -1568,6 +1695,15 @@ struct Engine {
             isc4 = dalloc((size_t) sc_rows * maxb4);
             sel4 = dalloc_t<int32_t>(T * (size_t) sel_cap);
             nsel4 = dalloc_t<int32_t>(T);
+            if (m->ple.layer >= 0) {
+                const auto& P = m->ple;
+                const size_t E = (size_t) P.n_heads * P.head_dim;
+                pemb = dalloc(T * E); pkey = dalloc(T * H4); pval = dalloc(T * N); pgate = dalloc(T * (size_t) g.hc);
+                pnorm = dalloc(T * H4);
+                const size_t stage = std::max(T * (size_t) P.n_heads * P.trow, T * E * 4);
+                CK(cudaMalloc((void**) &ple_raw, stage));
+                CK(cudaHostAlloc((void**) &ple_pin, stage, cudaHostAllocDefault));
+            }
         }
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
@@ -1612,16 +1748,21 @@ struct Engine {
         for (Sess& ss : sess) alloc_session(ss);
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
-            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc);
+            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc), hi(hc), hp(hc), hh((size_t) n_sess);
             for (size_t li = 0; li < ns; ++li)
                 for (int s_ = 0; s_ < n_sess; ++s_) {
                     hc[li * n_sess + s_] = sess[(size_t) s_].conv[li];
                     hs[li * n_sess + s_] = sess[(size_t) s_].S[li];
                     hk[li * n_sess + s_] = sess[(size_t) s_].kc[li];
                     hv[li * n_sess + s_] = sess[(size_t) s_].vc[li];
+                    hi[li * n_sess + s_] = sess[(size_t) s_].kidx[li];
+                    hp[li * n_sess + s_] = sess[(size_t) s_].kpool[li];
                 }
-            const std::pair<float***, std::vector<float*>*> tabs[4] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs},
-                                                                          {&d_kc_tab, &hk}, {&d_vc_tab, &hv}};
+            for (int s_ = 0; s_ < n_sess; ++s_) hh[(size_t) s_] = sess[(size_t) s_].ple_hist;
+            const std::pair<float***, std::vector<float*>*> tabs[7] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs},
+                                                                          {&d_kc_tab, &hk}, {&d_vc_tab, &hv},
+                                                                          {&d_kidx_tab, &hi}, {&d_kpool_tab, &hp},
+                                                                          {&d_plehist_tab, &hh}};
             for (const auto& tb : tabs) {
                 CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
                 CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
@@ -1658,7 +1799,14 @@ struct Engine {
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
         }
         CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
+        if (ple_hist) CK(cudaMemsetAsync(ple_hist, 0, ((size_t) m->ple.hist * g.hc_dim() + 1) * 4, st));
+        sess[(size_t) cur].ple_prev.clear();
         CK(cudaStreamSynchronize(st));
+        for (Engine* P : parts) {
+            CK(cudaSetDevice(P->dev));
+            P->reset();
+        }
+        if (!parts.empty()) CK(cudaSetDevice(dev));
         pos = 0;
         sess[(size_t) cur].pos = 0;
         set_delta(0);
@@ -2035,6 +2183,71 @@ struct Engine {
         if (inj) lin(*inj, xn4, hinj4, T);
         xq_ready = xq_post = false;   // `out` is new: its q8_1 image is made where it is read
     }
+    /// q4 PLE, host side, before a forward of T tokens: each token's n-gram rows (llama.cpp's llm_graph_input_ple: an EOS
+    /// or a missing predecessor cuts the window to EOS), gathered from the mapped table into the device staging; the
+    /// session's last tokens move on.  Call with the stream idle (the pinned staging is reused).
+    void ple_stage(const int32_t* toks, int T, const int* slots = nullptr) {
+        const auto& P = m->ple;
+        if (P.layer < 0) return;
+        if (slots) {   // batch rows: one token of each row's session
+            std::vector<int32_t> ids, one;
+            for (int r = 0; r < T; ++r) {
+                std::vector<int32_t>& pv = sess[(size_t) slots[r]].ple_prev;
+                strata::qwen35::q4ref::ple_rows(toks + r, 1, pv, P.ngram, P.per_gram, P.eos, P.mult, P.offs, P.vocab, one);
+                ids.insert(ids.end(), one.begin(), one.end());
+                pv.push_back(toks[r]);
+                if ((int) pv.size() > P.ngram - 1) pv.erase(pv.begin());
+            }
+            ple_row_ids = ids;
+        } else {
+            strata::qwen35::q4ref::ple_rows(toks, T, sess[(size_t) cur].ple_prev, P.ngram, P.per_gram, P.eos, P.mult, P.offs,
+                                            P.vocab, ple_row_ids);
+        }
+        std::vector<int32_t>& prev = sess[(size_t) cur].ple_prev;
+        std::vector<int32_t> seq(prev);
+        if (!slots) seq.insert(seq.end(), toks, toks + T);
+        const size_t nr = ple_row_ids.size();
+        if (P.gpu_dequant) {
+            for (size_t r = 0; r < nr; ++r) std::memcpy(ple_pin + r * P.trow, P.table + (size_t) ple_row_ids[r] * P.trow, P.trow);
+            CK(cudaMemcpyAsync(ple_raw, ple_pin, nr * P.trow, cudaMemcpyHostToDevice, st));
+        } else {
+            float* f = (float*) ple_pin;
+            for (size_t r = 0; r < nr; ++r) {
+                const uint8_t* row = P.table + (size_t) ple_row_ids[r] * P.trow;
+                float* o = f + r * P.head_dim;
+                for (int e = 0; e < P.head_dim; ++e) {
+                    if (P.ttype == 0) std::memcpy(o + e, row + 4 * e, 4);
+                    else if (P.ttype == 1) o[e] = f16_to_f32((uint16_t) (row[2 * e] | (row[2 * e + 1] << 8)));
+                    else if (P.ttype == 30) o[e] = bf16_to_f32((uint16_t) (row[2 * e] | (row[2 * e + 1] << 8)));
+                    else {   // Q8_0
+                        const uint8_t* b = row + (e / 32) * 34;
+                        o[e] = f16_to_f32((uint16_t) (b[0] | (b[1] << 8))) * (float) (int8_t) b[2 + e % 32];
+                    }
+                }
+            }
+            CK(cudaMemcpyAsync(ple_raw, ple_pin, nr * P.head_dim * 4, cudaMemcpyHostToDevice, st));
+        }
+        if (!slots) {
+            seq.erase(seq.begin(), seq.end() - std::min<size_t>(seq.size(), (size_t) P.ngram - 1));
+            prev = seq;
+        }
+    }
+    /// q4 PLE on the residual x for T rows (the staged rows): x += gated value + SiLU(dilated conv of its norm).
+    void ple_apply(int T) {
+        const auto& g = m->g;
+        const auto& P = m->ple;
+        const int N = (int) g.n_embd, HC = (int) g.hc;
+        const int64_t E = (int64_t) P.n_heads * P.head_dim;
+        if (P.gpu_dequant) K::iq_dequant_f32(P.ttype, ple_raw, (int64_t) T * E, pemb, st);
+        else CK(cudaMemcpyAsync(pemb, ple_raw, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, st));
+        lin(P.key, pemb, pkey, T);
+        lin(P.value, pemb, pval, T);
+        k_ple_gate<<<dim3(HC, T), kThreads, 0, st>>>(pkey, x, P.nkey, P.nquery, pgate, N, m->eps);
+        k_ple_norm<<<dim3(HC, T), kThreads, 0, st>>>(pval, pgate, P.nconv, pnorm, N, m->eps);
+        k_ple_conv<<<grid1((int64_t) HC * N), kThreads, 0, st>>>(pnorm, pval, pgate, P.conv, ple_hist, x, T, N, HC, P.kern,
+                                                                 P.ngram, P.hist, rows_mode ? d_plehist_tab : nullptr,
+                                                                 rows_mode ? d_rslot : nullptr);
+    }
     /// x[t][c] += blk[t] * 2 sigmoid(hinj4[t][c] / hc) (llama.cpp's build_hc_combine).
     void hc_combine(const float* blk, int T) {
         const auto& g = m->g;
@@ -2044,22 +2257,31 @@ struct Engine {
     /// The QSA indexer of attention layer li for T rows at *dpos (p0 on the host): the raw keys cached, the blocks they
     /// complete pooled, the queries normed and rotated.  Then sel4 / nsel4 per row; true when the rows need the
     /// selected-cell attention (some row sees more cells than the budget).
-    bool qsa_select(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode) {
+    bool qsa_select(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, const RowSel& rsel) {
         const auto& g = m->g;
         const int D = (int) g.idx_key_dim, Hi = (int) g.idx_q_heads, R = (int) g.idx_block, TK = (int) g.idx_top_k;
+        Q4Rows rs;   // batch rows: each row's cell and session caches
+        if (rows_mode) {
+            rs.cell = rsel.cell;
+            rs.slot = rsel.slot;
+            rs.kidx = d_kidx_tab + li * n_sess;
+            rs.kpool = d_kpool_tab + li * n_sess;
+        }
+        float* own_idx = rows_mode ? nullptr : kidx[li];
+        float* own_pool = rows_mode ? nullptr : kpool[li];
         lin(L.ik, h, kr4, T);
         lin(L.iq, h, qi4, T);
-        k_idx_store<<<T, kThreads, 0, st>>>(kr4, kidx[li], D, dpos);
-        k_idx_pool<<<T, kThreads, 0, st>>>(kidx[li], kpool[li], L.ik_norm, D, R, m->n_rot, dpos, m->rope_base, m->eps);
-        k_idx_q<<<dim3(Hi, T), kThreads, 0, st>>>(qi4, L.iq_norm, D, m->n_rot, dpos, m->rope_base, m->eps);
+        k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_idx, D, dpos, rs);
+        k_idx_pool<<<T, kThreads, 0, st>>>(own_idx, own_pool, L.ik_norm, D, R, m->n_rot, dpos, m->rope_base, m->eps, rs);
+        k_idx_q<<<dim3(Hi, T), kThreads, 0, st>>>(qi4, L.iq_norm, D, m->n_rot, dpos, m->rope_base, m->eps, rs);
         // eager: the host knows the widest row; a graph is captured for any position
         if (!graph_mode && p0 + T <= (int64_t) TK + R - 1) return false;
         const int used_b = graph_mode ? maxb4 : (int) std::min<int64_t>(maxb4, (p0 + T) / R + 1);
         for (int t0 = 0; t0 < T; t0 += sc_rows) {
             const int nt = std::min(sc_rows, T - t0);
-            k_idx_score<<<dim3((unsigned) ((used_b + 7) / 8), nt), kThreads, 0, st>>>(qi4, kpool[li], isc4, maxb4, Hi, D, R, TK,
-                                                                                    dpos, t0);
-            k_idx_select<<<nt, 1024, 0, st>>>(isc4, maxb4, R, TK, dpos, t0, sel4, nsel4, sel_cap);
+            k_idx_score<<<dim3((unsigned) ((used_b + 7) / 8), nt), kThreads, 0, st>>>(qi4, own_pool, isc4, maxb4, Hi, D, R, TK,
+                                                                                    dpos, t0, rs);
+            k_idx_select<<<nt, 1024, 0, st>>>(isc4, maxb4, R, TK, dpos, t0, sel4, nsel4, sel_cap, rs);
         }
         return true;
     }
@@ -2095,7 +2317,7 @@ struct Engine {
                                                                   !verify, d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
                 k_gdn_seq<<<dim3(HV, rows_G), dim3(128, 4), 0, st>>>(nullptr, hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps,
                                                                      gdn_y, HK, HV, 1, !verify, d_S_tab + li * n_sess,
-                                                                     d_gslot, d_grow0, d_gcnt);
+                                                                     d_gslot, d_grow0, d_gcnt, m->gdn_zsig);
             } else {
                 // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step and a
                 // verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.  (Strata's
@@ -2131,14 +2353,14 @@ struct Engine {
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
                                                               rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs);
-            if (m->q4 && qsa_select(L, li, T, p0, dpos, graph_mode)) {
+            if (m->q4 && qsa_select(L, li, T, p0, dpos, graph_mode, rs)) {
                 // QSA: each row attends to its selected cells (the tail, then the budget's best blocks)
                 const int rows_per = att_rows / H;
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
-                    k_attn_part_sel<<<dim3(sel_chunks, nt * H), kChunkCells, 0, st>>>(q, kc[li], vc[li], sel4, nsel4, sel_cap, t0,
-                                                                                    H, HKV, ctx, 1.0f / sqrtf((float) HD),
-                                                                                    n_chunk, pacc, pm, pl);
+                    k_attn_part_sel<<<dim3(sel_chunks, nt * H), kChunkCells, 0, st>>>(
+                        q, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], sel4, nsel4, sel_cap, t0, H, HKV, ctx,
+                        1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
                     k_attn_merge_sel<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, nsel4, t0, H, n_chunk, att);
                 }
             } else if (T > kGemmT) {
@@ -2325,13 +2547,39 @@ struct Engine {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
             const int64_t n = (int64_t) T * g.hc * N;
             k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
-            for (size_t l = 0; l < m->layers.size(); ++l) {
-                const Layer& L = m->layers[l];
-                hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h);
-                layer(L, l, T, p0, pos0, graph_mode, verify, nullptr, nullptr);
+            if (parts.empty()) {
+                q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
+                hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
+                if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+                return;
             }
-            hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
-            if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+            // --split-gpus: the residual (and the position) handed from GPU to GPU; the last runs the head, its picks
+            // and logits come back to this one
+            q4_layers((size_t) lo, (size_t) hi, T, p0, pos0, false, verify);
+            Engine* prev = this;
+            for (Engine* P : parts) {
+                CK(cudaEventRecord(prev->ev_x, prev->st));
+                CK(cudaSetDevice(P->dev));
+                CK(cudaStreamWaitEvent(P->st, prev->ev_x, 0));
+                CK(cudaMemcpyPeerAsync(P->x, P->dev, prev->x, prev->dev, (size_t) T * g.hc_dim() * 4, P->st));
+                CK(cudaMemcpyPeerAsync(P->pos0, P->dev, pos0, dev, 4, P->st));
+                P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, false,
+                             verify);
+                prev = P;
+            }
+            prev->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, prev->hmain);
+            if (heads > 0) {
+                prev->head_rows(prev->hmain + (size_t) (T - heads) * N, heads, prev->logits, prev->pick);
+                CK(cudaEventRecord(prev->ev_x, prev->st));
+                CK(cudaSetDevice(dev));
+                CK(cudaStreamWaitEvent(st, prev->ev_x, 0));
+                CK(cudaMemcpyPeerAsync(pick, dev, prev->pick, prev->dev, (size_t) heads * 4, st));
+                CK(cudaMemcpyPeerAsync(logits, dev, prev->logits, prev->dev, (size_t) heads * g.n_vocab * 4, st));
+            } else {
+                CK(cudaEventRecord(prev->ev_x, prev->st));
+                CK(cudaSetDevice(dev));
+                CK(cudaStreamWaitEvent(st, prev->ev_x, 0));
+            }
             return;
         }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
@@ -2694,6 +2942,7 @@ struct Engine {
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            ple_stage(toks, 1);
             chunk_pictures(pos, 1);
             rows_deferred = true;
             // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly
@@ -2714,6 +2963,7 @@ struct Engine {
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            ple_stage(toks + i, T);
             chunk_pictures(pos, T);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
             if (m->has_mtp && mtp_d > 0) {
@@ -2783,6 +3033,11 @@ struct Engine {
         CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        if (m->ple.layer >= 0) {   // q4 PLE: each row's n-gram rows from its own session's last tokens
+            std::vector<int> sl((size_t) T);
+            for (int r = 0; r < T; ++r) sl[(size_t) r] = hrow[16 + r];
+            ple_stage(hrow, T, sl.data());
+        }
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
@@ -2923,6 +3178,9 @@ struct Engine {
             }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
+        if (a.ple_hist)
+            CK(cudaMemcpyAsync(b.ple_hist, a.ple_hist, ((size_t) m->ple.hist * g.hc_dim() + 1) * 4, cudaMemcpyDeviceToDevice, st));
+        b.ple_prev = a.ple_prev;
         CK(cudaStreamSynchronize(st));
         b.pos = a.pos;
         b.rdelta = a.rdelta;
@@ -3983,7 +4241,7 @@ int strata::qwen35::run(int argc, char** argv) {
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
-    int expert_slots = 0, batch = 0, draft_vocab = -1;
+    int expert_slots = 0, batch = 0, draft_vocab = -1, split_gpus = 1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -4025,6 +4283,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--split-gpus") split_gpus = std::atoi(next().c_str());   // dense Qwen4: layers over N GPUs
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -4054,6 +4313,25 @@ int strata::qwen35::run(int argc, char** argv) {
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "saguaro q36: bad --chunk / --max-context\n"); return 2; }
     Model m;
     std::string err;
+    if (split_gpus > 1) {
+        int nd = 0;
+        CK(cudaGetDeviceCount(&nd));
+        if (split_gpus > nd) {
+            std::fprintf(stderr, "saguaro q36: --split-gpus %d, but %d GPU(s) are visible\n", split_gpus, nd);
+            return 2;
+        }
+        for (int a = 0; a < split_gpus; ++a)
+            for (int b = 0; b < split_gpus; ++b) {
+                int ok = 0;
+                if (a != b && cudaDeviceCanAccessPeer(&ok, a, b) == cudaSuccess && ok) {
+                    CK(cudaSetDevice(a));
+                    (void) cudaDeviceEnablePeerAccess(b, 0);   // (copies go through the host without it)
+                    (void) cudaGetLastError();
+                }
+            }
+        CK(cudaSetDevice(0));
+        m.n_split = split_gpus;
+    }
     try {
         if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "saguaro q36: %s\n", err.c_str()); return 1; }
     } catch (const std::exception& e) {
@@ -4061,11 +4339,7 @@ int strata::qwen35::run(int argc, char** argv) {
         return 1;
     }
     if (m.q4) {
-        // not on this driver for Qwen4 yet: several sessions in one window, pictures
-        if (batch > 1) {
-            std::fprintf(stderr, "saguaro q36: Qwen4: --batch %d -> 1 (one conversation at a time on this driver for now)\n", batch);
-            batch = 0;
-        }
+        // not on this driver for Qwen4 yet: pictures
         if (vision) {
             std::fprintf(stderr, "saguaro q36: Qwen4: --vision is not on this driver yet: text only\n");
             vision = false;
@@ -4118,6 +4392,36 @@ int strata::qwen35::run(int argc, char** argv) {
         if (std::getenv("SAGUARO_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "saguaro q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
+    }
+    std::vector<std::unique_ptr<Engine>> parts;
+    if (m.n_split > 1) {
+        // one engine per GPU over its layers (the first one also embeds, the last one runs the head); no graphs, one
+        // conversation: the hand-over between GPUs is a peer copy of the residual per step
+        auto first = [&](int d) {
+            for (size_t l = 0; l < m.layer_dev.size(); ++l)
+                if (m.layer_dev[l] == d) return (int64_t) l;
+            return (int64_t) m.layer_dev.size();
+        };
+        E.lo = 0;
+        E.hi = first(1);
+        E.use_graph = false;
+        if (batch > 1) std::fprintf(stderr, "saguaro q36: --split-gpus: --batch %d -> 1 (one conversation)\n", batch);
+        batch = 0;
+        for (int d = 1; d < m.n_split; ++d) {
+            CK(cudaSetDevice(d));
+            parts.push_back(std::make_unique<Engine>());
+            Engine& P = *parts.back();
+            P.lo = first(d);
+            P.hi = d + 1 < m.n_split ? first(d + 1) : -1;
+            P.use_graph = false;
+            P.init(m, ctx, chunk, 1, false);
+            P.reset();
+            E.parts.push_back(&P);
+            std::fprintf(stderr, "saguaro q36: GPU %d: layers %lld .. %lld%s\n", d, (long long) P.lo,
+                         (long long) (P.hi < 0 ? m.g.n_layers : P.hi) - 1, P.hi < 0 ? " and the head" : "");
+        }
+        CK(cudaSetDevice(0));
+        std::fprintf(stderr, "saguaro q36: GPU 0: the embedding, layers 0 .. %lld\n", (long long) E.hi - 1);
     }
     E.init(m, ctx, chunk, batch, vision);
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
