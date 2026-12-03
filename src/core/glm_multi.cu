@@ -347,6 +347,10 @@ struct Glm5Model::Elastic {
         size_t off = 0, cap = 0, backed = 0;   // bytes: where in the reservation, how many it may take, backed now
         double bpt = 0;                        // bytes a position
         bool prefix = false;                   // the region abuts the backed fixed part: its grows extend the prefix
+        // (G21) the streamed layout's VRAM ring: one latent region a DSA layer, `page` positions a slot.  Its
+        // backed prefix is the resolve's sweep cap (ctl[kKvCtlBacked]); the ring steps like the other regions.
+        bool ring = false;
+        size_t slot_bytes = 0, page = 0;       // one slot's bytes, positions a slot (the indexer's pool)
         std::vector<unsigned long long> h;     // one allocation a granule, held until the give-back
     };
     std::vector<Grow> grow;
@@ -360,6 +364,32 @@ struct Glm5Model::Elastic {
 #else
 struct Glm5Model::Elastic {};
 #endif
+
+#if defined(GLM_VMM_HERE)
+// SAGUARO_GLM_ELASTIC_STEP: how far ahead of the positions written a grow steps (seq_grow), and with it the
+// streamed ring's pages (G21: glmfast::kGlmKvRingStepPositions is the same default, kept in one place).
+static int64_t el_step_positions() {
+    static const int64_t step = [] {
+        const char* v = getenv("SAGUARO_GLM_ELASTIC_STEP");
+        return std::max<int64_t>(256, v ? std::atoll(v) : glmfast::kGlmKvRingStepPositions);
+    }();
+    return step;
+}
+
+// The bytes a growing region must hold for a sequence at `tokens` positions, in whole granules: bpt x tokens -
+// and for a STREAMED RING region (G21) the resolve's start floor and whole step pages: the ring's slots follow
+// glmfast::glm_kv_ring_backed, one grow steps it like every other region of the reservation.
+static size_t el_need_bytes(const Glm5Model::Elastic::Grow& r, int64_t tokens, size_t gran) {
+    size_t want = std::min(r.cap, (size_t) std::ceil((double) std::max<int64_t>(0, tokens) * r.bpt));
+    if (r.ring && r.slot_bytes > 0) {
+        const int64_t slots = glmfast::glm_kv_ring_backed(tokens, (int) r.page, (int64_t) (r.cap / r.slot_bytes),
+                                                          el_step_positions());
+        const size_t ring = std::min(r.cap, (size_t) slots * r.slot_bytes);
+        if (ring > want) want = ring;
+    }
+    return (want + gran - 1) / gran * gran;
+}
+#endif  // GLM_VMM_HERE
 
 // the elastic expert pool: one reservation, every layer's main slots on a granule boundary, backed one granule a
 // handle so a layer's top can be given up a granule at a time (its last, partly used granule stays)
@@ -589,8 +619,7 @@ bool Glm5Model::seq_reserve_all(int s, int64_t tokens, std::string& err) {
         const Elastic& e = *m->el_[(size_t) s];
         size_t more = e.fixed_on ? 0 : e.fixed;
         for (const auto& r : e.grow) {
-            const size_t need = std::min(r.cap, (size_t) std::ceil((double) tokens * r.bpt));
-            const size_t need_g = (need + e.gran - 1) / e.gran * e.gran;
+            const size_t need_g = el_need_bytes(r, tokens, e.gran);   // (G21: the ring floors at its resolve start)
             if (need_g > r.backed) more += need_g - r.backed;
         }
         if (m->el_backed_ + more > m->el_budget_ && !m->pool_give(m->el_backed_ + more - m->el_budget_, err)) {
@@ -626,16 +655,22 @@ bool Glm5Model::seq_reserve_all(int s, int64_t tokens, std::string& err) { retur
 // the state layout of an ELASTIC arena (ctx tokens): the fixed part first - the residual pair, then per layer (the
 // NextN block's first) the KDA state + conv history or the DSA index rings - then every DSA layer's latent cache and
 // pooled keys, each on a granule boundary so it can be backed from its start as positions arrive.  c's offsets and
-// fixed bytes; `grow` gets each growing region's {offset, capacity, bytes a position} in bytes.
+// fixed bytes; `grow` gets each growing region's {offset, capacity, bytes a position, streamed ring?} in bytes.
+// G21: with --kv-streaming (ring_rows = kv_resident_cells) the latent regions are the VRAM RING - ring_rows rows
+// a layer, flagged so their grow follows glm_kv_ring_backed - and the context's rows live in the pinned host
+// copy instead of the reservation (kv_stream_make's arena, granule-pinned as written since P125g).
 static uint64_t el_layout_impl(const Glm5Geometry& g, bool lat_q8, int mtp_il, int l0, int l1, int64_t ctx,
-                               size_t gran, Glm5Model::SeqCtx& c, std::vector<std::array<double, 3>>& grow,
+                               int64_t ring_rows, size_t gran, Glm5Model::SeqCtx& c,
+                               std::vector<std::array<double, 4>>& grow,
                                size_t& fixed, int64_t& snap_off, int64_t& pool_off) {
     const int64_t hc_dim = (int64_t) g.hc * g.n_embd;
     const int64_t max_pools = ctx / g.idx_kpool;
     const int64_t gfl = (int64_t) gran / 4;
     const auto up = [&](int64_t f) { return (f + gfl - 1) / gfl * gfl; };
     const double lat_bpt = lat_q8 ? (double) gf::lat8_rec_bytes(g.kv_lora) : (double) g.kv_lora * 2.0;
-    const int64_t lat_floats = lat_q8 ? (int64_t) gf::lat8_rec_bytes(g.kv_lora) / 4 * ctx : (int64_t) g.kv_lora * ctx / 2;
+    const int64_t lat_rows = ring_rows > 0 ? ring_rows : ctx;   // (G21: streamed -> the ring, not the whole context)
+    const int64_t lat_floats =
+        lat_q8 ? (int64_t) gf::lat8_rec_bytes(g.kv_lora) / 4 * lat_rows : (int64_t) g.kv_lora * lat_rows / 2;
     for (auto* v : {&c.kda_S, &c.kda_conv, &c.dsa_lat, &c.dsa_ik, &c.dsa_ig, &c.dsa_pool})
         v->assign((size_t) g.n_layers + 1, 0);
     c.ik_ring = (int) std::min<int64_t>(ctx, 8192 + 64);
@@ -668,10 +703,10 @@ static uint64_t el_layout_impl(const Glm5Geometry& g, bool lat_q8, int mtp_il, i
     grow.clear();
     for (const int il : dsa) {
         c.dsa_lat[(size_t) il] = floats;
-        grow.push_back({(double) floats * 4.0, (double) lat_floats * 4.0, lat_bpt});
+        grow.push_back({(double) floats * 4.0, (double) lat_floats * 4.0, lat_bpt, ring_rows > 0 ? 1.0 : 0.0});
         floats = up(floats + lat_floats);
         c.dsa_pool[(size_t) il] = floats;
-        grow.push_back({(double) floats * 4.0, (double) g.idx_key * max_pools * 4.0, (double) g.idx_key * 4.0 / g.idx_kpool});
+        grow.push_back({(double) floats * 4.0, (double) g.idx_key * max_pools * 4.0, (double) g.idx_key * 4.0 / g.idx_kpool, 0.0});
         floats = up(floats + (int64_t) g.idx_key * max_pools);
     }
     c.max_ctx = ctx;
@@ -680,13 +715,16 @@ static uint64_t el_layout_impl(const Glm5Geometry& g, bool lat_q8, int mtp_il, i
 }
 
 // SAGUARO_GLM_ELASTIC (the fast path; on by default since 1.2.5, =0 off; CUDA's virtual memory and since G20
-// ROCm's too, where this HIP build has hipMemCreate / hipMemMap): a reservation for ctx tokens with its fixed
-// part backed and zeroed
-bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed) {
+// ROCm's too, where this build has hipMemCreate / hipMemMap): a reservation for ctx tokens with its fixed
+// part backed and zeroed.  G21: with --kv-streaming the caller passes the resident window as ring_rows - the
+// latent regions of the reservation are then the VRAM ring (backed as the resolve's slots fill, ctl[kKvCtlBacked])
+// and the context's latent rows are the host copy's granules, not the reservation's.
+bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed, int64_t ring_rows) {
 #if !defined(GLM_VMM_HERE)
     (void) ctx;
     (void) c;
     (void) back_fixed;
+    (void) ring_rows;
     err = "glm elastic: not on HIP (this ROCm's hipMemCreate / hipMemMap are not in the build)";
     return false;
 #else
@@ -695,10 +733,11 @@ bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fi
         err = "glm elastic: no virtual memory management on CUDA" + std::to_string(dev_);
         return false;
     }
-    std::vector<std::array<double, 3>> grow;
+    std::vector<std::array<double, 4>> grow;
     size_t fixed = 0;
     int64_t snap_off = 0, pool_off = 0;
-    const uint64_t va = el_layout_impl(g_, lat_q8_, mtp_il_, l0_, l1_, ctx, gran, c, grow, fixed, snap_off, pool_off);
+    const uint64_t va =
+        el_layout_impl(g_, lat_q8_, mtp_il_, l0_, l1_, ctx, ring_rows, gran, c, grow, fixed, snap_off, pool_off);
     auto* e = new Elastic();
     e->dev = dev_;
     e->gran = gran;
@@ -724,6 +763,11 @@ bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fi
         //  backed prefix and is granted from its base (hy4's G16 form); later regions sit behind gaps that are
         //  still address space only, and their granules take the grow-span form instead)
         r.prefix = gi == 0 && r.off == fixed;
+        if (gr[3] != 0.0) {   // (G21) a streamed ring region: slots of the indexer's pool, ctl[kKvCtlBacked]'s count
+            r.ring = true;
+            r.page = (size_t) g_.idx_kpool;
+            r.slot_bytes = r.page * (size_t) gr[2];
+        }
         e->grow.push_back(r);
         ++gi;
     }
@@ -802,10 +846,7 @@ bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
     Elastic& e = *el_[(size_t) s];
     if (tokens <= e.tokens) return true;
     if (!e.fixed_on && !seq_activate(s, err)) return false;
-    static const int64_t step = [] {
-        const char* v = getenv("SAGUARO_GLM_ELASTIC_STEP");
-        return std::max<int64_t>(256, v ? std::atoll(v) : 4096);
-    }();
+    const int64_t step = el_step_positions();
     std::lock_guard<std::mutex> lk(el_mu_);
     if (tokens <= e.tokens) return true;
     if (tokens > e.max_ctx) {
@@ -816,15 +857,14 @@ bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
     int64_t want = std::min<int64_t>(e.max_ctx, (tokens + step - 1) / step * step);
     size_t more = 0;
     for (const auto& r : e.grow) {
-        const size_t need = (std::min(r.cap, (size_t) std::ceil((double) want * r.bpt)) + e.gran - 1) / e.gran * e.gran;
+        const size_t need = el_need_bytes(r, want, e.gran);
         if (need > r.backed) more += need - r.backed;
     }
     if (el_backed_ + more > el_budget_) want = tokens;
     cudaSetDevice(dev_);
     std::string why_grow;
     for (auto& r : e.grow) {
-        const size_t need = std::min(r.cap, (size_t) std::ceil((double) want * r.bpt));
-        const size_t need_g = (need + e.gran - 1) / e.gran * e.gran;
+        const size_t need_g = el_need_bytes(r, want, e.gran);
         while (r.backed < need_g) {
             if (el_backed_ + e.gran > el_budget_) {
                 err = "glm elastic: CUDA" + std::to_string(dev_) + " context budget (" +
@@ -841,7 +881,37 @@ bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
         }
     }
     e.tokens = want;
+    kv_ctl_ring(s);   // (G21) the streamed ring grew: tell its resolve's clock how many slots are backed now
     return true;
+#endif
+}
+
+// (G21) sequence s's streamed ring just changed its backed byte count: write ctl[kKvCtlBacked] of every one of
+// its residency maps to the number of slots the reservation has backed (the min across the ring regions, so a grow
+// that the budget stopped halfway still keeps the clock under what is mapped).  Zero means "the whole ring" and is
+// only what a static (cudaMalloc'd) stream leaves behind; an elastic stream always carries a positive backed count
+// before any resolve runs (the load grows it to the ring's floor, then every seq_grow / seq_release keeps it true).
+void Glm5Model::kv_ctl_ring(int s) {
+#if !defined(GLM_VMM_HERE)
+    (void) s;
+#else
+    if (el_.empty() || s < 0 || s >= (int) el_.size()) return;
+    Elastic& e = *el_[(size_t) s];
+    int64_t slots = -1;   // (min backed slot count across the ring regions; -1: no ring regions on this part)
+    for (const auto& r : e.grow)
+        if (r.ring && r.slot_bytes > 0) {
+            const int64_t b = (int64_t) (r.backed / r.slot_bytes);
+            if (slots < 0 || b < slots) slots = b;
+        }
+    if (slots < 0) return;   // (this part's layout is the whole-context one: no ring, nothing to say)
+    KvStream* K = s >= 0 && s < (int) seq_.size() ? seq_[(size_t) s].kv : nullptr;
+    if (s == cur_seq_) K = kv_;
+    if (K == nullptr) return;
+    const int32_t v = (int32_t) slots;
+    cudaSetDevice(dev_);
+    for (auto& m : K->map)
+        if (m.ctl != nullptr && m.n_slots > 0)
+            cudaMemcpy((char*) m.ctl + maya::kernels::kKvCtlBacked * 4, &v, 4, cudaMemcpyHostToDevice);
 #endif
 }
 
@@ -864,8 +934,7 @@ bool Glm5Model::seq_can_grow(int s, int64_t tokens) const {
         const Elastic& e = *m->el_[(size_t) s];
         size_t more = e.fixed_on ? 0 : e.fixed;
         for (const auto& r : e.grow) {
-            const size_t need = std::min(r.cap, (size_t) std::ceil((double) tokens * r.bpt));
-            const size_t need_g = (need + e.gran - 1) / e.gran * e.gran;
+            const size_t need_g = el_need_bytes(r, tokens, e.gran);   // (G21: the ring floors at its resolve start)
             if (need_g > r.backed) more += need_g - r.backed;
         }
         if (m->el_backed_ + more > m->el_budget_) return false;
@@ -905,6 +974,8 @@ void Glm5Model::seq_release(int s, bool all) {
             m->el_backed_ -= r.backed;                                   //  an allocation, per granule)
             r.backed = 0;
         }
+        m->kv_ctl_ring(s);   // (G21) the ring is given back: its maps' clock cap goes with it (the next grow,
+                             //  which every conversation's first step is, says the new backed count first)
         e.tokens = 0;
         if (all && s > 0 && e.fixed_on) {   // the whole slot: free until a conversation is in it again
             vmm_unback(m->dev_, e.base, 0, e.fixed, e.gran, e.hfixed);
@@ -1067,11 +1138,18 @@ bool Glm5Model::seq_alloc_arenas(std::string& err) {
     }
     seq_[0].state = state_;
     uint64_t more = 0;
+    // (G21) --kv-streaming beside the elastic state: the reservation's latent regions are the ring (the same
+    // window the first sequence got at the load), and every sequence streams from its own host rows + maps.
+    const int64_t el_ring = el_.empty() ? 0 : kv_resident_cells(g_.idx_kpool, max_ctx_);
     if (!el_.empty()) {   // elastic: every sequence reserves the whole context, backs what it writes
         for (int s = 1; s < n; ++s) {
             SeqCtx& c = seq_[(size_t) s];
-            if (!el_create(max_ctx_, c, err, false)) return false;   // backed when a conversation is admitted to it
+            if (!el_create(max_ctx_, c, err, false, el_ring)) return false;   // backed when a conversation is admitted to it
             more += c.bytes;
+            if (el_ring > 0) {
+                c.kv = kv_stream_make(el_ring, max_ctx_, err);   // (its own host granules and residency maps)
+                if (c.kv == nullptr) return false;               // (kv_stream_make names why; err is never empty then)
+            }
         }
         std::fprintf(stderr, "glm elastic: CUDA%d %d sequences of %lld tokens each; the first's state (%.2f GB) backed, the "
                      "others' (%.2f GB each) when a conversation is in them, context caches as written, %.2f GB "

@@ -419,4 +419,25 @@ inline uint64_t glm_hip_alloc_step(uint64_t min_gran) {
     return min_gran >= kStep ? min_gran : ((kStep + min_gran - 1) / min_gran) * min_gran;
 }
 
+// G21 (PLAN-g21-glm-elastic-streaming): the streamed VRAM ring on the ELASTIC state.  With --kv-streaming the
+// latent cache lives in the host copy (whose granules pin as written since P125g) and VRAM keeps a ring of
+// `ring_slots` pages a layer - the elastic layout reserves those ring regions as address space in its
+// reservation and backs them as the conversation's slots fill (src/core/glm_multi.cu).  The CLOCK resolve may
+// only claim a backed slot (past the backed prefix the VA has no memory behind it and a claim would fault, not
+// OOM), so the backed count is also the resolve's sweep cap (ctl[kKvCtlBacked], maya/kernels/kv_stream.hpp).
+// It starts at the resolve block's own slot floor and steps toward the ring's capacity in whole SAGUARO_GLM_
+// ELASTIC_STEP pages, exactly like seq_grow steps the other growing regions.  Pure arithmetic, checked without
+// a card in tests/glm_memory_test.cpp.
+inline constexpr int64_t kGlmKvRingStartSlots = 1024;        // (mirrors glmf::kKvResolveBlock, glm_kv_stream.hpp:
+                                                             //  one clock sweep step must never see a slot twice)
+inline constexpr int64_t kGlmKvRingStepPositions = 4096;     // (SAGUARO_GLM_ELASTIC_STEP's default, glm_multi.cu)
+inline int64_t glm_kv_ring_backed(int64_t pos, int kpool, int64_t ring_slots, int64_t step_positions) {
+    if (ring_slots <= 0) return 0;
+    const int64_t page = std::max(1, kpool);
+    const int64_t blocks = (std::max<int64_t>(0, pos) + page - 1) / page;               // pages the positions fill
+    const int64_t step = std::max<int64_t>(1, std::max<int64_t>(0, step_positions) / page);   // slots a step covers
+    const int64_t stepped = (blocks + step - 1) / step * step;                          // whole steps ahead of them
+    return std::min(ring_slots, std::max(kGlmKvRingStartSlots, stepped));               // the floor, then the ring
+}
+
 }  // namespace maya::core::glmfast

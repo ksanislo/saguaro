@@ -76,7 +76,15 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int* _
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    //    (G21, the streamed state on the elastic reservation) ctl[kKvCtlBacked]: the slots the reservation has
+    //    backed.  Past them the ring is address space only and a claim would fault where the copy kernel writes,
+    //    so the sweep and its victims stay under it - a smaller ring that grows with the conversation, evicting
+    //    within itself meanwhile (second chance unchanged).  0: the whole ring - the static state, a reset map,
+    //    and every stream whose ring is plain cudaMalloc'd memory, exactly as before G21.
+    const int need = s_nmiss;
+    int n = (int) m.n_slots;
+    const int backed = m.ctl[maya::kernels::kKvCtlBacked];
+    if (backed > 0 && backed < n) n = backed;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);

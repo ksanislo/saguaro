@@ -178,7 +178,11 @@ __global__ void reset_kernel(KvStreamMap m) {
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    // (G21) ctl[kKvCtlBacked] survives the reset: it is not conversation state but the ELASTIC reservation's
+    // backed-slot count, which outlives a conversation (Glm5Model::kv_ctl_ring owns it; the backing gives back
+    // with the context, at seq_release, not at the reset).  What a fresh map brings is zero = the whole ring,
+    // which the arena's cudaMemset at the load leaves behind.
+    if (i0 < kKvCtlInts && i0 != kKvCtlBacked) m.ctl[i0] = 0;
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
