@@ -3563,7 +3563,11 @@ def engine_args(cfg: dict) -> list[str]:
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        # the reserve is the Flash-Next driver's knob (generate.cpp).  The q36 engine (arch qwen35moe) has none: it
+        # sizes its caches from the free VRAM it sees, and the server starts a GPU reader before the engine for exactly
+        # that room (Service.load: the encoder first).  Passing it there buys nothing and the engine says "ignoring"
+        # on every start (q36_engine.cu, the serve-mode skip).
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args and cfg.get("arch") != "qwen35moe":
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[saguaro] the config has a "vision" section but no --vision in its args: {note} (run setup again with '

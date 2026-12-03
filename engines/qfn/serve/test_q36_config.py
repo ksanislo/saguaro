@@ -39,6 +39,17 @@ class Q36Config(unittest.TestCase):
         self.assertEqual(engine_args(cfg(vision=v, args=cfg()["args"] + ["--vision"])).count("--vision"), 1)
         self.assertNotIn("--vision", engine_args(cfg()))
 
+    def test_a_gpu_reader_gets_no_vram_reserve_on_this_engine(self):
+        # P5: --vram-reserve-mib is Flash-Next's knob; this engine sizes its caches from the free VRAM it sees, with
+        # the server starting a GPU reader before it.  Adding the flag only makes the engine say "ignoring" per start.
+        v = {"exe": "strata-vision", "mmproj": "/m/mmproj-F16.gguf", "model": "/m/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+             "gpu": True}
+        self.assertIn("--vision", engine_args(cfg(vision=v)))
+        self.assertNotIn("--vram-reserve-mib", engine_args(cfg(vision=v)))
+        # a written reserve stays untouched, as on every family
+        a = cfg()["args"] + ["--vram-reserve-mib", "1500"]
+        self.assertEqual(engine_args(cfg(vision=v, args=a)), a + ["--vision"])
+
     def test_an_explicit_batch_in_the_args_wins(self):
         c = cfg(parallel=4, args=cfg()["args"] + ["--batch", "2"])
         self.assertEqual(parallel_args(c, c["args"]), [])
