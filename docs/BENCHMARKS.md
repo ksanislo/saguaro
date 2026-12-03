@@ -27,6 +27,8 @@ saguaro-bench.txt.
 | **2x Tesla T4 16 GB** (one socket pair of the same machine; v1.2.5-dev e4bd70e19, clocks locked) | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP, layer split, the other experts from RAM | 25.6 tokens/s (25.4-27.1) | 459 / 721 tokens/s |
 | **1x Tesla T4 16 GB** (of the same machine; v1.2.5-dev e4bd70e19, clocks locked) | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP, the other experts from RAM | 20.6 tokens/s (20.4-20.6, two runs) | 278 / 725 tokens/s |
 | **2x Tesla T4 16 GB**, ECC on, Xeon Gold 6152, 252 GB RAM (a Reddit user's report, Saguaro 1.2.0) | Qwen3.8-Flash-Next CYBER-FROST-3.8 Q5_K_M, 256K context, MTP | 32.0 tokens/s (26.1-35.4) | 446 / 633 tokens/s |
+| **2x Tesla P40 24 GB** (Pascal, PCIe 3.0 x8 + x16, power-capped at 125 W), 2x Xeon E5-2697 v2 (AVX1 only), 256 GB DDR3-1333 (a user's report, Saguaro 1.2.7, [#1](https://github.com/ksanislo/saguaro/issues/1)) | Qwen3.8-Flash-Next Q4_K_M (bartowski), 256K context, MTP, layer split 24/24 | **30.8 tokens/s** (28.7-31.8) | 244 / 302 tokens/s |
+| same | Qwen3.8-Flash-Next Q8_0 (unsloth), 256K context, MTP | **18.1 tokens/s** (17.5-18.3) | 189 / 339 tokens/s |
 | **RX 9070 XT 16 GB** (gfx1201, PCIe 5.0), Ryzen 7 9800X3D, 96 GB RAM | Qwen3.8-Flash-Next Q8_0, 256K context, MTP | 15.0 tokens/s (12.7-16.5) | 113 / 418 tokens/s |
 | same (v1.2.5-dev 33d8e74f5) | DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XS, 64K context, --ssd-cache auto | 14.6 tokens/s (14.2-14.9) | 252 / 729 tokens/s |
 | same (v1.2.5-dev 33d8e74f5) | MiniMax-M3.1-Flash Maya-S, 16K context | 5.0 tokens/s (4.6-6.2) | 123 / 113 tokens/s |
@@ -34,6 +36,12 @@ saguaro-bench.txt.
 | same | Hy4-Flash Maya-S IQ2_S (Saguaro 1.2.5), one GPU, the engine's own card split | 17.3 tokens/s | 445 tokens/s reading a 20K and a 78K-token prompt |
 | **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
 | **Apple M2 Max, 32 GB unified memory** (Metal), Saguaro 1.2.4 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, no drafting | 10.5 tokens/s (9.5-10.9) | 162 / 169 tokens/s |
+
+The 2x P40 report ([#1](https://github.com/ksanislo/saguaro/issues/1)) adds: drafts accepted 88-90 %; long prompts 32K at 439 / 466 and 230K at
+471 / 493 tokens/s (Q4 / Q8; Q8 read 230K in 7.8 min); on the same box llama.cpp decoded 14.6 tokens/s and read 230K in 73.4 min. A power-cap
+sweep (125 / 150 / 175 W) left decode unchanged and raised only prompt reading (+11 % at 150 W, +14-17 % at 175 W): on a tight PSU, capping
+P40s at 125 W costs almost nothing for chat. Quality against llama.cpp's Q8_0 (KLD / same top token): Saguaro Q8_0 0.018 / 94.6 %,
+llama.cpp Q4_K_M 0.069 / 88.8 %, Saguaro Q4_K_M 0.084 / 88.0 %.
 
 Several chats at once on the 4x Tesla T4 machine: total tokens/s while 1, 2 and 4 chats each write about 400 tokens on a similar
 question (our own measurement, prompt reading and queueing included, so one chat reads lower than `--bench`):
