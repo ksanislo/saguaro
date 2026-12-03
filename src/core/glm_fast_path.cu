@@ -6621,7 +6621,8 @@ void Glm5Model::idle_preload_locked() {
     std::vector<maya::core::LivePfHand> hands;
     maya::core::live_pf_plan(std::move(cs), free_slots, max_hands, max_layer, hands);
     for (const auto& hnd : hands) {
-        if (pf_credit[dev_] < 1.0) break;
+        if (pf_credit[dev_] < 1.0 || (int) F->bg.size() >= inflight)
+            break;   // (as in the boundary arm: the cap holds per move, not per pass - the lending waits for these)
         auto& P = F->lp[(size_t) hnd.il];
         const int rc = F->layer_rc[(size_t) hnd.il];
         auto& R = F->rc[(size_t) rc];
