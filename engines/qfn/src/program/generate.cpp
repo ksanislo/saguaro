@@ -17691,6 +17691,16 @@ vs.d_skip_usage = gs.d_skip_usage;
             old.clear();
             for (ConvCheckpoint& c : fresh) cand.push_back(std::move(c));
             fresh.clear();
+            // spread_keep anchors its targets at the DEEPEST item, so it wants the lengths ascending - and the slot's
+            // chain is not: a read appends its grid points and then the message / turn checkpoints unconditionally, so
+            // the last item can be shallower than an older grid point, the walk stops at floor(lens[n-1]/spacing) and
+            // that deeper point is dropped (a re-read gap of up to ~2x the spacing). The hand-off copy sorts for the
+            // same reason. The bucket rule works on the lengths, not their order: only the spread branch is ordered,
+            // so SAGUARO_CKPT_SPREAD=0 settles exactly as before.
+            if (ckpt_spread > 0)
+                std::stable_sort(cand.begin(), cand.end(), [](const ConvCheckpoint& a, const ConvCheckpoint& b) {
+                    return a.ids.size() < b.ids.size();
+                });
             std::vector<int64_t> lens;
             for (const ConvCheckpoint& c : cand) lens.push_back((int64_t) c.ids.size());
             const std::vector<size_t> keep = ckpt_spread > 0

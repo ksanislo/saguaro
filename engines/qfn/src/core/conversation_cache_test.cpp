@@ -824,6 +824,23 @@ int main() {
             check(lens[keep.front()] > 0 && (uint64_t) lens[keep.front()] <= (uint64_t) S,
                   "the walk comes back within one spacing of the start (below it a re-read is shorter than one)");
         }
+        {   // the ASCENDING precondition of the rule: a batch slot's chain is not ordered (a read appends its grid
+            // points and then the message / turn checkpoint), so the settle and the hand-off copy order it first
+            std::vector<int64_t> slot = {32768, 65536, 98304, 131072, 163840, 196608, 212992, 150000};
+            const auto gap = [&](const std::vector<size_t>& keep) {
+                std::vector<int64_t> kept;
+                for (const size_t i : keep) kept.push_back(slot[i]);
+                std::sort(kept.begin(), kept.end());
+                int64_t worst = 0;
+                for (size_t i = 1; i < kept.size(); ++i) worst = std::max(worst, kept[i] - kept[i - 1]);
+                return worst;
+            };
+            check(gap(spread_keep(slot.data(), slot.size(), S, 2)) > S,
+                  "fed as an un-ordered chain holds: the walk anchors at the shallow last item and drops the deeper points");
+            std::sort(slot.begin(), slot.end());
+            check(gap(spread_keep(slot.data(), slot.size(), S, 2)) <= S,
+                  "ordered first, as the settle and the hand-off do: no gap above the spacing is left");
+        }
         {   // a pinned prefix and the root are kept wherever the walk would drop them
             const int64_t lens[] = {2000, 4000, 70000, 90000};
             const bool pins[] = {true, false, false, false};
