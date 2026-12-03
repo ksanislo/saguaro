@@ -112,10 +112,22 @@ void mla_o_finalize_gate(const float* o_acc, const float* l, const float* gate, 
 /// Compute max_e (bounds[e+1] - bounds[e]) into *out_dev (1 int).
 void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStream_t s);
 
+/// Pack routing outputs (ids, w, who) into one contiguous 96-byte device struct for single D2H transfer in kCpu mode.
+struct RoutePack {
+    int ids[8];
+    float w[8];
+    int who[8];
+};
+void pack_route_cpu(const int* ids, const float* w, const int* who, int n_used, RoutePack* dst, cudaStream_t s);
+
 /// Fast O(N) adaptive expert cache resolver (drop-in replacement for hy4::k::fetch_resolve):
 /// Immediate O(1) fast-exit when n_miss == 0; single-pass warp-parallel victim selection when n_miss > 0.
+/// w_in / pack_out (SAGUARO_LING_DECODE_GRAPH, T == 1 only): pack the route exactly as pack_route_cpu would, fused
+/// into this launch (the same nine int + eight float + eight int a single warp writes, from the same device rows) -
+/// one launch less a token.  Both null: the kernel is exactly the one that was there before.
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
-                        int k_gpu, bool cache, float decay, cudaStream_t s);
+                        int k_gpu, bool cache, float decay, cudaStream_t s,
+                        const float* w_in = nullptr, RoutePack* pack_out = nullptr);
 
 /// Fast 2-stage parallel argmax over n floats (vocab = 157184) -> *out_id (1 int on device).
 /// scratch_val / scratch_idx must hold at least 128 floats / 128 ints.
@@ -127,14 +139,6 @@ void add_rmsnorm_q8(float* x, const float* a, const float* w, int T, int E, floa
                     float* xd, cudaStream_t s);
 void add2_rmsnorm_q8(float* x, const float* a, const float* b, const float* w, int T, int E, float eps, float* cur_out,
                      int8_t* xq, float* xd, cudaStream_t s);
-
-/// Pack routing outputs (ids, w, who) into one contiguous 96-byte device struct for single D2H transfer in kCpu mode.
-struct RoutePack {
-    int ids[8];
-    float w[8];
-    int who[8];
-};
-void pack_route_cpu(const int* ids, const float* w, const int* who, int n_used, RoutePack* dst, cudaStream_t s);
 
 /// Portable WMMA split-K MLA decode (H = 32, kv_lora = 512, qk_rope = 64; supports T >= 1 and FP16 / INT8 KV).
 /// Vectorized coalesced KV loads + register-accumulated WMMA (TILE=32 on sm_80+, TILE=16 on sm_70/75).

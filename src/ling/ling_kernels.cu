@@ -1032,7 +1032,8 @@ __device__ __forceinline__ bool f_worse(float av, int ai, float bv, int bi) {
 
 __global__ void __launch_bounds__(512)
     fetch_resolve_fast_kernel(const int* __restrict__ ids, int T, int n_used, hy4::k::FetchLayer fl,
-                              hy4::k::FetchScratch fs, int k_gpu, int cache, float decay) {
+                              hy4::k::FetchScratch fs, int k_gpu, int cache, float decay,
+                              const float* __restrict__ w_in, RoutePack* pack_out) {
     __shared__ int ent[hy4::k::kMaxWin * 16];
     __shared__ int cnt[1024];
     __shared__ unsigned char gpu_e[1024];
@@ -1072,6 +1073,16 @@ __global__ void __launch_bounds__(512)
         atomicAdd(&n_lane, lane);
     }
     __syncthreads();
+
+    if (pack_out) {   // (T == 1: pack the route right here, exactly the values pack_route_cpu_kernel would copy -
+                      //  ids from the shared ent, w from router_grouped's row, who just written above - one launch
+                      //  less a token on the SAGUARO_LING_DECODE_GRAPH path)
+        if (threadIdx.x < (unsigned) n_used) {
+            pack_out->ids[threadIdx.x] = ent[threadIdx.x];
+            pack_out->w[threadIdx.x] = w_in[threadIdx.x];
+            pack_out->who[threadIdx.x] = fs.who[threadIdx.x];
+        }
+    }
 
     const float dec_pow = cache ? (T == 1 ? decay : powf(decay, (float) T)) : 0.0f;
     for (int e = tid; e < n_exp; e += blockDim.x) {
@@ -2571,8 +2582,9 @@ void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStre
 }
 
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
-                        int k_gpu, bool cache, float decay, cudaStream_t s) {
-    fetch_resolve_fast_kernel<<<1, 512, 0, s>>>(ids, T, n_used, fl, fs, k_gpu, cache ? 1 : 0, decay);
+                        int k_gpu, bool cache, float decay, cudaStream_t s,
+                        const float* w_in, RoutePack* pack_out) {
+    fetch_resolve_fast_kernel<<<1, 512, 0, s>>>(ids, T, n_used, fl, fs, k_gpu, cache ? 1 : 0, decay, w_in, pack_out);
 }
 
 void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, cudaStream_t s) {
