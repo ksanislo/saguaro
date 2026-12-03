@@ -46,7 +46,8 @@ def commands(a, toks: list[int], q36_out: pathlib.Path, qfn_out: pathlib.Path) -
     # a native pack runs every token through verify windows: --spec T (no drafter: suffix drafts only) and --prefill
     # CHUNK are required; the greedy picks are the plain greedy decode's, the dump one row per generated token
     qfn = [str(a.qfn), "--native", str(a.model), "--pack", str(a.pack), "--tokens", t, "--max-new", str(a.gen),
-           "--max-context", ctx, "--greedy", "--spec", "3", "--prefill", "2048", "--dump-logits", str(qfn_out)]
+           "--max-context", ctx, "--greedy", "--spec", "3", "--prefill", "2048", "--dump-logits", str(qfn_out),
+           "--expert-profile", str(a.expert_profile), "--expert-cache", "auto"]
     return q36, qfn
 
 
@@ -70,6 +71,8 @@ def qfn_args_problem(cmd: list[str], pack_is_native: bool) -> str:
     pf = val("--prefill")
     if len(toks) > 1 and (pf is None or (pf != "auto" and not pf.startswith("auto:") and (not pf.isdigit() or int(pf) <= 0))):
         return "a native pack needs --prefill CHUNK"
+    if val("--expert-profile") is None or val("--expert-cache") is None:
+        return "--spec needs the device residency table: --expert-profile FILE and --expert-cache"
     if "--keep-canonical" in cmd:
         return "a native pack refuses --keep-canonical"
     return ""
@@ -116,12 +119,18 @@ def main() -> int:
     ap.add_argument("--gen", type=int, default=16)
     ap.add_argument("--lens", default="64,3000", help="prompt lengths (one past 2051 runs the QSA selection)")
     ap.add_argument("--vocab", type=int, default=248320)
+    ap.add_argument("--expert-profile", type=pathlib.Path, default=None,
+                    help="an STRP expert profile for the model's layers x experts (default: <work>/expert-profile.bin); "
+                         "with random weights any ranking will do, e.g. a copy of Flash-Next's (48 x 512)")
     ap.add_argument("--work", type=pathlib.Path, default=None, help="where the logits go (default: a temp folder)")
     ap.add_argument("--dry-run", action="store_true", help="print the commands only")
     ap.add_argument("--mtp", action="store_true", help="also check drafting from the file's MTP block (compiled engine)")
     a = ap.parse_args()
     work = a.work or pathlib.Path(tempfile.mkdtemp(prefix="qwen4-xcheck-"))
     work.mkdir(parents=True, exist_ok=True)
+    a.expert_profile = a.expert_profile or work / "expert-profile.bin"
+    if not a.dry_run and not a.expert_profile.exists():
+        sys.exit(f"crosscheck: no expert profile at {a.expert_profile} (the compiled engine's --spec needs one)")
     env = dict(os.environ, SAGUARO_QWEN4_PATH="runtime")
     pack_cmd = [sys.executable, str(ROOT / "engines" / "qfn" / "tools" / "iq_pack.py"), "--gguf", str(a.model),
                 "--out", str(a.pack), "--compat-bf16"]
@@ -148,7 +157,10 @@ def main() -> int:
         print(f"== prompt {n} tokens\n  runtime:  SAGUARO_QWEN4_PATH=runtime {short(q36)}\n  compiled: {short(qfn)}")
         if a.dry_run:
             continue
-        subprocess.run(q36, check=True, env=env, stdout=subprocess.DEVNULL)
+        if q36_out.exists() and q36_out.stat().st_size > 0:
+            print(f"  runtime logits reused: {q36_out}")   # same ids (seeded by n), same model: a re-run skips the slow side
+        else:
+            subprocess.run(q36, check=True, env=env, stdout=subprocess.DEVNULL)
         subprocess.run(qfn, check=True, stdout=subprocess.DEVNULL)
         r = load_q36(q36_out, a.vocab)
         c = load_qfn(qfn_out)[-a.gen:]   # the compiled dump starts at prompt position 0
