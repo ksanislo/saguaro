@@ -133,15 +133,16 @@ def main(argv: list) -> int:
     if str(out) in ("", ".", ".."):
         print("--out wants a dedicated folder, not '%s'" % a.out, file=sys.stderr)
         return 2
-    cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
-    if a.ctx:
-        cardrun.raise_context(tc, a.ctx)
-        cfg_path.write_text(json.dumps(tc, indent=1), encoding="utf-8")
-    print(f"elastic-start: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, out {out}", flush=True)
-    srv = cardrun.CardServer(cfg_path, a.port, out)
+    srv = None
     res = {"answered": False, "tail": "", "prompt_tokens": 0, "before": None, "after": None,
            "evidence": {"lines": [], "off_lines": [], "said_on": False, "grow_lines": [], "refuse_lines": []}}
     try:
+        cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
+        if a.ctx:
+            cardrun.raise_context(tc, a.ctx)
+            cfg_path.write_text(json.dumps(tc, indent=1), encoding="utf-8")
+        print(f"elastic-start: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, out {out}", flush=True)
+        srv = cardrun.CardServer(cfg_path, a.port, out)
         srv.start()
         srv.wait_ready()
         model = cardrun.model_id(a.port)
@@ -159,11 +160,15 @@ def main(argv: list) -> int:
         text, finish, _ = cardrun.answer_of(reply)
         res["answered"], res["tail"] = bool(text), text[-40:]
         res["after"] = vram_used(a.port)
-        res["evidence"] = elastic_evidence(cardrun.read_log(srv.engine_log))
+        # both logs: an engine says its elastic words on its own stderr, and a NOTE wire line (hy4's
+        # "elastic KV rows off") reaches the serve log as "[saguaro] ..." instead
+        res["evidence"] = elastic_evidence(cardrun.read_log(srv.engine_log) + "\n" +
+                                           cardrun.read_log(srv.serve_log))
     except Exception as e:
         return cardrun.verdict(False, f"{type(e).__name__}: {e}")
     finally:
-        srv.stop()
+        if srv is not None:
+            srv.stop()
     ok, line = elastic_verdict(res)
     return cardrun.verdict(ok, line)
 

@@ -95,13 +95,14 @@ def main(argv: list) -> int:
     if str(out) in ("", ".", ".."):
         print("--out wants a dedicated folder, not '%s'" % a.out, file=sys.stderr)
         return 2
-    cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
-    print(f"pause: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, out {out}", flush=True)
-    srv = cardrun.CardServer(cfg_path, a.port, out)
-    res = {"mode": a.mode, "low_tokens": 0, "low_tokens_while_normal_ran": None, "normal_answer": None,
-           "normal_s": 0.0, "same_as_control": False, "low_answered": False,
-           "low_tail": "", "control_tail": "", "evidence": {}}
+    srv = None
     try:
+        cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
+        print(f"pause: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, out {out}", flush=True)
+        srv = cardrun.CardServer(cfg_path, a.port, out)
+        res = {"mode": a.mode, "low_tokens": 0, "low_tokens_while_normal_ran": None, "normal_answer": None,
+               "normal_s": 0.0, "same_as_control": False, "low_answered": False,
+               "low_tail": "", "control_tail": "", "evidence": {}}
         srv.start()
         srv.wait_ready()
         model = cardrun.model_id(a.port)
@@ -150,7 +151,8 @@ def main(argv: list) -> int:
     except Exception as e:
         return cardrun.verdict(False, f"{type(e).__name__}: {e}")
     finally:
-        srv.stop()
+        if srv is not None:
+            srv.stop()
     ok, line = pause_verdict(res)
     return cardrun.verdict(ok, line)
 

@@ -79,7 +79,11 @@ def set_kv_streaming(cfg: dict, mode: str) -> None:
     differing one."""
     args = list(cfg.get("args") or [])
     if "--kv-streaming" in args:
-        args[args.index("--kv-streaming") + 1] = mode
+        i = args.index("--kv-streaming") + 1
+        if i < len(args) and not str(args[i]).startswith("-"):
+            args[i] = mode
+        else:                                   # the bare flag: give it its value where it stands
+            args.insert(i, mode)
     else:
         args += ["--kv-streaming", mode]
     cfg["args"] = args
@@ -97,20 +101,18 @@ def main(argv: list) -> int:
     if str(out) in ("", ".", ".."):
         print("--out wants a dedicated folder, not '%s'" % a.out, file=sys.stderr)
         return 2
-    cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
+    srv = None
     try:
+        cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
         slot = cardrun.ensure_slot_dir(tc, out)
-    except ValueError as e:
-        return cardrun.verdict(False, str(e))
-    if a.kv_streaming:
-        set_kv_streaming(tc, a.kv_streaming)
-    cfg_path.write_text(json.dumps(tc, indent=1), encoding="utf-8")
-    print(f"save-restore: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, "
-          f"saved conversations in {slot}, out {out}", flush=True)
-    srv = cardrun.CardServer(cfg_path, a.port, out)
-    res = {"turn1_answered": False, "turn2_answered": False, "turn1_tokens": 0, "turn1_tail": "",
-           "turn2_tail": "", "cached_tokens": 0, "read_line": None, "save_line": None, "slot_files": 0}
-    try:
+        if a.kv_streaming:
+            set_kv_streaming(tc, a.kv_streaming)
+        cfg_path.write_text(json.dumps(tc, indent=1), encoding="utf-8")
+        print(f"save-restore: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, "
+              f"saved conversations in {slot}, out {out}", flush=True)
+        srv = cardrun.CardServer(cfg_path, a.port, out)
+        res = {"turn1_answered": False, "turn2_answered": False, "turn1_tokens": 0, "turn1_tail": "",
+               "turn2_tail": "", "cached_tokens": 0, "read_line": None, "save_line": None, "slot_files": 0}
         srv.start()
         srv.wait_ready()
         model = cardrun.model_id(a.port)
@@ -137,7 +139,8 @@ def main(argv: list) -> int:
     except Exception as e:
         return cardrun.verdict(False, f"{type(e).__name__}: {e}")
     finally:
-        srv.stop()
+        if srv is not None:
+            srv.stop()
     ok, line = save_verdict(res)
     return cardrun.verdict(ok, line)
 

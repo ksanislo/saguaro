@@ -377,7 +377,7 @@ def parse_common(tool: str, argv: list, extra=None):
     ap.add_argument("--out", default=f"scratch/{tool}", help="the run's folder (default scratch/%(default)s)")
     for a in (extra or []):
         ap.add_argument(*a[0], **a[1])
-    return ap.parse_args(argv)
+    return ap.parse_args(argv[1:])          # argv as sys.argv has it: [0] is the script, not an argument
 
 
 def verdict(ok: bool, line: str) -> int:

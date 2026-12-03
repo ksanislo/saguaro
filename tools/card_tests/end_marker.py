@@ -74,12 +74,13 @@ def main(argv: list) -> int:
     if str(out) in ("", ".", ".."):
         print("--out wants a dedicated folder, not '%s'" % a.out, file=sys.stderr)
         return 2
-    cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
-    markers = cardrun.END_MARKERS.get(cardrun.family_of(tc), []) + list(a.marker)
-    print(f"end-marker: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, "
-          f"markers {markers}, out {out}", flush=True)
-    srv = cardrun.CardServer(cfg_path, a.port, out)
+    srv = None
     try:
+        cfg_path, tc, exe = cardrun.write_test_config(Path(a.config), out, a.port)
+        markers = cardrun.END_MARKERS.get(cardrun.family_of(tc), []) + list(a.marker)
+        print(f"end-marker: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, "
+              f"markers {markers}, out {out}", flush=True)
+        srv = cardrun.CardServer(cfg_path, a.port, out)
         srv.start()
         srv.wait_ready()
         model = cardrun.model_id(a.port)
@@ -93,7 +94,8 @@ def main(argv: list) -> int:
     except Exception as e:
         return cardrun.verdict(False, f"{type(e).__name__}: {e}")
     finally:
-        srv.stop()
+        if srv is not None:
+            srv.stop()
     ok, line = end_marker_verdict(res)
     return cardrun.verdict(ok, line)
 
