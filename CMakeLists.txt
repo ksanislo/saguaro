@@ -1765,6 +1765,11 @@ int main() {
   add_executable(glm_memory_test tests/glm_memory_test.cpp)
   target_include_directories(glm_memory_test PRIVATE include)   # (glm_memory.hpp takes the house env switch)
   add_test(NAME glm_memory_test COMMAND glm_memory_test)
+  # Windows with an NVIDIA card: the pinning's margin under the process's budget and its steps down after a refused pin
+  # (include/maya/core/win_pin_plan.hpp; host only, a pretended budget and refusal - runs on every system)
+  add_executable(win_pin_plan_test tests/win_pin_plan_test.cpp)
+  target_include_directories(win_pin_plan_test PRIVATE include)
+  add_test(NAME win_pin_plan_test COMMAND win_pin_plan_test)
   # the devices of a layer split beside the expert helper (host only)
   add_executable(glm_split_devices_test tests/glm_split_devices_test.cpp)
   target_include_directories(glm_split_devices_test PRIVATE include)

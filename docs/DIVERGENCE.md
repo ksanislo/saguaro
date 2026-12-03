@@ -776,7 +776,14 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   bring (u90): the ik2 lane-form switch reads `SAGUARO_IK2_LANE_ROWS`, the new engine knobs land as
   `SAGUARO_IK2_{RECENT,RECENT_PCT,WLEND,WLEND_CHECK,HEADROOM_MB,HOT_POOL,KEEP_EST,VRAM_TRACE,HFETCH}` - their
   `docs/SETTINGS.md` rows already say so; and the SYCL build's three environment names are `SAGUARO_SYCL_{PROF,
-  GEMM,EVENTS}` (the rename tool's settings pattern caught them by itself).
+  GEMM,EVENTS}` (the rename tool's settings pattern caught them by itself). The same for what v1.1.91/v1.1.92
+  bring (u92): the Intel compat layer's new allocation test knob is `SAGUARO_SYCL_MAX_ALLOC_MB` (the pattern's
+  own catch, like the three above). The rest of the round's bare `IK2_*` knobs are inside engine files the merge
+  held at our state for the u92b re-port (main.cu, kernels.cu/.cuh, draft.cu/.hpp) - none of them is read by
+  this build, and the re-port brings them as `SAGUARO_IK2_*`; the four new `src/ik2/ik2_rdna_{pf,iq,rg,at}.inc`
+  kernels landed as dead port material and still carry upstream's bare `IK2_RDNA_*` / `IK2_RP_*` comment
+  spellings - `*.inc` is outside the rename tool's and `check_hip_compat.py`'s file families, and nothing
+  includes them until the port, which renames them with their readers.
 - **Bare per-engine families stay bare, with the prefix accepted**: the DS4 engine reads each switch as `SAGUARO_DS4_*`
   first and the plain `DS4_*` second (`ds4_env`, `src/ds4/ds4_model.cu:15715-15718`), so its entries above name the
   `DS4_*` form the configs write; the HY4 engine reads `HY4_*` directly (e.g. `HY4_HOT_SEED`,

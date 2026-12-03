@@ -26,6 +26,15 @@ row yet: the Arc intake ships its build machinery, setup and Monitor this round,
 kernel port lands (REPORT-u90-merge) the setup refuses `--backend intel` in one plain line before building
 anything; the preview and its limits are in [INTEL_ARC.md](INTEL_ARC.md).
 
+**Inkling 2 Mini user reports from upstream v1.1.91 / v1.1.92** (writing / reading tokens/s, their machines,
+their upstream builds, shared here with the intake): **4x Tesla V100-SXM2 16 GB + RTX 3060 12 GB** on one PCIe
+switch, Ryzen 9 9950X, 123 GB RAM - Maya-M, 256K context, MTP: **35.9** / **497** (292 at 2K) - @pavelrzn,
+#1484. **RTX 4090 24 GB**, Ryzen 9 7950X, 30 GB RAM - unsloth UD-Q4_K_XL, 256K context, FP8 KV: **251.8** /
+**4695** - @atakann, #1430. **Intel Arc A770 16 GB**, Ryzen 7 5800X3D, 32 GB RAM, Arch Linux - Maya-L, 64K
+context, FP8 KV, no drafting, two driver settings set by hand: **17.8** / **389** (441 at 2K) - @danexpo,
+#1481, measured on upstream v1.1.91/92, whose A-series Linux tuning is part of the engine half this build
+holds for the u92b re-port (the Arc line is upstream's number, not Saguaro's).
+
 ## Several conversations at once
 
 On the 4x Tesla T4, Qwen3.8-Flash-Next UD-Q4_K_XL writes **37.3** tokens/s for one conversation, **61.1** for two and
