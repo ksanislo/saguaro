@@ -373,6 +373,17 @@ class ElasticParsing(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("did not grow", line)
 
+    def test_before_and_after_from_different_sources_do_not_compare(self):
+        # an engine-parts sum from /metrics against a whole-card used figure from the smi tool is not
+        # a grow measurement - name the mismatch instead of judging it
+        ev = elastic_start.elastic_evidence(self.LING_ON)
+        res = {"answered": True, "tail": "a", "prompt_tokens": 8000,
+               "before": {"used": 10**10, "kv": 10**8, "source": "metrics"},
+               "after": {"used": 11 * 10**10, "kv": None, "source": "nvidia-smi"}, "evidence": ev}
+        ok, line = elastic_start.elastic_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("different sources", line)
+
     def test_a_growing_elastic_start_passes(self):
         ev = elastic_start.elastic_evidence(self.LING_ON)
         res = {"answered": True, "tail": "a", "prompt_tokens": 8000,

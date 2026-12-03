@@ -118,6 +118,11 @@ def elastic_verdict(res: dict) -> tuple:
         bad.append("the long read did not answer")
     if res["before"] is None or res["after"] is None:
         bad.append("no VRAM figure (the engine prints no VRAM lines and no card tool answered)")
+    elif res["before"]["source"] != res["after"]["source"]:
+        # vram_used prefers /metrics and falls back to the card tool per call: a metrics answer at the
+        # load against a whole-card used figure after the read (or the reverse) is not a comparison
+        bad.append(f"the before/after figures come from different sources "
+                   f"({res['before']['source']} vs {res['after']['source']}) - not comparable")
     elif res["after"]["used"] <= res["before"]["used"]:
         bad.append(f"the footprint did not grow across the read: {res['before']['used']} -> "
                    f"{res['after']['used']} bytes ({res['before']['source']})")
