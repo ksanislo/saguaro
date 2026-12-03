@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/host_copy.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
@@ -198,7 +199,7 @@ bool host_end_is_cpu(const QsaState& st) {
 #endif
     return st.host_elastic < 0 || !qsa_host_elastic_prefix();
 }
-struct CopyJob { void* dst; const void* src; size_t n; };
+using conversation_detail::CopyJob;   // (and the worker itself: strata/core/host_copy.hpp, X3)
 using conversation_detail::park_fast;
 // jobs whose both ends are host memory, together 64 MiB or more, on N threads (default 8; 0 / 1: off).  The parked
 // image's buffers are 16 MiB segments, so a K/V part arrives as many jobs (one memcpy runs at one core's DDR3 speed).
@@ -219,38 +220,7 @@ bool host_copy_threaded(const std::vector<CopyJob>& jobs) {
             return false;
         }
     }
-    constexpr size_t kStep = (size_t) 1 << 20;   // (#2049: a beat per MiB that lands, as copy_checkpoint_beating)
-    std::atomic<size_t> next{0}, done{0}, moved{0};
-    std::mutex mu;
-    std::condition_variable cv;
-    std::vector<std::thread> th;
-    for (int t = 0; t < (fast ? std::min<int>(nt, (int) jobs.size()) : nt); ++t)
-        th.emplace_back([&] {
-            for (size_t i; (i = next.fetch_add(1)) < jobs.size();) {
-                const CopyJob& j = jobs[i];
-                for (size_t o = 0; o < j.n; o += kStep) {
-                    const size_t m = std::min(kStep, j.n - o);
-                    std::memcpy(static_cast<uint8_t*>(j.dst) + o, static_cast<const uint8_t*>(j.src) + o, m);
-                    moved.fetch_add(m, std::memory_order_relaxed);
-                }
-                if (done.fetch_add(1) + 1 == jobs.size() && fast) {
-                    std::lock_guard<std::mutex> g(mu);
-                    cv.notify_all();
-                }
-            }
-        });
-    size_t seen = 0;
-    while (done.load() < jobs.size()) {
-        if (fast) {
-            std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return done.load() >= jobs.size(); });
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        if (const size_t d = moved.load(std::memory_order_relaxed); d != seen) { seen = d; core::progress_beat(); }
-    }
-    for (auto& x : th) x.join();
-    core::progress_beat();
+    conversation_detail::memcpy_jobs_on_threads(jobs, nt, fast);
     return true;
 }
 bool host_copy_threaded(void* dst, const void* src, size_t n) {
