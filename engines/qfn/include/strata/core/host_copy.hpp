@@ -88,7 +88,11 @@ inline CopyThreadPool& copy_thread_pool() {
     static CopyThreadPool* p = new CopyThreadPool;   // (leaked: workers outlive the statics)
     return *p;
 }
-inline long copy_pool_threads() { return (long) copy_thread_pool().workers.size(); }
+inline long copy_pool_threads() {   // (review nit: workers.size() is only stable under mu - a caller may be growing
+    CopyThreadPool& P = copy_thread_pool();   //  the pool on another thread right now)
+    std::lock_guard<std::mutex> g(P.mu);
+    return (long) P.workers.size();
+}
 
 /// How the pool's worker sees one batch: the 1 MiB beats (watchdog) identical to the spawned shape.
 inline void pool_worker_body(CopyThreadPool& P) {
