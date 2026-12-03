@@ -1,0 +1,306 @@
+// tests/core/qwen4_runtime_test.cpp - Qwen4 on synthetic GGUFs: no model, no GPU.
+//
+//   * the geometry table (core/geometry_table.hpp): Flash-Next's shape -> the compiled engine (PLE or not), Qwen4-35B-A3B
+//     and a dense Qwen4 (no experts, feed_forward_length) -> the runtime driver, an unlisted shape inside the runtime
+//     limits -> runtime without a row, a shape outside them -> refused with the file's dims; the compiled guard as before;
+//   * the layout tables on tiny Qwen4 files (MoE and dense): complete passes, a missing dense FFN tensor is named;
+//   * the QSA selection as the select kernel computes it == llama.cpp's cell rule (random and tied scores, every
+//     position class: dense, exact budget, partial last block);
+//   * the hyper-connection mixer's identities (a zero injection is a plain residual add).
+#include "gguf_fixture.hpp"
+
+#include "strata/core/geometry_table.hpp"
+#include "strata/qwen35/q4_ref.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using strata::core::GeometryPath;
+using strata::core::ModelGeometry;
+
+namespace {
+int g_fail = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("  %-100s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    if (!ok) ++g_fail;
+}
+bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        path = fs::temp_directory_path() /
+               ("strata-qwen4-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+};
+
+struct Q4 {   // a qwen4exp file's metadata values (0: the key is left out)
+    uint64_t layers = 40, embd = 2048, heads = 16, heads_kv = 2, key = 256, experts = 512, used = 10, ff = 512, ff_sh = 512,
+             dense_ff = 0, conv = 4, state = 128, groups = 16, v_heads = 32, interval = 4, hc = 4, hc_lr = 320,
+             idx_heads = 4, idx_key = 256, top_k = 2048, ratio = 4, rot = 64, ple = 0, nextn = 0;
+};
+
+std::vector<fixture::Kv> metadata(const Q4& d, uint64_t vocab) {
+    const std::string p = "qwen4exp.";
+    std::vector<fixture::Kv> kv = {fixture::str("general.architecture", "qwen4exp"),
+                                   fixture::u32(p + "block_count", d.layers + d.nextn),
+                                   fixture::u32(p + "embedding_length", d.embd),
+                                   fixture::u32(p + "attention.head_count", d.heads),
+                                   fixture::u32(p + "attention.head_count_kv", d.heads_kv),
+                                   fixture::u32(p + "attention.key_length", d.key),
+                                   fixture::u32(p + "attention.value_length", d.key),
+                                   fixture::u32(p + "ssm.conv_kernel", d.conv),
+                                   fixture::u32(p + "ssm.state_size", d.state),
+                                   fixture::u32(p + "ssm.group_count", d.groups),
+                                   fixture::u32(p + "ssm.time_step_rank", d.v_heads),
+                                   fixture::u32(p + "ssm.inner_size", d.state * d.v_heads),
+                                   fixture::u32(p + "full_attention_interval", d.interval),
+                                   fixture::u32(p + "hyper_connection.count", d.hc),
+                                   fixture::u32(p + "hyper_connection.low_rank", d.hc_lr),
+                                   fixture::u32(p + "attention.indexer.head_count", d.idx_heads),
+                                   fixture::u32(p + "attention.indexer.key_length", d.idx_key),
+                                   fixture::u32(p + "attention.indexer.top_k", d.top_k),
+                                   fixture::u32(p + "rope.dimension_count", d.rot)};
+    if (d.experts) {
+        kv.push_back(fixture::u32(p + "expert_count", d.experts));
+        kv.push_back(fixture::u32(p + "expert_used_count", d.used));
+        kv.push_back(fixture::u32(p + "expert_feed_forward_length", d.ff));
+        kv.push_back(fixture::u32(p + "expert_shared_feed_forward_length", d.ff_sh));
+    }
+    if (d.dense_ff) kv.push_back(fixture::u32(p + "feed_forward_length", d.dense_ff));
+    if (d.nextn) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
+    if (d.ple) kv.push_back(fixture::u32s(p + "ple.layers", std::vector<uint64_t>(d.ple, 1)));
+    std::vector<uint64_t> ratios;
+    for (uint64_t l = 0; l < d.layers + d.nextn; ++l) ratios.push_back(l >= d.layers || l % d.interval == d.interval - 1 ? d.ratio : 0);
+    kv.push_back(fixture::u32s(p + "attention.compress_ratios", ratios));
+    std::vector<std::string> tokens;
+    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
+    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
+    return kv;
+}
+
+Q4 flash_next() {
+    Q4 d;
+    d.layers = 48;
+    d.embd = 2560;
+    d.heads = 24;
+    d.v_heads = 48;
+    d.ff = d.ff_sh = 640;
+    d.idx_key = 128;
+    d.ple = 1;
+    return d;
+}
+
+struct Read {
+    bool ok = false;
+    std::string err;
+    ModelGeometry g;
+    int64_t k = 0;
+    strata::core::GeometryChoice c;
+};
+Read read(const fs::path& dir, const Q4& d, const char* force = nullptr, uint64_t vocab = 8) {
+    static int n = 0;
+    const fs::path p = dir / ("q4-" + std::to_string(n++) + ".gguf");
+    fixture::write(p, metadata(d, vocab), {});
+    const strata::GgufFile f(p.string());
+    Read r;
+    r.ok = strata::core::geometry_from_gguf(f, r.g, r.k, r.err, false);
+    if (r.ok) r.c = strata::core::choose_geometry(r.g, r.k, force);
+    return r;
+}
+
+std::string layout_error(const fs::path& dir, const ModelGeometry& g, const Q4& d, const char* drop) {
+    std::vector<fixture::Tensor> ts;
+    uint8_t seed = 1;
+    auto add = [&](const std::string& name, const std::vector<int64_t>& shape) {
+        if (drop && name == drop) return;
+        ts.push_back({name, std::vector<uint64_t>(shape.begin(), shape.end()), 0, seed++});
+    };
+    for (const auto& w : strata::core::global_tensors(g)) add(w.name, w.shape);
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (const auto& w : strata::core::layer_tensors(g, l)) add("blk." + std::to_string(l) + "." + w.name, w.shape);
+    const fs::path p = dir / (std::string("tiny-") + (g.is_dense() ? "dense" : "moe") + (drop ? "-drop" : "") + ".gguf");
+    fixture::write(p, metadata(d, (uint64_t) g.n_vocab), ts);
+    const strata::GgufModel m({p.string()});
+    std::string err;
+    return strata::core::check_gguf_layout(m, g, err) ? std::string() : err;
+}
+}  // namespace
+
+int main() {
+    std::printf("qwen4_runtime_test\n");
+    TempDir d;
+    {
+        // the table
+        check(strata::core::kGeometryRows[0].path == GeometryPath::Compiled &&
+                  strata::core::compiled_geometry_mismatch(strata::core::kGeometryRows[0].g).empty(),
+              "row 0 is the compiled shape");
+        for (const auto& r : strata::core::kGeometryRows)
+            check(strata::core::geometry_row(r.g) == &r, std::string("a row's own shape selects it: ") + r.name);
+        const Read fn = read(d.path, flash_next());
+        check(fn.ok && fn.c.path == GeometryPath::Compiled && fn.c.row == &strata::core::kGeometryRows[0],
+              "Flash-Next's metadata -> the compiled engine, row 0" + (fn.ok ? "" : ": " + fn.err));
+        Q4 nople = flash_next();
+        nople.ple = 0;
+        const Read np = read(d.path, nople);
+        check(np.ok && np.c.path == GeometryPath::Compiled && np.g.n_ple_layers == 0,
+              "a Qwen4 file of Flash-Next's size without PLE -> the compiled engine (PLE off)");
+        const Read fr = read(d.path, nople, "runtime");
+        check(fr.ok && fr.c.path == GeometryPath::Runtime && has(fr.c.why, "SAGUARO_QWEN4_PATH"),
+              "SAGUARO_QWEN4_PATH=runtime moves it to the runtime driver");
+        const Read fp = read(d.path, flash_next(), "runtime");
+        check(fp.ok && fp.c.path == GeometryPath::Compiled, "... but not a file with PLE (the runtime driver has none)");
+        Q4 mtp = flash_next();
+        mtp.nextn = 1;
+        const Read fm = read(d.path, mtp);
+        check(fm.ok && fm.g.n_layers == 48 && fm.c.path == GeometryPath::Compiled,
+              "an in-file MTP block (block_count 49, compress_ratios 49 long) leaves the trunk at 48");
+    }
+    {
+        // Qwen4-35B-A3B and the dense Qwen4
+        const Read q = read(d.path, Q4{}, nullptr, 248320);
+        check(q.ok && q.c.path == GeometryPath::Runtime && q.c.row && std::string(q.c.row->name) == "Qwen4-35B-A3B",
+              "Qwen4-35B-A3B's metadata -> the runtime driver, its row" + (q.ok ? "" : ": " + q.err));
+        check(q.g.n_embd == 2048 && q.g.n_layers == 40 && q.g.n_qsa_layers() == 10 && q.g.ssm_conv_channels == 8192 &&
+                  q.g.n_expert == 512 && q.k == 10 && q.g.idx_key_dim == 256 && q.g.idx_block == 4 && q.g.idx_top_k == 2048 &&
+                  q.g.n_ple_layers == 0 && q.g.n_vocab == 248320,
+              "  hidden 2048, 40 layers (10 attention), conv 8192, 512 experts top-10, indexer 256 wide, block 4, budget 2048");
+        fixture::write(d.path / "q35.gguf", metadata(Q4{}, 8), {});
+        check(has(strata::check_architecture(strata::GgufFile((d.path / "q35.gguf").string())), "block_count = 40"),
+              "  the compiled engine's guard still refuses it (its own message)");
+        Q4 i16;
+        i16.idx_heads = 16;
+        const Read u = read(d.path, i16);
+        check(u.ok && u.c.path == GeometryPath::Runtime && u.c.row == nullptr,
+              "an unlisted shape inside the runtime limits (16 indexer heads) -> runtime, no row");
+        Q4 dense;
+        dense.experts = 0;
+        dense.dense_ff = 12288;
+        dense.embd = 5120;
+        dense.layers = 64;
+        dense.heads = 24;
+        dense.heads_kv = 4;
+        dense.v_heads = 48;
+        dense.idx_heads = 16;
+        const Read dn = read(d.path, dense);
+        check(dn.ok && dn.g.is_dense() && dn.g.n_ff == 12288 && dn.k == 0 && dn.c.path == GeometryPath::Runtime,
+              "a dense Qwen4 (no expert_count, feed_forward_length 12288) -> the runtime driver" + (dn.ok ? "" : ": " + dn.err));
+        check(has(strata::core::compiled_geometry_mismatch(dn.g), "dense"), "  the compiled kernels say: dense");
+        Q4 hd = Q4{};
+        hd.key = 128;
+        const Read h = read(d.path, hd);
+        check(h.ok && h.c.path == GeometryPath::Refused && has(h.c.why, "attention heads of 256") && has(h.c.why, "hidden 2048"),
+              "head width 128 -> refused with the file's dims: " + h.c.why.substr(0, 60) + "...");
+        Q4 ple = Q4{};
+        ple.ple = 1;
+        const Read pl = read(d.path, ple);
+        check(pl.ok && pl.c.path == GeometryPath::Refused && has(pl.c.why, "PLE"), "Qwen4-35B-A3B with PLE -> refused, naming PLE");
+        // an irregular layer pattern
+        std::vector<fixture::Kv> kv = metadata(Q4{}, 8);
+        for (auto& k : kv)
+            if (k.key == "qwen4exp.attention.compress_ratios") { k.arr[3] = 0; k.arr[2] = 4; }
+        fixture::write(d.path / "irr.gguf", kv, {});
+        ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        check(!strata::core::geometry_from_gguf(strata::GgufFile((d.path / "irr.gguf").string()), g, k, err, false) &&
+                  has(err, "irregular"),
+              "compress_ratios off the interval pattern is refused");
+    }
+    {
+        // the layout tables, tiny files
+        Q4 t;
+        t.layers = 4;
+        t.embd = 64;
+        t.heads = 2;
+        t.heads_kv = 1;
+        t.key = 16;
+        t.experts = 4;
+        t.used = 2;
+        t.ff = t.ff_sh = 32;
+        t.state = 8;
+        t.groups = 2;
+        t.v_heads = 4;
+        t.hc = 2;
+        t.hc_lr = 8;
+        t.idx_heads = 2;
+        t.idx_key = 16;
+        t.rot = 8;
+        t.top_k = 8;
+        const Read m = read(d.path, t, nullptr, 16);
+        check(m.ok, "the tiny MoE file reads" + (m.ok ? "" : ": " + m.err));
+        const std::string e1 = layout_error(d.path, m.g, t, nullptr);
+        check(e1.empty(), "a complete tiny Qwen4 MoE file passes its layout" + (e1.empty() ? "" : ": " + e1));
+        Q4 td = t;
+        td.experts = 0;
+        td.dense_ff = 48;
+        const Read dn = read(d.path, td, nullptr, 16);
+        const std::string e2 = layout_error(d.path, dn.g, td, nullptr);
+        check(dn.ok && dn.g.is_dense() && e2.empty(), "a complete tiny dense Qwen4 file passes (ffn_gate / up / down)" + e2);
+        const std::string e3 = layout_error(d.path, dn.g, td, "blk.2.ffn_down.weight");
+        check(e3 == "missing blk.2.ffn_down.weight", "  a missing ffn_down is named: " + e3);
+    }
+    {
+        // the QSA selection: the kernel's rule == llama.cpp's cell rule
+        std::mt19937 rng(7);
+        int cases = 0, same = 0;
+        for (int R : {1, 2, 4, 8})
+            for (int topk : {R * 1, R * 3, 16, 64}) {
+                if (topk % R) continue;
+                for (int n_kv = 1; n_kv <= 200; n_kv += (n_kv < 80 ? 1 : 7))
+                    for (int tie = 0; tie < 2; ++tie) {
+                        const int nb = n_kv / R;
+                        std::vector<float> sc(nb);
+                        for (float& v : sc) v = tie ? (float) (rng() % 4) : (float) (rng() % 100000) / 977.0f;
+                        const auto a = strata::qwen35::q4ref::select_cells(sc, n_kv, R, topk);
+                        const auto b = strata::qwen35::q4ref::llama_cells(sc, n_kv, R, topk);
+                        ++cases;
+                        same += a == b && (int) a.size() == std::min(n_kv, topk + R - 1);
+                    }
+            }
+        check(same == cases, "selection: the kernel's rule matches llama.cpp's on " + std::to_string(same) + " / " +
+                                 std::to_string(cases) + " cases (dense, exact, partial block, ties)");
+        std::vector<float> sc(10, 0.f);
+        sc[2] = 5.f;
+        const auto a = strata::qwen35::q4ref::select_cells(sc, 43, 4, 8);   // width 11: tail 3 + block 2 + 4 cells of block 0
+        check(a == std::vector<int>({0, 1, 2, 3, 8, 9, 10, 11, 40, 41, 42}),
+              "selection: the 3 tail cells, the best block, then the lowest of the tied blocks");
+        std::vector<float> s21(21, 0.f);
+        s21[2] = 5.f;
+        const auto e = strata::qwen35::q4ref::select_cells(s21, 43, 2, 6);   // width 7: the tail cell, block 2, then blocks 0 and 1
+        check(e == std::vector<int>({0, 1, 2, 3, 4, 5, 42}),
+              "selection: R 2, budget 6: the tail, the best block, then the lowest tied ones");
+        std::vector<float> s2(10, 0.f);
+        s2[2] = 5.f;
+        const auto f = strata::qwen35::q4ref::select_cells(s2, 43, 4, 4);   // width 7: tail 3 + 4 cells: block 2 whole
+        const auto g = strata::qwen35::q4ref::select_cells(s2, 42, 4, 8);   // width 11: tail 2 + 9: blocks 2, 0, 1 cut to 1
+        check(f == std::vector<int>({8, 9, 10, 11, 40, 41, 42}) &&
+                  g == std::vector<int>({0, 1, 2, 3, 4, 8, 9, 10, 11, 40, 41}),
+              "selection: a budget of one block; the last block cut to the remainder (its lowest cell)");
+    }
+    {
+        // the mixer
+        const int hc = 2, N = 4, lr = 3;
+        std::vector<float> X = {1, 2, 3, 4, -1, 0, 1, 2}, norm(hc * N, 1.f), down(lr * hc * N, 0.f), up(hc * N * lr, 0.f),
+                           inj(hc * hc * N, 0.f), w;
+        const auto mixed = strata::qwen35::q4ref::hc_mix(X, hc, N, norm, down, up, inj, lr, 1e-6f, &w);
+        // a zero gate is sigmoid 1/2: the mean of the normed streams, halved
+        const float r0 = 1.0f / std::sqrt(30.f / 4 + 1e-6f), r1 = 1.0f / std::sqrt(6.f / 4 + 1e-6f);
+        check(std::fabs(mixed[0] - 0.5f * (1 * r0 + -1 * r1) / 2) < 1e-6f, "mixer: a zero up-projection gates at one half");
+        std::vector<float> Y = X;
+        strata::qwen35::q4ref::hc_combine(Y, hc, N, {1, 1, 1, 1}, w);
+        check(Y[0] == 2 && Y[4] == 0, "combine: a zero injection is a plain residual add on every stream");
+    }
+    std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
+    return g_fail ? 1 : 0;
+}
