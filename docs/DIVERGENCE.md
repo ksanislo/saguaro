@@ -593,11 +593,32 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
      elastic context grow land in their own phases (roadmap P2/P3/P4). Until then the serve loop says the plain
      reason for those control lines instead of the misleading "expected GEN" error, so a server or harness that
      sends one gets the honest "this engine does not run it yet" rather than a parse complaint.
-     Where: the command dispatch in `Serve::run()` (`src/qwen35/q36_engine.cu`). Switch and default: none (the
-     whole path is already behind `SAGUARO_HAVE_QWEN35` and off on gfx906); the refused lines are PAUSE/RESUME,
-     SAVE/RESTORE/PARK/UNPARK and ELASTIC, each answered with an `ERR <verb>: ...` line so the request fails fast.
-     Gain: none - it is a refusal, not a feature; text answers, the engine protocol and the identity gate are
-     untouched.
+      Where: the command dispatch in `Serve::run()` (`src/qwen35/q36_engine.cu`). Switch and default: none (the
+      whole path is already behind `SAGUARO_HAVE_QWEN35` and off on gfx906); the refused lines are
+      SAVE/RESTORE/PARK/UNPARK and ELASTIC, each answered with an `ERR <verb>: ...` line so the request fails fast
+      (PAUSE/RESUME left this list in P3, below; the refusal's shape stayed for the rest).
+      Gain: none - it is a refusal, not a feature; text answers, the engine protocol and the identity gate are
+      untouched.
+ 18. **q36 pause: PAUSE / RESUME / QUIT on the serve wire (roadmap P3).** Why: the server schedules mid-answer
+      priority pauses for every engine that says so on its READY (serve/server.py's fair slices and R122
+      step-asides, GLM's / saguaro-ds4's / hy4's wire); the q36 driver refused PAUSE in 1.3 (entry 17). Now the
+      serve loop answers `READY <ctx> stop pause keepread`: a PAUSE (any of the driver's shapes, classified by
+      `src/qwen35/q36_serve_wire.hpp` as on ds4/mm3, so the stdin reader and `q36_serve_wire_test.cpp` share one
+      rule) arms the same cut a STOP arms - the next token of the answer, the next chunk of a read - and keeps the
+      state with it: the answer stands at the token it wrote, the read keeps what it read (what a q36 STOP already
+      kept and the held-token accounting reports); the request ends `DONE ... cancel` like a cut, the paused note
+      goes to stderr, and the read's own `RESUME <reused>` line before its first PP carries the continue figure the
+      shared server logs after the pause (P124b). A PAUSE arms only the request holding the control lines; batch
+      slots stay BSTOP's business (the Flash-Next-style cut with the slot keep), and no PAUSE/QUIT line is ever
+      answered on stdout - the P01 review's out-of-step ERR shape cannot come back. QUIT ends the engine after the
+      request or window in flight (every driver's close writes STOP + QUIT; before this the engine idled on until
+      the grace killed it). Where: the stdin reader, `Serve::run()` and `Serve::request()`
+      (`src/qwen35/q36_engine.cu`). Switch and default: none beyond `SAGUARO_HAVE_QWEN35` (gfx906 stays off); no
+      env switch - the words on READY are the switch, and an engine built without them is driven as before.
+      Gain: none measured (this is the parity wire, not a speed path); greedy answers stay greedy - a resumed
+      request continues from the kept state, so temperature-0 text is the text the cut answer would have written.
+      Flash-Next's bits and the batch driver's words (`layer_pause`, `slot_keepread`) are untouched: q36 says
+      neither, so a batch read of another engine keeps its old rules.
 
 ## serve + web
 

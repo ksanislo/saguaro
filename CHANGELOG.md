@@ -29,8 +29,16 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   `--batch`, the `vision` section -> `--vision`, the `mtp` draft layer, the model-card sampling). This step restores the
   family's llama.cpp comparison tools from history (`tools/qwen35/`: `q36_lgcmp.py` KL/top-1, `q36_vision_cmp.py`,
   `q36_llama_dump.cpp` - manager-run, never the setup), and makes the q36 driver *refuse cleanly* what 1.3 does not do
-  yet (pause, save/restore/park, elastic context) instead of answering a misleading parse error. It is **not yet offered
-  by the setup**: the catalog row, the `FAMILIES` / `docs/MODELS.md` / README rows and the loader-types test are gated
+  yet (save/restore/park, elastic context) instead of answering a misleading parse error.
+- **Qwen3.6-35B-A3B pause / priority mid-answer (roadmap P3):** the q36 serve loop now says
+  `READY <ctx> stop pause keepread` and takes the same pause wire the other engines use: a `PAUSE` (or `PAUSE keep`)
+  from the server cuts its request on the control lines where a STOP cuts it - at the next token of the answer, at
+  the next chunk of a prompt read - and keeps the state with it, so a paused low-priority answer resumes with the
+  text it would have written (temperature 0) and a paused read keeps what it read, its `RESUME <reused>` line
+  carrying the figure the server's "prompt read continued" log names. `QUIT` ends the engine after the request in
+  flight. Under `--batch` the slots keep Flash-Next's own cut (BSTOP with the slot keep). The card gate is
+  `tools/card_tests/pause.py --mode answer|read` on the manager's box (`docs/DIVERGENCE.md` entry 18). The family is
+  **not yet offered by the setup**: the catalog row, the `FAMILIES` / `docs/MODELS.md` / README rows and the loader-types test are gated
   on landing Strata 0.2.24's current `engine/src/qwen35` and its headers, which this build does not carry - the
   family's manager-run gates are described in `tools/qwen35/README.md`.
 
