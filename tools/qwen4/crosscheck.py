@@ -121,6 +121,7 @@ def main() -> int:
     ap.add_argument("--mtp", action="store_true", help="also check drafting from the file's MTP block (compiled engine)")
     a = ap.parse_args()
     work = a.work or pathlib.Path(tempfile.mkdtemp(prefix="qwen4-xcheck-"))
+    work.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, SAGUARO_QWEN4_PATH="runtime")
     pack_cmd = [sys.executable, str(ROOT / "engines" / "qfn" / "tools" / "iq_pack.py"), "--gguf", str(a.model),
                 "--out", str(a.pack), "--compat-bf16"]
