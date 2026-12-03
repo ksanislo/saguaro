@@ -1280,6 +1280,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       set_tests_properties(dma_batch_registered_parity PROPERTIES TIMEOUT 120)
     endif()
     add_executable(gdn_rec_parity src/prefill/gdn_rec_parity.cu)
+    # gdn_rec_parity.cu includes gdn_chunk_sm75.cuh, which includes the host-rules header
+    # strata/prefill/gdn_chunk_sm75.hpp from include/ - this target links only the CUDA runtime, so like
+    # dma_batch_parity above it needs the include dir itself (strata_prefill's PUBLIC dir is not in its path)
+    target_include_directories(gdn_rec_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(gdn_rec_parity PRIVATE ${_strata_gpu_runtime_target})
     add_test(NAME gdn_rec_parity COMMAND gdn_rec_parity)
     # the prompt path's BF16 products against cuBLAS's own BF16 GEMM, within fp32 rounding (sm_7x runs them on the
