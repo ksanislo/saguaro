@@ -34,6 +34,20 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   on landing Strata 0.2.24's current `engine/src/qwen35` and its headers, which this build does not carry - the
   family's manager-run gates are described in `tools/qwen35/README.md`.
 
+- **Qwen3.6-35B-A3B pictures on by default (intake step 2, roadmap P5):** the family reads pictures through the
+  same model-agnostic `vision-qfn` (llama.cpp's mtmd) as Flash-Next - unsloth's `mmproj-F16.gguf` (a 27-layer ViT
+  with a 2x2 merger, the Flash-Next projector family at the model's output width 2048); the engine lays the
+  encoder's rows over the prompt's `<|image_pad|>` cells and gives every row its 2-D position, interleaved M-RoPE
+  with sections 11 / 11 / 10 as llama.cpp does. Pictures are on by default, the same rule every engine uses: the
+  CPU reader under 24 GB of graphics memory, the card's reader from 24 GB (what you ask for is kept). A GPU reader
+  on a `qwen35moe` config no longer picks up Flash-Next's `--vram-reserve-mib`: this engine has no encoder lending
+  (no `VLEND`, no `--vram-elastic`) and needs none - the server starts the resident reader before the engine sizes
+  its caches (`docs/DIVERGENCE.md` entry 18). Setup fetches the tower pinned by repo, revision and SHA-256
+  (`tools/qfn/download.json`'s `qwen36_vision`), and the P5 card gate is complete again in `tools/qwen35/` (the
+  mtmd dump, the encoder driver and the picture fixtures, restored from history). Text stays byte-identical, the
+  family stays un-offered by the setup until the 0.2.24 intake, and pause/save still answer their clean refusals
+  until P2/P3.
+
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
 - **The release smoke opens the page too, as one line:** every machine's smoke checked the server and the

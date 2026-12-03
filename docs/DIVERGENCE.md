@@ -598,6 +598,27 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
      SAVE/RESTORE/PARK/UNPARK and ELASTIC, each answered with an `ERR <verb>: ...` line so the request fails fast.
      Gain: none - it is a refusal, not a feature; text answers, the engine protocol and the identity gate are
      untouched.
+ 18. **q36 pictures: a resident reader instead of the encoder lending.** Why: roadmap P5 turns this engine's
+     pictures on by default - `--vision` / `GENI`, the encoder's rows over the prompt's `<|image_pad|>`
+     cells, every row with its 2-D position in the interleaved M-RoPE (sections 11 / 11 / 10, as llama.cpp does).
+     Flash-Next keeps room for a GPU reader through its two lending paths (`VLEND`/`VRECLAIM` beside `--batch`
+     slots, and the `--vram-elastic` expert segments); neither exists in this driver, and the roadmap allows a
+     written exception instead of porting them: this engine sizes its expert and KV caches once, from the free
+     VRAM it sees at start, so nothing has to be lent - the server starts the resident, non-elastic reader BEFORE
+     the engine (`Service.load`: the encoder first) and the ~1.2 GB a GPU reader holds (up to 1,024 image tokens)
+     is already gone when the caches size. The one reader rule decides who gets which reader, on every make of
+     card: the CPU reader under 24 GB (no VRAM, seconds a picture), the card's reader from 24 GB, an explicit ask
+     kept (`strata_control/vision_reader.py`, the module setup and serve share; `vision.max_tokens` names the
+     kind's default out loud, GPU 1024 / CPU 300).
+     Where: the `#1322` fallback no longer hands Flash-Next's `--vram-reserve-mib 700` to a `qwen35moe` config
+     (the engine ignores that flag, and the room comes from the start order anyway) - `engine_args` in
+     `engines/qfn/serve/server.py`, re-extracted into `serve/qfn_engine.py`; the tower is unsloth's
+     `mmproj-F16.gguf` (27-layer ViT + 2x2 merger, `qwen3vl_merger` family with its output width at the model's
+     2048), pinned by repo, revision, size and sha256 in `tools/qfn/download.json`'s `qwen36_vision` and fetched
+     by `saguaro.py`'s `q36_vision_*` steps. Switch and default: none - it is the per-config `vision` section,
+     which for this family carries no `elastic` key by design. Gain: none on Flash-Next (its configs keep the
+     reserve fallback - `serve.test_server.PeerDevice`); the picture rows join the pause/save machinery when
+     roadmap P2/P3 land, and those verbs answer the entry-17 refusals until then.
 
 ## serve + web
 
