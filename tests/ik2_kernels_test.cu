@@ -552,10 +552,12 @@ double nvfp4_def(const uint8_t* blocks, size_t v) {
 }
 
 void test_decode() {
+    // (Q2_0 and MXFP4 appended at the end: the earlier cases draw the same values from the shared rng as before)
     const int types[] = {k::kNVFP4, k::kQ8_0, k::kQ5_K, k::kQ6_K, k::kIQ3_XXS, k::kIQ4_XS, k::kQ5_0, k::kQ4_K,
-                         k::kIQ4_NL};
-    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "Q5_0", "Q4_K", "IQ4_NL"};
-    for (int ti = 0; ti < 9; ++ti) {
+                         k::kIQ4_NL, k::kQ2_0, k::kMXFP4};
+    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "Q5_0", "Q4_K", "IQ4_NL", "Q2_0",
+                           "MXFP4"};
+    for (int ti = 0; ti < 11; ++ti) {
         const int type = types[ti], bv = k::block_values(type);
         const size_t bb = k::block_bytes(type), nblk = 777, n = nblk * bv;
         std::vector<uint8_t> raw(nblk * bb);
@@ -572,7 +574,9 @@ void test_decode() {
             if (type == k::kQ5_K) fix(0), fix(2);
             if (type == k::kQ6_K) fix(208);
             if (type == k::kQ4_K) fix(0), fix(2);
-        if (type == k::kIQ3_XXS || type == k::kIQ4_XS || type == k::kQ5_0 || type == k::kIQ4_NL) fix(0);
+        if (type == k::kIQ3_XXS || type == k::kIQ4_XS || type == k::kQ5_0 || type == k::kIQ4_NL || type == k::kQ2_0)
+            fix(0);
+        if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (a moderate power of two)
         }
         std::vector<float> hostv(n);
         k::decode_host(type, raw.data(), n, hostv.data());
@@ -621,7 +625,9 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
         if (type == k::kQ5_K) fix(0), fix(2);
         if (type == k::kQ6_K) fix(208);
         if (type == k::kQ4_K) fix(0), fix(2);
-        if (type == k::kIQ3_XXS || type == k::kIQ4_XS || type == k::kQ5_0 || type == k::kIQ4_NL) fix(0);
+        if (type == k::kIQ3_XXS || type == k::kIQ4_XS || type == k::kQ5_0 || type == k::kIQ4_NL || type == k::kQ2_0)
+            fix(0);
+        if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (a moderate power of two)
     }
     return raw;
 }
@@ -735,8 +741,31 @@ void ggml_iq4_nl(const uint8_t* x, float* y, size_t k) {
         }
     }
 }
+// ggml's dequantize_row_q2_0 (64 values: an F16 d, 16 bytes of 2-bit codes, a value (code - 1) d) and
+// dequantize_row_mxfp4 (32 values: a byte e, d = 2^(e - 127) / 2 with ggml's two denormals, 16 bytes of 4-bit codes
+// of the values 0 1 2 3 4 6 8 12 and their negatives - low nibbles the first 16 values), transcribed
+void ggml_q2_0(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 64; ++i) {
+        const uint8_t* blk = x + i * 18;
+        const float d = h2f_host((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int j = 0; j < 64; ++j) y[i * 64 + j] = (float) ((int) ((blk[2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+    }
+}
+void ggml_mxfp4(const uint8_t* x, float* y, size_t k) {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (size_t i = 0; i < k / 32; ++i) {
+        const uint8_t* blk = x + i * 17;
+        const uint32_t bits = blk[0] < 2 ? 0x00200000u << blk[0] : (uint32_t) (blk[0] - 1) << 23;
+        float d;
+        std::memcpy(&d, &bits, 4);
+        for (int j = 0; j < 16; ++j) {
+            y[i * 32 + j] = (float) kv[blk[1 + j] & 0x0F] * d;
+            y[i * 32 + j + 16] = (float) kv[blk[1 + j] >> 4] * d;
+        }
+    }
+}
 void test_iq_ref() {
-    for (int type : {k::kIQ3_XXS, k::kIQ4_XS, k::kQ5_0, k::kQ4_K, k::kIQ4_NL}) {
+    for (int type : {k::kIQ3_XXS, k::kIQ4_XS, k::kQ5_0, k::kQ4_K, k::kIQ4_NL, k::kQ2_0, k::kMXFP4}) {
         const size_t n = 256 * 333;
         auto raw = rand_blocks(type, n);
         std::vector<float> want(n), got(n);
@@ -746,6 +775,8 @@ void test_iq_ref() {
             case k::kQ5_0: ggml_q5_0(raw.data(), want.data(), n); break;
             case k::kQ4_K: ggml_q4_k(raw.data(), want.data(), n); break;
             case k::kIQ4_NL: ggml_iq4_nl(raw.data(), want.data(), n); break;
+            case k::kQ2_0: ggml_q2_0(raw.data(), want.data(), n); break;
+            case k::kMXFP4: ggml_mxfp4(raw.data(), want.data(), n); break;
         }
         k::decode_host(type, raw.data(), n, got.data());
         char nm[72];
@@ -764,7 +795,10 @@ void test_experts_mv() {
                           {k::kQ5_K, k::kQ5_K, k::kQ6_K, "Q5_K / Q6_K"},
                           {k::kQ8_0, k::kNVFP4, k::kQ6_K, "mixed"},
                           {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4, "IQ3_XXS / NVFP4"},
-                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"}};
+                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"},
+                          {k::kQ2_0, k::kQ2_0, k::kQ2_0, "Q2_0"},
+                          {k::kIQ3_XXS, k::kIQ3_XXS, k::kMXFP4, "IQ3_XXS / MXFP4"},
+                          {k::kQ2_0, k::kMXFP4, k::kNVFP4, "Q2_0 / MXFP4 / NVFP4"}};
     for (const Case& cs : cases) {
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
@@ -964,6 +998,8 @@ void test_mv_blocks() {
         {k::kQ5_K, 513, 4608, "Q5_K N=513"},
         {k::kIQ3_XXS, 1031, 4608, "IQ3_XXS N=1031"},
         {k::kIQ4_XS, 513, 4608, "IQ4_XS N=513"},
+        {k::kQ2_0, 1031, 4608, "Q2_0 N=1031"},
+        {k::kMXFP4, 513, 4608, "MXFP4 N=513"},
     };
     for (const Case& cs : cases) {
         const int N = cs.N, K = cs.K;
