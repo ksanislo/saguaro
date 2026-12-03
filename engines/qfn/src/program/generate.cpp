@@ -13744,7 +13744,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         // 60 s either way; a lost wake-up is identified by name while it is still just a warning.
                         if (limit >= 4 && p.waiting.load() != nullptr &&
                             now - since >= std::chrono::seconds(limit / 2) &&
-                            !p.waiting_said.exchange(true, std::memory_order_relaxed))
+                            !p.waiting_said.exchange(true, std::memory_order_relaxed)) {
                             std::fprintf(stderr, "saguaro serve: no step finished for %lld s, waiting on %s (for "
                                                  "%lld ms) - if it outlives %d s the engine stops (%s, issue #29)\n",
                                          (long long) std::chrono::duration_cast<std::chrono::seconds>(now - since)
@@ -13752,8 +13752,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                                          p.waiting.load(),
                                          (long long) (strata::core::progress_now_ms() - p.waiting_since_ms.load()),
                                          limit, stage_text().c_str());
+                            std::fflush(stderr);
+                        }
                         if (now - since < std::chrono::seconds(limit)) continue;
-                        std::fflush(stderr);
                         if (io_limit > limit && now - io_since < std::chrono::seconds(io_limit)) {
                             // a thrashing host has seconds with almost no reads (one thread waiting on one page while
                             // swap is written): busy within the last 10 s still counts as slow, not stuck (P2003, 46 GB)
