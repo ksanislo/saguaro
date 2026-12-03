@@ -1500,8 +1500,12 @@ __global__ void __launch_bounds__(kThreads) q6k_mmv_kernel(const Jobs J) {
 }
 
 // the switch (default off until the card test: with it off no instruction below runs, mv takes mv_kernel as ever)
-// and the counters that prove it ran (INFO line once, q6k_mmv_taken() for the engine's log)
+// and the counters that prove it ran (INFO line once, q6k_mmv_taken() for the engine's log). set_q6k_mmv is the
+// bench's and the tests' override over the environment (as set_persist is for the persistent grids)
+std::atomic<int> g_q6k_mmv_set{-1};
 bool q6k_mmv_on() {
+    const int s = g_q6k_mmv_set.load(std::memory_order_relaxed);
+    if (s >= 0) return s != 0;
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_DS4_Q6K_MMV");
         if (v == nullptr) v = std::getenv("DS4_Q6K_MMV");   // (the short alias, as the other IQ knobs)
@@ -2778,8 +2782,10 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 }
 
 // the X11 tuned dense Q6_K GEMV: the switch's state and the launches it has taken since process start
-// (taken() > 0 proves the kernel ran; it stays 0 with the switch off, and off is the default)
+// (taken() > 0 proves the kernel ran; it stays 0 with the switch off, and off is the default).
+// set_q6k_mmv(1 / 0): on / off for the calls after it, -1: the environment's again (the bench, tests)
 bool q6k_mmv_enabled() { return q6k_mmv_on(); }
+void set_q6k_mmv(int on) { g_q6k_mmv_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
 unsigned long long q6k_mmv_taken() { return g_q6k_mmv_launches.load(std::memory_order_relaxed); }
 
 bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* tile, cudaStream_t s) {
