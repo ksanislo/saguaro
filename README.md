@@ -37,7 +37,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 
 ## Tested on
 
-| | 4x Tesla T4 | RX 9070 XT | Tesla P40 | Apple M2 Max 32 GB |
+| | 4x Tesla T4 | RX 9070 XT | Tesla P40 | Apple M2 Max |
 | :-- | :-: | :-: | :-: | :-: |
 | Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓ |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | |
