@@ -3,6 +3,10 @@
 // drafter (MTP) block's own pair appended after the trunk's span.  Pure arithmetic - no CUDA - so
 // tests/ling_unit_test.cpp pins it on CPU: granules of a region that stands outside the reservation can never
 // be mapped (the 12-02 T4 smoke died exactly there, ling_model.cu's "could not map a context-cache granule").
+// L9 (--parallel): reserve_span_multi lays out one whole span a conversation - its two ctx-row regions a MLA
+// layer AND its own drafter pair - concatenated into the same reservation; address space is free, backing is
+// per conversation and per granule, so several conversations share one card without reserving several times
+// over in physical memory.  n_conv 1 is exactly the single-span layout below.
 #pragma once
 
 #include <cstddef>
@@ -33,6 +37,9 @@ struct Region {
     uint64_t off = 0;  // bytes from the reservation's base, on a granule bound
     uint64_t cap = 0;  // bytes, granule-rounded
     size_t row = 0;    // cache bytes of one token row
+    friend bool operator==(const Region& a, const Region& b) {
+        return a.off == b.off && a.cap == b.cap && a.row == b.row;
+    }
 };
 
 // Place an MLA layer's two ctx-row regions (lat, then k_pe) after the reservation's span has reached `va`,
@@ -82,6 +89,49 @@ inline Span reserve_span(size_t ctx, size_t lat_row, size_t kpe_row, size_t gran
     }
     s.va = va;
     return s;
+}
+
+// One GPU's whole reservation with `n_conv` conversations living in it (--parallel, L9): conversation c owns
+// regions [c * regions_per_conv, (c + 1) * regions_per_conv) - each conversation its own span of two ctx-row
+// regions a MLA layer and, where this GPU hosts the drafter, its own drafter pair at the span's end (the
+// drafter's recurrent state and hring are per conversation too, so two drafting conversations never write one
+// another's rows).  A single conversation's span is EXACTLY reserve_span's layout, only slid to the span's
+// place; the whole run's `va` is what vmm::reserve gets, and every granule of every region stands inside it.
+struct MultiSpan {
+    std::vector<Region> regions;   // n_conv * regions_per_conv: conversation c's first at c * regions_per_conv
+    uint64_t va = 0;               // bytes to reserve: every region's end at most this
+    size_t regions_per_conv = 0;   // 2 * n_mla + (with_drafter ? 2 : 0)
+    bool with_drafter = false;
+
+    size_t base(int conv) const { return (size_t) conv * regions_per_conv; }
+    // conversation `conv`'s lat region index for its MLA layer `i` (0-based, layer order)
+    size_t lat_of(int conv, int i) const { return base(conv) + (size_t) 2 * (size_t) i; }
+    // conversation `conv`'s drafter lat region index; only where this GPU hosts the drafter
+    int drafter_of(int conv) const {
+        return with_drafter ? (int) (base(conv) + regions_per_conv - 2) : -1;
+    }
+};
+
+inline MultiSpan reserve_span_multi(size_t ctx, size_t lat_row, size_t kpe_row, size_t gran,
+                                    int n_mla, bool with_drafter, int n_conv) {
+    MultiSpan m;
+    m.with_drafter = with_drafter;
+    m.regions_per_conv = (size_t) 2 * (size_t) n_mla + (with_drafter ? 2u : 0u);
+    for (int c = 0; c < n_conv; ++c) {
+        for (int i = 0; i < n_mla; ++i) {
+            Region r[2];
+            mla_pair(m.va, ctx, lat_row, kpe_row, gran, r, &m.va);
+            m.regions.push_back(r[0]);
+            m.regions.push_back(r[1]);
+        }
+        if (with_drafter) {
+            Region r[2];
+            mla_pair(m.va, ctx, lat_row, kpe_row, gran, r, &m.va);
+            m.regions.push_back(r[0]);
+            m.regions.push_back(r[1]);
+        }
+    }
+    return m;
 }
 
 }  // namespace ling::elastic

@@ -2473,9 +2473,11 @@ def setup_family(cfg: dict) -> str:
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
-# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark) and Qwen3.8-Flash-Next's (saguaro-qfn: the config's
-# top-level "parallel": N, which its server turns into the engine's --batch N: up to N conversations decode together)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qfn")
+# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark), Ling-3.2-air's (maya-ling --parallel, L9: a
+# span of the elastic context cache each, their steps interleaved - one GPU for now) and Qwen3.8-Flash-Next's
+# (saguaro-qfn: the config's top-level "parallel": N, which its server turns into the engine's --batch N: up to N
+# conversations decode together)
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "ling", "qfn")
 
 
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
@@ -2485,7 +2487,7 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
         model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN,
                  "ernie": ERNIE}.get(family, Q.SHOWN.get(family, family))
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and "
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Ling-3.2-air and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
@@ -10672,7 +10674,7 @@ def ling_about() -> str:
             "in VRAM computed from RAM, the rest read from the SSD; tool calls, "
             "thinking on or off, up to a 256K context, MTP drafting where the file has the model's draft block "
             "(measured once on this PC), pictures (its vision file, 0.9 GB, downloaded with the model; not with "
-            "--no-vision); one answer at a time.")
+            "--no-vision); several conversations at once (--parallel, one GPU, where its card backs their caches).")
 
 
 def ling_choose_quant(a, pc: dict, prev: dict) -> str | None:
@@ -10785,6 +10787,28 @@ LING_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--ram-cap-gib", "--prefill-
                    "--restore-dir", "--restore-dir-max-mb")
 
 
+def ling_parallel(a, prev_args: list, vrams: list[float], ctx: int, kv: str,
+                  quant: str | None = None, gguf_gib: float | None = None) -> int:
+    """Ling-3.2-air's --parallel (L9): what was given now, what the config before wrote, else 1 (nothing written).
+    More than one stands only on the engine's shape for it: ONE GPU whose card backs that many full-context
+    conversation caches beside the expert pool (tools/ling_fit.py's max_parallel - every conversation keeps its
+    span of the elastic context cache, and the caches come out of the pool's share).  A number that does not fit
+    is refused with the one that does; the engine itself says so at its start when the card runs with the elastic
+    cache off, with --tp or over a layer split."""
+    par = int(getattr(a, "parallel", None) or flag_value([str(x) for x in prev_args], "--parallel") or 1)
+    if par <= 1:
+        return 1
+    if len(vrams) != 1:
+        fail(f"--parallel {par} on {LING_SHOWN} runs on one GPU for now: every conversation keeps its own span of "
+             "one card's elastic context cache", "set up on a single GPU, or drop --parallel")
+    room = LINGF.max_parallel(vrams, ctx, kv, quant, gguf_gib=gguf_gib)
+    if par > room:
+        fail(f"--parallel {par} does not fit {LING_SHOWN} at {context_label(ctx)}: each conversation holds its "
+             "whole context's cache on the card, and this one leaves no expert pool for that many",
+             f"--parallel {room} fits at {context_label(ctx)}; a shorter --context or --kv q8 fits more")
+    return par
+
+
 def ling_drafting(a, prev_args: list) -> str:
     """The engine's --drafting from the setup's: off by hand; mtp by hand (on, not measured); else auto - measured
     once on this PC at the engine's first start and kept in its calibration file (another model's dfly2 / measure,
@@ -10854,6 +10878,14 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     args += ["--restore-dir", str(d / LING_DIR / "restore-points")]
     if LING_PROFILE.is_file():
         args += ["--profile", str(LING_PROFILE)]
+    # --parallel (L9): the conversations to run at once, where this single card backs their caches beside the
+    # expert pool (tools/ling_fit.py's max_parallel; ling_parallel refuses a number that does not fit).  Given
+    # now with --parallel, or kept from the config before; nothing written for one (the engine's default).
+    par = ling_parallel(a, [str(x) for x in (prev.get("args") or [])],
+                        [float(g.get("vram_gb") or 0) for g in pc.get("gpus") or []],
+                        ctx, LINGF.normalize_kv(kv), quant_name)
+    if par > 1:
+        args += ["--parallel", str(par)]
     kept = keep_args(old.get("args") or [], args, LING_KEPT_FLAGS)
     inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
@@ -10990,6 +11022,10 @@ def set_up_ling(a, prev: dict) -> Path | None:
                        "auto": "auto - where the file has the model's draft block, the engine measures once at its "
                                "first start on this PC whether drafting makes answers faster, and keeps the result"
                        }[drafting])
+    par = ling_parallel(a, prev_args, vrams, ctx, kv, quant_name, gguf_gib)
+    if par > 1:
+        ok(f"answers at once: {par} (--parallel: every conversation its own span of the elastic context cache, "
+           "their steps interleaved; one GPU for now)")
     ok(f"model folder: {d}")
 
     llama = tools_step(a)                              # 3

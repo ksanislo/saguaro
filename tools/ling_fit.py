@@ -317,6 +317,45 @@ def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: s
     }
 
 
+# --parallel N (L9): maya-ling binds every conversation to its own span of the elastic context cache - backed
+# rows and all - on ONE GPU (the engine refuses --tp and the layer split for it).  What a conversation costs the
+# card at its full context is its MLA rows + the drafter's pair + its KDA state.  Those rows come out of the SAME
+# VRAM the single-conversation plan gave the expert pool, and a 128B MoE needs that pool resident to answer fast -
+# so the running conversations' caches are bounded to a share of it (MiniMax's rule, MM3_PARALLEL_VRAM_SHARE),
+# the rest kept for experts; the elastic cache backs a conversation deeper only as far as it is read, and what is
+# not read costs nothing, so this worst-case (full-context) bound is the honest one the menu offers.
+PARALLEL_MAX = 8            # (the count every engine's menu stops at, as saguaro-ik2's kParMax)
+PARALLEL_CONV_SHARE = 1 / 3
+PARALLEL_POOL_MIN_GIB = 0.5   # (never leave the expert pool under this: the card says so and the menu offers 1)
+
+
+def conv_gib(ctx: int, kv: str = DEFAULT_KV) -> float:
+    """What ONE MORE conversation costs the card at full context: its MLA + drafter KV rows and its KDA state."""
+    return kv_gib(ctx, kv, include_mtp=True) + KDA_STATE_GIB
+
+
+def max_parallel(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: str | None = None,
+                 reserve_gb: float = 0.0, gguf_gib: float | None = None,
+                 experts_gib: float | None = None) -> int:
+    """The conversations --parallel may offer at this context (L9): 1 where the trunk does not fit or the machine
+    is not the engine's one-GPU shape (it refuses --tp / a layer split at --parallel), else as many full-context
+    conversations as fit in PARALLEL_CONV_SHARE of the single plan's expert-pool budget - the first one is already
+    counted in the trunk, so the share buys the EXTRA ones - keeping at least PARALLEL_POOL_MIN_GIB for experts,
+    capped at PARALLEL_MAX."""
+    gbs = [float(vram_gbs)] if isinstance(vram_gbs, (int, float)) else [float(x) for x in vram_gbs]
+    if len(gbs) != 1:
+        return 1   # (maya-ling --parallel runs on one GPU for now: the layer split is not bound per conversation)
+    p = plan(gbs, ctx, kv, quant, reserve_gb=reserve_gb, gguf_gib=gguf_gib, experts_gib=experts_gib)
+    if not p["fits_trunk"]:
+        return 1
+    budget = p["per_gpu"][0]["free_before_pool_gib"] - HEADROOM_GIB   # (what the pool got for one conversation)
+    extra = conv_gib(ctx, kv)
+    if extra <= 0.0 or budget <= PARALLEL_POOL_MIN_GIB:
+        return 1
+    room = min(budget * PARALLEL_CONV_SHARE, budget - PARALLEL_POOL_MIN_GIB) / extra   # (conversations the share backs)
+    return max(1, min(PARALLEL_MAX, 1 + int(room)))
+
+
 def recommended_context(vram_gbs: list[float] | float, kv: str = DEFAULT_KV, quant: str | None = None) -> int:
     """Choose default context that leaves healthy VRAM room for experts (524,288 and 1,048,576 - the elastic
     ceiling, past the trained reach - stay available as options: with the K/V elastic none of them costs a start

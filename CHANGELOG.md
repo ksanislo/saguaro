@@ -142,6 +142,19 @@ Based on Project Maya v1.1.90 and Saguaro 1.2.7. Draft of what is on dev since t
   marker. It joins them now: the id, and the text too (a model past its trained length can spell such a marker out
   of ordinary pieces, the case GLM's `<|user|>` has) - the answer ends at the marker and finishes `stop`, and a `<|`
   that is not the marker still reaches the client.
+- **Ling-3.2-air answers several conversations at once (`--parallel`, L9):** the last NVIDIA engine without it.
+  `READY ... multi=<n>`; every conversation holds its own span of the elastic context cache - its MLA rows, its
+  drafter cache, its recurrent states, its rope level and its CUDA graphs (the drafter's pair is laid out per
+  conversation too) - on one GPU, and switching is a pointer swap: no cache row moves, a conversation stands where
+  its last piece or token left it. `GEN` carries `rid=<id>` and the request's own lines come back tagged
+  (`T/PP/DONE/ERR <rid>`); `STOP <rid>` ends one request and `PAUSE <rid> [keep]` cuts it with the solo keep rule
+  (a cut read stands at its deepest prefix-matching restore point, the conversation keeps what it wrote). Prompt
+  reads go in pieces (`SAGUARO_LING_READ_PIECE`, 4096) between the other conversations' steps, so a long prompt no
+  longer holds every answer. The solo path with `--parallel 1` is the loop that ran before, and its PP lines now
+  carry the parity pair `new_read=` / `read_ms=` like every other engine's. The setup and the Models page offer it
+  where `tools/ling_fit.py`'s `max_parallel` says the card backs the caches beside its expert pool (24 GB class:
+  8 conversations at 32K, 3-4 at the full 262K; an 8 GB card at 131K stays at one); the engine says its line and
+  refuses `--parallel` above one without the elastic cache, with `--tp` or over a layer split.
 
 ### Saguaro 1.2.7 (2026-12-02)
 

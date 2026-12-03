@@ -497,18 +497,22 @@ class LingPauseWords(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
     def test_the_words_of_the_ready_line_are_the_ones_ling_prints(self):
-        # the READY line: `pause` always, `keepread` only where restore points exist (the words are the truth)
-        self.assertIn('std::printf("READY %d stop pause%s\\n", model.max_ctx(), '
-                      '(max_snaps > 0 || !rdir.empty()) ? " keepread" : "");', LING_SRC)
-        self.assertIn('"saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)\\n"',
+        # the READY line: `pause` always, `multi=<n>` with --parallel (L9), `keepread` only where restore points
+        # exist (the words are the truth) - built as one string, printed with its \n
+        self.assertIn('ready_word += std::to_string(model.max_ctx()) + " stop pause";', LING_SRC)
+        self.assertIn('if (nconv > 1) ready_word += " multi=" + std::to_string(nconv);', LING_SRC)
+        self.assertIn('if (max_snaps > 0 || !rdir.empty()) ready_word += " keepread";', LING_SRC)
+        self.assertIn('"saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)%s\\n"',
                       LING_SRC)
-        # the reader: PAUSE / PAUSE keep arm the cut through the stop flag (GLM's wire), the parse lives in the
-        # host-testable header the stdin reader calls
+        # the reader: PAUSE / PAUSE keep (and the multi forms PAUSE <rid> [keep]) arm the cut through the stop
+        # flag (GLM's wire), the parse lives in the host-testable header the stdin reader calls
         self.assertIn('#include "ling_serve_wire.hpp"', LING_SRC)
         self.assertIn('ling::wire::classify_control_line', LING_SRC)
-        self.assertIn('l == "PAUSE" || l == "PAUSE keep"', LING_WIRE)
+        self.assertIn('if (l == "PAUSE") return {Control::Pause, false, 0};', LING_WIRE)
+        self.assertIn('if (rest == "keep") return {Control::Pause, true, 0};', LING_WIRE)
         # the cut read keeps its deepest restore point; the cut answer keeps the live conversation (its log says so)
-        self.assertEqual(LING_SRC.count("ling::sys::deepest_prefix_snap"), 2)   # (reuse, and the cut read's keep)
+        self.assertEqual(LING_SRC.count("ling::sys::deepest_prefix_snap"), 4)   # (solo's reuse and cut keep,
+        #  and the multi loop's two: the admitted read's restore and its cut read's keep)
         self.assertIn("ling pause: read cut; the conversation stands at its %zu-of-%zu restore point\\n", LING_SRC)
         self.assertIn("ling pause: answer cut at %d written tokens; the conversation stands at %zu\\n", LING_SRC)
         # the shared fatal handler (include/maya/platform/fatal_trace.hpp): installed at main's start, as the
@@ -542,6 +546,22 @@ class LingPauseWords(unittest.TestCase):
         try:
             self.assertTrue(eng.can_pause)
             self.assertTrue(eng.keeps_stopped_read)     # (the fallback's doing, not Ling's word: said honestly)
+        finally:
+            eng.close()
+
+    def test_the_multi_word_gives_the_engine_places(self):
+        """L9: `READY ... multi=<n>` is the same start loop's parse (serve/server.py:1725): the FIFO gets n places
+        and requests go out tagged rid=<id>; without the word the engine holds one conversation, as before."""
+        eng = self.start_engine("131072 stop pause multi=2 keepread")
+        try:
+            self.assertEqual(eng.multi, 2)
+            self.assertTrue(eng.can_pause)
+            self.assertTrue(eng.keeps_stopped_read)     # (keepread: the word, solo's rule unchanged beside multi)
+        finally:
+            eng.close()
+        eng = self.start_engine("131072 stop pause keepread")
+        try:
+            self.assertEqual(eng.multi, 0)              # (no word: one conversation, the PAUSE/STOP stay bare)
         finally:
             eng.close()
 
