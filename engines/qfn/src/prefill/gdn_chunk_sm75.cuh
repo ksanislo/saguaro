@@ -22,8 +22,8 @@
 // products the q rows' space takes the chunk's T, P (non-zero tiles only), gamma and beta of the block's three heads.
 // gdn_chunk_prep_hl_kernel = gdn_chunk_prep_kernel's math with T and P written as scaled hi/lo tiles (+ their scales).
 // The scan is bound by its registers (the state slice is 64 of 168 a thread): every extra live value spills, so the
-// next chunk's rows are not loaded ahead.  T4, T = 8192, one layer (bench/gdn-turing/gdn_t_bench.cu): prep 1.8 ms +
-// scan 8.5 ms against gdn_rec_kh_kernel's 17-18 ms.
+// next chunk's rows are not loaded ahead.  T4, T = 8192, one layer: prep 1.8 ms + scan 8.5 ms against
+// gdn_rec_kh_kernel's 17-18 ms (strata's gdn_t_bench; the shipped timing harness is gdn_rec_parity --bench).
 
 #include "strata/prefill/gdn_chunk_sm75.hpp"   // the host rules: kGdnChunkedMin, the cc gate, the take rule
 

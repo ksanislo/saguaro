@@ -163,9 +163,10 @@ Files changed on this branch: `engines/qfn/include/strata/prefill/gdn_chunk_sm75
    first by the dispatch (and falls through to the sm75 kernel if it cannot launch).
    Intended as the long-term precedence? (The sm80 FP32 kernel is numerically closer;
    the sm75 one is hi/lo.) The header and test state the order; nothing decides it.
-4. The `.cuh` header comment cites `bench/gdn-turing/gdn_t_bench.cu`, which never
+4. The `.cuh` header comment cited `bench/gdn-turing/gdn_t_bench.cu`, which never
    landed in this repo (strata-local bench); `gdn_rec_parity --bench` is the shipped
-   timing harness. Drop the stale citation next time the file is touched?
+   timing harness. Resolved in the review fix round: the stale path is gone from the
+   comment, the recorded times stay, the shipped harness is named instead.
 5. `pool_tasks_test` / `pool_cores_test` fail on this container's NUMA shape (pre-
    existing, unrelated). If CI boxes share it, they deserve the same skip rule the
    house uses elsewhere; out of X6's scope, flagged for the record.
