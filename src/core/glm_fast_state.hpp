@@ -37,6 +37,14 @@
 #include <sched.h>
 #endif
 
+// (G21 review) the streamed ring's backing floor IS the resolve's block: one clock sweep step must never see a slot
+// twice, so if glmf::kKvResolveBlock ever changes, glm_kv_ring_backed's floor must change with it.  The host-side
+// copy lives in glm_memory.hpp (the CPU tests read it without a CUDA toolkit), so the link is pinned here, where
+// both headers are in.
+static_assert(maya::core::glmfast::kGlmKvRingStartSlots == (int64_t) maya::kernels::glmf::kKvResolveBlock,
+              "kGlmKvRingStartSlots mirrors kKvResolveBlock (glm_kv_stream.hpp): one clock sweep step, one slot a "
+              "thread - the ring's backed floor must never sit below the resolve block");
+
 namespace maya::core {
 namespace glmfast {
 inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {

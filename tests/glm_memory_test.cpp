@@ -142,7 +142,8 @@ static void check_pool_rows() {
 // never see a slot twice), steps in whole SAGUARO_GLM_ELASTIC_STEP pages, and never passes the ring's capacity.
 static void check_kv_ring_backed() {
     using namespace maya::core::glmfast;
-    assert(kGlmKvRingStartSlots == 1024);   // (== glmf::kKvResolveBlock; the resolve could not be smaller)
+    assert(kGlmKvRingStartSlots == 1024);   // (== glmf::kKvResolveBlock, pinned by glm_fast_state.hpp's static_assert;
+                                            //  the resolve could not be smaller)
     assert(kGlmKvRingStepPositions == 4096);
     // the house geometry: a slot is the indexer's pool (64 positions), a step covers 64 slots, ring 4096 slots
     assert(glm_kv_ring_backed(0, 64, 4096, 4096) == 1024);        // an empty conversation: the resolve's floor

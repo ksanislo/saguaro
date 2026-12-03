@@ -429,7 +429,9 @@ inline uint64_t glm_hip_alloc_step(uint64_t min_gran) {
 // ELASTIC_STEP pages, exactly like seq_grow steps the other growing regions.  Pure arithmetic, checked without
 // a card in tests/glm_memory_test.cpp.
 inline constexpr int64_t kGlmKvRingStartSlots = 1024;        // (mirrors glmf::kKvResolveBlock, glm_kv_stream.hpp:
-                                                             //  one clock sweep step must never see a slot twice)
+                                                             //  one clock sweep step must never see a slot twice;
+                                                             //  the GPU builds pin the equality with a static_assert
+                                                             //  in glm_fast_state.hpp, where both headers are in)
 inline constexpr int64_t kGlmKvRingStepPositions = 4096;     // (SAGUARO_GLM_ELASTIC_STEP's default, glm_multi.cu)
 inline int64_t glm_kv_ring_backed(int64_t pos, int kpool, int64_t ring_slots, int64_t step_positions) {
     if (ring_slots <= 0) return 0;
