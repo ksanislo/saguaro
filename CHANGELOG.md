@@ -25,6 +25,16 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
 - **The dashboard draws its bars again by default:** the braille graphs 1.2.8 made the default are one key away
   (`b`); the plain `top`-style monitor keeps its braille.
+- **GLM: the idle link carries the conversation's experts (`SAGUARO_GLM_IDLE_PREFETCH`, off):** the per-conversation
+  shadow/alloc preload (`CONV_PREFETCH`) moves experts at token boundaries, beside a prompt read and at its start - but
+  between turns no boundary fires at all, the link sits idle for seconds, and a resumed conversation pays its misses
+  again on the read's critical path. With the switch on, a card whose route ring has been quiet (its compute saturates
+  it, or nothing runs) streams the target's RAM-resident experts into FREE VRAM slots itself - never a victim, no table
+  edit (the copy goes live at the next boundary's landing step, unchanged), never beside a prompt read, from the card's
+  one link bucket shared with the boundary preload. Answers change nothing by construction - a hand moves bytes
+  earlier, never chooses which expert computes a token; the rules are CPU-tested (`tests/glm_live_pf_test.cpp`); the
+  engine says the switch at start and counts passes, copies and MiB in `glm idle prefetch:` lines and the existing
+  `glm conv: ... preload` report.
 - **The release smoke opens the page too, as one line:** every machine's smoke checked the server and the
   engine but never opened the web page, so a page that throws on load shipped unnoticed (1.2.2 is the
   precedent). `python3 tools/card_tests/page_load.py http://127.0.0.1:<port>` opens the chat page in a
