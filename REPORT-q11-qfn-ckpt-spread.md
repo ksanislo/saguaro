@@ -128,12 +128,13 @@ Wiring:
   default), which is what a `--session-dir` box actually restarts into - pre-selected `session_deepest_checkpoint`'s
   ONE checkpoint, so the spread branch of `session_checkpoint_indexes`/`picks_of` was unreachable there and a long
   conversation restored after a restart came back with the one checkpoint §1.4's "same hole, deeper" describes.
-  `disk_checks_of` (`src/program/generate.cpp:11225`) now picks the set at both call sites, asked through the same
+  `disk_checks_of` (`src/program/generate.cpp:11234`) now picks the set at both call sites, asked through the same
   RAM preflight a SAVE runs (`SessionSaveLive` of the place being written, `--conversation-cache-min-free-mib`
   floor); when the host cannot hold ~T/spacing checkpoints the file still gets the deepest one alone - what these two
   writers wrote before, so a low-RAM spill never loses a conversation to the fix - with one line saying so. A
-  layer-split park's spill is unchanged: while that park runs its chain lives in the split, so its spill writes the
-  live state alone, checkpoints included none, exactly as before.
+  layer-split park's spill *after its split* is unchanged: `conversation_checkpoints_split` has moved the chain into
+  the per-stage lists by then, so that spill writes the live state without checkpoints, as it did before (the one
+  taken before the split, and every single-stage spill, do carry the set).
 
 Memory, why 32768 and why linear: a conversation of T tokens keeps ~T/32768 + 2 points, i.e. ~118 MB per 32K tokens
 - 208K tokens: 8 points ~ 945 MB on top of that conversation's ~3 GB parked image (+20%; the log's entry 3 parked at
