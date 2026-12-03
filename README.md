@@ -35,7 +35,7 @@ git clone https://github.com/ksanislo/saguaro.git && cd saguaro
 
 Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [setup guide](docs/SETUP.md).
 
-## Runs here on
+## Tested on
 
 | | 4x Tesla T4 | RX 9070 XT | Tesla P40 | Apple M2 Max 32 GB |
 | :-- | :-: | :-: | :-: | :-: |
@@ -47,7 +47,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | Ling-3.2-air | ✓ | ✓ | ✓ | |
 | ERNIE-5.5-Flash | | ✓ | | |
 
-<sub>Our test machines, run before every release - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
+<sub>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
 
 <details>

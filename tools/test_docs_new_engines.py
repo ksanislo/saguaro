@@ -28,7 +28,7 @@ class Docs(unittest.TestCase):
         for ident in ("hy4-flash-maya-s", "hy4-flash-maya-xs", "hy4-flash-maya-m", "hy4-flash-maya-l", "inkling-2-mini"):
             self.assertIn(ident, PAGES["docs/MODELS.md"])       # (the ids are listed on the Models page)
             self.assertIsNotNone(Q.resolve(ident))
-        self.assertIn("](docs/MODELS.md)", PAGES["README.md"])  # (the README's Runs here on sends the reader there)
+        self.assertIn("](docs/MODELS.md)", PAGES["README.md"])  # (the README's Tested on sends the reader there)
 
     def test_speeds_are_the_measured_ones(self):
         hy4 = PAGES["docs/HY4-FLASH.md"]
