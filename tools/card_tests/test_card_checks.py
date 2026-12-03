@@ -280,6 +280,22 @@ class SaveRestoreParsing(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("read it back", line)
 
+    def test_a_save_gate_is_named_not_just_missed(self):
+        # hy4 with --kv-streaming on ignores HY4_SLOT_DIR (src/hy4/hy4_main.cpp:983) and says so at the
+        # load - the FAIL must name those words, not blame the restart
+        gate = ("saguaro hy4 sessions: conversations are not saved with KV streaming or a drafter "
+                "loaded (HY4_SLOT_DIR ignored)\n")
+        ev = save_restore.readback_evidence(gate, "")
+        self.assertIn("SLOT_DIR ignored", ev["gate_line"])
+        self.assertIsNone(ev["read_line"])
+        res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",
+               "turn2_tail": "b", "cached_tokens": 0, "read_line": None, "save_line": None,
+               "gate_line": ev["gate_line"], "slot_files": 0}
+        ok, line = save_restore.save_verdict(res)
+        self.assertFalse(ok)
+        self.assertIn("saves no conversations", line)
+        self.assertIn("HY4_SLOT_DIR ignored", line)
+
     def test_cached_tokens_zero_fails_even_with_the_line(self):
         res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",
                "turn2_tail": "b", "cached_tokens": 0,

@@ -41,11 +41,15 @@ TURN2 = "Now in five words."
 READBACK_RE = re.compile(r"read back a saved conversation of (\d+) tokens in ([\d.]+) s")
 QFN_READ_RE = re.compile(r"sessions: (?:reading .*? back from disk|switched to .*? from disk)")
 QFN_SAVE_RE = re.compile(r"sessions: saved .*? to disk")
+# the engines' own save gates say why they ignore the slot folder: hy4 with KV streaming or a drafter
+# (src/hy4/hy4_main.cpp:983), mm3 with --tp or the drafter (src/mm3/mm3_state_gate.hpp:31-32) - both
+# end their note with "<FAMILY>_SLOT_DIR ignored"
+GATE_RE = re.compile(r"SLOT_DIR ignored")
 
 
 def readback_evidence(engine_log: str, serve_log: str) -> dict:
     """The save and the read-back as the logs say them (recorded snippets are what the CPU test feeds this)."""
-    out = {"read_line": None, "save_line": None}
+    out = {"read_line": None, "save_line": None, "gate_line": None}
     for log in (engine_log, serve_log):
         m = list(READBACK_RE.finditer(log)) or list(QFN_READ_RE.finditer(log))
         if m and out["read_line"] is None:
@@ -53,6 +57,11 @@ def readback_evidence(engine_log: str, serve_log: str) -> dict:
         m = list(QFN_SAVE_RE.finditer(log))
         if m and out["save_line"] is None:
             out["save_line"] = m[-1].group(0)
+        if out["gate_line"] is None:
+            for ln in log.splitlines():
+                if GATE_RE.search(ln):
+                    out["gate_line"] = ln.strip()
+                    break
     return out
 
 
@@ -64,7 +73,12 @@ def save_verdict(res: dict) -> tuple:
     if not res["turn2_answered"]:
         bad.append("turn 2 after the restart did not answer")
     if res["read_line"] is None:
-        bad.append("no 'read back a saved conversation' line - the restart did not read it back")
+        if res.get("gate_line"):
+            # the engine said at the load it saves nothing (KV streaming / drafter / --tp): name its
+            # words instead of blaming the restart
+            bad.append(f"the engine says it saves no conversations: {res['gate_line'][:160]}")
+        else:
+            bad.append("no 'read back a saved conversation' line - the restart did not read it back")
     if not res["cached_tokens"]:
         bad.append("turn 2's usage carries no cached_tokens - the prompt was read again, not restored")
     line = (f"turn 1 {res['turn1_tokens']} prompt tokens answered {res['turn1_tail']!r}; turn 2 after the "
@@ -112,7 +126,8 @@ def main(argv: list) -> int:
               f"saved conversations in {slot}, out {out}", flush=True)
         srv = cardrun.CardServer(cfg_path, a.port, out)
         res = {"turn1_answered": False, "turn2_answered": False, "turn1_tokens": 0, "turn1_tail": "",
-               "turn2_tail": "", "cached_tokens": 0, "read_line": None, "save_line": None, "slot_files": 0}
+               "turn2_tail": "", "cached_tokens": 0, "read_line": None, "save_line": None,
+               "gate_line": None, "slot_files": 0}
         srv.start()
         srv.wait_ready()
         model = cardrun.model_id(a.port)
@@ -133,7 +148,7 @@ def main(argv: list) -> int:
         ans2, _, cached = cardrun.answer_of(r2)
         res["turn2_answered"], res["turn2_tail"], res["cached_tokens"] = bool(ans2), ans2[-40:], cached
         ev = readback_evidence(srv.read_engine_log(), srv.read_serve_log())
-        res["read_line"], res["save_line"] = ev["read_line"], ev["save_line"]
+        res["read_line"], res["save_line"], res["gate_line"] = ev["read_line"], ev["save_line"], ev["gate_line"]
         slot_dir = Path(slot)
         res["slot_files"] = len(list(slot_dir.glob("*"))) if slot_dir.is_dir() else 0
     except Exception as e:
