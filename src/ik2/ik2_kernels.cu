@@ -5679,9 +5679,16 @@ __global__ void rnn_gates_kernel(const float* proj, const float* bias, int R, fl
 constexpr int kArgmaxMaxPartials = 1024;
 __device__ float g_argmax_v[kArgmaxMaxPartials];
 __device__ int g_argmax_i[kArgmaxMaxPartials];
+__device__ float g_lse_m[kArgmaxMaxPartials];   // (argmax_gemv_i8 with conf: a block's largest logit and the sum of
+__device__ float g_lse_s[kArgmaxMaxPartials];   //  exp(logit - largest) over its tokens)
 
 __device__ __forceinline__ void argmax_better(float v, int i, float& best, int& idx) {
     if (v > best || (v == best && i < idx)) best = v, idx = i;
+}
+
+__device__ __forceinline__ void lse_merge(float om, float os, float& m, float& s) {
+    if (om > m) s = s * expf(m - om) + os, m = om;
+    else s += os * expf(om - m);
 }
 
 __device__ __forceinline__ void argmax_block_reduce(float& best, int& idx) {
@@ -5847,7 +5854,8 @@ __global__ void argmax_gemv_f16_part_kernel(const uint16_t* W, int ld, const flo
 // the bytes a draft of the drafter's Markov head reads (51 MB where the FP16 table is 103).  A thread 8 columns.
 __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld, const float* __restrict__ xs,
                                            const float* __restrict__ base, const uint16_t* __restrict__ bias_f16, int R,
-                                           int n, const int* par, int pos_off, float cap) {
+                                           int n, const int* par, int pos_off, float cap, bool want_conf,
+                                           const int* ids) {
     extern __shared__ float sx[];
     for (int r = threadIdx.x; r < R; r += blockDim.x) sx[r] = xs[r];
     __syncthreads();
@@ -5856,8 +5864,14 @@ __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld,
     const bool noisy = inv_t != 0.0f;
     const int npos = par ? par[0] + pos_off : 0;
     const uint64_t salt = par ? ((uint64_t) (uint32_t) par[2] | ((uint64_t) (uint32_t) par[3] << 32)) : 0ull;
+    float lm = -1e30f, lsum = 0.0f;   // (want_conf: the logits' log-sum-exp, a thread's part)
     auto score = [&](float l, int v) {
-        return noisy ? cap * tanhf(l / cap) * inv_t + gumbel_noise(salt, npos, v) : l;
+        const float lt = noisy ? cap * tanhf(l / cap) * inv_t : l;
+        if (want_conf) {
+            if (lt > lm) lsum = lsum * expf(lm - lt) + 1.0f, lm = lt;
+            else lsum += expf(lt - lm);
+        }
+        return noisy ? lt + gumbel_noise(salt, npos, ids ? ids[v] : v) : l;   // (ids: the token a row is)
     };
     const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
     const int gstride = gridDim.x * blockDim.x;
@@ -5895,8 +5909,36 @@ __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld,
         for (int r = 0; r < R; ++r, wr += ld) d = fmaf((float) __ldg(wr), sx[r], d);
         argmax_better(score(d + __ldg(base + v) + h2f(__ldg(bias_f16 + v)), v), v, best, idx);
     }
+    if (want_conf) {
+        __shared__ float cm[128], cs[128];
+        cm[threadIdx.x] = lm, cs[threadIdx.x] = lsum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float m = -1e30f, s = 0.0f;
+            for (int j = 0; j < (int) blockDim.x; ++j) lse_merge(cm[j], cs[j], m, s);
+            g_lse_m[blockIdx.x] = m, g_lse_s[blockIdx.x] = s;
+        }
+    }
     argmax_block_reduce(best, idx);
     if (threadIdx.x == 0) g_argmax_v[blockIdx.x] = best, g_argmax_i[blockIdx.x] = idx;
+}
+
+// the drafter's probability of the token argmax_gemv_i8 took (its softmax over the vocabulary - a sampled draft:
+// of the logits over the temperature, the token's noise taken off again), from the blocks' partials
+__global__ void argmax_conf_kernel(int n_partials, const int* par, int pos_off, float* conf, const int* ids) {
+    float m = -1e30f, s = 0.0f, best = -INFINITY;
+    int idx = 0x7fffffff;
+    for (int j = 0; j < n_partials; ++j) {
+        lse_merge(g_lse_m[j], g_lse_s[j], m, s);
+        argmax_better(g_argmax_v[j], g_argmax_i[j], best, idx);
+    }
+    const float inv_t = par ? __int_as_float(par[4]) : 0.0f;
+    float lt = best;
+    if (inv_t != 0.0f) {
+        const uint64_t salt = (uint64_t) (uint32_t) par[2] | ((uint64_t) (uint32_t) par[3] << 32);
+        lt = best - gumbel_noise(salt, par[0] + pos_off, ids ? ids[idx] : idx);
+    }
+    *conf = s > 0.0f ? fminf(1.0f, expf(lt - m) / s) : 0.0f;
 }
 
 __global__ void argmax_final_kernel(int n_partials, int stride_partials, int* out) {
@@ -8580,7 +8622,7 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 }
 
 void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
-                    int* out, cudaStream_t s, const int* par, int pos_off, float cap) {
+                    int* out, cudaStream_t s, const int* par, int pos_off, float cap, float* conf, const int* ids) {
     if (n <= 0) return;
     if ((ld & 7) || ((uintptr_t) W & 7) || ((uintptr_t) base & 15) || ((uintptr_t) bias_f16 & 15) || R > 4096) {
         std::fprintf(stderr, "ik2::k::argmax_gemv_i8: a table, base or bias not aligned, or rank %d\n", R);
@@ -8588,8 +8630,9 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
     }
     const int B = std::min(512, std::max(2, ((n >> 3) + 127) / 128));
     argmax_gemv_i8_part_kernel<<<B, 128, (size_t) R * sizeof(float), s>>>(W, ld, xs, base, bias_f16, R, n, par, pos_off,
-                                                                          cap);
+                                                                          cap, conf != nullptr, ids);
     check("argmax_gemv_i8_part");
+    if (conf) argmax_conf_kernel<<<1, 1, 0, s>>>(B, par, pos_off, conf, ids);
     argmax_final_kernel<<<1, 256, 0, s>>>(B, 1, out);
     check("argmax_gemv_i8_final");
 }
