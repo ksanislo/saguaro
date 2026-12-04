@@ -903,7 +903,8 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # SAGUARO_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT SAGUARO_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
+  # (+ the DFlash2 block drafter for Qwen4: q36_dflash.cu, its host loader q36_dflash_load.cpp)
+  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_dflash.cu src/qwen35/q36_dflash_load.cpp)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   if(SAGUARO_NATIVE_EXPERTS)
@@ -911,6 +912,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
     target_compile_definitions(strata_qwen35 PRIVATE SAGUARO_Q36_CPU_POOL=1)
   endif()
+  # the DFlash2 drafter alone on GPU 0 against a reference case (tools/qwen4_dflash/dflash2_ref.py case): a card test
+  add_executable(q36_dflash_gpu_test EXCLUDE_FROM_ALL src/qwen35/q36_dflash_gpu_test.cu src/qwen35/q36_dflash.cu src/qwen35/q36_dflash_load.cpp)
+  target_include_directories(q36_dflash_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  target_link_libraries(q36_dflash_gpu_test PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
   add_executable(strata-q36 src/qwen35/q36_main.cpp)
   strata_utf8_manifest(strata-q36)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
@@ -1637,6 +1642,11 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(qwen35_sampling_test PRIVATE include)
   add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
 
+  # the Qwen4 DFlash2 drafter's loader and a CPU forward against tools/qwen4_dflash/dflash2_ref.py (no GPU; the
+  # checkpoint test skips without SAGUARO_DFLASH_DIR / SAGUARO_DFLASH_CASE)
+  add_executable(q36_dflash_test src/qwen35/q36_dflash_test.cpp src/qwen35/q36_dflash_load.cpp)
+  target_link_libraries(q36_dflash_test PRIVATE Threads::Threads)
+  add_test(NAME q36_dflash_test COMMAND q36_dflash_test)
   # the q36 engine's saved conversations (strata/qwen35/session_log.hpp: the state as segments, the appending log,
   # restore points, the identity rule) and its serve loop's control lines (q36_serve_wire.hpp); host code, no GPU
   add_executable(q36_session_test src/qwen35/q36_session_test.cpp)
