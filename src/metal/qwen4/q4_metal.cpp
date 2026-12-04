@@ -801,19 +801,51 @@ struct Engine {
     }
     /// Room for n tokens in a conversation (a step up when needed).  False: past --max-context, or the step failed.
     bool room(int64_t n) {
+        note_need(n);
         if (n <= cap) return true;
         const int64_t c = B->settle(n);
         return c > 0 && rebuild(c);
     }
-    /// Before a request reads: the step that holds it (n tokens) and every held conversation; a smaller step when that
-    /// puts more experts on the GPU (after a long conversation gave way), a bigger one when it must.
+    // the K/V step's hysteresis: the needs of the last shrink_idle_s seconds (SAGUARO_Q4M_KV_SHRINK_S) and the parked
+    // conversations' (parked_need) keep a bigger step - a shrink and the grow after it stop every conversation 2-4 s
+    double shrink_idle_s = 180.0;
+    Clock::time_point kept_said{};
+    std::deque<std::pair<Clock::time_point, int64_t>> needs;
+    std::function<int64_t()> parked_need;
+    void note_need(int64_t n) {
+        const auto now = Clock::now();
+        auto age = [&](Clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
+        while (!needs.empty() && age(needs.front().first) > shrink_idle_s) needs.pop_front();
+        if (!needs.empty() && needs.back().second >= n && age(needs.back().first) < 1.0) return;
+        needs.emplace_back(now, n);
+    }
+    int64_t recent_need() const {
+        int64_t m = 0;
+        const auto now = Clock::now();
+        for (const auto& [t, n] : needs)
+            if (std::chrono::duration<double>(now - t).count() <= shrink_idle_s) m = std::max(m, n);
+        return m;
+    }
+    /// Before a request reads: the step that holds it (n tokens) and every held conversation; a bigger one when it must,
+    /// a smaller one when that puts more experts on the GPU - only once no parked conversation and nothing of the last
+    /// shrink_idle_s seconds needs the bigger step (no shrink / grow flip-flop as conversations swap through the slots).
     bool fit_request(int64_t n) {
         int64_t want = n;
         for (const Sess& ss : sess) want = std::max<int64_t>(want, (int64_t) ss.live.size() + 1);
         const int64_t c = B->settle(want);
         if (c < 0) return false;
+        note_need(want);
         if (c > cap) return rebuild(c);
-        if (c < cap && B->grow && !B->fixed && B->layers_for(c) > B->layers) rebuild(c);   // (a failed shrink keeps cap)
+        if (c < cap && B->grow && !B->fixed) {
+            const int64_t keep = std::max({want, recent_need(), parked_need ? parked_need() : (int64_t) 0});
+            const int64_t c2 = B->settle(std::min<int64_t>(keep, n_ctx));
+            if (c2 > 0 && c2 < cap && B->layers_for(c2) > B->layers) rebuild(c2);   // (a failed shrink keeps cap)
+            else if (B->layers_for(c) > B->layers && std::chrono::duration<double>(Clock::now() - kept_said).count() > 60.0 &&
+                     (kept_said = Clock::now(), true))
+                std::fprintf(stderr, "saguaro-qwen4-metal: K/V kept at %lld tokens a conversation (a conversation of up to "
+                             "%lld tokens was held or parked in the last %.0f s)\n", (long long) cap, (long long) keep,
+                             shrink_idle_s);
+        }
         return true;
     }
 
@@ -976,6 +1008,11 @@ struct Serve {
     }
 
     Serve(Engine& e, const SaveOpts& so, std::string id) : E(e), slots((size_t) e.n_sess), o(so), ident(std::move(id)) {
+        E.parked_need = [this] {
+            int64_t m = 0;
+            for (const Parked& p : parked) m = std::max<int64_t>(m, (int64_t) p.snap.tokens.size() + 1);
+            return m;
+        };
     }
 
     /// MiB the RAM cache may hold now: --conversation-cache-mib N as given; auto (-1): what the host can give at this
@@ -1016,6 +1053,7 @@ struct Serve {
         if (act.empty()) return true;
         int64_t need = 0;
         for (int b : act) need = std::max<int64_t>(need, (int64_t) E.sess[(size_t) b].live.size() + 2);
+        E.note_need(need);
         if (need > E.cap && !E.room(std::min<int64_t>(need, E.n_ctx))) {   // (no bigger step: those slots end)
             for (auto it = act.begin(); it != act.end();) {
                 const int b = *it;
@@ -2225,6 +2263,7 @@ int main(int argc, char** argv) {
     n_draft = std::max(0, std::min(n_draft, 8));
     if (const char* v = std::getenv("SAGUARO_Q4M_GPU_EXPERT_LAYERS")) gpu_exp_layers = std::atoi(v);
     if (const char* v = std::getenv("SAGUARO_Q4M_KV_GROW")) kv_grow = std::atoi(v) != 0;
+    const char* shrink_s = std::getenv("SAGUARO_Q4M_KV_SHRINK_S");
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
 
@@ -2302,6 +2341,7 @@ int main(int argc, char** argv) {
 
     Engine E;
     E.B = &B;
+    if (shrink_s) E.shrink_idle_s = std::max(0.0, std::atof(shrink_s));
     E.model = model;
     E.vision = vision;
     if (!E.open_contexts(cap0)) {
