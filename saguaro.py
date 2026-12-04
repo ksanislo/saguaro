@@ -9812,7 +9812,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
     if rt:                                             # (the q36 driver: its own flags only)
-        args = ["--native", str(files[0]), "--max-context", str(ctx)]
+        # saved conversations: every turn on disk (var/sessions), a displaced conversation parked in RAM (QFN's names)
+        args = ["--native", str(files[0]), "--max-context", str(ctx), "--session-dir", str(var / "sessions"),
+                "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
         if Q4F.spills(ctx):   # (the older K/V in pinned RAM, as Qwen3.8-Flash-Next's --kv-resident)
             args += ["--kv-resident", str(Q4F.RUNTIME_KV_RESIDENT)]
         if split_gpus:
