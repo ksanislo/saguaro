@@ -22,3 +22,16 @@ set_target_properties(saguaro-qwen4-metal PROPERTIES BUILD_RPATH "${LLAMA_BUILD}
 # the saved conversations' host code on a CPU (no model): ./q4_saves_test
 add_executable(q4_saves_test q4_saves_test.cpp)
 target_compile_options(q4_saves_test PRIVATE -Wall)
+# the picture reader for Qwen4-35B-A3B's mmproj (qwen3vl_merger): QFN's vision-qfn (engines/qfn/tools/vision), here
+# against this libllama and its libmtmd (LLAMA_BUILD_MTMD=ON), so the engine and the reader share one llama.cpp
+set(SAGUARO_VISION_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../../engines/qfn/tools/vision")
+if(EXISTS "${LLAMA_BUILD}/bin/libmtmd.dylib" OR EXISTS "${LLAMA_BUILD}/bin/libmtmd.so")
+  add_executable(vision-qfn "${SAGUARO_VISION_SRC}/strata_vision.cpp")
+  target_include_directories(vision-qfn PRIVATE "${SAGUARO_VISION_SRC}" "${LLAMA_DIR}/include" "${LLAMA_DIR}/ggml/include"
+                                                "${LLAMA_DIR}/tools/mtmd")
+  target_compile_definitions(vision-qfn PRIVATE SAGUARO_VISION_METAL)
+  target_link_directories(vision-qfn PRIVATE "${LLAMA_BUILD}/bin")
+  target_link_libraries(vision-qfn PRIVATE mtmd llama ggml ggml-base ggml-cpu)
+  target_compile_options(vision-qfn PRIVATE -Wno-deprecated-declarations)
+  set_target_properties(vision-qfn PROPERTIES BUILD_RPATH "${LLAMA_BUILD}/bin" INSTALL_RPATH "${LLAMA_BUILD}/bin")
+endif()

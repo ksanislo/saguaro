@@ -187,6 +187,20 @@ class Fit(unittest.TestCase):
         self.assertIn("GPU's share", f["why"])
         self.assertNotEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal")["why"], F.NO_METAL)
 
+    def test_mac_vision(self):
+        # (pictures: vision-qfn's METAL_VISION_GIB beside the engine; UD-IQ3_XXS at 256K q8_0 keeps every expert in the
+        # 25 GiB working set of a 32 GB M2 Max, with ~0.9 GiB to spare; UD-Q4_K_XL's default context halves to 64K)
+        ws = 0.85 * 32
+        self.assertEqual(F.METAL_VISION_GIB, 1.2)
+        for w in (ws, 0.78 * 32):
+            f, g = (F.fit("35b-a3b", "ud-iq3_xxs", [w], 32, "metal", ctx=262144, vision=v) for v in (False, True))
+            self.assertEqual((f["where"], g["where"]), ("vram", "vram"))
+            self.assertAlmostEqual(g["per_card_gib"] - f["per_card_gib"], 1.2, places=1)
+        self.assertEqual(F.fit("35b-a3b", "ud-iq3_xxs", [24.0], 32, "metal", ctx=262144, vision=True)["where"], "ram")
+        self.assertEqual(F.metal_context("35b-a3b", "ud-iq3_xxs", ws, 32, vision=True), 262144)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, vision=True), 65536)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32), 131072)
+
     def test_ssd_and_too_little_ram(self):
         self.assertEqual(F.fit("flash", "q8_0", [16.0], 96)["where"], "ssd")
         self.assertFalse(F.fit("flash", "q4_k_m", [16.0], 4)["runs"])
@@ -688,17 +702,19 @@ class Setup(unittest.TestCase):
 class Metal(unittest.TestCase):
     """set_up_qwen4_metal's config: saguaro-qwen4-metal, the q36 driver's arguments it takes, the installer record."""
 
-    def setup_cfg(self, t: Path, shard: Path, **kw) -> tuple:
+    def setup_cfg(self, t: Path, shard: Path, mmproj: Path | None = None, **kw) -> tuple:
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
         with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
                 mock.patch.object(maya, "tools_step", return_value=t), \
                 mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
+                mock.patch.object(maya, "qwen4_download", return_value=[mmproj] if mmproj else None) as dl, \
                 mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
                 mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
                 mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                 mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), **kw), {}, pc)
+        self.downloads = dl.call_args_list
         return json.loads(Path(p).read_text()), out.getvalue()
 
     def test_drafting(self):
@@ -717,6 +733,38 @@ class Metal(unittest.TestCase):
         self.assertNotIn("--mtp", off["args"])
         self.assertNotIn("--mtp", ram["args"])
 
+    def test_vision(self):
+        """The mmproj here and vision-qfn built beside the engine: --vision with the reader's room in --reserve-gib, a
+        resident GPU "vision" entry; no mmproj (not downloaded), no reader, or --no-vision: text only, no --vision."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            shard = t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
+            (t / "vision-qfn").write_text("")
+            cfg, out = self.setup_cfg(t, shard, mmproj=mm, qwen4_quant="ud-iq3_xxs", context=262144)
+            ent = self.downloads[0].args[2]
+            none, out2 = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144)
+            off, out3 = self.setup_cfg(t, shard, mmproj=mm, qwen4_quant="ud-iq3_xxs", context=262144, no_vision=True)
+            off_dl = self.downloads
+            (t / "vision-qfn").unlink()
+            nobuild, out4 = self.setup_cfg(t, shard, mmproj=mm, qwen4_quant="ud-iq3_xxs", context=262144)
+        self.assertEqual(set(ent["files"]), {"mmproj-F16.gguf"})
+        self.assertEqual(ent["sha256"]["mmproj-F16.gguf"], "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
+        i = cfg["args"].index("--vision")
+        self.assertEqual(cfg["args"][i:i + 3], ["--vision", "--reserve-gib", "4.2"])
+        self.assertEqual(cfg["args"][-5:-3], ["--mtp", "1"])   # (IQ3_XXS at 256K still drafts: every expert on the GPU)
+        self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(shard), "gpu": True,
+                                         "max_tokens": 1024, "no_pad_resize": True})
+        self.assertEqual(cfg["installer"]["mmproj"], str(mm))
+        self.assertIn("pictures: ON - vision-qfn", out)
+        for c, o in ((none, out2), (off, out3), (nobuild, out4)):
+            self.assertNotIn("--vision", c["args"])
+            self.assertNotIn("vision", c)
+        self.assertIn("mmproj-F16.gguf) is not here", out2)
+        self.assertEqual(off_dl, [])                           # (--no-vision: nothing downloaded)
+        self.assertIn("pictures: off (--no-vision)", out3)
+        self.assertIn("did not compile", out4)
+
     def test_config(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
@@ -725,6 +773,7 @@ class Metal(unittest.TestCase):
             with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
                     mock.patch.object(maya, "tools_step", return_value=t), \
                     mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
+                    mock.patch.object(maya, "qwen4_download", return_value=None), \
                     mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
                     mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
                     mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
