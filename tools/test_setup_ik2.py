@@ -1016,7 +1016,7 @@ class Metal(unittest.TestCase):
             t = Path(t)
             gguf = t / maya.ik2_entry()["gguf"]
             pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": self.WS}]}
-            with patch.object(maya, "tools_step", return_value=t), \
+            with patch.object(maya, "tools_step", return_value=None) as ts, \
                     patch.object(maya, "ik2_metal_build_step", return_value=t / "saguaro-ik2-metal"), \
                     patch.object(maya, "ik2_model_step", return_value=gguf), \
                     patch.object(maya, "ik2_tokenizer_step", return_value=t / "saguaro-ik2" / "tokenizer"), \
@@ -1025,11 +1025,18 @@ class Metal(unittest.TestCase):
                     patch("sys.stdout", new=io.StringIO()):
                 p = maya.set_up_ik2_metal(args(backend="metal", models_dir=str(t), ik2_quant=None), {}, pc)
             cfg = json.loads(Path(p).read_text())
+        self.assertEqual(ts.call_args.kwargs, {"need_llama": False})     # (own kernels: no llama.cpp source)
         self.assertTrue(p.name.endswith("-metal.json"))
         self.assertTrue(Path(cfg["exe"]).name.startswith("saguaro-ik2"))   # (the server's family by the exe's name)
         self.assertEqual(maya.Q.family_of(cfg), "ik2")
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "65536"])
         self.assertEqual((cfg["backend"], cfg["gpu"], cfg["installer"]["drafting"]), ("metal", [0], "off"))
+
+    def test_tools_step_without_llama(self):
+        with patch.object(maya.S, "pip_install"), patch.object(maya.S, "get_llama_cpp") as get, \
+                patch("sys.stdout", new=io.StringIO()):
+            self.assertIsNone(maya.tools_step(args(llama_dir=None, yes=True), [], need_llama=False))
+        get.assert_not_called()
 
     def test_flags_the_engine_reads(self):
         src = (ROOT / "src" / "ik2" / "metal" / "ik2_metal_main.cpp").read_text(encoding="utf-8")

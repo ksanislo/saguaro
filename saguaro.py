@@ -2657,14 +2657,15 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
 
 
 # ------------------------------------------------------------------------------------------------ 3. tools
-def tools_step(a, packages=PY_PACKAGES) -> Path:
-    """The Python packages (into .venv) and llama.cpp's source at the pinned commit - listed, and asked, first."""
-    step(3, "Python packages and llama.cpp's source")
+def tools_step(a, packages=PY_PACKAGES, need_llama=True) -> Path | None:
+    """The Python packages (into .venv) and llama.cpp's source at the pinned commit - listed, and asked, first.
+    need_llama=False (Inkling 2 Mini on Metal: own kernels, tokenizer from the GGUF) skips the source."""
+    step(3, "Python packages and llama.cpp's source" if need_llama else "Python packages")
     stamp = Path(sys.prefix) / ".strata-pip.json"          # S.pip_install's record of what it installed
     have = read_json(stamp) if stamp.exists() else []
     need = [p for p in packages if p not in (have if isinstance(have, list) else [])]
     llama = Path(a.llama_dir).expanduser().resolve() if a.llama_dir else ROOT / "third_party" / "llama.cpp"
-    llama_ok = (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir()
+    llama_ok = not need_llama or ((llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir())
     if a.llama_dir and not llama_ok:
         fail(f"{llama} is not a llama.cpp checkout (its ggml/ and gguf-py/ folders are missing)")
     downloads = []
@@ -2681,6 +2682,8 @@ def tools_step(a, packages=PY_PACKAGES) -> Path:
             fail("nothing was downloaded", f"run {ME} again when you are ready (or pass --llama-dir with a "
                                            f"llama.cpp checkout at commit {S.LLAMA_CPP_COMMIT[:10]})")
     S.pip_install(list(packages), ", ".join(packages))
+    if not need_llama:
+        return None
     if not llama_ok:
         llama = S.get_llama_cpp()
     ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:10]}: {llama}")
@@ -11478,7 +11481,7 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = ik2_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
-    tools_step(a)                                      # 3 (the Python packages: the tokenizer step reads the GGUF)
+    tools_step(a, need_llama=False)                    # 3 (the Python packages: the tokenizer step reads the GGUF)
     exe = ik2_metal_build_step(a)                      # 4
     gguf = ik2_model_step(a, d, quant)                 # 5
     if gguf is None:
