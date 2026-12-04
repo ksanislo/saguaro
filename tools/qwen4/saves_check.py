@@ -221,7 +221,8 @@ def engine_items(a, env, work: pathlib.Path, results: list):
         # another conversation takes the session: the first one parks (with --batch N every free session first: N others)
         import re as _re
         nb = int(_re.search(r"--batch\s+(\d+)", a.engine_args).group(1)) if _re.search(r"--batch\s+(\d+)", a.engine_args) else 1
-        others = [C.gen(users[2] + [198] * k + head, 16) for k in range(max(1, nb))]
+        # (each with its own first token: a shared prefix would continue in one session - every one must take another)
+        others = [C.gen(([1000 + k] if k else []) + users[2] + head, 16) for k in range(max(1, nb))]
         other = {"info": [x for o in others for x in o["info"]]}
         kept = cut["tokens"][:-1]                # (as the server continues a cut answer: its last token dropped)
         rest = C.gen(prompt + kept, a.n - len(kept))
