@@ -275,15 +275,19 @@ def text_ids(tok, text: str, head_tokens: int, tail_tokens: int) -> tuple[list[i
     """The rendered chat prompt of one text and its token ids, kl.py's doc_prompt shape:
     [im_start] user\n[title] Continue ... head [im_end] \\n [im_start] assistant\n<think>... tail
     - the tail (tail_tokens of the text past head_tokens) is what the windows score, the head is read batched.
-    Raises when the text itself contains a special-token marker (the split rule counts the im_start ids)."""
+    Markers in the HEAD are by design: build renders the chat with the template's literal markers, and
+    kl.py's cuts tolerates extra im_start ids below root (its turn_at is the LAST one, which stays this
+    prompt's assistant header).  Raises when the scored TAIL carries a marker: that id would become
+    turn_at and move the windowed part's start into the tail (the split check in cmd_build then refuses)."""
     ids = tok_encode(tok, text, specials=True)      # the rendered markers become single control ids, as llama.cpp's
     if len(ids) < head_tokens + tail_tokens + 64:
         head_tokens = max(len(ids) - tail_tokens, 1)
     ask = tok_encode(tok, f"user\nContinue the following text exactly from where it stops.\n\n")
     hdr = tok_encode(tok, "assistant\n<think>\n\n</think>\n\n", specials=True)
     body_head, tail = ids[:head_tokens], ids[head_tokens:head_tokens + tail_tokens]
-    if {IM_START, IM_END} & (set(body_head) | set(tail)):   # a marker cut into the scored tail would break the split
-        raise SystemExit("vs_llamacpp: the head cut landed on a chat marker - raise the context past the chat part")
+    if {IM_START, IM_END} & set(tail):              # a marker in the scored tail would move the turn boundary
+        raise SystemExit("vs_llamacpp: the scored tail carries a chat marker - raise the context so the head "
+                         "cut passes the chat part, or trim the text")
     full = ([IM_START] + ask + body_head + [IM_END] + tok_encode(tok, "\n") + [IM_START] + hdr + tail)
     return full, head_tokens
 

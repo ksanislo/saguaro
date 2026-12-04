@@ -321,20 +321,33 @@ class BuildPlumbing(unittest.TestCase):
         self.assertEqual(ids[-50:], tok.encode(text[100:150]))   # the scored tail is the text past the head
         self.assertEqual(head, 100)
 
-    def test_text_ids_marker_guard(self):
+    def test_text_ids_guard_only_for_the_tail(self):
+        # the template's own chat markers sit in the head BY DESIGN (build renders them there; cuts'
+        # turn_at is the last im_start, root stays unset below root) - only a marker in the scored tail
+        # moves the turn boundary, and only that case raises (blocker 2: the guard used to fire on every
+        # prompt because it also checked the head, which always carries the rendered chat)
         tok = FakeTok()
-        text = "x" * 10 + "<|im_start|>" + "y" * 40
-        with self.assertRaises(SystemExit):                 # the head cut would land on a chat marker
-            V.text_ids(tok, text, 12, 20)
+        text = "<|im_start|>user\nhello<|im_end|>\n" + "answer body words here. " * 30
+        ids, head = V.text_ids(tok, text, 20, 50)           # both markers inside head_tokens=20: fine
+        self.assertEqual(head, 20)
+        self.assertEqual(ids.count(V.IM_START), 3)          # the template's two + the chat's one, none in tail
+        self.assertEqual(ids.count(V.IM_END), 2)
+        self.assertEqual(ids[-50:], tok.encode(text, True)[20:70])   # the scored tail: the body past the head
+        bad = "x" * 30 + "<|im_start|>" + "y" * 100         # the marker at token 30 lands inside tail ids[12:32]
+        with self.assertRaises(SystemExit):
+            V.text_ids(tok, bad, 12, 20)
 
     def test_cut_parts_and_scored_rows(self):
-        ids = [248045] + [5] * 3000 + [248046, 5, 248045] + [6] * 7 + [9] * 1024
+        # an extra im_start at token 3 (the rendered chat's own, in the head): kl.py's cuts tolerates it -
+        # the first marker after 0 is below root, so root_at stays -1 and the split is unchanged
+        ids = [248045, 5, 5, 248045] + [5] * 2997 + [248046, 5, 248045] + [6] * 7 + [9] * 1024
         parts = V.cut_parts(ids, 1032)
         self.assertEqual(parts[-1][2], True)             # the tail part goes through the windows
         self.assertEqual(parts[-1][1], len(ids) - 1)     # the engine drops the last token
         rows = V.scored_rows(parts)
         self.assertEqual(rows[-1], len(ids) - 2)
         self.assertEqual(len(rows), parts[-1][1] - parts[-1][0])
+        self.assertEqual(len(parts), 2)                  # only the turn boundary and the end split it
 
     def test_set_shape_matches_kl_reader_expectations(self):
         # a hand-built set.json of build's shape (no tokenizer here): the keys kl.py's cmd_run reads
