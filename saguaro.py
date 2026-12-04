@@ -9710,11 +9710,12 @@ def qwen4_vision_block(vexe: Path, mmproj: Path, files: list, pc: dict, cards: l
     engine's card keeps every byte for experts."""
     used = {g["index"] for g in cards}
     spare = [g for g in pc.get("gpus") or [] if g["index"] not in used]
+    # "no_pad_resize": the reader's --no-pad-resize - pictures stretched to the smart_resize size as the HF processor does
     if pc.get("backend") != "hip" and spare:
         return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
-                "cuda_device": spare[0]["index"], "max_tokens": QWEN4_VISION_GPU_TOKENS}
+                "cuda_device": spare[0]["index"], "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True}
     return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": False,
-            "max_tokens": QWEN4_VISION_CPU_TOKENS}
+            "max_tokens": QWEN4_VISION_CPU_TOKENS, "no_pad_resize": True}
 
 
 def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None, path: str) -> Path | None:

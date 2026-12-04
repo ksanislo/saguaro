@@ -43,8 +43,9 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   hyper-connection streams start, with llama.cpp's rules for the rest - the PLE n-gram hash sees `ple.image_token_id`,
   the attention and the QSA indexer's queries and pooled keys rotate at mtmd's interleaved M-RoPE positions
   (sections 11 / 11 / 10), the text after a picture continues at `max(nx, ny)` past it. vision-qfn now stretches a Qwen
-  VL picture to its smart_resize size instead of padding it (the HF processor's and upstream llama.cpp's rule; the
-  pin padded pictures whose sides are not multiples of 32 - Qwen3.8-Flash-Next's pictures take it too) and opens a
+  VL picture to its smart_resize size instead of padding it when the config says `"no_pad_resize": true` - Qwen4's
+  only (the HF processor's and upstream llama.cpp's rule; the pin pads pictures whose sides are not multiples of 32;
+  Qwen3.8-Flash-Next's pictures are read as before) - and opens a
   GGUF whose pre-tokenizer the pin does not know. `tools/qwen4/vision_smoke.py` checks it through the server and
   cross-checks the logits of a picture prompt against llama.cpp master. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`

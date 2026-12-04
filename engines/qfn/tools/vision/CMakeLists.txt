@@ -95,10 +95,13 @@ endif()
 
 add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
 
-# Qwen VL pictures (qwen2vl / qwen3vl_merger: Qwen3.8-Flash-Next, Qwen4) are stretched to the smart_resize size, not padded:
-# the HF processor's rule, upstream llama.cpp's since the pin (image_resize_pad = PAD_NONE).  The pin pads a picture whose
-# sides are not multiples of 32 and the rows move off the reference (Qwen4: cosine 0.18 on some cells of a 600 x 440
-# picture).  mtmd builds from a copy of clip.cpp with that one line added; the pin's tree is not touched.
+# Qwen4's pictures (its qwen3vl_merger tower) are stretched to the smart_resize size, not padded: the HF processor's rule,
+# upstream llama.cpp's since the pin (image_resize_pad = PAD_NONE).  The pin pads a picture whose sides are not multiples
+# of 32 and Qwen4's rows move off the reference (cosine 0.18 on some cells of a 600 x 440 picture).  mtmd builds from a
+# copy of clip.cpp with that line added behind SAGUARO_VISION_QWENVL_NO_PAD=1, which strata_vision.cpp sets only with
+# --no-pad-resize (Qwen4's config, "no_pad_resize"): every other model's pictures (Qwen3.8-Flash-Next's, whose GGUF is
+# qwen4exp too) are read as the pin reads them.  The pin's tree
+# is not touched.
 set(_clip_src "${LLAMA_DIR}/tools/mtmd/clip.cpp")
 set(_clip_anchor "get_u32(KEY_WIN_ATTN_PATTERN, hparams.n_wa_pattern, model.proj_type == PROJECTOR_TYPE_QWEN25VL);")
 set(_clip "")
@@ -108,16 +111,18 @@ endif()
 string(FIND "${_clip}" "${_clip_anchor}" _clip_at)
 string(FIND "${_clip}" "hparams.image_resize_pad  = PAD_NONE; // the HF processor resizes" _clip_has)
 if(_clip_at GREATER -1 AND _clip_has EQUAL -1)
-  string(REPLACE "${_clip_anchor}" "hparams.image_resize_pad = PAD_NONE; ${_clip_anchor}" _clip "${_clip}")
+  string(REPLACE "${_clip_anchor}"
+    "if (const char * nopad = getenv(\"SAGUARO_VISION_QWENVL_NO_PAD\"); nopad && nopad[0] == '1') { hparams.image_resize_pad = PAD_NONE; } ${_clip_anchor}"
+    _clip "${_clip}")
   file(WRITE "${CMAKE_BINARY_DIR}/mtmd-qwenvl/clip.cpp.new" "${_clip}")
   file(COPY_FILE "${CMAKE_BINARY_DIR}/mtmd-qwenvl/clip.cpp.new" "${CMAKE_BINARY_DIR}/mtmd-qwenvl/clip.cpp" ONLY_IF_DIFFERENT)
   get_target_property(_mtmd_srcs mtmd SOURCES)
   list(TRANSFORM _mtmd_srcs REPLACE "^clip\\.cpp$" "${CMAKE_BINARY_DIR}/mtmd-qwenvl/clip.cpp")
   set_target_properties(mtmd PROPERTIES SOURCES "${_mtmd_srcs}")
   target_include_directories(mtmd PRIVATE "${LLAMA_DIR}/tools/mtmd")   # (the copy's own headers)
-  message(STATUS "strata-vision: Qwen VL pictures resized without padding (mtmd's clip.cpp copy)")
+  message(STATUS "strata-vision: Qwen4 pictures resized without padding (mtmd's clip.cpp copy, SAGUARO_VISION_QWENVL_NO_PAD)")
 elseif(_clip_at EQUAL -1 AND EXISTS "${_clip_src}")
-  message(WARNING "strata-vision: the Qwen VL resize line was not found in ${_clip_src} - pictures padded as the pin does")
+  message(WARNING "strata-vision: the Qwen VL resize line was not found in ${_clip_src} - Qwen4 pictures padded as the pin does")
 endif()
 
 add_executable(strata-vision strata_vision.cpp)
