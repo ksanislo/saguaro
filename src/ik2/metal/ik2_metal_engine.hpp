@@ -19,6 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ik2 {
@@ -169,6 +170,15 @@ struct Ops {
     virtual void sync() {}   // Metal: every committed dispatch has landed (shared storage then reads true)
 };
 
+// rows [0, n) over a few threads (each row computed exactly as alone: the results do not depend on the split)
+template <class Fn> inline void par_rows(int n, Fn&& fn) {
+    const int nt = n < 256 ? 1 : (int) std::min<unsigned>(16, std::max(1u, std::thread::hardware_concurrency()));
+    if (nt == 1) { fn(0, n); return; }
+    std::vector<std::thread> th;
+    for (int i = 0; i < nt; ++i) th.emplace_back([&, i] { fn((int) ((long) n * i / nt), (int) ((long) n * (i + 1) / nt)); });
+    for (auto& t : th) t.join();
+}
+
 // the CPU Ops: the ref, a token at a time
 struct CpuOps : Ops {
     std::vector<std::vector<uint8_t>> keep;
@@ -191,12 +201,21 @@ struct CpuOps : Ops {
         mref::rms(x.as<float>(), fp(w), rows, D, eps, y.as<float>());
     }
     void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        const size_t rb = mref::row_bytes(ty, K);
         for (int t = 0; t < T; ++t)
-            mref::mv_blocks(ty, W.as<uint8_t>(), N, K, x.as<float>() + (size_t) t * K, y.as<float>() + (size_t) t * N);
+            par_rows(N, [&](int r0, int r1) {
+                for (int r = r0; r < r1; ++r)
+                    y.as<float>()[(size_t) t * N + r] = mref::row_dot(ty, W.as<uint8_t>() + (size_t) r * rb,
+                                                                      x.as<float>() + (size_t) t * K, K);
+            });
     }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         for (int t = 0; t < T; ++t)
-            mref::mv_f16(W.as<uint16_t>(), N, K, x.as<float>() + (size_t) t * K, y.as<float>() + (size_t) t * N);
+            par_rows(N, [&](int r0, int r1) {
+                for (int r = r0; r < r1; ++r)
+                    y.as<float>()[(size_t) t * N + r] = mref::row_dot_f16(W.as<uint16_t>() + (size_t) r * K,
+                                                                          x.as<float>() + (size_t) t * K, K);
+            });
     }
     void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out,
                   int T) override {
@@ -255,7 +274,8 @@ struct CpuOps : Ops {
             float* w = a.wgt.as<float>() + t * K;
             float* wt = a.wt.as<float>() + t * K;
             mref::route(a.logits.as<float>() + (size_t) t * a.E, a.probs_b.as<float>(), a.E, a.K, a.route_scale, top, w);
-            for (size_t k = 0; k < K; ++k) {
+            std::vector<std::thread> th;   // (the K picks at once: each slot's rows as alone)
+            for (size_t k = 0; k < K; ++k) th.emplace_back([&, k] {
                 const int e = top[k];
                 const float sg = a.gu_scale.as<float>()[e];
                 a.sgu.as<float>()[t * K + k] = sg;
@@ -266,7 +286,8 @@ struct CpuOps : Ops {
                                              sg, sg, a.gcap, a.ucap, h);
                 mref::experts_down(a.dn + (size_t) e * a.dn_per, a.tydn, h, a.C, a.F,
                                    a.y32.as<float>() + (t * K + k) * C);
-            }
+            });
+            for (auto& x : th) x.join();
             mref::moe_combine_conv(a.y32.as<float>() + t * K * C, inv.data(), wt, a.K, a.C, a.hist.as<float>(),
                                    a.conv_w.as<float>(), a.res.nil() ? nullptr : a.res.as<float>() + t * C,
                                    a.out.as<float>() + t * C);
