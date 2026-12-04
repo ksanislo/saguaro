@@ -9772,8 +9772,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
-        if mtp is not None and e.get("drafting"):      # (the separate MTP GGUF, once the engine drafts with it)
-            args += ["--mtp", str(mtp)]
+        if e.get("drafting") and getattr(a, "drafting", None) != "off":
+            # the MTP block's own GGUF, else the one inside the model file (every unsloth quant carries blk.40)
+            args += ["--mtp", str(mtp) if mtp is not None else "3"]
         if vexe is not None and mmproj is not None:    # (pictures: GENI requests let through)
             args.append("--vision")
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
@@ -9874,7 +9875,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if files is None:
         return None
     mtp = mmproj = None
-    if Q4F.published(m) and e.get("mtp") and e.get("drafting"):   # 7: the MTP drafter, a file of its own
+    if Q4F.published(m) and e.get("mtp") and e.get("drafting") and getattr(a, "drafting", None) != "off":   # 7: the drafter
         step(7, "the MTP drafter")
         got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                              need=False)
