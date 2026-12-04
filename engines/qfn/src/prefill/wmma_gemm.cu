@@ -24,6 +24,7 @@
 
 #include <cstdlib>
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/compiled_geo.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -576,12 +577,20 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 #endif
 }
 
-// S23/S (SAGUARO_HCD_EXACT=1): the HC down projection (N 320, K 10240, BF16 in, FP32 out) bitwise equal to hipBLASLt
+// S23/S (SAGUARO_HCD_EXACT=1): the HC down projection (N 320, K 10240; Qwen4 256 / 8192, BF16 in, FP32 out) bitwise equal to hipBLASLt
 // solution 1176 / 1177 (MT32x96 / MT96x96, StaggerU 32, stride 256 B): every output is the k tiles of 32 accumulated in
 // order, 16 per WMMA, starting at k tile 4 * (token tile of 96 % 32) and wrapping (hcd_bit / hcd_perm probes: 0 of
 // 5.2 M outputs differ at T 16384).  96 x 160 blocks (two per token tile), 6 waves of 32 x 80.
 typedef uint32_t hx_u4 __attribute__((ext_vector_type(4)));
-constexpr int HX_N = 320, HX_BN = 160, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192, HX_K = 10240;
+// Qwen4 (256 x 8192): 96 x 128 blocks, waves of 32 x 64 (TN 4), 6 B loads per slab; the same k order.
+constexpr int HX_N = strata::geo::kLR, HX_BN = HX_N / 2, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192,
+              HX_K = strata::geo::kHCD, HX_TN = HX_BN / 32, HX_NB = (HX_BN * 8 + HX_NT - 1) / HX_NT;
+static_assert(HX_N % 32 == 0 && HX_K % HX_BK == 0 && HX_BM * 8 == 4 * HX_NT, "kernel_hcd_exact: the tile split");
+#if defined(SAGUARO_GEO_QWEN4)
+static_assert(HX_N == 256 && HX_TN == 4 && HX_NB == 6, "kernel_hcd_exact: the Qwen4 load / fragment lists");
+#else
+static_assert(HX_N == 320 && HX_TN == 5 && HX_NB == 7, "kernel_hcd_exact: the Flash-Next load / fragment lists");
+#endif
 __device__ __forceinline__ hb16 hx_frag(const uint16_t* p) {
     const hx_u4 a = *reinterpret_cast<const hx_u4*>(p), b = *reinterpret_cast<const hx_u4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -603,17 +612,22 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
 #define HX_LDB(v, i) { const int idx = min(tid + NT * (i), BN * 8 - 1), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q); }
 #define HX_STA(v, i) { const int idx = tid + NT * (i); *reinterpret_cast<hx_u4*>(&sA[idx >> 3][8 * (idx & 7)]) = v; }
 #define HX_STB(v, i) { const int idx = tid + NT * (i); if (idx < BN * 8) *reinterpret_cast<hx_u4*>(&sB[idx >> 3][8 * (idx & 7)]) = v; }
+#if defined(SAGUARO_GEO_QWEN4)
+#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) }
+#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) }
+#else
 #define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) HX_LDB(rb6, 6) }
 #define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) HX_STB(rb6, 6) }
-    f8 acc[2][5];
+#endif
+    f8 acc[2][HX_TN];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 5; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+        for (int j = 0; j < HX_TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
     HX_LOAD(rot * BK);
     HX_STORE();
     __syncthreads();
-    const int ar = 32 * wm + l16, br = 80 * wn + l16;
+    const int ar = 32 * wm + l16, br = (HX_BN / 2) * wn + l16;
     for (int s = 0; s < nslab; ++s) {
         const bool more = s + 1 < nslab;
         if (more) HX_LOAD(((s + 1 + rot) % nslab) * BK);
@@ -621,9 +635,14 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
         for (int ks = 0; ks < BK; ks += 16) {
             const hb16 a0 = hx_frag(&sA[ar][ks]), a1 = hx_frag(&sA[ar + 16][ks]);
             const hb16 b0 = hx_frag(&sB[br][ks]), b1 = hx_frag(&sB[br + 16][ks]), b2 = hx_frag(&sB[br + 32][ks]),
-                       b3 = hx_frag(&sB[br + 48][ks]), b4 = hx_frag(&sB[br + 64][ks]);
+                       b3 = hx_frag(&sB[br + 48][ks]);
 #define HX_W2(j, bj) acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]); acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
+#if defined(SAGUARO_GEO_QWEN4)
+            HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3)
+#else
+            const hb16 b4 = hx_frag(&sB[br + 64][ks]);
             HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3) HX_W2(4, b4)
+#endif
 #undef HX_W2
         }
         if (more) {
@@ -641,8 +660,8 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const int n = nbase + 80 * wn + 16 * j + l16;
+        for (int j = 0; j < HX_TN; ++j) {
+            const int n = nbase + (HX_BN / 2) * wn + 16 * j + l16;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + 32 * wm + 16 * i + 2 * e + hi;
