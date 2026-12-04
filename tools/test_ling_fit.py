@@ -268,7 +268,7 @@ class TestLingFit(unittest.TestCase):
     def test_windows_nvidia_supported_amd_refused(self):
         # (v1.1.83: Windows + NVIDIA as Linux, the same card rules; AMD on Windows refused in one line)
         self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 8, "cc": 86}], 64))
-        # (1.2.8 l5: Pascal 6.1 accepted again second class - saguaro-ling builds for sm_61 (the sm_70+ kernels of
+        # (1.2.8 l5: Pascal 6.1 accepted again - saguaro-ling builds for sm_61 (the sm_70+ kernels of
         #  src/hy4/hy4_kernels.cu trap in a pre-Volta device pass); 6.0 - no DP4A - is refused, and so is older)
         self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 61}], 128))
         self.assertIn("Pascal", LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 60}], 128))

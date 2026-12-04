@@ -78,7 +78,7 @@ CUDA_CTX_GIB = 0.40
 HEADROOM_GIB = 1.25  # matches Model::Model headroom (absorbs optional MTP dense+KV so trunk plan is MTP-invariant)
 RAM_SPARE_GIB = 8.0
 MIN_VRAM_GIB = 7.5   # 8 GB class card minimum (zero-expert VRAM pool works)
-MIN_CC = 61          # 1.2.8 (l5): Pascal on again, second class - saguaro-ling builds for sm_61 now: L3's kernels gate
+MIN_CC = 61          # 1.2.8 (l5): Pascal on again - saguaro-ling builds for sm_61 now: L3's kernels gate
                      # wmma / mma per device (ds4_iq.cu tc_ok, ling_kernels.cu mla_dec_wmma_tile_ok) and the Hy4 wmma
                      # kernels it links trap in a pre-Volta device pass (src/hy4/hy4_kernels.cu, its TP wait spins
                      # without __nanosleep) - sm_61 takes the FP32 / DP4A kernels and the portable decode attention;
@@ -407,7 +407,7 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) 
                     cc_num *= 10
                 if cc_num < MIN_CC:
                     return (f"GPU {g.get('name', '?')} has compute capability {cc} (< {MIN_CC / 10:.1f}); Ling-3.2-air runs "
-                            "on a Tesla P40 / GTX 10 (Pascal 6.1, second class: no tensor cores - its FP32 / DP4A "
+                            "on a Tesla P40 / GTX 10 (Pascal 6.1: no tensor cores - its FP32 / DP4A "
                             "kernels) or newer, older cards are not supported by its engine")
             except ValueError:
                 pass

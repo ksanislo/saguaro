@@ -8,7 +8,7 @@ it like src/ik2/ik2_off.cu); GitHub's runners cannot build CUDA for sm_61, so th
 The scanned set is the CMakeLists.txt targets the Pascal builds compile - saguaro-ik2 (and the ik2_kernels library it
 links) and saguaro-ling with its CUDA tests ling_kernels_test / ling_mixed_gu_test / ling_mv_heads_parity_test (and the
 maya_kernels / maya_kernels_cpu libraries they link) and maya-ds4 / saguaro-ds4 (saguaro.py's DS4_MIN_CC, Pascal
-second class since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab
+on again since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab
 (qfn_engine's build targets) from engines/qfn/CMakeLists.txt - each target's .cu sources and the .cu / .cuh files they
 pull in through #include "...".
 

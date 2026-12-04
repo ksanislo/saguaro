@@ -19,7 +19,7 @@ alesha-pro contributed (PR #1224).
 
 | | |
 | --- | --- |
-| NVIDIA, Linux | Tesla P40 / GTX 10 (Pascal, compute capability 6.1) and newer, one GPU or several. Pascal is second class: its kernels are the engine's FP32 / DP4A ones and the portable decode attention (no tensor cores there); V100 / RTX 20 and newer take the WMMA tensor-core decode |
+| NVIDIA, Linux | Tesla P40 / GTX 10 (Pascal, compute capability 6.1) and newer, one GPU or several. Pascal runs the engine's FP32 / DP4A kernels and the portable decode attention (no tensor cores there); V100 / RTX 20 and newer take the WMMA tensor-core decode |
 | NVIDIA, Windows | the same cards (`START-SAGUARO.bat --setup --model ling-3.2-air-maya-s`); the experts read from the SSD go through Windows' file cache (no unbuffered reads there) |
 | AMD, Linux | one RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12): a Radeon RX 7000 / 9000 or PRO card of 8 GB or more, or a Ryzen AI Max APU (Strix / Gorgon Halo), whose memory is the RAM |
 | CPU | AVX2; an AVX1-only CPU (a Xeon E5 v2) runs the lane's AVX1 rows, the same bits |

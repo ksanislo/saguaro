@@ -81,7 +81,7 @@ It first asks which model to set up:
   (SQ-20 the original weights for a 24 GB card, SQ-15 for a 16 GB card, SQ-10 for a 12 GB card: `--ik2-quant
   ud-q4_k_xl|strata-sq-20|strata-sq-15|strata-sq-10`, `--model inkling-2-mini-sq-15` and its two siblings), on its own
   engine (`build/saguaro-ik2`),
-  Linux: NVIDIA from the V100 / Tesla T4 on, Pascal second class (compute capability 6.0 and newer, its own scalar
+  Linux: NVIDIA from the Tesla P40 / GTX 10 on (Pascal, compute capability 6.0 and newer, its own scalar
   kernels) with 8 GB or more, one card or two
   (`--gpu N`, `--gpus A,B`); or one AMD RDNA 3 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Where
   a card does not hold every expert the engine takes the offload path (the most-used experts in VRAM, the others pinned

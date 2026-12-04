@@ -2021,7 +2021,7 @@ class PascalForQfn(unittest.TestCase):
     def test_only_cuda_13_installed_says_pascal_needs_12(self):
         out, pc = self.run_check_pc(("/usr/local/cuda-13.2/bin/nvcc", (13, 2)))
         self.assertIsNone(pc)                                          # (the setup stops there)
-        self.assertIn("can be used (Pascal: second class)", out)       # (the card itself: seen, second class ...)
+        self.assertIn("can be used (Pascal: supported, outside the validated tier)", out)   # (the card itself: seen,
         self.assertNotIn("Pascal: experimental", out)                  # ( ... never labelled experimental)
         self.assertIn("cannot build for these GPUs", out)
         self.assertIn("CUDA 12.0 or newer but older than 13.0", out)   # ("they need", plainly)
@@ -2034,10 +2034,12 @@ class PascalForQfn(unittest.TestCase):
         self.assertEqual([g["index"] for g in pc["gpus"]], [0])
         self.assertIn("CUDA toolkit 12.8", out)
         self.assertNotIn("cannot build", out)
-        # v1.2.1-D: the Pascal line states what was measured (and what was not) rather than calling it experimental
+        # v1.2.1-D: the Pascal line states what was measured (and what was not); issue #1 item 8: no engine is
+        # "second class" any more - Pascal runs on builds and kernels made for it, the validated tier is Volta+
         self.assertNotIn("experimental", out)
-        self.assertIn("Pascal (compute capability 6.x) is second class", out)
-        self.assertIn("Measured on a Tesla P40", out)
+        self.assertNotIn("second class", out)
+        self.assertIn("Pascal (compute capability 6.x) runs on builds and kernels made for it", out)
+        self.assertIn("the issue #1 box of two Tesla P40s answers Qwen3.8-Flash-Next at 30.8", out)
         self.assertIn("not measured on a Pascal card yet", out)
 
     def test_a_mixed_pre_turing_and_newer_list_is_said_plainly(self):
