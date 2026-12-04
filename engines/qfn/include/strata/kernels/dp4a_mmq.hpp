@@ -14,9 +14,10 @@
 // is KL-bounded and OPT-IN (SAGUARO_MMQ_DP4A=1; it changes greedy tokens, so - like GDN_CHUNK - it can only be
 // judged with tools/qfn/kl.py, and it never joins an exact arch-default table).  What IS pinned: the expression and
 // the order, shared verbatim by the kernel and the CPU reference here -
-//   * the q8_1 activation block: d32 = amax / 127 in FP32 (amax over fabsf in index order), codes by DIVIDING in
-//     double and rounding half to even (quantize_act.cu's rule 2: an FP32 reciprocal shifts every quant near a
-//     .5 boundary), the block stores d as fp16 and s = the dequantized sum q * d16 (rule 3);
+//   * the q8_1 activation block: d32 = amax / 127 in FP32 (amax over fabsf in index order), the codes DIVIDING
+//     that FP32 d32 in double, rounded half to even and clamped to [-128, 127] (quantize_act.cu's rules 1-2:
+//     divide by the FP32 d32 and in double - an FP32 divide or reciprocal shifts every quant near a .5
+//     boundary), the block stores d as fp16 and s = the dequantized sum q * d16 (rule 3);
 //   * the per-sub-block product: i32 = sum_k a_k * w_k over the 32 codes in ascending k (dp4a chains, integer,
 //     order-free by construction), sa = sum_k a_k the same way;
 //   * the FP32 combine, sub-blocks in ascending order, per sub-block: acc = fmaf(da * (d * sc), (float) i32,
@@ -96,14 +97,19 @@ STRATA_HD inline int rint_even(double v) {
 STRATA_HD inline void q81_block(const float* x, uint8_t* blk) {
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(x[i]));
+    const float d32f = amax / 127.0f;   // the FP32 d32 of the contract (rule 1): the codes divide by THIS
     int32_t qs[32];
     if (amax == 0.0f) {
         for (int i = 0; i < 32; ++i) qs[i] = 0;
     } else {
-        const double d32 = static_cast<double>(amax) / 127.0;
-        for (int i = 0; i < 32; ++i) qs[i] = rint_even(static_cast<double>(x[i]) / d32);
+        const double d32 = static_cast<double>(d32f);
+        for (int i = 0; i < 32; ++i) {
+            int q = rint_even(static_cast<double>(x[i]) / d32);
+            if (q > 127) q = 127;      // the clamps of quantize_q8_0_block: amax bounds them unreachable
+            if (q < -128) q = -128;    // against FP32 rounding of d32, and it is the engine's rule
+            qs[i] = q;
+        }
     }
-    const float d32f = amax / 127.0f;
     const uint16_t d16 = f16_from_f32(d32f);
     const float d16f = f32_from_f16(d16);
     int32_t sum = 0;

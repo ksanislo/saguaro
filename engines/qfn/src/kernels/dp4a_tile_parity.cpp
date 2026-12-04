@@ -15,8 +15,9 @@
 //      term before the min term, groups ascending).  That is the expression the CUDA kernel runs; bit-parity here
 //      is what the header comment promises and what the tile's correctness rests on.
 //
-// Plus `q81_block` against an independent transcription of the quantizer's rules (amax, the double division,
-// round-half-to-even done with floor/frac rather than nearbyint, the fp16 d and the dequantized-sum s), including
+// Plus `q81_block` against an independent transcription of the quantizer's rules (amax, the FP32 d32 divided in
+// double and clamped to [-128, 127], round-half-to-even done with floor/frac rather than nearbyint, the fp16 d and
+// the dequantized-sum s), including
 // the adversarial regimes the rules were written for: every-code-zero blocks, values quantizing EXACTLY onto the
 // .5 boundary, and an amax whose amax/127 is an fp16 SUBNORMAL (where the engine's other fp16 copies flush to zero
 // - f16_bits.hpp's comment says why that is a 100% relative error).
@@ -222,14 +223,20 @@ void ref_q81(const float* x, uint8_t* blk) {
         const float a = std::fabs(x[i]);
         if (a > amax) amax = a;
     }
+    const float d32f = amax / 127.0f;   // the contract's FP32 d32, divided in double (quantize_act.cu rules 1-2)
     int64_t q[32];
     if (amax == 0.0f) {
         for (int i = 0; i < 32; ++i) q[i] = 0;
     } else {
-        const double d32 = (double) amax / 127.0;
-        for (int i = 0; i < 32; ++i) q[i] = rne((double) x[i] / d32);
+        const double d32 = d32f;
+        for (int i = 0; i < 32; ++i) {
+            int64_t v = rne((double) x[i] / d32);
+            if (v > 127) v = 127;
+            if (v < -128) v = -128;
+            q[i] = v;
+        }
     }
-    const uint16_t d16 = f16_from_f32(amax / 127.0f);
+    const uint16_t d16 = f16_from_f32(d32f);
     const float d16f = f32_from_f16(d16);
     int64_t sum = 0;
     for (int i = 0; i < 32; ++i) sum += q[i];
