@@ -263,6 +263,27 @@ class Ladder(unittest.TestCase):
                                     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
 
 
+class Bench(unittest.TestCase):
+    """./saguaro.sh --bench on a Qwen4 config: its prompt in Qwen4's own form (thinking off), the engine command the
+    server would start (the runtime path's args), its name line."""
+    CFG = {"exe": "/s/build/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL", "gpu": [0],
+           "args": ["--native", "/m/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "--max-context", "65536"],
+           "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b",
+                         "qwen4_quant": "ud-q4_k_xl", "quant": "UD-Q4_K_XL", "qwen4_path": "runtime"}}
+
+    def test_prompt(self):
+        with tempfile.TemporaryDirectory() as t:
+            fmt = maya.bench_chat(maya.setup_family(self.CFG), Path(t))
+        self.assertEqual(fmt("hi"), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                                    "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>")
+
+    def test_command_and_name(self):
+        cmd, _ = maya.bench_start_command(self.CFG)
+        self.assertEqual(cmd[:3], ["/s/build/qfn/saguaro-qfn", "--serve", "--native"])
+        self.assertNotIn("--pack", cmd)
+        self.assertEqual(maya.bench_model_name(self.CFG), "Qwen4-35B-A3B-UD-Q4_K_XL UD-Q4_K_XL")
+
+
 class Names(unittest.TestCase):
     CFG = {"exe": "/b/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
            "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b",

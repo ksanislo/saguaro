@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  GLM-5.3-Flash · DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Qwen3.8-Flash-Next · Hy4-Flash · Inkling 2 Mini<br>
+  GLM-5.3-Flash · DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Qwen3.8-Flash-Next · Qwen4-35B-A3B · Hy4-Flash · Inkling 2 Mini<br>
   One gaming GPU or a multi-card server: what doesn't fit on the cards runs from RAM and SSD. Your AI, fully local.
 </p>
 
