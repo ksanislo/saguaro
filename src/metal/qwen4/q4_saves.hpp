@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <random>
 #include <string>
@@ -332,7 +333,8 @@ struct Folder {
 
     /// Make the folder, index what it holds (oldest first by mtime), start the writer.  false: no folder.
     bool open(std::string& err) {
-        mkdir(dir.c_str(), 0755);
+        std::error_code ec;   // (every missing parent, like mkdir -p)
+        std::filesystem::create_directories(dir, ec);
         DIR* d = opendir(dir.c_str());
         if (!d) { err = "cannot open the folder " + dir; return false; }
         std::vector<std::pair<long long, std::string>> names;
