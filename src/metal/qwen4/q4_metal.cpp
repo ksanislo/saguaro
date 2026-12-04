@@ -18,6 +18,8 @@
 // row, in order); DONE's fields 6 / 7 are the drafts accepted / offered.  Batch slots (BGEN) decode one token a window.
 // Memory plan (unified memory): everything on the GPU but the per-layer token table (mmapped, read a few rows a token)
 // and the routed experts of the last layers that do not fit the Metal working set (computed on the CPU from the mmap).
+// The K/V grows by steps (32K, 64K, ... --max-context; Builder): a step whose K/V needs the experts' room loads the model
+// again with fewer layers' experts on the GPU, the conversations carried over; --no-kv-grow makes it all at load.
 #include "llama.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -310,11 +312,128 @@ struct Sess {
     }
 };
 
+// ------------------------------------------------------------------------------------------------ the K/V's steps
+/// The model and its contexts, made again at another context step.  On Metal a buffer's whole size counts in the GPU's
+/// working set once it is resident, untouched pages too, so the K/V grows by steps (32K, 64K, ... --max-context a
+/// conversation) and the experts' placement follows each step: a step whose K/V needs their room loads the model again
+/// (from the page cache) with the last layers' experts on the CPU.  --no-kv-grow: the whole context at load, as before.
+struct Builder {
+    // the working set kept free beside the compute buffer when growing: M2 Max, UD-Q4_K_XL, 512-token prompt chunks read
+    // with up to 23.8 GiB of buffers (and the offload copy), failed at 23.86 (kIOGPUCommandBufferCallbackErrorOutOfMemory)
+    static constexpr double GROW_MARGIN_GIB = 1.2;
+    std::string model_path, mtp_gguf, kv = "f16";
+    FilePlan fp;
+    bool mtp_on = false, grow = true, fixed = false;   // fixed: --gpu-expert-layers N (every step keeps it)
+    int n_slots = 1, chunk = 512, threads = 8, n_draft = 0, max_ctx = 32768;
+    double gfree = 0, reserve_gib = 3.0, beside_gib = 0, drafter = 0;
+    bool reserve_set = false;
+    std::vector<int64_t> steps;
+    std::map<int64_t, int> shed;   // layers taken off a step's plan after the GPU ran out of room there (and above)
+    int layers = -1;
+    llama_model* dmodel = nullptr;   // --mtp <MTP GGUF>: loaded once, kept across steps
+    std::vector<std::string> pats;
+    std::vector<llama_model_tensor_buft_override> ov;
+
+    double elt() const { return kv == "q8_0" ? 34.0 / 32.0 : 2.0; }
+    /// GiB of K/V for n tokens a conversation, as llama.cpp lays it out (the indexer's key in the K/V type), every slot
+    /// and the drafter's layer
+    double kv_gib(int64_t n) const {
+        double per = (double) fp.n_attn * (fp.n_head_kv * (fp.d_k + fp.d_v) + fp.d_idx) * elt();
+        if (mtp_on) per += per / fp.n_attn;
+        return per * (double) n * n_slots / GiB;
+    }
+    /// llama.cpp's Metal compute buffer at n tokens a conversation (M2 Max, Qwen4-35B-A3B: 517 MiB at 32K, 526 at 64K,
+    /// 640 at 128K, 1188 at 256K; the MTP draft context's one layer beside it)
+    double compute_gib(int64_t n) const {
+        return std::max(0.52, 0.09 + 0.535 * (double) n / 131072.0) * (mtp_on ? 1.25 : 1.0);
+    }
+    /// The layers whose experts the Metal working set holds beside a context of n tokens a conversation.
+    int layers_for(int64_t n) const {
+        if (fixed) return layers;
+        double budget;
+        if (grow) {
+            const double res = reserve_set ? reserve_gib : compute_gib(n) + GROW_MARGIN_GIB;
+            budget = gfree - fp.other_gpu - drafter - (res + beside_gib + kv_gib(n)) * GiB;
+        } else {   // (the plan before growing: the indexer's key counted at f16, a flat reserve)
+            double kv_guess = fp.kv_per_token(elt()) * (double) n * n_slots;
+            if (mtp_on) kv_guess += kv_guess / fp.n_attn;
+            budget = gfree - fp.other_gpu - drafter - (reserve_gib + beside_gib) * GiB - kv_guess;
+        }
+        int k = 0;
+        for (double b : fp.exp_bytes) {
+            if (budget < b) break;
+            budget -= b;
+            ++k;
+        }
+        // growing: with experts left on the CPU, a prompt chunk runs their layer on the GPU (llama.cpp's op offload copies
+        // one layer's experts over), so that copy needs room too
+        if (grow && !reserve_set && k < fp.n_layer_file)
+            while (k > 0 && budget < *std::max_element(fp.exp_bytes.begin() + k, fp.exp_bytes.end())) budget += fp.exp_bytes[(size_t) --k];
+        for (const auto& [c, d] : shed)
+            if (c <= n) k -= d;
+        return std::max(0, k);
+    }
+    /// The step a context of n tokens takes (the smallest that holds it); -1 past --max-context.
+    int64_t step_for(int64_t n) const {
+        for (int64_t s : steps)
+            if (s >= n) return s;
+        return -1;
+    }
+    /// The step for n tokens: the largest whose placement is that of the smallest step holding n (a later step up to
+    /// it moves no expert); -1 past --max-context.
+    int64_t settle(int64_t n) const {
+        const int64_t c0 = step_for(n);
+        if (c0 < 0 || fixed) return c0;   // (a fixed placement: the smallest step, the least K/V)
+        const int l0 = layers_for(c0);
+        int64_t c = c0;
+        for (int64_t s : steps)
+            if (s > c0 && layers_for(s) == l0) c = s;
+        return c;
+    }
+    /// The model with the experts of layers 0 .. L-1 on the GPU (the rest and the per-layer token table on the CPU).
+    llama_model* load(int L) {
+        layers = L;
+        pats.clear();
+        ov.clear();
+        pats.push_back(R"(^per_layer_token_embd\.)");
+        if (L < fp.n_layer_file) {
+            std::string alt;
+            for (int l = L; l < fp.n_layer_file; ++l) alt += (alt.empty() ? "" : "|") + std::to_string(l);
+            pats.push_back(R"(^blk\.()" + alt + R"()\.ffn_(gate|up|down)_exps\.)");
+        }
+        for (const std::string& s : pats) ov.push_back({s.c_str(), ggml_backend_cpu_buffer_type()});
+        ov.push_back({nullptr, nullptr});
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 999;
+        mp.tensor_buft_overrides = ov.data();
+        mp.load_mode = LLAMA_LOAD_MODE_MMAP;   // (the per-layer token table: read on demand, lazy_mode default)
+        mp.load_mtp = mtp_on && mtp_gguf.empty();
+        return llama_model_load_from_file(model_path.c_str(), mp);
+    }
+    llama_context_params cparams(int64_t n) const {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_seq_max = (uint32_t) n_slots;
+        cp.kv_unified = false;
+        cp.n_ctx = (uint32_t) n * (uint32_t) n_slots;   // (per sequence: n_ctx / n_seq_max)
+        cp.n_batch = (uint32_t) std::max(chunk, n_slots);
+        cp.n_ubatch = cp.n_batch;
+        cp.n_threads = threads;
+        cp.n_threads_batch = threads;
+        cp.no_perf = true;
+        if (kv == "q8_0") { cp.type_k = GGML_TYPE_Q8_0; cp.type_v = GGML_TYPE_Q8_0; }
+        // drafting: the recurrent layers keep the last window's inputs, so a verify window rolls back to its kept drafts
+        cp.n_rs_seq = (uint32_t) n_draft;
+        return cp;
+    }
+};
+
 struct Engine {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     const llama_vocab* vocab = nullptr;
     int n_ctx = 32768, n_sess = 1, n_vocab = 0, n_batch = 512;
+    Builder* B = nullptr;
+    int64_t cap = 0;   // the K/V made now, tokens a conversation (a step up to n_ctx)
     std::vector<Sess> sess;
     llama_batch batch{};
     long long clock = 0;
@@ -592,6 +711,118 @@ struct Engine {
         }
         return done;
     }
+    // ---- the K/V's steps (Builder)
+    /// The contexts at c tokens a conversation: the target's, the drafter's (--mtp) and the batches made from them.
+    bool open_contexts(int64_t c) {
+        ctx = llama_init_from_model(model, B->cparams(c));
+        if (!ctx) return false;
+        if (B->mtp_on) {
+            llama_context_params dc = B->cparams(c);
+            dc.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            dc.ctx_other = ctx;
+            dc.n_rs_seq = 0;
+            dctx = llama_init_from_model(B->dmodel ? B->dmodel : model, dc);
+            if (!dctx) { llama_free(ctx); ctx = nullptr; return false; }
+            llama_set_embeddings_nextn(ctx, true, false);   // every row's hidden state (the drafter's input)
+            llama_set_embeddings_nextn(dctx, true, true);
+            dbatch = llama_batch_ext_init(dctx);
+        }
+        if (vision) ibatch = llama_batch_ext_init(ctx);
+        cap = c;
+        return true;
+    }
+    void close_contexts() {
+        if (dbatch) llama_batch_ext_free(dbatch);
+        if (ibatch) llama_batch_ext_free(ibatch);
+        if (dctx) llama_free(dctx);
+        if (ctx) llama_free(ctx);
+        dbatch = ibatch = nullptr;
+        dctx = nullptr;
+        ctx = nullptr;
+    }
+    /// The K/V at step c, every held conversation carried over (its state through the host); the model loaded again
+    /// when c's placement differs.  False: c could not be had (the old step is back, the conversations with it).
+    bool rebuild(int64_t c) {
+        const auto t0 = Clock::now();
+        const int64_t old = cap;
+        const int L0 = B->layers, L = B->layers_for(c);
+        std::vector<std::vector<uint8_t>> st((size_t) n_sess);
+        try {
+            for (int s = 0; s < n_sess; ++s)
+                if (!sess[(size_t) s].live.empty() && !get_state(s, st[(size_t) s], false)) return false;
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "saguaro-qwen4-metal: no RAM to carry the conversations to another K/V step\n");
+            return false;
+        }
+        close_contexts();
+        auto reload = [&](int l) {
+            if (l == B->layers && model) return true;
+            llama_model_free(model);
+            model = B->load(l);
+            return model != nullptr;
+        };
+        bool ok = reload(L) && open_contexts(c);
+        if (!ok) {
+            close_contexts();
+            if (!reload(L0) || !open_contexts(old)) {
+                std::fprintf(stderr, "saguaro-qwen4-metal: the K/V step %lld failed and the old one (%lld) could not be made "
+                             "again; the engine stops\n", (long long) c, (long long) old);
+                std::fflush(stderr);
+                std::_Exit(1);
+            }
+        }
+        vocab = llama_model_get_vocab(model);
+        for (int s = 0; s < n_sess; ++s) {
+            if (st[(size_t) s].empty()) continue;
+            if (!load_state(s, st[(size_t) s])) {
+                std::fprintf(stderr, "saguaro-qwen4-metal: session %d's conversation did not fit the new K/V; dropped\n", s);
+                clear_seq(s);
+            } else {
+                dft_reset(s);   // (the draft K/V starts over: poorer drafts for a while, never wrong)
+            }
+        }
+        std::fprintf(stderr, "saguaro-qwen4-metal: K/V %s %lld -> %lld tokens a conversation (%.1f GiB), the experts of %d "
+                     "of %d layers on the GPU, in %.1f s\n", !ok ? "could not change:" : c > old ? "grew" : c < old ? "shrank" : "made again at",
+                     (long long) old, (long long) (ok ? c : old), B->kv_gib(ok ? c : old), B->layers, B->fp.n_layer_file,
+                     ms_since(t0) / 1000.0);
+        if (ok) {
+            std::printf("NOTE context %s %lldK tokens, the experts of %d of %d layers on the GPU (%.1f s)\n",
+                        c > old ? "grew to" : c < old ? "shrank to" : "made again at", (long long) (c / 1024), B->layers, B->fp.n_layer_file,
+                        ms_since(t0) / 1000.0);
+            std::fflush(stdout);
+        }
+        return ok;
+    }
+    /// After a failed decode (a Metal command buffer out of memory leaves the backend unusable): the contexts made
+    /// again at this step, growing on with the experts of one more layer on the CPU from here up (fixed: the same).
+    void recover() {
+        if (B->grow && !B->fixed && B->layers_for(cap) > 0) {
+            ++B->shed[cap];
+            std::fprintf(stderr, "saguaro-qwen4-metal: a decode failed at %lld tokens a conversation (the GPU's working set "
+                         "full?): one more layer's experts go to the CPU from this step up\n", (long long) cap);
+            std::printf("NOTE the GPU ran out of room: the experts of one more layer moved to the CPU\n");
+            std::fflush(stdout);
+        }
+        if (!rebuild(cap)) std::fprintf(stderr, "saguaro-qwen4-metal: the contexts could not be made again after a failure\n");
+    }
+    /// Room for n tokens in a conversation (a step up when needed).  False: past --max-context, or the step failed.
+    bool room(int64_t n) {
+        if (n <= cap) return true;
+        const int64_t c = B->settle(n);
+        return c > 0 && rebuild(c);
+    }
+    /// Before a request reads: the step that holds it (n tokens) and every held conversation; a smaller step when that
+    /// puts more experts on the GPU (after a long conversation gave way), a bigger one when it must.
+    bool fit_request(int64_t n) {
+        int64_t want = n;
+        for (const Sess& ss : sess) want = std::max<int64_t>(want, (int64_t) ss.live.size() + 1);
+        const int64_t c = B->settle(want);
+        if (c < 0) return false;
+        if (c > cap) return rebuild(c);
+        if (c < cap && B->grow && !B->fixed && B->layers_for(c) > B->layers) rebuild(c);   // (a failed shrink keeps cap)
+        return true;
+    }
+
     int last_row = 0;
     const float* row(int i) { return llama_get_logits_ith(ctx, i); }
     bool is_eos(int t) const { return llama_vocab_is_eog(vocab, t); }
@@ -700,6 +931,22 @@ struct Serve {
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) act.push_back(b);
         if (act.empty()) return true;
+        int64_t need = 0;
+        for (int b : act) need = std::max<int64_t>(need, (int64_t) E.sess[(size_t) b].live.size() + 2);
+        if (need > E.cap && !E.room(std::min<int64_t>(need, E.n_ctx))) {   // (no bigger step: those slots end)
+            for (auto it = act.begin(); it != act.end();) {
+                const int b = *it;
+                if ((int64_t) E.sess[(size_t) b].live.size() + 2 <= E.cap) { ++it; continue; }
+                std::printf("BDONE %d %lld length %.1f\n", b, (long long) slots[(size_t) b].produced, ms_since(slots[(size_t) b].t0));
+                slots[(size_t) b].active = false;
+                E.sess[(size_t) b].active = false;
+                --n_active;
+                save_turn(b, ("slot" + std::to_string(b)).c_str());
+                it = act.erase(it);
+            }
+            std::fflush(stdout);
+            if (act.empty()) return true;
+        }
         E.batch.n_tokens = (int) act.size();
         for (size_t r = 0; r < act.size(); ++r) {
             const int b = act[r];
@@ -720,6 +967,7 @@ struct Serve {
             }
             std::fflush(stdout);
             std::fprintf(stderr, "saguaro-qwen4-metal: a decode window failed; its slots ended\n");
+            E.recover();
             return false;
         }
         std::vector<int> ended;
@@ -853,6 +1101,7 @@ struct Serve {
     /// A conversation into session s, standing at `at` (its end or one of its points).
     bool load_snap(int s, q4s::Snap&& sn, int64_t at, std::vector<Pic> pics = {}) {
         Sess& ss = E.sess[(size_t) s];
+        if (!E.room((int64_t) sn.tokens.size() + 1)) return false;   // (a K/V step up first, when it is longer)
         E.clear_seq(s);
         if (!E.load_state(s, sn.state)) return false;
         ss.live = std::move(sn.tokens);
@@ -1167,6 +1416,17 @@ struct Serve {
             displace(s, ids, pr.pics);
             E.clear_seq(s);
         }
+        // the K/V step for this read (and every held conversation); with nothing to read the kept logits must stay
+        if (reuse < ids.size() || !ss.lg.empty()) {
+            const int64_t want = (int64_t) ids.size() + std::min<long long>(max_new, 256);
+            if (!E.fit_request(std::min<int64_t>(want, E.n_ctx))) {
+                std::printf("ERR the context could not grow to %lld tokens on this machine (the engine's log says why)\n",
+                            (long long) want);
+                if (adm) std::printf("BADM %d 0\n", slot);
+                std::fflush(stdout);
+                return;
+            }
+        }
         std::printf("INFO ctx_source=%s ctx_reused=%zu ctx_prompt=%zu\nRESUME %zu\n", where, reuse, ids.size(), reuse);
         std::fflush(stdout);
         // a cut answer continued at exactly its held tokens: the logits it left pick the next token
@@ -1223,6 +1483,7 @@ struct Serve {
         const double prompt_ms = ms_since(t0);
         if (failed) {
             E.clear_seq(s);
+            E.recover();
             err("the prompt read failed (llama_decode); the context may be full");
             if (adm) { std::printf("BADM %d 0\n", slot); std::fflush(stdout); }
             return;
@@ -1321,6 +1582,11 @@ struct Serve {
         for (;;) {
             if (!emit(nx, true)) break;
             if ((int64_t) ss.live.size() + 1 >= E.n_ctx) break;
+            if (!E.room(std::min<int64_t>((int64_t) ss.live.size() + E.n_draft + 2, E.n_ctx))) {
+                std::fprintf(stderr, "saguaro-qwen4-metal: the K/V could not grow past %lld tokens; the answer ends here\n",
+                             (long long) E.cap);
+                break;
+            }
             if (n_active > 0) window();
             kept.clear();
             // drafting alone (batch slots decoding: one token a window, as before)
@@ -1351,6 +1617,7 @@ struct Serve {
         }
         if (failed) {
             E.clear_seq(s);
+            E.recover();
             finish = "cancel";
             std::fprintf(stderr, "saguaro-qwen4-metal: a decode step failed; the answer ends here\n");
         }
@@ -1467,7 +1734,8 @@ void log_cb(ggml_log_level level, const char* text, void*) {
 int usage() {
     std::fprintf(stderr,
                  "usage: saguaro-qwen4-metal --serve --native <model.gguf> [--max-context N] [--batch N]\n"
-                 "         [--gpu-expert-layers N|auto] [--reserve-gib G] [--threads N] [--kv f16|q8_0] [--chunk N]\n"
+                 "         [--gpu-expert-layers N|auto] [--reserve-gib G] [--beside-gib G] [--threads N] [--kv f16|q8_0] [--chunk N]\n"
+                 "         [--no-kv-grow]   (the whole context's K/V at load; default: it grows by steps, 32K, 64K, ...)\n"
                  "         [--session-dir DIR [--session-dir-gib G] [--session-dir-files N] [--session-dir-exit-s S]]\n"
                  "         [--conversation-cache-mib M|auto] [--conversation-cache-slots N] [--conversation-cache-min-free-mib M]\n"
                  "         [--conversation-cache-min-tokens N]\n"
@@ -1482,8 +1750,8 @@ int usage() {
 int main(int argc, char** argv) {
     std::string model_path, kv = "f16";
     int ctx = 32768, batch_n = 0, gpu_exp_layers = -1, threads = 8, chunk = 512;
-    double reserve_gib = 3.0;
-    bool serve_mode = false, vision = false;
+    double reserve_gib = 3.0, beside_gib = 0.0;
+    bool serve_mode = false, vision = false, reserve_set = false, kv_grow = true;
     SaveOpts so;
     int n_draft = 0, spec_n = -1;
     std::string mtp_gguf;
@@ -1498,7 +1766,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") ctx = std::atoi(next().c_str());
         else if (a == "--batch") batch_n = std::atoi(next().c_str());
         else if (a == "--gpu-expert-layers") { const std::string v = next(); gpu_exp_layers = v == "auto" ? -1 : std::atoi(v.c_str()); }
-        else if (a == "--reserve-gib") reserve_gib = std::atof(next().c_str());
+        else if (a == "--reserve-gib") { reserve_gib = std::atof(next().c_str()); reserve_set = true; }
+        else if (a == "--beside-gib") beside_gib = std::max(0.0, std::atof(next().c_str()));   // (the picture reader's GPU memory)
+        else if (a == "--no-kv-grow") kv_grow = false;   // the whole context's K/V at load (no steps)
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--kv") kv = next();
         else if (a == "--chunk") chunk = std::atoi(next().c_str());
@@ -1530,130 +1800,110 @@ int main(int argc, char** argv) {
     if (!mtp_on) n_draft = 0;
     n_draft = std::max(0, std::min(n_draft, 8));
     if (const char* v = std::getenv("SAGUARO_Q4M_GPU_EXPERT_LAYERS")) gpu_exp_layers = std::atoi(v);
+    if (const char* v = std::getenv("SAGUARO_Q4M_KV_GROW")) kv_grow = std::atoi(v) != 0;
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
 
-    // ---- the plan: how many layers' experts the Metal working set holds
-    const FilePlan fp = plan_of(model_path);
-    if (fp.n_layer_file == 0) {
+    // ---- the plan: how many layers' experts the Metal working set holds, at each K/V step
+    Builder B;
+    B.model_path = model_path;
+    B.mtp_gguf = mtp_gguf;
+    B.kv = kv;
+    B.fp = plan_of(model_path);
+    if (B.fp.n_layer_file == 0) {
         std::fprintf(stderr, "saguaro-qwen4-metal: %s: no routed experts found (not a Qwen4 MoE GGUF?)\n", model_path.c_str());
         return 1;
     }
+    if (kv != "f16" && kv != "q8_0") { std::fprintf(stderr, "saguaro-qwen4-metal: --kv f16 or q8_0\n"); return 2; }
+    const FilePlan& fp = B.fp;
     size_t gfree = 0, gtotal = 0;
     if (ggml_backend_dev_t gd = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) ggml_backend_dev_memory(gd, &gfree, &gtotal);
     const int n_slots = std::max(1, batch_n);
-    if (gpu_exp_layers < 0) {
-        // the working set: the GPU's own tensors + the K/V and buffers (reserve, more with a longer context / more slots)
-        double kv_guess = fp.kv_per_token(kv == "q8_0" ? 34.0 / 32.0 : 2.0) * (double) ctx * n_slots;
-        double drafter = 0;   // the MTP block's weights (the model file's, or its own GGUF) and its one layer of K/V
-        if (mtp_on) {
-            drafter = mtp_gguf.empty() ? fp.mtp_bytes : [&] { const FilePlan g = plan_of(mtp_gguf); return g.other_gpu + g.mtp_bytes; }();
-            kv_guess += kv_guess / fp.n_attn;
-        }
-        double budget = (double) gfree - fp.other_gpu - drafter - reserve_gib * GiB - kv_guess;
-        int n = 0;
-        for (double b : fp.exp_bytes) {
-            if (budget < b) break;
-            budget -= b;
-            ++n;
-        }
-        gpu_exp_layers = n;
-        std::fprintf(stderr, "saguaro-qwen4-metal: Metal working set %.1f GiB: the other weights %.1f GiB, the drafter %.1f GiB, "
-                     "reserve %.1f GiB, K/V ~%.1f GiB -> the experts of layers 0-%d on the GPU (%d of %d), the rest on the CPU\n",
-                     gfree / GiB, fp.other_gpu / GiB, drafter / GiB, reserve_gib, kv_guess / GiB, n - 1, n, fp.n_layer_file);
+    B.gfree = (double) gfree;
+    B.mtp_on = mtp_on;
+    B.grow = kv_grow;
+    B.n_slots = n_slots;
+    B.chunk = chunk;
+    B.threads = threads;
+    B.n_draft = n_draft;
+    B.max_ctx = ctx;
+    B.reserve_gib = reserve_gib;
+    B.reserve_set = reserve_set;
+    B.beside_gib = beside_gib;
+    // the MTP block's weights (the model file's, or its own GGUF)
+    if (mtp_on) B.drafter = mtp_gguf.empty() ? fp.mtp_bytes : [&] { const FilePlan g = plan_of(mtp_gguf); return g.other_gpu + g.mtp_bytes; }();
+    if (kv_grow)
+        for (int64_t c = 32768; c < ctx; c *= 2) B.steps.push_back(c);
+    B.steps.push_back(ctx);
+    if (gpu_exp_layers >= 0) {
+        B.fixed = true;
+        B.layers = std::min(gpu_exp_layers, fp.n_layer_file);
     }
-    std::vector<std::string> pats;
-    std::vector<llama_model_tensor_buft_override> ov;
-    ggml_backend_buffer_type_t cpu = ggml_backend_cpu_buffer_type();
-    pats.push_back(R"(^per_layer_token_embd\.)");
-    if (gpu_exp_layers < fp.n_layer_file) {
-        std::string alt;
-        for (int l = gpu_exp_layers; l < fp.n_layer_file; ++l) alt += (alt.empty() ? "" : "|") + std::to_string(l);
-        pats.push_back(R"(^blk\.()" + alt + R"()\.ffn_(gate|up|down)_exps\.)");
+    const int64_t cap0 = B.fixed ? B.steps[0] : B.settle(1);
+    const int layers0 = B.layers_for(cap0);
+    std::fprintf(stderr, "saguaro-qwen4-metal: Metal working set %.1f GiB: the other weights %.1f GiB, the drafter %.1f GiB, "
+                 "%s, K/V %.1f GiB at %lld tokens -> the experts of layers 0-%d on the GPU (%d of %d), the rest on the CPU\n",
+                 gfree / GiB, fp.other_gpu / GiB, B.drafter / GiB,
+                 (kv_grow && !reserve_set ? "compute buffer and margin " + std::to_string(B.compute_gib(cap0) + Builder::GROW_MARGIN_GIB).substr(0, 4) + " GiB"
+                                          : "reserve " + std::to_string(reserve_gib).substr(0, 4) + " GiB").c_str(),
+                 kv_grow ? B.kv_gib(cap0) : fp.kv_per_token(B.elt()) * (double) ctx * n_slots / GiB, (long long) cap0,
+                 layers0 - 1, layers0, fp.n_layer_file);
+    if (kv_grow && B.steps.size() > 1) {   // the steps and the placement each takes (the K/V grows as a conversation does)
+        std::string plan;
+        for (int64_t c : B.steps)
+            plan += (plan.empty() ? "" : ", ") + std::to_string(c / 1024) + "K: " + std::to_string(B.layers_for(c));
+        std::fprintf(stderr, "saguaro-qwen4-metal: growing K/V: starts at %lldK tokens; the GPU's expert layers by step: %s\n",
+                     (long long) (cap0 / 1024), plan.c_str());
     }
-    for (const std::string& s : pats) ov.push_back({s.c_str(), cpu});
-    ov.push_back({nullptr, nullptr});
-
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
-    mp.tensor_buft_overrides = ov.data();
-    mp.load_mode = LLAMA_LOAD_MODE_MMAP;   // (the per-layer token table: read on demand, lazy_mode default)
-    mp.load_mtp = mtp_on && mtp_gguf.empty();
-    llama_model* model = llama_model_load_from_file(model_path.c_str(), mp);
+    llama_model* model = B.load(layers0);
     if (!model) { std::fprintf(stderr, "saguaro-qwen4-metal: the model did not load: %s\n", model_path.c_str()); return 1; }
-
-    llama_context_params cp = llama_context_default_params();
-    cp.n_seq_max = (uint32_t) n_slots;
-    cp.kv_unified = false;
-    cp.n_ctx = (uint32_t) ctx * (uint32_t) n_slots;   // (per sequence: n_ctx / n_seq_max)
-    cp.n_batch = (uint32_t) std::max(chunk, n_slots);
-    cp.n_ubatch = cp.n_batch;
-    cp.n_threads = threads;
-    cp.n_threads_batch = threads;
-    cp.no_perf = true;
-    if (kv == "q8_0") { cp.type_k = GGML_TYPE_Q8_0; cp.type_v = GGML_TYPE_Q8_0; }
-    else if (kv != "f16") { std::fprintf(stderr, "saguaro-qwen4-metal: --kv f16 or q8_0\n"); return 2; }
-    // drafting: the recurrent layers keep the last window's inputs, so a verify window rolls back to its kept drafts
-    cp.n_rs_seq = (uint32_t) n_draft;
-    llama_context* lctx = llama_init_from_model(model, cp);
-    if (!lctx) { std::fprintf(stderr, "saguaro-qwen4-metal: the context (%d tokens x %d) could not be made\n", ctx, n_slots); return 1; }
-    if (n_draft > 0 && llama_n_rs_seq(lctx) < (uint32_t) n_draft) {
-        std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: this llama.cpp cannot roll the recurrent state back; no drafts\n");
-        n_draft = 0;
+    if (mtp_on && !mtp_gguf.empty()) {   // --mtp: the MTP GGUF's block, loaded once (the model file's comes with the model)
+        llama_model_params dp = llama_model_default_params();
+        dp.n_gpu_layers = 999;
+        dp.load_mtp = true;
+        B.dmodel = llama_model_load_from_file(mtp_gguf.c_str(), dp);
+        if (!B.dmodel) { std::fprintf(stderr, "saguaro-qwen4-metal: the MTP GGUF did not load: %s\n", mtp_gguf.c_str()); return 1; }
     }
-    // --mtp: the draft context on the MTP block (the model file's blk.40, or the MTP GGUF's), as llama.cpp's draft-mtp
-    llama_model* dmodel = nullptr;
-    llama_context* dctx = nullptr;
     if (mtp_on) {
-        llama_model* dm = model;
-        if (!mtp_gguf.empty()) {
-            llama_model_params dp = llama_model_default_params();
-            dp.n_gpu_layers = 999;
-            dp.load_mtp = true;
-            dmodel = llama_model_load_from_file(mtp_gguf.c_str(), dp);
-            if (!dmodel) { std::fprintf(stderr, "saguaro-qwen4-metal: the MTP GGUF did not load: %s\n", mtp_gguf.c_str()); return 1; }
-            dm = dmodel;
-        }
+        llama_model* dm = B.dmodel ? B.dmodel : model;
         if (llama_model_n_layer_nextn(dm) < 1) {
             std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: %s has no MTP block\n", mtp_gguf.empty() ? model_path.c_str() : mtp_gguf.c_str());
             return 1;
         }
-        llama_context_params dc = cp;
-        dc.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-        dc.ctx_other = lctx;
-        dc.n_rs_seq = 0;
-        dctx = llama_init_from_model(dm, dc);
-        if (!dctx) { std::fprintf(stderr, "saguaro-qwen4-metal: the MTP draft context could not be made\n"); return 1; }
         if (llama_model_n_embd_out(dm) != llama_model_n_embd_out(model)) {
             std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: the MTP block's row width does not match the model's\n");
             return 1;
         }
-        llama_set_embeddings_nextn(lctx, true, false);   // every row's hidden state (the drafter's input)
-        llama_set_embeddings_nextn(dctx, true, true);
     }
 
     Engine E;
+    E.B = &B;
     E.model = model;
-    E.ctx = lctx;
+    E.vision = vision;
+    if (!E.open_contexts(cap0)) {
+        std::fprintf(stderr, "saguaro-qwen4-metal: the context (%lld tokens x %d) could not be made\n", (long long) cap0, n_slots);
+        return 1;
+    }
+    if (n_draft > 0 && llama_n_rs_seq(E.ctx) < (uint32_t) n_draft) {
+        std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: this llama.cpp cannot roll the recurrent state back; no drafts\n");
+        n_draft = 0;
+        B.n_draft = 0;
+    }
     E.vocab = llama_model_get_vocab(model);
     E.n_vocab = llama_vocab_n_tokens(E.vocab);
     E.n_ctx = ctx;
     E.n_sess = n_slots;
-    E.n_batch = (int) cp.n_batch;
+    E.n_batch = (int) B.cparams(cap0).n_batch;
     E.sess.resize((size_t) n_slots);
-    E.batch = llama_batch_init((int) cp.n_batch, 0, 1);
+    E.batch = llama_batch_init(E.n_batch, 0, 1);
     if (vision) {
-        E.vision = true;
-        E.ibatch = llama_batch_ext_init(lctx);
         E.n_embd_inp = llama_model_n_embd_inp(model);
         llama_token pad[4];
         const char* mark = "<|image_pad|>";
         if (llama_tokenize(E.vocab, mark, (int32_t) std::strlen(mark), pad, 4, false, true) == 1) E.pad_id = pad[0];
         std::fprintf(stderr, "saguaro-qwen4-metal: pictures on (GENI): rows of %d, <|image_pad|> %d\n", E.n_embd_inp, E.pad_id);
     }
-    if (dctx) {
-        E.dctx = dctx;
-        E.dbatch = llama_batch_ext_init(dctx);
+    if (E.dctx) {
         E.n_draft = n_draft;
         E.n_embd_h = llama_model_n_embd_out(model);
         E.zeros_h.assign((size_t) E.n_embd_h, 0.f);
@@ -1675,12 +1925,9 @@ int main(int argc, char** argv) {
     Serve sv(E, so, ident);
     const int rc = sv.run();
     llama_batch_free(E.batch);
-    if (E.dbatch) llama_batch_ext_free(E.dbatch);
-    if (E.ibatch) llama_batch_ext_free(E.ibatch);
-    if (dctx) llama_free(dctx);
-    if (dmodel) llama_model_free(dmodel);
-    llama_free(lctx);
-    llama_model_free(model);
+    E.close_contexts();
+    if (B.dmodel) llama_model_free(B.dmodel);
+    llama_model_free(E.model);
     llama_backend_free();
     std::_Exit(rc);   // (the reader thread may still sit in getline)
 }
