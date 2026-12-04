@@ -512,11 +512,14 @@ __global__ void __launch_bounds__(128) k_attn_part_sel_tc(const float* q, const 
     using namespace nvcuda;
     constexpr int HD = 256, SUB = 32, LDK = HD + 8, LDS = SUB + 4, LDP = SUB + 8, NG = HD / 64;
     static_assert(G == 8, "m8n32k16: the 8 query heads of a KV head are the tile's rows");
-    __shared__ __align__(32) half qh[2][G][LDK];
+    // (32 KB, two blocks an SM on Turing: q's hi / lo staged in the codes' room and kept as fragments; the scores'
+    // partials and the weights' halves share theirs - pass 1 / pass 2)
+    static_assert(2 * G * LDK <= SUB * LDK && NG * G * LDS * 4 <= NG * 2 * G * LDP * 2, "the shared unions");
     __shared__ __align__(32) half kvt[SUB][LDK];
-    __shared__ __align__(32) float sg[NG][G][LDS];
-    __shared__ __align__(32) float sall[G][kChunkCells];
     __shared__ __align__(32) half pg[NG][2][G][LDP];
+    __shared__ __align__(32) float sall[G][kChunkCells];
+    half (*qh)[G][LDK] = (half (*)[G][LDK]) &kvt[0][0];
+    float (*sg)[G][LDS] = (float (*)[G][LDS]) &pg[0][0][0][0];
     __shared__ const uint8_t* recs[kChunkCells];
     __shared__ float s_m[G], s_l[G];
     const int c = blockIdx.x, tl = blockIdx.y / HKV, kvh = blockIdx.y % HKV;
@@ -538,6 +541,13 @@ __global__ void __launch_bounds__(128) k_attn_part_sel_tc(const float* q, const 
     }
     for (int i = tid; i < kChunkCells; i += blockDim.x)
         recs[i] = i < nn ? kv_read(kv, w, f, sel[(size_t) t * cap + p0 + i], n_kv) : nullptr;
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 8, 32, 16, half, wmma::row_major> qa[2][4];   // this warp's 64 values of q, hi / lo
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        wmma::load_matrix_sync(qa[0][ks], &qh[0][0][warp * 64 + ks * 16], LDK);
+        wmma::load_matrix_sync(qa[1][ks], &qh[1][0][warp * 64 + ks * 16], LDK);
+    }
     __syncthreads();
     // 32 cells' int8 codes (K at off 0, V at f.v) of this KV head as FP16 (exact)
     auto load_codes = [&](int sub0, int off) {
@@ -561,16 +571,12 @@ __global__ void __launch_bounds__(128) k_attn_part_sel_tc(const float* q, const 
         {
             wmma::fragment<wmma::accumulator, 8, 32, 16, float> acc;
             wmma::fill_fragment(acc, 0.0f);
-            wmma::fragment<wmma::matrix_a, 8, 32, 16, half, wmma::row_major> a;
             wmma::fragment<wmma::matrix_b, 8, 32, 16, half, wmma::col_major> b;
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
-                const int d0 = warp * 64 + ks * 16;
-                wmma::load_matrix_sync(b, &kvt[0][d0], LDK);
-                wmma::load_matrix_sync(a, &qh[0][0][d0], LDK);
-                wmma::mma_sync(acc, a, b, acc);
-                wmma::load_matrix_sync(a, &qh[1][0][d0], LDK);
-                wmma::mma_sync(acc, a, b, acc);
+                wmma::load_matrix_sync(b, &kvt[0][warp * 64 + ks * 16], LDK);
+                wmma::mma_sync(acc, qa[0][ks], b, acc);
+                wmma::mma_sync(acc, qa[1][ks], b, acc);
             }
             wmma::store_matrix_sync(&sg[warp][0][0], acc, LDS, wmma::mem_row_major);
         }

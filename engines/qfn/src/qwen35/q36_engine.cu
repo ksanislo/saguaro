@@ -3431,6 +3431,11 @@ struct Engine {
             cc = 0;
 #endif
             sel_tc_on = cc >= 7 && kvf.q8 && !kvf.kf16 && kvf.grp == 64 && !(v && std::string(v) == "0") ? 1 : 0;
+#if !defined(SAGUARO_USE_HIP) && !defined(__HIPCC__)
+            if (sel_tc_on)   // (32 KB a block: two an SM where the carveout gives shared memory all of it)
+                CK(cudaFuncSetAttribute(k_attn_part_sel_tc<8>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+#endif
         }
         return sel_tc_on == 1;
     }
