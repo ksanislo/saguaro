@@ -1133,6 +1133,7 @@ struct Model {
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
     std::vector<std::tuple<const uint8_t*, uint8_t*, size_t>> packed;
+    std::vector<int> packed_dev;   // the GPU each packed copy is on (a split gives back one card's)
     // the GGUF-native MTP block (blk.<n_layers>, loaded with --mtp): eh_proj over [enorm(e) | hnorm(h)], then an
     // attention + MoE layer, shared_head_norm, the main head
     bool has_mtp = false;
@@ -1435,7 +1436,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                     const double b = (double) strata::tensor_payload_bytes(t);
                     mtp += (t.type == 8 && t.shape.size() == 2) ? 2 * b : b;
                 }
-        mtp += embd;
+        if (std::getenv("SAGUARO_Q36_MTP_EMBD_VRAM")) mtp += embd;   // (else its token rows stay in pinned host memory)
     }
     const double ctx = m.split_ctx, ns = std::max(1, m.split_sess);
     // the K / V the engines keep VRAM for (Engine::init's kv_hold): a layer's record + its pooled key share a cell, for
@@ -1491,9 +1492,11 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     const double share = (double) m.top_k / (double) std::max<int64_t>(1, g.n_expert);
     auto act = [&](int l) { return 0.75 * rest[(size_t) l] + share * ex[(size_t) l]; };   // bytes a decode token reads
     auto fixed = [&](int d) { return (d == 0 ? embd : 0.0) + (d == n - 1 ? head + mtp : 0.0); };
+    // (the placement keeps 768 MiB back on every card and a zeroed tail after each layer's experts: place_experts_split)
+    const double place_reserve = 768.0 * 1048576.0;
     auto vram_frac = [&](int d, int a, int b) {   // the share of [a, b)'s experts card d holds
-        double e = 0, r = fr[(size_t) d] - engine - fixed(d);
-        for (int l = a; l < b; ++l) { e += ex[(size_t) l]; r -= rest[(size_t) l] + sess_bytes(l); }
+        double e = 0, r = fr[(size_t) d] - engine - fixed(d) - place_reserve;
+        for (int l = a; l < b; ++l) { e += ex[(size_t) l] + (double) kMmqTail; r -= rest[(size_t) l] + sess_bytes(l); }
         return e <= 0 ? 1.0 : std::max(0.0, std::min(1.0, r / e));
     };
     auto cost = [&](int d, int a, int b) {   // ms of one decode token over [a, b) on card d
@@ -1649,6 +1652,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
             K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
             m.packed.emplace_back(d, pd, (size_t) nb);
+            int dv = 0;
+            CK(cudaGetDevice(&dv));
+            m.packed_dev.push_back(dv);
             bytes += nb;
         }
         return w;
@@ -1875,13 +1881,26 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         m.embd = d;
         bytes += nb;
         m.embd_mtp = d;
-        if (m.has_mtp && m.n_split > 1) {   // the MTP block's token rows on its own GPU (no hand-off per draft)
+        if (m.has_mtp && m.n_split > 1) {
+            // the MTP block's token rows where it runs (no hand-off per draft): a mapped pinned host copy its GPU reads
+            // over PCIe (a row a token, ~1 KB: no VRAM taken from the experts); SAGUARO_Q36_MTP_EMBD_VRAM=1 (or no pinned
+            // memory): a copy in its VRAM
             CK(cudaSetDevice(m.n_split - 1));
-            uint8_t* d2 = nullptr;
-            CK(cudaMalloc(&d2, nb));
-            CK(cudaMemcpy(d2, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
-            m.embd_mtp = d2;
-            bytes += nb;
+            uint8_t* h = nullptr;
+            const bool vram = std::getenv("SAGUARO_Q36_MTP_EMBD_VRAM") != nullptr;
+            if (!vram && cudaHostAlloc((void**) &h, nb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                std::memcpy(h, gm.shard(s).tensor_data(*t), nb);
+                uint8_t* dp = nullptr;
+                CK(cudaHostGetDevicePointer((void**) &dp, h, 0));
+                m.embd_mtp = dp;
+            } else {
+                (void) cudaGetLastError();
+                uint8_t* d2 = nullptr;
+                CK(cudaMalloc(&d2, nb));
+                CK(cudaMemcpy(d2, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+                m.embd_mtp = d2;
+                bytes += nb;
+            }
             CK(cudaSetDevice(0));
         }
     }
@@ -2335,6 +2354,7 @@ struct Engine {
     int hybrid_t = 32;
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
+    bool draft_graph = false;   // a split's last GPU: its chained draft step as a graph (its other work stays eager)
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const {
         if (!m->hybrid) return false;
@@ -3996,8 +4016,8 @@ struct Engine {
         row_graphs.clear();
     }
 
-    template <class F> void graph_run(cudaGraphExec_t& gx, F body) {
-        if (!use_graph) { body(); return; }
+    template <class F> void graph_run(cudaGraphExec_t& gx, F body, bool force = false) {
+        if (!use_graph && !force) { body(); return; }
         if (!gx) {
             cudaGraph_t graph = nullptr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -4726,6 +4746,44 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
+    /// SAGUARO_Q36_SPEC_PROFILE=1: a speculative step's wall time by stage (the first MTP call to its draft, the chained
+    /// drafts, the verify window to its picks, the commit with every GPU's stream waited for, the slots' rebalance), its
+    /// drafts and kept rows, and each GPU's hybrid CPU-pool time - a line every 64 steps (and the steps over 2x the mean)
+    struct SpecProf {
+        bool on = std::getenv("SAGUARO_Q36_SPEC_PROFILE") != nullptr && std::atoi(std::getenv("SAGUARO_Q36_SPEC_PROFILE")) != 0;
+        long long n = 0, drafts = 0, kept = 0;
+        double t[5] = {}, total = 0;
+        std::vector<double> cpu0;
+        void add(Engine& E, int D, int a, Clock::time_point p0, Clock::time_point p1, Clock::time_point p2,
+                 Clock::time_point p3, Clock::time_point p4, Clock::time_point p5) {
+            const Clock::time_point pts[6] = {p0, p1, p2, p3, p4, p5};
+            double st[5], all = 0;
+            for (int i = 0; i < 5; ++i) all += (st[i] = std::chrono::duration<double, std::milli>(pts[i + 1] - pts[i]).count());
+            if (n > 8 && all > 2.0 * total / (double) n)
+                std::fprintf(stderr, "saguaro q36 SPEC: slow step %lld at cell %lld: %.1f ms (mean %.1f): mtp1 %.1f chain %.1f "
+                             "verify %.1f commit %.1f after %.1f, D=%d kept %d\n", n, (long long) E.pos, all, total / (double) n,
+                             st[0], st[1], st[2], st[3], st[4], D, a);
+            ++n;
+            drafts += D;
+            kept += a;
+            total += all;
+            for (int i = 0; i < 5; ++i) t[i] += st[i];
+            if (n % 64 != 0) return;
+            const auto es = E.all_engines();
+            if (cpu0.size() != es.size()) cpu0.assign(es.size(), 0.0);
+            std::string hy;
+            for (size_t i = 0; i < es.size(); ++i) {
+                char b[64];
+                std::snprintf(b, sizeof b, " GPU%d %.1f", es[i]->dev, (es[i]->hy_cpu_ms - cpu0[i]) / 64.0);
+                hy += b;
+                cpu0[i] = es[i]->hy_cpu_ms;
+            }
+            std::fprintf(stderr, "saguaro q36 SPEC: %lld steps, ms a step: total %.2f = mtp1 %.2f + chain %.2f + verify %.2f + "
+                         "commit %.2f + after %.2f; %.2f drafts, %.2f kept a step (%.2f tokens a step, %.1f tok/s); CPU pool ms a "
+                         "step (last 64):%s\n", n, total / n, t[0] / n, t[1] / n, t[2] / n, t[3] / n, t[4] / n,
+                         (double) drafts / n, (double) kept / n, 1.0 + (double) kept / n, 1000.0 * (n + kept) / total, hy.c_str());
+        }
+    } sprof;
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
@@ -4738,6 +4796,7 @@ struct Engine {
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr, const std::function<int(int)>* choose = nullptr) {
         const int N = (int) m->g.n_embd;
+        const auto sp0 = Clock::now();
         // (the slots move at every kRebalanceEvery-th position: a window never steps over one - a split: any GPU's)
         if (parts.empty() ? main_hybrid : m->hybrid)
             D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
@@ -4775,6 +4834,7 @@ struct Engine {
             CK(cudaStreamSynchronize(M.st));
             drafts[0] = M.hpin[2];
         }
+        const auto sp1 = Clock::now();
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
             M.hpin[0] = drafts[(size_t) d - 1];
@@ -4785,14 +4845,17 @@ struct Engine {
             const float* sd = m->q4 ? M.hmtp4 : seeds;
             if (!m->q4) CK(cudaMemcpyAsync(seeds, M.hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, M.st));
             last_row = 0;
-            tr(1, "spec step: draft %d (the MTP block, chained%s)", d + 1, M.mtp_graph && M.use_graph ? ", graph" : "");
-            if (M.mtp_graph) M.graph_run(M.gs().gm1, [&] { M.forward_mtp(1, pos + d, sd, true, M.use_graph); });
+            // (a graph: one card's work - on a split the last GPU's, which runs no other graph: draft_graph)
+            const bool gdraft = M.mtp_graph && (M.use_graph || M.draft_graph);
+            tr(1, "spec step: draft %d (the MTP block, chained%s)", d + 1, gdraft ? ", graph" : "");
+            if (gdraft) M.graph_run(M.gs().gm1, [&] { M.forward_mtp(1, pos + d, sd, true, true); }, true);
             else M.forward_mtp(1, pos + d, sd, true, false);
             CK(cudaMemcpyAsync(M.hpin + 2, M.pick_m, 4, cudaMemcpyDeviceToHost, M.st));
             CK(cudaStreamSynchronize(M.st));
             drafts[(size_t) d] = M.hpin[2];
         }
         if (far) CK(cudaSetDevice(dev));
+        const auto sp2 = Clock::now();
         // the verify window
         const int T = D + 1;
         hpin[16] = x_tok;
@@ -4826,6 +4889,7 @@ struct Engine {
             if (cancel != nullptr && cancel->load()) a = 0;
             for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         }
+        const auto sp3 = Clock::now();
         tr(1, "spec step: commit (%d rows kept), PLE history", a + 1);
         commit(a + 1);
         if (m->ple.layer >= 0) {   // the history of the kept rows only
@@ -4839,8 +4903,14 @@ struct Engine {
         }
         if (m->q4) keep_seed(cur, a);   // (the MTP engine's hlast: the residual of the last kept row)
         else CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
+        if (sprof.on) {   // (the commit's kernels timed: every GPU's stream waited for)
+            sync_all();
+            if (far) mtp_wait();
+        }
+        const auto sp4 = Clock::now();
         pos += a + 1;
         after_rows(a + 1);
+        if (sprof.on) sprof.add(*this, D, a, sp0, sp1, sp2, sp3, sp4, Clock::now());
         tr(1, "");
         return a;
     }
@@ -4952,6 +5022,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             CK(cudaFree(std::get<1>(pk)));
         }
         m.packed.clear();
+        m.packed_dev.clear();
         E.reset_graphs();
         CK(cudaMemGetInfo(&fr, &tot));
         fr = fr > E.kv_hold ? fr - E.kv_hold : 0;
@@ -5178,8 +5249,32 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         CK(cudaMemGetInfo(&c.fr, &tot));
         c.fr = c.fr > E.kv_hold ? c.fr - E.kv_hold : 0;   // (the K/V caches grow into what is kept back)
         // --expert-vram: GiB on each card
-        const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) GiB) : (c.fr > reserve ? c.fr - reserve : 0);
+        size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) GiB) : (c.fr > reserve ? c.fr - reserve : 0);
         c.hy = slots > 0 || c.total > budget || c.total + ((size_t) 256 << 20) > c.fr;
+        // every expert of this card fits once its packed Q8_0 decode copies are given back (as on one card: the decode
+        // reads the GGUF layout then, bitwise the same outputs, a little slower) - rather than run its layers hybrid
+        size_t pk_here = 0;
+        for (size_t k = 0; k < m.packed.size(); ++k)
+            if (k < m.packed_dev.size() && m.packed_dev[k] == E.dev) pk_here += std::get<2>(m.packed[k]);
+        if (c.hy && slots <= 0 && vram_gib < 0 && pk_here > 0 && c.total + reserve <= c.fr + pk_here &&
+            std::getenv("SAGUARO_Q36_KEEP_PACKED") == nullptr) {
+            CK(cudaDeviceSynchronize());
+            for (size_t k = m.packed.size(); k-- > 0;) {
+                if (m.packed_dev[k] != E.dev) continue;
+                K::native_q8_0_packed_unregister(std::get<0>(m.packed[k]));
+                CK(cudaFree(std::get<1>(m.packed[k])));
+                m.packed.erase(m.packed.begin() + (std::ptrdiff_t) k);
+                m.packed_dev.erase(m.packed_dev.begin() + (std::ptrdiff_t) k);
+            }
+            E.reset_graphs();
+            CK(cudaMemGetInfo(&c.fr, &tot));
+            c.fr = c.fr > E.kv_hold ? c.fr - E.kv_hold : 0;
+            budget = c.fr > reserve ? c.fr - reserve : 0;
+            c.hy = c.total > budget || c.total + ((size_t) 256 << 20) > c.fr;
+            std::fprintf(stderr, "saguaro q36: GPU %d: its packed Q8_0 decode copies (%.2f GiB) given back so that its layers' "
+                         "experts fit%s (SAGUARO_Q36_KEEP_PACKED=1 keeps them)\n", E.dev, (double) pk_here / GiB,
+                         c.hy ? " - still short: hybrid" : "");
+        }
         if (!c.hy) continue;
         any_hy = true;
         c.staging = E.use_mmq ? 2 * (c.max_layer + kMmqTail) : 0;
@@ -5249,6 +5344,41 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
             continue;
         }
 #if defined(SAGUARO_Q36_CPU_POOL)
+        E.main_hybrid = true;
+        E.use_graph = false;
+        E.mtp_graph = false;
+        E.hybrid_t = E.use_mmq ? std::max(1, std::min(hybrid_t, E.tmax)) : E.tmax;
+        const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
+        CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.h_cnt, E.hy.size() * (size_t) ne * 4, cudaHostAllocDefault));
+        CK(cudaMalloc(&E.ecpu, T * Kp * N * 4));
+        CK(cudaMalloc(&E.d_miss, T * Kp * 4));
+        E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
+        CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
+        if (c.staging) {
+            CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
+            for (int b = 0; b < 2; ++b) {
+                CK(cudaMalloc(&E.stage[b], c.max_layer + kMmqTail));
+                CK(cudaMemset(E.stage[b], 0, c.max_layer + kMmqTail));
+                CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
+                CK(cudaEventRecord(E.ev_used[b], E.st));
+            }
+        }
+        {   // the slots from the room left once the buffers above are allocated (an estimate made before them ran short)
+            size_t f = 0, t = 0;
+            CK(cudaMemGetInfo(&f, &t));
+            const size_t keep = ((size_t) 256 << 20) + (size_t) kMmqTail * c.ls.size() + E.kv_hold;
+            const int fit = f > keep ? (int) std::min<size_t>((size_t) ne, (f - keep) / c.per_slot) : 0;
+            if (slots <= 0 && fit < c.S) {
+                std::fprintf(stderr, "saguaro q36: GPU %d: %d expert slots a layer instead of %d (the free VRAM after the "
+                             "hybrid buffers)\n", E.dev, fit, c.S);
+                c.S = fit;
+            }
+        }
         const int S = c.S;
         for (Layer* Lp : c.ls) {
             Layer& L = *Lp;
@@ -5273,30 +5403,6 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
             if (H.fmt.up_off != L.L.up_off || H.fmt.down_off != L.L.down_off || H.fmt.bytes != L.L.bytes) {
                 err = "the CPU and GPU expert layouts differ";
                 return false;
-            }
-        }
-        E.main_hybrid = true;
-        E.use_graph = false;
-        E.mtp_graph = false;
-        E.hybrid_t = E.use_mmq ? std::max(1, std::min(hybrid_t, E.tmax)) : E.tmax;
-        const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
-        CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
-        CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
-        CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
-        CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
-        CK(cudaHostAlloc((void**) &E.h_cnt, E.hy.size() * (size_t) ne * 4, cudaHostAllocDefault));
-        CK(cudaMalloc(&E.ecpu, T * Kp * N * 4));
-        CK(cudaMalloc(&E.d_miss, T * Kp * 4));
-        E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
-        CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
-        if (c.staging) {
-            CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
-            for (int b = 0; b < 2; ++b) {
-                CK(cudaMalloc(&E.stage[b], c.max_layer + kMmqTail));
-                CK(cudaMemset(E.stage[b], 0, c.max_layer + kMmqTail));
-                CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
-                CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
-                CK(cudaEventRecord(E.ev_used[b], E.st));
             }
         }
         E.pool = pool;
@@ -7251,6 +7357,10 @@ int strata::qwen35::run(int argc, char** argv) {
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("SAGUARO_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("SAGUARO_Q36_DRAFT_VOCAB"));
     for (Engine* e : E.all_engines()) e->draft_n = std::max(0, draft_vocab);   // (a split: the last GPU drafts)
+    if (moe_split && E.mtp_d > 0) {   // SAGUARO_Q36_SPLIT_DRAFT_GRAPH=0: the last GPU's chained draft step eager
+        const char* v = std::getenv("SAGUARO_Q36_SPLIT_DRAFT_GRAPH");
+        E.tail().draft_graph = E.tail().mtp_graph && !(v && std::atoi(v) == 0);
+    }
     E.bmtp = (batch_mtp || (std::getenv("SAGUARO_BATCH_MTP") != nullptr && std::string(std::getenv("SAGUARO_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "saguaro q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (m.q4) E.bmtp = false;   // (Qwen3.6's one-proposal batch windows; Qwen4 drafts in a batch by itself, below)
