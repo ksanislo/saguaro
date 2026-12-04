@@ -3279,8 +3279,17 @@ def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
     (the targets share one stamp), so this one is still the old build."""
-    meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
+    # the Mac's own-stamp engines (Qwen4 on libllama, Inkling 2 Mini): their build steps, when the source moved
+    mac = {qwen4_metal_exe().resolve(): (qwen4_metal_current, qwen4_metal_build_step),
+           ik2_metal_exe().resolve(): (ik2_metal_current, ik2_metal_build_step)}
+    if cfg.get("backend") == "metal" and exe in mac:
+        current, build = mac[exe]
+        if not current():
+            say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
+            build(argparse.Namespace(rebuild=False, yes=True))
+        return
+    meta = read_json(STAMP)
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
            EXE.resolve(): "maya"}
@@ -10198,6 +10207,16 @@ def qwen4_metal_patch(src: Path) -> None:
     stamp.write_text(json.dumps(want), encoding="utf-8")
 
 
+def qwen4_metal_want() -> dict:
+    return {"llama": QWEN4_METAL_LLAMA, "src": S.source_hash(["src/metal/qwen4", *QFN_VISION_SRC])}
+
+
+def qwen4_metal_current() -> bool:
+    """saguaro-qwen4-metal and vision-qfn built from today's sources (its stamp): a start after an update checks it."""
+    return qwen4_metal_exe().exists() and qwen4_metal_vision_exe().exists() and \
+        read_json(qwen4_metal_dirs()[2] / "saguaro-qwen4-metal.json") == qwen4_metal_want()
+
+
 def qwen4_metal_build_step(a) -> Path:
     """Step 4 on a Mac: llama.cpp at QWEN4_METAL_LLAMA (a zip from GitHub, tens of MB, into third_party/) built with
     Metal - libllama and the ggml libraries only - then saguaro-qwen4-metal against it.  Skipped when both are built
@@ -10206,8 +10225,8 @@ def qwen4_metal_build_step(a) -> Path:
     src, lbuild, ebuild = qwen4_metal_dirs()
     exe = qwen4_metal_exe()
     stamp = ebuild / "saguaro-qwen4-metal.json"
-    want = {"llama": QWEN4_METAL_LLAMA, "src": S.source_hash(["src/metal/qwen4", *QFN_VISION_SRC])}
-    if exe.exists() and qwen4_metal_vision_exe().exists() and not a.rebuild and read_json(stamp) == want:
+    want = qwen4_metal_want()
+    if not a.rebuild and qwen4_metal_current():
         ok(f"Metal engine already compiled: {exe}")
         return exe
     cmake = pick_cmake()
@@ -11604,6 +11623,12 @@ def ik2_metal_exe() -> Path:
     return BUILD / "ik2-metal" / "saguaro-ik2-metal"
 
 
+def ik2_metal_current() -> bool:
+    """saguaro-ik2-metal built from today's sources (its stamp): a start after an update checks it."""
+    exe = ik2_metal_exe()
+    return exe.exists() and read_json(exe.parent / "saguaro-ik2-metal.json") == {"src": S.source_hash(IK2_METAL_SOURCES)}
+
+
 def ik2_metal_build_step(a) -> Path:
     """Step 4 on a Mac: saguaro-ik2-metal with CMake (Apple's clang, the Metal framework); skipped when it is built
     from the same sources (a stamp beside it)."""
@@ -11611,7 +11636,7 @@ def ik2_metal_build_step(a) -> Path:
     exe = ik2_metal_exe()
     stamp = exe.parent / "saguaro-ik2-metal.json"
     want = {"src": S.source_hash(IK2_METAL_SOURCES)}
-    if exe.exists() and not a.rebuild and read_json(stamp) == want:
+    if not a.rebuild and ik2_metal_current():
         ok(f"Metal engine already compiled: {exe}")
         return exe
     cmake = pick_cmake()
