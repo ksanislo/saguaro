@@ -9254,8 +9254,10 @@ def make_handler(svc: Service):
                                                "/api/context", "/api/turbo", "/api/pull", "/api/delete"):
                     self._body()
                     self._json(409, {"error": {"type": "invalid_request_error", "message":
-                                     f"this server runs under {svc.supervisor}, which starts, stops and switches the "
-                                     "models: change models there (pick another model id), not here"}})
+                                 f"this server runs under {svc.supervisor}, which starts, stops and switches the "
+                                 f"models and owns their configs: {path} would restart this server, move it or "
+                                 f"rewrite a config it owns, so it is refused here - make that change in "
+                                 f"{svc.supervisor}, not through this server"}})
                     return
                 if path == "/api/context":
                     self._context()
@@ -10292,8 +10294,8 @@ def start_last_good(state: LoadState) -> dict:
     reads on a RESTART_EXIT (models.SWITCH_FILE) is the same one the Models page's Switch leaves it - so this
     works when saguaro.py started this server, and only when no supervisor owns the starts."""
     if state.supervisor:
-        raise ValueError(f"this server runs under {state.supervisor}, which starts, stops and switches the "
-                         "models: change models there (pick another model id), not here")
+        raise ValueError(f"this server runs under {state.supervisor}, which owns the starts: the last config that "
+                         f"worked cannot be started from here - start it in {state.supervisor}")
     lg = read_last_good()
     if lg is None:
         raise ValueError("no last config that worked is known here")
@@ -10315,8 +10317,8 @@ def start_again(state: LoadState) -> dict:
     works when saguaro.py started this server and no supervisor owns the starts; after the operator fixed what the
     engine's last lines say (or to ride out a one-off crash) the page just tries it once more."""
     if state.supervisor:
-        raise ValueError(f"this server runs under {state.supervisor}, which starts, stops and switches the "
-                         "models: change models there (pick another model id), not here")
+        raise ValueError(f"this server runs under {state.supervisor}, which owns the starts: this config cannot be "
+                         f"started again from here - start it in {state.supervisor}")
     if not state.config_path:
         raise ValueError("this server runs without a config of its own: it cannot start one again by itself")
     p = Path(state.config_path)
