@@ -497,7 +497,7 @@ inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // 10240 + 64.  Rounding-level (another k order than hipBLASLt): quality-gated.
 inline bool pf_hcdown() {
     static const bool v = [] { const char* e = std::getenv("SAGUARO_PF_HCDOWN"); return e && e[0] == '1'; }();
-    return v;
+    return v && !strata::geo::kQwen4;   // its WMMA kernel is fixed to hc_lr 320 x 10240 (wmma_gemm.cu)
 }
 constexpr int64_t XN_PAD = 64;
 // S (opt-in SAGUARO_HCD_EXACT=1, on chunks of SAGUARO_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
@@ -505,7 +505,7 @@ constexpr int64_t XN_PAD = 64;
 // projection stays on hipBLASLt, reading that stride)
 inline bool hcd_exact() {
     static const bool v = [] { const char* e = std::getenv("SAGUARO_HCD_EXACT"); return e && e[0] == '1'; }();
-    return v;
+    return v && !strata::geo::kQwen4;   // its WMMA kernel is fixed to hc_lr 320 x 10240 (wmma_gemm.cu)
 }
 inline bool hc_pad() { return pf_hcdown() || hcd_exact(); }
 inline bool cvec_fuse() {

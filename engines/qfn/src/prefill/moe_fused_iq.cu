@@ -1389,6 +1389,10 @@ int pick_ww(int64_t n, int n_expert) {
 }  // namespace
 
 bool native_supported(int gu_type, int d_type) {
+#if defined(SAGUARO_GEO_QWEN4)
+    (void) gu_type; (void) d_type;
+    return false;   // these kernels are fixed to Flash-Next's 2560 x 640 (GU_ROWS_K / D_ROWS_K): Qwen4 keeps MMQ
+#endif
     static const bool off = [] {   // SAGUARO_PF_FUSED_NATIVE=0: the native packs keep MMQ under SAGUARO_PF_FUSED=1 (A/B)
         const char* v = std::getenv("SAGUARO_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
