@@ -775,6 +775,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_test(NAME residency_report_test COMMAND residency_report_test)
     set_tests_properties(residency_report_test PROPERTIES TIMEOUT 30)
   endif()
+  # S3 (b): the CPU / PCIe split model (SAGUARO_PCIE_BALANCE) - the plan it makes from the two measured shapes
+  # (a compute-bound lane streams most misses; a busy GPU or a DRAM-bound pool streams few). Same pattern.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/pcie_model_test.cpp")
+    enable_testing()
+    add_executable(pcie_model_test tests/core/pcie_model_test.cpp)
+    target_include_directories(pcie_model_test PRIVATE include)
+    add_test(NAME pcie_model_test COMMAND pcie_model_test)
+    set_tests_properties(pcie_model_test PROPERTIES TIMEOUT 30)
+  endif()
   if(SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
     # synthetic GGUF shards at the real expert dimensions
