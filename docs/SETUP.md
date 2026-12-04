@@ -92,7 +92,7 @@ It first asks which model to set up:
   (SQ-20 the original weights for a 24 GB card, SQ-15 for a 16 GB card, SQ-10 for a 12 GB card: `--ik2-quant
   ud-q4_k_xl|strata-sq-20|strata-sq-15|strata-sq-10`, `--model inkling-2-mini-sq-15` and its two siblings), on its own
   engine (`build/saguaro-ik2`),
-  Linux: NVIDIA from the V100 / Tesla T4 on, Pascal second class (compute capability 6.0 and newer, its own scalar
+  Linux: NVIDIA from the Tesla P40 / GTX 10 on (Pascal, compute capability 6.0 and newer, its own scalar
   kernels) with 8 GB or more, one card or two
   (`--gpu N`, `--gpus A,B`); or one AMD RDNA 3 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Where
   a card does not hold every expert the engine takes the offload path (the most-used experts in VRAM, the others pinned
@@ -312,6 +312,9 @@ WantedBy=multi-user.target
 | `--port N`, `--host 0.0.0.0 --api-key KEY` | another port; reachable from your network (always set a key; several: `KEY1,KEY2`). Without them a config the setup writes keeps the server settings it had - a new model's config takes them from the install's most recently used config: `api_key`, `host`, `allow`, `cors_origins`, `mcp_servers`, `idle_unload_s`, `priority_idle_s`, `live_prices`, the port, and (new configs only) `reasoning_effort`; the setup lists what it kept |
 | `--env KEY=VALUE` | an engine setting kept in the config (see [Tuning](SETTINGS.md)) |
 | `--host-compiler g++-12` | when your g++ is newer than your CUDA accepts ("unsupported GNU version") |
+| `--nvcc PATH` | build with this CUDA toolkit instead of the newest installed one that fits your GPUs (`--nvcc /usr/local/cuda-12.8/bin/nvcc` beside a CUDA 13 install) |
+| `--cuda-arch N,M` | build the engine for these CUDA architectures instead of what the chosen GPUs report - build on a newer PC to run on a Tesla P40 (`--cuda-arch 61`), or a card whose compute_cap nvidia-smi misreports; an all-below-75 list still asks for a CUDA 12.x toolkit, and CUDA 13 is refused with the reason (issue #1) |
+| `--isa-floor auto\|avx\|none` | the CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build - the QFN engine is the only one with the knob, other targets accept and ignore the switch: auto (the default) names `avx` when the CPU has no AVX2 - Ivy Bridge and the like - and `none` below AVX; `avx` or `none` say it directly, for building on one PC to run on an older one (the hand-built P40 recipe's `-DSAGUARO_ISA_FLOOR=avx`) |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |
 | `--full-build-output` | every line of the compilers on the screen. Without it each compile step shows one progress line and writes the compilers' output to `build-engine.log` / `build-vision.log` in the install folder (its last lines are shown when a step stops). `SAGUARO_BUILD_OUTPUT=full` does the same |
 | `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4 has nothing to tune (its engine places the experts and sizes its drafts itself); then start; with `--no-start` only tune |
@@ -362,6 +365,15 @@ lines back after it.
   and CUDA-compatible Visual Studio version checks still apply.
 - **"nvcc ... cannot build for these GPUs":** Volta needs CUDA 12.x, Blackwell 12.8 or newer. The setup takes the
   newest installed toolkit that fits.
+- **Building without the setup** (`engines/qfn`'s own cmake project, or `tools/qfn/build.sh <new build dir>`):
+  that script is our internal build recipe - users build with `./saguaro.sh --setup`, which does everything the
+  hand recipes used to ask by hand: on an all-Pascal box it picks a CUDA 12.x toolkit, refuses a CUDA 13 one with
+  the reason (CUDA 13 dropped sm_6x and sm_70), passes the cards' `sm_NN`, names the CPU's ISA floor on an older
+  CPU (an AVX1-only one: `-DSAGUARO_ISA_FLOOR=avx`), and builds the picture reader too. A manual build takes the
+  same answers: `tools/qfn/build.sh <new dir> --cuda /usr/local/cuda-12.8 --arch 61` (it refuses sm_6x on a CUDA
+  13 toolkit itself, with the reason and where to get 12.x; `VISION=1` builds the picture reader; `QFN_TARGETS=`
+  picks targets), and `--nvcc` / `--cuda-arch` / `--isa-floor` / `--host-compiler` are the setup's switches for
+  the same choices.
 - **"unsupported GNU version":** `./saguaro.sh --setup --host-compiler g++-12` (install `g++-12` first).
 - **`cuda_profiler_api.h` or `nvtx3/nvToolsExt.h` is missing:** Saguaro's CUDA build needs the profiler API and NVTX
   headers as well as `nvcc` and the runtime. Install those development components for your toolkit. With a split

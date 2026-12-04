@@ -36,7 +36,7 @@ def args(**kw):
                 model_dir=None, models_dir=None, gguf_dir=None, draft=None, backend="hip", yes=True, check=False,
                 port=None, host=None, api_key=None, env=[], no_vision=False, context=None, gpus=None, gpu=None,
                 repack=False, parallel=None, drafting=None, calibrate=False, download_model=False, vision_dir=None,
-                rebuild=False, nvcc=None, host_compiler=None)
+                rebuild=False, nvcc=None, host_compiler=None, cuda_arch=None, isa_floor="auto")
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -650,6 +650,286 @@ class PascalBuild(unittest.TestCase):
         qfn = (ROOT / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertNotIn("EXPERIMENTAL_SM60", qfn)
         self.assertIn("SAGUARO_PRE75_BUILD", qfn)
+        # issue #1 item 1: the ISA floor the reporter passed by hand (-DSAGUARO_ISA_FLOOR=avx on Ivy Bridge)
+        # reaches engines/qfn through the top project's SAGUARO_QFN_ISA_FLOOR, which its all-below-sm_75 branch
+        # honors; the host's own floor stays the default when the CPU has AVX2 (no flag in the line above).
+        self.assertIn("set(SAGUARO_QFN_ISA_FLOOR", top)
+        self.assertIn("if(SAGUARO_QFN_ISA_FLOOR)", top)
+        self.assertIn("set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})", top)
+
+    def test_the_older_cpu_floor_is_named_for_qfn(self):
+        """issue #1 item 1: qfn_isa_floor says 'avx' on an AVX1-only CPU (the P40 box's E5-2697 v2), 'none' below
+        AVX, and nothing when the CPU has AVX2 - and only when EVERY card is below sm_75 (the top CMakeLists'
+        Pascal / Volta branch is the only one that could take it)."""
+        cpu = patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False))
+        with cpu, patch.object(maya.S, "cpu_avx1", lambda: True):
+            self.assertEqual(maya.qfn_isa_floor([61]), "avx")
+            self.assertEqual(maya.qfn_isa_floor([61, 61]), "avx")
+            self.assertEqual(maya.qfn_isa_floor([70, 61]), "avx")
+        with cpu, patch.object(maya.S, "cpu_avx1", lambda: False):
+            self.assertEqual(maya.qfn_isa_floor([61]), "none")     # (below AVX1: SSE4.2 floor)
+        with patch.object(maya.S, "cpu_info", lambda: ("Xeon Gold", True, False)), \
+                patch.object(maya.S, "cpu_avx1", lambda: True):
+            self.assertIsNone(maya.qfn_isa_floor([61]))            # (AVX2 host: native as before)
+        with cpu, patch.object(maya.S, "cpu_avx1", lambda: True):
+            self.assertIsNone(maya.qfn_isa_floor([75]))            # (the T4 branch names its floor already)
+            self.assertIsNone(maya.qfn_isa_floor([]))
+
+    def test_the_avx1_floor_reaches_the_cmake_line(self):
+        """The P40 box of the issue end to end (the probe parts mocked as in test_the_p40_qfn_cmake_line): archs
+        [61, 61] on an AVX1-only CPU add -DSAGUARO_QFN_ISA_FLOOR=avx to the configure line."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            build, stamp = root / "build", root / "build" / "MAYA-BUILD.json"
+            build.mkdir()
+            got = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+                got.append(conf)
+                return None
+
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
+                        patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cached_generator", return_value=None), \
+                        patch.object(maya, "venv_tool", return_value=None), \
+                        patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                        patch.object(maya.S, "cpu_avx1", lambda: True), \
+                        patch.object(maya.shutil, "which", return_value=None), \
+                        patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                    maya.compile_engine([61, 61], [0, 1], "/usr/local/cuda-12.8/bin/nvcc", None,
+                                        root / "llama", "src-sha", target=maya.QFN_TARGET)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+        self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=avx", got[0])
+
+    def test_the_isa_floor_switch_overrides_the_probe(self):
+        """--isa-floor (issue #1 item 9): 'none' / 'avx' say the floor directly even when the PC's own CPU would
+        not ask for one - the use is building on a newer PC to run on an older one."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            build = root / "build"
+            build.mkdir()
+            got = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+                got.append(conf)
+                return None
+
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", root / "b.json"), \
+                        patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cached_generator", return_value=None), \
+                        patch.object(maya, "venv_tool", return_value=None), \
+                        patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Xeon Gold 6330", True, True)), \
+                        patch.object(maya.S, "cpu_avx1", lambda: True), \
+                        patch.object(maya.shutil, "which", return_value=None), \
+                        patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                    maya.compile_engine([61, 61], [0, 1], "/usr/local/cuda-12.8/bin/nvcc", None,
+                                        root / "llama", "src-sha", target=maya.QFN_TARGET)           # AVX2 host: none named
+                    maya.compile_engine([61, 61], [0, 1], "/usr/local/cuda-12.8/bin/nvcc", None,
+                                        root / "llama", "src-sha", target=maya.QFN_TARGET, isa_floor="none")
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+        self.assertNotIn("-DSAGUARO_QFN_ISA_FLOOR=none", got[0])          # (the probe alone: AVX2, no floor)
+        self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=none", got[1])             # (--isa-floor none: said anyway)
+
+    def test_build_step_names_the_probe_not_auto(self):
+        """(the review's blocker) build_step passes the --isa-floor argparse DEFAULT through - "auto" is no floor
+        name: it must take the probe, never reach the line.  engines/qfn's CMakeLists FATAL_ERRORs anything but
+        empty / avx / none, so a -DSAGUARO_QFN_ISA_FLOOR=auto would kill the P40 box's --setup build at the engine
+        configure - and the probe itself is what the P40 box needs (its CPU has no AVX2)."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            build, stamp = root / "build", root / "build" / "MAYA-BUILD.json"
+            build.mkdir()
+            got = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+                got.append(conf)
+                return None
+
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok", "step")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
+                        patch.object(maya, "qfn_exe", return_value=build / "qfn" / "saguaro-qfn"), \
+                        patch.object(maya.S, "source_hash", lambda *x: "src-sha"), \
+                        patch.object(maya, "toolchain_for", return_value=("/usr/local/cuda-12.8/bin/nvcc", None)), \
+                        patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cached_generator", return_value=None), \
+                        patch.object(maya, "venv_tool", return_value=None), \
+                        patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                        patch.object(maya.S, "cpu_avx1", lambda: True), \
+                        patch.object(maya.shutil, "which", return_value=None), \
+                        patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                    maya.build_step(args(rebuild=True),                 # (args(): isa_floor="auto", the argparse default)
+                                    {"archs": [61, 61], "gpus": [{"index": 0, "vram_gb": 24.0},
+                                                                 {"index": 1, "vram_gb": 24.0}], "nvcc": None},
+                                    root / "llama", target=maya.QFN_TARGET)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+        conf = got[0]
+        self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=avx", conf)               # (the probe: the Ivy Bridge floor, named)
+        self.assertFalse(any("SAGUARO_QFN_ISA_FLOOR=auto" in x for x in conf))   # ("auto" is never a floor name)
+
+
+class PascalDetection(unittest.TestCase):
+    """issue #1 item 2: plan() gates the Pascal settings (SAGUARO_Q8_SM60 / SAGUARO_MTP_Q8_SM60) on the card
+    entries' compute capability, and the reporter had only ever handed plan() cards by hand - could not say
+    whether the setup's detection fills that in for P40s.  It does: nvidia-smi's compute_cap ("6.1") goes through
+    S.gpus() as the compact "61", and the plan over the cards the setup found then carries the Pascal env.
+    The same for any sm_6x (a P100's 6.0): the two join here, not in the planner alone."""
+
+    SMI = ("0, Tesla P40, 24576, 6.1, 580.95.05, 00000000:3B:00.0, [Not Supported]\n"
+           "1, Tesla P40, 24576, 6.1, 580.95.05, 00000000:AF:00.0, [Not Supported]\n")
+    SMI_P100 = "0, Tesla P100-PCIE-16GB, 16384, 6.0, 580.95.05, 00000000:AF:00.0, [Not Supported]\n"
+
+    def found(self, smi):
+        with patch.object(maya.S, "out", return_value=smi), \
+                patch.object(maya.S, "unified_memory_pci_ids", return_value=set()), \
+                patch.object(maya.S, "cuda_integrated_pci", return_value={}):
+            return maya.S.gpus()
+
+    def test_two_p40s_come_out_as_arch_61(self):
+        g = self.found(self.SMI)
+        self.assertEqual([x["arch"] for x in g], ["61", "61"])
+        self.assertEqual([round(x["vram_gb"]) for x in g], [24, 24])
+        self.assertEqual(g[0]["driver"], "580.95.05")
+
+    def test_the_plan_over_the_found_cards_carries_the_pascal_env(self):
+        """(the exact reporter complaint, end to end one layer up: setup detection -> plan -> the Pascal env)"""
+        p = maya.QF.plan(self.found(self.SMI), 256.0, "q8_0")
+        self.assertTrue(p["fits"])
+        self.assertEqual((p["env"].get("SAGUARO_Q8_SM60"), p["env"].get("SAGUARO_MTP_Q8_SM60")), ("1", "1"))
+        p100 = maya.QF.plan(self.found(self.SMI_P100), 256.0, "ud-q4_k_xl")   # (any sm_6x: 6.0 included)
+        self.assertEqual(p100["env"].get("SAGUARO_Q8_SM60"), "1")
+
+
+class ReportHandMadeEngine(unittest.TestCase):
+    """issue #1 item 3: --report on a hand-built engine.  The reporter's build lives in a build folder of its
+    own and the config was written by hand, so the report said "Engine build: not compiled yet" and
+    "model ? (?)" - it now names the exe each config points at (version line from the binary itself, which
+    answers --version before any GPU is touched; size, date, the build folder its CMakeCache sits in) and the
+    model the GGUF the args point at (general.name, quant suffix split the way display_names splits it)."""
+
+    def gguf(self, path: Path, name: str):
+        """a header-only GGUF v3 with just general.name (no tensors) - enough for gguf_model_names."""
+        import struct
+
+        def s(t: str) -> bytes:
+            b = t.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        path.write_bytes(b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", 0, 1)
+                         + s("general.name") + struct.pack("<I", 8) + s(name))
+
+    def handmade_root(self, root: Path) -> tuple:
+        model = root / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+        pack = model / "pack"
+        pack.mkdir(parents=True)
+        first = model / "model-00001-of-00003.gguf"
+        self.gguf(first, "Qwen3.8-Flash-Next-UD-Q4_K_XL")
+        exe_dir = root / "build-qfn-hand"
+        exe_dir.mkdir()
+        exe = exe_dir / "saguaro-qfn"
+        exe.write_text('#!/bin/sh\necho "strata 0.1.49.2"\n', encoding="utf-8")
+        exe.chmod(0o755)
+        (exe_dir / "CMakeCache.txt").write_text("# engines/qfn standalone build\n", encoding="utf-8")
+        cfg = {"exe": str(exe), "cwd": str(root),
+               "args": ["--pack", str(pack), "--native", str(first), "--max-context", "262144"],
+               "gpu": [0, 1], "env": {"SAGUARO_Q8_SM60": "1"}}
+        cfg_path = root / "saguaro-qwen3.8-flash-next-q8_0.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        return cfg, cfg_path
+
+    def test_the_report_names_the_exe_and_the_gguf_model(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg, cfg_path = self.handmade_root(root)
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "ROOT", root), \
+                        patch.object(maya.S, "out", return_value=""), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                        patch.object(maya.S, "page_file_gb", return_value=None), \
+                        patch.object(maya.S, "is_wsl", return_value=False), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)):
+                    self.assertEqual(maya.report("test", "cuda", cfg_path), 0)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+            text = (root / "saguaro-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn("not compiled yet", text)
+        self.assertIn("the build folder here has no stamp", text)
+        self.assertIn(str(root / "build-qfn-hand/saguaro-qfn"), text)
+        self.assertIn("strata 0.1.49.2", text)                    # (the binary answered --version, no GPU)
+        self.assertIn("its own build folder: " + str(root / "build-qfn-hand"), text)
+        self.assertIn("model Qwen3.8-Flash-Next (UD-Q4_K_XL), named by its GGUF", text)
+        self.assertNotIn("model ? (?)", text)
+
+    def test_gguf_names_and_model_name(self):
+        cfg = {"exe": "/elsewhere/saguaro-qfn", "args": ["--pack", "/m/Qwen/pack", "--native", "/m/Qwen/a.gguf"]}
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "pack").mkdir()
+            self.gguf(d / "a.gguf", "Qwen3.8-Flash-Next-Q8_0")
+            cfg["args"] = ["--pack", str(d / "pack"), "--native", str(d / "a.gguf")]
+            self.assertEqual(maya.gguf_model_names(cfg), ("Qwen3.8-Flash-Next", "Q8_0"))
+            cfg["args"] = ["--pack", str(d / "pack")]             # (no --native: the pack's neighbour .gguf)
+            self.assertEqual(maya.gguf_model_names(cfg), ("Qwen3.8-Flash-Next", "Q8_0"))
+        self.assertEqual(maya.hand_made_model_said({"model_name": "Qwen3.8-Flash-Next-Q8_0", "args": []}),
+                         "Qwen3.8 Flash Next (Q8_0)")             # (a config that does name its model)
+        self.assertEqual(maya.hand_made_model_said({"args": ["--pack", "/no/where"]}), "? (?)")
+
+    def test_stamp_present_keeps_the_json_line(self):
+        """A setup-built engine: the stamp's own json as before (the new fallback only speaks when there is no
+        stamp here)."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg, cfg_path = self.handmade_root(root)
+            build = root / "build"
+            build.mkdir()
+            (build / "MAYA-BUILD.json").write_text(json.dumps(
+                {"archs": [61], "nvcc": "/usr/local/cuda-12.8/bin/nvcc", "host_compiler": "g++-12",
+                 "date": "test"}), encoding="utf-8")
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "ROOT", root), \
+                        patch.object(maya.S, "out", return_value=""), \
+                        patch.object(maya.S, "cpu_info", lambda: ("X", False, False)), \
+                        patch.object(maya.S, "page_file_gb", return_value=None), \
+                        patch.object(maya.S, "is_wsl", return_value=False), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)):
+                    self.assertEqual(maya.report("test", "cuda", cfg_path), 0)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+            text = (root / "saguaro-report.txt").read_text(encoding="utf-8")
+        self.assertIn('"nvcc": "/usr/local/cuda-12.8/bin/nvcc"', text)
+        self.assertNotIn("the build folder here has no stamp", text)
 
 
 class Offered(unittest.TestCase):
@@ -1823,7 +2103,7 @@ class PascalForQfn(unittest.TestCase):
     def test_only_cuda_13_installed_says_pascal_needs_12(self):
         out, pc = self.run_check_pc(("/usr/local/cuda-13.2/bin/nvcc", (13, 2)))
         self.assertIsNone(pc)                                          # (the setup stops there)
-        self.assertIn("can be used (Pascal: second class)", out)       # (the card itself: seen, second class ...)
+        self.assertIn("can be used (Pascal: supported, outside the validated tier)", out)   # (the card itself: seen,
         self.assertNotIn("Pascal: experimental", out)                  # ( ... never labelled experimental)
         self.assertIn("cannot build for these GPUs", out)
         self.assertIn("CUDA 12.0 or newer but older than 13.0", out)   # ("they need", plainly)
@@ -1836,11 +2116,33 @@ class PascalForQfn(unittest.TestCase):
         self.assertEqual([g["index"] for g in pc["gpus"]], [0])
         self.assertIn("CUDA toolkit 12.8", out)
         self.assertNotIn("cannot build", out)
-        # v1.2.1-D: the Pascal line states what was measured (and what was not) rather than calling it experimental
+        # v1.2.1-D: the Pascal line states what was measured (and what was not); issue #1 item 8: no engine is
+        # "second class" any more - Pascal runs on builds and kernels made for it, the validated tier is Volta+
         self.assertNotIn("experimental", out)
-        self.assertIn("Pascal (compute capability 6.x) is second class", out)
-        self.assertIn("Measured on a Tesla P40", out)
+        self.assertNotIn("second class", out)
+        self.assertIn("Pascal (compute capability 6.x) runs on builds and kernels made for it", out)
+        self.assertIn("the issue #1 box of two Tesla P40s answers Qwen3.8-Flash-Next at 30.8", out)
         self.assertIn("not measured on a Pascal card yet", out)
+
+    def test_cuda_arch_overrides_what_the_cards_report(self):
+        """--cuda-arch (issue #1 item 9): name the build architectures - and the toolkit rules follow the named
+        list, not the cards: a T4 box told to build sm_61 asks CUDA 12.x too and refuses CUDA 13, and the
+        check's pc carries the named archs to the build."""
+        t4 = {"index": 0, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75", "driver": "580.95.05"}
+        out, pc = self.run_check_pc(("/usr/local/cuda-13.2/bin/nvcc", (13, 2)), cards=[t4],
+                                    a=args(backend="cuda", cuda_arch="61"))
+        self.assertIsNone(pc)                                             # (CUDA 13 refused: the list says 61)
+        self.assertIn("cannot build for these GPUs", out)
+        out, pc = self.run_check_pc(("/usr/local/cuda-12.8/bin/nvcc", (12, 8)), cards=[t4],
+                                    a=args(backend="cuda", cuda_arch="61"))
+        self.assertIsNotNone(pc)
+        self.assertEqual(pc["archs"], [61])
+        self.assertIn("building for CUDA sm_61 (--cuda-arch; the cards report sm_75)", out)
+        out, pc = self.run_check_pc(("/usr/local/cuda-12.8/bin/nvcc", (12, 8)), cards=[t4],
+                                    a=args(backend="cuda", cuda_arch="6l"))    # (a typo: one line says so, not an
+        self.assertIsNone(pc)                                                  #  uncaught ValueError traceback)
+        self.assertIn("not a list of CUDA architectures", out)
+        self.assertNotIn("Traceback", out)
 
     def test_a_mixed_pre_turing_and_newer_list_is_said_plainly(self):
         """Review finding 4: CMakeLists.txt's qfn rule (1787-1808) builds engines/qfn's pre-Turing path only when

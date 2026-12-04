@@ -139,7 +139,7 @@ class Quant35(unittest.TestCase):
             return [r[0] for r in ex]
         self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}])), 2)
         self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}])), 2)       # (Volta: since v1.1.20)
-        self.assertEqual(len(offered([{"arch": 61}, {"arch": 61}])), 2)       # (Pascal: second class since 1.2.8 P3)
+        self.assertEqual(len(offered([{"arch": 61}, {"arch": 61}])), 2)       # (Pascal: on again since 1.2.8 P3)
         self.assertEqual(offered([{"arch": 60}, {"arch": 60}]), [])           # (6.0: no DP4A, stays refused)
         nv, amd = [], []
         offered([{"arch": 89}], tags=nv)

@@ -1428,7 +1428,7 @@ int main() {
   # carries the MAYA_LING_SWIGLU clamp) and of src/hy4/ds4's CPU lane (ds4_iq_cpu.cpp / ds4_gguf_cpu.cpp: the
   # iq_cpu_q4x_* rows and iq_cpu_row_hint that src/hy4/hy4_lane.cpp calls live only in that copy), plus saguaro-hy4's
   # small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_61+ on Linux and
-  # Windows (Pascal second class, L3, guarded for real for 1.2.8 (L5): the tensor-core kernels are per-device gated at
+  # Windows (Pascal on its own kernels, L3, guarded for real for 1.2.8 (L5): the tensor-core kernels are per-device gated at
   # sm_70+ and a Pascal device pass compiles out of them - ds4_iq.cu's wg F32 kernels and the DP4A rows,
   # ling_kernels.cu's mla_dec falling back to glmd::mla_dec, glmd_batch's mla_prompt_f32, hy4_kernels.cu's attn_tc /
   # attn_flash trapping in a Pascal device pass (never launched there: attn_tc_on / attn_flash want major >= 7, the
@@ -2365,6 +2365,7 @@ endif()
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
 set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
+set(SAGUARO_QFN_ISA_FLOOR "" CACHE STRING "CPU floor for an all-pre-Turing engines/qfn build: empty (this host), avx or none (issue #1: the setup names it on an AVX1-only PC)")
 if(SAGUARO_QFN)
   # the sub-build's ninja: this build's own when it is made with ninja too, else (a build made with make: one from before
   # 1.2.1, its generator kept in its build folder) ninja beside this cmake - the setup's, none on PATH - or the PATH's.
@@ -2407,6 +2408,12 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
     set(_qfn_gen "${CMAKE_GENERATOR}")
     set(_qfn_isa)   # (this CPU's ISA: engines/qfn's default floor)
+    # (issue #1 item 1: on an AVX1-only CPU - the P40 box's Ivy Bridge - the build host's own flags would build
+    #  fine on the box itself, but a floor named by the setup pins it: ggml and the engine stay correct even when
+    #  the build happens on a newer PC, and the line matches the hand-made P40 recipe's -DSAGUARO_ISA_FLOOR=avx)
+    if(SAGUARO_QFN_ISA_FLOOR)
+      set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})
+    endif()
     set(_qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
     if(CMAKE_CUDA_HOST_COMPILER)

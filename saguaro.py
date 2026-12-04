@@ -8,7 +8,7 @@ does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
 GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: run on a Radeon PRO V620, on no other
 RDNA 2 card yet), Linux and Windows, pictures too; Metal: macOS on Apple Silicon, GLM-5.3-Flash only, text only, one
-conversation at a time.  DeepSeek-V4.1-Flash-1017: CUDA from Pascal 6.1 on (Tesla P40 / GTX 10: second class),
+conversation at a time.  DeepSeek-V4.1-Flash-1017: CUDA from Pascal 6.1 on (Tesla P40 / GTX 10, its own kernels),
 MiniMax-M3.1-Flash: from V100 on, Linux and Windows; on HIP
 they build (their GGUFs and EXL3 quants), not yet run on an AMD GPU here.  Which engines build for AMD (HIP) in this
 version: docs/AMD_SAGUARO.md, "What runs on AMD".
@@ -38,7 +38,8 @@ quant at 2.9 bits, 211 GB, and its two Engram tables from DeepSeek's base repo, 
 its vision tower runs in the engine - a GGUF's comes from DeepSeek's own checkpoint, 0.97 GB, shown and asked first;
 no tuning step - it balances its own split):
 
-  1. checks the PC: NVIDIA GPU(s) of compute capability 7.0+ (6.x, Pascal: second class), driver, CUDA toolkit (nvcc),
+  1. checks the PC: NVIDIA GPU(s) of compute capability 6.0+ (Volta, Turing and Ampere validated; Pascal 6.x -
+     the Tesla P40 / GTX 10 - runs on its own kernels), driver, CUDA toolkit (nvcc),
      the C++ compiler (g++; on Windows Visual Studio's Build Tools - 2019/2022 always, 2026 with CUDA 13.2+), CMake,
      RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 and ROCm 7 instead
      (on Windows AMD's ROCm SDK wheels in .venv, offered when they are not there)
@@ -96,6 +97,7 @@ from saguaro_version import installed_version, saguaro_version  # noqa: E402  th
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import maya_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import maya_quants as Q  # noqa: E402  the quants' names users see (MiniMax M3.1 · Maya-XS) and the older ones as aliases
+import gguf_reader as GR  # noqa: E402  GGUF v3 header reader: a hand-made config's model name from its files (--report, #1)
 import calibrate_glm as CAL  # noqa: E402  the CPU lane's tuning for this PC (./saguaro.sh --calibrate)
 import calibrate_ds4_tp as CAL4  # noqa: E402  DeepSeek's: --tp and the CPU threads (./saguaro.sh --calibrate)
 import calibrate_draft as CD  # noqa: E402  the speed calibration: DFlash2 or the MTP block on this PC
@@ -124,7 +126,8 @@ VBUILD = ROOT / "build-vision"
 VEXE = VBUILD / "bin" / ("vision-glm.exe" if WIN else "vision-glm")   # the image encoder (llama.cpp's mtmd)
 VSTAMP = VBUILD / "MAYA-BUILD.json"
 MIN_CC = 60                                        # Pascal and newer (the GLM path; see arch_setting) ...
-VALIDATED_CC = 70                                  # ... Volta (V100) and newer validated, Pascal second class (#212)
+VALIDATED_CC = 70                                  # ... Volta (V100) and newer validated; Pascal runs as well
+                                                   #  (#212; issue #1: the two-P40 box runs QFN daily)
 MAX_GPUS = 16                                      # the layer split's parts at most (glm_model.hpp, kMaxParts)
 HIP_ARCHS = ("gfx1100", "gfx1201", "gfx1151")        # Saguaro also supports Strix Halo (unified memory)
 HIP_ARCHS_UNVALIDATED = ("gfx1030",)               # RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800): run on a Radeon
@@ -576,7 +579,7 @@ DFLASH = {"repo": "Anbeeld/GLM-5.3-Flash-DFlash2-GGUF", "revision": "f3569acb7f9
 DRAFTS = ("mtp", "dflash2")                        # the setup's drafting choices; MTP the default
 # DeepSeek-V4.1-Flash-1017: its own engine (src/ds4, build/saguaro-ds4) reads LibertAIDAI's EXL3 quant at 2.9 bits in
 # place from its safetensors; its two Engram tables come from DeepSeek's base repo.  Every file is pinned and checked
-# (tools/ds4/download.json).  Linux and NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 second class since 1.2.8 (P3):
+# (tools/ds4/download.json).  Linux and NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 on again since 1.2.8 (P3):
 # its FP32 / DP4A kernels, the vision tower's GEMMs in FP16 below Ampere), the CPU lane's NUMA memory.
 # Tensor parallel across pairs of equal GPUs (--tp 2; ./saguaro.sh --calibrate measures the others),
 # the rest of the experts in RAM.
@@ -584,7 +587,7 @@ DS4 = "DeepSeek-V4.1-Flash-1017"
 DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
 DS4_MANIFEST = ROOT / "tools" / "ds4" / "download.json"
 DS4_PACK_TOOLS = ("tools/ds4/pack.py", "tools/ds4/engram_hash.py", "tools/ds4/st.py", "tools/ds4/chat_template.jinja")
-DS4_MIN_CC = 61                                    # 1.2.8 (P3): Pascal on again, second class - saguaro-ds4 builds for
+DS4_MIN_CC = 61                                    # 1.2.8 (P3): Pascal on again - saguaro-ds4 builds for
                                                    # sm_61: every sm_70+ instruction in its kernels sits in a guard a
                                                    # Pascal pass does not compile (the wmma / mma experts' and attention
                                                    # kernels trap there and are never launched: tc_ok, attn_v7/v7t4/
@@ -594,7 +597,7 @@ DS4_MIN_CC = 61                                    # 1.2.8 (P3): Pascal on again
                                                    # v1.1.20. tools/check_pre75.py reads the sources as the build gate
 # ... or unsloth's GGUFs (tools/ds4/download_gguf.json, packed by tools/ds4/pack_gguf.py): dense weights BF16 (UD-Q8_K_XL)
 # or Q8_0 (UD-Q4_K_XL), routed experts MXFP4, read in place - the experts VRAM does not hold come from RAM or, through
-# the OS page cache, from the SSD, so it runs whatever the memory; Volta or newer, and Pascal 6.1 second class since
+# the OS page cache, from the SSD, so it runs whatever the memory; Volta or newer, and Pascal 6.1 since
 # 1.2.8 (P3).  The DSpark drafter and the vision
 # tower, which the GGUFs leave out, come from DeepSeek's own checkpoint (download_gguf.json's "drafter" and "vision").
 # Project Maya's own quants of it (download_gguf.json's "maya": Maya-S, the experts in 2-3 bits; Maya-M once published) are
@@ -648,7 +651,7 @@ ERNIE_DEFAULT_CONTEXT = 32768
 ERNIE_SAMPLING = {"temperature": 1.0, "top_p": 0.95}   # baidu's generation_config.json (docs/ERNIE55.md)
 ERNIE_KV_GB = 1.1                                      # a 128K context's caches on a 12 GB card (docs/ERNIE55.md)
 DS4_DEFAULT_QUANT = "gguf-q8"
-DS4_GGUF_MIN_CC = 61                               # (the GGUFs ride the same kernels: Pascal 6.1 second class too,
+DS4_GGUF_MIN_CC = 61                               # (the GGUFs ride the same kernels: Pascal 6.1 too,
                                                    #  1.2.8 (P3) - the DP4A MXFP4 / IQ rows are the Pascal path)
 # (the model's own reach, natively: 1M positions - its config's max_position_embeddings, nothing scaled; 512K and 1M
 # cost VRAM from the expert cache, about 1.1 KB a position on each GPU of a tensor-parallel group, and a full prompt
@@ -684,7 +687,7 @@ MM3_DIR = "MiniMax-M3.1-Flash-EXL3-3.5bpw"
 # builds and runs there - MM3_ALL_PLATFORMS, the one switch.  Until then: Linux, RTX 30 / A100 or
 # newer (validated on sm_86 and sm_120); SAGUARO_MM3_MIN_CC=70 takes a V100 for testing.  AMD (HIP): too, as GLM's EXL3
 # quants there - maya-mm3's EXL3 kernels take the shared exl3.cu's HIP paths.  (Its reach used to be said as "everywhere
-# DeepSeek's EXL3 runs"; DeepSeek moved to Pascal 6.1 second class in 1.2.8 (P3) - MiniMax's kernels are not audited
+# DeepSeek's EXL3 runs"; DeepSeek moved onto Pascal 6.1 in 1.2.8 (P3) - MiniMax's kernels are not audited
 # for a Pascal pass and its gate stays at Volta until one is.)
 MM3_ALL_PLATFORMS = True
 MM3_MIN_CC = 70                                    # (MiniMax's own gate: Volta on - not DeepSeek's reach any more)
@@ -1980,8 +1983,8 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
     if not usable:
         fail("none of the GPUs can run this model",
              f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
-             ("V100 and newer; Pascal - Tesla P40 / P100, GTX 10 - is second class)" if min_cc < 80 else
-              "RTX 30 / A100 and newer)"))
+             ("Volta and newer are the validated tier; Pascal - Tesla P40 / P100, GTX 10 - runs on its own kernels)"
+              if min_cc < 80 else "RTX 30 / A100 and newer)"))
     best = sorted(usable, key=lambda g: (-round(g["vram_gb"]), g["index"]))
     if len(best) == 1:
         return best
@@ -2153,7 +2156,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     say("  NVIDIA GPUs:")
     for g in found:
         say(f"    {gpu_label(g)} - " + ("can be used" if int(g["arch"]) >= max(min_cc, VALIDATED_CC) else
-                                       "can be used (Pascal: second class)" if int(g["arch"]) >= min_cc else
+                                       "can be used (Pascal: supported, outside the validated tier)"
+                                       if int(g["arch"]) >= min_cc else
                                        f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"))
     chosen = choose_gpus(a, found, min_cc, family)
     if family == "ik2":                                # (the cards picked: 8 GB or more each)
@@ -2165,6 +2169,17 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if why:
             fail(why)
     archs = sorted({int(g["arch"]) for g in chosen})
+    if getattr(a, "cuda_arch", None):        # (#1 item 9: name the architectures instead of the cards' own -
+        cards = archs                        #  cross-builds, or a card whose compute_cap nvidia-smi misreports)
+        # (a typo says so in one line, build.sh's --arch being the model - a bare int() would end the setup in
+        #  a ValueError traceback)
+        given_archs = sorted({int(x) for x in re.split(r"[,;]", str(a.cuda_arch)) if x.strip()}) \
+            if re.fullmatch(r"\s*\d+(\s*[,;]\s*\d+)*\s*", str(a.cuda_arch)) else []
+        if not given_archs:
+            fail(f"--cuda-arch: '{a.cuda_arch}' is not a list of CUDA architectures (bare numbers: 61, or 75,50)")
+        archs = given_archs
+        say("  building for CUDA " + ", ".join(f"sm_{x}" for x in archs) + " (--cuda-arch; the cards report " +
+            ", ".join(f"sm_{x}" for x in cards) + ")")
     vram = sum(g["vram_gb"] for g in chosen)
     ok("using " + " + ".join(gpu_label(g) for g in chosen) +
        (f": the model's layers are split across the {len(chosen)}"
@@ -2178,11 +2193,13 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         say(f"  {vram:.0f} GB of VRAM in total: the engine fills it with the most-used experts and serves the rest from "
             "RAM and the SSD - give it a try (more VRAM is faster; tell us your speed)")
     if min(archs) < VALIDATED_CC:
-        warn("Pascal (compute capability 6.x) is second class: the engine builds for it with its portable kernels "
-             "(the prompt attention on the F32 cores) and caches global loads in L1 there.  Measured on a Tesla "
-             "P40: Inkling 2 Mini reads 8K prompts at about 384-458 tok/s and saguaro-qfn answers at ~4-20 tok/s "
-             "by quant (the GSQ IQ3_S at ~15-16 tok/s with drafting); the engines not named here are not measured "
-             "on a Pascal card yet - tell us how it goes in an issue")
+        warn("Pascal (compute capability 6.x) runs on builds and kernels made for it (the portable ones: the prompt "
+             "attention on the F32 cores, global loads cached in L1, DP4A where DP4A is); Volta and newer are the "
+             "validated tier.  Measured: the issue #1 box of two Tesla P40s answers Qwen3.8-Flash-Next at 30.8 "
+             "tokens/s (Q4_K_M, 256K, layer split, the cards capped at 125 W); Inkling 2 Mini reads 8K prompts at "
+             "about 384-458 tok/s and saguaro-qfn answers at ~4-20 tok/s by quant (the GSQ IQ3_S at ~15-16 tok/s "
+             "with drafting); the engines not named here are not measured on a Pascal card yet - tell us how it "
+             "goes in an issue")
     # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
     #  arch list only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
     #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
@@ -2552,10 +2569,10 @@ def choose_family(a, prev: dict) -> str:
              "NVIDIA and AMD; pictures with its vision encoder."),
             (DS4, None,
               "DeepSeek's DeepSeek-V4.1-Flash-1017 (748B) on its own engine: unsloth's GGUF (UD-Q8_K_XL, 508 GB; "
-              "NVIDIA from Pascal 6.1 on - Tesla P40 / GTX 10 second class, its FP32 / DP4A kernels - or AMD, "
+              "NVIDIA from Pascal 6.1 on - the Tesla P40 / GTX 10 on their FP32 / DP4A kernels - or AMD, "
               "Linux or Windows), orcarouter's abliterated one (Mix-128G or "
               "Mix-256G, its refusals removed) or LibertAIDAI's EXL3 quants at 2.9 or "
-              "3.5 bits with DeepSeek's two Engram tables (414 / 461 GB; NVIDIA from Pascal 6.1 on, second class "
+              "3.5 bits with DeepSeek's two Engram tables (414 / 461 GB; NVIDIA from Pascal 6.1 on, "
               "there as well, DSpark drafting, "
              "pictures from RTX 30 / A100 on); "
              f"fast with about {DS4_MEMORY_GB} GB of VRAM and RAM together{here}, with less the experts that do not "
@@ -2714,8 +2731,27 @@ def fresh_qfn_build(bdir: Path) -> None:
 def arch_setting(archs) -> str:
     """CMAKE_CUDA_ARCHITECTURES for these GPUs: the compute capabilities of the cards choose_gpus() took, by name -
     never "native", which also builds for every other card in the PC (a Quadro P400 display card beside V100s: sm_61,
-    which maya-mm3's kernels cannot be compiled for).  CMakeLists.txt takes sm_60 and newer (Pascal second class)."""
+    which maya-mm3's kernels cannot be compiled for).  CMakeLists.txt takes sm_60 and newer (Pascal and up)."""
     return ";".join(str(x) for x in archs)
+
+
+def qfn_isa_floor(archs, given: str | None = None) -> str | None:
+    """The CPU instruction floor to name for an all-pre-Turing engines/qfn build (issue #1 item 1): with every
+    card below sm_75 the top CMakeLists leaves engines/qfn its default floor - the build host's own - which is
+    right on a box that builds for itself but pins nothing. On a CPU without AVX2 the setup says 'avx' (the
+    reporter's Ivy Bridge hand-build used exactly -DSAGUARO_ISA_FLOOR=avx), and 'none' below AVX1; with AVX2 the
+    host's native set stays (None: no flag, as every build before this).  `given` (--isa-floor) says it
+    directly: for building on one PC to run on an older one.  Its argparse default "auto" is NOT a floor
+    name: it means the probe below - passing it through would put -DSAGUARO_ISA_FLOOR=auto in the line,
+    and engines/qfn's CMakeLists FATAL_ERRORs anything but empty / avx / none."""
+    if given and given != "auto":
+        return given
+    if not archs or not all(int(a) < QF.SM75 for a in archs) or S.ARM:
+        return None
+    _cpu, avx2, _avx512 = S.cpu_info()
+    if avx2:
+        return None
+    return "avx" if S.cpu_avx1() else "none"
 
 
 def toolkit_root_defs(nvcc) -> list:
@@ -2745,7 +2781,7 @@ def host_compiler_defs(host_compiler) -> list:
 
 
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
-                   target: str = "maya") -> dict | None:
+                   target: str = "maya", isa_floor: str | None = None) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/; the exact commands are
     printed as they run.  soft: an update's rebuild (refresh_engine) - a failure stops with the reason and says that
     the engine from before is not started (#805)."""
@@ -2783,6 +2819,9 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+        floor = qfn_isa_floor(archs, isa_floor)
+        if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
+            conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -3232,7 +3271,8 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
         return meta
     nvcc, hc = toolchain_for(pc["archs"], a.nvcc, a.host_compiler)
     pc["nvcc"] = nvcc or pc["nvcc"]
-    return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target)
+    return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target,
+                          isa_floor=getattr(a, "isa_floor", None) or None)   # (#1 item 9: --isa-floor, if given)
 
 
 def refresh_engine(cfg: dict) -> None:
@@ -5942,6 +5982,85 @@ def rocm_report(rocm: Path) -> str:
     return f"path {rocm}\nversion {version or 'unknown (ROCm version file / hipcc unavailable)'}"
 
 
+def engine_version(exe: Path) -> str | None:
+    """An engine binary's own first --version line: strata answers it (0.1.49.2 for QFN) before any GPU is
+    touched, so a report can name a hand-built engine without starting one (issue #1 item 3).  None when the
+    binary is not an engine that answers, cannot be run, or says nothing."""
+    try:
+        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    said = (r.stdout or r.stderr or "").strip().splitlines()
+    return said[0][:120] if (r.returncode == 0 and said) else None
+
+
+def engine_build_said(here: list) -> str:
+    """The report's "Engine build" section when there is no build/MAYA-BUILD.json here: name the engine each
+    config points at instead (issue #1 item 3 - the reporter's P40 engine lives in a build folder of its own
+    (tools/qfn/build.sh's, or a hand-made cmake one) and the config was written by hand: "Engine build: not
+    compiled yet" said nothing about the binary that actually runs).  "not compiled yet" stands when no config
+    names an exe at all."""
+    lines = []
+    for c in here:
+        exe = Path(str(read_json(c).get("exe") or ""))
+        if not str(exe):
+            continue
+        if not exe.exists():
+            lines.append(f"  {c.name}: {exe} - not there")
+            continue
+        st = exe.stat()
+        ver = engine_version(exe)
+        lines.append(f"  {c.name}: {exe} ({st.st_size / 1e9:.2f} GB, built or touched "
+                     f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))})"
+                     + (f" - {ver}" if ver else ""))
+        if (exe.parent / "CMakeCache.txt").exists():     # (a standalone build folder: the binary and its cmake
+            lines.append(f"    its own build folder: {exe.parent}")    #  cache side by side - build.sh, hand cmake)
+    return ("the build folder here has no stamp (the engine was built somewhere else): the configs start\n"
+            + "\n".join(lines)) if lines else "not compiled yet"
+
+
+def gguf_model_names(cfg: dict) -> tuple:
+    """A hand-made config's model and quant read from its GGUF (issue #1 item 3): the reporter wrote the config
+    by hand, so it carries no installer record and no model_name and the report said "model ? (?)".  The files
+    the args name answer instead: --native's first, then any *.gguf in the pack folder or beside it; general.name
+    with the quant suffix split off the way display_names splits a model id.  (None, None) when none reads."""
+    args = cfg.get("args") or []
+    cands = []
+    for k in ("--native", "--gguf", "--model"):
+        v = flag_value(args, k)
+        if v:
+            cands.append(Path(v))
+    pack = flag_value(args, "--pack")
+    if pack:
+        for d in (Path(pack), Path(pack).parent):
+            try:
+                cands += sorted(d.glob("*.gguf"))
+            except OSError:
+                pass
+    for p in cands:
+        try:
+            name = str(GR.GGUFFile(p).metadata.get("general.name") or "").strip()
+        except Exception:  # noqa: BLE001 - not a GGUF, cut, unreadable: the next candidate
+            continue
+        if name:
+            m = Q.QUANT_SUFFIX.search(name)
+            return (name[:m.start()] if m else name), (m.group(1) if m else "")
+    return None, None
+
+
+def hand_made_model_said(cfg: dict) -> str:
+    """The report's "model" word for a config the setup did not write: the config's own model_name if it has one
+    (display_names), else its GGUF (gguf_model_names) - issue #1 item 3, where a hand-built install read as
+    "model ? (?)" and the attach-this-file-to-your-issue report lost the model line."""
+    name, quant = Q.display_names(cfg)
+    where = ""
+    if not name:
+        name, quant = gguf_model_names(cfg)
+        if name:
+            where = ", named by its GGUF"
+    return f"{name or '?'} ({quant or '?'}){where}"
+
+
 def report(version: str, backend: str | None = None, cfg_path: Path | None = None) -> int:
     """--report: saguaro-report.txt in the Saguaro folder - this PC, the installed setup and the engine log's speed lines,
     for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are left out."""
@@ -5997,7 +6116,7 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     add("Disks", disks)
     keys = ("backend", "archs", "rocm", "date") if backend == "hip" else ("backend", "version", "date") if backend == "metal" else ("backend", "oneapi", "compiler", "date") if backend == "intel" else ("archs", "nvcc", "host_compiler", "date")
     add("Engine build", json.dumps({k: stamp.get(k) for k in keys})
-        if stamp else "not compiled yet")
+        if stamp else engine_build_said(have))   # (issue #1: a hand-built engine is named by its configs, not missed)
     if not have:
         add("Setup", f"no config json yet (saguaro-<model>.json, or maya-<model>.json before 1.2.2):"
              f" {ME} has not finished a setup here")
@@ -6018,7 +6137,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             gb = sum(p.stat().st_size for p in d.glob("*.gguf")) / 1e9
             where = (f"\nmodel folder {d}: {gb:.1f} GB of GGUF, {shutil.disk_usage(d).free / 1e9:.0f} GB free, "
                      f"{'a spinning hard disk' if rotational(d) else 'not a hard disk'}")
-        add(f"Setup {c.name}", f"model {Q.config_label(cfg) or '?'} ({Q.config_key(cfg) or '?'}), context {ctx}, "
+        label = Q.config_label(cfg)
+        model = f"{label} ({Q.config_key(cfg) or '?'})" if label else hand_made_model_said(cfg)
+        add(f"Setup {c.name}", f"model {model}, context {ctx}, "
                                f"GPUs {cfg.get('gpu')}, images {images}, "
                                f"settings {json.dumps(cfg.get('env') or {})}" + where)
         log = Path(cfg.get("log") or c.with_suffix(".log"))
@@ -6989,7 +7110,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
         return ds4_abl_recommended(getattr(a, "backend", None) == "hip") if a.ds4_quant == DS4_ABL_ALIAS else a.ds4_quant
     hip = getattr(a, "backend", None) == "hip"
     maya = [k for k in DS4_MAYA if ds4_maya_published(k)]
-    # the EXL3 quants where they run: NVIDIA from compute capability 6.1 (Pascal second class since 1.2.8 (P3), the
+    # the EXL3 quants where they run: NVIDIA from compute capability 6.1 (Pascal on again since 1.2.8 (P3), the
     # DS4_MIN_CC gate), and AMD (as GLM's EXL3 quants
     # there) - a PC whose NVIDIA GPUs are all older is not offered them (nvidia-smi silent: offered, the
     # PC check says)
@@ -7045,8 +7166,8 @@ def choose_ds4_quant(a, prev: dict) -> str:
                            "VRAM + RAM plus the 161 GB n-gram tables read from the SSD; for PCs with about 270 GB or more of "
                            "VRAM + RAM - below that it reads experts from the disk and gets slow")
     label = {k: (Q.shown("deepseek", k, gb.get(k)), about[k]) for k in DS4_QUANTS}
-    pick = choose(f"Which files of {DS4}?", ["The GGUFs run on any NVIDIA GPU from Pascal 6.1 on (Tesla P40 / GTX 10:",
-                                             " second class) and on AMD, whatever the memory: the experts that do not",
+    pick = choose(f"Which files of {DS4}?", ["The GGUFs run on any NVIDIA GPU from Pascal 6.1 on (Tesla P40 / GTX 10)",
+                                             " and on AMD, whatever the memory: the experts that do not",
                                              "fit in VRAM are read from RAM and "
                                              "the SSD. The EXL3 quants need the same GPU or AMD, and "
                                              "~230 / ~280 GB of VRAM + RAM:"],
@@ -7603,7 +7724,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def set_up_ds4(a, prev: dict) -> Path | None:
-    """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, NVIDIA from Pascal 6.1 on - second class - or AMD,
+    """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, NVIDIA from Pascal 6.1 on - the P40 path - or AMD,
     the memory), the context, its
     engine (build/saguaro-ds4), the files, the pack, the config.  No tuning: the engine balances its own split."""
     inst = prev.get("installer") or {}
@@ -7742,7 +7863,7 @@ def choose_ernie_quant(a, prev: dict) -> str:
              "ernie-m": "the experts in IQ3_S: ~127 GB of VRAM + RAM hold it, the closest of the three"}
     pick = choose(f"Which files of {ERNIE}?",
                   ["Peasantsmith's Maya quants of baidu's ERNIE-5.5-Flash-Preview, read by saguaro-ds4 on any NVIDIA",
-                   "GPU from Pascal 6.1 on (Tesla P40 / GTX 10: second class, the FP32 / DP4A kernels) and on AMD:",
+                   "GPU from Pascal 6.1 on (the Tesla P40 / GTX 10, on the FP32 / DP4A kernels) and on AMD:",
                    "the experts that do not fit in VRAM are read from RAM and the SSD."],
                   [(f"{ERNIE} {ERNIE_QUANTS[k]}", "recommended for this PC" if k == rec else None,
                     about[k] + (f" (this PC: {vram + mem_gb()[0]:.0f} GB)" if vram else "")) for k in keys],
@@ -7936,7 +8057,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
 
 
 def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
-    """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from Pascal 6.1 on - second class - AMD,
+    """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from Pascal 6.1 on - the P40 path - AMD,
     Linux), the quant this
     PC's VRAM + RAM hold, the context (up to 1M on the elastic caches, docs/ERNIE55.md), the engine (the DeepSeek
     build), the GGUFs, the pack, the config.  No tuning and no drafter: the engine balances its own split, and the
@@ -11596,7 +11717,7 @@ def ling_about() -> str:
     sizes = [f"{LING_QUANTS[k]} ({ling_entry(k)['download_gb']:.0f} GB)" for k in LING_QUANTS if ling_published(k)]
     return ("inclusionAI's Ling-3.2-air (512 experts a layer, 8 a token) on its own engine"
             + (", in Maya's own GGUF quants: " + ", ".join(sizes) if sizes else "") +
-            "; NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 second class: its FP32 / DP4A kernels; Linux and "
+            "; NVIDIA from Pascal 6.1 on (the Tesla P40 / GTX 10, on their FP32 / DP4A kernels; Linux and "
             "Windows), one GPU or several (the layers split across "
             "them), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux (a Ryzen AI Max APU too), where its engine's HIP "
             "build is still owed; the experts that do not fit "
@@ -11863,7 +11984,7 @@ def reset_ling_calibration(cfg: dict) -> bool:
 
 def set_up_ling(a, prev: dict) -> Path | None:
     """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
-    or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (Pascal 6.1, second class) or under
+    or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (below Pascal 6.1) or under
     8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
     (--model's, the one before, else the largest that fits this PC), the context (up to 1M: past the trained
     262,144 the conversation rides the engine's elastic YaRN - extrapolation, said plainly, like ERNIE's menu)
@@ -12289,8 +12410,8 @@ def main() -> int:
                          "-M files asked, or --ds4-quant ernie-xs / ernie-s / ernie-m), "
                          "cyber-frost = {QFN_SHOWN}'s CYBER-FROST quant, "
                          f"{Q.IK2_IDS[0]} = {IK2_SHOWN} (one or two 16 GB NVIDIA cards or a 12 GB+ AMD GPU), "
-                         f"{LING_MODEL_NAME} = {LING_SHOWN} (NVIDIA from Pascal 6.1 on - the Tesla P40 / GTX 10 are "
-                         "second class - its files asked; "
+                         f"{LING_MODEL_NAME} = {LING_SHOWN} (NVIDIA from Pascal 6.1 on - the Tesla P40 / GTX 10 "
+                         "take the engine's FP32 / DP4A kernels - its files asked; "
                          "--model-dir with a GGUF of your own; on AMD its engine's HIP build is still owed, so there "
                          "the setup stops before it downloads anything),"
                          " or a GLM-5.3-Flash "
@@ -12372,6 +12493,16 @@ def main() -> int:
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
+    ap.add_argument("--cuda-arch", metavar="N,M",
+                    help="build the engine for these CUDA architectures instead of what the chosen GPUs report "
+                         "(issue #1: e.g. 61 to build on a newer PC for a Tesla P40, or when nvidia-smi's "
+                         "compute_cap is wrong; all of them below 75 still asks for a CUDA 12.x toolkit)")
+    ap.add_argument("--isa-floor", choices=("auto", "avx", "none"), default="auto",
+                    help="CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build (issue #1; "
+                         "the QFN engine is the only one with the knob - on other targets the switch is accepted "
+                         "and ignored): auto (default) names 'avx' for a CPU without AVX2 - Ivy Bridge and the "
+                         "like - and 'none' below AVX; avx or none say it directly, for building on one PC to run "
+                         "on an older one")
     ap.add_argument("--host-compiler", help="the C++ compiler nvcc uses, e.g. g++-12 (when the default g++ is newer "
                                             "than your CUDA accepts)")
     ap.add_argument("--llama-dir", help="a llama.cpp checkout at the pinned commit, instead of downloading its source")
