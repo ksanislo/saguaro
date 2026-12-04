@@ -94,10 +94,19 @@ of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, map
 memory with every expert resident, beside the F16 cache of the eight visits without a window (1 GB per 32K of
 context). `./saguaro.sh --setup --backend metal --model inkling-2-mini` builds it, checks the file and writes
 `saguaro-inkling-2-mini-metal.json`; it needs a Mac with 32 GB or more (the menu: 32K, 64K recommended, 128K). Text only,
-one conversation at a time, no drafting; Strata's packs are not offered on the Mac. Its logits match the engine's own
+one conversation at a time; Strata's packs are not offered on the Mac. Its logits match the engine's own
 CPU reference ops (top-1 the same on 32 teacher-forced tokens, KL 6e-6 one token at a time). Prompts are read in chunks
 of 512 (`--chunk` up to 1024: about 8% faster, 0.5 GB more). On an M2 Max 32 GB at 64K, `--bench`: about 33 tokens/s
 writing, 469 tokens/s reading a 2K prompt and 442 at 8K; the first start maps the 17.6 GB file (about 9 s).
+
+**Drafting (Inkling 2 Mini):** the setup downloads unsloth's DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB,
+sha256 checked) and writes `--drafting on --draft <it>`: the drafter and the prompt lookup propose, and one window of up
+to 8 tokens checks them through the one-token kernels' own bodies, so greedy answers are token for token the same as
+without drafting, and sampled ones keep the model's distribution (each position drawn by Gumbel-max, as on CUDA). A
+controller times each source and width and drafts only where that pays. On an M2 Max 32 GB at 64K, greedy, 384 tokens:
+thinking +6-16%, an edit of a pasted file +17%, a summary of an 8K-token read +24%, plain prose and chat -2%;
+`--bench` decode 33.2 -> 35.9 tokens/s, prompt reading unchanged. It takes 0.75 GB at 64K (1.0 GB at 128K) and about
+9 s more at start. `--drafting off` turns it off; without the drafter file it drafts with the prompt lookup alone.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
