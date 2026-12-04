@@ -19,9 +19,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.9 (unreleased - draft)
+### Saguaro 1.2.9 (2026-12-03)
 
-Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
+Qwen4 runs on Saguaro: Qwen4-35B-A3B from day one, with pictures and MTP drafting, on one GPU plus RAM - pick it in the setup, with a quant for 8, 12, 16, 24 and 32 GB cards and an 8-bit one.
 
 - **Qwen4 in the QFN engine (qwen4exp at any size):** a geometry table (`engines/qfn/include/strata/core/geometry_table.hpp`)
   picks the path from the file's own dims: Flash-Next's shape (a Qwen4 file of that size too, PLE now optional) stays on the
@@ -85,6 +85,8 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
   recorded console and network logs and runs the check against the shipped static page where a browser
   exists.
+
+Based on Project Maya v1.1.90 (as 1.2.8).
 
 ### Saguaro 1.2.8 (2026-12-02)
 
