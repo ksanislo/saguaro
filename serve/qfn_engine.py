@@ -3695,8 +3695,8 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         # above the old 8-row window it is the user's choice: say plainly what the extra conversations cost
         print(f'[saguaro] "parallel": {n} - conversations above 8 decode together too: ~2.5 MB more VRAM each for the '
               "engine's per-conversation buffers (the logit rows and the head split at Qwen4's vocab), plus each "
-              "conversation's own K/V and state (the engine's load log says both); on a hybrid-experts card a window "
-              "holds up to --hybrid-rows", flush=True)
+              "conversation's own state and K/V (the engine's load log says the K/V); on a hybrid-experts card a "
+              "window holds up to --hybrid-rows", flush=True)
     return ["--batch", str(n)]
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
