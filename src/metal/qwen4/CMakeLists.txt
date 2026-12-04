@@ -19,3 +19,6 @@ target_link_directories(saguaro-qwen4-metal PRIVATE "${LLAMA_BUILD}/bin")
 target_link_libraries(saguaro-qwen4-metal PRIVATE llama ggml ggml-base ggml-cpu)
 target_compile_options(saguaro-qwen4-metal PRIVATE -Wall -Wno-deprecated-declarations)
 set_target_properties(saguaro-qwen4-metal PROPERTIES BUILD_RPATH "${LLAMA_BUILD}/bin" INSTALL_RPATH "${LLAMA_BUILD}/bin")
+# the saved conversations' host code on a CPU (no model): ./q4_saves_test
+add_executable(q4_saves_test q4_saves_test.cpp)
+target_compile_options(q4_saves_test PRIVATE -Wall)
