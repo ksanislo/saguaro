@@ -2489,6 +2489,12 @@ variables); `1` turns a switch on, `0` off, unset the default. Most of the `SAGU
 and A/B knobs - they are in the last table, with what each one measured against; the rows above are the ones a user
 has reason to touch. Rows that change the model's tokens say so; the rest are exact (the same answers).
 
+**Build switch** (CMake, not an environment setting; path B, in development for 1.3.0).
+
+| Switch | Default | What it does |
+|---|---|---|
+| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's own engine a second time for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the file then runs on the compiled path instead of the q36 driver. No drafting there yet (`--mtp` and DFlash2 are refused). OFF builds `saguaro-qfn` exactly as before |
+
 **Command-line options** (the config's `"args"`).
 
 | Option | Default | What it does |

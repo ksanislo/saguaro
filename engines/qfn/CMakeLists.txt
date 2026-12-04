@@ -138,6 +138,12 @@ option(SAGUARO_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(SAGUARO_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+# Path B (1.3.0): the same sources compiled a second time for Qwen4-35B-A3B's sizes (include/strata/core/compiled_geo.hpp).
+# Use its own build folder: the engine is saguaro-qfn-qwen4 there; OFF builds exactly the Flash-Next engine as before.
+option(SAGUARO_GEO_QWEN4 "Build the QFN engine for Qwen4-35B-A3B's geometry (saguaro-qfn-qwen4)" OFF)
+if(SAGUARO_GEO_QWEN4)
+  add_compile_definitions(SAGUARO_GEO_QWEN4=1)
+endif()
 
 if(SAGUARO_BUILD_CONVERSATION_TESTS)
   enable_testing()
@@ -868,7 +874,11 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
-  set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
+  if(SAGUARO_GEO_QWEN4)
+    set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn-qwen4)   # the Qwen4-35B-A3B build of the same sources
+  else()
+    set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
+  endif()
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
