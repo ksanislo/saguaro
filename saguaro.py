@@ -11596,7 +11596,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
 # --serve lines (no drafting, pictures or --parallel).
 IK2_METAL_SRC = ROOT / "src" / "ik2" / "metal"
 IK2_METAL_SOURCES = ["src/ik2/metal", "engines/qfn/metal/src/mtl_rt.mm", "engines/qfn/metal/src/mtl_rt.h",
-                     "engines/qfn/metal/src/resource_path.h"]
+                     "engines/qfn/metal/src/resource_path.h", "src/spec/suffix_drafter.cpp",
+                     "include/maya/spec/suffix_drafter.hpp"]
 
 
 def ik2_metal_exe() -> Path:
@@ -11629,10 +11630,43 @@ def ik2_metal_build_step(a) -> Path:
     return exe
 
 
+def ik2_metal_drafting_step(a, d: Path, ws: float, ctx: int) -> tuple[str, Path | None]:
+    """Drafting on a Mac: ("on", the drafter) where it was measured to pay (ik2_fit.METAL_DRAFTING, or --drafting on)
+    and fits beside the model at this context, downloaded through the setup's own path and its sha256 checked;
+    ("on", None): the prompt lookup alone; ("off", None): --drafting off, or not measured to pay here."""
+    how = getattr(a, "drafting", None)
+    if how == "off":
+        ok("drafting: off (--drafting off) - every token from a full model step")
+        return "off", None
+    if how != "on" and IK2F.METAL_DRAFTING != "on":
+        ok("drafting: off on the Mac (a verify window costs more here than the tokens it saves; --drafting on says "
+           "otherwise)")
+        return "off", None
+    if not IK2F.metal_draft_fits(ws, ctx):
+        ok(f"drafting: on, with the prompt lookup alone - at {context_label(ctx)} the drafter's "
+           f"{IK2F.metal_draft_gib(ctx):.1f} GB does not fit beside the model (not downloaded)")
+        return "on", None
+    m = ik2_drafter_model(False)
+    if m is None:
+        warn(f"{IK2_MANIFEST} names no drafter: drafting with the prompt lookup alone")
+        return "on", None
+    files = [d / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the drafter", d, files, m):
+        warn(f"the drafter was not downloaded: drafting with the prompt lookup alone ({ME} --setup asks again)")
+        return "on", None
+    for f in files:
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok(f"drafting: on - {files[0].name} ({m['download_gb']:.1f} GB) and the prompt lookup; greedy answers are the "
+       "same as without drafting, sampled ones follow the same distribution")
+    return "on", files[0]
+
+
 def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     """Inkling 2 Mini on a Mac (saguaro-ik2-metal), steps 2-8: UD-Q4_K_XL only (the whole file in Metal's working
-    set: ik2_fit.metal_fit), the context, the engine, the file, the tokenizer, the config.  Text only, one
-    conversation at a time, no drafting."""
+    set: ik2_fit.metal_fit), the context, the engine, the file, the tokenizer, the drafter (where drafting
+    pays), the config.  Text only, one conversation at a time."""
     inst = prev.get("installer") or {}
     quant = Q.IK2_QUANT
     if getattr(a, "ik2_quant", None) not in (None, quant):
@@ -11651,7 +11685,7 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     m = ik2_entry(quant)
     ok(f"model: {Q.shown('ik2', quant, m['download_gb'])} - thinkingmachines' Inkling-2-Mini (Apache 2.0) - {f['why']}")
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
-    ok("pictures and drafting: not on the Mac yet")
+    ok("pictures: not on the Mac yet")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = ik2_dir(a, models, prev, quant)
@@ -11662,15 +11696,17 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     if gguf is None:
         return None
     tok = ik2_tokenizer_step(a, d, gguf)               # 6
+    drafting, drafter = ik2_metal_drafting_step(a, d, ws, ctx)
     step(8, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('ik2', quant)}-metal")   # (beside an NVIDIA / AMD one, not over it)
     old = read_json(cfg_path) or (prev if config_family(prev or {}) == "ik2" else {}) or {}
-    inst2 = {"family": "ik2", "quant": Q.OTHERS[("ik2", quant)], "ik2_quant": quant, "drafting": "off"}
+    inst2 = {"family": "ik2", "quant": Q.OTHERS[("ik2", quant)], "ik2_quant": quant, "drafting": drafting}
     if gguf.name != m["gguf"]:
         inst2["ik2_file"] = gguf.name
     sampling, effort = Q.model_defaults({"installer": inst2})
-    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
+    dargs = (["--drafting", "on"] + (["--draft", str(drafter)] if drafter else [])) if drafting == "on" else []
+    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)] + dargs, "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
            "sampling": sampling, "reasoning_effort": effort, "port": port}
     env = {**(old.get("env") or {}), **parse_env(a.env)}

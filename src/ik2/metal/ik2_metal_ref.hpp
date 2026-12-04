@@ -474,5 +474,114 @@ inline int argmax(const float* x, int n) {
     return b;
 }
 
+
+// ---------------------------------------------------------------- the drafter (ik2_metal_draft.hpp; ik2_draft.cu's ops)
+
+// NeoX rotary in place on x [rows][heads][128], row r at position pos0 + r, base theta
+inline void rope_neox(float* x, int rows, int heads, int pos0, float theta) {
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < heads; ++h) {
+            float* p = x + ((size_t) r * heads + h) * 128;
+            for (int i = 0; i < 64; ++i) {
+                const float inv = 1.0f / std::pow(theta, (float) (2 * i) / 128.0f);
+                const float ang = (float) (pos0 + r) * inv, cs = std::cos(ang), sn = std::sin(ang);
+                const float a = p[i], b = p[i + 64];
+                p[i] = a * cs - b * sn, p[i + 64] = b * cs + a * sn;
+            }
+        }
+}
+inline void silu_mul(const float* g, const float* u, size_t n, float* y) {
+    for (size_t i = 0; i < n; ++i) y[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
+}
+// out [rows][C] = rms(sum_k alpha[k] x[k][row]) * w, the taps tap_stride floats apart
+inline void mix_rms(const float* x, int n_tap, size_t tap_stride, int rows, int C, const float* alpha, const float* w,
+                    float eps, float* out) {
+    for (int r = 0; r < rows; ++r) {
+        float* o = out + (size_t) r * C;
+        double ss = 0;
+        for (int c = 0; c < C; ++c) {
+            float m = 0.0f;
+            for (int t = 0; t < n_tap; ++t) m += alpha[t] * x[(size_t) t * tap_stride + (size_t) r * C + c];
+            o[c] = m, ss += (double) m * m;
+        }
+        const float f = 1.0f / std::sqrt((float) (ss / C) + eps);
+        for (int c = 0; c < C; ++c) o[c] *= f * w[c];
+    }
+}
+// rows [n][row] into a ring of FP16 rows: row i at slot (pos0 + i) % cap
+inline void store_f16(const float* src, int n, int row, int cap, int pos0, uint16_t* dst) {
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < row; ++j) dst[(size_t) ((pos0 + i) % cap) * row + j] = f2h(src[(size_t) i * row + j]);
+}
+// the drafter's attention: query qi of nq (q [nq][H][128]) over the context keys k_lo .. k_hi - 1 (slot pos % cap of
+// kc / vc, FP16 [cap][Hkv][128]) and the block's own nq keys (kb / vb [nq][Hkv][128]); out [nq][H][128]
+inline void draft_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int cap, int k_lo, int k_hi,
+                       const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* out) {
+    const int KD = Hkv * 128, nc = k_hi - k_lo, nk = nc + nq;
+    std::vector<float> lg((size_t) nk);
+    for (int qi = 0; qi < nq; ++qi)
+        for (int h = 0; h < H; ++h) {
+            const int g = h / (H / Hkv);
+            const float* qh = q + ((size_t) qi * H + h) * 128;
+            float mx = -INFINITY;
+            for (int j = 0; j < nk; ++j) {
+                float a = 0.0f;
+                for (int d = 0; d < 128; ++d)
+                    a += qh[d] * (j < nc ? h2f(kc[(size_t) ((k_lo + j) % cap) * KD + g * 128 + d])
+                                         : kb[(size_t) (j - nc) * KD + g * 128 + d]);
+                lg[(size_t) j] = a * scale, mx = std::max(mx, lg[(size_t) j]);
+            }
+            double den = 0;
+            for (int j = 0; j < nk; ++j) den += (lg[(size_t) j] = std::exp(lg[(size_t) j] - mx));
+            float* o = out + ((size_t) qi * H + h) * 128;
+            for (int d = 0; d < 128; ++d) {
+                double a = 0;
+                for (int j = 0; j < nk; ++j)
+                    a += lg[(size_t) j] * (j < nc ? h2f(vc[(size_t) ((k_lo + j) % cap) * KD + g * 128 + d])
+                                                  : vb[(size_t) (j - nc) * KD + g * 128 + d]);
+                o[d] = (float) (a / den);
+            }
+        }
+}
+// the Markov head's input [state (R); w1[prev] (R, BF16); hidden (C); f (C)]
+inline void rnn_inputs(const float* state, const uint16_t* w1, int prev, const float* hidden, const float* f, int R,
+                       int C, float* out) {
+    for (int i = 0; i < R; ++i) out[i] = state[i], out[R + i] = bits_to_float((uint32_t) w1[(size_t) prev * R + i] << 16);
+    for (int i = 0; i < C; ++i) out[2 * R + i] = hidden[i], out[2 * R + C + i] = f[i];
+}
+// the GRU-like step: gate = sigmoid, cand = tanh, out = tanh; state = gate state + (1 - gate) cand, latent = out
+inline void rnn_gates(const float* proj, const float* bias, int R, float* state, float* latent) {
+    for (int i = 0; i < R; ++i) {
+        const float gate = 1.0f / (1.0f + std::exp(-(proj[i] + bias[i])));
+        state[i] = gate * state[i] + (1.0f - gate) * std::tanh(proj[R + i] + bias[R + i]);
+        latent[i] = std::tanh(proj[2 * R + i] + bias[2 * R + i]);
+    }
+}
+// a sampled token's noise (ik2_kernels.cuh's gumbel_noise): Gumbel(0, 1) of the salt, the position and the token
+inline float gumbel_noise(uint64_t salt, int pos, int token) {
+    uint64_t z = salt + 0x9E3779B97F4A7C15ull * ((uint64_t) (uint32_t) pos + 1ull) +
+                 0xD6E8FEB86659FD93ull * ((uint64_t) (uint32_t) token + 1ull);
+    z ^= z >> 30, z *= 0xBF58476D1CE4E5B9ull, z ^= z >> 27, z *= 0x94D049BB133111EBull, z ^= z >> 31;
+    const float e = ((float) (uint32_t) (z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    return -std::log(-std::log1p(-e));
+}
+// argmax over v < n of base[v] + bias[v] + sum_r Wq[r][v] (int8, ld) * x[r] * sc[r]; inv_t != 0: of
+// cap tanh(that / cap) inv_t + gumbel_noise(salt, pos, v) (ties: the lower index)
+inline int fold_argmax(const int8_t* Wq, int ld, const float* sc, const float* x, const float* base, const float* bias,
+                       int R, int n, float inv_t = 0, float cap = 30, uint64_t salt = 0, int pos = 0) {
+    std::vector<float> xs((size_t) R);
+    for (int r = 0; r < R; ++r) xs[(size_t) r] = x[r] * sc[r];
+    float best = -INFINITY;
+    int bi = 0;
+    for (int v = 0; v < n; ++v) {
+        float d = 0.0f;
+        for (int r = 0; r < R; ++r) d += (float) Wq[(size_t) r * ld + v] * xs[(size_t) r];
+        float l = d + base[v] + bias[v];
+        if (inv_t != 0.0f) l = cap * std::tanh(l / cap) * inv_t + gumbel_noise(salt, pos, v);
+        if (l > best) best = l, bi = v;
+    }
+    return bi;
+}
+
 }  // namespace mref
 }  // namespace ik2

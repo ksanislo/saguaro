@@ -32,7 +32,8 @@ target_include_directories(ik2_metal_ops INTERFACE ${CMAKE_CURRENT_SOURCE_DIR} $
 target_compile_definitions(ik2_metal_ops INTERFACE IK2_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(ik2_metal_ops INTERFACE ik2_mtl_rt)
 
-add_executable(saguaro-ik2-metal ik2_metal_main.cpp)
+add_executable(saguaro-ik2-metal ik2_metal_main.cpp ${SAGUARO_ROOT}/src/spec/suffix_drafter.cpp)
+target_include_directories(saguaro-ik2-metal PRIVATE ${SAGUARO_ROOT}/include)
 target_link_libraries(saguaro-ik2-metal PRIVATE ik2_metal_ops)
 
 enable_testing()
@@ -41,3 +42,7 @@ enable_testing()
 add_executable(ik2_metal_kernels_test tests/ik2_metal_kernels_test.cpp)
 target_link_libraries(ik2_metal_kernels_test PRIVATE ik2_metal_ops)
 add_test(NAME ik2_metal_kernels_test COMMAND ik2_metal_kernels_test)
+# the drafter's ops against ik2_metal_ref.hpp (IK2_DRAFT_TEST_MODEL / IK2_DRAFT_TEST_GGUF: the whole drafter too)
+add_executable(ik2_metal_draft_test tests/ik2_metal_draft_test.cpp)
+target_link_libraries(ik2_metal_draft_test PRIVATE ik2_metal_ops)
+add_test(NAME ik2_metal_draft_test COMMAND ik2_metal_draft_test)

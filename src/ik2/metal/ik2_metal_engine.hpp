@@ -134,6 +134,7 @@ struct MoeArgs {
     int tygu = 0, tydn = 0, E = 0, K = 0, C = 0, F = 0, T = 1;
     float route_scale = 0, gcap = 0, ucap = 0;
     Buf x, top, wgt, wt, sgu, h16, y32, hist, conv_w, res, out;
+    Buf rec;   // (or nil) the conv's history before and its T inputs, [3 + T][C]: a verify window's rollback
 };
 
 // The op face over T tokens (a prompt chunk; a decoded token is T = 1).  Rows are token-major: a [T][N] buffer holds
@@ -145,6 +146,10 @@ struct Ops {
     virtual void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) = 0;
     virtual void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
     virtual void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
+    // the drafter's rows: any kernel (not bitwise the one-token one) where that is faster
+    virtual void mv_blocks_fast(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) {
+        mv_blocks(ty, W, N, K, x, y, T);
+    }
     // state i of token t at st + i * st_stride + t * C floats (bytes: st_stride); out [nq][T][C]
     virtual void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps,
                           const Buf& out, int T) = 0;
@@ -161,13 +166,33 @@ struct Ops {
                            int kv_cap, int H, int Hkv, int D, int d_rel, int pos0, int T, float qk_scale, int extent,
                            int window, const Buf& out) = 0;
     virtual void gate_mul(const Buf& o, const Buf& g, size_t n) = 0;
+    // w [C][4]; dyn null or [T][heads][4]; res null; rec (or nil) [3 + T][C]: the history before, then x's rows
     virtual void conv4(const Buf& x, const Buf& hist, const Buf& w, const Buf& dyn, int heads, int T, int C,
-                       const Buf& res, const Buf& y) = 0;   // w [C][4]; dyn null or [T][heads][4]; res null
+                       const Buf& res, const Buf& y, const Buf& rec = Buf{}) = 0;
     virtual void moe(const MoeArgs& a) = 0;
     virtual void softcap(const Buf& x, size_t n, float cap) = 0;
     virtual void copy_f32(const Buf& src, size_t src_off, const Buf& dst, size_t dst_off, size_t n) = 0;
     virtual int argmax(const Buf& x, size_t n) = 0;
+    virtual void argmax_to(const Buf& x, size_t n, const Buf& out) = 0;   // *out (int) = argmax, queued
     virtual void sync() {}   // Metal: every committed dispatch has landed (shared storage then reads true)
+    // ---- the drafter's (ik2_metal_draft.hpp; mref's drafter section)
+    virtual void add(const Buf& a, const Buf& b, const Buf& y, size_t n) = 0;   // y = a + b
+    virtual void rope_neox(const Buf& x, int rows, int heads, int pos0, float theta) = 0;
+    virtual void silu_mul(const Buf& g, const Buf& u, const Buf& y, size_t n) = 0;
+    // alpha: n_tap floats (host-visible); the taps tap_stride floats apart
+    virtual void mix_rms(const Buf& x, int n_tap, size_t tap_stride, int rows, int C, const Buf& alpha, const Buf& w,
+                         float eps, const Buf& y) = 0;
+    virtual void store_f16(const Buf& src, int n, int row, int cap, int pos0, const Buf& dst) = 0;
+    virtual void draft_attn(const Buf& q, const Buf& kc, const Buf& vc, int cap, int k_lo, int k_hi, const Buf& kb,
+                            const Buf& vb, int nq, int H, int Hkv, float scale, const Buf& out) = 0;
+    // prev: the int at toks + it
+    virtual void rnn_inputs(const Buf& state, const Buf& w1, const Buf& toks, int it, const Buf& hidden, const Buf& f,
+                            int R, int C, const Buf& out) = 0;
+    virtual void rnn_gates(const Buf& proj, const Buf& bias, int R, const Buf& state, const Buf& latent) = 0;
+    struct Noise { float inv_t = 0, cap = 30; uint64_t salt = 0; int pos = 0; };
+    // the int at toks + out_i = mref::fold_argmax(...)
+    virtual void fold_argmax(const Buf& Wq, int ld, const Buf& sc, const Buf& x, const Buf& base, const Buf& bias,
+                             int R, int n, const Buf& toks, int out_i, const Noise& nz) = 0;
 };
 
 // rows [0, n) over a few threads (each row computed exactly as alone: the results do not depend on the split)
@@ -262,13 +287,18 @@ struct CpuOps : Ops {
     }
     void gate_mul(const Buf& o, const Buf& g, size_t n) override { mref::gate_mul(o.as<float>(), g.as<float>(), n); }
     void conv4(const Buf& x, const Buf& hist, const Buf& w, const Buf& dyn, int heads, int T, int C, const Buf& res,
-               const Buf& y) override {
+               const Buf& y, const Buf& rec = Buf{}) override {
+        if (!rec.nil()) {
+            std::memcpy(rec.p, hist.p, (size_t) 3 * C * 4);
+            std::memcpy(rec.p + (size_t) 3 * C * 4, x.p, (size_t) T * C * 4);
+        }
         mref::conv4(x.as<float>(), hist.as<float>(), w.as<float>(), fp(dyn), heads, T, C, fp(res), y.as<float>());
     }
     void moe(const MoeArgs& a) override {
         const size_t C = (size_t) a.C, F = (size_t) a.F, K = (size_t) a.K;
         std::vector<int> inv(K);
         for (size_t k = 0; k < K; ++k) inv[k] = (int) k;
+        if (!a.rec.nil()) std::memcpy(a.rec.p, a.hist.p, 3 * C * 4);
         for (int t = 0; t < a.T; ++t) {
             int* top = a.top.as<int>() + t * K;
             float* w = a.wgt.as<float>() + t * K;
@@ -291,6 +321,8 @@ struct CpuOps : Ops {
             mref::moe_combine_conv(a.y32.as<float>() + t * K * C, inv.data(), wt, a.K, a.C, a.hist.as<float>(),
                                    a.conv_w.as<float>(), a.res.nil() ? nullptr : a.res.as<float>() + t * C,
                                    a.out.as<float>() + t * C);
+            if (!a.rec.nil())   // (the sum the conv took: its history's newest row)
+                std::memcpy(a.rec.p + (3 + t) * C * 4, a.hist.p + 2 * C * 4, C * 4);
         }
     }
     void softcap(const Buf& x, size_t n, float cap) override { mref::softcap(x.as<float>(), n, cap); }
@@ -298,6 +330,41 @@ struct CpuOps : Ops {
         std::memmove(dst.as<uint8_t>() + dof, src.as<uint8_t>() + so, n * 4);
     }
     int argmax(const Buf& x, size_t n) override { return mref::argmax(x.as<float>(), (int) n); }
+    void argmax_to(const Buf& x, size_t n, const Buf& out) override { *out.as<int>() = mref::argmax(x.as<float>(), (int) n); }
+    void add(const Buf& a, const Buf& b, const Buf& y, size_t n) override {
+        mref::add(a.as<float>(), b.as<float>(), n, y.as<float>());
+    }
+    void rope_neox(const Buf& x, int rows, int heads, int pos0, float theta) override {
+        mref::rope_neox(x.as<float>(), rows, heads, pos0, theta);
+    }
+    void silu_mul(const Buf& g, const Buf& u, const Buf& y, size_t n) override {
+        mref::silu_mul(g.as<float>(), u.as<float>(), n, y.as<float>());
+    }
+    void mix_rms(const Buf& x, int n_tap, size_t tap_stride, int rows, int C, const Buf& alpha, const Buf& w, float eps,
+                 const Buf& y) override {
+        mref::mix_rms(x.as<float>(), n_tap, tap_stride, rows, C, alpha.as<float>(), w.as<float>(), eps, y.as<float>());
+    }
+    void store_f16(const Buf& src, int n, int row, int cap, int pos0, const Buf& dst) override {
+        mref::store_f16(src.as<float>(), n, row, cap, pos0, dst.as<uint16_t>());
+    }
+    void draft_attn(const Buf& q, const Buf& kc, const Buf& vc, int cap, int k_lo, int k_hi, const Buf& kb,
+                    const Buf& vb, int nq, int H, int Hkv, float scale, const Buf& out) override {
+        mref::draft_attn(q.as<float>(), kc.as<uint16_t>(), vc.as<uint16_t>(), cap, k_lo, k_hi, kb.as<float>(),
+                         vb.as<float>(), nq, H, Hkv, scale, out.as<float>());
+    }
+    void rnn_inputs(const Buf& state, const Buf& w1, const Buf& toks, int it, const Buf& hidden, const Buf& f, int R,
+                    int C, const Buf& out) override {
+        mref::rnn_inputs(state.as<float>(), w1.as<uint16_t>(), toks.as<int>()[it], hidden.as<float>(), f.as<float>(), R,
+                         C, out.as<float>());
+    }
+    void rnn_gates(const Buf& proj, const Buf& bias, int R, const Buf& state, const Buf& latent) override {
+        mref::rnn_gates(proj.as<float>(), bias.as<float>(), R, state.as<float>(), latent.as<float>());
+    }
+    void fold_argmax(const Buf& Wq, int ld, const Buf& sc, const Buf& x, const Buf& base, const Buf& bias, int R, int n,
+                     const Buf& toks, int out_i, const Noise& nz) override {
+        toks.as<int>()[out_i] = mref::fold_argmax(Wq.as<int8_t>(), ld, sc.as<float>(), x.as<float>(), base.as<float>(),
+                                                  bias.as<float>(), R, n, nz.inv_t, nz.cap, nz.salt, nz.pos);
+    }
 };
 
 // ---------------------------------------------------------------- the model
@@ -328,18 +395,42 @@ struct VisitSt {
     int l = 0, pass = 0, cap = 0;
     Buf kc, vc;               // [cap][KV][D] F16
     Buf h_k, h_v, h_attn, h_mlp;   // [3][row] F32
+    Buf rec[4][4];            // (drafting) the last 4 recorded forwards: the four convs' histories before, then the inputs
 };
+
+constexpr int kWin = 8;     // the widest verify window (the anchor and 7 drafts)
+constexpr int kRecSets = 4; // recorded forwards kept: trim_to() goes back into any of them
 
 class Engine {
 public:
     // ctx: the --max-context (full layers' cache rows); chunk: the most tokens one forward() takes (a prompt pass)
     bool load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, std::string& err, int chunk = 1);
-    // T tokens at positions pos() .. pos() + T - 1 through every visit (T <= chunk); the state moves on by T
-    void forward(const int* ids, int T);
+    // T tokens at positions pos() .. pos() + T - 1 through every visit (T <= chunk); the state moves on by T.
+    // rec (T <= kWin): a verify window - the convs' inputs kept for rollback() and the final hidden of every row
+    void forward(const int* ids, int T, bool rec = false);
+    // drafting: the drafter's taps of every position forward() runs (taps(): [4][chunk][C] F32 - the stream at
+    // visits 5, 23, 41 and the final normed hidden), and the records a verify window's rollback needs
+    void enable_draft();
+    const Buf& taps() const { return taps_; }
+    // a verify window's rows (forward(.., rec)): the softcapped logits of each, [T][n_rows] (host-visible after sync)
+    const Buf& window_logits();
+    // ... their argmax each (out[T]; waits for the GPU)
+    void window_argmax(int* out);
+    // keep the first `keep` tokens of the last verify window: the position and the convs' histories go back to them
+    // (the caches' rows past them are overwritten as positions come)
+    void rollback(int keep);
+    // back to position p inside the recorded forwards (forward(.., rec) since the last unrecorded one, the last
+    // kRecSets): a resent prompt shorter than the history; false where p is not in them (nothing changes)
+    bool trim_to(int p);
+    // the token embedding of id, RMS-normed as the model's input (the drafter's anchor row), into y [C]
+    void embed_row(int id, const Buf& y);
+    Ops& ops() { return *ops_; }
+    void head_weights(const uint8_t*& w, int& ty) const { w = outw_, ty = tyoutw_; }
     // the logits of the last token forward() took: their argmax, or the softcapped rows themselves (host-visible)
     int head_argmax();
     const float* head_logits();
     int pos() const { return pos_; }
+    void set_pos(int p) { pos_ = p, rs_n_ = 0; }   // (a bench: the caches past p are overwritten as positions come)
     void sync() { ops_->sync(); }
     int chunk() const { return chunk_; }
     int n_rows() const { return c_.n_rows; }
@@ -367,6 +458,8 @@ public:
 
 private:
     void head_rows();
+    void final_rows(int T);   // fh_ [T][C]: the last forward's rows through the output residual and norm
+    void restore(int s, int keep);   // the convs' histories from record s after `keep` of its inputs; pos_ there
 
     Ik2Config c_;
     Ops* ops_ = nullptr;
@@ -380,6 +473,11 @@ private:
     Buf h_, tmp_, tmp2_, xq_, xk_, xv_, q_, kk_, kk2_, vv_, vv2_, rr_, gate_, dyn_, o_, r_, sink_;
     Buf lp_in_, lp_g_, lp_pre_, lp_bank_, lp_msg_all_, blocks_;
     Buf y32_, h16_, logits_, top_, wgt_, wt_, sgu_;
+    Buf taps_, fh_, amax_;
+    bool draft_ = false;
+    int fh_rows_ = 0;   // (the rows of the last forward fh_ holds: 0 none)
+    // the recorded forwards: rs_n_ of them (the newest rs_cur_), each its start, and the inputs kept of it
+    int rs_n_ = 0, rs_cur_ = 0, rs_start_[kRecSets] = {}, rs_keep_[kRecSets] = {};
     int HD_ = 0, KD_ = 0, HR_ = 0, n_bank_max_ = 0;
 };
 
@@ -603,7 +701,8 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
         else if (v < c.core0 + c.n_pass * n_core) Vi.l = c.core0 + (v - c.core0) % n_core, Vi.pass = (v - c.core0) / n_core;
         else Vi.l = v - (c.n_pass - 1) * n_core;
         const bool sl = c.sliding[(size_t) Vi.l] != 0;
-        Vi.cap = sl ? std::min(ctx, c.window + chunk_) : ctx;   // (a chunk writes its keys before its queries read)
+        // (a chunk - or a verify window - writes its keys before its queries read)
+        Vi.cap = sl ? std::min(ctx, c.window + std::max(chunk_, kWin)) : ctx;
         Vi.kc = ops.alloc((size_t) Vi.cap * KD * 2);
         Vi.vc = ops.alloc((size_t) Vi.cap * KD * 2);
         Vi.h_k = ops.alloc(3 * KD * 4);
@@ -638,7 +737,10 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
     blocks_ = ops.alloc((size_t) std::max(n_bank_max_, 1) * T * C * 4);
     y32_ = ops.alloc(T * (size_t) c.K * C * 4);
     h16_ = ops.alloc(T * (size_t) c.K * c.F * 2);
-    logits_ = ops.alloc((size_t) c_.n_rows * 4);
+    logits_ = ops.alloc((size_t) kWin * c_.n_rows * 4);
+    taps_ = ops.alloc((size_t) 4 * T * C * 4);
+    fh_ = Buf::sub(taps_, (size_t) 3 * T * C * 4);
+    amax_ = ops.alloc((size_t) kWin * 4);
     top_ = ops.alloc(T * (size_t) c.K * 4);
     wgt_ = ops.alloc(T * (size_t) c.K * 4);
     wt_ = ops.alloc(T * (size_t) c.K * 4);
@@ -651,10 +753,90 @@ inline void Engine::reset() {
     for (VisitSt& Vi : V_)
         for (Buf* b : {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp}) std::memset(b->p, 0, b->bytes);
     pos_ = 0;
+    rs_n_ = 0;
 }
 
-inline void Engine::forward(const int* ids, int T) {
+inline void Engine::enable_draft() {
+    if (draft_) return;
+    draft_ = true;
+    const size_t C = (size_t) c_.C, KD = (size_t) KD_;
+    for (VisitSt& Vi : V_)
+        for (int s = 0; s < kRecSets; ++s)
+            for (int i = 0; i < 4; ++i) Vi.rec[s][i] = ops_->alloc((size_t) (3 + kWin) * (i < 2 ? KD : C) * 4);
+}
+
+inline void Engine::embed_row(int id, const Buf& y) {
+    ops_->emb_rows(tyembd_, Buf{nullptr, (uint8_t*) embd_, 0}, &id, 1, c_.C, tmp_);
+    ops_->rms(tmp_, embd_norm_, 1, c_.C, c_.eps, y);
+}
+
+inline void Engine::final_rows(int T) {
     Ops& ops = *ops_;
+    const size_t C = (size_t) c_.C, SS = (size_t) chunk_ * C * 4;
+    const int nb = c_.n_layer / c_.block;
+    ops.copy_f32(h_, 0, blocks_, nb * SS, (size_t) T * C);
+    ops.attn_res(blocks_, SS, nb + 1, out_res_score_, 1, c_.C, 1e-6f, tmp_, T);
+    ops.rms(tmp_, out_norm_, T, c_.C, c_.eps, fh_);
+    fh_rows_ = T;
+}
+
+inline const Buf& Engine::window_logits() {
+    ops_->mv_blocks(tyoutw_, Buf{nullptr, (uint8_t*) outw_, 0}, c_.n_rows, c_.C, fh_, logits_, fh_rows_);
+    ops_->softcap(logits_, (size_t) fh_rows_ * c_.n_rows, c_.logit_cap);
+    return logits_;
+}
+
+inline void Engine::window_argmax(int* out) {
+    window_logits();
+    for (int t = 0; t < fh_rows_; ++t)
+        ops_->argmax_to(Buf::sub(logits_, (size_t) t * c_.n_rows * 4), (size_t) c_.n_rows, Buf::sub(amax_, (size_t) t * 4));
+    ops_->sync();
+    for (int t = 0; t < fh_rows_; ++t) out[t] = amax_.as<int>()[t];
+}
+
+inline void Engine::restore(int s, int keep) {
+    const size_t C = (size_t) c_.C, KD = (size_t) KD_;
+    for (VisitSt& Vi : V_) {
+        Buf* h[4] = {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp};
+        for (int i = 0; i < 4; ++i) {   // (the history after `keep` of the inputs: rows keep .. keep + 2 of the record)
+            const size_t row = (i < 2 ? KD : C) * 4;
+            std::memcpy(h[i]->p, Vi.rec[s][i].p + (size_t) keep * row, 3 * row);
+        }
+    }
+    pos_ = rs_start_[s] + keep, rs_keep_[s] = keep;
+}
+
+inline void Engine::rollback(int keep) {
+    ops_->sync();
+    if (rs_n_ == 0 || keep >= rs_keep_[rs_cur_]) return;
+    restore(rs_cur_, keep);
+}
+
+inline bool Engine::trim_to(int p) {
+    if (p == pos_) return true;
+    ops_->sync();
+    for (int j = 0; j < rs_n_; ++j) {   // (newest first: each starts where the one before it kept up to)
+        const int s = (rs_cur_ - j + kRecSets) % kRecSets;
+        if (p >= rs_start_[s] && p <= rs_start_[s] + rs_keep_[s]) {
+            restore(s, p - rs_start_[s]);
+            rs_cur_ = s, rs_n_ -= j;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void Engine::forward(const int* ids, int T, bool rec) {
+    Ops& ops = *ops_;
+    rec = rec && draft_ && T <= kWin;
+    fh_rows_ = 0;
+    int rs = 0;
+    if (rec) {
+        rs = rs_cur_ = (rs_cur_ + 1) % kRecSets;
+        rs_start_[rs] = pos_, rs_keep_[rs] = T, rs_n_ = std::min(rs_n_ + 1, kRecSets);
+    } else {
+        rs_n_ = 0;   // (an unrecorded forward: nothing before it can be gone back to)
+    }
     const Ik2Config& c = c_;
     const size_t C = (size_t) c.C, TC = (size_t) T * C;
     const size_t HD = (size_t) HD_, KD = (size_t) KD_, HR = (size_t) HR_;
@@ -685,6 +867,11 @@ inline void Engine::forward(const int* ids, int T) {
             }
         }
         if (pass > 0) msg = Buf::sub(lp_msg_all_, (size_t) (l - c.core0) * 4 * TC * 4);
+        if (draft_) {   // (the drafter's taps: the stream at the start of visits 5, 23, 41)
+            const int tap = c.n_pass > 1 ? (vis == 5 ? 0 : vis == 23 ? 1 : vis == 41 ? 2 : -1)
+                                         : (l % 6 == 5 && l < c.n_layer - 1 ? l / 6 : -1);
+            if (tap >= 0 && tap < 3) ops.copy_f32(h_, 0, taps_, (size_t) tap * SS, TC);
+        }
         // the attention's inputs, normed
         const bool sep = !Ly.sliding;
         Buf x3[3] = {xq_, xk_, xv_};
@@ -720,10 +907,10 @@ inline void Engine::forward(const int* ids, int T) {
             const Buf dk = Buf::sub(dyn_, 0), dv = Buf::sub(dyn_, (size_t) T * c.KV * 4 * 4);
             ops.mv_blocks(Ly.tyk, Buf{nullptr, (uint8_t*) Ly.wk, 0}, (int) KD, c.C, ik, kk_, T);
             if (!Ly.sliding) ops.mv_f16(Ly.sc_k_dyn, c.KV * 4, c.C, xk_, dk, T);
-            ops.conv4(kk_, Vi.h_k, Ly.sc_k, Ly.sliding ? Buf{} : dk, c.KV, T, (int) KD, Buf{}, kk2_);
+            ops.conv4(kk_, Vi.h_k, Ly.sc_k, Ly.sliding ? Buf{} : dk, c.KV, T, (int) KD, Buf{}, kk2_, rec ? Vi.rec[rs][0] : Buf{});
             ops.mv_blocks(Ly.tyv, Buf{nullptr, (uint8_t*) Ly.wv, 0}, (int) KD, c.C, iv, vv_, T);
             if (!Ly.sliding) ops.mv_f16(Ly.sc_v_dyn, c.KV * 4, c.C, xv_, dv, T);
-            ops.conv4(vv_, Vi.h_v, Ly.sc_v, Ly.sliding ? Buf{} : dv, c.KV, T, (int) KD, Buf{}, vv2_);
+            ops.conv4(vv_, Vi.h_v, Ly.sc_v, Ly.sliding ? Buf{} : dv, c.KV, T, (int) KD, Buf{}, vv2_, rec ? Vi.rec[rs][1] : Buf{});
         }
         ops.mv_blocks(Ly.tyr, Buf{nullptr, (uint8_t*) Ly.wr, 0}, (int) HR, c.C, xq_, rr_, T);
         ops.mv_blocks(Ly.tygate, Buf{nullptr, (uint8_t*) Ly.wgate, 0}, (int) HD, c.C, xq_, gate_, T);
@@ -739,7 +926,7 @@ inline void Engine::forward(const int* ids, int T) {
         // the output projection with its conv and the stream; a block's first layer starts a block state
         const bool first = l % c.block == 0;
         ops.mv_blocks(Ly.tywo, Buf{nullptr, (uint8_t*) Ly.wo, 0}, (int) C, (int) HD, o_, tmp_, T);
-        ops.conv4(tmp_, Vi.h_attn, Ly.sc_attn, Buf{}, 1, T, (int) C, first ? Buf{} : h_, r_);
+        ops.conv4(tmp_, Vi.h_attn, Ly.sc_attn, Buf{}, 1, T, (int) C, first ? Buf{} : h_, r_, rec ? Vi.rec[rs][2] : Buf{});
         if (first) {
             ops.copy_f32(h_, 0, blocks_, nb * SS, TC);
             ++nb;
@@ -767,10 +954,12 @@ inline void Engine::forward(const int* ids, int T) {
         ma.route_scale = c.route_scale, ma.gcap = c.gate_cap, ma.ucap = c.up_cap;
         ma.x = xq_, ma.top = top_, ma.wgt = wgt_, ma.wt = wt_, ma.sgu = sgu_, ma.h16 = h16_, ma.y32 = y32_;
         ma.hist = Vi.h_mlp, ma.conv_w = Ly.sc_mlp, ma.res = r_, ma.out = h_;
+        if (rec) ma.rec = Vi.rec[rs][3];
         ops.moe(ma);
     }
     pos_ += T;
     last_T_ = T;
+    if (draft_) final_rows(T);   // (the final normed hidden of every row: the drafter's last tap, a window's head)
 }
 
 // the head over the last token forward() took: the output residual over the block states, norm, rows, softcap
@@ -779,6 +968,11 @@ inline void Engine::head_rows() {
     const Ik2Config& c = c_;
     const size_t C = (size_t) c.C, SS = (size_t) chunk_ * C * 4, row = (size_t) (last_T_ - 1) * C * 4;
     const int nb = c.n_layer / c.block;
+    if (fh_rows_ == last_T_) {   // (drafting: forward() made every row's final hidden)
+        ops.mv_blocks(tyoutw_, Buf{nullptr, (uint8_t*) outw_, 0}, c_.n_rows, c.C, Buf::sub(fh_, row), logits_, 1);
+        ops.softcap(logits_, (size_t) c_.n_rows, c.logit_cap);
+        return;
+    }
     ops.copy_f32(h_, row, blocks_, nb * SS + row, C);
     ops.attn_res(Buf::sub(blocks_, row), SS, nb + 1, out_res_score_, 1, c.C, 1e-6f, tmp_, 1);
     ops.rms(tmp_, out_norm_, 1, c.C, c.eps, xq_);
