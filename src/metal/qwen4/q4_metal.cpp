@@ -256,18 +256,18 @@ struct Engine {
         ss.hpts.clear();
     }
     size_t pend_rows(const Sess& ss) const { return ss.pend_h.size() / (size_t) n_embd_h; }
-    /// The target just decoded the last n tokens of live for s (batch rows 0 .. n-1): their state rows pend.
+    /// The target just decoded the last n tokens of live for s (batch rows 0 .. n-1): the state rows of those the draft
+    /// view lacks pend (a token a draft call already put there keeps its row).
     void dft_track(int s, int n) {
         if (!dctx) return;
         Sess& ss = sess[(size_t) s];
-        if (ss.dft_n + (int64_t) pend_rows(ss) + n != (int64_t) ss.live.size()) {
+        const int64_t start = (int64_t) ss.live.size() - n, have = ss.dft_n + (int64_t) pend_rows(ss);
+        if (have < start || have > (int64_t) ss.live.size()) {
             dft_reset(s);
             return;
         }
-        const std::vector<float>& h0 = ss.hlast.empty() ? zeros_h : ss.hlast;
-        ss.pend_h.insert(ss.pend_h.end(), h0.begin(), h0.end());
-        for (int i = 0; i + 1 < n; ++i) {
-            const float* r = llama_get_embeddings_nextn_ith(ctx, i);
+        for (int i = (int) (have - start); i < n; ++i) {
+            const float* r = i == 0 ? (ss.hlast.empty() ? zeros_h.data() : ss.hlast.data()) : llama_get_embeddings_nextn_ith(ctx, i - 1);
             ss.pend_h.insert(ss.pend_h.end(), r, r + n_embd_h);
         }
         const float* r = llama_get_embeddings_nextn_ith(ctx, n - 1);
@@ -1117,7 +1117,8 @@ struct Serve {
             hist.resize(hist.size() - (size_t) i);
             return y;
         };
-        long long offered = 0, accepted = 0;
+        long long offered = 0, accepted = 0, n_steps = 0;
+        double t_draft = 0, t_verify = 0;   // (SAGUARO_Q4M_MTP_TIMES=1: where a drafting step's time goes)
         for (;;) {
             if (!emit(nx, true)) break;
             if ((int64_t) ss.live.size() + 1 >= E.n_ctx) break;
@@ -1126,8 +1127,13 @@ struct Serve {
             // drafting alone (batch slots decoding: one token a window, as before)
             const int D = (int) std::min<long long>({(long long) E.n_draft, max_new - produced - 1,
                                                      (long long) E.n_ctx - (long long) ss.live.size() - 2});
+            const auto tq0 = Clock::now();
             if (D > 0 && n_active == 0 && E.draft(s, nx, D, drafts) > 0) {
+                const auto tq1 = Clock::now();
                 const int a = verify(s, nx, drafts, picks, choose, stop.load());
+                t_draft += std::chrono::duration<double, std::milli>(tq1 - tq0).count();
+                t_verify += ms_since(tq1);
+                ++n_steps;
                 if (a < 0) { failed = true; break; }
                 offered += (long long) drafts.size();
                 accepted += a;
@@ -1149,6 +1155,9 @@ struct Serve {
             finish = "cancel";
             std::fprintf(stderr, "saguaro-qwen4-metal: a decode step failed; the answer ends here\n");
         }
+        if (n_steps > 0 && std::getenv("SAGUARO_Q4M_MTP_TIMES"))
+            std::fprintf(stderr, "saguaro-qwen4-metal: %lld drafting steps: drafts %.2f ms, verify %.2f ms a step\n", n_steps,
+                         t_draft / (double) n_steps, t_verify / (double) n_steps);
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
