@@ -349,7 +349,7 @@ def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_g
     the GPUs the model would pick from (NVIDIA: {"arch", "vram_gb"}; AMD: amd_unsupported's) - empty when not read
     yet; ram_gb: the PC's RAM (0: not read yet; the offload path pins what the card does not keep)."""
     if backend == "metal":
-        return "Inkling 2 Mini runs on NVIDIA and AMD GPUs only for now (no Mac engine yet)"
+        return None if METAL_READY else "Inkling 2 Mini runs on NVIDIA and AMD GPUs only for now (no Mac engine yet)"
     if backend == "intel":   # (a discrete Arc card: one GPU; the card itself is the setup's check_intel_pc)
         if gpus_asked > 1:
             return "Inkling 2 Mini on Intel runs on one GPU for now: pick one (--gpu N)"
@@ -488,3 +488,36 @@ def amd_layout(card: dict, experts_gib: float = EXPERTS_GIB) -> dict:
             "measured": xt and (abs(ex - ONE_T4_EXPERTS_GIB) < 0.1 if res else abs(ex - EXPERTS_GIB) < 0.1),
             "said": "one AMD GPU: every expert in its memory" if res else
                     "one AMD GPU: the most-used experts in VRAM, the others in RAM (the offload path), a 32K context"}
+
+
+# ------------------------------------------------------------------------------------------------ on a Mac (Metal)
+# saguaro-ik2-metal (src/ik2/metal): the whole GGUF mapped into Metal's share of the unified memory, every expert
+# resident; beside it the cache of the 8 visits without a window (F16, the whole context, made at load) and METAL_ROOM_GIB
+# (the windowed visits' rings, a prompt chunk's buffers, the logits).  Measured on an M2 Max 32 GB, UD-Q4_K_XL.
+METAL_READY = True                                  # (the Mac engine offered by the setup)
+METAL_FILE_GIB = 17629759456 / GIB                  # UD-Q4_K_XL's GGUF, mapped whole
+METAL_ROOM_GIB = 1.0
+METAL_SPARE_GIB = 1.5                               # macOS's and the server's share of Metal's working set
+METAL_CONTEXTS = [32768, 65536, 131072]             # (131072: the context the other engines are tested to)
+METAL_RECOMMEND_MAX = 65536
+
+
+def metal_need_gib(ctx: int, file_gib: float = METAL_FILE_GIB) -> float:
+    """What saguaro-ik2-metal holds in Metal's working set at a context (GiB)."""
+    return file_gib + METAL_ROOM_GIB + ctx * KV_BYTES["f16"] / GIB
+
+
+def metal_fit(ws_gib: float, ctx: int, file_gib: float = METAL_FILE_GIB) -> dict:
+    """{"runs", "why"}: whether the model and a context's cache fit a Mac whose GPU gets ws_gib of its memory."""
+    need = metal_need_gib(ctx, file_gib)
+    if need + METAL_SPARE_GIB > ws_gib:
+        return {"runs": False, "why": f"Inkling 2 Mini at {ctx} tokens needs about {need + METAL_SPARE_GIB:.0f} GB of "
+                                      f"Metal's working set; this Mac's GPU gets about {ws_gib:.0f} GB"}
+    return {"runs": True, "why": f"the whole model in the GPU's memory ({need:.1f} of {ws_gib:.0f} GB at {ctx} tokens)"}
+
+
+def metal_context(ws_gib: float, file_gib: float = METAL_FILE_GIB) -> int | None:
+    """The context the setup recommends on a Mac: the largest of METAL_CONTEXTS up to METAL_RECOMMEND_MAX that fits;
+    None: not even the smallest."""
+    fits = [c for c in METAL_CONTEXTS if c <= METAL_RECOMMEND_MAX and metal_fit(ws_gib, c, file_gib)["runs"]]
+    return max(fits) if fits else None

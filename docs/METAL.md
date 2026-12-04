@@ -7,7 +7,7 @@ OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, 
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
-offers no other model here: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash and Inkling 2 Mini are NVIDIA / AMD only
+offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Hy4-Flash are NVIDIA / AMD only
 for now, and picking one stops the setup with that reason.
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
@@ -54,6 +54,15 @@ draft wins everywhere but code, where two are a little faster. `--mtp N` sets th
 the drafter's own file; conversations decoding together in batch slots (`--parallel`) are not drafted, and a
 conversation read back from disk or the RAM cache drafts from an empty draft history for a while. `--drafting off`
 at setup leaves it out.
+
+<a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
+of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
+memory with every expert resident, beside the F16 cache of the eight visits without a window (1 GB per 32K of
+context). `./saguaro.sh --setup --backend metal --model inkling-2-mini` builds it, checks the file and writes
+`saguaro-inkling-2-mini-metal.json`; it needs a Mac with 32 GB or more (the menu: 32K, 64K recommended, 128K). Text only,
+one conversation at a time, no drafting; Strata's packs are not offered on the Mac. Its logits match the engine's own
+CPU reference ops (top-1 the same on 32 teacher-forced tokens, KL 7e-6). On an M2 Max 32 GB at 64K, `--bench`: about
+34 tokens/s writing, 137 tokens/s reading a 2K prompt and 127 at 8K; the first start maps the 17.6 GB file (about 9 s).
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
