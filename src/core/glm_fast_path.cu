@@ -22,6 +22,7 @@
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
 #include "maya/core/glm_residency_report.hpp"   // S3 (a): residency priced in experts, beside the pool line
 #include "maya/core/glm_lane_report.hpp"        // S3 (b): the realized CPU/PCIe split, SAGUARO_GLM_LANE_INFO
+#include "maya/core/glm_cold_quant_plan.hpp"    // S3 (c): the cold-quant residency plan, SAGUARO_GLM_COLD_QUANT
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -5085,6 +5086,44 @@ bool Glm5Model::fast_warm(std::string& err) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "glm fast: CUDA%d tiers warm: %zu experts (%.1f GB) in %.0f s (%.2f GB/s)\n", dev_, jobs.size(),
                  (double) total_bytes / 1e9, s, (double) total_bytes / 1e9 / std::max(1e-9, s));
+    // S3 (c) SAGUARO_GLM_COLD_QUANT=<fraction> (off by default): the coldest residents at a smaller quant, the
+    // freed bytes buying more residents, KL-bounded (glm_cold_quant_plan.hpp).  Ranked by the seeded route counts
+    // - a loaded profile's heat, else index order - and REPORTED, not applied: the uniform-stride pool needs a
+    // sized-slot side and kernels for the second quant, both card work (docs/S3-9070-CPU-LANE.md (c)).
+    if (!F->complete) {
+        if (const char* qv = getenv("SAGUARO_GLM_COLD_QUANT"); qv != nullptr && std::atof(qv) > 0.0) {
+            const double frac = std::min(0.999, std::atof(qv));
+            static const double kl1 = [] {
+                const char* v = getenv("SAGUARO_GLM_COLD_KL");
+                return v != nullptr ? std::atof(v) : 0.0007;
+            }();
+            static const double klb = [] {
+                const char* v = getenv("SAGUARO_GLM_COLD_KL_BUDGET");
+                return v != nullptr ? std::atof(v) : 0.01;
+            }();
+            std::vector<long long> blob((size_t) lt_, 0);
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            bool any_heat = false;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) {
+                    blob[(size_t) il] = (long long) F->lp[(size_t) il].stride;
+                    for (int e = 0; e < g.n_expert; ++e) {
+                        ranked.push_back({(int32_t) il, (int32_t) e});
+                        if (F->cnt[(size_t) il * g.n_expert + e] > 0) any_heat = true;
+                    }
+                }
+            std::stable_sort(ranked.begin(), ranked.end(), [&](const std::pair<int32_t, int32_t>& a,
+                                                               const std::pair<int32_t, int32_t>& b) {
+                return F->cnt[(size_t) a.first * g.n_expert + a.second] >
+                       F->cnt[(size_t) b.first * g.n_expert + b.second];
+            });
+            const auto cqp = maya::core::plan_cold_quant((long long) (F->pool_bytes - F->xpool_bytes), ranked, blob,
+                                                         frac, kl1, klb);
+            std::fprintf(stderr, "glm fast: CUDA%d cold quant: %s\n", dev_, cqp.summary().c_str());
+            std::fprintf(stderr, "glm fast: CUDA%d cold quant: no kernels for the second quant exist - the plan is "
+                                 "reported, not applied%s\n", dev_, any_heat ? "" : " (no route counts: the ranking is index order)");
+        }
+    }
     return true;
 }
 
