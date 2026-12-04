@@ -19,10 +19,23 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.16 (unreleased)
+### Saguaro 1.2.16 (2026-12-04)
+
+Qwen4 on several GPUs keeps every conversation writing while a long prompt is read, and reads stop stalling under many chats.
+
+**Qwen4-35B-A3B (several GPUs)**
+- **Other conversations keep writing while a prompt is read:** each GPU runs a small decode copy of the model (a "decode twin",
+  ~120-160 MiB a card) beside the pipelined read, so the read no longer stops for the chats after every chunk (1.2.14 drained the
+  pipeline whenever another chat was writing, so reads went one card at a time under load). 4 T4s, a 64K-token read while 3 chats
+  write: the read 49.7 s, the chats keep 51 % of their speed. `SAGUARO_Q36_READ_BESIDE=0` reads as 1.2.14 did.
+- **No stalls with many chats:** the decode copies share each GPU at the read's priority (at high priority, 7-8 chats writing
+  kept the read's chunk from ever running - reads stopped mid-way for 15-50 s; `SAGUARO_Q36_BESIDE_PRIO=1` for the old way),
+  and a read that lets another conversation in no longer waits behind the decode thread.
 
 **Server**
 - **The live API prices switch works under llama-swap** (and other supervisors): it applies at once and says where its choice is kept.
+
+Based on Project Maya v1.1.90 (as 1.2.15).
 
 ### Saguaro 1.2.15 (2026-12-04)
 
