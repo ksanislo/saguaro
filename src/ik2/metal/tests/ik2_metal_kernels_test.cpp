@@ -106,6 +106,14 @@ void kernels(metal::MetalOps& mo) {
         mo.sync();
         cmp("mv_f16 T1", y.c.as<float>(), y.m.as<float>(), (size_t) E, tol);
     }
+    for (int N : {128, 20}) {   // (a chunk's F16 rows on the tiles: the router's 128, a sink's head count)
+        const int T = 11;
+        Pair W = f16s(co, mo, (size_t) N * C, 0.05f), x = f32s(co, mo, (size_t) T * C), y = make(co, mo, T * N * 4);
+        co.mv_f16(W.c, N, C, x.c, y.c, T);
+        mo.mv_f16(W.m, N, C, x.m, y.m, T);
+        mo.sync();
+        cmp(("mv_f16 T11 N" + std::to_string(N)).c_str(), y.c.as<float>(), y.m.as<float>(), (size_t) T * N, tol);
+    }
     {
         Pair W = blocks(co, mo, mref::kQ8_0, 40, C), y = make(co, mo, 3 * C * 4);
         const int ids[3] = {17, 3, 39};

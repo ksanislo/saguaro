@@ -4,7 +4,7 @@
 // Row dots read the GGUF blocks as the file holds them, a "unit" of 16 values a lane: NVFP4's sub-block (8 bytes and
 // its UE4M3 scale), half a Q8_0 block; the K-quants (not in UD-Q4_K_XL) go through the generic value decoder.
 
-constant int kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kNVFP4 = 40;
+constant int kF16 = 1, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kNVFP4 = 40;
 constant float kNV[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 inline float ue4m3(uchar x) {
@@ -64,6 +64,7 @@ inline ulong row_bytes(int type, int K) {
     if (type == kQ4_K) return (ulong) K * 144 / 256;
     if (type == kQ5_K) return (ulong) K * 176 / 256;
     if (type == kQ6_K) return (ulong) K * 210 / 256;
+    if (type == kF16) return (ulong) K * 2;
     return 0;
 }
 
@@ -792,6 +793,9 @@ inline void tile_w(device const uchar* W, ulong rb, int r0, int k0, int u_tid, t
         const Unit w = unit_decode<TY>(rp, k0 / 16 + uk);
         *(threadgroup float4*) (d + 0) = w.a * w.s, *(threadgroup float4*) (d + 4) = w.b * w.s;
         *(threadgroup float4*) (d + 8) = w.c * w.s, *(threadgroup float4*) (d + 12) = w.d * w.s;
+    } else if (TY == kF16) {
+        device const half4* hp = (device const half4*) ((device const half*) rp + k0 + uk * 16);
+        for (int i = 0; i < 4; ++i) *(threadgroup float4*) (d + 4 * i) = float4(hp[i]);
     } else {
         for (int i = 0; i < 16; ++i) d[i] = decode_value(TY, rp, (ulong) (k0 + uk * 16 + i));
     }
@@ -855,7 +859,8 @@ kernel void ik2_mm_blocks(constant MvArgs& a [[buffer(0)]], device const uchar* 
                           uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                           ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float Ws[32 * 32], Xs[32 * 32];
-    if (a.ty == kNVFP4) mm_body<kNVFP4>(a, W, x, y, tg, tid, sg, Ws, Xs);
+    if (a.ty == kF16) mm_body<kF16>(a, W, x, y, tg, tid, sg, Ws, Xs);
+    else if (a.ty == kNVFP4) mm_body<kNVFP4>(a, W, x, y, tg, tid, sg, Ws, Xs);
     else if (a.ty == kQ8_0) mm_body<kQ8_0>(a, W, x, y, tg, tid, sg, Ws, Xs);
     else if (a.ty == kQ4_K) mm_body<kQ4_K>(a, W, x, y, tg, tid, sg, Ws, Xs);
     else if (a.ty == kQ5_K) mm_body<kQ5_K>(a, W, x, y, tg, tid, sg, Ws, Xs);

@@ -101,6 +101,10 @@ public:
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         struct { int N, K, ty, T; } a{N, K, 0, T};
         if (T == 1 && K % 4 == 0) go(mv1_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 3) / 4, 128);
+        else if (tiles_ && T >= 8 && K % 32 == 0) {   // (a chunk: the tiles, the F16 rows as type 1)
+            struct { int N, K, ty, T; } b{N, K, 1, T};
+            go(mm_, 0x8, {V(b), B(W), B(x), B(y)}, (N + 31) / 32, 128, (T + 31) / 32);
+        }
         else go(mv_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
     void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out,
