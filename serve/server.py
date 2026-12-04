@@ -1223,6 +1223,14 @@ def load_by_name_setting(cfg: dict | None, env=None) -> bool:
     return want and model_management_setting(cfg, env)
 
 
+def pin_model_setting(cfg: dict | None) -> bool:
+    """F6 - the model is pinned: a request that would switch it (llama.cpp's /models/load, a chat's load-by-name, an
+    Ollama-style /api request naming another installed model) is refused with a 409 that names the loaded model; the
+    Models page's own Switch still works (it is the owner's choice).  Off unless the run config has "pin_model": true
+    (--pin-model on the server's command line sets it too); the setup never writes the key."""
+    return bool((cfg or {}).get("pin_model"))
+
+
 def loop_guard_setting(cfg: dict | None, env=None) -> bool:
     """The loop guard (serve/loop_guard.py), on unless SAGUARO_LOOP_GUARD says 0 / off / false / no
     or the run config has "loop_guard": false; the environment, when set, wins over the config."""
@@ -6299,11 +6307,20 @@ class Service:
             if now - last_print < every:
                 return last_print
             r = stat.view(now)
+            rate = None
+            if stat.first_token is None:                # (the read's own live rate, the Monitor row's figure)
+                try:
+                    rate = self._own_read_rate(stat, now, self._read_counted(stat))
+                except Exception:                       # (a log line never fails the request it describes)
+                    rate = None
+                if not rate and stat.prefill_tok_s:
+                    rate = stat.prefill_tok_s
         el = r["elapsed_s"] or 0
         if stat.first_token is None:
             pr = stat.progress or getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{r['prompt_tokens']:,}"   # prefix counts as read (#29)
-            print(f"[saguaro] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            speed = f", {rate:,.0f} tok/s" if rate and rate > 0 else ""
+            print(f"[saguaro] reading the prompt: {done} tokens{speed}, {el:.0f} s so far", flush=True)
         else:
             rate = r["generated"] / max(1e-6, now - stat.first_token)
             print(f"[saguaro] {r['phase']}: {r['generated']} of max {r['max_tokens']} tokens, {rate:.1f} tok/s, "
@@ -8346,6 +8363,23 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _who(self) -> str:
+            """F6: the client behind this request, for the switch and unload log lines - its address, and its
+            User-Agent when it sends one."""
+            ip = self.client_address[0] if self.client_address else "?"
+            ua = self.headers.get("User-Agent") or ""
+            return f"from {ip}" + (f', User-Agent "{ua}"' if ua else "")
+
+        def _switch_log(self, path, requested, resolved):
+            """F6: every switch says who asked it - the path it came by (Models page / OpenAI load-by-name / Ollama
+            /api), the client's address and User-Agent, the name the request gave and the config it resolved to (the
+            12-04 switches left no trace of the caller)."""
+            print(f"[saguaro] model switch: {path}: {requested} -> {resolved} ({self._who()})", flush=True)
+
+        def _unload_log(self, path, model):
+            """F6: an unload by request says who asked it, like a switch."""
+            print(f"[saguaro] model unload: {path}: {model} ({self._who()})", flush=True)
+
         def _cid_paused(self, req):
             """R122: is this request the one currently paused for a higher priority? Its answer carries the
             conversation id, and the live state says whose turn paused."""
@@ -8466,6 +8500,8 @@ def make_handler(svc: Service):
                 elif state == "unsupported":
                     self._json(400, {"error": {"message": "this engine cannot unload"}})
                 else:
+                    if state == "unloaded":
+                        self._unload_log("Models page", name)
                     self._json(200, {"model": name, "status": {"value": "unloaded"}})
                 return
             if hasattr(svc.engine, "alive") and svc.engine.alive():
@@ -8628,6 +8664,11 @@ def make_handler(svc: Service):
                 return False
             if p.name == run["file"]:
                 return True
+            if getattr(svc, "pin_model", False):
+                self._json(409, {"error": f"{p.name} is installed, but this server is pinned to {run['file']}: a "
+                                          "request cannot switch the model (the Models page's Switch still works; "
+                                          'remove "pin_model": true, or pass no --pin-model, to let requests switch)'})
+                return False
             if not self._mapi_gate(manage=True):
                 return False
             if not getattr(svc, "model_restart", None):
@@ -8637,6 +8678,7 @@ def make_handler(svc: Service):
                     return False
                 try:
                     svc.switch_model(p.name)
+                    self._switch_log("Models page" if load else "Ollama /api", name, p.name)
                 except ValueError as e:
                     self._json(409, {"error": str(e)})
                     return False
@@ -8681,6 +8723,12 @@ def make_handler(svc: Service):
             run = next((m for m in entries if m["running"]), None)
             if hit is None or run is None or hit["file"] == run["file"]:
                 return True                                # (unknown name, or the loaded model by another name)
+            if getattr(svc, "pin_model", False):
+                self._json(409, {"error": {"type": "invalid_request_error", "message":
+                                           f"{hit['file']} is installed, but this server is pinned to {run['file']}: "
+                                           "a request cannot switch the model (the Models page's Switch still works; "
+                                           'remove "pin_model": true, or pass no --pin-model, to let requests switch)'}})
+                return False
             if not self._mapi_gate(manage=True):
                 return False
             if not getattr(svc, "model_restart", None):
@@ -8695,7 +8743,7 @@ def make_handler(svc: Service):
                 except ValueError as e:
                     self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return False
-                print(f"[saguaro] load by name: {run['file']} -> {hit['file']} (requested by a chat)", flush=True)
+                self._switch_log("OpenAI load-by-name", name, hit["file"])
             body = json.dumps({"error": {"type": "overloaded_error", "message":
                                          f"loading model {model_api.public_name(Path(hit['file']))}: Saguaro starts "
                                          "again with it (a big model takes minutes); retry this request, GET "
@@ -8721,9 +8769,12 @@ def make_handler(svc: Service):
             empty = not (req.get("messages") if kind == "chat" else (req.get("prompt") or req.get("images")))
             if empty:                                          # the preload (load) and its unload (keep_alive 0)
                 if ka == 0:
-                    if svc.unload() == "busy":
+                    state = svc.unload()
+                    if state == "busy":
                         self._json(409, {"error": "a request is running or waiting; unload when idle"})
                         return
+                    if state == "unloaded":
+                        self._unload_log("Ollama /api", name)
                     reason = "unload"
                 else:
                     svc.keep_alive_s = ka
@@ -9247,14 +9298,17 @@ def make_handler(svc: Service):
                     return
                 # under a supervisor (llama-swap: it starts, stops and switches the models, and owns their configs):
                 # what would restart this server, move it or rewrite a config is refused - said, not attempted
+                # (F7: /api/savings/live is NOT here - the live-prices switch needs no restart: it applies at once,
+                #  and its choice is kept in the savings ledger file, which the server itself owns)
                 if svc.supervisor and path in ("/api/port", "/api/network", "/api/update", "/api/models/settings",
                                                "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
-                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete",
-                                               "/api/savings/live"):
+                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete"):
                     self._body()
                     self._json(409, {"error": {"type": "invalid_request_error", "message":
-                                     f"this server runs under {svc.supervisor}, which starts, stops and switches the "
-                                     "models: change models there (pick another model id), not here"}})
+                                 f"this server runs under {svc.supervisor}, which starts, stops and switches the "
+                                 f"models and owns their configs: {path} would restart this server, move it or "
+                                 f"rewrite a config it owns, so it is refused here - make that change in "
+                                 f"{svc.supervisor}, not through this server"}})
                     return
                 if path == "/api/context":
                     self._context()
@@ -9343,7 +9397,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/savings/live":
                     # Settings > Savings: fetch the API prices from OpenRouter once a day, or keep to the shipped
-                    # table ({"live": true|false}); saved in the run config, the app's own page only
+                    # table ({"live": true|false}); applied at once, and the choice saved where the next start keeps
+                    # it - the run config, or under a supervisor the savings ledger file (serve/savings.py) -
+                    # the app's own page only
                     body = self._body()
                     if not self._own_page("live prices can be turned on"):
                         return
@@ -9543,6 +9599,7 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
                     out = svc.switch_model(req.get("file"))
+                    self._switch_log("Models page", req.get("file"), out["to"])
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))
@@ -10289,8 +10346,8 @@ def start_last_good(state: LoadState) -> dict:
     reads on a RESTART_EXIT (models.SWITCH_FILE) is the same one the Models page's Switch leaves it - so this
     works when saguaro.py started this server, and only when no supervisor owns the starts."""
     if state.supervisor:
-        raise ValueError(f"this server runs under {state.supervisor}, which starts, stops and switches the "
-                         "models: change models there (pick another model id), not here")
+        raise ValueError(f"this server runs under {state.supervisor}, which owns the starts: the last config that "
+                         f"worked cannot be started from here - start it in {state.supervisor}")
     lg = read_last_good()
     if lg is None:
         raise ValueError("no last config that worked is known here")
@@ -10312,8 +10369,8 @@ def start_again(state: LoadState) -> dict:
     works when saguaro.py started this server and no supervisor owns the starts; after the operator fixed what the
     engine's last lines say (or to ride out a one-off crash) the page just tries it once more."""
     if state.supervisor:
-        raise ValueError(f"this server runs under {state.supervisor}, which starts, stops and switches the "
-                         "models: change models there (pick another model id), not here")
+        raise ValueError(f"this server runs under {state.supervisor}, which owns the starts: this config cannot be "
+                         f"started again from here - start it in {state.supervisor}")
     if not state.config_path:
         raise ValueError("this server runs without a config of its own: it cannot start one again by itself")
     p = Path(state.config_path)
@@ -11130,6 +11187,17 @@ def _qfn_engine_class():
                             hcb = getattr(self._tls, "on_hb", None)
                             if hcb is not None:
                                 hcb(hb)
+                            pg = self.progress               # (QFN's PP counts positions, q36's this read's tokens:
+                            rel = (pg[1] == hb.get("new")) if pg else not hb.get("reused")   # follow the PP's own)
+                            if rel and hb.get("stage") == "read" and hb.get("new"):   # (the log line's position between PP
+                                d, p = int(hb.get("done") or 0), hb.get("pass")   #  lines: the beat's done plus
+                                if p and p[1] > 0 and hb.get("chunk") and hb.get("pos0") is not None \
+                                        and hb["pos0"] - int(hb.get("reused") or 0) == d:   # the unit in flight's
+                                    d += hb["chunk"] * p[0] // p[1]                       # passed share)
+                                prev = getattr(self._tls, "own_pp", None)
+                                pos = min(int(hb["new"]), d)
+                                if not prev or not prev[0] or pos > prev[0][0]:
+                                    self._tls.own_pp = ((pos, int(hb["new"])), hb.get("rate") or (prev[1] if prev else None))
                         if (self._reader == me or solo) and self.progress:
                             new = getattr(self, "progress_new", None)
                             rms = getattr(self, "progress_read_ms", None)
@@ -11310,6 +11378,11 @@ def main() -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
+    ap.add_argument("--pin-model", action="store_true",
+                    help="pin the model that runs: a request that would switch it (llama.cpp's /models/load, a chat's "
+                         "load-by-name, an Ollama /api request naming another installed model) is refused with a 409 "
+                         'naming the loaded model; the Models page\'s Switch still works (also "pin_model": true in '
+                         'the config)')
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
@@ -11549,6 +11622,10 @@ def main() -> int:
     if svc.load_by_name:                                   #  request naming another installed model switches to it)
         print("[saguaro] load by name: a chat request whose \"model\" names another installed model switches to it",
               flush=True)
+    svc.pin_model = bool(a.pin_model) or pin_model_setting(cfg)   # (F6: --pin-model or "pin_model": true - a request
+    if svc.pin_model:                                             #  naming another model is refused; the page's Switch)
+        print("[saguaro] model pinned: a request naming another installed model is refused (409); the Models page's "
+              "Switch still works", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (SAGUARO_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[saguaro] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
@@ -11586,9 +11663,12 @@ def main() -> int:
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
-        svc.savings = savings.Ledger(savings.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p),
+        led = savings.ledger_path(p)
+        svc.savings = savings.Ledger(led, p.name, svc.model, models.quant_label(cfg, p),
                                      names=(svc.model_name_pretty, svc.model_quant),   # (/api/savings rows name the
-                                     config=p, live=savings.live_enabled(cfg.get("live_prices")))   #  model as /health does)
+                                     config=p, supervised=bool(supervisor),            #  model as /health does)
+                                     live=savings.live_enabled(cfg.get("live_prices"), # (F7: the start's answer -
+                                          saved=savings.saved_live(led)))              #  env > config > the ledger)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
     args = [str(x) for x in cfg.get("args") or []]
     flag = next((f for f in ("--glm-pack", "--gguf") if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack)

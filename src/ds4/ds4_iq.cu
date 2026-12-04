@@ -2099,6 +2099,21 @@ bool mmq_on() {
     return enabled;
 }
 
+// the readable entries the MMQ row table (sc.ids) needs after its last row: mmq reads whole column tiles of ids
+// past an expert's rows before it checks the count (up to 128, its stream-k fixup up to about two tiles - the
+// main tree's issue #645 measured ~80 and ~190 past the table's end; the table is a cudaMalloc'd exact-size
+// scratch, so the old +256 tail covered the measured value but not that bound: a tile at a page's end follows
+// the allocation layout, q36's 1.2.12 crash class of e707df3ed).  SAGUARO_DS4_MMQ_IDS_PAD entries (default 512,
+// the main tree's IDS_PAD; 256: the old tail, the crash repro).  The values there are never used.
+int mmq_ids_pad() {
+    static const int pad = [] {
+        const char* e = std::getenv("SAGUARO_DS4_MMQ_IDS_PAD");
+        const int p = e ? std::atoi(e) : 512;
+        return p < 0 ? 512 : p;
+    }();
+    return pad;
+}
+
 // the rows an expert needs to take MMQ; the set's others stay on the light kernels and the tiles, after it.
 // SAGUARO_DS4_EXPERT_MMQ_MIN sets it (1: every expert of the set); unset: 32 for IQ1_S, every expert for the other types
 int mmq_min_rows(int type) {
@@ -2197,7 +2212,7 @@ struct MmqScratch {
             !mmq_alloc((void**) &gu, (size_t) nrows * 2 * 2304 * sizeof(float)) ||
             !mmq_alloc((void**) &hf, (size_t) nrows * 2304 * sizeof(float)) ||
             !mmq_alloc((void**) &b, (size_t) 513 * sizeof(int)) ||
-            !mmq_alloc((void**) &ids, (size_t) (nrows + 256) * sizeof(int))) {
+            !mmq_alloc((void**) &ids, (size_t) (nrows + mmq_ids_pad()) * sizeof(int))) {
             release();
             return false;
         }
@@ -2283,7 +2298,7 @@ bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
     if (sc.recorded) mmq_check(cudaStreamWaitEvent(s, sc.ready, 0), "scratch wait");
     mmq_shift_bounds<<<(a.n_exp + 256) / 256, 256, 0, s>>>(a.bounds, sc.b, a.n_exp, a.row0);
     mmq_check(cudaGetLastError(), "launch");
-    mmq_iota<<<(sc.rows + 256 + 255) / 256, 256, 0, s>>>(sc.ids, sc.rows + 256);
+    mmq_iota<<<(sc.rows + mmq_ids_pad() + 255) / 256, 256, 0, s>>>(sc.ids, sc.rows + mmq_ids_pad());
     mmq_check(cudaGetLastError(), "launch");
     maya::prefill::mmq::quantize(a.xf, a.idx, sc.xq, a.tg, a.n_embd, a.ldx, total, (void*) s);
     maya::prefill::mmq::Product p{};
@@ -2336,7 +2351,7 @@ bool mmq_down(const SetArgs& a, cudaStream_t s) {
     if (sc.recorded) mmq_check(cudaStreamWaitEvent(s, sc.ready, 0), "scratch wait");
     mmq_shift_bounds<<<(a.n_exp + 256) / 256, 256, 0, s>>>(a.bounds, sc.b, a.n_exp, a.row0);
     mmq_check(cudaGetLastError(), "launch");
-    mmq_iota<<<(sc.rows + 256 + 255) / 256, 256, 0, s>>>(sc.ids, sc.rows + 256);
+    mmq_iota<<<(sc.rows + mmq_ids_pad() + 255) / 256, 256, 0, s>>>(sc.ids, sc.rows + mmq_ids_pad());
     mmq_check(cudaGetLastError(), "launch");
     mmq_half_float<<<(total * a.n_ff + 255) / 256, 256, 0, s>>>(a.xh, sc.hf, total, a.n_ff, a.ldx);
     mmq_check(cudaGetLastError(), "launch");

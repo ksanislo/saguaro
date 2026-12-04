@@ -677,3 +677,15 @@ if __name__ == "__main__":
         for k, m in models().items():
             print(k, m["name"], "released" if k in released() else "not released",
                   {q: round(weights_gib(k, q), 1) for q in m["quants"]})
+
+def default_parallel(where: str | None, ram_gb: float, dense: bool) -> int:
+    """Conversations at once when the setup is not told (--parallel / an earlier config): a dense split runs one; a MoE
+    with every expert in VRAM batches well (pipelined lanes on a split: 4 T4s 1 -> 8 chats ~58 -> ~252 tok/s together),
+    each conversation's older K/V living in RAM (~6 KB a position, ~1.5 GB at 256K) - 8 with 192 GB of RAM or more,
+    4 with 64 GB, else 2; experts partly outside VRAM gain little from more conversations (the 12-03 single-card
+    survey): 2."""
+    if dense:
+        return 1
+    if where != "vram":
+        return 2
+    return 8 if ram_gb >= 192 else 4 if ram_gb >= 64 else 2

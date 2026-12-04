@@ -3,12 +3,18 @@
 // would hold; a torn append is ignored; another model / layout is refused; the folder index; the identity rule a
 // prompt continues a held conversation by; a payload cut to a restore point.  No GPU, no model.  Writes under
 // scratch/q36_session_test/ (or $TMPDIR).
+#include "strata/qwen35/session_cache.hpp"
 #include "strata/qwen35/session_folder.hpp"
 #include "strata/qwen35/session_log.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <thread>
 #include <random>
 #include <string>
 #include <vector>
@@ -125,11 +131,16 @@ struct Toy {
         s.pos = pos;
         s.rdelta = 5;
         s.ple = {1, 2};
-        s.data = payload(0, pos);
+        { const auto pl = payload(0, pos); s.data.assign(pl.begin(), pl.end()); }
         s.points = pts;
         return s;
     }
 };
+
+template <class A, class B>
+static bool same(const A& a, const B& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
 
 static std::vector<int32_t> seq(int n, int start) {
     std::vector<int32_t> v;
@@ -221,7 +232,7 @@ static void test_log_roundtrip(const std::string& dir) {
     EXPECT(S::read(path, id, segs, back, err, {}, &e2, &nrec), "the log reads back");
     EXPECT(nrec == 3 && e2 == end, "three records, the end where the writer left it");
     EXPECT(back.pos == t.pos && back.tokens == t.tokens, "replayed tokens and position");
-    EXPECT(back.data == t.payload(0, t.pos), "replayed state = the state the engine held");
+    EXPECT(same(back.data, t.payload(0, t.pos)), "replayed state = the state the engine held");
     EXPECT(back.points.size() == 2 && back.points[0].pos == 20 && back.points[1].pos == 30, "points: kept 20, new 30");
     EXPECT(back.points[0].small == p20.small && back.points[1].small == p30.small, "the points' fixed blocks");
     // a torn append: half a record past the end is ignored, the state is the last whole one
@@ -244,13 +255,13 @@ static void test_log_roundtrip(const std::string& dir) {
         S::Snap tb;
         int nr = 0;
         EXPECT(S::read(torn, id, segs, tb, err, {}, nullptr, &nr), "a torn log still reads");
-        EXPECT(nr == 1 && tb.pos == t.pos && tb.data == t.payload(0, t.pos), "the torn record ignored");
+        EXPECT(nr == 1 && tb.pos == t.pos && same(tb.data, t.payload(0, t.pos)), "the torn record ignored");
         S::Index ti;
         EXPECT(S::scan(torn, id, segs, ti, err) && ti.end == b0, "the index ends at the last whole record");
         uint64_t e4 = ti.end;
         EXPECT(S::append_turn(torn, id, segs, turn_of(t2, t.pos, {}, k2), e4, err), "an append after a tear cuts it first");
         S::Snap tc;
-        EXPECT(S::read(torn, id, segs, tc, err) && tc.pos == t2.pos && tc.data == t2.payload(0, t2.pos),
+        EXPECT(S::read(torn, id, segs, tc, err) && tc.pos == t2.pos && same(tc.data, t2.payload(0, t2.pos)),
                "and reads back whole");
     }
     // refusals
@@ -373,7 +384,7 @@ static void test_folder(const std::string& root) {
         f->open();
         EXPECT(f->has("a.q36log", 32), "a restart indexes the saved conversation");
         S::Snap back;
-        EXPECT(f->fetch("a.q36log", back) && back.data == t.payload(0, t.pos) && back.tokens == t.tokens,
+        EXPECT(f->fetch("a.q36log", back) && same(back.data, t.payload(0, t.pos)) && back.tokens == t.tokens,
                "and reads it back as it was");
         // over its bounds (one file): a new conversation pushes the least recently used one out
         Toy u;
@@ -398,12 +409,155 @@ static void test_folder(const std::string& root) {
     }
 }
 
+// --conversation-cache-mib auto: the 251 GB box after the model loaded (159 GB available, 8 slots of 128K-token growth at
+// ~16 KB a token), a small host, a host that does not say
+static void test_park_budget() {
+    const long long GiBm = 1024;
+    const S::ParkBudget b = S::park_budget_auto(151634, 257000, 2560, 16300);
+    EXPECT(b.floor_mib == 257000 / 16, "the floor is 1/16 of the RAM on a big host");
+    EXPECT(b.mib > 70 * GiBm && b.mib < 85 * GiBm, "the 251 GB box parks ~78 GiB (was 8 GiB: two long conversations)");
+    EXPECT(b.mib >= 18 * 4200, "eighteen 250K-token conversations (4.2 GB each) fit");
+    EXPECT(b.mib + b.floor_mib + b.live_mib <= 151634, "the budget leaves the floor and the live growth free");
+    const S::ParkBudget s = S::park_budget_auto(20000, 32000, 2560, 4000);
+    EXPECT(s.floor_mib == 4096 && s.mib == (20000 - 4096 - 4000) / 3 * 2, "a 32 GB host: 4 GiB floor, 2/3 of the rest");
+    const S::ParkBudget t = S::park_budget_auto(5000, 8000, 2560, 4000);
+    EXPECT(t.mib == 512, "a host with no room to spare still keeps the cache on (512 MiB): the floor decides at a park");
+    const S::ParkBudget o = S::park_budget_auto(80000, 100000, 20000, 0);
+    EXPECT(o.floor_mib == 20000, "the operator's floor wins when larger");
+    const S::ParkBudget u = S::park_budget_auto(-1, -1, 2560, 0);
+    EXPECT(u.mib == 4096 && u.floor_mib == 4096, "a host that does not say its RAM: 4 GiB");
+    EXPECT(!b.why().empty() && b.why().find("MiB available") != std::string::npos, "the log says what it came from");
+}
+
+// the folder's cap from the disk: auto, a fixed one under the disk, space freed while running
+static void test_dir_cap() {
+    const uint64_t G = 1000000000ull, GiB = 1ull << 30;
+    // live 12-04: 1.9 TB disk, 185 GB free, 75 GB in the folder
+    const S::DirCap a = S::dir_cap(0, true, 185 * G, 1900 * G, 75 * G);
+    EXPECT(a.keep == 16 * G && a.bytes == 185 * G + 75 * G - 16 * G, "auto: folder + free - 16 GB kept free");
+    EXPECT(a.bytes > 64 * GiB * 2, "auto on the live box: well over the old fixed 64 GiB");
+    const S::DirCap f = S::dir_cap(64 * GiB, true, 185 * G, 1900 * G, 75 * G);
+    EXPECT(f.bytes == 64 * GiB, "--session-dir-gib under what the disk allows: as set");
+    const S::DirCap g = S::dir_cap(500 * GiB, true, 185 * G, 1900 * G, 75 * G);
+    EXPECT(g.keep == 16 * G && g.bytes == a.bytes, "--session-dir-gib over what the disk allows: the disk's, the same 16 GB kept free");
+    const S::DirCap nr = S::dir_cap(9000 * GiB, true, 500 * G, 10000 * G, 0, 0);
+    EXPECT(nr.keep == 0 && nr.bytes == 500 * G, "--session-dir-no-reserve: the whole free disk");
+    const S::DirCap full = S::dir_cap(0, true, 2 * G, 100 * G, 0);
+    EXPECT(full.bytes == 1ull << 30, "a full disk: 1 GiB at least");
+    const S::DirCap nd = S::dir_cap(0, false, 0, 0, 0);
+    EXPECT(nd.bytes == 64 * GiB && !nd.why().empty(), "no disk figures: the old default");
+    EXPECT(a.why().find("free on disk") != std::string::npos, "the log says what it came from");
+}
+
+// the folder re-evaluates its cap at each eviction: a disk that frees space mid-run keeps more conversations
+static void test_dir_cap_reeval(const std::string& root) {
+    const std::string dir = root + "/capfolder";
+#if !defined(_WIN32)
+    ::mkdir(dir.c_str(), 0755);
+    for (const char* n : {"/x1.q36log", "/x2.q36log", "/x3.q36log"}) std::remove((dir + n).c_str());
+#endif
+    std::atomic<uint64_t> free_b{0};
+    auto f = std::make_unique<S::Folder>();
+    f->dir = dir;
+    f->id = {0x99, 0xaa};
+    f->segs = toy_segs();
+    f->cap_from_disk = true;
+    f->max_files = 64;
+    // a tiny "disk": the folder's own bytes count as room, so the room is free + folder; keep = 16 GB
+    f->disk_space = [&](uint64_t& fr, uint64_t& tot) {
+        fr = free_b.load();
+        tot = 100ull << 30;
+        return true;
+    };
+    free_b = 16000000000ull + (1ull << 30);  // room just over keep (16 GB) + the 1 GiB floor: cap = 1 GiB
+    f->open();
+    EXPECT(f->max_bytes == (1ull << 30), "the cap at open comes from the disk");
+    free_b = 200ull << 30;                   // space freed while running
+    Toy t;
+    t.feed(seq(20, 1000), 1);
+    S::Folder::Job j;
+    j.kind = S::kBase;
+    j.name = "x1.q36log";
+    j.snap = t.snap({});
+    f->push(std::move(j));
+    f->flush(30.0);
+    EXPECT(f->max_bytes > (150ull << 30), "the cap is re-evaluated at the next save: the freed space is used");
+    f->stop(10.0);
+}
+
+// a restore read on a thread of its own: the windows go on while it reads; the bytes are the same as a read in line
+static void test_beside(const std::string& root) {
+    // a fake slow disk: 300 ms for the read
+    std::atomic<int> windows{0};
+    S::Beside<std::vector<int>> job([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        return std::vector<int>{1, 2, 3};
+    });
+    const long long n = S::run_beside(job, [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));   // a decode window
+        ++windows;
+        return true;
+    });
+    const std::vector<int> got = job.get();
+    EXPECT(got == std::vector<int>({1, 2, 3}), "the result comes back whole");
+    EXPECT(n == windows.load() && n >= 50, "the decode windows ran while the slow read went on (only its request waited)");
+    // nothing to run (no slot decoding): it waits, and returns at once when the job is quick
+    S::Beside<int> quick([] { return 7; });
+    const long long m = S::run_beside(quick, [] { return false; });
+    EXPECT(m == 0 && quick.get() == 7, "no windows to run: it just waits");
+    // a real file read on the thread = the same Snap as on this one
+    const std::string dir = root + "/beside";
+#if !defined(_WIN32)
+    ::mkdir(dir.c_str(), 0755);
+#endif
+    const S::Identity id{0x31, 0x32};
+    Toy t;
+    t.feed(seq(40, 500), 1);
+    const S::Snap sn = t.snap({});
+    uint64_t bytes = 0;
+    std::string err;
+    EXPECT(S::write_base(dir + "/b.q36log", id, t.segs, sn, bytes, err), "the file is written");
+    S::Snap a, b;
+    EXPECT(S::read(dir + "/b.q36log", id, t.segs, a, err), "read in line");
+    S::Beside<bool> rd([&] { return S::read(dir + "/b.q36log", id, t.segs, b, err); });
+    S::run_beside(rd, [] { return false; });
+    EXPECT(rd.get() && a.data == b.data && a.tokens == b.tokens && a.pos == b.pos, "read beside = read in line, byte for byte");
+}
+
+// the payload buffer (no zeroing, its own huge-page mapping when large) and the copy on several threads: the same bytes
+static void test_payload_copy() {
+    const size_t n = ((size_t) 96 << 20) + 12345;   // over par_copy's 64 MiB and PayloadAlloc's 32 MiB
+    std::vector<uint8_t> src(n);
+    std::mt19937_64 r(7);
+    for (size_t i = 0; i < n; i += 8) {
+        const uint64_t v = r();
+        std::memcpy(src.data() + i, &v, std::min<size_t>(8, n - i));
+    }
+    S::Payload dst;
+    dst.resize(n);
+    // two jobs of uneven size, the second one starting mid-way (the chunks of a spilled K/V copy)
+    const size_t cut = ((size_t) 40 << 20) + 3;
+    S::par_copy({{dst.data(), src.data(), cut}, {dst.data() + cut, src.data() + cut, n - cut}});
+    EXPECT(same(dst, src), "par_copy: the same bytes as one memcpy");
+    S::Payload small;
+    small.resize(1000);
+    S::par_copy({{small.data(), src.data(), 1000}});
+    EXPECT(std::equal(small.begin(), small.end(), src.begin()), "par_copy under its threshold: one thread, the same bytes");
+    S::Payload moved = std::move(dst);
+    EXPECT(moved.size() == n && moved[n - 1] == src[n - 1], "a payload moves (a parked conversation) without a copy");
+}
+
 int main() {
     const std::string dir = scratch();
     test_layout();
     test_log_roundtrip(dir);
     test_match();
     test_folder(dir);
+    test_park_budget();
+    test_dir_cap();
+    test_dir_cap_reeval(dir);
+    test_beside(dir);
+    test_payload_copy();
     if (g_fail) {
         std::printf("q36_session_test: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;

@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::prefill::mmq {
 
@@ -29,6 +30,23 @@ Nvfp4Mode nvfp4_mode();
 size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
 /// Bytes of `rows` activation rows of `cols` values quantized for MMQ (the row padded to 512 values).
 size_t q8_bytes(int64_t rows, int64_t cols);
+
+/// The readable entries an `ids` table needs after its last row.  MMQ reads whole column tiles of row ids (up to 128
+/// each) without checking them against the group's last row: `ids_dst_shared[j] = ids_dst[col_low + jt*J + j]` for
+/// every j < J, the product past the chunk's last row when the last group's tile is not full, its stream-k fixup up
+/// to about two tiles (the main tree's issue #645: compute-sanitizer flagged mul_mat_q reading up to 80 ids and the
+/// fixup ~190 past the table's end; llama.cpp's own ids come from a pool so its excess lands in pool memory, ours
+/// are arena/cudaMalloc'd to the exact count and the read can cross into an unmapped page - q36's 1.2.12 crash,
+/// engines/qfn/src/qwen35/q36_engine.cu).  The values there are never used.  SAGUARO_MMQ_IDS_PAD: the pad (default
+/// 512; 0: the old exact tables, the crash repro).
+inline int64_t ids_pad() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("SAGUARO_MMQ_IDS_PAD");
+        const long long p = e ? std::atoll(e) : 512;
+        return p < 0 ? (int64_t) 512 : (int64_t) p;
+    }();
+    return v;
+}
 
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
 /// ids is null); `x` has `ld` floats per row.
@@ -75,6 +93,10 @@ struct Product {
     const int32_t* bounds = nullptr;
     const int32_t* ids = nullptr;
     int64_t total_rows = 0, max_rows = 0;
+    /// > 0: the rows the tile width is chosen for (llama.cpp's ncols_opt), the grid still covering max_rows - a host-side
+    /// guess when max_rows is only an upper bound (the expert's empty tiles return at once).  The outputs are the same for
+    /// any width only where whole_tiles() says so; 0: max_rows.
+    int64_t opt_rows = 0;
     float* dst = nullptr;
     int64_t ld_dst = 0;
     const float* y_scale = nullptr;     ///< NVFP4 w4a4: the per-row activation scales (fp4_activations)

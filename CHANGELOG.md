@@ -19,14 +19,60 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.14 (unreleased)
+### Saguaro 1.2.16 (unreleased)
 
-Inkling drafts on the Mac, prices for every model, and fixes.
+**Server**
+- **The live API prices switch works under llama-swap** (and other supervisors): it applies at once and says where its choice is kept.
+
+### Saguaro 1.2.15 (2026-12-04)
+
+Hotfix: 1.2.14 did not build with a CUDA 12 toolkit (every Pascal card, e.g. the P40, and anyone on CUDA 12).
+
+- The Qwen engine's split-read hand-off used a loop CUDA 12's compiler rejects ("cannot deduce type of range"); it compiles with CUDA
+  12 and 13 again. Nothing else changed.
+
+Based on Project Maya v1.1.90 (as 1.2.14).
+
+### Saguaro 1.2.14 (2026-12-04)
+
+Qwen4 on several GPUs reads long prompts up to 2.6x faster (every card at once), never stops for a saved conversation coming back,
+and keeps displaced conversations in RAM; Inkling drafts on the Mac; prices for every model; fixes.
+
+**Qwen4-35B-A3B (several GPUs)**
+- **Prompt reads use every card at once:** a read over a layer split runs its chunks through the cards as a pipeline, each card's part
+  queued on its own host thread (one thread queueing them all blocked on each card's launch queue, so the cards took turns), with no
+  host sync per layer; a split reads 4096-token chunks (`SAGUARO_Q36_CHUNK`, up to 8192; was capped at 1024 with several
+  conversations). 4 T4s, a 64K-token prompt: 87.6 -> 34.2 s, bitwise the same result. `SAGUARO_Q36_READ_PIPE=0` reads as before.
+- **The read rate shows live** (web page, Monitor, `/metrics`, the log line) while a read runs, a few times a second.
+- **A saved conversation coming back never stops the others:** disk restores run beside the decode windows (a 110K-token
+  conversation read back in 8 s while 4 chats kept writing; before, everything stopped for 8-36 s).
+- **Displaced conversations park in RAM** with a budget from the RAM free after the load (was a fixed share taken once), and come
+  back from RAM fast: 110K tokens in 0.44 s (1.2.13: 1.9 s) - pooled pinned memory, copies on several threads.
+- **The saved-conversation folder follows the disk:** `--session-dir-gib auto` (the default) = the folder + the free disk less 16 GB,
+  re-read at each save; a set size is held to; `--session-dir-no-reserve` lets a disk given over to saves fill completely.
+- **The engine ends at once after its saves** when the server stops it (it waited out the server's grace and was killed - every
+  Qwen4 unload or model switch took up to 20 s longer).
+- **The setup gives several conversations at once by default** (8 with 192 GB RAM or more, 4 with 64 GB, 2 below; 1.2.13 wrote 1 -
+  issue #2).
+- Known: other conversations still write slowly while a long prompt is read beside them (a fairer split comes in the next release).
+
+**Every engine**
+- **MMQ row tables padded** (the 1.2.12 Qwen4 fix, audited across engines): Qwen3.8-Flash-Next's prompt path, DeepSeek's and
+  Hy4's HIP scratch now pad their expert row tables a whole tile, so no layout can read past them.
+
+**Server**
+- **Who switched the model is logged** (Models page, OpenAI load-by-name, Ollama `/api`), and `"pin_model": true` refuses switches by
+  request with a 409 naming the loaded model - a client naming another installed model no longer swaps the host's model.
+- Token usage: `cached_tokens` never exceeds `prompt_tokens`.
+- **Prices for every model the setup offers**, each with its source (`data/api-prices.json`); Qwen4 included.
 
 **Mac**
+- **Starting rebuilds a stale Metal engine** (Qwen4, Inkling) when an update changed its source (the web UI's Update left the old one).
 - **Inkling 2 Mini drafts on the Mac** (community contribution): the DSpark drafter plus prompt lookup, an exact verify window, a
   controller that picks plain / drafter / lookup by measured cost; M2 Max UD-Q4_K_XL: thinking and edits +10-17 %, long reads +21 %,
   prose and chat within 1 %; a thinking-budget close resumes by going back 1-2 tokens instead of re-reading.
+
+Based on Project Maya v1.1.90 (as 1.2.13).
 
 ### Saguaro 1.2.13 (2026-12-04)
 
