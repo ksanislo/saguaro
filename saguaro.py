@@ -857,8 +857,9 @@ NO_ENGINE = {
     #  live 4x Tesla T4 server's hand-made configs remain the reference for what the setup writes)
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
     # (Qwen4 MoE: saguaro-qwen4-metal, src/metal/qwen4 - libllama from its own llama.cpp build: set_up_qwen4_metal)
+    # (Inkling 2 Mini: saguaro-ik2-metal, src/ik2/metal, once ik2_fit.METAL_READY: set_up_ik2_metal)
     "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen4 only"
-              for f in FAMILIES if f not in ("glm", "qfn", "qwen4")},
+              for f in FAMILIES if f not in ("glm", "qfn", "qwen4") + (("ik2",) if IK2F.METAL_READY else ())},
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
@@ -2112,7 +2113,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                  "deepseek-maya-xs) are the ones measured on AMD")
         return check_hip_pc(a, text_only=False, family=family, gguf=gguf)   # (every model the setup takes on AMD reads pictures there)
     if a.backend == "metal":
-        if family not in ("glm", "qfn", "qwen4"):
+        if family not in ("glm", "qfn", "qwen4") + (("ik2",) if IK2F.METAL_READY else ()):
             fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN} and {QWEN4} only (no Metal engine for "
                  f"{ds4 and DS4 or mm3 and MM3 or family})",
                  "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -11326,6 +11327,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     pc = check_pc(a, "ik2")                            # 1
+    if pc.get("backend") == "metal":
+        return set_up_ik2_metal(a, prev, pc)
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
@@ -11407,6 +11410,108 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     else:
         vision = ik2_vision_step(a, pc, meta, llama, d)    # 7
     return write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, lay, vision, drafter, prev, quant=quant)   # 8
+
+
+# ------------------------------------------------------------------------------------------------ Inkling 2 Mini on a Mac
+# saguaro-ik2-metal (src/ik2/metal): its own Metal kernels (compiled at run time from src/ik2/metal/kernels) over the
+# GGUF mapped whole, every expert resident; Metal face from engines/qfn/metal's mtl_rt.  It speaks saguaro-ik2's solo
+# --serve lines (no drafting, pictures or --parallel).
+IK2_METAL_SRC = ROOT / "src" / "ik2" / "metal"
+IK2_METAL_SOURCES = ["src/ik2/metal", "engines/qfn/metal/src/mtl_rt.mm", "engines/qfn/metal/src/mtl_rt.h",
+                     "engines/qfn/metal/src/resource_path.h"]
+
+
+def ik2_metal_exe() -> Path:
+    return BUILD / "ik2-metal" / "saguaro-ik2-metal"
+
+
+def ik2_metal_build_step(a) -> Path:
+    """Step 4 on a Mac: saguaro-ik2-metal with CMake (Apple's clang, the Metal framework); skipped when it is built
+    from the same sources (a stamp beside it)."""
+    step(4, f"the engine ({IK2_SHOWN} on Metal)")
+    exe = ik2_metal_exe()
+    stamp = exe.parent / "saguaro-ik2-metal.json"
+    want = {"src": S.source_hash(IK2_METAL_SOURCES)}
+    if exe.exists() and not a.rebuild and read_json(stamp) == want:
+        ok(f"Metal engine already compiled: {exe}")
+        return exe
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    gen = ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else []
+    say("  Compiling saguaro-ik2-metal ...")
+    if cmake_steps([cmake] + gen + ["-S", str(IK2_METAL_SRC), "-B", str(exe.parent), "-DCMAKE_BUILD_TYPE=Release"],
+                   [cmake, "--build", str(exe.parent), "--target", "saguaro-ik2-metal", "-j",
+                    str(os.cpu_count() or 4)], dict(os.environ), ""):
+        fail(f"the {IK2_SHOWN} Metal engine build failed", "see the compiler output above (no compiler: "
+             "xcode-select --install)")
+    stamp.write_text(json.dumps(want), encoding="utf-8")
+    ok(f"engine compiled: {exe}")
+    return exe
+
+
+def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
+    """Inkling 2 Mini on a Mac (saguaro-ik2-metal), steps 2-8: UD-Q4_K_XL only (the whole file in Metal's working
+    set: ik2_fit.metal_fit), the context, the engine, the file, the tokenizer, the config.  Text only, one
+    conversation at a time, no drafting."""
+    inst = prev.get("installer") or {}
+    quant = Q.IK2_QUANT
+    if getattr(a, "ik2_quant", None) not in (None, quant):
+        fail(f"{Q.shown('ik2', a.ik2_quant)} is not offered on a Mac yet", f"{IK2_SHOWN} UD-Q4_K_XL (--model ik2)")
+    step(2, "your choices")
+    ws = float(pc["gpus"][0]["vram_gb"])
+    rec = IK2F.metal_context(ws)
+    if rec is None:
+        fail(IK2F.metal_fit(ws, IK2F.METAL_CONTEXTS[0])["why"], "a Mac with more unified memory (32 GB or more)")
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    ctx = choose_context(a, prev_ctx, IK2F.METAL_CONTEXTS, rec)
+    f = IK2F.metal_fit(ws, ctx)
+    if not f["runs"]:
+        fail(f["why"], "a smaller context (--context)")
+    m = ik2_entry(quant)
+    ok(f"model: {Q.shown('ik2', quant, m['download_gb'])} - thinkingmachines' Inkling-2-Mini (Apache 2.0) - {f['why']}")
+    ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
+    ok("pictures and drafting: not on the Mac yet")
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    d = ik2_dir(a, models, prev, quant)
+    ok(f"model folder: {d}")
+    tools_step(a)                                      # 3 (the Python packages: the tokenizer step reads the GGUF)
+    exe = ik2_metal_build_step(a)                      # 4
+    gguf = ik2_model_step(a, d, quant)                 # 5
+    if gguf is None:
+        return None
+    tok = ik2_tokenizer_step(a, d, gguf)               # 6
+    step(8, "the configuration and the start script")
+    port = a.port or 8080
+    cfg_path = CN.locate(ROOT, f"{Q.config_stem('ik2', quant)}-metal")   # (beside an NVIDIA / AMD one, not over it)
+    old = read_json(cfg_path) or (prev if config_family(prev or {}) == "ik2" else {}) or {}
+    inst2 = {"family": "ik2", "quant": Q.OTHERS[("ik2", quant)], "ik2_quant": quant, "drafting": "off"}
+    if gguf.name != m["gguf"]:
+        inst2["ik2_file"] = gguf.name
+    sampling, effort = Q.model_defaults({"installer": inst2})
+    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
+           "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
+           "sampling": sampling, "reasoning_effort": effort, "port": port}
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst2, "models_dir": str(models), "model_dir": str(d), "cards": 1, "metal": True,
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, port)}")
+    return cfg_path
 
 
 # ------------------------------------------------------------------------------------------------ Ling-3.2-air

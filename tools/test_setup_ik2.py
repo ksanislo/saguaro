@@ -996,5 +996,48 @@ class StrataPacks(unittest.TestCase):
             self.assertIsNone(maya.piece_paths(f, 14348316672))
 
 
+class Metal(unittest.TestCase):
+    """Inkling 2 Mini on a Mac (saguaro-ik2-metal): the fit, the gate, the config set_up_ik2_metal writes."""
+    WS = 0.85 * 32 * 0.9   # (a 32 GB M2 Max's working set, about 24.5 GB)
+
+    def test_fit(self):
+        self.assertAlmostEqual(F.metal_need_gib(32768), F.METAL_FILE_GIB + F.METAL_ROOM_GIB + 1.0, places=6)
+        self.assertEqual(F.metal_context(self.WS), 65536)
+        self.assertTrue(F.metal_fit(self.WS, 131072)["runs"])
+        self.assertIsNone(F.metal_context(0.75 * 24))   # (a 24 GB Mac: the 16.4 GiB file and macOS's share do not fit)
+        self.assertIn("working set", F.metal_fit(0.75 * 16, 32768)["why"])
+
+    def test_gate(self):
+        with patch.object(F, "METAL_READY", False):
+            self.assertIn("NVIDIA and AMD GPUs only", F.unsupported("metal", False, 0, []))
+        with patch.object(F, "METAL_READY", True):
+            self.assertIsNone(F.unsupported("metal", False, 0, []))
+
+    def test_config(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            gguf = t / maya.ik2_entry()["gguf"]
+            pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": self.WS}]}
+            with patch.object(maya, "tools_step", return_value=t), \
+                    patch.object(maya, "ik2_metal_build_step", return_value=t / "saguaro-ik2-metal"), \
+                    patch.object(maya, "ik2_model_step", return_value=gguf), \
+                    patch.object(maya, "ik2_tokenizer_step", return_value=t / "saguaro-ik2" / "tokenizer"), \
+                    patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=io.StringIO()):
+                p = maya.set_up_ik2_metal(args(backend="metal", models_dir=str(t), ik2_quant=None), {}, pc)
+            cfg = json.loads(Path(p).read_text())
+        self.assertTrue(p.name.endswith("-metal.json"))
+        self.assertTrue(Path(cfg["exe"]).name.startswith("saguaro-ik2"))   # (the server's family by the exe's name)
+        self.assertEqual(maya.Q.family_of(cfg), "ik2")
+        self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "65536"])
+        self.assertEqual((cfg["backend"], cfg["gpu"], cfg["installer"]["drafting"]), ("metal", [0], "off"))
+
+    def test_flags_the_engine_reads(self):
+        src = (ROOT / "src" / "ik2" / "metal" / "ik2_metal_main.cpp").read_text(encoding="utf-8")
+        for flag in ("--model", "--max-context", "--serve"):
+            self.assertIn(f'"{flag}"', src, flag)
+
+
 if __name__ == "__main__":
     unittest.main()
