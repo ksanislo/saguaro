@@ -288,6 +288,9 @@ IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
 CTX_SLACK = 8               # `saguaro-glm --serve` rejects prompt + max_new + 8 > context: keep the same margin here
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
+# F2: after a start that failed (the card held by another program, a GPU that fell off the bus), no request tries to
+# start the engine again for this long - it gets the 503 with the reason instead - and after it a request does.
+START_RETRY_S = max(0.0, float(os.environ.get("SAGUARO_START_RETRY_S", "30") or 0))
 
 
 def text_file_limit(context: int) -> int:
@@ -3726,6 +3729,8 @@ class Service:
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
+        self._start_failure = None                       # (F2: (monotonic, why) of the last failed start: the
+                                                         #  back-off and the 503's reason read it, ensure_engine)
         self.vision_held = False                         # the elastic QFN encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (that encoder's idle stop)
         self._vision_enc = threading.Lock()              # the encode region of an elastic encoder that runs beside
@@ -3996,12 +4001,18 @@ class Service:
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
         earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
-        each: the first one starts it, the others wait for that start."""
+        each: the first one starts it, the others wait for that start.  A start that fails is remembered (F2): for
+        START_RETRY_S no request tries again - it gets the 503 with the reason - and after that a request tries to
+        start the engine again (a card another program held frees up; hammering it every request only delays that)."""
         if not hasattr(self.engine, "alive") or self.engine.alive():
             return
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
+            fail = self._start_failure
+            if fail is not None and time.monotonic() - fail[0] < START_RETRY_S:
+                left = START_RETRY_S - (time.monotonic() - fail[0])
+                raise EngineDied(f"the engine did not start ({fail[1]}); trying again in about {left:.0f} s")
             if self.unloaded:
                 print("[saguaro] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
@@ -4009,7 +4020,14 @@ class Service:
                 words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
                 print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
-            self.engine.restart()
+            try:
+                self.engine.restart()
+            except RuntimeError as e:                    # (F2: the line driver's EngineStartFailed and the QFN
+                why = " ".join(str(e).split())           #  driver's EngineDied / EngineStuck / GpuBusy are all
+                self._start_failure = (time.monotonic(), why)   # RuntimeErrors: one clean 503 with the reason,
+                raise EngineDied(f"the engine did not start: {why}") from e   # never an exception no handler catches
+                                                         #  that left the request with an empty body (P40, 12-04)
+            self._start_failure = None
             self.unloaded = False
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
@@ -6131,18 +6149,27 @@ class Service:
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
             self.embeddings.path = combined
-        if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
-            raise BadBody(503, "the model is starting; try again in a moment")
-        room = self.engine.max_context - CTX_SLACK - len(ids)
+        ctx = self.engine.max_context
+        if ctx <= 0:
+            if getattr(self.engine, "starting", False):   # (a reload / /models/load / a restart under way: the start
+                raise BadBody(503, "the model is starting; try again in a moment")   # has not reported its context)
+            # F2: a failed start leaves max_context 0 (QFN's __init__ zeroes it before READY).  Size the request
+            # against the last known context - the engine's known_ctx, or the one a failed restart kept - so it
+            # reaches run(), which starts the engine again (ensure_engine, with its back-off), instead of answering
+            # "the model is starting" for ever: the stuck server after three failed starts on the P40, 12-04.
+            ctx = getattr(self.engine, "known_ctx", 0)
+            if ctx <= 0:
+                raise BadBody(503, "the model is starting; try again in a moment")
+        room = ctx - CTX_SLACK - len(ids)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
-                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
+                raise ContextOverflow(f"maximum context length is {ctx} tokens; prompt "
                                       f"({len(ids)} tokens) leaves no room to answer in the context; requests are "
                                       "never truncated")
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
-                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
+                raise ContextOverflow(f"maximum context length is {ctx} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
@@ -10969,6 +10996,25 @@ def _qfn_engine_class():
             self.vlen_lines: queue.Queue = queue.Queue()  # the VLEND / VRECLAIM answers (see _pump), kept from lines
             super().__init__(*a, **kw)
 
+        def _as_death(self, e):
+            """A death the QFN driver raised as its own class (serve/qfn_engine.py) as this server's EngineDied:
+            every request-path handler catches this server's by name (#27), and a driver's class escaping them ended
+            the request with no answer at all - the empty body after a kill -9 whose restart could not get the card
+            back (F2, the P40 12-04).  The crash page's fields ride along."""
+            out = EngineDied(str(e))
+            out.exit_code = getattr(e, "exit_code", None)
+            out.lines = getattr(e, "lines", None)
+            return out
+
+        def restart(self, *a, **kw):
+            """The driver's restart with its own death classes as this server's (F2, as generate() below): a request
+            that dies mid-answer and is started again here (Service._sliced) ends with a clean 503, not an empty
+            body."""
+            try:
+                super().restart(*a, **kw)
+            except (QE.EngineDied, QE.EngineStuck, QE.GpuBusy) as e:
+                raise self._as_death(e) from e
+
         def _pump(self):
             """The driver's reader with the lend answers diverted: wrap the line queue before the pump starts, so a
             VLENT / VRECLAIMED line (or the ERR answering one) reaches vision_lend / vision_reclaim and no request."""
@@ -11012,8 +11058,8 @@ def _qfn_engine_class():
 
         def _vlen_command(self, cmd: str, want: str, timeout: float) -> dict:
             if not self.alive():
-                raise QE.EngineDied("the engine is not running")
-            while True:                                    # (an answer to an earlier, timed-out command: stale now)
+                raise self._as_death(QE.EngineDied("the engine is not running"))   # (F2: this server's class - the
+            while True:                                    #  request path catches it by name)
                 try:
                     self.vlen_lines.get_nowait()
                 except queue.Empty:
@@ -11025,10 +11071,10 @@ def _qfn_engine_class():
                     line = self.vlen_lines.get(timeout=max(0.1, end - time.monotonic()))
                 except queue.Empty:
                     if self.ended or not self.alive():
-                        raise QE.EngineDied("the engine ended") from None
+                        raise self._as_death(QE.EngineDied("the engine ended")) from None
                     raise LendTimeout(f"the engine did not answer the {cmd} command") from None
                 if line is None:
-                    raise QE.EngineDied("the engine ended")
+                    raise self._as_death(QE.EngineDied("the engine ended"))
                 line = line.strip()
                 if line.startswith("ERR"):
                     raise ValueError(line[4:].strip() or f"the engine refused the {cmd} command")
@@ -11071,49 +11117,54 @@ def _qfn_engine_class():
             seen, base = 0, None
             hb_seen = 0.0                                # (U5 heartbeat: the last solo RHB line's time)
             solo = not int(getattr(self, "batch", 0) or 0)
-            with contextlib.closing(super().generate(ids, max_new, sampling, cancel, embeddings)) as _inner:
-                # (closed on any exit: Python 3.12 ran the inner STOP + drain only when the outer one was freed)
-                for t in _inner:
-                    hb = (getattr(self, "read_live", None) or {}).get("solo")   # U5 read heartbeat: the solo read's
-                    if hb and (self._reader == me or solo) and hb.get("t", 0.0) > hb_seen:   #  own, once per RHB
-                        hb_seen = hb["t"]                    # line (~1 per s; the line itself wakes this loop)
-                        hcb = getattr(self._tls, "on_hb", None)
-                        if hcb is not None:
-                            hcb(hb)
-                    if (self._reader == me or solo) and self.progress:
-                        new = getattr(self, "progress_new", None)
-                        rms = getattr(self, "progress_read_ms", None)
-                        if new is not None:
-                            # PLAN-qfn-per-request-read-stats: the engine counts THIS request's read itself - PP's
-                            # new_read= from where the read started (a restored conversation's positions never look
-                            # like reads) and read_ms= the time that read has actually run.  No RESUME base needed:
-                            # this chat's row and the engine-total window both take the engine's own figures.
-                            rate = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
-                            self._tls.own_pp = (self.progress, rate)
-                            if new > seen:
-                                seen = new
-                                if cb:
-                                    cb(new, rate, False, False, rms if rms and rms > 0 else None)
-                        else:                                # (an engine before the fields: the old RESUME base)
-                            self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
-                            if cb and self.progress[0] > seen:   # the PP line's steps, counted from where this read starts:
-                                if base is None:                # only from RESUME's reused prefix: without it (a restored
-                                    r = int(getattr(self, "reused", 0) or 0)   # conversation) where the read starts is
-                                    if not 0 < r <= self.progress[0]:          # unknown - count nothing until the exact
-                                        continue_count = False                 # figures at its end (Service._read_exact)
-                                    else:
-                                        base, continue_count = r, True
-                                if base is not None:
-                                    seen = self.progress[0]
-                                    cb(max(0, seen - base))
-                    rd = getattr(self, "read_done", None)    # RDONE: this solo read ended with its exact figures
-                    if rd is not None and (self._reader == me or solo):
-                        self.read_done = None                # (consume: never the next request's)
-                        if cb:
-                            n_done, ms_done = rd
-                            cb(n_done, n_done / (ms_done / 1000.0) if n_done and ms_done else None,
-                               True, False, ms_done if ms_done and ms_done > 0 else None)
-                    yield t
+            try:
+                with contextlib.closing(super().generate(ids, max_new, sampling, cancel, embeddings)) as _inner:
+                    # (closed on any exit: Python 3.12 ran the inner STOP + drain only when the outer one was freed)
+                    for t in _inner:
+                        hb = (getattr(self, "read_live", None) or {}).get("solo")   # U5 read heartbeat: the solo read's
+                        if hb and (self._reader == me or solo) and hb.get("t", 0.0) > hb_seen:   #  own, once per RHB
+                            hb_seen = hb["t"]                    # line (~1 per s; the line itself wakes this loop)
+                            hcb = getattr(self._tls, "on_hb", None)
+                            if hcb is not None:
+                                hcb(hb)
+                        if (self._reader == me or solo) and self.progress:
+                            new = getattr(self, "progress_new", None)
+                            rms = getattr(self, "progress_read_ms", None)
+                            if new is not None:
+                                # PLAN-qfn-per-request-read-stats: the engine counts THIS request's read itself - PP's
+                                # new_read= from where the read started (a restored conversation's positions never look
+                                # like reads) and read_ms= the time that read has actually run.  No RESUME base needed:
+                                # this chat's row and the engine-total window both take the engine's own figures.
+                                rate = new / (rms / 1000.0) if new and rms and rms > 0 else self.prefill_tok_s_mean
+                                self._tls.own_pp = (self.progress, rate)
+                                if new > seen:
+                                    seen = new
+                                    if cb:
+                                        cb(new, rate, False, False, rms if rms > 0 else None)
+                            else:                                # (an engine before the fields: the old RESUME base)
+                                self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
+                                if cb and self.progress[0] > seen:   # the PP line's steps, counted from where this read starts:
+                                    if base is None:                # only from RESUME's reused prefix: without it (a restored
+                                        r = int(getattr(self, "reused", 0) or 0)   # conversation) where the read starts
+                                        if not 0 < r <= self.progress[0]:          # unknown - count nothing until the exact
+                                            continue_count = False                 # figures at its end (Service._read_exact)
+                                        else:
+                                            base, continue_count = r, True
+                                    if base is not None:
+                                        seen = self.progress[0]
+                                        cb(max(0, seen - base))
+                        rd = getattr(self, "read_done", None)    # RDONE: this solo read ended with its exact figures
+                        if rd is not None and (self._reader == me or solo):
+                            self.read_done = None                # (consume: never the next request's)
+                            if cb:
+                                n_done, ms_done = rd
+                                cb(n_done, n_done / (ms_done / 1000.0) if n_done and ms_done > 0 else None,
+                                   True, False, ms_done if ms_done > 0 else None)
+                        yield t
+            except (QE.EngineDied, QE.QueueWaitExpired) as e:   # (F2: the driver's own death classes as this
+                raise self._as_death(e) from e                    #  server's: the request ends with a clean 503,
+                                                                  #  never an exception no handler catches - the
+                                                                  #  empty body after a kill -9 (P40, 12-04))
 
         def _admission_wait(self, slot, cancel, live):
             """SAGUARO_SLOT_ADMIT: the admission reads beside the decoding slots, on its own lines: BRP <slot>
