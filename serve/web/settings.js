@@ -397,11 +397,14 @@ function Savings() {
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : "";
+  // (F7: under a supervisor the run configs are its own, so the switch's choice is kept in this server's own savings
+  //  file - the page says so where it shows the switch)
+  const liveSub = "Sends no data about you: Saguaro reads openrouter.ai's public model list (no key) on a background thread, at most once a day, so the Saved line keeps up with what the APIs themselves charge. Off by default - with it off the built-in prices count and nothing leaves this box for prices."
+    + (S.health.supervisor ? ` This server runs under ${S.health.supervisor}, which owns the run configs: the switch is kept in this server's own savings file and survives restarts.` : "");
   return html`<h3>Savings</h3>
     <p class="set-intro">The sidebar's Saved line: what each model's own API would have charged for the same tokens. Change a price when the API's changes, or give one to a model without it. Saguaro keeps the tokens, so every total is counted again with the new prices.</p>
     ${r && r.prices_source ? html`<p class="set-note">${pricesNote(r.prices_source)}</p>` : null}
-    ${r && r.prices_source ? html`<${Row} label="Update API prices once a day from OpenRouter"
-      sub="Sends no data about you: Saguaro reads openrouter.ai's public model list (no key) on a background thread, at most once a day, so the Saved line keeps up with what the APIs themselves charge. Off by default - with it off the built-in prices count and nothing leaves this box for prices.">
+    ${r && r.prices_source ? html`<${Row} label="Update API prices once a day from OpenRouter" sub=${liveSub}>
       <${Switch} on=${!!r.live} onChange=${setLive} label="Update API prices once a day from OpenRouter"/><//>` : null}
     ${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">${unloaded() ? UNLOADED : "Reading the prices…"}</p>`
       : !(r.price_list || []).length ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
