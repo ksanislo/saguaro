@@ -10015,11 +10015,15 @@ def qwen4_metal_build_step(a) -> Path:
     return exe
 
 
+QWEN4_METAL_DRAFTS = 1   # MTP drafts a step on the Mac (docs/METAL.md: 1 beat 2 and 3 on every prompt kind but code)
+
+
 def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     """A Qwen4 MoE on a Mac (saguaro-qwen4-metal), steps 2-9: the model and quant (tools/qwen4_fit.py's Metal fit: the
     dense weights, the K/V and buffers in Metal's share of the memory, as many layers' experts as the rest holds, the
     others computed on the CPU from the mmap, the n-gram table read on demand), the context, the engine, the files,
-    the tokenizer, the config (saved conversations: --session-dir, the RAM cache).  No drafting or pictures on the Mac yet."""
+    the tokenizer, the config (saved conversations: --session-dir, the RAM cache; drafting with the model file's MTP block
+    when every expert is on the GPU).  No pictures on the Mac yet."""
     inst = prev.get("installer") or {}
     step(2, "your choices")
     ram = mem_gb()[0]
@@ -10041,7 +10045,12 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
              "routes - expect slow answers (a smaller quant or context avoids it)")
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "") +
        f" (q8_0 K/V, {Q4F.metal_kv_gib(m, ctx):.1f} GB made at load)")
-    ok("pictures and drafting: not on the Mac yet")
+    # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.7
+    # tok/s against 49.9 with none (2 drafts: 56.2, 3: 51.5); only with every expert on the GPU (a CPU expert's verify row
+    # costs about a token); a quant without the block (its own drafter file) stays undrafted here
+    draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
+        not qwen4_mtp_separate(m, q)
+    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: not on the Mac yet")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = models / e["name"]
@@ -10060,6 +10069,8 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     # saved conversations as the q36 driver's: every turn on disk (var/sessions), a displaced conversation parked in RAM
     args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(d / "var" / "sessions"),
             "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
+    if draft:
+        args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     par = getattr(a, "parallel", None) or old.get("parallel") or 1
     inst2 = {"family": "qfn", "engine": "saguaro-qwen4-metal", "qwen4_model": m, "qwen4_quant": q}
