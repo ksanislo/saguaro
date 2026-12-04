@@ -422,6 +422,7 @@ public:
     // back to position p inside the recorded forwards (forward(.., rec) since the last unrecorded one, the last
     // kRecSets): a resent prompt shorter than the history; false where p is not in them (nothing changes)
     bool trim_to(int p);
+    bool can_trim(int p) const;   // (trim_to's answer, nothing changed)
     // the token embedding of id, RMS-normed as the model's input (the drafter's anchor row), into y [C]
     void embed_row(int id, const Buf& y);
     Ops& ops() { return *ops_; }
@@ -442,6 +443,13 @@ public:
     void snap_save(Snap& s);
     void snap_load(const Snap& s);
     size_t snap_bytes(int p) { size_t n = 0; snap_walk(p, [&](uint8_t*, size_t b) { n += b; }); return n; }
+    template <class F> void snap_walk(int p, F&& f);   // f(address, bytes) over a restore point's pieces at p
+    // the rows below p no later position touches (the full visits' K / V): with a point at p, a whole conversation
+    template <class F> void rows_walk(int p, F&& f) {
+        for (VisitSt& Vi : V_)
+            if (Vi.cap >= ctx_)
+                for (Buf* b : {&Vi.kc, &Vi.vc}) f(b->p, (size_t) p * KD_ * 2);
+    }
     // a prompt (in chunks) then n greedy tokens; the logits after the last one optionally read back
     struct Out { std::vector<int> tokens; std::vector<float> last_logits; };
     Out generate(const std::vector<int>& ids, int n, bool want_logits);
@@ -466,7 +474,6 @@ private:
     void head_rows();
     void final_rows(int T);   // fh_ [T][C]: the last forward's rows through the output residual and norm
     void restore(int s, int keep);   // the convs' histories from record s after `keep` of its inputs; pos_ there
-    template <class F> void snap_walk(int p, F&& f);   // f(address, bytes) over a restore point's pieces at p
 
     Ik2Config c_;
     Ops* ops_ = nullptr;
@@ -763,6 +770,21 @@ inline void Engine::reset() {
     rs_n_ = 0;
 }
 
+// a walk's pieces copied out (gather) or back (scatter: false where the sizes differ, nothing written)
+template <class W> inline void gather(W&& walk, std::vector<uint8_t>& out, size_t at = 0) {
+    size_t n = 0;
+    walk([&](uint8_t*, size_t b) { n += b; });
+    out.resize(at + n);
+    walk([&](uint8_t* a, size_t b) { std::memcpy(out.data() + at, a, b); at += b; });
+}
+template <class W> inline bool scatter(W&& walk, const uint8_t* in, size_t bytes) {
+    size_t n = 0, o = 0;
+    walk([&](uint8_t*, size_t b) { n += b; });
+    if (n != bytes) return false;
+    walk([&](uint8_t* a, size_t b) { std::memcpy(a, in + o, b); o += b; });
+    return true;
+}
+
 template <class F> inline void Engine::snap_walk(int p, F&& f) {
     const size_t row = (size_t) KD_ * 2;
     for (VisitSt& Vi : V_) {
@@ -846,6 +868,15 @@ inline void Engine::rollback(int keep) {
     ops_->sync();
     if (rs_n_ == 0 || keep >= rs_keep_[rs_cur_]) return;
     restore(rs_cur_, keep);
+}
+
+inline bool Engine::can_trim(int p) const {
+    if (p == pos_) return true;
+    for (int j = 0; j < rs_n_; ++j) {
+        const int s = (rs_cur_ - j + kRecSets) % kRecSets;
+        if (p >= rs_start_[s] && p <= rs_start_[s] + rs_keep_[s]) return true;
+    }
+    return false;
 }
 
 inline bool Engine::trim_to(int p) {

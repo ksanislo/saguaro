@@ -238,6 +238,12 @@ public:
                 }
         }
     }
+    // the rows below P kept by position (the full-context layer; a local one where the context is no longer)
+    template <class F> void rows_walk(int P, F&& f) {
+        for (Layer& l : L_)
+            if (l.cap >= ctx_)
+                for (Buf* b : {&l.kc, &l.vc}) f(b->p, (size_t) P * KV_ * 128 * 2);
+    }
     void snap_save(std::vector<uint8_t>& out, int P) {
         ops_->sync();
         size_t n = 0, o = 0;
