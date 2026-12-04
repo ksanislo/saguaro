@@ -339,6 +339,27 @@ class Page(unittest.TestCase):
         self.assertIn("SAGUARO_LIVE_PRICES", b["error"]["message"])
         self.assertFalse(self.req("GET", "/api/savings")[1]["live"])
 
+    def test_the_live_switch_under_a_supervisor(self):
+        """F7: under llama-swap POST /api/savings/live is no longer refused: it applies at once, the choice is kept
+        in the savings ledger file (the run config stays the supervisor's), and a start reading it back keeps it.
+        A config-owning ask is still refused, naming what it is and why."""
+        cfg = Path(self.tmp.name) / "saguaro-glm.json"
+        cfg.write_text(json.dumps({"model_name": "glm-5.3-flash"}))
+        self.svc.savings = SV.Ledger(Path(self.tmp.name) / SV.FILE, "saguaro-glm.json", "glm-5.3-flash",
+                                     prices=SV.PriceBook(Path(self.tmp.name), FIXTURE), config=cfg, supervised=True)
+        self.svc.supervisor = "llama-swap"
+        with mock.patch.object(SV.urllib.request, "urlopen", return_value=answered()) as net:
+            s, r = self.req("POST", "/api/savings/live", {"live": True})
+            self.assertEqual((s, r["live"]), (200, True))               # (no longer a 409: applied at once)
+            self.svc.savings.book.thread.join(10)
+            net.assert_called_once()                                    # (on starts the daily fetch right away)
+        self.assertIs(json.loads((Path(self.tmp.name) / SV.FILE).read_text())["live_prices"], True)
+        self.assertNotIn("live_prices", json.loads(cfg.read_text()))    # (the run config is the supervisor's)
+        s, b = self.req("POST", "/api/port", {"port": 9999})
+        self.assertEqual(s, 409)
+        self.assertIn("/api/port", b["error"]["message"])               # (the refusal names what is refused)
+        self.assertIn("llama-swap", b["error"]["message"])              # (and why: the supervisor owns it)
+
 
 class PriceFiles(unittest.TestCase):
     """The shipped table: the page's own prices > data/api-prices.json > the built-ins.  A file that does not check
@@ -676,6 +697,85 @@ class OpenRouterPrices(unittest.TestCase):
             rep = led.report()
         self.assertTrue(rep["live"])
         self.assertEqual(rep["prices_source"]["from"], "openrouter")
+
+
+class SupervisedLive(unittest.TestCase):
+    """F7: under a supervisor (llama-swap) the run configs are its own, so the Settings switch's choice is kept in
+    the savings ledger file - the server's own - and read back at the start behind the environment and the config.
+    Without a supervisor the run config keeps the choice, as before (test_the_setting_and_its_priority).  The
+    OpenRouter answer is the sample, never the network."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.repo_file = self.tmp / "api-prices.json"                # (the shipped fallback, with prices of its own)
+        self.save = self.tmp / "savings"                             # (the ledger's folder: the cache lives here too)
+        self.save.mkdir()
+        self.cfg = self.tmp / "saguaro-glm.json"
+        self.cfg.write_text(json.dumps({"model_name": "glm-5.3-flash"}))
+        self.env = mock.patch.dict(os.environ, {"SAGUARO_LIVE_PRICES": ""})   # (nothing ambient: the start decides)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ledger(self, supervised=True, live=False):
+        return SV.Ledger(self.save / SV.FILE, "saguaro-glm.json", "glm-5.3-flash",
+                         prices=SV.PriceBook(self.save, self.repo_file, live=live), config=self.cfg,
+                         live=live, supervised=supervised)
+
+    def test_supervised_the_choice_goes_to_the_ledger_file_not_the_config(self):
+        led = self.ledger()
+        with mock.patch.object(SV.urllib.request, "urlopen", return_value=answered()) as net:
+            led.set_live(True)                                       # (the page's switch)
+            self.assertTrue(led.book.live)
+            self.assertIsNotNone(led.book.thread)                    # (on starts the daily fetch right away)
+            led.book.thread.join(10)
+            net.assert_called_once()
+            doc = json.loads((self.save / SV.FILE).read_text())
+            self.assertIs(doc["live_prices"], True)                  # (kept in the count file the server writes)
+            self.assertIn("saguaro-glm.json", doc["models"])
+        self.assertNotIn("live_prices", json.loads(self.cfg.read_text()))   # (the run config is the supervisor's)
+
+    def test_the_choice_survives_a_restart(self):
+        led = self.ledger()
+        with mock.patch.object(SV.urllib.request, "urlopen", return_value=answered()):
+            led.set_live(True)
+            led.book.thread.join(10)                                 # (the fetch cached itself beside the count)
+        # (the next start: live = the environment > the run config > the ledger's saved choice)
+        led2 = self.ledger(live=SV.live_enabled(None, saved=SV.saved_live(self.save / SV.FILE)))
+        self.assertTrue(led2.book.live)
+        self.assertIsNone(led2.book.thread)                          # (the fresh cache: nothing dialled at the start)
+        self.assertNotIn("live_prices", json.loads(self.cfg.read_text()))
+        with mock.patch.object(SV.urllib.request, "urlopen") as net:
+            led2.set_live(False)
+            self.assertIs(json.loads((self.save / SV.FILE).read_text())["live_prices"], False)
+            self.assertNotIn("live_prices", json.loads(self.cfg.read_text()))
+        net.assert_not_called()                                      # (the off spell dials nothing)
+
+    def test_the_environment_and_the_config_still_beat_the_saved_choice(self):
+        (self.save / SV.FILE).write_text(json.dumps({"live_prices": True, "models": {}}))
+        self.assertIs(SV.saved_live(self.save / SV.FILE), True)
+        self.assertTrue(SV.live_enabled(None, saved=True))                                # (the saved choice answers)
+        self.assertFalse(SV.live_enabled(False, saved=True))                              # (the config's "no" beats it)
+        self.assertFalse(SV.live_enabled(None, {"SAGUARO_LIVE_PRICES": "0"}, saved=True)) # (the env beats all)
+        self.assertTrue(SV.live_enabled(None, {"SAGUARO_LIVE_PRICES": "1"}, saved=False))
+        (self.save / SV.FILE).write_text("{not json")
+        self.assertIsNone(SV.saved_live(self.save / SV.FILE))                             # (unreadable: says nothing)
+        (self.save / SV.FILE).write_text(json.dumps({"live_prices": "yes"}))
+        self.assertIsNone(SV.saved_live(self.save / SV.FILE))                             # (not a bool: says nothing)
+        self.assertIsNone(SV.saved_live(self.tmp / "no-such.json"))
+        self.assertIsNone(SV.saved_live(None))                                            # (SAGUARO_SAVINGS_PATH off)
+
+    def test_reset_keeps_the_saved_choice(self):
+        led = self.ledger()
+        with mock.patch.object(SV.urllib.request, "urlopen", return_value=answered()):
+            led.set_live(True)
+            led.book.thread.join(10)
+            led.reset()
+        doc = json.loads((self.save / SV.FILE).read_text())
+        self.assertIs(doc["live_prices"], True)                          # (a setting, not a count: it stays)
+        self.assertEqual(doc["models"]["saguaro-glm.json"]["bands"]["base"]["requests"], 0)
 
 
 if __name__ == "__main__":
