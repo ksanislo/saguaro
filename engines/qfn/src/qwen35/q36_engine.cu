@@ -16,6 +16,11 @@
 //
 // Modes: --serve (serve/server.py's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS [--n N]
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
+//
+// K/V (KvFmt): int8 for Qwen4 (SAGUARO_Q36_KV=f32 | int8 | f32q, SAGUARO_Q36_KV_GROUP=16|32|64, SAGUARO_Q36_KV_IDX=f32),
+// backed as a conversation fills (SAGUARO_Q36_KV_VMM=0: carved), VRAM kept at load SAGUARO_Q36_KV_HOLD cells;
+// --kv-resident N (SAGUARO_Q36_KV_RESIDENT): older cells in pinned RAM, selected blocks read into
+// SAGUARO_Q36_KV_SLOTS slots; SAGUARO_Q36_KV_CHECK=1: per-layer read-back check (tools/qwen4/kv_check.py).
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/core/geometry_table.hpp"
