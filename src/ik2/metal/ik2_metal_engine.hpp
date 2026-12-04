@@ -146,6 +146,10 @@ struct Ops {
     virtual void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) = 0;
     virtual void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
     virtual void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
+    // the drafter's rows: any kernel (not bitwise the one-token one) where that is faster
+    virtual void mv_blocks_fast(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) {
+        mv_blocks(ty, W, N, K, x, y, T);
+    }
     // state i of token t at st + i * st_stride + t * C floats (bytes: st_stride); out [nq][T][C]
     virtual void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps,
                           const Buf& out, int T) = 0;

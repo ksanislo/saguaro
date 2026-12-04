@@ -6,6 +6,7 @@
 #include "ik2_metal_engine.hpp"
 #include "mtl_ops.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -169,6 +170,13 @@ int main() {
         s += " | Metal";
         for (int i = 0; i < 7; ++i) s += " " + std::to_string(om[i]), same += oc[i] == om[i];
         check("drafter: 7 drafts, CPU ops vs Metal", same >= 6, s);
+        for (int nd : {1, 2, 3, 7}) {   // (the time of a block of nd drafts on Metal)
+            dm.propose(1234, ah.m, m, nd, om);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 20; ++r) dm.propose(1234, ah.m, m, nd, om);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20;
+            std::printf("time: propose %d drafts %.2f ms\n", nd, ms);
+        }
     }
     std::printf("ik2_metal_draft_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

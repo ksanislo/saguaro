@@ -167,8 +167,8 @@ public:
                 const int n = std::min(kMix, m - a);
                 ops.mix_rms(Buf::sub(taps, (size_t) (r0 + a) * C_ * 4), 4, tap_stride, n, C_,
                             Buf::sub(alpha_, li * 16), l.dflare, eps_, mix_);
-                ops.mv_blocks(gguf::kQ8_0, Q(l.wkc), KD, C_, mix_, k_, n);
-                ops.mv_blocks(gguf::kQ8_0, Q(l.wvc), KD, C_, mix_, v_, n);
+                ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wkc), KD, C_, mix_, k_, n);
+                ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wvc), KD, C_, mix_, v_, n);
                 ops.rms(k_, l.k_norm_ctx, n * KV_, 128, eps_, k_);
                 ops.rope_neox(k_, n, KV_, pos0 + a, theta_);
                 ops.store_f16(k_, n, KD, l.cap, pos0 + a, l.kc);
@@ -198,17 +198,17 @@ public:
             attn(l, P);
             ops.add(x_, res_, res_, TC);
             ops.rms(res_, l.post_norm, kBlock, C_, eps_, h_);
-            ops.mv_blocks(gguf::kQ8_0, Q(l.wg), F_, C_, h_, g_, kBlock);
-            ops.mv_blocks(gguf::kQ8_0, Q(l.wu), F_, C_, h_, u_, kBlock);
+            ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wg), F_, C_, h_, g_, kBlock);
+            ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wu), F_, C_, h_, u_, kBlock);
             ops.silu_mul(g_, u_, a_, (size_t) kBlock * F_);
-            ops.mv_blocks(gguf::kQ8_0, Q(l.wd), C_, F_, a_, x_, kBlock);
+            ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wd), C_, F_, a_, x_, kBlock);
         }
         ops.add(x_, res_, res_, TC);
         ops.rms(res_, norm_, kBlock, C_, eps_, h_);
         const uint8_t* hw = nullptr;
         int hty = 0;
         eng_->head_weights(hw, hty);
-        ops.mv_blocks(hty, Buf{nullptr, (uint8_t*) hw, 0}, V_, C_, Buf::sub(h_, C * 4), base_, n);
+        ops.mv_blocks_fast(hty, Buf{nullptr, (uint8_t*) hw, 0}, V_, C_, Buf::sub(h_, C * 4), base_, n);
         ops.copy_f32(zero_, 0, state_, 0, (size_t) R_);
         for (int t = 0; t < n; ++t) {
             ops.rnn_inputs(state_, w1_, toks_, t, Buf::sub(h_, (size_t) (t + 1) * C * 4), f_rnn_, R_, C_, rin_);
@@ -238,16 +238,16 @@ private:
     void attn(Layer& l, int P) {
         Ops& ops = *ops_;
         const int HD = H_ * 128, KD = KV_ * 128;
-        ops.mv_blocks(gguf::kQ8_0, Q(l.wq), HD, C_, h_, q_, kBlock);
-        ops.mv_blocks(gguf::kQ8_0, Q(l.wk), KD, C_, h_, k_, kBlock);
-        ops.mv_blocks(gguf::kQ8_0, Q(l.wv), KD, C_, h_, v_, kBlock);
+        ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wq), HD, C_, h_, q_, kBlock);
+        ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wk), KD, C_, h_, k_, kBlock);
+        ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wv), KD, C_, h_, v_, kBlock);
         ops.rms(q_, l.q_norm, kBlock * H_, 128, eps_, q_);
         ops.rms(k_, l.k_norm, kBlock * KV_, 128, eps_, k_);
         ops.rope_neox(q_, kBlock, H_, P, theta_);
         ops.rope_neox(k_, kBlock, KV_, P, theta_);
         const int k_lo = l.local ? std::max(0, P - 1023) : std::max(0, P - l.cap);
         ops.draft_attn(q_, l.kc, l.vc, l.cap, k_lo, P, k_, v_, kBlock, H_, KV_, 1.0f / std::sqrt(128.0f), o_);
-        ops.mv_blocks(gguf::kQ8_0, Q(l.wo), C_, HD, o_, x_, kBlock);
+        ops.mv_blocks_fast(gguf::kQ8_0, Q(l.wo), C_, HD, o_, x_, kBlock);
     }
 
     gguf::File f_;

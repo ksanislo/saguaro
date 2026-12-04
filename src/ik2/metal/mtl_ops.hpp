@@ -113,6 +113,12 @@ public:
         else if (tiled(ty, K, T)) go(mm64_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 63) / 64, 128, (T + 31) / 32);
         else go(mv_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
+    void mv_blocks_fast(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        struct { int N, K, ty, T; } a{N, K, ty, T};
+        if (fast_tiles_ && tiles_ && T >= 2 && K % 32 == 0 && (ty == 40 || ty == 8))
+            go(mm64_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 63) / 64, 128, (T + 31) / 32);
+        else mv_blocks(ty, W, N, K, x, y, T);
+    }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         if (dbg_rows1_ && T > 1 && T <= kFew) {
             for (int t = 0; t < T; ++t) mv_f16(W, N, K, Buf::sub(x, (size_t) t * K * 4), Buf::sub(y, (size_t) t * N * 4), 1);
@@ -393,6 +399,7 @@ private:
     const bool dbg_rows1_ = std::getenv("SAGUARO_IK2_METAL_ROWS1") != nullptr;
     // (SAGUARO_IK2_METAL_FEW_ROWS=1: a window's dense rows read once for its tokens - not the one-token sums' bits)
     const bool few_rows_ = std::getenv("SAGUARO_IK2_METAL_FEW_ROWS") != nullptr;
+    const bool fast_tiles_ = !std::getenv("SAGUARO_IK2_DRAFT_TILES") || std::atoi(std::getenv("SAGUARO_IK2_DRAFT_TILES"));
     const bool serial_ = std::getenv("SAGUARO_IK2_METAL_SERIAL") != nullptr;   // (debug: every dispatch in order)
     mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, mv_f16_rows_, mv1_blocks_t_, mv1_f16_t_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
