@@ -2231,6 +2231,8 @@ struct GrowBuf {
         have = std::min<int64_t>(have, std::min<int64_t>(cap, (int64_t) ((uint64_t) keep * g / unit)));
     }
 };
+/// The engines' pinned-chunk pools (HostKv::pool): a restore's upload takes chunks on a thread of its own.
+inline std::mutex& pin_pool_mu() { static std::mutex m; return m; }
 /// A session's attention cache: its cells' records and its pooled block rows (q4).
 /// The spill's host copy of a session's cells (every attention layer's record), pinned and device-mapped, in chunks of
 /// 1 << hsh cells allocated as the conversation grows; the device table holds the chunks' device addresses.
@@ -2271,10 +2273,14 @@ struct HostKv {
         for (size_t k = 0; k < chunks.size() && ((int64_t) k << hsh) < n; ++k) {
             if (chunks[k]) continue;
             uint8_t* h = nullptr;
-            if (pool && !pool->empty()) {
-                h = pool->back();
-                pool->pop_back();
-            } else if (cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            if (pool) {
+                std::lock_guard<std::mutex> lk(pin_pool_mu());
+                if (!pool->empty()) {
+                    h = pool->back();
+                    pool->pop_back();
+                }
+            }
+            if (!h && cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
@@ -2289,8 +2295,15 @@ struct HostKv {
     void trim(int64_t n) {
         for (size_t k = 0; k < chunks.size(); ++k) {
             if (!chunks[k] || ((int64_t) k << hsh) < n) continue;
-            if (pool && pool->size() < pool_max) pool->push_back(chunks[k]);
-            else CK(cudaFreeHost(chunks[k]));
+            bool kept = false;
+            if (pool) {
+                std::lock_guard<std::mutex> lk(pin_pool_mu());
+                if (pool->size() < pool_max) {
+                    pool->push_back(chunks[k]);
+                    kept = true;
+                }
+            }
+            if (!kept) CK(cudaFreeHost(chunks[k]));
             chunks[k] = nullptr;
             uint8_t* z = nullptr;
             CK(cudaMemcpy(d_tab + k, &z, sizeof(z), cudaMemcpyHostToDevice));
@@ -2314,6 +2327,7 @@ struct ImgKey {
 struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
+    cudaStream_t rst = nullptr;   // a restore's upload on its own thread (Serve::restore_work; null: none made)
     int ctx = 32768, tmax = 512;
     int64_t pos = 0;   // cells holding a processed token
     // activations [tmax][...]
@@ -2934,12 +2948,13 @@ struct Engine {
     }
     /// Session s's cache backed for its cells [0, cells) and their pooled blocks (the --split-gpus parts' too); false: no
     /// VRAM for it (what was mapped stays).
-    bool grow_sess(int s, int64_t cells) {
+    bool grow_sess(int s, int64_t cells, bool up = false) {
         if (is_twin) return backed(s, cells);   // (a twin maps nothing: its thread runs beside the read's)
         KvStore& k = *sess[(size_t) s].store;
         const int64_t had = k.cells.have;
-        bool ok = k.cells.grow(std::min<int64_t>(cells, k.cells.cap), st);
-        if (ok && m->q4) ok = k.pools.grow(cells / m->g.idx_block + 1, st);
+        cudaStream_t gs = up ? rst : st;   // (up: a restore's upload, on its own thread and streams)
+        bool ok = k.cells.grow(std::min<int64_t>(cells, k.cells.cap), gs);
+        if (ok && m->q4) ok = k.pools.grow(cells / m->g.idx_block + 1, gs);
         if (ok && k.host.present()) ok = k.host.grow(cells);
         if (k.cells.vmm && k.cells.have / 65536 != had / 65536 && !warming)
             std::fprintf(stderr, "saguaro q36: session %d: K/V backed for %lld cells (%.2f GiB, %s)\n", s,
@@ -2947,7 +2962,7 @@ struct Engine {
                          kvf.q8 ? "int8" : "fp32");
         for (Engine* P : parts) {
             CK(cudaSetDevice(P->dev));
-            ok = P->grow_sess(s, cells) && ok;
+            ok = P->grow_sess(s, cells, up) && ok;
         }
         if (!parts.empty()) CK(cudaSetDevice(dev));
         return ok;
@@ -2995,9 +3010,13 @@ struct Engine {
     double xfer_grow_ms = 0, xfer_copy_ms = 0;   // the last xfer's parts (the restore line says them)
     /// The spill: session s's page tables forget every block (a new conversation, or a copied one): the slots that
     /// held them are taken again as any other (their owner entries no longer name them).
-    void kv_forget(int s) {
+    void kv_forget(int s, bool up = false) {
         KvStore& k = *sess[(size_t) s].store;
-        if (k.pt) CK(cudaMemsetAsync(k.pt, 0xff, k.pt_ints * 4, st));
+        if (k.pt) CK(cudaMemsetAsync(k.pt, 0xff, k.pt_ints * 4, up ? rst : st));
+    }
+    size_t pooled() const {   // (pinned chunks in the pool now)
+        std::lock_guard<std::mutex> lk(pin_pool_mu());
+        return pin_pool.size();
     }
     int64_t pt_blocks() const { return ((int64_t) ctx + 2 * kVerify) / m->g.idx_block + 2; }
     uint64_t kv_host_bytes() const {
@@ -5852,28 +5871,34 @@ struct Engine {
     }
     /// The spill: engine d's VRAM ring of session s holds cells [max(0, hi - ring), hi) again (from the host copy), and
     /// its page tables forget every block (the slots are read again as a step selects).
-    void ring_from_host(int s, int64_t hi) {
+    void ring_from_host(int s, int64_t hi, bool up = false) {
         KvStore& k = *sess[(size_t) s].store;
         if (!k.host.present()) return;
+        cudaStream_t cs = up ? rst : st;
         const int64_t R = kvf.ring;
         for (int64_t c = std::max<int64_t>(0, hi - R); c < hi;) {
             const int64_t kk = c >> k.host.hsh;
             const int64_t end = std::min<int64_t>({hi, (kk + 1) << k.host.hsh, (c / R + 1) * R});   // (a chunk, no wrap)
             CK(cudaMemcpyAsync(k.cells.base + (size_t) (c % R) * kvf.cell,
                                k.host.chunks[(size_t) kk] + (size_t) (c - (kk << k.host.hsh)) * kvf.cell,
-                               (size_t) (end - c) * kvf.cell, cudaMemcpyHostToDevice, st));
+                               (size_t) (end - c) * kvf.cell, cudaMemcpyHostToDevice, cs));
             c = end;
         }
-        kv_forget(s);
+        kv_forget(s, up);
     }
     /// Session s's state <-> a host payload laid out over cells [blo, bhi) (session_log's order): the runs' units of
     /// cells [lo, hi) (`runs`) and the fixed blocks (`fixed`).  Into the device: the K / V backed to hi first (false: no
-    /// VRAM or pinned RAM for it - nothing was copied).
-    bool xfer(int s, bool to_host, uint8_t* host, int64_t blo, int64_t bhi, int64_t lo, int64_t hi, bool fixed, bool runs) {
-        xfer_grow_ms = xfer_copy_ms = 0;
+    /// VRAM or pinned RAM for it - nothing was copied).  `up` (into the device only): a restore's upload on a thread of
+    /// its own - the restore streams (rst), its times added to *t_grow / *t_copy, the engine's xfer_*_ms untouched.
+    bool xfer(int s, bool to_host, uint8_t* host, int64_t blo, int64_t bhi, int64_t lo, int64_t hi, bool fixed, bool runs,
+              bool up = false, double* t_grow = nullptr, double* t_copy = nullptr) {
+        if (!up) xfer_grow_ms = xfer_copy_ms = 0;
+        double copy_ms = 0;
         const auto tg = std::chrono::steady_clock::now();
-        if (!to_host && runs && hi > 0 && !grow_sess(s, hi + 1)) return false;
-        xfer_grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count();
+        if (!to_host && runs && hi > 0 && !grow_sess(s, hi + 1, up)) return false;
+        const double grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count();
+        if (!up) xfer_grow_ms = grow_ms;
+        if (t_grow) *t_grow += grow_ms;
         std::vector<DevSeg> v;
         state_segs(s, v);
         if (to_host) sync_all();   // (the host copy is written by the kernels)
@@ -5891,20 +5916,23 @@ struct Engine {
                 if (d.hk) {   // (rows == 1, per == 1: units are cells)
                     const auto tc = std::chrono::steady_clock::now();
                     host_cells(*d.hk, g.unit, h, (int64_t) u0, (int64_t) u1, to_host);
-                    xfer_copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
-                    if (!to_host) d.e->ring_from_host(s, hi);
+                    copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+                    if (!to_host) d.e->ring_from_host(s, hi, up);
                 } else {
                     uint8_t* dv = d.p + (g.kind == 0 ? 0 : u0 * g.unit);
                     const size_t dpitch = d.pitch ? d.pitch : width;
                     if (to_host)
                         CK(cudaMemcpy2DAsync(h, hpitch, dv, dpitch, width, g.rows, cudaMemcpyDeviceToHost, d.e->st));
                     else
-                        CK(cudaMemcpy2DAsync(dv, dpitch, h, hpitch, width, g.rows, cudaMemcpyHostToDevice, d.e->st));
+                        CK(cudaMemcpy2DAsync(dv, dpitch, h, hpitch, width, g.rows, cudaMemcpyHostToDevice,
+                                             up ? d.e->rst : d.e->st));
                 }
             }
             off += here;
         }
-        sync_all();
+        if (!up) xfer_copy_ms = copy_ms;
+        if (t_copy) *t_copy += copy_ms;
+        sync_all(up);
         return true;
     }
     /// The runs' cells [0, p) of session src into session dst (the fixed blocks are a restore point's business); false:
@@ -5936,13 +5964,13 @@ struct Engine {
         sync_all();
         return true;
     }
-    void sync_all() {
+    void sync_all(bool up = false) {   // (up: the restore streams)
         for (Engine* P : parts) {
             CK(cudaSetDevice(P->dev));
-            CK(cudaStreamSynchronize(P->st));
+            CK(cudaStreamSynchronize(up ? P->rst : P->st));
         }
         CK(cudaSetDevice(dev));
-        CK(cudaStreamSynchronize(st));
+        CK(cudaStreamSynchronize(up ? rst : st));
     }
     /// Session s stands at cell p now (its state was loaded or cut there): the position on every GPU of the split.
     void set_pos(int s, int64_t p) {
@@ -6983,6 +7011,33 @@ struct Serve {
         int32_t lg_pick = -1;
         int64_t lg_at = -1;
     };
+    /// A batch admission's restore beside the serve loop (SAGUARO_Q36_RESTORE_ASYNC): the file read back (saved) and the
+    /// state's upload into the slot's buffers run on a thread of its own; the serve thread only starts it (BQ), sees
+    /// `done` and commits it (restore_finish), then reads the rest of the prompt.  The worker touches the slot's buffers
+    /// and the restore streams only; the fields below `done` are its until `done` is set (under mu).
+    struct Restore {
+        int slot = -1;
+        int kind = 0;                    // 3 parked, 4 saved (take_context's sources)
+        std::string name;                // (4) the file
+        Parked p;                        // (3) the parked conversation; (4) the file read back lands in p.snap
+        std::vector<int32_t> ids;        // the request
+        long long max_new = 0;
+        Sampling smp;
+        Clock::time_point t0;            // the request's start
+        double start_ms = 0;             // the serve thread's part before BQ (the source search, the slot's own park)
+        std::atomic<bool> done{false};
+        std::thread th;
+        int64_t want = 0;                // the place to load (3: take_context's; 4: the file's best, found by the worker)
+        int64_t at = -1;                 // the place loaded (-1: none - the prompt is read from its start)
+        bool no_room = false;
+        uint64_t bytes = 0;
+        double read_ms = 0, up_ms = 0, grow_ms = 0, copy_ms = 0, work_ms = 0;
+    };
+    bool restore_async = false;                     // SAGUARO_Q36_RESTORE_ASYNC (default on with --batch; 0: the old way)
+    std::vector<std::unique_ptr<Restore>> restores;  // in flight (the serve thread's list)
+    std::vector<char> restoring;                    // per slot: a restore of it is in flight
+    std::unique_ptr<std::atomic<bool>[]> bstop;     // per slot: a BSTOP came (a queued admission's cut; any thread)
+    std::mutex up_mu;                               // one upload at a time (the restore streams are the engines')
     /// Keep the logits of row r of the last forward with session s (its answer was cut after writing `pk`).
     void stash_logits(int s, int r, int32_t pk, Engine* W = nullptr) {
         SessX& x = sx[(size_t) s];
@@ -7023,6 +7078,20 @@ struct Serve {
                          (long long) o.cache_mib, pb.why().c_str(), o.cache_slots, (long long) o.cache_min_free_mib);
         }
         segs = E.seg_table();
+        restoring.assign((size_t) E.n_sess, 0);
+        bstop.reset(new std::atomic<bool>[(size_t) E.n_sess]);
+        for (int b = 0; b < E.n_sess; ++b) bstop[(size_t) b].store(false);
+        {
+            const char* v = std::getenv("SAGUARO_Q36_RESTORE_ASYNC");
+            restore_async = E.n_sess > 1 && !(v && std::atoi(v) == 0);
+        }
+        if (restore_async) {   // the restore streams: the uploads' own, never a captured stream's
+            for (Engine* e : E.all_engines()) {
+                CK(cudaSetDevice(e->dev));
+                if (!e->rst) CK(cudaStreamCreateWithFlags(&e->rst, cudaStreamNonBlocking));
+            }
+            CK(cudaSetDevice(E.dev));
+        }
     }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
@@ -7031,7 +7100,10 @@ struct Serve {
         for (auto it = lines.begin(); it != lines.end();) {
             if (it->rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(it->c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+                if (b >= 0 && b < (int) slots.size()) {
+                    slots[(size_t) b].stop = true;
+                    bstop[(size_t) b].store(true);
+                }
                 it = lines.erase(it);
             } else if (it->rfind("BYIELD", 0) == 0) {   // a read on the control lines gives way at its next chunk
                 if (ctl_req.load()) yield_want.store(std::atoi(it->c_str() + 6));
@@ -7484,7 +7556,7 @@ struct Serve {
         v.swap(pending_saves);
         for (int b : v) {
             if (E.sess[(size_t) b].active) continue;   // (taken again meanwhile: its own end saves it)
-            if (!fetching.empty() && sx[(size_t) b].file == fetching) {   // (that file is being read back: saved after)
+            if (being_read(sx[(size_t) b].file)) {   // (that file is being read back: saved after)
                 pending_saves.push_back(b);
                 continue;
             }
@@ -7790,18 +7862,37 @@ struct Serve {
     /// A conversation into session s, standing at `at` (its end, or one of its restore points); -1: no VRAM / pinned
     /// RAM to back its K/V (the session is left to a fresh read).
     int64_t load_snap(int s, const SL::Snap& sn, int64_t at) {
-        Engine::Sess& ss = E.sess[(size_t) s];
+        if (!put_snap(s, sn, at, false)) return no_room(s, at);
+        commit_snap(s, sn, at);
+        return at;
+    }
+    static const SL::Point* point_at(const SL::Snap& sn, int64_t at) {
         const SL::Point* pt = nullptr;
         for (const SL::Point& p : sn.points)
             if (p.pos == at) pt = &p;
+        return pt;
+    }
+    /// load_snap's copies into session s's buffers (at: its end when no point stands there); false: no room.  `up`: a
+    /// restore's upload on a thread of its own (Engine::xfer's restore streams; times into *t_grow / *t_copy).
+    bool put_snap(int s, const SL::Snap& sn, int64_t& at, bool up, double* t_grow = nullptr, double* t_copy = nullptr) {
+        const SL::Point* pt = point_at(sn, at);
+        uint8_t* data = const_cast<uint8_t*>(sn.data.data());
         if (at == sn.pos || !pt) {
             at = sn.pos;
-            if (!E.xfer(s, false, const_cast<uint8_t*>(sn.data.data()), 0, sn.pos, 0, sn.pos, true, true)) return no_room(s, at);
+            return E.xfer(s, false, data, 0, sn.pos, 0, sn.pos, true, true, up, t_grow, t_copy);
+        }
+        if (!E.xfer(s, false, data, 0, sn.pos, 0, at, false, true, up, t_grow, t_copy)) return false;
+        E.xfer(s, false, const_cast<uint8_t*>(pt->small.data()), at, at, at, at, true, false, up, t_grow, t_copy);
+        return true;
+    }
+    /// load_snap's bookkeeping (the serve thread): session s holds the conversation's first `at` tokens (put_snap's).
+    void commit_snap(int s, const SL::Snap& sn, int64_t at) {
+        Engine::Sess& ss = E.sess[(size_t) s];
+        const SL::Point* pt = point_at(sn, at);
+        if (at == sn.pos || !pt) {
             ss.rdelta = sn.rdelta;
             ss.ple_prev = sn.ple;
         } else {
-            if (!E.xfer(s, false, const_cast<uint8_t*>(sn.data.data()), 0, sn.pos, 0, at, false, true)) return no_room(s, at);
-            E.xfer(s, false, const_cast<uint8_t*>(pt->small.data()), at, at, at, at, true, false);
             ss.rdelta = pt->rdelta;
             ss.ple_prev = pt->ple;
         }
@@ -7813,7 +7904,6 @@ struct Serve {
         for (const SL::Point& p : sn.points)
             if (p.pos <= at) x.checks.push_back(p);
         if (s == E.cur) E.load_cur();
-        return at;
     }
     /// Session s back to its own restore point `p` (the cells below it are still its own).
     void load_own_point(int s, int64_t p) {
@@ -8094,7 +8184,7 @@ struct Serve {
             std::fprintf(stderr, "saguaro serve: conversation cache: restored %lld tokens (live) in %.1f ms; parked=%zu bytes=%llu; "
                          "slot=%d (park of the slot's own %.0f ms, load %.0f ms: host K/V backed %.0f ms, copied %.0f ms; "
                          "pinned chunks pooled %zu)\n", (long long) b.at, ms, parked.size(), (unsigned long long) parked_bytes, s,
-                         disp_ms, load_ms, E.xfer_grow_ms, E.xfer_copy_ms, E.pin_pool.size());
+                         disp_ms, load_ms, E.xfer_grow_ms, E.xfer_copy_ms, E.pooled());
             sess_note("restored", (uint64_t) b.at, p.snap.bytes(), ms, "ram");
             where = "ram";
             return (size_t) b.at;
@@ -8287,7 +8377,8 @@ struct Serve {
             const long b = std::strtol(p, &e1, 10);
             p = e1;
             slot = (int) b;
-            if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
+            if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || restoring[(size_t) b] ||
+                E.n_sess < 2) {
                 std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
                 std::fflush(stdout);
                 return;
@@ -8373,7 +8464,24 @@ struct Serve {
         rhb_slot = adm ? slot : -1;
         int s = adm ? slot : pick_session(ids, ir.imgs);
         const char* where = "none";
-        size_t reuse = take_context(s, adm, ids, ir.imgs, where);
+        // a batch admission whose context is parked or saved: its restore runs on a thread of its own (BQ: the control
+        // lines are the next request's; the admission goes on on the slot's lines once its state is in the slot)
+        std::unique_ptr<Restore> rq;
+        if (adm && !geni && restore_async) rq = std::make_unique<Restore>();
+        const auto tq = Clock::now();
+        size_t reuse = take_context(s, adm, ids, ir.imgs, where, rq.get());
+        if (rq && rq->kind != 0) {
+            restore_start(std::move(rq), s, ids, max_new, smp, tq);
+            return;
+        }
+        admit(s, slot, adm, geni, ids, ir, max_new, smp, reuse, where, nullptr);
+    }
+    /// The rest of a request once its context is in session s (reuse tokens of it, from `where`): the prompt read, the
+    /// first token, the answer (alone) or the slot's start.  q: an admission whose restore ran beside the serve loop - its
+    /// lines are the slot's (BRP / RHB slot= / BRA / BT / BDONE, BRE for a refusal), a BSTOP of the slot its cut.
+    void admit(int s, int slot, bool adm, bool geni, const std::vector<int32_t>& ids, ImgReq& ir, long long max_new,
+               const Sampling& smp, size_t reuse, const char* where, Restore* q) {
+        auto cut_now = [&] { return q ? bstop[(size_t) s].load() : stop.load(); };   // (a queued one: BSTOP <slot>)
         Engine::Sess& ss = E.sess[(size_t) s];
         E.select(s);
         if (reuse == 0) {
@@ -8384,8 +8492,9 @@ struct Serve {
             sx[(size_t) s] = SessX{};
         }
         if (!E.room(s, (int64_t) ids.size())) {   // (the prompt's cells backed before it is read)
-            std::printf("ERR the prompt's K/V (%zu tokens) does not fit in the VRAM left: a shorter prompt, fewer slots "
-                        "(\"parallel\") or less VRAM for the experts (--expert-vram)\n", ids.size());
+            if (q) std::printf("BRE %d ", s);
+            std::printf("%sthe prompt's K/V (%zu tokens) does not fit in the VRAM left: a shorter prompt, fewer slots "
+                        "(\"parallel\") or less VRAM for the experts (--expert-vram)\n", q ? "" : "ERR ", ids.size());
             std::fflush(stdout);
             return;
         }
@@ -8393,7 +8502,8 @@ struct Serve {
         else E.clear_images();
         // where the context came from (the server's request line) and the base this read goes on from (a cut read's
         // continue line reports it)
-        std::printf("INFO ctx_source=%s ctx_reused=%zu ctx_prompt=%zu\nRESUME %zu\n", where, reuse, ids.size(), reuse);
+        std::printf("INFO ctx_source=%s ctx_reused=%zu ctx_prompt=%zu\n", where, reuse, ids.size());
+        if (!q) std::printf("RESUME %zu\n", reuse);   // (the control lines' request only)
         std::fflush(stdout);
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
@@ -8403,7 +8513,7 @@ struct Serve {
         // ys (this admission's own slot, or a free one the server reserved), YIELDED <ys> <tokens> + DONE cancel, and the
         // server sends the prompt again later: it goes on from there (QFN's #656 give-way)
         int yielded = -1;
-        yield_want.store(-1);
+        if (!q) yield_want.store(-1);
         auto t_chunk = Clock::now();   // (the read's own time since the last decode windows: the share's base)
         auto give_way = [&](int ys, int64_t done) -> bool {
             const int64_t at = (int64_t) reuse + done;
@@ -8438,9 +8548,11 @@ struct Serve {
             // live read rate between the PP lines (a 4096-token chunk takes seconds)
             E.on_beat = [&](int64_t bd, int64_t tok0, int T, int li, int ln) {
                 const double rms = std::max(0.0, ms_since(t0) - beside_ms);
-                std::printf("RHB rid=0 stage=read done=%lld new=%lld reused=%zu pass=%d/%d ms=%.0f stage_ms=0 pos0=%lld chunk=%d\n",
+                char sl[24] = "";
+                if (q) std::snprintf(sl, sizeof sl, " slot=%d", s);   // (a queued admission's: on its slot's lines)
+                std::printf("RHB rid=0 stage=read done=%lld new=%lld reused=%zu pass=%d/%d ms=%.0f stage_ms=0 pos0=%lld chunk=%d%s\n",
                             (long long) (got + bd), (long long) fresh, reuse, li, ln, rms,
-                            tok0 < 0 ? -1ll : (long long) (reuse + got + tok0), T);
+                            tok0 < 0 ? -1ll : (long long) (reuse + got + tok0), T, sl);
                 std::fflush(stdout);
             };
             const int64_t k = E.process(ids.data() + at, end - at, [&](int64_t d) -> bool {
@@ -8449,8 +8561,12 @@ struct Serve {
                 const int64_t shown = got + std::min(d, E.beat_done);
                 const double read_ms = std::max(0.0, ms_since(t0) - beside_ms);
                 // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
-                std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) shown, (long long) fresh,
-                            ms_since(t0), (double) shown / std::max(1e-9, ms_since(t0) / 1000.0), (long long) shown, read_ms);
+                if (q)   // BRP <slot> <done> <total> <ms> <tok/s>
+                    std::printf("BRP %d %lld %lld %.0f %.1f\n", s, (long long) shown, (long long) fresh, ms_since(t0),
+                                (double) shown / std::max(1e-9, ms_since(t0) / 1000.0));
+                else
+                    std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) shown, (long long) fresh,
+                                ms_since(t0), (double) shown / std::max(1e-9, ms_since(t0) / 1000.0), (long long) shown, read_ms);
                 std::fflush(stdout);
                 if (beside.on()) {
                     // (the beside thread takes the control lines and runs the windows; the slots are its until the join)
@@ -8472,8 +8588,8 @@ struct Serve {
                 } else {
                     poll_control();
                 }
-                if (stop.load() && done < fresh) { cancelled = true; return false; }
-                const int ys = yield_want.exchange(-1);
+                if (cut_now() && done < fresh) { cancelled = true; return false; }
+                const int ys = q ? -1 : yield_want.exchange(-1);
                 if (ys >= 0 && done < fresh) {
                     std::unique_lock<std::mutex> lk(beside_mu, std::defer_lock);   // (give_way reads the slots)
                     if (beside.on()) {
@@ -8525,10 +8641,18 @@ struct Serve {
             std::fprintf(stderr, "saguaro serve: the prompt read gives way at %lld of %zu tokens; slot %d holds it\n",
                          (long long) (reuse + got), ids.size(), yielded);
         const double prompt_ms = ms_since(t0);
-        if (fresh > 0)   // the read's exact figures (QFN's RDONE): what the server's read tok/s is booked on
+        if (fresh > 0 && !q)   // the read's exact figures (QFN's RDONE): what the server's read tok/s is booked on
             std::printf("RDONE rid=0 new=%lld ms=%.1f\n", (long long) got, std::max(0.0, prompt_ms - beside_ms));
         char label[24] = "main";
         if (adm) std::snprintf(label, sizeof label, "slot%d", slot);
+        if (cancelled && q) {   // (BSTOP <slot>: the slot keeps what it read, G10's kept=)
+            bstop[(size_t) s].store(false);
+            slots[(size_t) s].stop = false;
+            std::printf("BRA %d 0 cancel kept=%zu\n", s, ss.live.size());
+            std::fflush(stdout);
+            save_turn(s, label);
+            return;
+        }
         if (cancelled) {
             if (yielded >= 0) std::printf("YIELDED %d %lld\n", yielded, (long long) (reuse + got));
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
@@ -8573,14 +8697,22 @@ struct Serve {
                 E.host_logits(lg);
                 nx = sample(lg, smp, hist, rng);
             }
-            std::printf("T %d\n", nx);
+            if (!q) std::printf("T %d\n", nx);   // (a queued one: its BT after the BRA below)
             ++produced;
             hist.push_back(nx);
-            const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
+            const char* fin = is_eos(nx) ? "stop" : cut_now() ? "cancel" : max_new <= 1 ? "length"
                               : !E.room(E.cur, E.pos + 1) ? "length" : nullptr;
             const bool cont = fin == nullptr;
-            std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                        ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
+            if (q) {   // the slot's start (BRA 1), its first token a BT of the slot's own; BDONE when that token ends it
+                const double read_ms = std::max(0.0, prompt_ms - beside_ms);
+                std::printf("BRA %d 1 prompt=%zu reused=%zu read_ms=%.1f wait_ms=%.1f\nBT %d %d\n", s, ids.size(), reuse,
+                            read_ms, std::max(0.0, ms_since(q->t0) - read_ms), s, nx);
+                if (!cont) std::printf("BDONE %d 1 %s %.1f\n", s, fin, ms_since(q->t0));
+                bstop[(size_t) s].store(false);
+            } else {
+                std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
+                            ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
+            }
             if (cont) {
                 Slot& sl = slots[(size_t) slot];
                 sl = Slot{};
@@ -8595,7 +8727,7 @@ struct Serve {
                 ss.active = true;
                 ++n_active;
             }
-            std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
+            if (!q) std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
             if (fin != nullptr && std::strcmp(fin, "cancel") == 0) stash_logits(s, 0, nx);
             if (!cont) save_turn(s, label);
@@ -8776,7 +8908,10 @@ struct Serve {
             if (line.empty()) continue;
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+                if (b >= 0 && b < (int) slots.size()) {
+                    slots[(size_t) b].stop = true;
+                    bstop[(size_t) b].store(true);
+                }
             } else if (line.rfind("BYIELD", 0) == 0) {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
