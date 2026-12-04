@@ -2511,13 +2511,14 @@ has reason to touch. Rows that change the model's tokens say so; the rest are ex
 | `--cpu-threads N` (`--pool-workers N`) | 0 (the pool's own) | the CPU expert pool's threads |
 | `--hybrid-rows N` | 128 | the hybrid mode's row batch the expert placement works with |
 | `--session-dir DIR` | unset | the folder every finished turn is appended to (the setup writes the model's `var/sessions`) |
-| `--session-dir-gib N` | 64 | the folder's size cap |
+| `--session-dir-gib N\|auto` | auto | the folder's size cap; `auto`: the folder's bytes + the free space on its disk, less 16 GB kept free, re-evaluated at each save (space freed while running is used; the log's `session dir cap` line says what it came from); `N` (GiB) is the limit you set - held to it, so you control how much disk the saves fill; it stops short of `N` only if the disk would otherwise go below the same 16 GB free |
+| `--session-dir-no-reserve` | off | keep nothing free on the disk for the cap above (the default keeps 16 GB): the saves may fill the disk up to `N` / its free space |
 | `--session-dir-files N` | 64 | the folder's file count cap |
 | `--session-dir-days N` | 7 | the folder's age cap |
 | `--session-dir-exit-s S` | 10.0 | the seconds a stop waits for the last saves |
-| `--conversation-cache-mib M\|auto` | auto | the RAM cache of displaced conversations; `auto`: from the RAM free once the model is loaded, up to 8192 (the setup writes `auto` with a 1024-token floor) |
-| `--conversation-cache-slots N` | 4 | the cache's conversation count |
-| `--conversation-cache-min-free-mib M` | 2560 | the cache's floor of free RAM |
+| `--conversation-cache-mib M\|auto` | auto | the RAM cache of displaced conversations; `auto`: 2/3 of (MemAvailable once the model is loaded - the RAM floor - what the live sessions' pinned K/V may still grow by, 128K tokens each with `--kv-resident`); the log's `conversation cache:` line says the figures (the setup writes `auto` with a 1024-token floor) |
+| `--conversation-cache-slots N` | 64 | the cache's conversation count |
+| `--conversation-cache-min-free-mib M` | 2560 (`auto`: at least 4 GiB and 1/16 of the RAM) | the cache's floor of free RAM: under it the least recently used parked conversations are released (at a park and at each request) |
 | `--conversation-cache-min-tokens N` | 0 | shorter conversations are neither parked nor cached |
 | `--turn-token ID` | 248045 (`<\|im_start\|>`) | the token a turn boundary is looked for at |
 | `--tail-role-token ID` | -1 | the role token a saved tail is cut at |
@@ -2538,6 +2539,9 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_DRAFT_VOCAB` | -1 | the environment form of `--draft-vocab N` |
 | `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
 | `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |
+| `SAGUARO_Q36_PIN_POOL_MIB` | 2048 | MiB a card of pinned K/V chunks (`--kv-resident`'s host copy) a new conversation's trim keeps for the next restore instead of freeing them: a conversation restored from RAM or disk takes them instead of pinning new ones; `0`: off (freed as before) |
+| `SAGUARO_Q36_COPY_THREADS` | 8 | threads a park's / restore's host K/V copy runs on (past 64 MiB); `1`: one memcpy |
+| `SAGUARO_Q36_RESTORE_BESIDE` | 1 | a saved conversation read back from `--session-dir` is read on a thread of its own while the other slots' decode windows go on (only its request waits); `0`: read on the engine's thread (everything waits). The same bytes either way |
 | `SAGUARO_Q36_READ_WINDOWS` | 1 | decode windows the other slots take between two chunks of a prompt read (0 to 64; more gives the decoding slots more of the time a read takes) |
 | `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
 | `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead) |

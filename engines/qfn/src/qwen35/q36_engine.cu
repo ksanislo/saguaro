@@ -39,6 +39,7 @@
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/session_folder.hpp"
 #include "strata/qwen35/session_log.hpp"
+#include "strata/qwen35/session_cache.hpp"
 #include "q36_kernels.cuh"
 #include "q36_serve_wire.hpp"
 #if defined(SAGUARO_Q36_CPU_POOL)
@@ -2235,6 +2236,11 @@ struct HostKv {
     uint8_t** d_tab = nullptr;
     size_t chunk_bytes = 0;
     int hsh = 14;
+    // the engine's pinned chunks a trim gave back (up to pool_max): a restored conversation takes them instead of
+    // pinning new ones (cudaHostAlloc, the bulk of a restore's time).  Their old bytes are never read: the cells past a
+    // session's position are written before they are read, as in the first chunk every conversation keeps.
+    std::vector<uint8_t*>* pool = nullptr;
+    size_t pool_max = 0;
     HostKv() = default;
     HostKv(const HostKv&) = delete;
     HostKv& operator=(const HostKv&) = delete;
@@ -2262,7 +2268,10 @@ struct HostKv {
         for (size_t k = 0; k < chunks.size() && ((int64_t) k << hsh) < n; ++k) {
             if (chunks[k]) continue;
             uint8_t* h = nullptr;
-            if (cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            if (pool && !pool->empty()) {
+                h = pool->back();
+                pool->pop_back();
+            } else if (cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
@@ -2277,7 +2286,8 @@ struct HostKv {
     void trim(int64_t n) {
         for (size_t k = 0; k < chunks.size(); ++k) {
             if (!chunks[k] || ((int64_t) k << hsh) < n) continue;
-            CK(cudaFreeHost(chunks[k]));
+            if (pool && pool->size() < pool_max) pool->push_back(chunks[k]);
+            else CK(cudaFreeHost(chunks[k]));
             chunks[k] = nullptr;
             uint8_t* z = nullptr;
             CK(cudaMemcpy(d_tab + k, &z, sizeof(z), cudaMemcpyHostToDevice));
@@ -2791,6 +2801,14 @@ struct Engine {
         if (m->q4) ss.store->pools.init((uint64_t) kvf.pool, ((int64_t) ctx + 2 * kVerify) / g.idx_block + 2, vmm);
         if (kvf.win) {   // the spill: the host copy and the page tables
             ss.store->host.init((uint64_t) kvf.cell, (int64_t) ctx + 2 * kVerify, kvf.hsh);
+            {   // SAGUARO_Q36_PIN_POOL_MIB (2048 a card; 0: off): the pinned chunks kept for the next restore
+                static const long long pool_mib = [] {
+                    const char* v = std::getenv("SAGUARO_Q36_PIN_POOL_MIB");
+                    return v && *v ? std::max(0LL, std::atoll(v)) : 2048LL;
+                }();
+                ss.store->host.pool = &pin_pool;
+                ss.store->host.pool_max = (size_t) (((uint64_t) pool_mib << 20) / std::max<size_t>(1, ss.store->host.chunk_bytes));
+            }
             const size_t n_att = (size_t) std::count_if(att_off.begin(), att_off.end(), [](long long o) { return o >= 0; });
             ss.store->pt_ints = n_att * (size_t) pt_blocks();
             CK(cudaMalloc((void**) &ss.store->pt, ss.store->pt_ints * 4));
@@ -2856,6 +2874,8 @@ struct Engine {
             if (cells == 0) kv_forget(s);
         }
     }
+    mutable std::vector<uint8_t*> pin_pool;   // (HostKv::pool: this card's pinned chunks given back, all sessions')
+    double xfer_grow_ms = 0, xfer_copy_ms = 0;   // the last xfer's parts (the restore line says them)
     /// The spill: session s's page tables forget every block (a new conversation, or a copied one): the slots that
     /// held them are taken again as any other (their owner entries no longer name them).
     void kv_forget(int s) {
@@ -5321,14 +5341,20 @@ struct Engine {
     }
     /// Host bytes <-> a spilled session's records of cells [lo, hi) (the chunks, 1 << hsh cells each).
     static void host_cells(HostKv& hk, uint64_t unit, uint8_t* buf, int64_t lo, int64_t hi, bool to_buf) {
+        std::vector<SL::CopyJob> jobs;   // (a long conversation's GBs: copied on several threads, the same bytes)
         for (int64_t c = lo; c < hi;) {
             const int64_t k = c >> hk.hsh, end = std::min<int64_t>(hi, (k + 1) << hk.hsh);
             uint8_t* src = hk.chunks[(size_t) k] + (size_t) (c - (k << hk.hsh)) * unit;
             uint8_t* b = buf + (size_t) (c - lo) * unit;
-            if (to_buf) std::memcpy(b, src, (size_t) (end - c) * unit);
-            else std::memcpy(src, b, (size_t) (end - c) * unit);
+            if (to_buf) jobs.push_back({b, src, (size_t) (end - c) * unit});
+            else jobs.push_back({src, b, (size_t) (end - c) * unit});
             c = end;
         }
+        static const unsigned threads = [] {   // SAGUARO_Q36_COPY_THREADS (8; 1: one memcpy as before)
+            const char* v = std::getenv("SAGUARO_Q36_COPY_THREADS");
+            return (unsigned) (v && *v ? std::max(1, std::min(64, std::atoi(v))) : 8);
+        }();
+        SL::par_copy(jobs, threads);
     }
     /// The spill: engine d's VRAM ring of session s holds cells [max(0, hi - ring), hi) again (from the host copy), and
     /// its page tables forget every block (the slots are read again as a step selects).
@@ -5350,7 +5376,10 @@ struct Engine {
     /// cells [lo, hi) (`runs`) and the fixed blocks (`fixed`).  Into the device: the K / V backed to hi first (false: no
     /// VRAM or pinned RAM for it - nothing was copied).
     bool xfer(int s, bool to_host, uint8_t* host, int64_t blo, int64_t bhi, int64_t lo, int64_t hi, bool fixed, bool runs) {
+        xfer_grow_ms = xfer_copy_ms = 0;
+        const auto tg = std::chrono::steady_clock::now();
         if (!to_host && runs && hi > 0 && !grow_sess(s, hi + 1)) return false;
+        xfer_grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count();
         std::vector<DevSeg> v;
         state_segs(s, v);
         if (to_host) sync_all();   // (the host copy is written by the kernels)
@@ -5366,7 +5395,9 @@ struct Engine {
                 const size_t hpitch = (size_t) ((g.kind == 0 ? 1 : SL::seg_units(g, bhi) - b0) * g.unit);
                 uint8_t* h = host + off + (g.kind == 0 ? 0 : (u0 - b0) * g.unit);
                 if (d.hk) {   // (rows == 1, per == 1: units are cells)
+                    const auto tc = std::chrono::steady_clock::now();
                     host_cells(*d.hk, g.unit, h, (int64_t) u0, (int64_t) u1, to_host);
+                    xfer_copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
                     if (!to_host) d.e->ring_from_host(s, hi);
                 } else {
                     uint8_t* dv = d.p + (g.kind == 0 ? 0 : u0 * g.unit);
@@ -6355,26 +6386,30 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
 /// turn is saved to (--session-dir, -gib / -files / -days / -exit-s), the restore points a prompt read stops for (the
 /// turn boundary: the prompt's last --turn-token; SAGUARO_CACHE_MESSAGE_BOUNDARY=1 also the message before it).
 struct SaveOpts {
-    int64_t cache_mib = -1;   // -1: from the free RAM once loaded (up to 8192), 0: off
-    int cache_slots = 4;
+    int64_t cache_mib = -1;   // -1: from the free RAM once loaded (session_cache.hpp park_budget_auto), 0: off
+    int cache_slots = 64;
     int64_t cache_min_free_mib = 2560, cache_min_tokens = 0;
     std::string dir;
-    int64_t dir_gib = 64;
+    int64_t dir_gib = -1;     // -1: from the disk's free space, re-evaluated at each eviction (session_cache.hpp dir_cap)
+    bool dir_no_reserve = false;   // --session-dir-no-reserve: keep nothing free (the default keeps 16 GB)
     int dir_files = 64, dir_days = 7;
     double exit_s = 10.0;
     int64_t turn_token = 248045, tail_role = -1;   // <|im_start|>
     bool turn_point = true, msg_point = false;
 };
 
-/// MemAvailable in MiB (-1 where the host does not say).
-long long host_free_mib() {
+/// MemAvailable (`total`: MemTotal) in MiB (-1 where the host does not say).
+long long host_free_mib(long long* total = nullptr) {
+    if (total) *total = -1;
 #if defined(__linux__)
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (!f) return -1;
     char line[256];
     long long kb = -1;
-    while (std::fgets(line, sizeof line, f))
+    while (std::fgets(line, sizeof line, f)) {
+        if (total && std::strncmp(line, "MemTotal:", 9) == 0) *total = std::atoll(line + 9) >> 10;
         if (std::strncmp(line, "MemAvailable:", 13) == 0) { kb = std::atoll(line + 13); break; }
+    }
     std::fclose(f);
     return kb < 0 ? -1 : kb >> 10;
 #else
@@ -6469,9 +6504,21 @@ struct Serve {
 
     explicit Serve(Engine& e, const SaveOpts& so = {}) : E(e), slots((size_t) e.n_sess), sx((size_t) e.n_sess), o(so) {
         if (const char* v = std::getenv("SAGUARO_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
-        if (o.cache_mib < 0) {   // QFN's rule: from the RAM free now that the model is loaded, up to 8192
-            const long long fr = host_free_mib();
-            o.cache_mib = fr < 0 ? 4096 : std::min<int64_t>(8192, fr / 2);
+        if (o.cache_mib < 0) {   // from the RAM free now that the model is loaded (session_cache.hpp)
+            long long tot = -1;
+            const long long fr = host_free_mib(&tot);
+            // the live sessions' host K/V (the spill's pinned copies) may still grow: up to 128K tokens each kept back
+            int64_t live = 0;
+            if (E.sess[0].store && E.sess[0].store->host.present()) {
+                uint64_t kbt = 0;
+                for (Engine* e : E.all_engines()) kbt += e->cell_bytes();
+                live = (int64_t) (((uint64_t) E.n_sess * (uint64_t) std::min(E.ctx, 131072) * kbt) >> 20);
+            }
+            const SL::ParkBudget pb = SL::park_budget_auto(fr, tot, o.cache_min_free_mib, live);
+            o.cache_mib = pb.mib;
+            o.cache_min_free_mib = pb.floor_mib;
+            std::fprintf(stderr, "saguaro serve: conversation cache: %lld MiB (auto: %s), up to %d conversations; RAM floor %lld MiB\n",
+                         (long long) o.cache_mib, pb.why().c_str(), o.cache_slots, (long long) o.cache_min_free_mib);
         }
         segs = E.seg_table();
     }
@@ -6935,6 +6982,10 @@ struct Serve {
         v.swap(pending_saves);
         for (int b : v) {
             if (E.sess[(size_t) b].active) continue;   // (taken again meanwhile: its own end saves it)
+            if (!fetching.empty() && sx[(size_t) b].file == fetching) {   // (that file is being read back: saved after)
+                pending_saves.push_back(b);
+                continue;
+            }
             char label[24];
             std::snprintf(label, sizeof label, "slot%d", b);
             save_turn(b, label);
@@ -7239,11 +7290,18 @@ struct Serve {
         if (o.cache_mib == 0 || ss.live.empty() || (int64_t) ss.live.size() != ss.pos) return;
         if ((int64_t) ss.live.size() < o.cache_min_tokens) return;
         const uint64_t pb = SL::payload_bytes(segs, 0, ss.pos) + points_below(s, ss.pos).size() * SL::fixed_bytes(segs);
+        // the RAM floor: the least recently used parked conversations give their RAM back first (they are on disk too
+        // with --session-dir); this one is not parked only when even that leaves too little
         const long long fr = host_free_mib();
-        if (fr >= 0 && fr - (long long) (pb >> 20) < o.cache_min_free_mib) {
-            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor: %lld MiB free, %lld MiB kept free)\n",
-                         fr, (long long) o.cache_min_free_mib);
-            return;
+        if (fr >= 0) {
+            long long have = fr;
+            while (!parked.empty() && have - (long long) (pb >> 20) < o.cache_min_free_mib)
+                have += (long long) (drop_lru("pressure") >> 20);
+            if (have - (long long) (pb >> 20) < o.cache_min_free_mib) {
+                std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor: %lld MiB free, %lld MiB kept "
+                             "free)\n", have, (long long) o.cache_min_free_mib);
+                return;
+            }
         }
         if (o.cache_mib > 0 && pb > ((uint64_t) o.cache_mib << 20)) {
             std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%llu MiB is over the %lld MiB budget)\n",
@@ -7251,15 +7309,8 @@ struct Serve {
             return;
         }
         while (!parked.empty() && ((o.cache_slots > 0 && parked.size() >= (size_t) o.cache_slots) ||
-                                   (o.cache_mib > 0 && parked_bytes + pb > ((uint64_t) o.cache_mib << 20)))) {
-            size_t old = 0;
-            for (size_t i = 1; i < parked.size(); ++i)
-                if (parked[i].used < parked[old].used) old = i;
-            sess_note("dropped", parked[old].snap.tokens.size(), parked[old].snap.bytes(), 0, "budget");
-            parked_bytes -= parked[old].snap.bytes();
-            parked.erase(parked.begin() + (long) old);
-            ++park_evictions;
-        }
+                                   (o.cache_mib > 0 && parked_bytes + pb > ((uint64_t) o.cache_mib << 20))))
+            drop_lru("budget");
         const auto t0 = Clock::now();
         Parked p;
         try {
@@ -7283,6 +7334,27 @@ struct Serve {
                      (unsigned long long) park_evictions, s);
         sess_note("parked", ss.live.size(), p.snap.bytes(), ms, "ram");
         parked.push_back(std::move(p));
+    }
+    /// The least recently used parked conversation goes (its RAM back to the host); its bytes.
+    uint64_t drop_lru(const char* why) {
+        if (parked.empty()) return 0;
+        size_t old = 0;
+        for (size_t i = 1; i < parked.size(); ++i)
+            if (parked[i].used < parked[old].used) old = i;
+        const uint64_t b = parked[old].snap.bytes();
+        sess_note("dropped", parked[old].snap.tokens.size(), b, 0, why);
+        parked_bytes -= b;
+        parked.erase(parked.begin() + (long) old);
+        ++park_evictions;
+        return b;
+    }
+    /// The host is under the RAM floor (the live conversations' K/V grew, another process): parked conversations go,
+    /// least recently used first, until it is not.
+    void relieve_ram() {
+        if (parked.empty() || o.cache_mib == 0) return;
+        long long fr = host_free_mib();
+        if (fr < 0) return;
+        while (!parked.empty() && fr < o.cache_min_free_mib) fr += (long long) (drop_lru("pressure") >> 20);
     }
     /// Session s's conversation is about to be replaced: parked unless the prompt continues it (its end or a point).
     void displace(int s, const std::vector<int32_t>& ids, const std::vector<SL::Img>& req) {
@@ -7410,7 +7482,10 @@ struct Serve {
             parked.erase(parked.begin() + b.idx);
             parked_bytes -= p.snap.bytes();
             displace(s, ids, req);
+            const double disp_ms = ms_since(t0);
+            const auto tl = Clock::now();
             b.at = load_snap(s, p.snap, b.at);
+            const double load_ms = ms_since(tl);
             if (p.lg_at == b.at) {
                 sx[(size_t) s].lg = std::move(p.lg);
                 sx[(size_t) s].lg_pick = p.lg_pick;
@@ -7432,7 +7507,9 @@ struct Serve {
             }
             const double ms = ms_since(t0);
             std::fprintf(stderr, "saguaro serve: conversation cache: restored %lld tokens (live) in %.1f ms; parked=%zu bytes=%llu; "
-                         "slot=%d\n", (long long) b.at, ms, parked.size(), (unsigned long long) parked_bytes, s);
+                         "slot=%d (park of the slot's own %.0f ms, load %.0f ms: host K/V backed %.0f ms, copied %.0f ms; "
+                         "pinned chunks pooled %zu)\n", (long long) b.at, ms, parked.size(), (unsigned long long) parked_bytes, s,
+                         disp_ms, load_ms, E.xfer_grow_ms, E.xfer_copy_ms, E.pin_pool.size());
             sess_note("restored", (uint64_t) b.at, p.snap.bytes(), ms, "ram");
             where = "ram";
             return (size_t) b.at;
@@ -7440,7 +7517,7 @@ struct Serve {
         // saved: read back whole, then from its end or the point the index named (the file decides again)
         const std::string name = fname;
         SL::Snap sn;
-        if (name.empty() || !folder->fetch(name, sn)) return 0;
+        if (name.empty() || !fetch_beside(name, sn)) return 0;
         std::vector<int64_t> pts;
         for (const SL::Point& p : sn.points) pts.push_back(p.pos);
         const int64_t at = SL::best_place(sn.tokens, sn.imgs, sn.pos, pts, ids, req);
@@ -7459,6 +7536,47 @@ struct Serve {
         sess_note("restored", (uint64_t) at, sn.bytes(), ms, "disk");
         where = "disk";
         return (size_t) at;
+    }
+
+    /// A saved conversation read back from disk (Folder::fetch: seconds for a long one) on a thread of its own while the
+    /// decode windows of the slots go on: only the request that wants it waits.  The bytes land in host RAM; the
+    /// caller loads them into the session (load_snap) - the same bytes the read on this thread gave, the same state.
+    /// SAGUARO_Q36_RESTORE_BESIDE=0: read on this thread (everything waits, the old way).
+    std::string fetching;   // the file being read back (its slot's turn saves wait for it)
+    int rhb_slot = -1;      // the batch slot the request reads into (its heartbeat's slot=), -1 on the control lines
+    bool fetch_beside(const std::string& name, SL::Snap& sn) {
+        static const bool beside = [] {
+            const char* v = std::getenv("SAGUARO_Q36_RESTORE_BESIDE");
+            return !(v && std::atoi(v) == 0);
+        }();
+        if (!beside || n_active == 0) return folder->fetch(name, sn);
+        const auto t0 = Clock::now();
+        fetching = name;
+        bool ok = false;
+        long long windows = 0;
+        {
+            SL::Beside<bool> job([this, &name, &sn] { return folder->fetch(name, sn); });
+            auto beat = Clock::now();
+            windows = SL::run_beside(job, [&] {
+                if (ms_since(beat) >= 1000.0) {   // (the request's heartbeat: its context is being staged in)
+                    beat = Clock::now();
+                    const double ms = ms_since(t0);
+                    char sl[24] = "";
+                    if (rhb_slot >= 0) std::snprintf(sl, sizeof sl, " slot=%d", rhb_slot);
+                    std::printf("RHB rid=0 stage=stage done=0 new=0 reused=0 pass=0/1 ms=%.1f stage_ms=%.1f%s\n", ms, ms, sl);
+                    std::fflush(stdout);
+                }
+                if (n_active == 0) return false;
+                window();
+                return true;
+            });
+            ok = job.get();
+        }
+        pipe_drain();   // (the request goes on as it began: no window in flight)
+        fetching.clear();
+        std::fprintf(stderr, "saguaro serve: read a saved conversation back in %.1f s beside %lld decode windows%s\n",
+                     ms_since(t0) / 1000.0, windows, ok ? "" : " (failed)");
+        return ok;
     }
 
     /// The restore points a prompt read over [from, n) stops for: the turn boundary (its last --turn-token, the start
@@ -7666,6 +7784,8 @@ struct Serve {
         } ctl_hold{ctl_req};
         // ---- the session: the held state continues when the request extends it (the recurrent state cannot step back):
         // a session's end or one of its restore points, a parked conversation, a saved one (take_context)
+        relieve_ram();
+        rhb_slot = adm ? slot : -1;
         int s = adm ? slot : pick_session(ids, ir.imgs);
         const char* where = "none";
         size_t reuse = take_context(s, adm, ids, ir.imgs, where);
@@ -7953,7 +8073,10 @@ struct Serve {
                 folder->id = ident;
                 folder->segs = segs;
                 folder->lim = limits();
-                folder->max_bytes = (uint64_t) std::max<int64_t>(1, o.dir_gib) << 30;
+                folder->fixed_bytes = o.dir_gib > 0 ? (uint64_t) o.dir_gib << 30 : 0;   // (-1: the disk decides)
+                folder->keep_bytes = o.dir_no_reserve ? 0 : strata::qwen35::sess::kDirKeepFree;
+                folder->max_bytes = o.dir_gib > 0 ? folder->fixed_bytes : 64ull << 30;
+                folder->cap_from_disk = true;
                 folder->max_files = (size_t) std::max(1, o.dir_files);
                 folder->max_age_s = 86400.0 * std::max(1, o.dir_days);
                 folder->open();
@@ -8062,7 +8185,13 @@ int serve(Engine& E, const SaveOpts& so, const std::string& model, const std::st
     Serve sv(E, so);
     sv.o_model = model;
     sv.o_mtp = mtp;
-    return sv.run();
+    const int rc = sv.run();
+    // the end, right away: the stdin reader (detached) sits in a read of a pipe the server may keep open, holding stdin's
+    // lock, and exit() takes every stdio lock (glibc 2.41: the engine hung after QUIT until killed) - the saves are
+    // written (finish), stdout / stderr are flushed here, the driver frees the cards
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(rc);
 }
 
 }  // namespace
@@ -8140,7 +8269,11 @@ int strata::qwen35::run(int argc, char** argv) {
             }
         }
         else if (a == "--session-dir") saves.dir = next();
-        else if (a == "--session-dir-gib") saves.dir_gib = std::max<int64_t>(1, std::atoll(next().c_str()));
+        else if (a == "--session-dir-gib") {
+            const std::string v = next();
+            saves.dir_gib = v == "auto" ? -1 : std::max<int64_t>(1, std::atoll(v.c_str()));
+        }
+        else if (a == "--session-dir-no-reserve") saves.dir_no_reserve = true;
         else if (a == "--session-dir-files") saves.dir_files = std::max(1, std::atoi(next().c_str()));
         else if (a == "--session-dir-days") saves.dir_days = std::max(1, std::atoi(next().c_str()));
         else if (a == "--session-dir-exit-s") saves.exit_s = std::max(0.0, std::atof(next().c_str()));
