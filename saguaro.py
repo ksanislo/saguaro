@@ -10045,9 +10045,9 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
              "routes - expect slow answers (a smaller quant or context avoids it)")
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "") +
        f" (q8_0 K/V, {Q4F.metal_kv_gib(m, ctx):.1f} GB made at load)")
-    # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.7
-    # tok/s against 49.9 with none (2 drafts: 56.2, 3: 51.5); only with every expert on the GPU (a CPU expert's verify row
-    # costs about a token); a quant without the block (its own drafter file) stays undrafted here
+    # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.6
+    # tok/s against 49.8 with none (2 drafts: 57.4, 3: 50.9: a verify row costs ~8 ms there); only with every expert on
+    # the GPU (CPU experts make a verify row dearer); a quant without the block (its own drafter file) stays undrafted
     draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
         not qwen4_mtp_separate(m, q)
     ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: not on the Mac yet")
