@@ -10019,7 +10019,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     """A Qwen4 MoE on a Mac (saguaro-qwen4-metal), steps 2-9: the model and quant (tools/qwen4_fit.py's Metal fit: the
     dense weights, the K/V and buffers in Metal's share of the memory, as many layers' experts as the rest holds, the
     others computed on the CPU from the mmap, the n-gram table read on demand), the context, the engine, the files,
-    the tokenizer, the config.  No drafting, pictures or saved conversations on the Mac yet."""
+    the tokenizer, the config (saved conversations: --session-dir, the RAM cache).  No drafting or pictures on the Mac yet."""
     inst = prev.get("installer") or {}
     step(2, "your choices")
     ram = mem_gb()[0]
@@ -10057,7 +10057,9 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0"]
+    # saved conversations as the q36 driver's: every turn on disk (var/sessions), a displaced conversation parked in RAM
+    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(d / "var" / "sessions"),
+            "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     par = getattr(a, "parallel", None) or old.get("parallel") or 1
     inst2 = {"family": "qfn", "engine": "saguaro-qwen4-metal", "qwen4_model": m, "qwen4_quant": q}
