@@ -1781,6 +1781,12 @@ struct Engine {
         const auto& g = mm.g;
         return want && g.head_dim % kQ8Group == 0 && g.head_dim <= 256 && (!mm.q4 || g.idx_key_dim % kQ8Group == 0);
     }
+    /// The cells the expert placement keeps VRAM for by default: Qwen4 the context up to 35 % of the card (tools/qwen4_fit.py
+    /// KV_SHARE: the setup's context default fits in it), Qwen3.6 every session's whole context (its carve before).
+    static int64_t kv_hold_default(const Model& mm, int64_t ctx_, size_t total_vram, uint64_t cell, int sessions) {
+        if (!mm.q4) return ctx_ * std::max(1, sessions);
+        return std::min<int64_t>(ctx_, (int64_t) (0.35 * (double) total_vram / (double) std::max<uint64_t>(1, cell)));
+    }
     /// Bytes a cell of a session's cache costs (its record and its share of a pooled block row).
     uint64_t cell_bytes() const { return (uint64_t) kvf.cell + (m->q4 ? (uint64_t) kvf.pool / (uint64_t) m->g.idx_block : 0); }
 
@@ -2037,13 +2043,12 @@ struct Engine {
         gsets.resize((size_t) n_sess);
         for (Sess& ss : sess) alloc_session(ss);
         {   // the caches are backed as they fill; the expert placement leaves VRAM for kv_hold_cells of them (all sessions
-            // together): SAGUARO_Q36_KV_HOLD=cells, else the context up to 35 % of the card
+            // together): SAGUARO_Q36_KV_HOLD=cells, else kv_hold_default
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
             const uint64_t cb = std::max<uint64_t>(1, cell_bytes());
             const char* hv = std::getenv("SAGUARO_Q36_KV_HOLD");
-            kv_hold_cells = hv ? std::max<int64_t>(0, std::atoll(hv))
-                               : std::min<int64_t>((int64_t) ctx, (int64_t) (0.35 * (double) tot0 / (double) cb));
+            kv_hold_cells = hv ? std::max<int64_t>(0, std::atoll(hv)) : kv_hold_default(*m, ctx, tot0, cb, n_sess);
             kv_hold = (uint64_t) kv_hold_cells * cb;
             const bool vmm = sess[0].store->cells.vmm;
             const std::string how = vmm ? std::string("backed as a conversation fills (virtual memory)")
@@ -4833,8 +4838,8 @@ int strata::qwen35::run(int argc, char** argv) {
         const KvFmt kf = Engine::kv_layout(m, Engine::kv_int8(m), 0, -1);
         const double kv_one = (double) kf.cell + (m.q4 ? (double) kf.pool / (double) m.g.idx_block : 0.0);
         const char* hv = std::getenv("SAGUARO_Q36_KV_HOLD");
-        const double hold = kv_one * (double) (hv ? std::max<long long>(0, std::atoll(hv))
-                                                  : std::min<long long>(ctx, (long long) (0.35 * (double) tot / kv_one)));
+        const double hold = kv_one * (double) (hv ? (int64_t) std::max<long long>(0, std::atoll(hv))
+                                                  : Engine::kv_hold_default(m, ctx, tot, (uint64_t) kv_one, batch));
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve
         const double want = (double) experts + 1.1 * (1ull << 30) + hold;
         const bool fits = expert_slots <= 0 && (expert_vram < 0 ? want <= (double) fr
