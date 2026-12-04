@@ -84,7 +84,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual((q8["repo"], list(q8["files"])), ("ggml-org/Qwen4-35B-A3B-GGUF", ["Qwen4-35B-A3B-Q8_0.gguf"]))
         self.assertEqual(q8["files"]["Qwen4-35B-A3B-Q8_0.gguf"][0], 59402710432)
         self.assertEqual((m["geometry"]["num_experts"], m["geometry"]["num_experts_per_tok"]), (256, 8))
-        self.assertFalse(m["drafting"] or m["pictures"])
+        self.assertTrue(m["drafting"] and not m["pictures"])          # (the runtime driver drafts; no pictures yet)
         self.assertIn("mtp-Qwen4-35B-A3B-Q8_0.gguf", m["mtp"]["files"])
         self.assertIn("mmproj-F16.gguf", m["mmproj"]["files"])
 
@@ -239,8 +239,8 @@ class Ladder(unittest.TestCase):
         self.assertEqual(got, ("35b-a3b", "ud-iq3_xxs"))
         self.assertEqual(rows[default][1], "recommended")
         labels = [r[0] for r in rows]
-        self.assertEqual(labels[4], "UD-Q4_K_XL - 36.2 GB download, for 24 GB cards (~5.7 bits a weight)")
-        self.assertEqual(labels[6], "Q8_0 - 59.4 GB download, the most accurate, experts beside the card in RAM "
+        self.assertEqual(labels[4], "UD-Q4_K_XL - 38.2 GB download, for 24 GB cards (~5.7 bits a weight)")   # (+ the MTP drafter)
+        self.assertEqual(labels[6], "Q8_0 - 61.4 GB download, the most accurate, experts beside the card in RAM "
                                     "(KLD 0.036 (94.0 % same top token, ggml-org's README))")
         self.assertIn("for 8 GB cards", labels[0])
         self.assertEqual(rows[1][1], "all of it on this card")                    # (UD-IQ2_XXS on 16 GB)
@@ -385,15 +385,14 @@ class Setup(unittest.TestCase):
     def test_write_config_runtime_moe_one_gpu(self):
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)
         self.assertEqual(cfg["gpu"], [0])
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--mtp", "3"])   # (blk.40 in the file)
         self.assertEqual(cfg["parallel"], 3)
-        self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
 
-    def test_mtp_file_kept_drafting_off(self):
+    def test_mtp_file_drafts(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, mtp_path=True)
-        self.assertNotIn("--mtp", cfg["args"])                          # ("drafting": false in the catalog)
+        self.assertTrue(cfg["args"][cfg["args"].index("--mtp") + 1].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))
         self.assertTrue(cfg["installer"]["mtp_file"].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))
 
     def test_write_config_compiled(self):
