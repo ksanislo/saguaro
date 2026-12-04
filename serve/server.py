@@ -1223,6 +1223,14 @@ def load_by_name_setting(cfg: dict | None, env=None) -> bool:
     return want and model_management_setting(cfg, env)
 
 
+def pin_model_setting(cfg: dict | None) -> bool:
+    """F6 - the model is pinned: a request that would switch it (llama.cpp's /models/load, a chat's load-by-name, an
+    Ollama-style /api request naming another installed model) is refused with a 409 that names the loaded model; the
+    Models page's own Switch still works (it is the owner's choice).  Off unless the run config has "pin_model": true
+    (--pin-model on the server's command line sets it too); the setup never writes the key."""
+    return bool((cfg or {}).get("pin_model"))
+
+
 def loop_guard_setting(cfg: dict | None, env=None) -> bool:
     """The loop guard (serve/loop_guard.py), on unless SAGUARO_LOOP_GUARD says 0 / off / false / no
     or the run config has "loop_guard": false; the environment, when set, wins over the config."""
@@ -8346,6 +8354,23 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _who(self) -> str:
+            """F6: the client behind this request, for the switch and unload log lines - its address, and its
+            User-Agent when it sends one."""
+            ip = self.client_address[0] if self.client_address else "?"
+            ua = self.headers.get("User-Agent") or ""
+            return f"from {ip}" + (f', User-Agent "{ua}"' if ua else "")
+
+        def _switch_log(self, path, requested, resolved):
+            """F6: every switch says who asked it - the path it came by (Models page / OpenAI load-by-name / Ollama
+            /api), the client's address and User-Agent, the name the request gave and the config it resolved to (the
+            12-04 switches left no trace of the caller)."""
+            print(f"[saguaro] model switch: {path}: {requested} -> {resolved} ({self._who()})", flush=True)
+
+        def _unload_log(self, path, model):
+            """F6: an unload by request says who asked it, like a switch."""
+            print(f"[saguaro] model unload: {path}: {model} ({self._who()})", flush=True)
+
         def _cid_paused(self, req):
             """R122: is this request the one currently paused for a higher priority? Its answer carries the
             conversation id, and the live state says whose turn paused."""
@@ -8466,6 +8491,8 @@ def make_handler(svc: Service):
                 elif state == "unsupported":
                     self._json(400, {"error": {"message": "this engine cannot unload"}})
                 else:
+                    if state == "unloaded":
+                        self._unload_log("Models page", name)
                     self._json(200, {"model": name, "status": {"value": "unloaded"}})
                 return
             if hasattr(svc.engine, "alive") and svc.engine.alive():
@@ -8628,6 +8655,11 @@ def make_handler(svc: Service):
                 return False
             if p.name == run["file"]:
                 return True
+            if getattr(svc, "pin_model", False):
+                self._json(409, {"error": f"{p.name} is installed, but this server is pinned to {run['file']}: a "
+                                          "request cannot switch the model (the Models page's Switch still works; "
+                                          'remove "pin_model": true, or pass no --pin-model, to let requests switch)'})
+                return False
             if not self._mapi_gate(manage=True):
                 return False
             if not getattr(svc, "model_restart", None):
@@ -8637,6 +8669,7 @@ def make_handler(svc: Service):
                     return False
                 try:
                     svc.switch_model(p.name)
+                    self._switch_log("Models page" if load else "Ollama /api", name, p.name)
                 except ValueError as e:
                     self._json(409, {"error": str(e)})
                     return False
@@ -8681,6 +8714,12 @@ def make_handler(svc: Service):
             run = next((m for m in entries if m["running"]), None)
             if hit is None or run is None or hit["file"] == run["file"]:
                 return True                                # (unknown name, or the loaded model by another name)
+            if getattr(svc, "pin_model", False):
+                self._json(409, {"error": {"type": "invalid_request_error", "message":
+                                           f"{hit['file']} is installed, but this server is pinned to {run['file']}: "
+                                           "a request cannot switch the model (the Models page's Switch still works; "
+                                           'remove "pin_model": true, or pass no --pin-model, to let requests switch)'}})
+                return False
             if not self._mapi_gate(manage=True):
                 return False
             if not getattr(svc, "model_restart", None):
@@ -8695,7 +8734,7 @@ def make_handler(svc: Service):
                 except ValueError as e:
                     self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return False
-                print(f"[saguaro] load by name: {run['file']} -> {hit['file']} (requested by a chat)", flush=True)
+                self._switch_log("OpenAI load-by-name", name, hit["file"])
             body = json.dumps({"error": {"type": "overloaded_error", "message":
                                          f"loading model {model_api.public_name(Path(hit['file']))}: Saguaro starts "
                                          "again with it (a big model takes minutes); retry this request, GET "
@@ -8721,9 +8760,12 @@ def make_handler(svc: Service):
             empty = not (req.get("messages") if kind == "chat" else (req.get("prompt") or req.get("images")))
             if empty:                                          # the preload (load) and its unload (keep_alive 0)
                 if ka == 0:
-                    if svc.unload() == "busy":
+                    state = svc.unload()
+                    if state == "busy":
                         self._json(409, {"error": "a request is running or waiting; unload when idle"})
                         return
+                    if state == "unloaded":
+                        self._unload_log("Ollama /api", name)
                     reason = "unload"
                 else:
                     svc.keep_alive_s = ka
@@ -9543,6 +9585,7 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
                     out = svc.switch_model(req.get("file"))
+                    self._switch_log("Models page", req.get("file"), out["to"])
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))
@@ -11310,6 +11353,11 @@ def main() -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
+    ap.add_argument("--pin-model", action="store_true",
+                    help="pin the model that runs: a request that would switch it (llama.cpp's /models/load, a chat's "
+                         "load-by-name, an Ollama /api request naming another installed model) is refused with a 409 "
+                         'naming the loaded model; the Models page\'s Switch still works (also "pin_model": true in '
+                         'the config)')
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
@@ -11549,6 +11597,10 @@ def main() -> int:
     if svc.load_by_name:                                   #  request naming another installed model switches to it)
         print("[saguaro] load by name: a chat request whose \"model\" names another installed model switches to it",
               flush=True)
+    svc.pin_model = bool(a.pin_model) or pin_model_setting(cfg)   # (F6: --pin-model or "pin_model": true - a request
+    if svc.pin_model:                                             #  naming another model is refused; the page's Switch)
+        print("[saguaro] model pinned: a request naming another installed model is refused (409); the Models page's "
+              "Switch still works", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (SAGUARO_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[saguaro] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
