@@ -2369,7 +2369,16 @@ struct Engine {
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
-        const bool vmm = std::getenv("SAGUARO_Q36_KV_VMM") == nullptr || std::string(std::getenv("SAGUARO_Q36_KV_VMM")) != "0";
+        // HIP: growing/trimming the K/V store through VMM faults on gfx1201 (HSA memory aperture violation with --batch 2,
+        // mortar 12-03) - carve it once there unless SAGUARO_Q36_KV_VMM=1; with --kv-resident the carve is only the ring
+        const char* ev = std::getenv("SAGUARO_Q36_KV_VMM");
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        const bool vmm = ev != nullptr && std::string(ev) == "1";
+#else
+        const bool vmm = ev == nullptr || std::string(ev) != "0";
+#endif
+        static bool said = false;
+        if (!vmm && !said) { said = true; std::fprintf(stderr, "saguaro q36: K/V store carved once (not grown through VMM)%s\n", ev ? "" : " - the HIP default (SAGUARO_Q36_KV_VMM=1 grows it)"); }
         ss.store = std::make_unique<KvStore>();
         ss.store->cells.init((uint64_t) kvf.cell, kvf.win ? (int64_t) kvf.ring : (int64_t) ctx + 2 * kVerify, vmm);
         if (m->q4) ss.store->pools.init((uint64_t) kvf.pool, ((int64_t) ctx + 2 * kVerify) / g.idx_block + 2, vmm);
