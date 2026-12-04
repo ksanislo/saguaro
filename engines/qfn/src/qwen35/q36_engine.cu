@@ -40,7 +40,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdarg>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -78,6 +80,42 @@ namespace MMQ = strata::prefill::mmq;
 
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+/// SAGUARO_Q36_MTP_TRACE (bisecting a hang on a card, e.g. drafting on HIP): 1 = every drafting stage (the prompt's
+/// MTP pass, each draft call, the verify window, its commit) synchronized and named on stderr, and a watchdog that names
+/// the stage still running after 10 s (again every 10 s); 2 = also each layer of those forwards and its MoE halves.
+/// Off (unset / 0): one test per stage, nothing synchronized.
+struct Trace {
+    int level = 0;
+    std::mutex mu;
+    std::string now;   // the stage running (its work enqueued; done at the next mark)
+    Clock::time_point t0 = Clock::now(), told = Clock::now();
+    Trace() {
+        if (const char* v = std::getenv("SAGUARO_Q36_MTP_TRACE")) level = std::max(0, std::atoi(v));
+        if (level > 0)
+            std::thread([this] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (!now.empty() && ms_since(t0) > 10000 && ms_since(told) > 10000) {
+                        std::fprintf(stderr, "saguaro q36 TRACE: STILL IN \"%s\" after %.0f s\n", now.c_str(), ms_since(t0) / 1000.0);
+                        told = Clock::now();
+                    }
+                }
+            }).detach();
+    }
+    /// The stage before is done (the caller synchronized); `what` starts.  Empty `what`: nothing runs now.
+    void mark(const std::string& what) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!now.empty()) std::fprintf(stderr, "saguaro q36 TRACE: %s: %.2f ms\n", now.c_str(), ms_since(t0));
+        now = what;
+        t0 = told = Clock::now();
+    }
+};
+Trace& trace() {
+    static Trace t;
+    return t;
+}
 
 constexpr int kThreads = 256;
 constexpr int kChunkCells = 256;   // attention split-K chunk
@@ -1494,7 +1532,19 @@ struct Engine {
     float *mq_gu = nullptr, *mq_h = nullptr;
     __half* x16 = nullptr;
     bool use_graph = true;
+    bool capturing = false;   // a graph is being captured (nothing may synchronize)
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
+    /// SAGUARO_Q36_MTP_TRACE at level >= lvl: the stage before done (the stream synchronized), the named one starts.
+    void tr(int lvl, const char* fmt, ...) {
+        if (trace().level < lvl || capturing) return;
+        CK(cudaStreamSynchronize(st));
+        char b[192];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(b, sizeof b, fmt, ap);
+        va_end(ap);
+        trace().mark(b);
+    }
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
@@ -1855,6 +1905,14 @@ struct Engine {
             d_grow0 = dalloc_t<int32_t>(kVerify);
             d_gcnt = dalloc_t<int32_t>(kVerify);
             CK(cudaHostAlloc((void**) &hrow, 128 * sizeof(int32_t), cudaHostAllocDefault));
+            if (m->has_mtp && m->q4) {   // Qwen4's batch drafting (mtp_rows4, ple_save_rows)
+                seed4 = dalloc((size_t) kVerify * SW);
+                chain4 = dalloc((size_t) n_sess * SW);
+                hsel4 = dalloc((size_t) kVerify * g.n_embd);
+                logits_mr = dalloc((size_t) kVerify * g.n_vocab);
+                pick_mr = dalloc_t<int32_t>(kVerify);
+                if (m->ple.layer >= 0) ple_bank = dalloc((size_t) n_sess * m->ple.hist * g.hc_dim());
+            }
         }
         if (vision) {
             d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
@@ -2400,6 +2458,8 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
         const int C = (int) g.ssm_conv_channels;
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        tr(2, "layer %zu (%d rows%s%s): %s", li, T, verify ? ", verify" : "", rows_mode ? ", batch rows" : "",
+           L.attn ? "attention" : "GDN");
         if (!L.attn) {
             float* qkv_b = verify ? v_qkv[li] : qkv;
             float* hc_b = verify ? v_hc[li] : hc;
@@ -2556,6 +2616,7 @@ struct Engine {
             return;
         }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
+        tr(2, "layer %zu (%d rows): routed experts%s", li, T, lhy(li) ? " (hybrid)" : "");
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
         // router follows; the prompt chunks and the checks keep the separate products
@@ -2753,17 +2814,21 @@ struct Engine {
             // residual kept as the next draft's seed, the block's own head mixer, the head
             const int N = (int) g.n_embd, HC = (int) g.hc;
             if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+            tr(2, "MTP block (%d rows): embedding, [e | h] rows", T);
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // (a picture prompt's chunk: its rows)
             k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, h, N, m->eps);
             k_mtp_cat<<<dim3(HC, T), kThreads, 0, st>>>(h, seeds, nA < 0 ? T : nA, seedsB, m->mtp_hnorm, mcat4, N, m->eps);
+            tr(2, "MTP block (%d rows): eh_proj", T);
             for (int r0 = 0; r0 < T * HC; r0 += tmax)   // [T][hc][N]: one row a stream, at most a chunk of rows a product
                 mm(m->eh_proj, mcat4 + (size_t) r0 * 2 * N, x + (size_t) r0 * N, std::min(tmax, T * HC - r0));
             const Layer& L = m->mtp;
+            tr(2, "MTP block (%d rows): its mixer", T);
             hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
             layer(L, m->layers.size(), T, p0, pos0_m, graph_mode, false, nullptr, nullptr);
             CK(cudaMemcpyAsync(hmtp4, x + (size_t) (T - 1) * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
             if (draft) {
+                tr(2, "MTP block (%d rows): head mixer + draft head", T);
                 hc_mix(m->mtp_hch_norm, m->mtp_hch_down, m->mtp_hch_up, nullptr, T, hmtp);
                 head_draft(hmtp + (size_t) (T - 1) * N);
             }
@@ -2877,6 +2942,7 @@ struct Engine {
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
+        tr(2, "layer %zu (%d rows): CPU experts (the routing awaited, then the pool)", li, T);
         while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
         }
         const auto t0 = Clock::now();
@@ -3004,7 +3070,9 @@ struct Engine {
         if (!gx) {
             cudaGraph_t graph = nullptr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            capturing = true;
             body();
+            capturing = false;
             CK(cudaStreamEndCapture(st, &graph));
             CK(cudaGraphInstantiate(&gx, graph, 0));
             CK(cudaGraphDestroy(graph));
@@ -3117,8 +3185,14 @@ struct Engine {
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             ple_stage(toks + i, T);
             chunk_pictures(pos, T);
+            tr(1, "prompt chunk at cell %lld (%d rows): the main model", (long long) pos, T);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
-            if (m->has_mtp && mtp_d > 0 && m->q4) {
+            // (SAGUARO_Q36_MTP_NO_PROMPT=1, a bisection switch: no MTP pass over the prompt - drafts then attend to stale
+            // MTP K/V, fewer are accepted; the text is the same)
+            static const bool no_mtp_prompt = std::getenv("SAGUARO_Q36_MTP_NO_PROMPT") != nullptr;
+            const bool mtp_pass = m->has_mtp && mtp_d > 0 && !(m->q4 && no_mtp_prompt);
+            if (mtp_pass && m->q4) {
+                tr(1, "prompt chunk at cell %lld (%d rows): the MTP block", (long long) pos, T);
                 // q4 seeds: hlast, then the chunk's residual rows 0 .. T - 2 straight from x (read before the block writes
                 // x; its last row is kept aside first: the next hlast)
                 CK(cudaMemcpyAsync(xlast4, x + (size_t) (T - 1) * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
@@ -3126,7 +3200,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
                 forward_mtp(T, pos, hlast, false, false, 1, x);
                 CK(cudaMemcpyAsync(hlast, xlast4, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
-            } else if (m->has_mtp && mtp_d > 0) {
+            } else if (mtp_pass) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
                 if (T > 1)
@@ -3135,10 +3209,11 @@ struct Engine {
                 CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
                 forward_mtp(T, pos, mtp_seed(), false, false);
             }
-            if (!(m->has_mtp && mtp_d > 0 && m->q4))
+            if (!(mtp_pass && m->q4))
                 CK(cudaMemcpyAsync(hlast, m->q4 ? x + (size_t) (T - 1) * SW : hmain + (size_t) (T - 1) * N, (size_t) SW * 4,
                                    cudaMemcpyDeviceToDevice, st));
             pos += T;
+            tr(1, "");
             CK(cudaStreamSynchronize(st));
             mtab_now = nullptr;
             map_on = false;
@@ -3157,7 +3232,7 @@ struct Engine {
     std::map<int, cudaGraphExec_t> row_graphs;   // by (rows, groups, kind): graphs of the batch windows
     /// A slot's rows of one window: `n` consecutive cells from the session's position (1: the next token; 2: also an MTP
     /// proposal the window verifies).
-    struct Group { int slot; int n; int32_t tok[2]; };
+    struct Group { int slot; int n; int32_t tok[kVerify]; };
     int32_t rows_pick[kVerify] = {};
     int rows_G_last = 0;   // groups of the window run last (commit_rows takes their keep counts)
 
@@ -3169,7 +3244,7 @@ struct Engine {
     /// One window over the groups' rows.  `verify`: a verify window - the GDN state is read, not written (commit_rows writes
     /// it for the kept rows) and the sessions' positions stay.  The greedy picks end up in rows_pick (one per row), every
     /// row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
-    void run_rows(const Group* gr, int G, bool verify) {
+    void run_rows(const Group* gr, int G, bool verify, bool count = true) {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
@@ -3216,7 +3291,7 @@ struct Engine {
         pos = sess[(size_t) cur].pos;
         rows_G_last = G;
         if (m->hybrid) {
-            count_rows(T);
+            if (count) count_rows(T);   // (Qwen4's batch drafting counts the kept rows only: count_kept)
             if (++win_count % kRebalanceEvery == 0) rebalance(8);
         }
     }
@@ -3304,6 +3379,112 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < T; ++r) mtp_pick[r] = hrow[32 + r];
     }
+    // ---- Qwen4: drafting for several conversations together (--batch N with --mtp; Serve::window_spec4).  Each drafting
+    // conversation's rows - its next token and its drafts - go into ONE verify window with the others' (run_rows: a
+    // group per conversation, its rows in sequence on its own recurrent state); each keeps its accepted rows
+    // (commit_rows), its PLE conv history and n-gram window are put back to the kept rows (ple_save_rows / ple_keep_rows),
+    // its K / V and indexer cells past them are overwritten by position later, as alone.
+    int spec_batch_max = 0;     // conversations that may draft together (SAGUARO_Q36_MTP_BATCH_MAX; 0: none in a batch)
+    float* seed4 = nullptr;     // [kVerify][SW] the seeds of an MTP rows call, gathered
+    float* chain4 = nullptr;    // [n_sess][SW] each session's last MTP residual: its next chained draft's seed
+    float* hsel4 = nullptr;     // [kVerify][N] the normed MTP rows whose draft is read
+    float* ple_bank = nullptr;  // [n_sess][hist][hc N] the sessions' PLE histories before a verify window
+    /// A row of the MTP block: token `tok` at cell `cell` of session `slot`, seeded by the [hc][N] residual at `seed`
+    /// (device); `head`: its draft is read (mtp_pick4, in the order of such rows) and its residual becomes the session's
+    /// chained seed (chain4).
+    struct MtpRow4 { int slot; int32_t tok; int64_t cell; const float* seed; bool head; };
+    int32_t mtp_pick4[kVerify] = {};
+    void mtp_rows4(const MtpRow4* rows, int T) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, HC = (int) g.hc;
+        sess[(size_t) cur].pos = pos;
+        CK(cudaStreamSynchronize(st));   // the pinned staging is free again
+        int64_t pmax = 0;
+        for (int r = 0; r < T; ++r) {
+            hrow[r] = rows[r].tok;
+            hrow[8 + r] = (int32_t) rows[r].cell;
+            hrow[16 + r] = rows[r].slot;
+            hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
+            pmax = std::max<int64_t>(pmax, rows[r].cell);
+            CK(cudaMemcpyAsync(seed4 + (size_t) r * SW, rows[r].seed, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
+        }
+        CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        mtab_now = nullptr;
+        map_on = false;
+        rows_mode = true;
+        rows_G = T;
+        tr(1, "batch drafts: the MTP block over %d rows", T);
+        const bool gm = use_graph && mtp_graph;
+        auto body = [&] {
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
+            k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, h, N, m->eps);
+            k_mtp_cat<<<dim3(HC, T), kThreads, 0, st>>>(h, seed4, T, nullptr, m->mtp_hnorm, mcat4, N, m->eps);
+            for (int r0 = 0; r0 < T * HC; r0 += tmax)
+                mm(m->eh_proj, mcat4 + (size_t) r0 * 2 * N, x + (size_t) r0 * N, std::min(tmax, T * HC - r0));
+            const Layer& L = m->mtp;
+            hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
+            layer(L, m->layers.size(), T, pmax, pos0_m, gm, false, nullptr, nullptr);
+            hc_mix(m->mtp_hch_norm, m->mtp_hch_down, m->mtp_hch_up, nullptr, T, hmtp);
+        };
+        if (gm) run_graph_key(4000 + T, body);
+        else body();
+        rows_mode = false;
+        int nh = 0;
+        for (int r = 0; r < T; ++r) {
+            if (!rows[r].head) continue;
+            CK(cudaMemcpyAsync(hsel4 + (size_t) nh * N, hmtp + (size_t) r * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(chain4 + (size_t) rows[r].slot * SW, x + (size_t) r * SW, (size_t) SW * 4,
+                               cudaMemcpyDeviceToDevice, st));
+            ++nh;
+        }
+        if (nh > 0) {
+            tr(1, "batch drafts: the draft head over %d rows", nh);
+            head_rows(hsel4, nh, logits_mr, pick_mr);
+            CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) nh * 4, cudaMemcpyDeviceToHost, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        tr(1, "");
+        for (int k = 0; k < nh; ++k) mtp_pick4[k] = hrow[32 + k];
+    }
+    /// The PLE conv histories of the G sessions, kept aside before a verify window over them (its rows move them).
+    void ple_save_rows(const Group* gr, int G) {
+        if (m->ple.layer < 0) return;
+        const size_t HS = (size_t) m->ple.hist * m->g.hc_dim();
+        for (int i = 0; i < G; ++i)
+            CK(cudaMemcpyAsync(ple_bank + (size_t) gr[i].slot * HS, sess[(size_t) gr[i].slot].ple_hist, HS * 4,
+                               cudaMemcpyDeviceToDevice, st));
+    }
+    /// After the verify window: each session's PLE history is its saved one moved on by its kept rows (the window's conv
+    /// inputs, rows row0[i] ..), its n-gram window the saved one (prev[i]) plus the kept rows' tokens.
+    void ple_keep_rows(const Group* gr, const int* row0, const int* keep, int G, const std::vector<std::vector<int32_t>>& prev) {
+        const auto& P = m->ple;
+        if (P.layer < 0) return;
+        const int H = (int) m->g.hc_dim();
+        const size_t HS = (size_t) P.hist * H;
+        for (int i = 0; i < G; ++i) {
+            Sess& ss = sess[(size_t) gr[i].slot];
+            CK(cudaMemcpyAsync(ss.ple_hist, ple_bank + (size_t) gr[i].slot * HS, HS * 4, cudaMemcpyDeviceToDevice, st));
+            k_ple_hist_keep<<<grid1(H), kThreads, 0, st>>>(ss.ple_hist, pnorm + (size_t) row0[i] * H, keep[i], H, P.hist);
+            std::vector<int32_t> pv = prev[(size_t) i];
+            for (int j = 0; j < keep[i]; ++j) pv.push_back(gr[i].tok[j]);
+            if ((int) pv.size() > P.ngram - 1) pv.erase(pv.begin(), pv.end() - (P.ngram - 1));
+            ss.ple_prev = pv;
+        }
+    }
+    /// The hybrid mode's routing counts of the kept rows of a verify window (rows row0[i] .. + keep[i] - 1).
+    void count_kept(const int* row0, const int* keep, int G) {
+        if (!m->hybrid) return;
+        const int Kp = (int) m->top_k;
+        for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li) {
+            if (row_ids[li].empty()) continue;
+            for (int i = 0; i < G; ++i)
+                for (int e = row0[i] * Kp; e < (row0[i] + keep[i]) * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
+        }
+    }
+
     /// Row r's logits of the last step_rows, on the host.
     void host_logits_row(int r, std::vector<float>& out) {
         out.resize((size_t) m->g.n_vocab);
@@ -3377,6 +3558,7 @@ struct Engine {
         CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
         float* seeds = mtp_seed();
+        tr(1, "spec step at cell %lld: the MTP block's first call (%d rows)", (long long) pos, T0);
         if (m->q4) {   // the window's kept residual rows (xmain4), then hlast: read in place
             forward_mtp(T0, pos - (int64_t) fix.size(), xmain4, D > 0, false, (int) fix.size(), hlast);
         } else {
@@ -3400,6 +3582,7 @@ struct Engine {
             const float* sd = m->q4 ? hmtp4 : seeds;
             if (!m->q4) CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
+            tr(1, "spec step: draft %d (the MTP block, chained%s)", d + 1, mtp_graph && use_graph ? ", graph" : "");
             if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, sd, true, use_graph); });
             else forward_mtp(1, pos + d, sd, true, false);
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
@@ -3422,6 +3605,7 @@ struct Engine {
             ple_stage(hpin + 16, T);
         }
         rows_deferred = true;
+        tr(1, "spec step: the verify window (%d rows%s)", T, use_graph ? ", graph" : "");
         graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
         rows_deferred = false;
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
@@ -3438,6 +3622,7 @@ struct Engine {
             if (cancel != nullptr && cancel->load()) a = 0;
             for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         }
+        tr(1, "spec step: commit (%d rows kept), PLE history", a + 1);
         commit(a + 1);
         if (m->ple.layer >= 0) {   // the history of the kept rows only
             const int H = (int) m->g.hc_dim();
@@ -3451,6 +3636,7 @@ struct Engine {
         CK(cudaMemcpyAsync(hlast, (m->q4 ? xmain4 : hmain) + (size_t) a * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
         pos += a + 1;
         after_rows(a + 1);
+        tr(1, "");
         return a;
     }
 
@@ -3464,9 +3650,12 @@ struct Engine {
         warming = true;
         const int32_t filler = 198;   // a newline: any token works
         std::vector<int32_t> toks((size_t) tmax, filler);
+        tr(1, "warmup: a prompt chunk of %d", tmax);
         process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
         if (tmax > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
+        tr(1, "warmup: a decode step");
         process(&filler, 1, [](int64_t) {});
+        tr(1, "");
         if (mtp_d > 0) {
             std::vector<int32_t> fix, drafts;
             int32_t picks[16];
@@ -3873,6 +4062,7 @@ struct Slot {
     int32_t draft = 0;            // --batch-mtp: the MTP block's proposal for the token after `x`
     bool draft_ready = false;
     long long offered = 0, accepted = 0;
+    double acc_hit = 0.6, acc_try = 1.0;   // Qwen4 batch drafting: decayed counts of accepted / tried drafts (the cost rule)
 };
 
 /// The engine protocol (serve/server.py).  One request at a time on the control lines: GEN / GENI (alone: speculative
@@ -4052,9 +4242,280 @@ struct Serve {
         }
     }
 
-    /// One decode window over every active slot: one token each.
+    // ---- Qwen4: drafting while several conversations decode (E.spec_batch_max > 0).  Every window: the drafts of the
+    // conversations that draft (greedy ones, at most spec_batch_max decoding), then ONE verify window over every active
+    // slot's rows (its next token, then its drafts), each slot keeping its accepted rows; right after it the MTP block
+    // redoes the kept rows (their K / V from the main model's hidden states, as the prompt pass writes them) and makes
+    // each drafting slot's first draft for the next window.  Exact: a slot's rows are its decode steps' rows (one group,
+    // in sequence on its own state), its kept tokens the greedy ones.
+    //
+    // The cost rule: per window the drafts per slot d (the same for every drafting slot, up to --mtp and the window's
+    // kVerify rows) that give the most expected tokens per millisecond - tokens = sum over the slots of 1 + p + .. + p^d
+    // (p: the slot's recent acceptance), time = the window's measured time at its row count (an EMA per row count; one
+    // not seen yet scaled from the nearest seen one, +6 % a row) + the MTP calls' (measured per row count, else a quarter
+    // of a one-row window).  d = 0 (a plain window) when drafting does not pay.  SAGUARO_Q36_MTP_BATCH_DRAFTS=d fixes d.
+    double win_ms[Engine::kVerify + 1] = {};   // EMA of a window's time by its rows (verify + commit, or a plain window)
+    double mtp_ms[Engine::kVerify + 1] = {};   // EMA of an MTP rows call by its rows
+    long long spec_windows = 0, spec_offered = 0, spec_accepted = 0, spec_plain = 0;
+    static void ema(double& v, double x) { v = v > 0 ? 0.8 * v + 0.2 * x : x; }
+    void note_window(int rows, double ms) {
+        if (rows >= 1 && rows <= Engine::kVerify) ema(win_ms[rows], ms);
+    }
+    double window_cost(int R) const {
+        if (win_ms[R] > 0) return win_ms[R];
+        int best = -1;
+        for (int r = 1; r <= Engine::kVerify; ++r)
+            if (win_ms[r] > 0 && (best < 0 || std::abs(r - R) < std::abs(best - R))) best = r;
+        const auto model = [](int r) { return 1.0 + 0.06 * (r - 1); };
+        return best < 0 ? model(R) : win_ms[best] * model(R) / model(best);
+    }
+    double mtp_cost(int T) const {
+        if (T <= 0) return 0.0;
+        if (mtp_ms[T] > 0) return mtp_ms[T];
+        for (int r = 1; r <= Engine::kVerify; ++r)
+            if (mtp_ms[r] > 0) return mtp_ms[r] * (1.0 + 0.05 * (T - r));
+        return 0.25 * window_cost(1) * (1.0 + 0.05 * (T - 1));
+    }
+    /// Drafts per active slot for the next window (0: none); act = the active slots.
+    void plan_drafts(const std::vector<int>& act, std::vector<int>& D) {
+        const int S = (int) act.size();
+        D.assign((size_t) S, 0);
+        if (S > E.spec_batch_max) return;
+        static const int fixed_d = std::getenv("SAGUARO_Q36_MTP_BATCH_DRAFTS") ? std::atoi(std::getenv("SAGUARO_Q36_MTP_BATCH_DRAFTS")) : -1;
+        std::vector<int> cap((size_t) S, 0);
+        std::vector<double> p((size_t) S, 0.0);
+        int n_cap = 0;
+        for (int i = 0; i < S; ++i) {
+            const Slot& sl = slots[(size_t) act[(size_t) i]];
+            const Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
+            if (sl.stop) continue;
+            const int64_t room = std::min<int64_t>(sl.max_new - sl.produced - 1, (int64_t) E.ctx - ss.pos - 2);
+            cap[(size_t) i] = (int) std::max<int64_t>(0, std::min<int64_t>(E.mtp_d, room));
+            p[(size_t) i] = std::min(0.98, sl.acc_hit / std::max(1e-9, sl.acc_try));
+            n_cap += cap[(size_t) i] > 0;
+        }
+        if (n_cap == 0) return;
+        const int dmax = std::min(E.mtp_d, (Engine::kVerify - S) / n_cap);
+        if (dmax <= 0) return;
+        auto assign = [&](int d, std::vector<int>& out) {
+            out.assign((size_t) S, 0);
+            for (int i = 0; i < S; ++i) out[(size_t) i] = std::min(d, cap[(size_t) i]);
+        };
+        if (fixed_d >= 0) {
+            assign(std::min(fixed_d, dmax), D);
+            return;
+        }
+        double best_rate = 0.0;
+        int best_d = 0;
+        std::vector<int> t;
+        for (int d = 0; d <= dmax; ++d) {
+            assign(d, t);
+            int R = S, nd = 0, nfix = 0;
+            double tokens = 0.0;
+            for (int i = 0; i < S; ++i) {
+                R += t[(size_t) i];
+                double e = 1.0, pj = 1.0;
+                for (int j = 0; j < t[(size_t) i]; ++j) e += (pj *= p[(size_t) i]);
+                tokens += e;
+                if (t[(size_t) i] > 0) {
+                    ++nd;
+                    nfix += (int) std::lround(e);   // the next window's first call redoes the kept rows
+                }
+            }
+            double ms = window_cost(R);
+            if (d > 0) ms += mtp_cost(std::min(Engine::kVerify, nfix)) + (d - 1) * mtp_cost(nd);
+            const double rate = tokens / ms;
+            if (rate > best_rate * 1.02) {   // (a deeper window has to win by 2 %)
+                best_rate = rate;
+                best_d = d;
+            }
+        }
+        assign(best_d, D);
+    }
+
+    void window_spec4() {
+        std::vector<int> act;
+        for (int b = 0; b < E.n_sess; ++b)
+            if (slots[(size_t) b].active) act.push_back(b);
+        const int S = (int) act.size();
+        if (S == 0) return;
+        std::vector<int> D;
+        plan_drafts(act, D);
+        int maxD = 0;
+        for (int d : D) maxD = std::max(maxD, d);
+        if (maxD == 0) {
+            ++spec_plain;
+            window_plain();
+            return;
+        }
+        ++spec_windows;
+        // the drafts: a slot without its first one makes it from the state its last row left; then the chained ones
+        std::vector<std::array<int32_t, Engine::kVerify>> dr((size_t) S);
+        {
+            std::vector<Engine::MtpRow4> rw;
+            std::vector<int> of;
+            for (int i = 0; i < S; ++i) {
+                Slot& sl = slots[(size_t) act[(size_t) i]];
+                if (D[(size_t) i] > 0 && !sl.draft_ready) {
+                    const Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
+                    rw.push_back({act[(size_t) i], sl.x, ss.pos, ss.hlast, true});
+                    of.push_back(i);
+                }
+            }
+            if (!rw.empty()) {
+                const auto t0 = Clock::now();
+                E.mtp_rows4(rw.data(), (int) rw.size());
+                ema(mtp_ms[rw.size()], ms_since(t0));
+                for (size_t k = 0; k < of.size(); ++k) {
+                    Slot& sl = slots[(size_t) act[(size_t) of[k]]];
+                    sl.draft = E.mtp_pick4[k];
+                    sl.draft_ready = true;
+                }
+            }
+            for (int i = 0; i < S; ++i)
+                if (D[(size_t) i] > 0) dr[(size_t) i][0] = slots[(size_t) act[(size_t) i]].draft;
+            for (int d = 1; d < maxD; ++d) {
+                rw.clear();
+                of.clear();
+                for (int i = 0; i < S; ++i) {
+                    if (D[(size_t) i] <= d) continue;
+                    const int b = act[(size_t) i];
+                    rw.push_back({b, dr[(size_t) i][(size_t) d - 1], E.sess[(size_t) b].pos + d, E.chain4 + (size_t) b * E.SW, true});
+                    of.push_back(i);
+                }
+                const auto t0 = Clock::now();
+                E.mtp_rows4(rw.data(), (int) rw.size());
+                ema(mtp_ms[rw.size()], ms_since(t0));
+                for (size_t k = 0; k < of.size(); ++k) dr[(size_t) of[k]][(size_t) d] = E.mtp_pick4[k];
+            }
+        }
+        // the verify window: every slot's next token, the drafting slots' drafts after it
+        std::vector<Engine::Group> gr((size_t) S);
+        std::vector<int> row0((size_t) S), keep((size_t) S, 1);
+        std::vector<std::vector<int32_t>> prev((size_t) S);
+        int R = 0;
+        for (int i = 0; i < S; ++i) {
+            const int b = act[(size_t) i];
+            Engine::Group& g = gr[(size_t) i];
+            g.slot = b;
+            g.n = 1 + D[(size_t) i];
+            g.tok[0] = slots[(size_t) b].x;
+            for (int d = 0; d < D[(size_t) i]; ++d) g.tok[d + 1] = dr[(size_t) i][(size_t) d];
+            row0[(size_t) i] = R;
+            R += g.n;
+            prev[(size_t) i] = E.sess[(size_t) b].ple_prev;
+        }
+        const auto tw = Clock::now();
+        E.ple_save_rows(gr.data(), S);
+        E.run_rows(gr.data(), S, true, false);
+        // the picks: each slot keeps its next token's row and the drafts its greedy picks confirm
+        std::vector<int32_t> nx((size_t) S, 0);
+        std::vector<char> alive((size_t) S, 0);
+        for (int i = 0; i < S; ++i) {
+            const int b = act[(size_t) i];
+            Slot& sl = slots[(size_t) b];
+            Engine::Sess& ss = E.sess[(size_t) b];
+            const int r0 = row0[(size_t) i], nd = D[(size_t) i];
+            const int32_t* fed = gr[(size_t) i].tok;
+            int a = 0;
+            int32_t pk[Engine::kVerify];   // the tokens after the kept rows, in order
+            if (sl.smp.needs_logits()) {
+                // a sampled conversation: row j's token one draw from its own logits, the drafts before it in the history (as
+                // alone: the same draws in the same order as without drafts); a draft is kept while the draw equals it
+                std::vector<int32_t> hd = sl.hist;
+                for (;; ++a) {
+                    E.host_logits_row(r0 + a, lg);
+                    pk[a] = sample(lg, sl.smp, hd, sl.rng);
+                    if (a >= nd || pk[a] != fed[a + 1]) break;
+                    hd.push_back(fed[a + 1]);
+                }
+            } else {
+                while (a < nd && E.rows_pick[r0 + a] == fed[a + 1]) ++a;
+                for (int j = 0; j <= a; ++j) pk[j] = E.rows_pick[r0 + j];
+            }
+            if (nd > 0) {
+                sl.offered += nd;
+                sl.accepted += a;
+                spec_offered += nd;
+                spec_accepted += a;
+                sl.acc_hit = 0.85 * sl.acc_hit + a;
+                sl.acc_try = 0.85 * sl.acc_try + a + (a < nd ? 1 : 0);
+            }
+            keep[(size_t) i] = a + 1;
+            bool done = false;
+            int32_t y = pk[0];
+            for (int j = 0; j <= a; ++j) {
+                y = pk[j];
+                ss.live.push_back(fed[j]);   // (the state holds every kept row, also past an end of answer)
+                if (done) continue;
+                std::printf("BT %d %d\n", b, y);
+                ++sl.produced;
+                sl.hist.push_back(y);
+                const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                  : ss.pos + j + 2 > E.ctx ? "length" : nullptr;
+                if (fin) {
+                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                    if (sl.offered > 0)
+                        std::fprintf(stderr, "saguaro batch: slot %d: %lld of %lld drafts accepted\n", b, sl.accepted,
+                                     sl.offered);
+                    sl.active = false;
+                    ss.active = false;
+                    --n_active;
+                    done = true;
+                }
+            }
+            alive[(size_t) i] = !done;
+            nx[(size_t) i] = y;
+            if (!done) sl.x = y;
+            sl.draft_ready = false;
+        }
+        std::fflush(stdout);
+        E.commit_rows(gr.data(), keep.data(), S);
+        E.ple_keep_rows(gr.data(), row0.data(), keep.data(), S, prev);
+        E.count_kept(row0.data(), keep.data(), S);
+        for (int i = 0; i < S; ++i)   // the hidden state after each slot's last kept row
+            CK(cudaMemcpyAsync(E.sess[(size_t) act[(size_t) i]].hlast,
+                               E.xmain4 + (size_t) (row0[(size_t) i] + keep[(size_t) i] - 1) * E.SW, (size_t) E.SW * 4,
+                               cudaMemcpyDeviceToDevice, E.st));
+        CK(cudaStreamSynchronize(E.st));
+        note_window(R, ms_since(tw));
+        // the MTP block over each drafting slot's kept rows (seeded by the main model's hidden states of the window) and
+        // its new next token: the next window's first draft
+        std::vector<Engine::MtpRow4> rw;
+        std::vector<int> of;
+        for (int i = 0; i < S; ++i) {
+            if (!alive[(size_t) i] || D[(size_t) i] == 0) continue;
+            const int b = act[(size_t) i];
+            const int64_t p_new = E.sess[(size_t) b].pos;   // the cell of the new next token
+            const int k = keep[(size_t) i], r0 = row0[(size_t) i];
+            for (int j = 1; j < k; ++j)
+                rw.push_back({b, gr[(size_t) i].tok[j], p_new - k + j, E.xmain4 + (size_t) (r0 + j - 1) * E.SW, false});
+            rw.push_back({b, nx[(size_t) i], p_new, E.xmain4 + (size_t) (r0 + k - 1) * E.SW, true});
+            of.push_back(i);
+        }
+        if (!rw.empty()) {
+            const auto t0 = Clock::now();
+            E.mtp_rows4(rw.data(), (int) rw.size());
+            ema(mtp_ms[rw.size()], ms_since(t0));
+            for (size_t k = 0; k < of.size(); ++k) {
+                Slot& sl = slots[(size_t) act[(size_t) of[k]]];
+                sl.draft = E.mtp_pick4[k];
+                sl.draft_ready = true;
+            }
+        }
+        if (std::getenv("SAGUARO_Q36_MTP_BATCH_LOG") && spec_windows % 64 == 0)
+            std::fprintf(stderr, "saguaro batch: %lld drafting windows (%lld plain), %lld of %lld drafts accepted; window ms by rows:"
+                         " %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n", spec_windows, spec_plain, spec_accepted, spec_offered,
+                         win_ms[1], win_ms[2], win_ms[3], win_ms[4], win_ms[5], win_ms[6], win_ms[7], win_ms[8]);
+    }
+
+    /// One decode window over every active slot: one token each (Qwen4 with drafting: its drafts too, window_spec4).
     void window() {
         poll_control();
+        if (E.spec_batch_max > 0 && E.mtp_d > 0) {
+            window_spec4();
+            return;
+        }
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and a slot that decodes greedily
             int act = 0, greedy = 0;
             for (const Slot& sl : slots)
@@ -4070,7 +4531,9 @@ struct Serve {
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
+        const auto tw = Clock::now();
         E.step_rows(rows.data(), (int) rows.size());
+        note_window((int) rows.size(), ms_since(tw));
         const size_t Nb = (size_t) E.SW * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
@@ -4678,13 +5141,21 @@ int strata::qwen35::run(int argc, char** argv) {
     E.draft_n = std::max(0, draft_vocab);
     E.bmtp = (batch_mtp || (std::getenv("SAGUARO_BATCH_MTP") != nullptr && std::string(std::getenv("SAGUARO_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "saguaro q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
-    if (m.q4 && E.bmtp) {   // (the batch windows' MTP rows and PLE history put-back are Qwen3.6's only)
-        std::fprintf(stderr, "saguaro q36: Qwen4: --batch-mtp is not on this driver yet: off\n");
-        E.bmtp = false;
+    if (m.q4) E.bmtp = false;   // (Qwen3.6's one-proposal batch windows; Qwen4 drafts in a batch by itself, below)
+    if (m.q4 && E.mtp_d > 0 && E.n_sess > 1) {
+        // up to SAGUARO_Q36_MTP_BATCH_MAX conversations decoding together draft (QFN's PIPED_MTP_MAX); 0: drafting alone only
+        const char* v = std::getenv("SAGUARO_Q36_MTP_BATCH_MAX");
+        E.spec_batch_max = std::max(0, std::min(Engine::kVerify / 2, v ? std::atoi(v) : 4));
     }
-    if (m.q4 && E.mtp_d > 0)
-        std::fprintf(stderr, "saguaro q36: Qwen4: MTP drafting on, %d drafts a step, greedy requests%s\n", E.mtp_d,
-                     E.n_sess > 1 ? " while one conversation decodes alone (beside others: one token a step, no drafts)" : "");
+    if (m.q4 && E.mtp_d > 0) {
+        char beside[160] = "";
+        if (E.n_sess > 1 && E.spec_batch_max > 0)
+            std::snprintf(beside, sizeof beside, "; in a batch while up to %d conversations decode (drafts per window by the "
+                          "measured cost, %d rows a window at most)", E.spec_batch_max, Engine::kVerify);
+        else if (E.n_sess > 1)
+            std::snprintf(beside, sizeof beside, " while one conversation decodes alone (beside others: one token a step)");
+        std::fprintf(stderr, "saguaro q36: Qwen4: MTP drafting on, %d drafts a step, greedy requests%s\n", E.mtp_d, beside);
+    }
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
