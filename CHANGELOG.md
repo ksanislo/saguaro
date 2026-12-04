@@ -21,6 +21,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.16 (unreleased)
 
+**Qwen4-35B-A3B (several GPUs)**
+- **Other conversations keep writing while a long prompt is read:** each GPU runs a small decode copy (a decode twin,
+  ~116-156 MiB a card) on high-priority streams beside the pipelined read, and the writing conversations' windows run
+  on it; 4 T4s, a 64K-token read while 3 chats write: the read 49.7 s, the chats keep 51 % of their speed (1.2.14:
+  the pipeline drained after every chunk whenever another chat was writing, so reads went one card at a time under
+  load). `SAGUARO_Q36_READ_BESIDE=0` is 1.2.14's behaviour.
+
 **Server**
 - **The live API prices switch works under llama-swap** (and other supervisors): it applies at once and says where its choice is kept.
 
@@ -54,7 +61,7 @@ and keeps displaced conversations in RAM; Inkling drafts on the Mac; prices for 
   Qwen4 unload or model switch took up to 20 s longer).
 - **The setup gives several conversations at once by default** (8 with 192 GB RAM or more, 4 with 64 GB, 2 below; 1.2.13 wrote 1 -
   issue #2).
-- Known: other conversations still write slowly while a long prompt is read beside them (a fairer split comes in the next release).
+- Known: other conversations still write slowly while a long prompt is read beside them.
 
 **Every engine**
 - **MMQ row tables padded** (the 1.2.12 Qwen4 fix, audited across engines): Qwen3.8-Flash-Next's prompt path, DeepSeek's and
