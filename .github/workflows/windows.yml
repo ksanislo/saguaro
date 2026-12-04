@@ -32,7 +32,7 @@ jobs:
           method: network
           sub-packages: '["nvcc", "cudart", "cublas"]'
       # llama.cpp at the commit the installer pins (setup.py's LLAMA_CPP_COMMIT; engines/qfn's own FetchContent
-      # fallback, engines/qfn/CMakeLists.txt:1908, pins the same): its ggml for the engine build, gguf-py and
+      # fallback, engines/qfn/CMakeLists.txt:1909, pins the same): its ggml for the engine build, gguf-py and
       # tools/mtmd for the tools tests below (tools/_paths.py and test_inkling2v_patch.py look for them there, as
       # tests.yml's python job checks them out). The tarball is cached - the fetch, not the toolkit, is the other
       # slow part of a cold run.
