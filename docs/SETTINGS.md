@@ -881,6 +881,27 @@ text on three prompts of 384 tokens, twice each; with the prompt path on, two re
 (it borrows the pool's slots), with or without a drafter. `glm_dflash_test` passes there (0 of 7 picks differ, the
 hidden states' cosine 0.9947 or more).
 
+### Qwen4-35B-A3B (the runtime engine)
+
+RadixArk's DFlash2 drafter for Qwen4-35B-A3B (5 causal layers, the mean of the hyper-connection streams after layers
+19, 23, 27, 31 and 35 as its context; its Hugging Face card names no license) drafts in place of the MTP block when
+the config's `"args"` carry `--dflash DIR` (the folder with its `config.json` and `model.safetensors`). The setup
+writes it with `--draft dflash2` when that folder sits in the model's folder as `DFlash2/` (it does not download
+it); not on by default until measured. One GPU, a `--split-gpus` layer split (the drafter on the last GPU, with the
+head) and `"parallel"` 2-4 (the drafts of up to 4 conversations go into one window of at most 8 tokens). Exact:
+greedy text is the text without drafting; a sampled answer draws each token from its own logits as without drafts.
+Design: `DESIGN-qwen4-dflash.md`.
+
+| Argument / setting | What it does |
+| --- | --- |
+| `--dflash DIR` | the drafter; the MTP block is then not loaded |
+| `--dflash-drafts N` | drafts a step, 1-7 (default 7); `--spec N` / `--mtp-max-t T` cap it the same way (0 / 1: drafting off) |
+| `SAGUARO_Q36_DFLASH_CONF=P` | a step's window ends where the product of the selector's probabilities falls below P (default 0: all N) |
+| `SAGUARO_Q36_DFLASH_BATCH_MAX=K` | conversations decoding together that still draft (default 4; 0: drafting alone only) |
+| `SAGUARO_Q36_DFLASH_BATCH_DRAFTS=d` | a batch window's drafts per conversation fixed at d (default: by the measured cost) |
+| `SAGUARO_Q36_DFLASH_VOCAB=n` | the drafts' candidates from the head's first n token ids only (default: all) |
+| `SAGUARO_Q36_DFLASH_LOG=1` | a batch line every 64 windows: drafts accepted, the drafter's time, the window times |
+
 ### The speed calibration
 
 When the setup drafts with DFlash2 - and once, at the first start after an update, for a config that already drafts

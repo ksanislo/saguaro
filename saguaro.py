@@ -9823,7 +9823,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
         amd = pc.get("backend") == "hip"     # 1.2.9: Qwen4 MTP drafting hangs on HIP (gfx1201) - off on AMD until fixed
-        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus and not amd:
+        dfl = d / "DFlash2"                  # a DFlash2 block drafter beside the model (RadixArk's; --draft dflash2 asks for it)
+        if (getattr(a, "draft", None) == "dflash2" and getattr(a, "drafting", None) != "off" and
+                (dfl / "config.json").is_file() and (dfl / "model.safetensors").is_file()):
+            args += ["--dflash", str(dfl)]
+            ok(f"drafting: the DFlash2 block drafter ({dfl})")
+        elif e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus and not amd:
             # the MTP drafter's own GGUF (a quant without the block), else the block inside the model file (blk.40)
             if mtp is not None:
                 args += ["--mtp", str(mtp)]

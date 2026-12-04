@@ -3891,7 +3891,8 @@ class Service:
                 "logprobs": top if isinstance(top, int) else 0,
                 "images": self.vision is not None,
                 "parallel": max(1, int(getattr(self.engine, "multi", 0) or 1)),
-                "max_context": getattr(self.engine, "max_context", None)}
+                "max_context": getattr(self.engine, "max_context", None),
+                **({"drafter": info["drafter"]} if isinstance(info.get("drafter"), str) else {})}
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and

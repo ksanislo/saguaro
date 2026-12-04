@@ -413,6 +413,12 @@ def qfn_mtp(cfg: dict) -> Path | None:
     return d if d is not None and d.is_dir() else None
 
 
+def qwen4_dflash(cfg: dict) -> bool:
+    """A Qwen4 config drafts with a DFlash2 block drafter (--dflash DIR: RadixArk's config.json + model.safetensors)."""
+    p = flag(cfg.get("args") or [], "--dflash")
+    return cfg.get("arch") == "qwen4exp" and p is not None and (Path(p) / "config.json").is_file()
+
+
 def qwen4_mtp(cfg: dict) -> bool:
     """A Qwen4 config drafts with its MTP block: --mtp N (the model file's own block) or --mtp FILE.gguf (the drafter's
     own file, on this PC) - the runtime driver's forms."""
@@ -463,7 +469,8 @@ def choices(cfg: dict) -> dict:
         return {"draft": ["dspark", "none"] if ds4_has_drafter(cfg) else ["none"],
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "qfn":                           # (images: the engine's --vision, the setup's vision entry)
-        return {"draft": ["mtp", "none"] if qfn_mtp(cfg) is not None or qwen4_mtp(cfg) else ["none"],
+        return {"draft": ["dflash2", "none"] if qwen4_dflash(cfg) else
+                         ["mtp", "none"] if qfn_mtp(cfg) is not None or qwen4_mtp(cfg) else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")
                                or "--vision" in [str(a) for a in (cfg.get("args") or [])])}
     f = dflash_file(cfg)
@@ -515,7 +522,8 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=bool(cfg.get("vision")) or "--vision" in [str(a) for a in args],
                    reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    parallel=_int(cfg.get("parallel"), 1),
-                   draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
+                   draft=("dflash2" if flag(args, "--dflash") else "mtp") if (flag(args, "--mtp") or flag(args, "--dflash"))
+                   and flag(args, "--mtp-max-t") != "1" else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), kv_resident=_int(flag(args, "--kv-resident")),
                    ram_gib=_int(flag(args, "--resident-budget-gib")))
@@ -782,8 +790,8 @@ def apply(cfg: dict, settings: dict) -> dict:
                              if s.get("draft") == "mtp" else "Drafting: MTP or none")
         if qfn_mtp(cfg) is not None:   # (loaded either way - the drafts are what "none" switches off)
             args = set_flag(args, "--mtp", qfn_mtp(cfg))
-        if flag(args, "--mtp") is not None:
-            args = drop_flag(args, "--mtp-max-t") if s["draft"] == "mtp" else set_flag(args, "--mtp-max-t", 1)
+        if flag(args, "--mtp") is not None or flag(args, "--dflash") is not None:   # (the drafter stays loaded)
+            args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else set_flag(args, "--mtp-max-t", 1)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         if par > 1:
             out["parallel"] = par
