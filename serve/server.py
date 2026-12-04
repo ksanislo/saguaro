@@ -9247,10 +9247,11 @@ def make_handler(svc: Service):
                     return
                 # under a supervisor (llama-swap: it starts, stops and switches the models, and owns their configs):
                 # what would restart this server, move it or rewrite a config is refused - said, not attempted
+                # (F7: /api/savings/live is NOT here - the live-prices switch needs no restart: it applies at once,
+                #  and its choice is kept in the savings ledger file, which the server itself owns)
                 if svc.supervisor and path in ("/api/port", "/api/network", "/api/update", "/api/models/settings",
                                                "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
-                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete",
-                                               "/api/savings/live"):
+                                               "/api/context", "/api/turbo", "/api/pull", "/api/delete"):
                     self._body()
                     self._json(409, {"error": {"type": "invalid_request_error", "message":
                                      f"this server runs under {svc.supervisor}, which starts, stops and switches the "
@@ -9343,7 +9344,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/savings/live":
                     # Settings > Savings: fetch the API prices from OpenRouter once a day, or keep to the shipped
-                    # table ({"live": true|false}); saved in the run config, the app's own page only
+                    # table ({"live": true|false}); applied at once, and the choice saved where the next start keeps
+                    # it - the run config, or under a supervisor the savings ledger file (serve/savings.py) -
+                    # the app's own page only
                     body = self._body()
                     if not self._own_page("live prices can be turned on"):
                         return
@@ -11586,9 +11589,12 @@ def main() -> int:
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
-        svc.savings = savings.Ledger(savings.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p),
+        led = savings.ledger_path(p)
+        svc.savings = savings.Ledger(led, p.name, svc.model, models.quant_label(cfg, p),
                                      names=(svc.model_name_pretty, svc.model_quant),   # (/api/savings rows name the
-                                     config=p, live=savings.live_enabled(cfg.get("live_prices")))   #  model as /health does)
+                                     config=p, supervised=bool(supervisor),            #  model as /health does)
+                                     live=savings.live_enabled(cfg.get("live_prices"), # (F7: the start's answer -
+                                          saved=savings.saved_live(led)))              #  env > config > the ledger)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
     args = [str(x) for x in cfg.get("args") or []]
     flag = next((f for f in ("--glm-pack", "--gguf") if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack)
