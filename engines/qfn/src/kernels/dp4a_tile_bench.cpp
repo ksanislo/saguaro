@@ -45,8 +45,7 @@ Bench make_bench(int kind, int rows, int cols, int toks, std::mt19937& rng) {
     b.rows = rows;
     b.cols = cols;
     b.blk_values = (kind == dk::KIND_Q5_1 || kind == dk::KIND_Q8_0) ? 32 : 256;
-    b.blk_bytes = kind == dk::KIND_Q4_K ? 144 : kind == dk::KIND_Q5_K ? 208 : kind == dk::KIND_Q6_K ? 210 :
-                  kind == dk::KIND_Q5_1 ? 24 : 34;
+    b.blk_bytes = dk::block_bytes(kind);   // the header's table, asserted against ggml-common.h in the .cu
     if (cols % b.blk_values != 0) {
         std::fprintf(stderr, "dp4a_tile_bench: cols %d not a multiple of %d (type %d): skipped\n", cols, b.blk_values, kind);
         std::exit(2);
@@ -80,6 +79,8 @@ Bench make_bench(int kind, int rows, int cols, int toks, std::mt19937& rng) {
 void run_bench(const Bench& b, int toks, double& macs_per_s, double& gbs) {
     const int nab = b.cols / 32;
     const int64_t nblk_row = b.cols / b.blk_values;
+    const int64_t nab_w = b.blk_values / dk::QK_G1;   // activation blocks per weight block: 8 for the K-quants
+                                                      // (a 256-value block spans eight 32-value q8_1 blocks)
     // warm a few rows so the weights miss L2 the way a read does; time the full [rows x toks] product.
     const auto t0 = std::chrono::steady_clock::now();
     for (int t = 0; t < toks; ++t) {
@@ -87,10 +88,9 @@ void run_bench(const Bench& b, int toks, double& macs_per_s, double& gbs) {
         for (int r = 0; r < b.rows; ++r) {
             const uint8_t* wr = b.w.data() + (size_t) r * nblk_row * b.blk_bytes;
             float acc = 0.0f;
-            for (int64_t k = 0; k < nblk_row; ++k) {
-                if (b.kind == dk::KIND_Q8_0) dk::block_q8(wr + k * b.blk_bytes, ax + k * dk::Q81_BYTES, acc);
-                else dk::block_qk(b.kind, wr + k * b.blk_bytes, ax + k * dk::Q81_BYTES, acc);
-            }
+            for (int64_t k = 0; k < nblk_row; ++k)
+                dk::block_walk(b.kind, wr + (size_t) k * b.blk_bytes,
+                               ax + (size_t) k * nab_w * dk::Q81_BYTES, acc);   // the kernel's dispatch
             g_sink = acc;   // never; keeps `acc` observable
         }
     }

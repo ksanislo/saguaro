@@ -121,8 +121,9 @@ STRATA_HD inline void q81_block(const float* x, uint8_t* blk) {
 }
 
 // ---- the bit layouts (integer, identical both sides) ----
-// The K-quants do NOT interleave nibbles the way Q4_0/Q5_1 do: ggml packs two 32-value scale groups into 32
-// bytes with ONE nibble per byte (Q4_K/Q5_K), spreads Q5_K's 5th bits over bit g of byte v%32, strides Q6_K's
+// The K-quants do NOT interleave nibbles the way Q4_0/Q5_1 do: ggml packs two 32-value scale groups into every
+// 32 bytes, each byte carrying one nibble from EACH group (the low nibble the even group's value, the high the
+// odd's - Q4_K/Q5_K), spreads Q5_K's 5th bits over bit g of byte v%32, strides Q6_K's
 // values across its ql/qh bytes with two bits per byte, and (dequant.hpp's dequantize_q5_1) puts Q5_1's value
 // v<16 in the low nibble of qs[v] with bit v of h, and value 16+v in the high nibble with bit v+16.  The value
 // orderings below are include/strata/artifact/dequant.hpp's, transcribed - the paths agree because THAT is the
