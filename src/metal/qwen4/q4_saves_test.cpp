@@ -238,6 +238,59 @@ int main() {
         std::remove(f2.c_str());
     }
 
+    // ---- the picture tower in the identity (F4): a conversation that HOLDS pictures is bound to the tower (the
+    // mmproj file's name + size), so after a swap those conversations are read again instead of continued on the old
+    // tower's picture state; a text-only conversation carries no tower and stays reusable across the swap; an old
+    // picture file (no tower field) reads as before.
+    {
+        std::string err;
+        uint64_t bytes = 0;
+        const q4s::Snap pic = pic_snap(100, 6);
+        const q4s::Snap text = snap_of(100, 5);
+        const std::string tower_file = dir + "/mmproj-F16.gguf";
+        {
+            std::FILE* out = std::fopen(tower_file.c_str(), "wb");
+            std::fwrite("GGUF", 1, 4, out);
+            std::fclose(out);
+        }
+        const std::string T1 = q4s::vision_identity(tower_file);
+        check(T1 == "mmproj=mmproj-F16.gguf mmproj_size=4", "vision_identity: the tower file's name + size");
+        check(q4s::vision_identity("").empty() && q4s::vision_identity(dir + "/nope.gguf").empty(),
+              "vision_identity: no path or a missing file: none");
+        const std::string T2 = "mmproj=mmproj-BF16.gguf mmproj_size=907542944";   // another tower
+
+        // a picture conversation saved with tower T1
+        const std::string pf = dir + "/tower-pic.q4mconv";
+        check(q4s::write_file(pf, id, 32768, pic, bytes, err, T1), "a picture conversation writes with its tower");
+        q4s::Snap r;
+        check(q4s::read_file(pf, id, 32768, r, err, T1) && r.pics == pic.pics, "the same tower reuses it");
+        check(!q4s::read_file(pf, id, 32768, r, err, T2) && err.find("picture tower") != std::string::npos,
+              "another tower does not reuse it: its pictures are read again");
+        q4s::Head h;
+        check(q4s::read_index(pf, h, err) && h.ident.find("mmproj=") != std::string::npos,
+              "the picture file's identity carries the tower");
+
+        // a text-only conversation: no tower field, reusable across any tower (and none)
+        const std::string tf = dir + "/tower-text.q4mconv";
+        check(q4s::write_file(tf, id, 32768, text, bytes, err, T1), "a text-only save (the tower is not written for it)");
+        q4s::Head ht;
+        check(q4s::read_index(tf, ht, err) && ht.ident == id, "a text-only file's identity carries no tower");
+        check(q4s::read_file(tf, id, 32768, r, err, T1) && q4s::read_file(tf, id, 32768, r, err, T2) &&
+                  q4s::read_file(tf, id, 32768, r, err), "a text-only conversation is reusable across a tower swap");
+
+        // an old picture file (written before the tower joined the identity: no tower field) reads as before
+        const std::string of = dir + "/tower-old.q4mconv";
+        check(q4s::write_file(of, id, 32768, pic, bytes, err), "an old-style picture file writes (no tower given)");
+        q4s::Head ho;
+        check(q4s::read_index(of, ho, err) && ho.ident == id, "the old picture file carries no tower field");
+        check(q4s::read_file(of, id, 32768, r, err, T1) && r.pics == pic.pics,
+              "an old picture file (no tower field) reads as before, under any tower");
+        std::remove(pf.c_str());
+        std::remove(tf.c_str());
+        std::remove(of.c_str());
+        std::remove(tower_file.c_str());
+    }
+
     // ---- the folder
     {
         const std::string fd = dir + "/sessions";
