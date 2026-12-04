@@ -1200,6 +1200,10 @@ struct Model {
     std::vector<int> split_layers;
     int split_ctx = 32768, split_sess = 1, split_chunk = 2048;
     int64_t split_kv_res = 0;   // --kv-resident (the planner sizes the caches by it)
+    // the split planner's fit (plan_split): what it gave up so that every expert sits in VRAM - the attention scores
+    // buffer at 64 MB, the placement's reserve, the packed Q8_0 decode copies (no_packed: not made at load)
+    bool split_chunk_forced = false, split_att_small = false, no_packed = false;
+    int split_reserve_mib = 768;
     std::vector<std::vector<char>> peer;
     bool peer_ok(int a, int b) const {
         return a >= 0 && b >= 0 && (size_t) a < peer.size() && (size_t) b < peer[(size_t) a].size() && peer[(size_t) a][(size_t) b];
@@ -1482,7 +1486,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
         }
     }
     // per layer: the routed experts' bytes and the rest (a Q8_0 matrix twice: its packed decode copy)
-    std::vector<double> ex((size_t) L, 0.0), rest((size_t) L, 0.0);
+    std::vector<double> ex((size_t) L, 0.0), rest2((size_t) L, 0.0), rest1((size_t) L, 0.0);   // (rest1: no packed copies)
     double embd = 0, head = 0;
     for (size_t s = 0; s < gm.size(); ++s)
         for (const strata::TensorInfo& t : gm.shard(s).tensors()) {
@@ -1491,7 +1495,10 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                 const int l = std::atoi(t.name.c_str() + 4);
                 if (l < 0 || l >= L) continue;
                 if (t.name.find("_exps.") != std::string::npos) ex[(size_t) l] += b;
-                else rest[(size_t) l] += (t.type == 8 && t.shape.size() >= 2) ? 2 * b : b;
+                else {
+                    rest2[(size_t) l] += (t.type == 8 && t.shape.size() >= 2) ? 2 * b : b;
+                    rest1[(size_t) l] += b;
+                }
             } else if (t.name == "token_embd.weight") {
                 embd = b;
             } else if (t.name == "output.weight") {
@@ -1541,8 +1548,17 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     // the engine's buffers on every card (the chunk's activations, the prompt attention's FP16 K / V - Qwen4: the
     // selection's width - the scores) and the reserve, as the one-card chunk rule measures them
     const double k16c = std::min(ctx, (double) (g.idx_top_k + g.idx_block - 1));
-    const double engine = 2.75 * (1ull << 30) + (double) std::max(0, m.split_chunk - 512) * 0.5 * 1048576.0 +
-                          (double) g.n_head_kv * g.head_dim * 4 * k16c;
+    // (SAGUARO_Q36_SPLIT_ENGINE_MIB: the buffers at a 512 chunk with the full scores buffer; _TOKEN_KIB: a chunk token's)
+    const double eng_base = (std::getenv("SAGUARO_Q36_SPLIT_ENGINE_MIB") ? std::atof(std::getenv("SAGUARO_Q36_SPLIT_ENGINE_MIB")) : 2816.0) * 1048576.0;
+    const double eng_tok = (std::getenv("SAGUARO_Q36_SPLIT_TOKEN_KIB") ? std::atof(std::getenv("SAGUARO_Q36_SPLIT_TOKEN_KIB")) : 512.0) * 1024.0;
+    double engine = 0;
+    const std::vector<double>* restp = &rest2;
+    auto set_level = [&](int chunk, bool att_small) {
+        engine = eng_base + (double) std::max(0, chunk - 512) * eng_tok + (double) g.n_head_kv * g.head_dim * 4 * k16c -
+                 (att_small ? (double) ((64 - 16) << 20) * 6 : 0.0);   // (att_s 4 B + att_p16 2 B a float)
+    };
+    set_level(m.split_chunk, false);
+    const std::vector<double>& rest = rest1;   // (the speed model's bytes: one copy of each matrix is read)
     std::vector<std::string> names((size_t) n);
     std::vector<size_t> total((size_t) n);
     std::vector<double> fr((size_t) n), bw((size_t) n, 0.0);
@@ -1567,11 +1583,11 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     const double share = (double) m.top_k / (double) std::max<int64_t>(1, g.n_expert);
     auto act = [&](int l) { return 0.75 * rest[(size_t) l] + share * ex[(size_t) l]; };   // bytes a decode token reads
     auto fixed = [&](int d) { return (d == 0 ? embd : 0.0) + (d == n - 1 ? head + mtp : 0.0); };
-    // (the placement keeps 768 MiB back on every card and a zeroed tail after each layer's experts: place_experts_split)
-    const double place_reserve = 768.0 * 1048576.0;
+    // (the placement keeps 768 MiB back on every card - 256 at a fit level - and a zeroed tail after each layer's experts)
+    double place_reserve = 768.0 * 1048576.0;
     auto vram_frac = [&](int d, int a, int b) {   // the share of [a, b)'s experts card d holds
         double e = 0, r = fr[(size_t) d] - engine - fixed(d) - place_reserve;
-        for (int l = a; l < b; ++l) { e += ex[(size_t) l] + (double) kMmqTail; r -= rest[(size_t) l] + sess_bytes(l); }
+        for (int l = a; l < b; ++l) { e += ex[(size_t) l] + (double) kMmqTail; r -= (*restp)[(size_t) l] + sess_bytes(l); }
         return e <= 0 ? 1.0 : std::max(0.0, std::min(1.0, r / e));
     };
     auto cost = [&](int d, int a, int b) {   // ms of one decode token over [a, b) on card d
@@ -1599,6 +1615,9 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
         }
     }
     std::string why;
+    const std::vector<int> forced = cnt;
+    auto plan = [&]() {
+    cnt = forced;
     if (!cnt.empty()) {
         why = "as --split-layers says";
     } else if (same && mtp == 0) {
@@ -1630,6 +1649,53 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                       plan_cost(cnt), plan_cost(even));
         why = b;
     }
+    };
+    // the fit: the first level at which every card holds all its layers' experts (and the MTP block's) - each level gives
+    // up a little more: the scores buffer at 64 MB and a 256 MiB reserve, a 1024-token prompt chunk, the packed Q8_0
+    // decode copies, a 512 chunk.  None fits: the first level (the CPU pool computes what VRAM does not hold).
+    // SAGUARO_Q36_SPLIT_FIT=0: the first level only.
+    struct Lv { const char* what; int chunk; bool att_small, small_res, no_packed; };
+    const int c0 = m.split_chunk;
+    std::vector<Lv> lvs = {{"", c0, false, false, false}};
+    if (!(std::getenv("SAGUARO_Q36_SPLIT_FIT") && std::atoi(std::getenv("SAGUARO_Q36_SPLIT_FIT")) == 0)) {
+        lvs.push_back({"the attention scores buffer at 64 MB, a 256 MiB reserve", c0, true, true, false});
+        if (!m.split_chunk_forced && c0 > 1024) lvs.push_back({"+ a 1024-token prompt chunk", 1024, true, true, false});
+        if (std::getenv("SAGUARO_Q36_KEEP_PACKED") == nullptr)
+            lvs.push_back({"+ no packed Q8_0 decode copies", m.split_chunk_forced ? c0 : std::min(c0, 1024), true, true, true});
+        if (!m.split_chunk_forced && c0 > 512) lvs.push_back({"+ a 512-token prompt chunk", 512, true, true, true});
+    }
+    auto fits = [&]() {
+        for (int d = 0, a = 0; d < n; a += cnt[(size_t) d], ++d)
+            if (vram_frac(d, a, a + cnt[(size_t) d]) < 1.0) return false;
+        return true;
+    };
+    size_t chosen = 0;
+    for (size_t k = 0; k < lvs.size(); ++k) {
+        set_level(lvs[k].chunk, lvs[k].att_small);
+        place_reserve = (lvs[k].small_res ? 256.0 : 768.0) * 1048576.0;
+        restp = lvs[k].no_packed ? &rest1 : &rest2;
+        plan();
+        if (fits()) { chosen = k; break; }
+        if (k + 1 == lvs.size()) chosen = (size_t) -1;
+    }
+    if (chosen == (size_t) -1) {   // (none fits: the first level)
+        chosen = 0;
+        set_level(lvs[0].chunk, false);
+        place_reserve = 768.0 * 1048576.0;
+        restp = &rest2;
+        plan();
+    }
+    const Lv& pick = lvs[chosen];
+    m.split_chunk = pick.chunk;
+    m.split_att_small = pick.att_small;
+    m.split_reserve_mib = pick.small_res ? 256 : 768;
+    m.no_packed = pick.no_packed;
+    if (chosen > 0)
+        std::fprintf(stderr, "saguaro q36: split fit: every expert in VRAM with %s%s\n", pick.what,
+                     pick.no_packed ? " (the decode reads the GGUF's Q8_0 layout: the same outputs, a little slower)" : "");
+    else if (!fits())
+        std::fprintf(stderr, "saguaro q36: split fit: not every expert fits in VRAM even with every buffer shrunk: the CPU "
+                     "pool computes the rest\n");
     m.layer_dev.assign((size_t) L, 0);
     for (int d = 0, a = 0; d < n; a += cnt[(size_t) d], ++d) {
         for (int l = a; l < a + cnt[(size_t) d]; ++l) m.layer_dev[(size_t) l] = d;
@@ -1719,7 +1785,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         w.d = d;
         // SAGUARO_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
-        if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
+        if (w.type == 8 && !m.no_packed && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
             std::vector<uint8_t> packed(nb);
             K::native_q8_0_pack_host(src->shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
@@ -4845,6 +4911,52 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
+    /// Drafts for the next speculative step of a conversation decoding alone: the d (0 .. mtp_d) with the most expected
+    /// tokens per millisecond - tokens 1 + p + .. + p^d (p: the recent per-draft acceptance), time the measured step time
+    /// at d (an EMA; one not measured yet scaled from the nearest, +15 % a draft; every 32 steps a neighbour of the best is
+    /// measured again).  A deeper step has to win by 2 %.  SAGUARO_Q36_MTP_SOLO_D=d fixes d (the old rule: d = --mtp).
+    double sd_ms[kVerify] = {};
+    long long sd_steps = 0, sd_seen[kVerify] = {};
+    double sd_hit = 0, sd_try = 0;
+    int spec_d() {
+        static const int fixed = std::getenv("SAGUARO_Q36_MTP_SOLO_D") ? std::atoi(std::getenv("SAGUARO_Q36_MTP_SOLO_D")) : -1;
+        const int dmax = std::min(mtp_d, kVerify - 1);
+        if (fixed >= 0) return std::min(fixed, dmax);
+        if (dmax <= 0) return dmax;
+        ++sd_steps;
+        const double p = sd_try > 0 ? std::min(0.98, sd_hit / sd_try) : 0.7;
+        auto ms = [&](int d) {
+            if (sd_ms[d] > 0) return sd_ms[d];
+            int near = -1;
+            for (int k = 0; k <= dmax; ++k)
+                if (sd_ms[k] > 0 && (near < 0 || std::abs(k - d) < std::abs(near - d))) near = k;
+            return near < 0 ? 1.0 + 0.15 * d : sd_ms[near] * (1.0 + 0.15 * d) / (1.0 + 0.15 * near);
+        };
+        int best = 0;
+        double best_rate = 0;
+        for (int d = 0; d <= dmax; ++d) {
+            double e = 1.0, pj = 1.0;
+            for (int j = 0; j < d; ++j) e += (pj *= p);
+            const double r = e / ms(d);
+            if (r > best_rate * 1.02) { best_rate = r; best = d; }
+        }
+        if (sd_steps % 32 == 0) {   // the neighbour measured longest ago
+            const int lo = std::max(0, best - 1), hi = std::min(dmax, best + 1);
+            const int pick = sd_seen[lo] <= sd_seen[hi] ? lo : hi;
+            if (pick != best) best = pick;
+        }
+        return best;
+    }
+    void note_spec(int D, int a, double ms) {
+        if (D < 0 || D >= kVerify) return;
+        sd_ms[D] = sd_ms[D] > 0 ? 0.8 * sd_ms[D] + 0.2 * ms : ms;
+        sd_seen[D] = sd_steps;
+        if (D > 0) {
+            sd_hit = 0.9 * sd_hit + a;
+            sd_try = 0.9 * sd_try + a + (a < D ? 1 : 0);
+        }
+    }
+
     /// SAGUARO_Q36_SPEC_PROFILE=1: a speculative step's wall time by stage (the first MTP call to its draft, the chained
     /// drafts, the verify window to its picks, the commit with every GPU's stream waited for, the slots' rebalance), its
     /// drafts and kept rows, and each GPU's hybrid CPU-pool time - a line every 64 steps (and the steps over 2x the mean)
@@ -5011,6 +5123,7 @@ struct Engine {
         pos += a + 1;
         after_rows(a + 1);
         if (sprof.on) sprof.add(*this, D, a, sp0, sp1, sp2, sp3, sp4, Clock::now());
+        note_spec(D, a, ms_since(sp0));
         tr(1, "");
         return a;
     }
@@ -5323,7 +5436,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
     const auto& g = m.g;
     if (g.is_dense()) return true;
     const int64_t ne = g.n_expert;
-    const size_t reserve = (size_t) 768 << 20, GiB = (size_t) 1 << 30;
+    const size_t reserve = (size_t) m.split_reserve_mib << 20, GiB = (size_t) 1 << 30;
     struct Card {
         std::vector<Layer*> ls;
         size_t total = 0, per_slot = 0, max_layer = 0, fr = 0, staging = 0;
@@ -7048,9 +7161,9 @@ struct Serve {
                 fix.clear();   // (the window's rows replaced the hidden rows the redo rows would be seeded from)
             }
             if (spec && n_active == 0 && E.room(E.cur, E.pos + E.mtp_d + 1)) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr);
+                const int a = E.spec_step(nx, fix, E.spec_d(), drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr);
                 nx_ready = true;
-                offered += E.mtp_d;
+                offered += (long long) drafts.size();
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
@@ -7364,7 +7477,11 @@ int strata::qwen35::run(int argc, char** argv) {
         m.split_kv_res = kv_resident;
         m.split_sess = std::max(1, batch);
         m.split_chunk = chunk > 0 ? chunk : (batch > 1 ? 1024 : 2048);   // (auto on a MoE split: see the chunk rule below)
-        if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) m.split_chunk = std::max(256, std::min(4096, std::atoi(cv)));
+        m.split_chunk_forced = chunk > 0;
+        if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) {
+            m.split_chunk = std::max(256, std::min(4096, std::atoi(cv)));
+            m.split_chunk_forced = true;
+        }
     }
     try {
         if (!mtp_gguf.empty() && mtp_d == 0) mtp_d = 3;
@@ -7476,6 +7593,12 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     E.kv_res = kv_resident;
     E.init(m, ctx, chunk, batch, vision);
+    if (m.split_att_small)   // (the split's fit: the attention scores buffer at 64 MB on every card)
+        for (Engine* e : E.all_engines()) {
+            CK(cudaSetDevice(e->dev));
+            e->shrink_att((size_t) 16 << 20);
+            vram().take("buffers: prompt attention (scores 64M floats + fp16 probabilities, split-K partials, fp16 K/V/Q)");
+        }
     if (m.n_split > 1)
         for (Engine* e : E.all_engines()) {
             CK(cudaSetDevice(e->dev));
@@ -7679,8 +7802,8 @@ int strata::qwen35::run(int argc, char** argv) {
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
+            const int a = E.spec_step(nx, fix, E.spec_d(), drafts, picks);
+            offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
