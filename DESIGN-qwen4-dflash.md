@@ -130,3 +130,17 @@ tokens a step, drafter X ms a block`.  The MTP card tools take it as they are (`
 `mtp_speed.py` with `--extra "--dflash DIR"`: the engine then loads the drafter instead of the block, `--spec d` caps
 its drafts, `--spec 0` keeps it loaded without drafts, and the `SAGUARO_Q36_MTP_BATCH_*` names stand in for
 `SAGUARO_Q36_DFLASH_BATCH_*`).
+
+## Verified off-card (2026-12-04)
+
+- Taps: llama.cpp on the CPU (`tools/qwen4_dflash/dump_taps.cpp`, the UD-Q4_K_XL GGUF, greedy, thinking on) + the numpy
+  reference drafting at every answer position: code prompt (159 anchors) 3.00 tokens per verify step at 7 drafts
+  (a greedy walk 3.08; by drafts verified: 1 1.74, 2 2.26, 3 2.57, 4 2.76, 5 2.89, 6 2.96, 7 3.00); prose (the first 51
+  anchors) 4.47 at 7 drafts (1 1.94, 3 3.24, 5 4.04). The MTP block keeps ~2 on this model. (The model card's 4.35-4.66
+  are SGLang on the NVFP4 target over GSM8K / MATH / code sets.)
+- `q36_dflash_test`: the C++ loader + a CPU forward in the GPU path's order against the reference's block at anchor 60
+  of the code dump: BF16 weights 5e-7 relative, the same 7 picks; the GPU's Q8_0 weights cosine >= 0.99987 per row, the
+  same 7 picks.
+- Builds: sm_75 (CUDA 13.1) strata-q36 + q36_dflash_gpu_test; HIP: ROCm clang -fsyntax-only of q36_dflash.cu clean,
+  q36_engine.cu the same 4 errors as the base commit (cuBLAS names this syntax run does not map); check_hip_compat /
+  check_pre75 clean. sm_61 not compiled here (CUDA 13.1 has no compute_61): the kernels are dp4a / FP32 only.
