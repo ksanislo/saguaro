@@ -784,6 +784,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_test(NAME pcie_model_test COMMAND pcie_model_test)
     set_tests_properties(pcie_model_test PROPERTIES TIMEOUT 30)
   endif()
+  # S3 (c): the cold-quant residency plan (SAGUARO_QFN_COLD_QUANT) - coldest residents at a smaller quant,
+  # the freed bytes buying more residents, KL-bounded. Same pattern; the kernels are card work.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/cold_quant_plan_test.cpp")
+    enable_testing()
+    add_executable(cold_quant_plan_test tests/core/cold_quant_plan_test.cpp)
+    target_include_directories(cold_quant_plan_test PRIVATE include)
+    add_test(NAME cold_quant_plan_test COMMAND cold_quant_plan_test)
+    set_tests_properties(cold_quant_plan_test PROPERTIES TIMEOUT 30)
+  endif()
   if(SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
     # synthetic GGUF shards at the real expert dimensions

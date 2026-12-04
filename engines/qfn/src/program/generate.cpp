@@ -40,6 +40,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/residency_report.hpp"   // S3 (a): SAGUARO_QFN_RESIDENCY, the VRAM breakdown in expert slots
+#include "strata/core/cold_quant_plan.hpp"    // S3 (c): SAGUARO_QFN_COLD_QUANT, the mixed-precision residency plan
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
@@ -7372,6 +7373,41 @@ int main(int argc, char** argv) {
         rr.n_layers = g.n_layers;
         rr.slots = o.expert_cache;
         for (const auto& s : rr.lines()) std::fprintf(stderr, "saguaro generate: %s\n", s.c_str());
+    }
+    // S3 (c), opt-in (SAGUARO_QFN_COLD_QUANT = the smaller quant's blob as a fraction of the pack's, e.g.
+    // 0.68 for IQ3_S over Q4_K_XL; default off): the mixed-precision residency PLAN - the coldest residents
+    // (the profile's tail) held at a smaller quant, the freed bytes buying more residents, bounded by KL
+    // (SAGUARO_QFN_COLD_KL = one downgrade's KL, default 0.0007 - QUANT-PLAN's 0.07 step scaled by a
+    // bottom-of-table routing share; SAGUARO_QFN_COLD_KL_BUDGET = the total, default 0.01).  The GPU kernels
+    // for the second quant are card work (the sized-slot arena could already hold mixed sizes), so until
+    // they exist the engine REPORTS the plan and does not apply it.  cold_quant_plan.hpp is CPU-tested
+    // (tests/core/cold_quant_plan_test); this only feeds it.
+    if (const char* cq = std::getenv("SAGUARO_QFN_COLD_QUANT"); cq != nullptr) {
+        const double cq_frac = std::atof(cq);
+        if (!(cq_frac > 0.0) || cq_frac >= 1.0) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_COLD_QUANT wants a fraction in (0,1): the "
+                                 "smaller quant's blob over the pack's (0.68 ~ IQ3_S over Q4_K_XL)\n");
+        } else if (profile.empty()) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_COLD_QUANT needs --expert-profile: the plan "
+                                 "downgrades the COLDEST residents, and only the profile ranks them\n");
+        } else {
+            const double cq_kl = [] { const char* v = std::getenv("SAGUARO_QFN_COLD_KL");
+                                     return v != nullptr ? std::atof(v) : 0.0007; }();
+            const double cq_klb = [] { const char* v = std::getenv("SAGUARO_QFN_COLD_KL_BUDGET");
+                                      return v != nullptr ? std::atof(v) : 0.01; }();
+            long long cq_budget = 0;
+            if (!sized_slots.empty())
+                for (const int64_t s : sized_slots) cq_budget += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            else
+                cq_budget = (long long) o.expert_cache * (long long) strata::kernels::cpu::expert_layout().max_blob;
+            std::vector<long long> cq_blobf((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                cq_blobf[(size_t) l] = (long long) strata::kernels::cpu::expert_layout().blob_bytes(l);
+            const auto cqp = strata::core::plan_cold_quant(cq_budget, profile, cq_blobf, cq_frac, cq_kl, cq_klb);
+            std::fprintf(stderr, "saguaro generate: cold quant plan: %s\n", cqp.summary().c_str());
+            std::fprintf(stderr, "saguaro generate: cold quant: the GPU kernels for the second quant are not "
+                                 "built - the plan is reported, not applied (docs/S3-9070-CPU-LANE.md (c))\n");
+        }
     }
     // P124e (round 4, manager card test): the VRAM follow rule (qsa_set_vram_elastic) made the sessions' context-scaled
     // device state - page tables, pooled indexer keys, the block-score scratch, the RoPE tables - VMM ranges backed
