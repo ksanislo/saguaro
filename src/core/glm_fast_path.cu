@@ -20,6 +20,7 @@
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
+#include "maya/core/glm_residency_report.hpp"   // S3 (a): residency priced in experts, beside the pool line
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -2021,6 +2022,20 @@ bool Glm5Model::fast_setup(std::string& err) {
                      F->complete ? (" - complete: every expert, " + std::to_string(gf::kSpares) + " spares and " +
                                     std::to_string(k_extra) + " lendable slots a layer").c_str()
                                  : "");
+        // S3 (a): the same figure in EXPERTS - what the sized pool holds of the model, what the lane is left with,
+        // and the slope of freeing VRAM (docs/S3-9070-CPU-LANE.md (a)).  A complete pool already says so above.
+        if (!F->complete) {
+            maya::core::GlmResidencyReport rr;
+            rr.n_expert = g.n_expert;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) {
+                    rr.slot_bytes.push_back((long long) slot_stride(il));
+                    rr.slots.push_back(nsl[(size_t) il]);
+                }
+            rr.pool_bytes = (long long) tot;
+            const std::string rl = rr.line();
+            if (!rl.empty()) std::fprintf(stderr, "glm fast: CUDA%d %s\n", dev_, rl.c_str());
+        }
         if (getenv("SAGUARO_GLM_TIMING") != nullptr) {
             std::string sl;
             for (int il = l0_; il < lt_; ++il)
