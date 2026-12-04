@@ -8185,7 +8185,13 @@ int serve(Engine& E, const SaveOpts& so, const std::string& model, const std::st
     Serve sv(E, so);
     sv.o_model = model;
     sv.o_mtp = mtp;
-    return sv.run();
+    const int rc = sv.run();
+    // the end, right away: the stdin reader (detached) sits in a read of a pipe the server may keep open, holding stdin's
+    // lock, and exit() takes every stdio lock (glibc 2.41: the engine hung after QUIT until killed) - the saves are
+    // written (finish), stdout / stderr are flushed here, the driver frees the cards
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(rc);
 }
 
 }  // namespace
