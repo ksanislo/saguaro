@@ -4187,9 +4187,10 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
               f"{PARALLEL_MAX}", flush=True)
     if 8 < n <= PARALLEL_MAX:
         # above the old 8-row window it is the user's choice: say plainly what the extra conversations cost
-        print(f'[strata] "parallel": {n} - conversations above 8 decode together too: ~1.5 MB more VRAM each for the '
-              "engine's per-conversation buffers, plus each conversation's own K/V and state (the engine's load log "
-              "says both); on a hybrid-experts card a window holds up to --hybrid-rows", flush=True)
+        print(f'[strata] "parallel": {n} - conversations above 8 decode together too: ~2.5 MB more VRAM each for the '
+              "engine's per-conversation buffers (the logit rows and the head split at Qwen4's vocab), plus each "
+              "conversation's own K/V and state (the engine's load log says both); on a hybrid-experts card a window "
+              "holds up to --hybrid-rows", flush=True)
     return ["--batch", str(n)]
 
 

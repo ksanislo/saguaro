@@ -35,7 +35,7 @@ class Q36Config(unittest.TestCase):
             a = engine_args(cfg(parallel=12))
         self.assertEqual(a[a.index("--batch") + 1], "12")
         self.assertFalse(any("at most" in str(c) for c in pr.call_args_list))
-        self.assertTrue(any("1.5 MB" in str(c) for c in pr.call_args_list))
+        self.assertTrue(any("2.5 MB" in str(c) for c in pr.call_args_list))
 
     def test_a_vision_section_starts_the_engine_with_pictures(self):
         v = {"exe": "strata-vision", "mmproj": "/m/mmproj-F16.gguf", "model": "/m/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
