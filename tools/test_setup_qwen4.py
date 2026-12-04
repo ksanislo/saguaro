@@ -517,7 +517,7 @@ class Setup(unittest.TestCase):
 
     def test_pictures_spare_card_reader(self):
         """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, pictures=True)
+        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, pictures=True)   # (one T4 holds it: the other is spare)
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 1))
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True, backend="hip")

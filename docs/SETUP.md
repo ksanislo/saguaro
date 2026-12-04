@@ -71,8 +71,8 @@ It first asks which model to set up:
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
   99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.
 - **Qwen4-35B-A3B** (`--model qwen4-35b-a3b`, or `--qwen4-quant <quant>` / `q4` / `q8` without being asked) - Qwen's
-  Qwen4 MoE (35B, 3B active a token, a 20B n-gram table) on `saguaro-qfn`'s runtime path: one GPU, the experts that do
-  not fit computed on the CPU. The quant menu has one row per card size - UD-IQ1_M (8 GB cards), UD-IQ2_XXS (12),
+  Qwen4 MoE (35B, 3B active a token, a 20B n-gram table) on `saguaro-qfn`'s runtime path: one GPU, or its layers split
+  across the fewest cards that hold its experts (`--split-gpus N`), the experts that do not fit computed on the CPU. The quant menu has one row per card size - UD-IQ1_M (8 GB cards), UD-IQ2_XXS (12),
   UD-IQ2_M (16: Tesla T4, RX 9070 XT), UD-IQ3_XXS (20), UD-Q4_K_XL (24: Tesla P40), UD-Q6_K (32) from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), and Q8_0 from
   [ggml-org's](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) - the default is UD-Q4_K_XL wherever RAM holds the experts the card does not (+ the n-gram table + 8 GB), a smaller
   row only when RAM is short (one T4 with 70 % of the experts in RAM writes 43.6 tokens/s).

@@ -4933,6 +4933,7 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, split_gpus = 1;
     std::vector<int> split_layers;
+    int bench_batch = 0;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -4957,6 +4958,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--dump-full-logits") dump_full = next();
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
+        else if (a == "--bench-batch") bench_batch = std::atoi(next().c_str());   // with --batch N: N chats decoding together
         else if (a == "--no-graph") graph = false;
         else if (a == "--no-warmup") warm = false;
         else if (a == "--mtp") {
@@ -5196,6 +5198,53 @@ int strata::qwen35::run(int argc, char** argv) {
                      E.n_sess > 1 ? " while one conversation decodes alone (beside others: one token a step, no drafts)" : "");
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
+    if (bench_batch > 1) {
+        // --bench-batch N (--batch N): N sessions each read a prompt of bench_pp tokens (its own), then decode bench_tg
+        // tokens together in one window per step (step_rows); then session 0 again alone, its greedy text compared
+        const int nb = std::min(bench_batch, E.n_sess), P = std::max(bench_pp, 16), G = std::max(bench_tg, 8);
+        if (nb < 2) { std::fprintf(stderr, "saguaro q36: --bench-batch needs --batch 2 or more\n"); return 2; }
+        std::vector<std::vector<int32_t>> pr((size_t) nb), out((size_t) nb);
+        std::mt19937 rng(4321);
+        Engine::Row rows[Engine::kVerify];
+        for (int s_ = 0; s_ < nb; ++s_) {
+            for (int i = 0; i < P; ++i) pr[(size_t) s_].push_back((int32_t) (1000 + rng() % 150000u));
+            E.select(s_);
+            E.reset();
+            E.process(pr[(size_t) s_].data(), P, [](int64_t) {});
+            rows[s_] = {s_, E.greedy()};
+            out[(size_t) s_].push_back(rows[s_].tok);
+        }
+        const auto t0 = Clock::now();
+        for (int i = 1; i < G; ++i) {
+            E.step_rows(rows, nb);
+            for (int s_ = 0; s_ < nb; ++s_) {
+                rows[s_].tok = E.rows_pick[s_];
+                out[(size_t) s_].push_back(rows[s_].tok);
+            }
+        }
+        const double ms = ms_since(t0);
+        std::printf("bench batch %d: tg%d %.1f tok/s in all (%.1f a chat)\n", nb, G - 1, nb * (G - 1) / (ms / 1000.0),
+                    (G - 1) / (ms / 1000.0));
+        E.select(0);
+        E.reset();
+        E.process(pr[0].data(), P, [](int64_t) {});
+        std::vector<int32_t> solo{E.greedy()};
+        while ((int) solo.size() < G) {
+            const int32_t one = solo.back();
+            E.process(&one, 1, [](int64_t) {});
+            solo.push_back(E.greedy());
+        }
+        int same = 0;
+        while (same < G && solo[(size_t) same] == out[0][(size_t) same]) ++same;
+        std::printf("bench batch check: session 0 batched vs alone: %s (%d of %d tokens equal)\n",
+                    same == G ? "identical" : "differs", same, G);
+        for (int s_ = 0; s_ < nb; ++s_) {
+            std::printf("batch gen %d:", s_);
+            for (int t : out[(size_t) s_]) std::printf(" %d", t);
+            std::printf("\n");
+        }
+        return 0;
+    }
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
