@@ -95,6 +95,7 @@ from saguaro_version import installed_version, saguaro_version  # noqa: E402  th
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import maya_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import maya_quants as Q  # noqa: E402  the quants' names users see (MiniMax M3.1 · Maya-XS) and the older ones as aliases
+import gguf_reader as GR  # noqa: E402  GGUF v3 header reader: a hand-made config's model name from its files (--report, #1)
 import calibrate_glm as CAL  # noqa: E402  the CPU lane's tuning for this PC (./saguaro.sh --calibrate)
 import calibrate_ds4_tp as CAL4  # noqa: E402  DeepSeek's: --tp and the CPU threads (./saguaro.sh --calibrate)
 import calibrate_draft as CD  # noqa: E402  the speed calibration: DFlash2 or the MTP block on this PC
@@ -5917,6 +5918,85 @@ def rocm_report(rocm: Path) -> str:
     return f"path {rocm}\nversion {version or 'unknown (ROCm version file / hipcc unavailable)'}"
 
 
+def engine_version(exe: Path) -> str | None:
+    """An engine binary's own first --version line: strata answers it (0.1.49.2 for QFN) before any GPU is
+    touched, so a report can name a hand-built engine without starting one (issue #1 item 3).  None when the
+    binary is not an engine that answers, cannot be run, or says nothing."""
+    try:
+        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    said = (r.stdout or r.stderr or "").strip().splitlines()
+    return said[0][:120] if (r.returncode == 0 and said) else None
+
+
+def engine_build_said(here: list) -> str:
+    """The report's "Engine build" section when there is no build/MAYA-BUILD.json here: name the engine each
+    config points at instead (issue #1 item 3 - the reporter's P40 engine lives in a build folder of its own
+    (tools/qfn/build.sh's, or a hand-made cmake one) and the config was written by hand: "Engine build: not
+    compiled yet" said nothing about the binary that actually runs).  "not compiled yet" stands when no config
+    names an exe at all."""
+    lines = []
+    for c in here:
+        exe = Path(str(read_json(c).get("exe") or ""))
+        if not str(exe):
+            continue
+        if not exe.exists():
+            lines.append(f"  {c.name}: {exe} - not there")
+            continue
+        st = exe.stat()
+        ver = engine_version(exe)
+        lines.append(f"  {c.name}: {exe} ({st.st_size / 1e9:.2f} GB, built or touched "
+                     f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))})"
+                     + (f" - {ver}" if ver else ""))
+        if (exe.parent / "CMakeCache.txt").exists():     # (a standalone build folder: the binary and its cmake
+            lines.append(f"    its own build folder: {exe.parent}")    #  cache side by side - build.sh, hand cmake)
+    return ("the build folder here has no stamp (the engine was built somewhere else): the configs start\n"
+            + "\n".join(lines)) if lines else "not compiled yet"
+
+
+def gguf_model_names(cfg: dict) -> tuple:
+    """A hand-made config's model and quant read from its GGUF (issue #1 item 3): the reporter wrote the config
+    by hand, so it carries no installer record and no model_name and the report said "model ? (?)".  The files
+    the args name answer instead: --native's first, then any *.gguf in the pack folder or beside it; general.name
+    with the quant suffix split off the way display_names splits a model id.  (None, None) when none reads."""
+    args = cfg.get("args") or []
+    cands = []
+    for k in ("--native", "--gguf", "--model"):
+        v = flag_value(args, k)
+        if v:
+            cands.append(Path(v))
+    pack = flag_value(args, "--pack")
+    if pack:
+        for d in (Path(pack), Path(pack).parent):
+            try:
+                cands += sorted(d.glob("*.gguf"))
+            except OSError:
+                pass
+    for p in cands:
+        try:
+            name = str(GR.GGUFFile(p).metadata.get("general.name") or "").strip()
+        except Exception:  # noqa: BLE001 - not a GGUF, cut, unreadable: the next candidate
+            continue
+        if name:
+            m = Q.QUANT_SUFFIX.search(name)
+            return (name[:m.start()] if m else name), (m.group(1) if m else "")
+    return None, None
+
+
+def hand_made_model_said(cfg: dict) -> str:
+    """The report's "model" word for a config the setup did not write: the config's own model_name if it has one
+    (display_names), else its GGUF (gguf_model_names) - issue #1 item 3, where a hand-built install read as
+    "model ? (?)" and the attach-this-file-to-your-issue report lost the model line."""
+    name, quant = Q.display_names(cfg)
+    where = ""
+    if not name:
+        name, quant = gguf_model_names(cfg)
+        if name:
+            where = ", named by its GGUF"
+    return f"{name or '?'} ({quant or '?'}){where}"
+
+
 def report(version: str, backend: str | None = None, cfg_path: Path | None = None) -> int:
     """--report: saguaro-report.txt in the Saguaro folder - this PC, the installed setup and the engine log's speed lines,
     for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are left out."""
@@ -5972,7 +6052,7 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     add("Disks", disks)
     keys = ("backend", "archs", "rocm", "date") if backend == "hip" else ("backend", "version", "date") if backend == "metal" else ("backend", "oneapi", "compiler", "date") if backend == "intel" else ("archs", "nvcc", "host_compiler", "date")
     add("Engine build", json.dumps({k: stamp.get(k) for k in keys})
-        if stamp else "not compiled yet")
+        if stamp else engine_build_said(have))   # (issue #1: a hand-built engine is named by its configs, not missed)
     if not have:
         add("Setup", f"no config json yet (saguaro-<model>.json, or maya-<model>.json before 1.2.2):"
              f" {ME} has not finished a setup here")
@@ -5993,7 +6073,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             gb = sum(p.stat().st_size for p in d.glob("*.gguf")) / 1e9
             where = (f"\nmodel folder {d}: {gb:.1f} GB of GGUF, {shutil.disk_usage(d).free / 1e9:.0f} GB free, "
                      f"{'a spinning hard disk' if rotational(d) else 'not a hard disk'}")
-        add(f"Setup {c.name}", f"model {Q.config_label(cfg) or '?'} ({Q.config_key(cfg) or '?'}), context {ctx}, "
+        label = Q.config_label(cfg)
+        model = f"{label} ({Q.config_key(cfg) or '?'})" if label else hand_made_model_said(cfg)
+        add(f"Setup {c.name}", f"model {model}, context {ctx}, "
                                f"GPUs {cfg.get('gpu')}, images {images}, "
                                f"settings {json.dumps(cfg.get('env') or {})}" + where)
         log = Path(cfg.get("log") or c.with_suffix(".log"))

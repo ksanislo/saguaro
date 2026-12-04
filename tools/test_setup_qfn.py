@@ -743,6 +743,113 @@ class PascalDetection(unittest.TestCase):
         self.assertEqual(p100["env"].get("SAGUARO_Q8_SM60"), "1")
 
 
+class ReportHandMadeEngine(unittest.TestCase):
+    """issue #1 item 3: --report on a hand-built engine.  The reporter's build lives in a build folder of its
+    own and the config was written by hand, so the report said "Engine build: not compiled yet" and
+    "model ? (?)" - it now names the exe each config points at (version line from the binary itself, which
+    answers --version before any GPU is touched; size, date, the build folder its CMakeCache sits in) and the
+    model the GGUF the args point at (general.name, quant suffix split the way display_names splits it)."""
+
+    def gguf(self, path: Path, name: str):
+        """a header-only GGUF v3 with just general.name (no tensors) - enough for gguf_model_names."""
+        import struct
+
+        def s(t: str) -> bytes:
+            b = t.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        path.write_bytes(b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", 0, 1)
+                         + s("general.name") + struct.pack("<I", 8) + s(name))
+
+    def handmade_root(self, root: Path) -> tuple:
+        model = root / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+        pack = model / "pack"
+        pack.mkdir(parents=True)
+        first = model / "model-00001-of-00003.gguf"
+        self.gguf(first, "Qwen3.8-Flash-Next-UD-Q4_K_XL")
+        exe_dir = root / "build-qfn-hand"
+        exe_dir.mkdir()
+        exe = exe_dir / "saguaro-qfn"
+        exe.write_text('#!/bin/sh\necho "strata 0.1.49.2"\n', encoding="utf-8")
+        exe.chmod(0o755)
+        (exe_dir / "CMakeCache.txt").write_text("# engines/qfn standalone build\n", encoding="utf-8")
+        cfg = {"exe": str(exe), "cwd": str(root),
+               "args": ["--pack", str(pack), "--native", str(first), "--max-context", "262144"],
+               "gpu": [0, 1], "env": {"SAGUARO_Q8_SM60": "1"}}
+        cfg_path = root / "saguaro-qwen3.8-flash-next-q8_0.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        return cfg, cfg_path
+
+    def test_the_report_names_the_exe_and_the_gguf_model(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg, cfg_path = self.handmade_root(root)
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "ROOT", root), \
+                        patch.object(maya.S, "out", return_value=""), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                        patch.object(maya.S, "page_file_gb", return_value=None), \
+                        patch.object(maya.S, "is_wsl", return_value=False), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)):
+                    self.assertEqual(maya.report("test", "cuda", cfg_path), 0)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+            text = (root / "saguaro-report.txt").read_text(encoding="utf-8")
+        self.assertNotIn("not compiled yet", text)
+        self.assertIn("the build folder here has no stamp", text)
+        self.assertIn(str(root / "build-qfn-hand/saguaro-qfn"), text)
+        self.assertIn("strata 0.1.49.2", text)                    # (the binary answered --version, no GPU)
+        self.assertIn("its own build folder: " + str(root / "build-qfn-hand"), text)
+        self.assertIn("model Qwen3.8-Flash-Next (UD-Q4_K_XL), named by its GGUF", text)
+        self.assertNotIn("model ? (?)", text)
+
+    def test_gguf_names_and_model_name(self):
+        cfg = {"exe": "/elsewhere/saguaro-qfn", "args": ["--pack", "/m/Qwen/pack", "--native", "/m/Qwen/a.gguf"]}
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "pack").mkdir()
+            self.gguf(d / "a.gguf", "Qwen3.8-Flash-Next-Q8_0")
+            cfg["args"] = ["--pack", str(d / "pack"), "--native", str(d / "a.gguf")]
+            self.assertEqual(maya.gguf_model_names(cfg), ("Qwen3.8-Flash-Next", "Q8_0"))
+            cfg["args"] = ["--pack", str(d / "pack")]             # (no --native: the pack's neighbour .gguf)
+            self.assertEqual(maya.gguf_model_names(cfg), ("Qwen3.8-Flash-Next", "Q8_0"))
+        self.assertEqual(maya.hand_made_model_said({"model_name": "Qwen3.8-Flash-Next-Q8_0", "args": []}),
+                         "Qwen3.8 Flash Next (Q8_0)")             # (a config that does name its model)
+        self.assertEqual(maya.hand_made_model_said({"args": ["--pack", "/no/where"]}), "? (?)")
+
+    def test_stamp_present_keeps_the_json_line(self):
+        """A setup-built engine: the stamp's own json as before (the new fallback only speaks when there is no
+        stamp here)."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg, cfg_path = self.handmade_root(root)
+            build = root / "build"
+            build.mkdir()
+            (build / "MAYA-BUILD.json").write_text(json.dumps(
+                {"archs": [61], "nvcc": "/usr/local/cuda-12.8/bin/nvcc", "host_compiler": "g++-12",
+                 "date": "test"}), encoding="utf-8")
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "ROOT", root), \
+                        patch.object(maya.S, "out", return_value=""), \
+                        patch.object(maya.S, "cpu_info", lambda: ("X", False, False)), \
+                        patch.object(maya.S, "page_file_gb", return_value=None), \
+                        patch.object(maya.S, "is_wsl", return_value=False), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)):
+                    self.assertEqual(maya.report("test", "cuda", cfg_path), 0)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+            text = (root / "saguaro-report.txt").read_text(encoding="utf-8")
+        self.assertIn('"nvcc": "/usr/local/cuda-12.8/bin/nvcc"', text)
+        self.assertNotIn("the build folder here has no stamp", text)
+
+
 class Offered(unittest.TestCase):
     def test_amd_nvidia_and_metal_offer_it(self):
         self.assertIsNone(maya.family_unavailable("qfn", "hip"))
