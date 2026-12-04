@@ -533,6 +533,13 @@ class Setup(unittest.TestCase):
             self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None, "runtime"))
             self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"))
 
+    def test_no_drafting_on_amd(self):
+        """1.2.9: Qwen4 MTP drafting hangs on HIP, so an AMD config gets no --mtp (pictures and text as usual)."""
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, backend="hip")
+        self.assertNotIn("--mtp", cfg["args"])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
+        self.assertIn("--mtp", cfg["args"])
+
     def test_mtp_file_drafts(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, mtp_path=True)
         self.assertTrue(cfg["args"][cfg["args"].index("--mtp") + 1].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))

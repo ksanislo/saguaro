@@ -9801,7 +9801,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
-        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus:
+        amd = pc.get("backend") == "hip"     # 1.2.9: Qwen4 MTP drafting hangs on HIP (gfx1201) - off on AMD until fixed
+        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus and not amd:
             # the MTP drafter's own GGUF (a quant without the block), else the block inside the model file (blk.40)
             if mtp is not None:
                 args += ["--mtp", str(mtp)]
@@ -9889,7 +9890,8 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok("pictures: " + ("off (--no-vision)" if getattr(a, "no_vision", False) else
                        "on (the picture tower, mmproj-F16, is downloaded with the model)" if e.get("pictures") else
                        "not for this model yet") +
-       ("; drafting with the MTP block" if e.get("drafting") and getattr(a, "drafting", None) != "off" else ""))
+       ("; drafting: off on AMD for now (it comes in the next release)" if pc.get("backend") == "hip" else
+        "; drafting with the MTP block" if e.get("drafting") and getattr(a, "drafting", None) != "off" else ""))
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
