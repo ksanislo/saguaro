@@ -3428,6 +3428,26 @@ struct Engine {
         }
         return gdn_rg == 8;
     }
+    /// A prompt chunk's selected-cell attention on tensor cores (k_attn_part_sel_tc): CUDA sm_70+, int8 K / V with 64
+    /// values a scale; SAGUARO_Q36_SEL_TC=0 keeps the FP32 kernel.
+    int sel_tc_on = -1;
+    bool sel_tc() {
+        if (sel_tc_on < 0) {
+            int cc = 0;
+            CK(cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev));
+            const char* v = std::getenv("SAGUARO_Q36_SEL_TC");
+#if defined(SAGUARO_USE_HIP) || defined(__HIPCC__)
+            cc = 0;
+#endif
+            sel_tc_on = cc >= 7 && kvf.q8 && !kvf.kf16 && kvf.grp == 64 && !(v && std::string(v) == "0") ? 1 : 0;
+#if !defined(SAGUARO_USE_HIP) && !defined(__HIPCC__)
+            if (sel_tc_on)   // (32 KB a block: two an SM where the carveout gives shared memory all of it)
+                CK(cudaFuncSetAttribute(k_attn_part_sel_tc<8>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+#endif
+        }
+        return sel_tc_on == 1;
+    }
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -3523,7 +3543,11 @@ struct Engine {
                     // the query heads of a KV head in one block (each selected record read once for them, the same
                     // bits); SAGUARO_Q36_SEL_PER_HEAD=1: a block per query head (the old kernel)
                     static const bool per_head = std::getenv("SAGUARO_Q36_SEL_PER_HEAD") != nullptr;
-                    if (!per_head && HD == 256 && H == 8 * HKV)
+                    if (!per_head && T > kGemmT && sel_tc() && HD == 256 && H == 8 * HKV)
+                        k_attn_part_sel_tc<8><<<dim3(sel_chunks, nt * HKV), 128, 0, st>>>(
+                            q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
+                            1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
+                    else if (!per_head && HD == 256 && H == 8 * HKV)
                         k_attn_part_sel_g<8><<<dim3(sel_chunks, nt * HKV), kChunkCells, 0, st>>>(
                             q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
                             1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
