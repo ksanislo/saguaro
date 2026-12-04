@@ -475,7 +475,9 @@ struct Folder {
             // said once; anything else foreign (another model or layout) is left alone too.
             const std::string img_ident = tower.empty() ? ident : ident + " " + tower;
             if (h.ident != ident && h.ident != img_ident) {
-                if (!quiet && !tower.empty() && h.ident.size() > ident.size() &&
+                // said once whether this engine has a tower or not (as q36's folder does: the line fires whenever the
+                // kept file carries a tower field, including an engine started without --vision-mmproj - F4 review nit 5)
+                if (!quiet && h.ident.size() > ident.size() &&
                     std::memcmp(h.ident.data(), ident.data(), ident.size()) == 0 && h.ident[ident.size()] == ' ')
                     std::fprintf(stderr, "saguaro-qwen4-metal: session dir: %s kept, not reused: saved with another "
                                          "picture tower (its pictures are read again)\n", n.c_str());

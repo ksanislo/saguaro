@@ -285,6 +285,37 @@ int main() {
         check(q4s::read_index(of, ho, err) && ho.ident == id, "the old picture file carries no tower field");
         check(q4s::read_file(of, id, 32768, r, err, T1) && r.pics == pic.pics,
               "an old picture file (no tower field) reads as before, under any tower");
+
+        // the folder leaves a picture file saved with a tower alone when this engine has none - not indexed, not
+        // removed, and said once (the line is not gated on the engine's own tower, as q36's is: F4 review nit 5) -
+        // and indexes it when the engine's tower is the file's.
+        const std::string tdir = dir + "/towerrdir";
+        {
+            q4s::Folder F0;
+            F0.dir = tdir;
+            F0.ident = id;
+            F0.quiet = true;
+            check(F0.open(err), "the tower folder opens (Folder::open makes it)");
+            F0.stop(1);
+            const std::string p1 = tdir + "/fp.q4mconv";
+            check(q4s::write_file(p1, id, 32768, pic, bytes, err, T1), "a picture file saved with tower T1");
+            q4s::Folder F1;
+            F1.dir = tdir;
+            F1.ident = id;
+            F1.quiet = true;
+            check(F1.open(err) && F1.size() == 0,
+                  "an engine started without a tower does not index a picture file saved with one");
+            q4s::Head h1;
+            check(q4s::read_index(p1, h1, err), "... and leaves the file alone");
+            F1.stop(1);
+            q4s::Folder F2;
+            F2.dir = tdir;
+            F2.ident = id;
+            F2.tower = T1;
+            F2.quiet = true;
+            check(F2.open(err) && F2.size() == 1, "the same tower indexes it");
+            F2.stop(1);
+        }
         std::remove(pf.c_str());
         std::remove(tf.c_str());
         std::remove(of.c_str());
