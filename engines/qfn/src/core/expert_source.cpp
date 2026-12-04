@@ -5058,7 +5058,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
     if (n_embd != H) {
         d.failed = true;
-        d.fail = "the expert kernel is compiled for a " + std::to_string(H) + "-wide activation";
+        static const std::string msg = "the expert kernel is compiled for a " + std::to_string(H) + "-wide activation";
+        d.fail = msg.c_str();   // (d.fail is a const char*: a string that outlives the call)
         d.fail_layer = d.layers;
         return;
     }
