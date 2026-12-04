@@ -86,6 +86,13 @@ int sample(const float* lg, int n, float temp, float top_p, int top_k, std::mt19
 }
 
 int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
+    {   // (one token through every layer before READY: the GPU's first touch of the mapped file, ~9 s for
+        //  Inkling-2-Mini UD-Q4_K_XL on an M2 Max, is the load's and not the first answer's)
+        const int t0 = 0;
+        eng.forward(&t0, 1);
+        (void) eng.head_argmax();
+        eng.reset();
+    }
     // (the start lines the server's ik2 reader takes its Monitor facts from, ik2_log_facts)
     std::printf("saguaro ik2: %d layers (%d visits), %d experts (Metal, every expert resident)\n", c.n_layer,
                 c.n_visit, c.E);
