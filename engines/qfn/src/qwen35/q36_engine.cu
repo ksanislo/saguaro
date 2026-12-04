@@ -2512,6 +2512,8 @@ struct Engine {
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
     bool draft_graph = false;   // a split's last GPU: its chained draft step as a graph (its other work stays eager)
+    bool split_graph = false;   // a split's engines: each GPU's part of a decode / verify / batch window as a graph
+    std::map<int, cudaGraphExec_t> sgraphs;   // ... by rows, groups / session, heads, verify
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const {
         if (!m->hybrid) return false;
@@ -3845,11 +3847,14 @@ struct Engine {
         stream_main(T);
         if (m->q4) {
             // Qwen4: hc copies of the embedding; each block reads its mixer's output; the final mixer is the output norm
-            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
-            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
-            const int64_t n = (int64_t) T * g.hc * N;
-            k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
+            auto embed = [&] {
+                K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
+                if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
+                const int64_t n = (int64_t) T * g.hc * N;
+                k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
+            };
             if (parts.empty()) {
+                embed();
                 q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
                 if (xmain4 && T <= kVerify)   // the MTP block's seeds: the residual before the final mixer
                     CK(cudaMemcpyAsync(xmain4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
@@ -3858,26 +3863,38 @@ struct Engine {
                 return;
             }
             // --split-gpus: the residual streams (T x hc x N) and the position handed from GPU to GPU; the last runs the
-            // head, its picks come back to this one (the logits stay there: host_logits reads them from it)
-            q4_layers((size_t) lo, (size_t) hi, T, p0, pos0, false, verify);
+            // head, its picks come back to this one (the logits stay there: host_logits reads them from it).  A decode step,
+            // a verify window or a batch window (T <= kVerify, no picture rows): each GPU's part one graph of its own (by
+            // rows, groups / session, heads, verify), the hand-offs between them outside the graphs
+            const bool sg = split_graph && T <= kVerify && !mtab_now && !map_on;
+            const int gkey = (rows_mode ? (1 << 16) + rows_G * 64 : cur * 64) + T + (verify ? 1 << 20 : 0) + ((heads & 15) << 22);
+            auto run = [&](Engine& e, const std::function<void()>& body) {
+                if (sg) e.graph_run(e.sgraphs[gkey], body, true);
+                else body();
+            };
+            run(*this, [&] {
+                embed();
+                q4_layers((size_t) lo, (size_t) hi, T, p0, pos0, sg, verify);
+            });
             Engine* prev = this;
             for (Engine* P : parts) {
                 handoff(*prev, *P, {{prev->x, P->x, (size_t) T * g.hc_dim() * 4}, {prev->pos0, P->pos0, 4}});
                 P->part_begin(*this, T);
                 P->mtab_now = mtab_now ? P->d_mtab : nullptr;   // (a picture prompt's positions on this GPU too)
-                P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, false,
-                             verify);
+                const bool last = P == parts.back();
+                run(*P, [&] {
+                    P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, sg,
+                                 verify);
+                    if (!last) return;
+                    if (P->xmain4 && T <= kVerify)   // (the MTP block's seeds, on its GPU: the last)
+                        CK(cudaMemcpyAsync(P->xmain4, P->x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, P->st));
+                    P->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, P->hmain);
+                    if (heads > 0) P->head_rows(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
+                });
                 prev = P;
             }
-            if (prev->xmain4 && T <= kVerify)   // (the MTP block's seeds, on its GPU: the last)
-                CK(cudaMemcpyAsync(prev->xmain4, prev->x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, prev->st));
-            prev->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, prev->hmain);
-            if (heads > 0) {
-                prev->head_rows(prev->hmain + (size_t) (T - heads) * N, heads, prev->logits, prev->pick);
-                handoff(*prev, *this, {{prev->pick, pick, (size_t) heads * 4}});
-            } else {
-                wait_for(*prev, *this);
-            }
+            if (heads > 0) handoff(*prev, *this, {{prev->pick, pick, (size_t) heads * 4}});
+            else wait_for(*prev, *this);
             CK(cudaSetDevice(dev));
             return;
         }
@@ -4192,6 +4209,9 @@ struct Engine {
         for (auto& kv : row_graphs)
             if (kv.second) CK(cudaGraphExecDestroy(kv.second));
         row_graphs.clear();
+        for (auto& kv : sgraphs)
+            if (kv.second) CK(cudaGraphExecDestroy(kv.second));
+        sgraphs.clear();
     }
 
     template <class F> void graph_run(cudaGraphExec_t& gx, F body, bool force = false) {
@@ -7655,6 +7675,12 @@ int strata::qwen35::run(int argc, char** argv) {
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("SAGUARO_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("SAGUARO_Q36_DRAFT_VOCAB"));
     for (Engine* e : E.all_engines()) e->draft_n = std::max(0, draft_vocab);   // (a split: the last GPU drafts)
+    if (moe_split && graph && !m.hybrid) {   // SAGUARO_Q36_SPLIT_GRAPHS=0: each GPU's part of a window eager
+        const char* v = std::getenv("SAGUARO_Q36_SPLIT_GRAPHS");
+        const bool on = !(v && std::atoi(v) == 0);
+        for (Engine* e : E.all_engines()) e->split_graph = on;
+        if (on) std::fprintf(stderr, "saguaro q36: split: each GPU's part of a decode / verify window as a CUDA graph\n");
+    }
     if (moe_split && E.mtp_d > 0) {   // SAGUARO_Q36_SPLIT_DRAFT_GRAPH=0: the last GPU's chained draft step eager
         const char* v = std::getenv("SAGUARO_Q36_SPLIT_DRAFT_GRAPH");
         E.tail().draft_graph = E.tail().mtp_graph && !(v && std::atoi(v) == 0);
