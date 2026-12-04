@@ -9899,6 +9899,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if vexe is not None and mmproj is not None:    # (pictures: GENI requests let through)
             args.append("--vision")
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
+        if split_gpus and "--mtp" in args and "SAGUARO_Q36_MTP_BATCH_MAX" not in parse_env(a.env):
+            env["SAGUARO_Q36_MTP_BATCH_MAX"] = "0"   # (split: drafting alone only - in a batch it breaks even on 4 T4, 1.2.11)
         par = getattr(a, "parallel", None) or old.get("parallel") or 1
         if split_gpus and dense and par > 1:
             warn(f"answers at once: 1 - a dense split across {split_gpus} GPUs runs one conversation at a time")

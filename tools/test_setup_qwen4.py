@@ -491,6 +491,7 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said, parallel=2)
         self.assertEqual(cfg["gpu"], [1, 0])
         self.assertEqual(cfg["args"][-4:], ["--split-gpus", "2", "--mtp", "3"])   # (the drafter on the last card)
+        self.assertEqual(cfg["env"].get("SAGUARO_Q36_MTP_BATCH_MAX"), "0")   # (a split drafts alone only, 1.2.11)
         self.assertEqual(cfg["parallel"], 2)
         self.assertIn("Qwen4-35B-A3B on 2 GPUs", said.getvalue())
 
