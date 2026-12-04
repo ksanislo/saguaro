@@ -38,7 +38,10 @@ public:
         attn_res_ = P("ik2_attn_res"), lg_g_ = P("ik2_loop_gate_g"), lg_y_ = P("ik2_loop_gate_y");
         route_ = P("ik2_route"), gate_up_ = P("ik2_experts_gate_up"), down_ = P("ik2_experts_down");
         gate_up_grp_ = P("ik2_experts_gate_up_grp"), down_grp_ = P("ik2_experts_down_grp");
-        mm_ = P("ik2_mm_blocks"), mm_gate_up_ = P("ik2_mm_gate_up"), mm_down_ = P("ik2_mm_down");
+        mm64_ = P("ik2_mm64"), map_ = P("ik2_moe_map"), gu64_ = P("ik2_mm64_gate_up"), dn64_ = P("ik2_mm64_down");
+        gu64nv_ = P("ik2_mm64_gate_up_nv"), dn64nv_ = P("ik2_mm64_down_nv");
+        attn_mma_ = P("ik2_attn_mma"), conv4p_ = P("ik2_conv4p"), conv4h_ = P("ik2_conv4_hist"), moe_sum_ = P("ik2_moe_sum");
+        lg_n_ = P("ik2_loop_gate_n"), lg_g8_ = P("ik2_loop_gate_g8"), lg_y8_ = P("ik2_loop_gate_y8");
         tiles_ = !std::getenv("SAGUARO_IK2_METAL_NO_TILES");
         combine_ = P("ik2_moe_combine_conv");
         argmax_out_ = alloc(16);
@@ -82,11 +85,13 @@ public:
     }
 
     void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) override {
-        if (T > 1000) die("emb_rows: more than 1000 tokens in a chunk");
-        struct { int K, ty; } a{K, ty};
-        mtl::Arg ia;
-        ia.bytes.assign((const uint8_t*) ids, (const uint8_t*) (ids + T));
-        go(emb_, 0x8, {V(a), B(embd), ia, B(y)}, (K + 255) / 256, 256, (uint32_t) T);
+        for (int t0 = 0; t0 < T; t0 += 1000) {   // (the ids ride inline: at most 4 KB a dispatch)
+            const int n = std::min(1000, T - t0);
+            struct { int K, ty; } a{K, ty};
+            mtl::Arg ia;
+            ia.bytes.assign((const uint8_t*) (ids + t0), (const uint8_t*) (ids + t0 + n));
+            go(emb_, 0x8, {V(a), B(embd), ia, B(Buf::sub(y, (size_t) t0 * K * 4))}, (K + 255) / 256, 256, (uint32_t) n);
+        }
     }
     void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) override {
         struct { int D; float eps; int has_w; } a{D, eps, w.nil() ? 0 : 1};
@@ -95,7 +100,7 @@ public:
     void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         struct { int N, K, ty, T; } a{N, K, ty, T};
         if (T == 1) go(mv1_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 15) / 16, 256);
-        else if (tiled(ty, K, T)) go(mm_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 31) / 32, 128, (T + 31) / 32);
+        else if (tiled(ty, K, T)) go(mm64_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 63) / 64, 128, (T + 31) / 32);
         else go(mv_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
@@ -103,7 +108,7 @@ public:
         if (T == 1 && K % 4 == 0) go(mv1_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 3) / 4, 128);
         else if (tiles_ && T >= 8 && K % 32 == 0) {   // (a chunk: the tiles, the F16 rows as type 1)
             struct { int N, K, ty, T; } b{N, K, 1, T};
-            go(mm_, 0x8, {V(b), B(W), B(x), B(y)}, (N + 31) / 32, 128, (T + 31) / 32);
+            go(mm64_, 0x8, {V(b), B(W), B(x), B(y)}, (N + 63) / 64, 128, (T + 31) / 32);
         }
         else go(mv_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
@@ -117,6 +122,15 @@ public:
                    const Buf& g_scratch, const Buf& y, int T) override {
         struct { int C, R; float eps; } a{C, R, eps};
         if (C % 4) die("loop_gate: C not a multiple of 4");
+        if (T >= 16 && R <= 128) {   // (a chunk: 8 tokens a threadgroup)
+            if (nr_.nil() || nr_.bytes < (size_t) T * 8) nr_ = alloc((size_t) T * 8);
+            go(lg_n_, 0x8, {V(a), B(x), B(m), B(nr_)}, (uint32_t) T, 128);
+            go(lg_g8_, 0x20, {V(a), B(x), B(m), B(D), B(nr_), B(g_scratch), V(T)}, (uint32_t) (R + 3) / 4, 128,
+               (uint32_t) (T + 7) / 8);
+            go(lg_y8_, 0x40, {V(a), B(x), B(m), B(F), B(G), B(g_scratch), B(y), V(T)}, (C + 255) / 256, 256,
+               (uint32_t) (T + 7) / 8);
+            return;
+        }
         go(lg_g_, 0x10, {V(a), B(x), B(m), B(D), B(g_scratch)}, (uint32_t) (R + 3) / 4, 128, (uint32_t) T);
         go(lg_y_, 0x40, {V(a), B(x), B(m), B(F), B(G), B(g_scratch), B(y)}, (C + 255) / 256, 256, (uint32_t) T);
     }
@@ -139,6 +153,13 @@ public:
                    int window, const Buf& out) override {
         if (D > 128 || D % 4 || d_rel > 128 || d_rel % 4)
             die("attention: the head and relative widths must be multiples of 4, at most 128");
+        if (T >= 16 && D == 128 && d_rel == 16) {   // (a chunk: 32 queries a threadgroup on the matrices)
+            struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale; } a{
+                H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, 0, 1, qk_scale};
+            go(attn_mma_, 0x80, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(sink), B(out)}, (uint32_t) (T + 31) / 32, 128,
+               (uint32_t) H);
+            return;
+        }
         const int nk_max = std::min(pos0 + T, window);
         int nsplit = std::max(1, std::min(kMaxSplit, 2048 / std::max(1, T * H)));
         nsplit = std::max(1, std::min(nsplit, (nk_max + 63) / 64));
@@ -158,6 +179,12 @@ public:
     void conv4(const Buf& x, const Buf& hist, const Buf& w, const Buf& dyn, int heads, int T, int C, const Buf& res,
                const Buf& y) override {
         struct { int C, T, heads, has_dyn, has_res; } a{C, T, heads, dyn.nil() ? 0 : 1, res.nil() ? 0 : 1};
+        if (T >= 16) {   // (a chunk: a thread a channel and token, then the history)
+            go(conv4p_, 0x40, {V(a), B(x), B(hist), B(w), B(dyn.nil() ? dummy_ : dyn), B(res.nil() ? dummy_ : res), B(y)},
+               (C + 255) / 256, 256, (uint32_t) T);
+            go(conv4h_, 0x4, {V(a), B(x), B(hist)}, (C + 255) / 256, 256);
+            return;
+        }
         go(conv4_, 0x44, {V(a), B(x), B(hist), B(w), B(dyn.nil() ? dummy_ : dyn), B(res.nil() ? dummy_ : res), B(y)},
            (C + 255) / 256, 256);
     }
@@ -176,11 +203,20 @@ public:
             go(gate_up_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
                (uint32_t) m.K);
             go(down_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 15) / 16, 256, (uint32_t) m.K);
-        } else if (tiled(m.tygu, m.C, m.T) && tiled(m.tydn, m.F, m.T) && m.F % 16 == 0 && m.C % 32 == 0) {
-            // (a chunk on the simdgroup matrices: by expert, 32 rows x 32 picks a tile)
-            go(mm_gate_up_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) m.F / 16, 128,
-               (uint32_t) m.E);
-            go(mm_down_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) m.C / 32, 128, (uint32_t) m.E);
+        } else if (tiled(m.tygu, m.C, m.T) && tiled(m.tydn, m.F, m.T) && m.F % 32 == 0 && m.C % 64 == 0 &&
+                   m.T * m.K <= 65536) {
+            // (a chunk on 64 x 32 tiles: the picks sorted by expert once, then a threadgroup a tile of 32 picks)
+            const int TK = m.T * m.K, nt_max = TK / 32 + std::min(m.E, TK);
+            if (map_tiles_.nil() || map_tiles_.bytes < (size_t) (1 + 3 * nt_max) * 4) {
+                map_tiles_ = alloc((size_t) (1 + 3 * nt_max) * 4);
+                map_list_ = alloc((size_t) TK * 2);
+            }
+            struct { int TK, E; } am{TK, m.E};
+            go(map_, 0xc, {V(am), B(m.top), B(map_tiles_), B(map_list_)}, 1, 256);
+            go(m.tygu == 40 ? gu64nv_ : gu64_, 0x40, {V(ag), B(gu), B(map_tiles_), B(map_list_), B(m.sgu), B(m.x),
+               B(m.h16)}, (uint32_t) m.F / 32, 128, (uint32_t) nt_max);
+            go(m.tydn == 40 ? dn64nv_ : dn64_, 0x20, {V(ad), B(dn), B(map_tiles_), B(map_list_), B(m.h16), B(m.y32)},
+               (uint32_t) m.C / 64, 128, (uint32_t) nt_max);
         } else {          // (a chunk: by expert, each row read once for its tokens)
             go(gate_up_grp_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
                (uint32_t) m.E);
@@ -188,6 +224,12 @@ public:
                (uint32_t) m.E);
         }
         struct { int K, C, has_res, T; } ac{m.K, m.C, m.res.nil() ? 0 : 1, m.T};
+        if (m.T >= 16) {   // (a chunk: the sums, then the conv a thread a channel and token)
+            if (sum_.nil() || sum_.bytes < (size_t) m.T * m.C * 4) sum_ = alloc((size_t) m.T * m.C * 4);
+            go(moe_sum_, 0x8, {V(ac), B(m.y32), B(m.wt), B(sum_)}, (m.C + 255) / 256, 256, (uint32_t) m.T);
+            conv4(sum_, m.hist, m.conv_w, Buf{}, 1, m.T, m.C, m.res, m.out);
+            return;
+        }
         go(combine_, 0x48, {V(ac), B(m.y32), B(m.wt), B(m.hist), B(m.conv_w), B(m.res.nil() ? dummy_ : m.res), B(m.out)},
            (m.C + 255) / 256, 256);
     }
@@ -271,7 +313,10 @@ private:
     const bool serial_ = std::getenv("SAGUARO_IK2_METAL_SERIAL") != nullptr;   // (debug: every dispatch in order)
     mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
-    mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm_, mm_gate_up_, mm_down_;
+    mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm64_, map_, gu64_, dn64_, gu64nv_, dn64nv_, attn_mma_;
+    mtl::Pipeline conv4p_, conv4h_, moe_sum_, lg_n_, lg_g8_, lg_y8_;
+    Buf sum_, nr_;
+    Buf map_tiles_, map_list_;
     bool tiles_ = true;
     // the tiled kernels: chunks of 8+ tokens, K a multiple of 32, units the tile decodes whole (NVFP4 / Q8_0)
     bool tiled(int ty, int K, int T) const { return tiles_ && T >= 8 && K % 32 == 0 && (ty == 40 || ty == 8); }

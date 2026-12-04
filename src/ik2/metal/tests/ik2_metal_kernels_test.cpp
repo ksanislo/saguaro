@@ -86,7 +86,7 @@ void kernels(metal::MetalOps& mo) {
     const float tol = 2e-5f;
     // products, a token and a chunk
     for (int ty : {mref::kQ8_0, mref::kNVFP4})
-        for (int T : {1, 11}) {
+        for (int T : {1, 11, 100}) {
             Pair W = blocks(co, mo, ty, 3072, C), x = f32s(co, mo, (size_t) T * C), y = make(co, mo, (size_t) T * 3072 * 4);
             co.mv_blocks(ty, W.c, 3072, C, x.c, y.c, T);
             mo.mv_blocks(ty, W.m, 3072, C, x.m, y.m, T);
@@ -94,6 +94,14 @@ void kernels(metal::MetalOps& mo) {
             const std::string n = std::string("mv_blocks ") + (ty == mref::kQ8_0 ? "Q8_0" : "NVFP4") + " T" + std::to_string(T);
             cmp(n.c_str(), y.c.as<float>(), y.m.as<float>(), (size_t) T * 3072, tol);
         }
+    {   // (a partial tile both ways: 200 rows, 45 tokens)
+        const int N = 200, T = 45;
+        Pair W = blocks(co, mo, mref::kQ8_0, N, C), x = f32s(co, mo, (size_t) T * C), y = make(co, mo, (size_t) T * N * 4);
+        co.mv_blocks(mref::kQ8_0, W.c, N, C, x.c, y.c, T);
+        mo.mv_blocks(mref::kQ8_0, W.m, N, C, x.m, y.m, T);
+        mo.sync();
+        cmp("mv_blocks Q8_0 N200 T45", y.c.as<float>(), y.m.as<float>(), (size_t) T * N, tol);
+    }
     {
         const int E = 128, T = 3;
         Pair W = f16s(co, mo, (size_t) E * C, 0.05f), x = f32s(co, mo, (size_t) T * C), y = make(co, mo, T * E * 4);
@@ -137,15 +145,14 @@ void kernels(metal::MetalOps& mo) {
         mo.sync();
         cmp("attn_res T3", o.c.as<float>(), o.m.as<float>(), (size_t) 4 * T * C, tol);
     }
-    {
-        const int T = 3;
+    for (int T : {3, 21}) {   // (21: 8 tokens a threadgroup)
         Pair x = f32s(co, mo, T * C), m = f32s(co, mo, T * C), Dw = f32s(co, mo, (size_t) R * 2 * C, 0.02f);
         Pair Fw = f32s(co, mo, (size_t) R * C, 0.05f), Gw = f32s(co, mo, (size_t) R * C, 0.05f), g = make(co, mo, T * R * 4);
         Pair y = make(co, mo, T * C * 4);
         co.loop_gate(x.c, m.c, Dw.c, Fw.c, Gw.c, C, R, 1e-6f, g.c, y.c, T);
         mo.loop_gate(x.m, m.m, Dw.m, Fw.m, Gw.m, C, R, 1e-6f, g.m, y.m, T);
         mo.sync();
-        cmp("loop_gate T3", y.c.as<float>(), y.m.as<float>(), T * C, tol);
+        cmp(("loop_gate T" + std::to_string(T)).c_str(), y.c.as<float>(), y.m.as<float>(), T * C, tol);
         co.loop_gate(x.c, m.c, Dw.c, Fw.c, Gw.c, C, R, 1e-6f, g.c, x.c, T);   // (in place, as the engine runs it)
         mo.loop_gate(x.m, m.m, Dw.m, Fw.m, Gw.m, C, R, 1e-6f, g.m, x.m, T);
         mo.sync();
@@ -153,8 +160,9 @@ void kernels(metal::MetalOps& mo) {
     }
     // prep + attention over the cache: positions 0..N-1 written by the CPU a chunk at a time, then the last chunk's
     // prep on both and the attention of that chunk and of one token after it
+    for (int cm = 0; cm < 2; ++cm)   // (a chunk of 6: the split kernel; of 46: the matrices)
     for (int full = 0; full < 2; ++full) {
-        const int Tc = 6, cap = full ? 3000 : 1024 + Tc, N = full ? 2900 : 1500, window = full ? (1 << 30) : 1024;
+        const int Tc = 6 + 40 * cm, cap = full ? 3000 : 1024 + Tc, N = full ? 2900 : 1500, window = full ? (1 << 30) : 1024;
         const int ext = 1024, ring = full ? 0 : cap;
         Pair kc = make(co, mo, (size_t) cap * KV * D * 2), vc = make(co, mo, (size_t) cap * KV * D * 2);
         Pair sw = f16s(co, mo, (size_t) H * C, 0.02f), x = f32s(co, mo, (size_t) Tc * C);
@@ -191,8 +199,8 @@ void kernels(metal::MetalOps& mo) {
         std::memcpy(sink.m.p, sink.c.p, sink.c.bytes);
         Pair proj = f32s(co, mo, (size_t) ext * d_rel, 0.5f), o = make(co, mo, Tc * H * D * 4);
         const float qs = 1.0f / std::sqrt((float) D);
-        for (int mode = 0; mode < 3; ++mode) {   // the chunk, its last token alone, a first token (one key)
-            const int p0 = mode == 0 ? pos0 : mode == 1 ? pos0 + Tc - 1 : 0, T = mode == 0 ? Tc : 1;
+        for (int mode = 0; mode < 4; ++mode) {   // the chunk, its last token alone, a first token (one key), a first chunk
+            const int p0 = mode == 0 ? pos0 : mode == 1 ? pos0 + Tc - 1 : 0, T = mode == 0 || mode == 3 ? Tc : 1;
             const size_t qo = mode == 1 ? (size_t) (Tc - 1) : 0;
             const Buf qc_ = Buf::sub(q.c, qo * H * D * 4), qm_ = Buf::sub(q.m, qo * H * D * 4);
             const Buf rc_ = Buf::sub(r.c, qo * H * d_rel * 4), rm_ = Buf::sub(r.m, qo * H * d_rel * 4);
@@ -200,8 +208,8 @@ void kernels(metal::MetalOps& mo) {
             co.attention(qc_, rc_, proj.c, sc_, kc.c, vc.c, ring, H, KV, D, d_rel, p0, T, qs, ext, window, o.c);
             mo.attention(qm_, rm_, proj.m, sm_, kc.m, vc.m, ring, H, KV, D, d_rel, p0, T, qs, ext, window, o.m);
             mo.sync();
-            const std::string n = std::string("attention ") + (full ? "full" : "window") +
-                                  (mode == 0 ? " chunk" : mode == 1 ? " token" : " 1 key");
+            const std::string n = std::string("attention T") + std::to_string(Tc) + (full ? " full" : " window") +
+                                  (mode == 0 ? " chunk" : mode == 1 ? " token" : mode == 2 ? " 1 key" : " first chunk");
             cmp(n.c_str(), o.c.as<float>(), o.m.as<float>(), (size_t) T * H * D, 1e-4f);
         }
     }
@@ -212,19 +220,20 @@ void kernels(metal::MetalOps& mo) {
         mo.sync();
         cmp("gate_mul", o.c.as<float>(), o.m.as<float>(), H * D, tol);
     }
+    for (int T : {4, 40})   // (40: a thread a channel and token)
     for (int dyn = 0; dyn < 2; ++dyn) {
-        const int Cc = dyn ? KV * D : C, T = 4;
+        const int Cc = dyn ? KV * D : C;
         Pair x = f32s(co, mo, T * Cc), h = f32s(co, mo, 3 * Cc), w = f32s(co, mo, 4 * Cc), dy = f32s(co, mo, T * KV * 4);
         Pair res = f32s(co, mo, T * Cc), y = make(co, mo, T * Cc * 4);
         co.conv4(x.c, h.c, w.c, dyn ? dy.c : Buf{}, KV, T, Cc, dyn ? Buf{} : res.c, y.c);
         mo.conv4(x.m, h.m, w.m, dyn ? dy.m : Buf{}, KV, T, Cc, dyn ? Buf{} : res.m, y.m);
         mo.sync();
-        cmp(dyn ? "conv4 dyn T4" : "conv4 res T4", y.c.as<float>(), y.m.as<float>(), T * Cc, tol);
+        cmp(((dyn ? "conv4 dyn T" : "conv4 res T") + std::to_string(T)).c_str(), y.c.as<float>(), y.m.as<float>(), T * Cc, tol);
         cmp("conv4 history", h.c.as<float>(), h.m.as<float>(), 3 * Cc, 0);
     }
     // the MoE: route, experts, combine - a token (per-slot kernels) and a chunk (by expert)
     for (int ty : {mref::kNVFP4, mref::kQ8_0})
-        for (int T : {1, 9}) {
+        for (int T : {1, 9, 100}) {   // (100: about 50 picks an expert, two tiles of them)
             const int E = 16;
             const size_t gu_rb = mref::row_bytes(ty, C), gu_per = 2 * F * gu_rb, dn_per = C * mref::row_bytes(ty, F);
             Pair gu = blocks(co, mo, ty, 2 * F * E, C), dn = blocks(co, mo, ty, C * E, F);
@@ -352,6 +361,22 @@ void bench(metal::MetalOps& mo) {
         Pair W = blocks(co, mo, mref::kQ8_0, 200064, C), x = f32s(co, mo, C), y = make(co, mo, 200064 * 4);
         timeit("mv Q8_0 head 200064x2304", (double) mref::row_bytes(mref::kQ8_0, C) * 200064,
                [&] { mo.mv_blocks(mref::kQ8_0, W.m, 200064, C, x.m, y.m, 1); });
+    }
+    {   // a 512-token chunk's loop gate
+        const int T = 512, R = 64;
+        Pair x = f32s(co, mo, (size_t) T * C), m = f32s(co, mo, (size_t) T * C), Dw = f32s(co, mo, (size_t) R * 2 * C, 0.02f);
+        Pair Fw = f32s(co, mo, (size_t) R * C, 0.05f), Gw = f32s(co, mo, (size_t) R * C, 0.05f), g = make(co, mo, T * R * 4);
+        Pair y = make(co, mo, (size_t) T * C * 4);
+        timeit("loop_gate T512", (double) T * C * 12, [&] { mo.loop_gate(x.m, m.m, Dw.m, Fw.m, Gw.m, C, R, 1e-6f, g.m, y.m, T); });
+    }
+    {   // a 512-token chunk's attention at 4096 (a full layer: 4608 keys)
+        const int H = 24, KV = 8, D = 128, T = 512, cap = 8192, pos0 = 4096;
+        Pair kc = f16s(co, mo, (size_t) cap * KV * D), vc = f16s(co, mo, (size_t) cap * KV * D);
+        Pair q = f32s(co, mo, (size_t) T * H * D, 0.1f), r = f32s(co, mo, (size_t) T * H * 16, 0.3f);
+        Pair proj = f32s(co, mo, 1024 * 16, 0.5f), sink = f32s(co, mo, T * H), o = make(co, mo, (size_t) T * H * D * 4);
+        timeit("attention T512 at 4096", (double) (pos0 + T) * KV * D * 4, [&] {
+            mo.attention(q.m, r.m, proj.m, sink.m, kc.m, vc.m, 0, H, KV, D, 16, pos0, T, 0.088f, 1024, 1 << 30, o.m);
+        });
     }
     for (int ty : {mref::kNVFP4, mref::kQ8_0}) {
         const size_t gu_rb = mref::row_bytes(ty, C), gu_per = 2 * F * gu_rb, dn_per = C * mref::row_bytes(ty, F);
