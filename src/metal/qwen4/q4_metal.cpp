@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -302,7 +303,7 @@ long long host_free_mib() {
     vm_statistics64_data_t vs{};
     mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &n) != KERN_SUCCESS) return -1;
-    const long long pages = (long long) vs.free_count + vs.inactive_count + vs.purgeable_count;
+    const long long pages = (long long) vs.free_count + vs.inactive_count + vs.purgeable_count + vs.speculative_count;
     return pages * (long long) vm_page_size >> 20;
 #else
     return -1;
@@ -326,7 +327,9 @@ std::string conv_words(uint64_t n) {
 struct SaveOpts {
     int64_t cache_mib = -1;   // -1: from the free RAM once loaded (up to 4096), 0: off
     int cache_slots = 4;
-    int64_t cache_min_free_mib = 2560, cache_min_tokens = 0;   // (shorter conversations are neither parked nor saved)
+    // the RAM floor: macOS counts the mapped model's pages as used, so its free + inactive figure runs ~1.5 GB with
+    // Qwen4-35B-A3B UD-Q4_K_XL loaded on 32 GB - q36's 2560 would never park there
+    int64_t cache_min_free_mib = 768, cache_min_tokens = 0;   // (shorter conversations are neither parked nor saved)
     std::string dir;
     int64_t dir_gib = 64;
     int dir_files = 64;
@@ -1155,6 +1158,10 @@ int main(int argc, char** argv) {
     char tail[96];
     std::snprintf(tail, sizeof tail, " kv=%s vocab=%d state=%d", kv.c_str(), E.n_vocab, LLAMA_STATE_SEQ_VERSION);
     ident += tail;
+    // a SIGTERM / SIGINT to the whole process group (the server stopping, Ctrl+C) must not end the engine before the
+    // server's QUIT: the turns queued for --session-dir are written then (q36's rule; SIGKILL still ends it)
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
     Serve sv(E, so, ident);
     const int rc = sv.run();
     llama_batch_free(E.batch);
