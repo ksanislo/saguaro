@@ -299,8 +299,17 @@ class FakeTok:
 
 
 class BuildPlumbing(unittest.TestCase):
-    """The pure pieces of build: cut_parts mirrors kl.py's engine rule, scored_rows is the windowed span
-    minus the last token, and text_ids' marker guard fires on a cut that lands on a marker."""
+    """The pure pieces of build: fixed_set_sources assembles the fixed corpus marker-free (the server.py
+    slice used to carry its own IM_END/IMAGE_PAD/VISION_START constants and tripped the guard), cut_parts
+    mirrors kl.py's engine rule, scored_rows is the windowed span minus the last token, and text_ids'
+    marker guard fires on a cut that lands on a marker."""
+
+    def test_fixed_sources_stay_marker_free(self):
+        bodies, code, docs, chat = V.fixed_set_sources(1)
+        for src in (bodies, code, docs):               # the build's own guard, wired to a test this time
+            self.assertNotIn("<|", src)
+        self.assertIn(V.IM_START_TXT, chat)            # the template's markers ride in the render only
+        self.assertIn(V.IM_END_TXT, chat)
 
     def test_text_ids_shape(self):
         tok = FakeTok()

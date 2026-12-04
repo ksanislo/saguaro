@@ -302,6 +302,44 @@ def scored_rows(parts: list[tuple[int, int, bool]]) -> list[int]:
     return rows
 
 
+IM_START_TXT, IM_END_TXT = "<|im_start|>", "<|im_end|>"
+
+
+def fixed_set_sources(rep: int) -> tuple[str, str, str, str]:
+    """build's fixed set as raw text: (chat bodies, code, docs, rendered chat).  The chat is a fixed
+    conversation rendered through the template's literal <|...|> markers (build encodes that render with
+    specials=True, so the template's markers become the control ids the engine's split rule counts) and
+    repeated rep times; plain <think> prose, no marker inside the model-visible bodies.  The three
+    guard-checked sources - bodies, code, docs - must never carry a "<|" of their own.  The serve/server.py
+    slice skips its 283-285 (the IM_END / IMAGE_PAD / VISION_START constants: those lines are markers)."""
+
+    def rd(rel, lo=1, hi=None):
+        return QK.lines(str(ROOT / rel), lo, hi)
+
+    chat_turns = [
+        ("system", "You are Saguaro, a coding assistant running inside the user's inference-engine repository. "
+                   "Answer briefly, in prose, with file paths where they help."),
+        ("user", "Where do the teacher-forced log-probabilities the quant yardstick reads come from, and which "
+                 "switch decides the K/V cache's precision?"),
+        ("assistant", "<think>\nThe verify windows write the logpos lines; the setup writes the K/V format into "
+                      "the config, and the docs table names every switch. I should answer from the settings page.\n"
+                      "</think>\n\nThe engine writes one logpos line per scored window row after a read "
+                      "(verify.cpp, SAGUARO_LOGPOS); the K/V's precision is the engine argument --kv - int8, "
+                      "fp16, k8v4 or q4_0 - which the setup writes into the config, and any of them rounds the "
+                      "attention differently than FP16. The sparse-attention selection is a separate story: it "
+                      "runs on FP16 tensor cores with hi/lo splits on sm_75 and on an FP32 tiled kernel "
+                      "otherwise, and which kernel it uses changes which cells a query keeps."),
+    ]
+    bodies = "\n".join(b for _, b in chat_turns)
+    chat = "".join(f"{IM_START_TXT}{role}\n{body}{IM_END_TXT}\n" for role, body in chat_turns) * max(1, rep)
+    code = (rd("engines/qfn/src/core/verify.cpp", 1, 420) + "\n"
+            + rd("engines/qfn/src/prefill/prefill.cpp", 4040, 4135) + "\n"
+            + rd("engines/qfn/src/kernels/cuda/qsa_select.cu", 1700, 1800) + "\n"
+            + rd("serve/server.py", 1, 282) + rd("serve/server.py", 286, 320))
+    docs = rd("docs/SETTINGS.md", 2187, 2400)
+    return bodies, code, docs, chat
+
+
 def cmd_build(a) -> int:
     """The fixed text set: repo-local chat + code rendered through the chat template's literal markers, the
     ids from the pack tokenizer, ~2K and ~16K prompts.  CPU; needs the pack's tokenizer files."""
@@ -320,32 +358,8 @@ def cmd_build(a) -> int:
     tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
                        json.loads((tp / "token_type.json").read_text()))
 
-    def rd(rel, lo=1, hi=None):
-        return QK.lines(str(ROOT / rel), lo, hi)
-
-    # chat: a fixed rendered conversation (literal <|im_start|> markers, plain <think> prose - no
-    # <|...|> inside the model-visible text, the split rule counts only the template's own im_start ids)
-    chat_turns = [
-        ("system", "You are Saguaro, a coding assistant running inside the user's inference-engine repository. "
-                   "Answer briefly, in prose, with file paths where they help."),
-        ("user", "Where do the teacher-forced log-probabilities the quant yardstick reads come from, and which "
-                 "switch decides the K/V cache's precision?"),
-        ("assistant", "<think>\nThe verify windows write the logpos lines; the setup writes the K/V format into "
-                      "the config, and the docs table names every switch. I should answer from the settings page.\n"
-                      "</think>\n\nThe engine writes one logpos line per scored window row after a read "
-                      "(verify.cpp, SAGUARO_LOGPOS); the K/V's precision is the engine argument --kv - int8, "
-                      "fp16, k8v4 or q4_0 - which the setup writes into the config, and any of them rounds the "
-                      "attention differently than FP16. The sparse-attention selection is a separate story: it "
-                      "runs on FP16 tensor cores with hi/lo splits on sm_75 and on an FP32 tiled kernel "
-                      "otherwise, and which kernel it uses changes which cells a query keeps."),
-    ]
-    chat = "".join(f"{IM_START_TXT}{role}\n{body}{IM_END_TXT}\n" for role, body in chat_turns) * max(1, a.chat_turns)
-    code = (rd("engines/qfn/src/core/verify.cpp", 1, 420) + "\n"
-            + rd("engines/qfn/src/prefill/prefill.cpp", 4040, 4135) + "\n"
-            + rd("engines/qfn/src/kernels/cuda/qsa_select.cu", 1700, 1800) + "\n"
-            + rd("serve/server.py", 1, 320))
-    docs = rd("docs/SETTINGS.md", 2187, 2400)
-    for src_name, src in (("chat bodies", "".join(b for _, b in chat_turns)), ("code", code), ("docs", docs)):
+    bodies, code, docs, chat = fixed_set_sources(a.chat_turns)
+    for src_name, src in (("chat bodies", bodies), ("code", code), ("docs", docs)):
         if "<|" in src:
             print(f"vs_llamacpp: the {src_name} carry a special-token marker; the split rule counts "
                   f"im_start ids only - trim the source", file=sys.stderr)
@@ -384,9 +398,6 @@ def cmd_build(a) -> int:
     print(f"wrote {out}/set.json: {len(prompts)} prompts, "
           f"{sum(len(p['ids']) for p in prompts)} tokens, --short-read {short_read}")
     return 0
-
-
-IM_START_TXT, IM_END_TXT = "<|im_start|>", "<|im_end|>"
 
 
 # ------------------------------------------------------------------ reading the two sides' rows
