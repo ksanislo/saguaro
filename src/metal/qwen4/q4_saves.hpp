@@ -7,8 +7,10 @@
 // diverges after a point goes on from there.
 //
 // The file (SAVE / RESTORE and --session-dir): little-endian, written to <path>.tmp and renamed.
-//   "SQ4MCONV" u32 version | u32 n, identity text | u32 ctx | u64 n, i32 tokens | u32 n, {i64 pos, u64 n, bytes} points
-//   | u64 n, sequence state | "SQ4M-END"
+//   "SQ4MCONV" u32 version | u32 n, identity text | u32 ctx | u64 n, i32 tokens | [v2: u32 n, {i64 start, i64 n,
+//   i32 nx, i32 ny, u64 key} pictures] | u32 n, {i64 pos, u64 n, bytes} points | u64 n, sequence state | "SQ4M-END"
+// A conversation with pictures is version 2 (its picture layout: q36's session-log imgs plus the grid the positions need);
+// one without stays version 1, byte for byte as before.  A build that reads only version 1 refuses a version 2 file.
 // The identity names the model file (name, size, a hash of its first MiB), the K/V type, the vocabulary and the state
 // layout; a file whose identity differs is refused, as is one whose sizes do not add up (a torn write).
 #pragma once
@@ -37,7 +39,8 @@ namespace q4s {
 constexpr size_t kMaxPoints = 4;
 constexpr char kMagic[9] = "SQ4MCONV";
 constexpr char kTrail[9] = "SQ4M-END";
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 1;      // text only
+constexpr uint32_t kVersionPics = 2;  // with the picture layout
 constexpr const char* kExt = ".q4mconv";
 
 inline double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -51,6 +54,16 @@ inline void sess_note(const char* what, uint64_t tokens, uint64_t bytes, double 
     std::fflush(stdout);
 }
 
+/// One picture of a conversation (--vision): its cells [start, start + n), vision-qfn's grid (row i at x = i % nx,
+/// y = i / nx) and the key it is matched by (the grid with the server's img_keys, else with its rows).
+struct Pic {
+    int64_t start = 0, n = 0;
+    int32_t nx = 0, ny = 0;
+    uint64_t key = 0;
+    int64_t npos() const { return std::max(nx, ny); }
+    bool operator==(const Pic& o) const { return start == o.start && n == o.n && nx == o.nx && ny == o.ny && key == o.key; }
+};
+
 struct Point {
     int64_t pos = 0;
     std::vector<uint8_t> rs;   // the recurrent state at pos (tokens [0, pos) read)
@@ -60,6 +73,7 @@ struct Snap {
     std::vector<int32_t> tokens;
     std::vector<uint8_t> state;
     std::vector<Point> points;   // ascending, below or at tokens.size()
+    std::vector<Pic> pics;       // the pictures among the tokens, ascending
     uint64_t bytes() const {
         uint64_t b = state.size() + tokens.size() * 4;
         for (const Point& p : points) b += p.rs.size();
@@ -107,6 +121,37 @@ inline std::vector<int64_t> point_pos(const std::vector<Point>& v) {
     std::vector<int64_t> o;
     for (const Point& p : v) o.push_back(p.pos);
     return o;
+}
+
+/// The first L tokens of a held conversation with pictures `held` can go on into a request with pictures `want`: the
+/// same pictures (place, grid, key) wholly below L on both sides, none of the request's cut by L (q36's imgs_below).
+inline bool pics_ok(const std::vector<Pic>& held, const std::vector<Pic>& want, int64_t L) {
+    std::vector<Pic> a, b;
+    for (const Pic& p : held) {
+        if (p.start + p.n <= L) a.push_back(p);
+        else if (p.start < L) return false;
+    }
+    for (const Pic& p : want) {
+        if (p.start + p.n <= L) b.push_back(p);
+        else if (p.start < L) return false;
+    }
+    return a == b;
+}
+
+/// The place a held conversation (tokens, point positions, pictures, a cut answer's lg_at) continues ids from: its end,
+/// a restore point, or (a cut answer) exactly ids - only where its pictures below are the request's; 0 none.
+inline int64_t place_in(const std::vector<int32_t>& t, const std::vector<int64_t>& pts, const std::vector<Pic>& pics,
+                        int64_t lg_at, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
+    if (t.empty()) return 0;
+    const int64_t end = (int64_t) t.size();
+    if (pics_ok(pics, want, end)) {
+        if (lg_at == end && same_tokens(t, ids)) return lg_at;
+        if (prefix_ok(t, end, ids)) return end;
+    }
+    int64_t best = 0;
+    for (int64_t p : pts)
+        if (p > best && p < end && prefix_ok(t, p, ids) && pics_ok(pics, want, p)) best = p;
+    return best;
 }
 
 // ------------------------------------------------------------------------------------------------ identity
@@ -162,6 +207,7 @@ struct Head {
     uint32_t ctx = 0;
     std::vector<int32_t> tokens;
     std::vector<int64_t> points;
+    std::vector<Pic> pics;
     uint64_t file_bytes = 0;
 };
 
@@ -179,9 +225,16 @@ inline bool write_file(const std::string& path, const std::string& ident, uint32
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { err = "cannot write " + tmp + ": " + std::strerror(errno); return false; }
-    bool ok = put(f, kMagic, 8) && put_v(f, kVersion) && put_v(f, (uint32_t) ident.size()) &&
+    bool ok = put(f, kMagic, 8) && put_v(f, sn.pics.empty() ? kVersion : kVersionPics) && put_v(f, (uint32_t) ident.size()) &&
               put(f, ident.data(), ident.size()) && put_v(f, ctx) && put_v(f, (uint64_t) sn.tokens.size()) &&
-              put(f, sn.tokens.data(), sn.tokens.size() * 4) && put_v(f, (uint32_t) sn.points.size());
+              put(f, sn.tokens.data(), sn.tokens.size() * 4);
+    if (!sn.pics.empty()) {
+        ok = ok && put_v(f, (uint32_t) sn.pics.size());
+        for (const Pic& p : sn.pics)
+            ok = ok && put_v(f, (int64_t) p.start) && put_v(f, (int64_t) p.n) && put_v(f, (int32_t) p.nx) &&
+                 put_v(f, (int32_t) p.ny) && put_v(f, (uint64_t) p.key);
+    }
+    ok = ok && put_v(f, (uint32_t) sn.points.size());
     for (const Point& p : sn.points)
         ok = ok && put_v(f, (int64_t) p.pos) && put_v(f, (uint64_t) p.rs.size()) && put(f, p.rs.data(), p.rs.size());
     ok = ok && put_v(f, (uint64_t) sn.state.size()) && put(f, sn.state.data(), sn.state.size()) && put(f, kTrail, 8);
@@ -208,7 +261,10 @@ inline bool read_head(std::FILE* f, const std::string& path, Head& h, std::strin
     uint32_t ver = 0, il = 0;
     uint64_t nt = 0;
     if (!get(f, mg, 8) || std::memcmp(mg, kMagic, 8) != 0) { err = "not a saguaro-qwen4-metal conversation file"; return false; }
-    if (!get_v(f, ver) || ver != kVersion) { err = "file version " + std::to_string(ver) + " (this engine reads 1)"; return false; }
+    if (!get_v(f, ver) || (ver != kVersion && ver != kVersionPics)) {
+        err = "file version " + std::to_string(ver) + " (this engine reads 1 and 2)";
+        return false;
+    }
     if (!get_v(f, il) || il > 4096) { err = "a damaged file (identity)"; return false; }
     h.ident.resize(il);
     if (!get(f, h.ident.data(), il) || !get_v(f, h.ctx) || !get_v(f, nt) || nt > h.file_bytes / 4) {
@@ -216,8 +272,26 @@ inline bool read_head(std::FILE* f, const std::string& path, Head& h, std::strin
         return false;
     }
     h.tokens.resize((size_t) nt);
+    if (!get(f, h.tokens.data(), (size_t) nt * 4)) { err = "a damaged file (tokens)"; return false; }
+    h.pics.clear();
+    if (ver == kVersionPics) {   // the pictures: ascending, apart, whole grids, inside the tokens
+        uint32_t ni = 0;
+        if (!get_v(f, ni) || ni == 0 || ni > nt) { err = "a damaged file (pictures)"; return false; }
+        int64_t below = 0;
+        for (uint32_t i = 0; i < ni; ++i) {
+            Pic p;
+            if (!get_v(f, p.start) || !get_v(f, p.n) || !get_v(f, p.nx) || !get_v(f, p.ny) || !get_v(f, p.key) ||
+                p.start < below || p.n < 1 || p.nx < 1 || p.ny < 1 || (int64_t) p.nx * p.ny != p.n ||
+                p.start + p.n > (int64_t) nt) {
+                err = "a damaged file (pictures)";
+                return false;
+            }
+            below = p.start + p.n;
+            h.pics.push_back(p);
+        }
+    }
     uint32_t np = 0;
-    if (!get(f, h.tokens.data(), (size_t) nt * 4) || !get_v(f, np) || np > 64) { err = "a damaged file (tokens)"; return false; }
+    if (!get_v(f, np) || np > 64) { err = "a damaged file (tokens)"; return false; }
     const long long first_point = (long long) ftello(f);
     h.points.clear();
     for (uint32_t i = 0; i < np; ++i) {
@@ -285,6 +359,7 @@ inline bool read_file(const std::string& path, const std::string& ident, int64_t
     std::fclose(f);
     if (!ok) { sn = Snap{}; return false; }
     sn.tokens = std::move(h.tokens);
+    sn.pics = std::move(h.pics);
     return true;
 }
 
@@ -299,6 +374,7 @@ struct Folder {
         std::vector<int64_t> points;
         uint64_t bytes = 0;
         uint64_t used = 0;
+        std::vector<Pic> pics;
     };
     struct Job {
         std::string name, why;
@@ -361,7 +437,7 @@ struct Folder {
                 continue;
             }
             if (h.ident != ident) continue;   // (another model's or another layout's: left alone)
-            idx.push_back({n, std::move(h.tokens), std::move(h.points), h.file_bytes, ++clock});
+            idx.push_back({n, std::move(h.tokens), std::move(h.points), h.file_bytes, ++clock, std::move(h.pics)});
             total += h.file_bytes;
         }
         note("opened", idx.size(), total, 0, "start");
@@ -369,13 +445,13 @@ struct Folder {
         return true;
     }
 
-    /// The saved conversation that continues ids furthest (its end or a point): its name and that place ("" none).
-    std::string best(const std::vector<int32_t>& ids, int64_t& at) {
+    /// The saved conversation that continues ids (with pictures want) furthest: its name and that place ("" none).
+    std::string best(const std::vector<int32_t>& ids, const std::vector<Pic>& want, int64_t& at) {
         std::lock_guard<std::mutex> lk(mu);
         std::string name;
         at = 0;
         for (const Entry& e : idx) {
-            const int64_t p = best_place(e.tokens, (int64_t) e.tokens.size(), e.points, ids);
+            const int64_t p = place_in(e.tokens, e.points, e.pics, -1, ids, want);
             if (p > at) { at = p; name = e.name; }
         }
         return name;
@@ -404,6 +480,7 @@ struct Folder {
         if (!e) { idx.push_back({j.name, {}, {}, 0, 0}); e = &idx.back(); }
         e->tokens = j.snap.tokens;
         e->points = point_pos(j.snap.points);
+        e->pics = j.snap.pics;
         e->used = ++clock;
         for (Job& o : q)
             if (o.name == j.name) { o = std::move(j); cv.notify_all(); return; }
