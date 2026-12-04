@@ -28,10 +28,11 @@ chats while real 100K-250K agent contexts got 35-150 tok/s and minutes-long stal
 - [ ] **Chunk size follows free VRAM**, also with several conversations configured (Qwen4 hard-capped the chunk at
   1024 whenever `--batch` > 1; QFN reads 4-8K slices).
 - [ ] **A read uses every card of a layer split at once**: chunks pipelined card to card (QFN `--prefill-pipe`), not
-  one card busy while the rest idle.
+  one card busy while the rest idle - the reference implementation is Qwen4 (1.2.14 pipeline + 1.2.16 decode twins).
 - [ ] **No host sync per layer per chunk** on the read path (Qwen4 synced every layer for MMQ sizing).
 - [ ] **Several conversations' reads in flight together**; a short read never waits minutes behind a long one.
-- [ ] **Decode keeps running during a read** (QFN's read-beside): running conversations keep >= 50 % of their solo speed.
+- [ ] **Decode keeps running during a read** (QFN's read-beside; the reference implementation is Qwen4: 1.2.14
+  pipeline + 1.2.16 decode twins): running conversations keep >= 50 % of their solo speed.
 - [ ] **A short request gives way** into a long read (BYIELD / give-way).
 - [ ] **Live read rate reported while a read runs** - the web page, `saguaro.py monitor`, `/metrics`, and the log line.
 
