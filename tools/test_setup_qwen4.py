@@ -715,6 +715,33 @@ class Metal(unittest.TestCase):
         self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
 
 
+    def test_patches(self):
+        """qwen4_metal_patch: the shipped patches apply to llama.cpp once (stamped); changed patches unpack it anew."""
+        self.assertTrue(sorted((maya.QWEN4_METAL_SRC / "patches").glob("*.patch")))
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / "patches").mkdir()
+            (t / "patches" / "0001-x.patch").write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n")
+            src = t / "llama"
+
+            def unpack(commit, dest):
+                dest.mkdir(exist_ok=True)
+                (dest / "f.txt").write_text("old\n")
+                unpacked.append(commit)
+            unpacked = []
+            unpack(None, src)
+            with mock.patch.object(maya, "QWEN4_METAL_SRC", t), mock.patch.object(maya.S, "get_llama_cpp_at", unpack), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                maya.qwen4_metal_patch(src)
+                maya.qwen4_metal_patch(src)                  # stamped: not applied twice
+                self.assertEqual((src / "f.txt").read_text(), "new\n")
+                self.assertEqual(len(unpacked), 1)
+                (t / "patches" / "0001-x.patch").write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+newer\n")
+                maya.qwen4_metal_patch(src)
+                self.assertEqual((src / "f.txt").read_text(), "newer\n")
+                self.assertEqual(unpacked[1:], [maya.QWEN4_METAL_LLAMA])
+
+
 class DayOne(unittest.TestCase):
     def run_dry(self, argv, env=None):
         out = io.StringIO()

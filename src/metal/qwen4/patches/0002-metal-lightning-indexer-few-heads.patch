@@ -1,0 +1,201 @@
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-04 01:11:27
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-04 01:11:26
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+ 
+ #include <cassert>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -495,6 +496,15 @@
+     return res;
+ }
+ 
++bool ggml_metal_lightning_indexer_use_pk(const ggml_tensor * op) {
++    const ggml_tensor * q = op->src[0];
++    const int64_t nh = q->ne[1];
++    static const bool off = getenv("GGML_METAL_LIGHTNING_INDEXER_PK_DISABLE") != nullptr;
++    return !off && nh <= 8 && 8 % nh == 0 && q->ne[2]*nh >= 8 &&
++           (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
++           q->nb[0] == sizeof(float) && q->nb[1] == q->ne[0]*sizeof(float) && q->nb[2] == nh*q->nb[1];
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op) {
+@@ -505,7 +515,10 @@
+ 
+     const int16_t nh = op->src[0]->ne[1];
+ 
+-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
++    // few heads over a contiguous q: kernel_lightning_indexer_pk packs 8/nh tokens into each product
++    const bool pk = ggml_metal_lightning_indexer_use_pk(op);
++
++    snprintf(base, 256, "kernel_lightning_indexer%s_%s", pk ? "_pk" : "", ggml_type_name(op->src[1]->type));
+     snprintf(name, 256, "%s_nh=%d", base, nh);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+--- a/ggml/src/ggml-metal/ggml-metal-device.h	2026-12-04 01:11:27
++++ b/ggml/src/ggml-metal/ggml-metal-device.h	2026-12-04 01:11:26
+@@ -126,6 +126,7 @@
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_add        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
++bool ggml_metal_lightning_indexer_use_pk(const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h	2026-12-04 01:11:27
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h	2026-12-04 01:11:27
+@@ -151,6 +151,7 @@
+ #define OP_LIGHTNING_INDEXER_NKPSG   8
+ #define OP_LIGHTNING_INDEXER_NSG     8
+ #define OP_LIGHTNING_INDEXER_NBPTG   8
++#define OP_LIGHTNING_INDEXER_NBPTG_PK 32
+ 
+ #define OP_UNARY_NUM_SCALE      10
+ #define OP_UNARY_NUM_FILL       11
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 01:11:27
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 01:11:26
+@@ -1443,7 +1443,7 @@
+ 
+     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
+     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
+-    const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
++    const int nbptg = ggml_metal_lightning_indexer_use_pk(op) ? OP_LIGHTNING_INDEXER_NBPTG_PK : OP_LIGHTNING_INDEXER_NBPTG;
+ 
+     auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op);
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+diff -ruN a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal	2026-12-04 01:11:27
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal	2026-12-04 01:11:26
+@@ -543,6 +543,124 @@
+     }
+ }
+ 
++// the lightning indexer for few heads (8 % NH == 0, contiguous q): the 8 rows of one product are 8/NH tokens x NH heads,
++// read straight from q, so no head padding and no barriers in the token loop; NBPTG_PK tokens per threadgroup
++template<
++    typename kd4x4_t,
++    short nl_k,
++    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
++kernel void kernel_lightning_indexer_pk(
++        constant ggml_metal_kargs_lightning_indexer & args,
++        device const char * q,
++        device const char * k,
++        device const char * w,
++        device const char * m,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short DK    = OP_LIGHTNING_INDEXER_DK;
++    const     short NH    = FC_lightning_indexer_nh;
++    constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG;
++    constexpr short NSG   = OP_LIGHTNING_INDEXER_NSG;
++    constexpr short NBPTG = OP_LIGHTNING_INDEXER_NBPTG_PK;
++
++    constexpr short DK8  = DK/8;
++    constexpr short DK16 = DK/16;
++
++    constexpr short NK  = NKPSG*NSG;
++    constexpr short NTG = 32*NSG;
++
++    const int i_stream = tgpig.z;
++    const int i_kv_0   = tgpig.x*NK;
++    const int i_kv     = i_kv_0 + sgitg*NKPSG;
++
++    threadgroup half sk[NK * DK16 * 16];
++    threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
++    threadgroup float sqk[NSG*64];
++
++    for (short i = tiitg; i < NK*DK16; i += NTG) {
++        const short ik  = i/DK16;
++        const short i16 = i%DK16;
++
++        half4x4 tmp;
++
++        if (i_kv_0 + ik < args.n_kv) {
++            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
++
++            deq_k(kr + i16/nl_k, i16%nl_k, tmp);
++        } else {
++            FOR_UNROLL (short j = 0; j < 4; ++j) {
++                tmp[j] = half4(0.0h);
++            }
++        }
++
++        sk4x4[i] = tmp;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    simdgroup_half8x8 mk[DK8];
++
++    FOR_UNROLL (short i = 0; i < DK8; ++i) {
++        simdgroup_load(mk[i], sk + sgitg*NKPSG*DK + 8*i, DK, 0, true);
++    }
++
++    threadgroup float * pqk = sqk + sgitg*64;
++
++    const int n_rows = args.n_batch*NH; // >= 8, the host checks
++    const int r_beg  = tgpig.y*NBPTG*NH;
++    const int r_end  = min(r_beg + NBPTG*NH, n_rows);
++
++    device const float * q0 = (device const float *) (q + i_stream*args.nbq3);
++
++    for (int r = r_beg; r < r_end; r += 8) {
++        // a partial last product reads the 8 rows ending at n_rows instead; its overlap is written twice, the same
++        const int r0 = min(r, n_rows - 8);
++
++        simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
++
++        FOR_UNROLL (short i = 0; i < DK8; ++i) {
++            simdgroup_float8x8 mq;
++
++            simdgroup_load(mq, q0 + (int64_t) r0*DK + 8*i, DK, 0, false);
++            simdgroup_multiply_accumulate(mqk, mq, mk[i], mqk);
++        }
++
++        simdgroup_store(mqk, pqk, NKPSG, 0, false);
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++
++        // one lane per (token of the product, key): ReLU, the head weights, summed over the heads
++        if (tiisg < (8/NH)*NKPSG) {
++            const short it = tiisg/NKPSG;
++            const short ik = tiisg%NKPSG;
++            const int i_batch = r0/NH + it;
++
++            device const float * pw = (device const float *) (w + i_batch*args.nbw1 + i_stream*args.nbw3);
++
++            float score = 0.0f;
++            for (short ih = 0; ih < NH; ++ih) {
++                score += max(pqk[(it*NH + ih)*NKPSG + ik], 0.0f)*pw[ih];
++            }
++
++            if (i_kv + ik < args.n_kv) {
++                device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
++                device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3);
++
++                pd[i_kv + ik] = score + (float) pm[i_kv + ik];
++            }
++        }
++
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++    }
++}
++
++typedef decltype(kernel_lightning_indexer_pk<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_pk_t;
++
++template [[host_name("kernel_lightning_indexer_pk_f32")]] kernel kernel_lightning_indexer_pk_t kernel_lightning_indexer_pk<float4x4, 1, dequantize_f32>;
++template [[host_name("kernel_lightning_indexer_pk_f16")]] kernel kernel_lightning_indexer_pk_t kernel_lightning_indexer_pk<half4x4,  1, dequantize_f16>;
++
+ typedef decltype(kernel_lightning_indexer<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_t;
+ 
+ template [[host_name("kernel_lightning_indexer_f32")]]  kernel kernel_lightning_indexer_t kernel_lightning_indexer<float4x4, 1, dequantize_f32>;

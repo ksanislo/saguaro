@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import math
 import os
@@ -10042,6 +10043,29 @@ def qwen4_metal_exe() -> Path:
     return qwen4_metal_dirs()[2] / "saguaro-qwen4-metal"
 
 
+def qwen4_metal_patch(src: Path) -> None:
+    """Saguaro's changes to that llama.cpp (src/metal/qwen4/patches/*.patch, in name order) on the unpacked zip, once:
+    a stamp in the tree names the patches applied; other patches than the stamp's mean a fresh unpack first."""
+    want = {"patches": [[p.name, hashlib.sha256(p.read_bytes()).hexdigest()]
+                        for p in sorted((QWEN4_METAL_SRC / "patches").glob("*.patch"))]}
+    stamp = src / ".saguaro-patches.json"
+    have = read_json(stamp)
+    if have == want:
+        return
+    if have:
+        say("  The Metal engine's llama.cpp patches changed: unpacking llama.cpp again")
+        shutil.rmtree(src, ignore_errors=True)
+        S.get_llama_cpp_at(QWEN4_METAL_LLAMA, src)
+    for name, _ in want["patches"]:
+        r = subprocess.run(["patch", "-p1", "-N", "-s", "-d", str(src), "-i", str(QWEN4_METAL_SRC / "patches" / name)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            shutil.rmtree(src, ignore_errors=True)        # (half-patched: the next run unpacks it anew)
+            fail(f"llama.cpp {QWEN4_METAL_LLAMA[:10]}: the patch {name} did not apply: {(r.stdout + r.stderr).strip()[:300]}",
+                 f"run {ME} --setup again")
+    stamp.write_text(json.dumps(want), encoding="utf-8")
+
+
 def qwen4_metal_build_step(a) -> Path:
     """Step 4 on a Mac: llama.cpp at QWEN4_METAL_LLAMA (a zip from GitHub, tens of MB, into third_party/) built with
     Metal - libllama and the ggml libraries only - then saguaro-qwen4-metal against it.  Skipped when both are built
@@ -10065,6 +10089,7 @@ def qwen4_metal_build_step(a) -> Path:
         if ask("  Download it now?", ["y", "n"], "y", a.yes) != "y":
             fail("nothing was downloaded", f"run {ME} again when you are ready")
         S.get_llama_cpp_at(QWEN4_METAL_LLAMA, src)
+    qwen4_metal_patch(src)
     jobs = str(os.cpu_count() or 4)
     say(f"  Compiling llama.cpp {QWEN4_METAL_LLAMA[:10]} for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps([cmake] + gen + ["-S", str(src), "-B", str(lbuild), "-DCMAKE_BUILD_TYPE=Release",
