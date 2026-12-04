@@ -21,12 +21,43 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.14 (unreleased)
 
-Inkling drafts on the Mac, prices for every model, and fixes.
+Inkling drafts on the Mac, prices for every offered model, and fixes: the server recovers after failed engine starts, setup keeps your reasoning effort, cached_tokens stay within the prompt, SETTINGS.md covers the Qwen4 engine, and a new tool measures Saguaro's answers against llama.cpp.
 
 **Mac**
 - **Inkling 2 Mini drafts on the Mac** (community contribution): the DSpark drafter plus prompt lookup, an exact verify window, a
   controller that picks plain / drafter / lookup by measured cost; M2 Max UD-Q4_K_XL: thinking and edits +10-17 %, long reads +21 %,
   prose and chat within 1 %; a thinking-budget close resumes by going back 1-2 tokens instead of re-reading.
+
+**Prices**
+- **The sidebar's Saved line prices every model the setup offers:** the shipped price table (data/api-prices.json, as of 2026-12)
+  now carries a sourced entry for every family: MiniMax-M3.1-Flash 0.075/0.0075/0.3 -> 0.15/0.015/0.6 ($ per 1M tokens; MiniMax's
+  own page - the old figures were OpenRouter's half-price window), Hy4-Flash 0.07/0.003/0.281, Inkling-2-Mini 0.06/0.012/0.24, and
+  ling-3.2-air and ernie-5.5-flash-preview added; DeepSeek keeps its first-party 0.15/0.003/0.6 (peak 2.0) over OpenRouter's
+  promotional 0.02. A test pins every served name to exactly one entry.
+
+**Server and setup**
+- **The server recovers after its engine's failed starts** (seen on a P40 whose card another program held - all three QFN restart
+  tries failed): the server no longer sits at "the model is starting" for good until a manual restart; a failed start is a clean 503
+  naming the reason with a 30 s back-off (`SAGUARO_START_RETRY_S`, 0 disables), a QFN restart whose every try fails keeps the last
+  context so the next request starts the engine again, and a driver death mid-answer arrives as a clean 503 - no request ends with
+  an empty body any more.
+- **Setup fixes:** a setup again keeps the config's own reasoning_effort (it reset a hand-set effort to the model default); build.sh
+  picks the host compiler CUDA 12.x takes - g++-12 where the default g++ is newer, the P40's CUDA 12.0 on Ubuntu 24.04 - instead of
+  failing mid-compile with "unsupported GNU version"; usage's cached_tokens can no longer exceed prompt_tokens (the Mac's Inkling
+  engine claimed 86 reused for a 25-token prompt; the clamp is where the count is made, so chat, the Responses API and /v1/status
+  all carry it); and the bit-exact CPU parity tests skip with a clear message when the engine's and ggml's ISA levels differ instead
+  of comparing against a reference that cannot match.
+
+**Docs and tools**
+- **SETTINGS.md covers the Qwen4 engine:** a new "Qwen4-35B-A3B (runtime engine)" section - the runtime driver's command line, its
+  user-facing knobs, and every SAGUARO_Q36_* / SAGUARO_Q4M_* name the engine reads, the split and pipeline knobs included - plus a
+  SAGUARO_START_RETRY_S row in the server's table; a test now requires every name in the engine's sources to have a row under its
+  exact name.
+- **Measuring Saguaro's answers against llama.cpp** (tools/accuracy/vs_llamacpp.py): teacher-forced next-token distributions over a
+  fixed ~2K and ~16K-token chat+code+docs set - the method behind GitHub #1's measurement (Saguaro Q8_0: KLD 0.018, 94.6 % same top
+  token against the llama.cpp Q8_0 reference) now runs on your own box - plus an attribution mode, one run per suspect switch (KV
+  precision, the CPU lane, hi/lo FP16 attention selection, GDN chunking, the BF16 repack), that proves the two runs' position
+  alignment before it scores anything.
 
 ### Saguaro 1.2.13 (2026-12-04)
 
