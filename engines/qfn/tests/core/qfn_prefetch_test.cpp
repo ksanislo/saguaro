@@ -2,8 +2,9 @@
 // by recent_win, per layer, deterministic), the profile heat behind them (capped, deduped, out-of-range pairs
 // ignored), the ahead window, the per-step hand cap and the skip filter - the ring's slot-reuse rule
 // (ring_pick_slot: an untouched slot wins, else the coldest reusable one; depth-blocked slots wait) - and X2b's
-// solo gate (more than one conversation decoding: the ask hands nothing).  The copy and the hit path are
-// ForesightSwap's (its rules are its own); what the test pins is what the guess decides.
+// solo gate (more than one conversation decoding: the ask hands nothing) plus the lane-plan list (the CPU
+// lane's own recents, no heat).  The copy and the hit path are ForesightSwap's (its rules are its own); what the
+// test pins is what the guess decides.
 #include "strata/core/qfn_prefetch.hpp"
 
 #include <cstdio>
@@ -223,6 +224,30 @@ int main() {
         Ask d;
         p.ask(0, 1, d, SkipNone{});
         check(p.gated_count() == 2, "four chats gate too");
+    }
+
+    // 10. X2b's lane plan: the list is the CPU lane's own recents and nothing else - the profile's heat is out
+    //     (the dispatch records only the experts its lane computes); with the flag off the same state still
+    //     fills up from heat, X2's rule intact.
+    {
+        QfnPrefetch p(4, 8);
+        p.log_windows = 0;
+        p.max_ask = 8;
+        p.lane_plan = 1;
+        p.set_profile({{1, 5}, {1, 6}});
+        Ask a;
+        check(p.ask(0, 0, a, SkipNone{}) == 0, "lane plan: heat alone guesses nothing");
+        const int32_t w[] = {2, 3};
+        p.record(1, w, 2, 1);   // what the CPU lane computes at layer 1 (the hook filters kind == -1)
+        Ask b;
+        p.ask(0, 1, b, SkipNone{});
+        check(b.handed.size() == 2 && b.handed[0].second == 2 && b.handed[1].second == 3,
+              "lane plan: the lane's recorded picks are handed, in the recents order, heat absent");
+        p.lane_plan = 0;
+        Ask d;
+        p.ask(0, 1, d, SkipNone{});
+        check(d.handed.size() == 4 && d.handed[2].second == 5 && d.handed[3].second == 6,
+              "the flag off: the same state hands recents AND heat (X2's rule unchanged)");
     }
 
     if (g_failures == 0) {

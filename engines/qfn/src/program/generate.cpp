@@ -12332,10 +12332,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     pf->rank = env_i("SAGUARO_QFN_PF_RANK", 6, 1, 64);
                     pf->recent_win = env_i("SAGUARO_QFN_PF_RECENT", 8, 1, 100000);
                     pf->log_windows = (uint64_t) env_i("SAGUARO_QFN_PF_LOG", 256, 0, 1 << 28);
+                    // X2b (the lane plan): a single card guesses from its CPU lane's own plan (recents of the
+                    // lane's misses, no heat); a layer split keeps X2's rule.  SAGUARO_QFN_PF_LANE=0/=1 forces;
+                    // the dispatch still stands the lane rule down when a peer or helper card joins.
+                    const char* lpe = std::getenv("SAGUARO_QFN_PF_LANE");
+                    pf->lane_plan = lpe != nullptr ? (std::atoi(lpe) != 0 ? 1 : 0) : (multi_gpu ? 0 : 1);
                     pf->set_profile(profile);   // heat; empty without --expert-profile: the guesses ride on recents alone
                     drive.d.pf = pf.get();
-                    std::printf("INFO qfn_prefetch=1 pf_ring=%d pf_ahead=%d pf_max=%d pf_rank=%d pf_recent=%d\n",
-                                fs_swap->slots, pf->ahead, pf->max_ask, pf->rank, pf->recent_win);
+                    std::printf("INFO qfn_prefetch=1 pf_ring=%d pf_ahead=%d pf_max=%d pf_rank=%d pf_recent=%d pf_lane=%d\n",
+                                fs_swap->slots, pf->ahead, pf->max_ask, pf->rank, pf->recent_win, pf->lane_plan);
                     std::fflush(stdout);
                 }
             }

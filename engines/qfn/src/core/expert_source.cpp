@@ -5315,6 +5315,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         static const bool pcie_min1 = [] { const char* v = std::getenv("SAGUARO_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+        // X2b: the misses of the full count, in routing order, as they pass - a ring hit at full-miss position p
+        // took work off the CPU lane exactly when p < nmiss - m (the last m of the misses were the PCIe share's)
+        int seen_miss = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
@@ -5338,9 +5341,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
-                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {
+                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr, seen_miss < nmiss - m)) {
+                    ++seen_miss;                   // a miss the ring served (it was counted in nmiss either way)
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
+                    ++seen_miss;
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
@@ -5406,9 +5411,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // the Foresight ring's predict, whose copy stream runs beside this layer's CPU work.  A guess only moves
     // bytes: each layer's own plan still decides who computes each expert, and an expert a cache holds or the ring
     // already has on its way is not handed (the guesses say what was actually new to the ring).
+    // X2b (the lane plan, on for a single card): the record stamps only the experts THIS lane is about to compute
+    // (kind -1: not resident, not the PCIe share, not tail-skipped, not a dropped repeat), and the list drops the
+    // profile's heat - the guess reads the CPU lane's own plan, because only its experts' hits save CPU work
+    // (the 9070 XT's 268K full-list/heat copies were "not the experts the CPU lane was going to compute").
     if (d.pf != nullptr && d.fs != nullptr) {
         const uint64_t xwin = d.fs->completed.load(std::memory_order_acquire);
-        d.pf->record(d.layers, ids, n, xwin);
+        if (d.pf->lane_plan != 0 && d.peer == nullptr && d.remote_count == 0) {
+            static thread_local std::vector<int32_t> lane_ids;
+            lane_ids.clear();
+            for (int64_t i = 0; i < n; ++i)
+                if (kind[i] == -1) lane_ids.push_back(ids[i]);
+            d.pf->record(d.layers, lane_ids.data(), (int64_t) lane_ids.size(), xwin);
+        } else {
+            d.pf->record(d.layers, ids, n, xwin);
+        }
         const int32_t* xres = d.host_res;
         const int64_t xne = d.n_expert;
         d.pf->ask(d.layers, xwin,
@@ -6901,7 +6918,7 @@ void ForesightSwap::fill_loop() {
     }
 }
 
-bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr) {
+bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr, bool cpu_lane) {
     std::lock_guard<std::mutex> smu_lk(smu_);
     const int s = where[(size_t) (layer * n_expert + expert)];
     if (s < 0) return false;
@@ -6937,6 +6954,7 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     ++hits;
     served_bytes += sl.bytes;
     if (sl.by_guess) ++guess_hits;   // X2: this hit was a guess earning its bytes, not a re-read of a miss
+    if (cpu_lane) ++cpu_hits;        // X2b: and its expert was the CPU lane's, not the PCIe share's
     return true;
 }
 

@@ -39,7 +39,9 @@ void QfnPrefetch::record(int64_t layer, const int32_t* ids, int64_t n, uint64_t 
 /// One layer's candidates, in the order they should spend a copy: the conversation's own recent picks, newest
 /// first (the strongest signal: DS4's guesses are wrong by a whole window too, and so is any heat ranking, but a
 /// pick one token old is this conversation's expert), then the profile's heat for what has not been routed
-/// lately.  Each list is capped at `rank`; a recent that is also hot is not handed twice.
+/// lately.  Each list is capped at `rank`; a recent that is also hot is not handed twice.  X2b's lane plan
+/// (`lane_plan`, set once before the decode): the recorded picks ARE the CPU lane's work (the dispatch stamps
+/// only those) and the heat step is dropped - a corpus ranking spends copies on experts nobody will compute.
 void QfnPrefetch::list_locked(int64_t layer, uint64_t win, std::vector<int32_t>& out) {
     rec_.clear();
     const size_t base = (size_t) layer * (size_t) n_expert;
@@ -58,6 +60,7 @@ void QfnPrefetch::list_locked(int64_t layer, uint64_t win, std::vector<int32_t>&
         if ((int) out.size() >= rank) break;
         out.push_back(r.second);
     }
+    if (lane_plan) return;   // X2b: the lane's own plan alone - recents of what its CPU lane computes
     for (const int32_t e : heat[(size_t) layer]) {
         if ((int) out.size() >= 2 * rank) break;
         if (std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);

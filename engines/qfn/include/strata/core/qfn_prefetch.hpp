@@ -25,16 +25,30 @@
 // rule below are testable on a CPU (tests/core/qfn_prefetch_test.cpp).  Multi-GPU layer splits dispatch from one
 // thread per stage, so the state lives under one mutex.
 //
-// X2b (the card test, 12-03) **the solo gate**: `decoding` counts the conversations the serve loops have decoding
-// right now (the batch loop adds and removes its group's active slots around every group window; the solo paths,
-// which by themselves run one conversation at a time, leave it 0 = open).  Above 1 the `ask` hands nothing: with
-// two chats decoding, the ring's copies compete with the second chat's own expert traffic over the same link (the
-// T4's 2-chat row lost its warm-cache jump exactly there), and a guess helps nobody while it does.  Gated layer
-// steps count (`gated_count`) so the log can say the gate was what stopped the guesses.  `record` goes on
-// regardless: the recents cost nothing and carry the conversation over a quiet spell.
+// X2b (the card test, 12-03) two fixes on top of the guess:
+//
+//   * **the solo gate**: `decoding` counts the conversations the serve loops have decoding right now (the batch
+//     loop adds and removes its group's active slots around every group window; the solo paths, which by
+//     themselves run one conversation at a time, leave it 0 = open).  Above 1 the `ask` hands nothing: with two
+//     chats decoding, the ring's copies compete with the second chat's own expert traffic over the same link (the
+//     T4's 2-chat row lost its warm-cache jump exactly there), and a guess helps nobody while it does.  Gated
+//     layer steps count (`gated_count`) so the log can say the gate was what stopped the guesses.  `record` goes
+//     on regardless: the recents cost nothing and carry the conversation over a quiet spell.
+//
+//   * **the lane plan** (`lane_plan`, wired on for a single card): the guess stops reading the router's full picks
+//     plus the profile's heat and reads the CPU lane's own plan instead.  The dispatch's `record` then stamps
+//     only the experts its lane is about to compute (the misses: not resident, not the PCIe share, not skipped),
+//     and the list is recents WITHOUT heat.  The 9070 XT spent ~268K copies on guesses that were "not the experts
+//     the CPU lane was going to compute": heat ranks a corpus rather than this conversation, and a full router-
+//     pick list hands half its copies to experts the GPU computes anyway (and to tail-skipped ones nobody
+//     computes) - the lane's own misses are exactly the list whose ring hit saves CPU work.  The hits say so
+//     specifically: a take is counted on the CPU lane (ForesightSwap::cpu_hits) when, without the ring, the
+//     window's plan would have left that expert to the lane rather than to the PCIe share.
 //
 // Switches (read by the serve start-up in generate.cpp): SAGUARO_QFN_PREFETCH=1 (the master switch; it also
-// allocates the ring - SAGUARO_FS_SLOTS stays the way to size a ring by itself), SAGUARO_QFN_PF_RING (ring slots per
+// allocates the ring - SAGUARO_FS_SLOTS stays the way to size a ring by itself), SAGUARO_QFN_PF_LANE (X2b's lane
+// plan: default auto - on for a single card, off for a layer split, peer or helper card; =0/=1 forces),
+// SAGUARO_QFN_PF_RING (ring slots per
 // layer and card when SAGUARO_FS_SLOTS is unset, default 2), SAGUARO_QFN_PF_AHEAD (layers past the current one,
 // default 1, max 4), SAGUARO_QFN_PF_MAX (guesses handed per layer step, default 2, like DS4's DS4_PREFETCH_MAX),
 // SAGUARO_QFN_PF_RANK (candidates a layer contributes, default 6, like DS4's DS4_PREFETCH_RANK), SAGUARO_QFN_PF_RECENT
@@ -84,13 +98,19 @@ struct QfnPrefetch {
 
     int ahead = 1, max_ask = 2, rank = 6, recent_win = 8;
     uint64_t log_windows = 256;      ///< 0: the periodic stderr line stays off
+    /// X2b (the lane plan): 1 = the list is the CPU lane's own recents, no heat (the dispatch records only the
+    /// experts its lane is about to compute - see the hook in expert_source.cpp).  Set once at start-up (generate.cpp
+    /// wires it on for a single card, SAGUARO_QFN_PF_LANE forces), read by every list; 0 = X2's rule (recents of
+    /// every pick, heat behind them).
+    int lane_plan = 0;
 
     /// The profile's heat: `ranked` as read by read_expert_profile (hottest pair first).  Keeps the first `rank`
     /// pairs of each layer as that layer's fallback candidates.  Empty = no profile: recents only.
     void set_profile(const std::vector<std::pair<int32_t, int32_t>>& ranked);
 
     /// The window just planned layer `layer` with these ids (`n` entries, the window's n_tok x k, out-of-range
-    /// entries ignored): stamp them as this conversation's latest picks of this layer at window `win`.
+    /// entries ignored): stamp them as this conversation's latest picks of this layer at window `win`.  X2b's
+    /// lane-plan hook passes only the ids its CPU lane is about to compute (see `lane_plan`); the stamping is the same.
     void record(int64_t layer, const int32_t* ids, int64_t n, uint64_t win);
 
     /// At the same layer: `issue(layer, expert)` = return true if it queued a copy of that expert;
