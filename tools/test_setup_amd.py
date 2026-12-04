@@ -107,7 +107,7 @@ class Picker(unittest.TestCase):
             self.assertIsNone(maya.family_unavailable("hy4", "hip"))   # (G11: the HIP build is there; the 9070 XT card run joined it)
             self.assertIsNone(maya.family_unavailable("ik2", "hip"))
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
-            self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen4 only", maya.family_unavailable("deepseek", "metal"))
+            self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only", maya.family_unavailable("deepseek", "metal"))
         with patch.object(maya, "WIN", True):
             self.assertIn("Linux only", maya.family_unavailable("hy4", "cuda"))
             self.assertIn("Linux only", maya.family_unavailable("hy4", "hip"))   # (the HIP build is Linux's too)

@@ -7,7 +7,7 @@ OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, 
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
-offers no other model here: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash and Inkling 2 Mini are NVIDIA / AMD only
+offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Hy4-Flash are NVIDIA / AMD only
 for now, and picking one stops the setup with that reason.
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
@@ -27,9 +27,42 @@ buffers in Metal's share of the unified memory, then the routed experts of as ma
 layers' experts are computed on the CPU from the mapped file, and the 11 GB n-gram table is read on demand.
 `./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context from that fit: on a 32 GB Mac
 UD-IQ3_XXS at 256K (every expert on the GPU), with UD-Q4_K_XL offered at 128K (a few layers' experts on the CPU; at
-256K it swaps). `--parallel N` gives N conversations at once, each with its own K/V. No pictures, drafting or saved
-conversations on the Mac yet. On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
-with two at once.
+256K it swaps). `--parallel N` gives N conversations at once, each with its own K/V. Conversations are kept as on the
+other engines: every turn saved to the model's `var/sessions`, a displaced one parked in RAM, a restore point at each
+turn boundary (a 29.5K-token conversation reads back from disk in about 0.6 s where reading it again takes about a
+minute). On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
+with two at once. No pictures or live Turbo on the Mac yet.
+
+**Drafting (Qwen4):** with every expert on the GPU the setup adds `--mtp 1`: a conversation decoding alone drafts one
+token a step with the MTP block inside the model file (`blk.40`, llama.cpp's MTP draft context) and checks it in a
+two-row verify window; the recurrent state rolls back when the draft is wrong. Greedy answers keep the model's own
+pick and sampled ones draw each row in order with the same random stream, so drafting changes speed, not answers
+(Metal's two-row kernels round slightly differently from one-row ones, so an answer can part from the undrafted one at a
+near-tie: a top-two gap of a few hundredths of a logit in the greedy runs below). On the M2 Max 32 GB, UD-IQ3_XXS at 256K (code, prose and chat, thinking off and
+on, and a 2.6K-token read; 384 tokens each):
+
+| drafts a step | writing tok/s | drafts accepted |
+|---|---|---|
+| off | 49.8 | - |
+| 1 (the default) | 58.6 | 81% |
+| 2 | 57.4 | 59% |
+| 3 | 50.9 | 41% |
+| 4 | 45.3 | 31% |
+
+A draft costs about 3 ms but each extra verify row about 8 ms on Metal (the routed experts of another token), so one
+draft wins everywhere but code, where two are a little faster. `--mtp N` sets the drafts, `--mtp <MTP GGUF>` drafts from
+the drafter's own file; conversations decoding together in batch slots (`--parallel`) are not drafted, and a
+conversation read back from disk or the RAM cache drafts from an empty draft history for a while. `--drafting off`
+at setup leaves it out.
+
+<a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
+of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
+memory with every expert resident, beside the F16 cache of the eight visits without a window (1 GB per 32K of
+context). `./saguaro.sh --setup --backend metal --model inkling-2-mini` builds it, checks the file and writes
+`saguaro-inkling-2-mini-metal.json`; it needs a Mac with 32 GB or more (the menu: 32K, 64K recommended, 128K). Text only,
+one conversation at a time, no drafting; Strata's packs are not offered on the Mac. Its logits match the engine's own
+CPU reference ops (top-1 the same on 32 teacher-forced tokens, KL 7e-6). On an M2 Max 32 GB at 64K, `--bench`: about
+34 tokens/s writing, 137 tokens/s reading a 2K prompt and 127 at 8K; the first start maps the 17.6 GB file (about 9 s).
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and

@@ -328,6 +328,29 @@ class Bench(unittest.TestCase):
         self.assertEqual(maya.bench_model_name(self.CFG), "Qwen4-35B-A3B-UD-Q4_K_XL UD-Q4_K_XL")
 
 
+    def test_report_takes_its_speed_lines(self):
+        lines = ["saguaro q36: split GPU 0 (Tesla T4, 14.2 GiB free): layers 0 .. 20 (20), about 0.2 ms a layer",
+                 "saguaro q36: KV CHECK state 3",
+                 "saguaro serve: session 0: prompt 9000 tokens = 2000 reused + 7000 read in 3500 ms (2000.0 tok/s), "
+                 "120 generated in 2400 ms (50.0 tok/s) (stop)",
+                 "saguaro serve: session dir: 3 files",
+                 "saguaro-qwen4-metal: Metal working set 21.3 GiB: the other weights 9.1 GiB, reserve 1.0 GiB"]
+        self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2], lines[4]])
+
+    def test_calibrate_has_nothing_to_tune(self):
+        # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "saguaro-qwen4.json"
+            p.write_text(json.dumps(self.CFG), encoding="utf-8")
+            with mock.patch.object(maya, "qfn_calibrate_config", side_effect=AssertionError("QFN's tuning")), \
+                 mock.patch.object(maya, "qfn_draft_calibration", side_effect=AssertionError("Lamina")), \
+                 mock.patch.object(maya, "ok") as said, mock.patch.object(maya, "warn") as warned:
+                self.assertFalse(maya.calibrate_config(p))
+                self.assertFalse(maya.speed_calibration(p))
+        self.assertIn("nothing to tune", said.call_args[0][0])
+        self.assertIn("no speed calibration", warned.call_args[0][0])
+
+
 class Context(unittest.TestCase):
     """The runtime path's int8 K/V is backed as a conversation fills; the load keeps VRAM for the context up to 35 % of
     the card, past RUNTIME_KV_RESIDENT cells only the newest in VRAM (the rest in pinned RAM): the default context is
@@ -467,7 +490,8 @@ class Setup(unittest.TestCase):
         said = io.StringIO()
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said, parallel=2)
         self.assertEqual(cfg["gpu"], [1, 0])
-        self.assertEqual(cfg["args"][-2:], ["--split-gpus", "2"])
+        self.assertEqual(cfg["args"][-4:], ["--split-gpus", "2", "--mtp", "3"])   # (the drafter on the last card)
+        self.assertEqual(cfg["env"].get("SAGUARO_Q36_MTP_BATCH_MAX"), "0")   # (a split drafts alone only, 1.2.11)
         self.assertEqual(cfg["parallel"], 2)
         self.assertIn("Qwen4-35B-A3B on 2 GPUs", said.getvalue())
 
@@ -528,9 +552,8 @@ class Setup(unittest.TestCase):
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)   # (2 T4s: both, layers split)
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg),
-                                       "--kv-resident", "32768", "--split-gpus", "2"])
+                                       "--kv-resident", "32768", "--split-gpus", "2", "--mtp", "3"])   # (drafts on the last card)
         self.assertEqual(cfg["parallel"], 3)
-        self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
         _, cfg, _ = self.write("35b-a3b", "q8_0", 4)                        # (Q8_0: all four)
@@ -665,6 +688,35 @@ class Setup(unittest.TestCase):
 class Metal(unittest.TestCase):
     """set_up_qwen4_metal's config: saguaro-qwen4-metal, the q36 driver's arguments it takes, the installer record."""
 
+    def setup_cfg(self, t: Path, shard: Path, **kw) -> tuple:
+        pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
+                mock.patch.object(maya, "tools_step", return_value=t), \
+                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
+                mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
+                mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
+                mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
+                mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), **kw), {}, pc)
+        return json.loads(Path(p).read_text()), out.getvalue()
+
+    def test_drafting(self):
+        """Every expert on the GPU (UD-IQ3_XXS at 256K on 32 GB): one MTP draft a step from the model file's block;
+        --drafting off leaves it out, and so does a fit with experts on the CPU (UD-Q4_K_XL at 128K)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            shard = t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+            cfg, out = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144)
+            off, _ = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144, drafting="off")
+            ram, _ = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
+                                    context=131072)
+        self.assertEqual(cfg["args"][-2:], ["--mtp", "1"])
+        self.assertEqual(maya.QWEN4_METAL_DRAFTS, 1)
+        self.assertIn("drafting: one MTP draft a step", out)
+        self.assertNotIn("--mtp", off["args"])
+        self.assertNotIn("--mtp", ram["args"])
+
     def test_config(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
@@ -683,11 +735,40 @@ class Metal(unittest.TestCase):
             cfg = json.loads(Path(p).read_text())
         self.assertTrue(p.name.endswith("-metal.json"))
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qwen4-metal")
-        self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0"])
+        self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0", "--session-dir",
+                                       str(t.resolve() / "Qwen4-35B-A3B" / "var" / "sessions"), "--conversation-cache-mib", "auto",
+                                       "--conversation-cache-min-tokens", "1024"])
         self.assertEqual((cfg["arch"], cfg["backend"], cfg["parallel"]), ("qwen4exp", "metal", 2))
         self.assertEqual(cfg["installer"]["qwen4_path"], "metal")
         self.assertEqual(cfg["installer"]["llama"], maya.QWEN4_METAL_LLAMA)
         self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
+
+
+    def test_patches(self):
+        """qwen4_metal_patch: the shipped patches apply to llama.cpp once (stamped); changed patches unpack it anew."""
+        self.assertTrue(sorted((maya.QWEN4_METAL_SRC / "patches").glob("*.patch")))
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / "patches").mkdir()
+            (t / "patches" / "0001-x.patch").write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n")
+            src = t / "llama"
+
+            def unpack(commit, dest):
+                dest.mkdir(exist_ok=True)
+                (dest / "f.txt").write_text("old\n")
+                unpacked.append(commit)
+            unpacked = []
+            unpack(None, src)
+            with mock.patch.object(maya, "QWEN4_METAL_SRC", t), mock.patch.object(maya.S, "get_llama_cpp_at", unpack), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                maya.qwen4_metal_patch(src)
+                maya.qwen4_metal_patch(src)                  # stamped: not applied twice
+                self.assertEqual((src / "f.txt").read_text(), "new\n")
+                self.assertEqual(len(unpacked), 1)
+                (t / "patches" / "0001-x.patch").write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+newer\n")
+                maya.qwen4_metal_patch(src)
+                self.assertEqual((src / "f.txt").read_text(), "newer\n")
+                self.assertEqual(unpacked[1:], [maya.QWEN4_METAL_LLAMA])
 
 
 class DayOne(unittest.TestCase):
@@ -762,3 +843,26 @@ class DayOne(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImportCatalogQwen4(unittest.TestCase):
+    def test_import_finds_qwen4_files_and_places_the_shared_ngram_shard_with_its_quant(self):
+        import importlib.util
+        import maya_import as MI
+        spec = importlib.util.spec_from_file_location("sg_import", str(ROOT / "saguaro.py"))
+        sg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg)
+        cat = sg.import_catalog(Path("/models"))
+        by = {}
+        for e in cat:
+            by.setdefault(e["sha"][0], []).append(e)
+        q = F.model("35b-a3b")["quants"]["ud-q4_k_xl"]["files"]
+        found = [(Path(f"/in/{n}"), Path(f"/in/{n}"), v[0], by[v[1]]) for n, v in q.items()]
+        mtp = F.model("35b-a3b")["mtp"]["files"]
+        found += [(Path(f"/in/{n}"), Path(f"/in/{n}"), v[0], by[v[1]]) for n, v in mtp.items()]
+        placed, shared = MI.choose(found)
+        self.assertEqual(shared, [])
+        rels = sorted(e["rel"] for _, _, _, hits in placed for e in hits)
+        self.assertEqual(rels, ["Qwen4-35B-A3B/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"] +
+                         [f"Qwen4-35B-A3B/UD-Q4_K_XL/{n}" for n in sorted(q)])
+        self.assertFalse(any("//" in e["rel"] for e in cat))

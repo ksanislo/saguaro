@@ -725,6 +725,25 @@ class PerRequestEngineStats(unittest.TestCase):
             # the chat's live rate is the engine's: new_read / read_ms - not the wall clock of the turn
             self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 0), 3155 / 7.95)
 
+    def test_qwen4_runtime_lines_count_their_read(self):
+        # q36 / the Mac's Qwen4 engine: PP <done> <fresh> counts this request's own tokens, new_read= / read_ms= the
+        # same over its own read time, RDONE the exact close (before 1.2.11 nothing counted: no read tok/s at all)
+        eng, got = qfn_harness([
+            "INFO ctx_source=none ctx_reused=0 ctx_prompt=6000", "RESUME 0",
+            "PP 2048 6000 900 2275.6 new_read=2048 read_ms=900.0 rid=0",
+            "PP 6000 6000 2500 2400.0 new_read=6000 read_ms=2400.0 rid=0",
+            "RDONE rid=0 new=6000 ms=2400.0",
+            "T 7",
+            "DONE 1 6000 2500.0 5.0 stop 0 0 0 0 0 0 0 0.0 6000 0"])
+        [t for t in eng.generate(list(range(6000)), 1, {}, threading.Event()) if t is not None]
+        self.assertEqual([g[0] for g in got], [2048, 6000, 6000])
+        self.assertTrue(got[2][2])
+        self.assertAlmostEqual(got[2][1], 6000 / 2.4)
+        for src, path in (("q36", "engines/qfn/src/qwen35/q36_engine.cu"), ("metal", "src/metal/qwen4/q4_metal.cpp")):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertIn('new_read=%lld read_ms=%.1f rid=0', text, src)
+            self.assertIn('"RDONE rid=0 new=%lld ms=%.1f\\n"', text, src)
+
     def test_solo_old_engine_fallback_untouched(self):
         # an engine before the fields: no new_read anywhere, so the RESUME base keeps working exactly as before
         eng, got = qfn_harness([

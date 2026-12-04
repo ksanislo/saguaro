@@ -13,6 +13,7 @@ one PASS / FAIL line each:
   saves       saved conversations: covered by tools/qwen4/saves_check.py (save, restart, restore; pause; priority)
 
     served_smoke.py --root CHECKOUT --gguf SHARD1.gguf [--gpu 0] [--port 8091] [--ctx 16384] [--dry-run]
+                    [--gpu 0,1 --split-gpus 2 --mtp 3]   (drafting across a layer split)
 
 CHECKOUT is a tree with the engine branch (saguaro/opus-qwen4-engine) and the front-end branch
 (saguaro/opus-qwen4-frontend) merged and built (its saguaro-qfn at --exe). The tokenizer folder is written from the
@@ -151,6 +152,7 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=16384)
     ap.add_argument("--parallel", type=int, default=2)
     ap.add_argument("--mtp", default=None, help="drafting: 3 (the model file's MTP block) or the MTP GGUF's path")
+    ap.add_argument("--split-gpus", type=int, default=0, help="N: the layers split over the first N --gpu cards (as the setup)")
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
@@ -165,6 +167,8 @@ def main() -> int:
            "env": {"SAGUARO_NO_LARGEPAGES": "1"}, "cwd": str(root / "engines" / "qfn"), "tokenizer": str(tok),
            "model_name": "Qwen4-35B-A3B-smoke", "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")],
            "port": a.port, "log": str(work / "server.log")}
+    if a.split_gpus > 1:   # (a MoE split: the MTP block on its last card)
+        cfg["args"] += ["--split-gpus", str(a.split_gpus)]
     if a.mtp:   # (as the setup writes it; with "parallel" > 1 a conversation drafts while it decodes alone)
         cfg["args"] += ["--mtp", a.mtp]
     if a.parallel > 1:

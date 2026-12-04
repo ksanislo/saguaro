@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import math
 import os
@@ -856,8 +857,9 @@ NO_ENGINE = {
     #  live 4x Tesla T4 server's hand-made configs remain the reference for what the setup writes)
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
     # (Qwen4 MoE: saguaro-qwen4-metal, src/metal/qwen4 - libllama from its own llama.cpp build: set_up_qwen4_metal)
-    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen4 only"
-              for f in FAMILIES if f not in ("glm", "qfn", "qwen4")},
+    # (Inkling 2 Mini: saguaro-ik2-metal, src/ik2/metal, once ik2_fit.METAL_READY: set_up_ik2_metal)
+    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only"
+              for f in FAMILIES if f not in ("glm", "qfn", "qwen4") + (("ik2",) if IK2F.METAL_READY else ())},
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
@@ -2111,8 +2113,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                  "deepseek-maya-xs) are the ones measured on AMD")
         return check_hip_pc(a, text_only=False, family=family, gguf=gguf)   # (every model the setup takes on AMD reads pictures there)
     if a.backend == "metal":
-        if family not in ("glm", "qfn", "qwen4"):
-            fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN} and {QWEN4} only (no Metal engine for "
+        if family not in ("glm", "qfn", "qwen4") + (("ik2",) if IK2F.METAL_READY else ()):
+            fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN}, {QWEN4} and {IK2_SHOWN} only (no Metal engine for "
                  f"{ds4 and DS4 or mm3 and MM3 or family})",
                  "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         return check_metal_pc(a, family)
@@ -2655,14 +2657,15 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
 
 
 # ------------------------------------------------------------------------------------------------ 3. tools
-def tools_step(a, packages=PY_PACKAGES) -> Path:
-    """The Python packages (into .venv) and llama.cpp's source at the pinned commit - listed, and asked, first."""
-    step(3, "Python packages and llama.cpp's source")
+def tools_step(a, packages=PY_PACKAGES, need_llama=True) -> Path | None:
+    """The Python packages (into .venv) and llama.cpp's source at the pinned commit - listed, and asked, first.
+    need_llama=False (Inkling 2 Mini on Metal: own kernels, tokenizer from the GGUF) skips the source."""
+    step(3, "Python packages and llama.cpp's source" if need_llama else "Python packages")
     stamp = Path(sys.prefix) / ".strata-pip.json"          # S.pip_install's record of what it installed
     have = read_json(stamp) if stamp.exists() else []
     need = [p for p in packages if p not in (have if isinstance(have, list) else [])]
     llama = Path(a.llama_dir).expanduser().resolve() if a.llama_dir else ROOT / "third_party" / "llama.cpp"
-    llama_ok = (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir()
+    llama_ok = not need_llama or ((llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir())
     if a.llama_dir and not llama_ok:
         fail(f"{llama} is not a llama.cpp checkout (its ggml/ and gguf-py/ folders are missing)")
     downloads = []
@@ -2679,6 +2682,8 @@ def tools_step(a, packages=PY_PACKAGES) -> Path:
             fail("nothing was downloaded", f"run {ME} again when you are ready (or pass --llama-dir with a "
                                            f"llama.cpp checkout at commit {S.LLAMA_CPP_COMMIT[:10]})")
     S.pip_install(list(packages), ", ".join(packages))
+    if not need_llama:
+        return None
     if not llama_ok:
         llama = S.get_llama_cpp()
     ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:10]}: {llama}")
@@ -3528,6 +3533,19 @@ def import_catalog(models: Path) -> list:
     for m in (tolerant(ik2_entry), tolerant(ik2_vision_model)):
         if m:
             entry(IK2, IK2, m)
+    for key in Q4F.released():                         # (Qwen4: each quant's shards in its folder, the MTP block in MTP/,
+        mq = Q4F.model(key)                            #   the picture tower beside them)
+        for q in mq.get("quants", {}).values():
+            if q.get("files"):
+                base = f"{mq['name']}/{q['folder']}".rstrip("/")
+                entry(base, base,
+                      {"files": {n: v[0] for n, v in q["files"].items()}, "sha256": {n: v[1] for n, v in q["files"].items()}})
+        for part in ("mtp", "mmproj"):
+            f = mq.get(part) or {}
+            if f.get("files"):
+                base = f"{mq['name']}/{f['folder']}".rstrip("/")
+                entry(base, base, {"files": {n: v[0] for n, v in f["files"].items()},
+                                   "sha256": {n: v[1] for n, v in f["files"].items()}})
     return cat
 
 
@@ -4972,6 +4990,10 @@ def calibrate_config(cfg_path: Path) -> bool:
     if config_family(cfg) == "minimax":   # (maya-mm3 sizes its CPU lane by this PC's cores and its pools by its memory:
         #  what it reads prompts with is measured - the prefill calibration)
         return prefill_calibration(cfg_path, "asked for")
+    if Q.qwen4_key(cfg):                       # (Qwen4's runtime path has none of QFN's tuned settings: nothing to measure)
+        ok(f"{cfg.get('model_name') or 'Qwen4'}: nothing to tune here - its engine places the experts and sizes its "
+           "drafts and prompt chunks on this PC by itself")
+        return False
     if config_family(cfg) == "qfn":            # (QFN: its engine's own hardware tuning on this PC (the PCIe share, the
         #  draft floor, the CPU workers - tools/calibrate.py, what the old Strata --calibrate measured), then its
         #  Lamina drafter measured with its drafts on and off)
@@ -5157,6 +5179,10 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
     if cfg.get("backend") == "metal":
         warn("no speed calibration on Metal: MTP and DFlash2 are both exact, which is faster here is your choice "
              f"({ME} --setup --draft mtp|dflash2)")
+        return False
+    if Q.qwen4_key(cfg):                               # (Qwen4: its MTP block drafts by the engine's measured cost)
+        warn(f"no speed calibration for {cfg.get('model_name') or 'Qwen4'}: its engine sizes the MTP drafts itself "
+             f"({ME} --setup --drafting off leaves them out)")
         return False
     if config_family(cfg) == "qfn":                  # (QFN: the Lamina drafter of its --mtp folder, on or off)
         return bool(qfn_draft_calibration(cfg_path) is not None)
@@ -5833,7 +5859,10 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           # summary, the per-card VRAM bookkeeping (read by engines/qfn/serve/server.py), its STAT
                           # line (the only place its sustained tok/s appears) and the serve/batch prompt lines
                           r"^PP \d+ \d+ .*\bnew_read=|^RDONE rid=|^VRAM dev=|"
-                          r"^STAT tok_s=|^saguaro serve: prompt chunk|^saguaro batch: ",
+                          r"^STAT tok_s=|^saguaro serve: prompt chunk|^saguaro batch: |"
+                          # Qwen4's (q36 and the Mac engine): where the model went, and each turn's read / write speeds
+                          r"^saguaro q36: (?!KV CHECK)|^saguaro-qwen4-metal: Metal working set|"
+                          r"^saguaro serve: session \d+: (?:prompt \d+ tokens = |answer paused|prompt read paused)",
                           re.I)
 STAT_DECODE = re.compile(r"glm stat: decode ([\d.]+) ms/tok")
 
@@ -6457,7 +6486,49 @@ def setup_screen(a, asks: bool = True) -> bool:
     return True
 
 
+# the run config's keys that belong to the install's server, not to a model (serve/server.py reads them at start)
+SERVER_KEYS = ("host", "api_key", "allow", "cors_origins", "mcp_servers", "idle_unload_s", "priority_idle_s", "live_prices")
+
+
+def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
+    """A config the setup just wrote gets the install's server settings it lacks: its own from before the setup, else
+    (a new model) the most recently used other config's - SERVER_KEYS, the port unless --port is given, and for a new
+    config the reasoning effort.  `before`: {config path: its contents} ahead of the setup.  -> the keys taken."""
+    cfg = read_json(cfg_path)
+    if not cfg:
+        return []
+    me = cfg_path.resolve()
+    own = next((c for p, c in before.items() if Path(p).resolve() == me), None)
+    src = own if own else next((c for p, c in before.items() if Path(p).resolve() != me and c), None)
+    if not src:
+        return []
+    took = [k for k in SERVER_KEYS if cfg.get(k) is None and src.get(k) is not None]
+    if not getattr(a, "port", None) and isinstance(src.get("port"), int) and src["port"] != cfg.get("port"):
+        took.append("port")
+    if own is None and src.get("reasoning_effort") and src["reasoning_effort"] != cfg.get("reasoning_effort"):
+        took.append("reasoning_effort")
+    if not took:
+        return []
+    cfg.update({k: src[k] for k in took})
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    if "port" in took:
+        write_run_script(cfg_path, cfg["port"])
+    where = "this config before the setup" if own else "the install's other configs"
+    ok("server settings kept from " + where + ": " + ", ".join("api_key (set)" if k == "api_key" else
+                                                                f"{k} {cfg[k]}" for k in took))
+    return took
+
+
 def set_up(a, prev: dict) -> Path | None:
+    """The setup (_set_up), then the install's server settings onto the config it wrote (inherit_server_settings)."""
+    before = {str(p): read_json(p) for p in configs()}
+    cfg_path = _set_up(a, prev)
+    if cfg_path is not None:
+        inherit_server_settings(a, cfg_path, before)
+    return cfg_path
+
+
+def _set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the tuning: the config written, or None when the model was not downloaded.  `prev`: the
     config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
     Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
@@ -9765,7 +9836,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
-    best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, no drafter on a split; what VRAM does not hold
+    best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, the drafter on the last card; what VRAM does not hold
     computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
     Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block)."""
     step(9, "the configuration and the start script")
@@ -9823,7 +9894,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
         amd = pc.get("backend") == "hip"     # 1.2.9: Qwen4 MTP drafting hangs on HIP (gfx1201) - off on AMD until fixed
-        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus and not amd:
+        # (a MoE split drafts too: the MTP block on its last card, beside the head; a dense split does not)
+        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not (split_gpus and dense) and not amd:
             # the MTP drafter's own GGUF (a quant without the block), else the block inside the model file (blk.40)
             if mtp is not None:
                 args += ["--mtp", str(mtp)]
@@ -9832,6 +9904,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if vexe is not None and mmproj is not None:    # (pictures: GENI requests let through)
             args.append("--vision")
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
+        if split_gpus and "--mtp" in args and "SAGUARO_Q36_MTP_BATCH_MAX" not in parse_env(a.env):
+            env["SAGUARO_Q36_MTP_BATCH_MAX"] = "0"   # (split: drafting alone only - in a batch it breaks even on 4 T4, 1.2.11)
         par = getattr(a, "parallel", None) or old.get("parallel") or 1
         if split_gpus and dense and par > 1:
             warn(f"answers at once: 1 - a dense split across {split_gpus} GPUs runs one conversation at a time")
@@ -9973,6 +10047,29 @@ def qwen4_metal_exe() -> Path:
     return qwen4_metal_dirs()[2] / "saguaro-qwen4-metal"
 
 
+def qwen4_metal_patch(src: Path) -> None:
+    """Saguaro's changes to that llama.cpp (src/metal/qwen4/patches/*.patch, in name order) on the unpacked zip, once:
+    a stamp in the tree names the patches applied; other patches than the stamp's mean a fresh unpack first."""
+    want = {"patches": [[p.name, hashlib.sha256(p.read_bytes()).hexdigest()]
+                        for p in sorted((QWEN4_METAL_SRC / "patches").glob("*.patch"))]}
+    stamp = src / ".saguaro-patches.json"
+    have = read_json(stamp)
+    if have == want:
+        return
+    if have:
+        say("  The Metal engine's llama.cpp patches changed: unpacking llama.cpp again")
+        shutil.rmtree(src, ignore_errors=True)
+        S.get_llama_cpp_at(QWEN4_METAL_LLAMA, src)
+    for name, _ in want["patches"]:
+        r = subprocess.run(["patch", "-p1", "-N", "-s", "-d", str(src), "-i", str(QWEN4_METAL_SRC / "patches" / name)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            shutil.rmtree(src, ignore_errors=True)        # (half-patched: the next run unpacks it anew)
+            fail(f"llama.cpp {QWEN4_METAL_LLAMA[:10]}: the patch {name} did not apply: {(r.stdout + r.stderr).strip()[:300]}",
+                 f"run {ME} --setup again")
+    stamp.write_text(json.dumps(want), encoding="utf-8")
+
+
 def qwen4_metal_build_step(a) -> Path:
     """Step 4 on a Mac: llama.cpp at QWEN4_METAL_LLAMA (a zip from GitHub, tens of MB, into third_party/) built with
     Metal - libllama and the ggml libraries only - then saguaro-qwen4-metal against it.  Skipped when both are built
@@ -9996,6 +10093,7 @@ def qwen4_metal_build_step(a) -> Path:
         if ask("  Download it now?", ["y", "n"], "y", a.yes) != "y":
             fail("nothing was downloaded", f"run {ME} again when you are ready")
         S.get_llama_cpp_at(QWEN4_METAL_LLAMA, src)
+    qwen4_metal_patch(src)
     jobs = str(os.cpu_count() or 4)
     say(f"  Compiling llama.cpp {QWEN4_METAL_LLAMA[:10]} for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps([cmake] + gen + ["-S", str(src), "-B", str(lbuild), "-DCMAKE_BUILD_TYPE=Release",
@@ -10015,11 +10113,15 @@ def qwen4_metal_build_step(a) -> Path:
     return exe
 
 
+QWEN4_METAL_DRAFTS = 1   # MTP drafts a step on the Mac (docs/METAL.md: 1 beat 2 and 3 on every prompt kind but code)
+
+
 def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     """A Qwen4 MoE on a Mac (saguaro-qwen4-metal), steps 2-9: the model and quant (tools/qwen4_fit.py's Metal fit: the
     dense weights, the K/V and buffers in Metal's share of the memory, as many layers' experts as the rest holds, the
     others computed on the CPU from the mmap, the n-gram table read on demand), the context, the engine, the files,
-    the tokenizer, the config.  No drafting, pictures or saved conversations on the Mac yet."""
+    the tokenizer, the config (saved conversations: --session-dir, the RAM cache; drafting with the model file's MTP block
+    when every expert is on the GPU).  No pictures on the Mac yet."""
     inst = prev.get("installer") or {}
     step(2, "your choices")
     ram = mem_gb()[0]
@@ -10041,7 +10143,12 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
              "routes - expect slow answers (a smaller quant or context avoids it)")
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "") +
        f" (q8_0 K/V, {Q4F.metal_kv_gib(m, ctx):.1f} GB made at load)")
-    ok("pictures and drafting: not on the Mac yet")
+    # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.6
+    # tok/s against 49.8 with none (2 drafts: 57.4, 3: 50.9: a verify row costs ~8 ms there); only with every expert on
+    # the GPU (CPU experts make a verify row dearer); a quant without the block (its own drafter file) stays undrafted
+    draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
+        not qwen4_mtp_separate(m, q)
+    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: not on the Mac yet")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = models / e["name"]
@@ -10057,7 +10164,11 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0"]
+    # saved conversations as the q36 driver's: every turn on disk (var/sessions), a displaced conversation parked in RAM
+    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(d / "var" / "sessions"),
+            "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
+    if draft:
+        args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     par = getattr(a, "parallel", None) or old.get("parallel") or 1
     inst2 = {"family": "qfn", "engine": "saguaro-qwen4-metal", "qwen4_model": m, "qwen4_quant": q}
@@ -11219,6 +11330,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     pc = check_pc(a, "ik2")                            # 1
+    if pc.get("backend") == "metal":
+        return set_up_ik2_metal(a, prev, pc)
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
@@ -11300,6 +11413,108 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     else:
         vision = ik2_vision_step(a, pc, meta, llama, d)    # 7
     return write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, lay, vision, drafter, prev, quant=quant)   # 8
+
+
+# ------------------------------------------------------------------------------------------------ Inkling 2 Mini on a Mac
+# saguaro-ik2-metal (src/ik2/metal): its own Metal kernels (compiled at run time from src/ik2/metal/kernels) over the
+# GGUF mapped whole, every expert resident; Metal face from engines/qfn/metal's mtl_rt.  It speaks saguaro-ik2's solo
+# --serve lines (no drafting, pictures or --parallel).
+IK2_METAL_SRC = ROOT / "src" / "ik2" / "metal"
+IK2_METAL_SOURCES = ["src/ik2/metal", "engines/qfn/metal/src/mtl_rt.mm", "engines/qfn/metal/src/mtl_rt.h",
+                     "engines/qfn/metal/src/resource_path.h"]
+
+
+def ik2_metal_exe() -> Path:
+    return BUILD / "ik2-metal" / "saguaro-ik2-metal"
+
+
+def ik2_metal_build_step(a) -> Path:
+    """Step 4 on a Mac: saguaro-ik2-metal with CMake (Apple's clang, the Metal framework); skipped when it is built
+    from the same sources (a stamp beside it)."""
+    step(4, f"the engine ({IK2_SHOWN} on Metal)")
+    exe = ik2_metal_exe()
+    stamp = exe.parent / "saguaro-ik2-metal.json"
+    want = {"src": S.source_hash(IK2_METAL_SOURCES)}
+    if exe.exists() and not a.rebuild and read_json(stamp) == want:
+        ok(f"Metal engine already compiled: {exe}")
+        return exe
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    gen = ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else []
+    say("  Compiling saguaro-ik2-metal ...")
+    if cmake_steps([cmake] + gen + ["-S", str(IK2_METAL_SRC), "-B", str(exe.parent), "-DCMAKE_BUILD_TYPE=Release"],
+                   [cmake, "--build", str(exe.parent), "--target", "saguaro-ik2-metal", "-j",
+                    str(os.cpu_count() or 4)], dict(os.environ), ""):
+        fail(f"the {IK2_SHOWN} Metal engine build failed", "see the compiler output above (no compiler: "
+             "xcode-select --install)")
+    stamp.write_text(json.dumps(want), encoding="utf-8")
+    ok(f"engine compiled: {exe}")
+    return exe
+
+
+def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
+    """Inkling 2 Mini on a Mac (saguaro-ik2-metal), steps 2-8: UD-Q4_K_XL only (the whole file in Metal's working
+    set: ik2_fit.metal_fit), the context, the engine, the file, the tokenizer, the config.  Text only, one
+    conversation at a time, no drafting."""
+    inst = prev.get("installer") or {}
+    quant = Q.IK2_QUANT
+    if getattr(a, "ik2_quant", None) not in (None, quant):
+        fail(f"{Q.shown('ik2', a.ik2_quant)} is not offered on a Mac yet", f"{IK2_SHOWN} UD-Q4_K_XL (--model ik2)")
+    step(2, "your choices")
+    ws = float(pc["gpus"][0]["vram_gb"])
+    rec = IK2F.metal_context(ws)
+    if rec is None:
+        fail(IK2F.metal_fit(ws, IK2F.METAL_CONTEXTS[0])["why"], "a Mac with more unified memory (32 GB or more)")
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    ctx = choose_context(a, prev_ctx, IK2F.METAL_CONTEXTS, rec)
+    f = IK2F.metal_fit(ws, ctx)
+    if not f["runs"]:
+        fail(f["why"], "a smaller context (--context)")
+    m = ik2_entry(quant)
+    ok(f"model: {Q.shown('ik2', quant, m['download_gb'])} - thinkingmachines' Inkling-2-Mini (Apache 2.0) - {f['why']}")
+    ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
+    ok("pictures and drafting: not on the Mac yet")
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    d = ik2_dir(a, models, prev, quant)
+    ok(f"model folder: {d}")
+    tools_step(a, need_llama=False)                    # 3 (the Python packages: the tokenizer step reads the GGUF)
+    exe = ik2_metal_build_step(a)                      # 4
+    gguf = ik2_model_step(a, d, quant)                 # 5
+    if gguf is None:
+        return None
+    tok = ik2_tokenizer_step(a, d, gguf)               # 6
+    step(8, "the configuration and the start script")
+    port = a.port or 8080
+    cfg_path = CN.locate(ROOT, f"{Q.config_stem('ik2', quant)}-metal")   # (beside an NVIDIA / AMD one, not over it)
+    old = read_json(cfg_path) or (prev if config_family(prev or {}) == "ik2" else {}) or {}
+    inst2 = {"family": "ik2", "quant": Q.OTHERS[("ik2", quant)], "ik2_quant": quant, "drafting": "off"}
+    if gguf.name != m["gguf"]:
+        inst2["ik2_file"] = gguf.name
+    sampling, effort = Q.model_defaults({"installer": inst2})
+    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
+           "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
+           "sampling": sampling, "reasoning_effort": effort, "port": port}
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst2, "models_dir": str(models), "model_dir": str(d), "cards": 1, "metal": True,
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, port)}")
+    return cfg_path
 
 
 # ------------------------------------------------------------------------------------------------ Ling-3.2-air

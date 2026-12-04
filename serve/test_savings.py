@@ -75,7 +75,8 @@ class Prices(unittest.TestCase):
         self.assertEqual(SV.REFERENCES, list(doc["prices"].values()))   # (the built-ins: that file, read at import)
         self.assertEqual({p["openrouter"] for p in SV.REFERENCES},
                          {"deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "minimax/minimax-m3.1-flash",
-                          "tencent/hy4-flash", "qwen/qwen3.8-flash", "thinkingmachines/inkling-2-mini"})
+                          "tencent/hy4-flash", "qwen/qwen3.8-flash", "thinkingmachines/inkling-2-mini",
+                          "qwen/qwen4-35b-a3b"})
 
     def test_peak_hours(self):
         self.assertTrue(SV.deepseek_peak(TUE_PEAK))
@@ -398,8 +399,10 @@ class OpenRouterPrices(unittest.TestCase):
                           "minimax-m3.1-flash": (0.075, 0.0075, 0.3), "hy4-flash": (0.035, 0.0015, 0.1405),
                           "qwen3.8-flash": (0.15, 0.016, 0.47), "inkling-2-mini": (0.075, 0.015, 0.3)})
         self.assertEqual(doc["prices"]["deepseek-v4.1-flash"]["peak"], 2.0)   # (peak hours stay ours: the list shows the base)
-        self.assertEqual({v["openrouter"] for v in doc["prices"].values()},
-                         {r["openrouter"] for r in SV.REFERENCES})            # (the mapping, end to end)
+        listed = {m["id"] for m in self.SAMPLE["data"]}               # (a family OpenRouter does not list yet keeps
+        self.assertEqual({v["openrouter"] for v in doc["prices"].values()},   #  its shipped figures: Qwen4-35B-A3B)
+                         {r["openrouter"] for r in SV.REFERENCES if r["openrouter"] in listed})   # (the mapping, end to end)
+        self.assertNotIn("qwen4-35b-a3b", doc["prices"])
         self.assertEqual(doc["as_of"], time.strftime("%Y-%m-%d", time.gmtime()))
 
     def test_deepseeks_peak_survives_a_shipped_file_that_cannot_be_read(self):
