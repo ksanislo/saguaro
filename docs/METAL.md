@@ -33,7 +33,7 @@ K/V again at the next step, every held conversation carried over (its state thro
 engine that had the room from the start), and when that step's K/V needs the experts' room the model loads again from
 the page cache with the last layers' experts on the CPU (2-6 s). A request that comes after a long conversation gave way
 shrinks back once no parked conversation and nothing in the last three minutes needed the bigger step. A decode that still runs out of GPU memory makes the contexts again with one more layer's experts on the
-CPU from that step up (a prompt read is then read again once; a failed decode ends that request with an error). `--no-kv-grow` makes the whole context at load,
+CPU from that step up (a prompt read then goes on from its last restore point or the context it restored; a failed decode step carries the conversation over - its last restore point and the tokens after it - and runs again once). `--no-kv-grow` makes the whole context at load,
 as before. `./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context from that fit: on a
 32 GB Mac UD-IQ3_XXS at 256K (every expert on the GPU at every step), with UD-Q4_K_XL offered at 128K - every expert on
 the GPU up to 32K, 38 of 40 layers at 64K, 36 at 128K. 256K is on the menu for it, but its 256K step (32 layers on the

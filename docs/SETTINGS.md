@@ -2626,6 +2626,7 @@ Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture
 | `SAGUARO_Q4M_BESIDE_SHARE` | 0.55 | while a prompt is read, the decoding slots' share of the time: after each read chunk they decode for the chunk's time x share / (1 - share); `0`: one window a chunk. M2 Max 32 GB, `parallel` 2, a 63.6K read beside two conversations: they kept 85-89 % of their speed before it (20.3-20.6 tok/s against 22.8-24.3; the old way 1 tok/s), the read ran at about 215 tok/s against 520 alone |
 | `SAGUARO_Q4M_ASYNC_RESTORE` | on | a saved conversation (`--session-dir`) is read from disk on a worker thread: the request waits while the other slots decode, and only the state's copy into the K/V runs on the serve thread. `0`: the file read on the serve thread, as before |
 | `SAGUARO_Q4M_KV_SHRINK_S` | 180 | the K/V step shrinks back (more experts on the GPU) only when no parked conversation and nothing of the last this-many seconds needed the bigger step: a shrink and the grow after it stop every conversation for 2-4 s each. `0`: shrink at once, as before |
+| `SAGUARO_Q4M_TEST_FAIL` | off | tests: `R:N` makes the N-th decode after the R-th request line fail once, to drive the recovery paths (a step, a read and a batch window carried over) |
 
 ## Ling-3.2-air (saguaro-ling)
 

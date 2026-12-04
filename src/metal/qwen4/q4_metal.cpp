@@ -601,9 +601,16 @@ struct Engine {
             if (x.pos == p) pt = &x;
         if (!pt || p > (int64_t) ss.live.size()) return false;
         if (p == (int64_t) ss.live.size()) return true;
+        return roll_rs(s, p, pt->rs);
+    }
+    /// Sequence s to p (<= live) with the recurrent state rs (also when p is live's end: a failed decode may have left
+    /// the state half-written).
+    bool roll_rs(int s, int64_t p, const std::vector<uint8_t>& rs) {
+        Sess& ss = sess[(size_t) s];
+        if (p > (int64_t) ss.live.size()) return false;
         if (ss.in_pic(p)) { clear_seq(s); return false; }   // (points sit at turn tokens: never inside a picture)
         const llama_pos pp = ss.pos_of(p);
-        if (llama_state_seq_set_data_ext(ctx, pt->rs.data(), pt->rs.size(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
+        if (llama_state_seq_set_data_ext(ctx, rs.data(), rs.size(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
             !llama_memory_seq_rm(mem(), s, pp, -1)) {
             clear_seq(s);
             return false;
@@ -615,6 +622,41 @@ struct Engine {
                         ss.points.end());
         ss.lg.clear();
         ss.lg_at = -1;
+        return true;
+    }
+    /// After a failed decode and recover(): session s back to its highest restore point at or below live (or `extra`, one
+    /// the caller kept), its state put back.  Returns live's new size (0: nothing to go back to - the session cleared).
+    int64_t rollback(int s, const q4s::Point* extra = nullptr) {
+        Sess& ss = sess[(size_t) s];
+        const int64_t P = (int64_t) ss.live.size();
+        const q4s::Point* best = nullptr;
+        for (const q4s::Point& x : ss.points)
+            if (x.pos > 0 && x.pos <= P && (!best || x.pos > best->pos)) best = &x;
+        if (extra && extra->pos > 0 && extra->pos <= P && (!best || extra->pos > best->pos)) best = extra;
+        if (!best) { clear_seq(s); return 0; }
+        const int64_t p = best->pos;
+        if (!roll_rs(s, p, best->rs)) { clear_seq(s); return 0; }
+        dft_reset(s);
+        return p;
+    }
+    /// After a failed decode and recover(): session s holds its live tokens again - its last restore point, the tokens
+    /// after it read again (a prompt's tail and the answer so far).  False: no point below (the session cleared).
+    bool repair(int s) {
+        Sess& ss = sess[(size_t) s];
+        const std::vector<int32_t> keep = ss.live;
+        if (keep.empty()) return false;
+        int64_t top = 0;   // (the tokens read again must hold no picture)
+        for (const q4s::Point& x : ss.points)
+            if (x.pos <= (int64_t) keep.size()) top = std::max(top, x.pos);
+        for (const Pic& pc : ss.pics)
+            if (pc.start + pc.n > top) { clear_seq(s); return false; }
+        const int64_t p = rollback(s);
+        if (p <= 0) return false;
+        const int64_t n = (int64_t) keep.size() - p;
+        if (n > 0 && feed(s, keep.data() + p, n, [](int64_t) { return true; }) != n) {
+            clear_seq(s);
+            return false;
+        }
         return true;
     }
     /// The draft view of s back to p (a restore point of live): its K/V cut there, the next state the point's.
@@ -693,7 +735,7 @@ struct Engine {
                 batch.seq_id[i][0] = s;
                 batch.logits[i] = (int8_t) (done + i == n - 1);
             }
-            if (llama_decode(ctx, batch) != 0) return -1;
+            if (decode(batch) != 0) return -1;
             ss.live.insert(ss.live.end(), t + done, t + done + take);
             done += take;
             last_row = take - 1;
@@ -849,6 +891,20 @@ struct Engine {
         return true;
     }
 
+    // SAGUARO_Q4M_TEST_FAIL=R:N (tests): the N-th decode after the R-th request line fails once (the recovery paths)
+    long long fail_req = -1, fail_n = -1, n_req = 0, n_dec = 0;
+    int decode(llama_batch& b) {
+        if (n_req == fail_req && ++n_dec == fail_n) {
+            std::fprintf(stderr, "saguaro-qwen4-metal: SAGUARO_Q4M_TEST_FAIL: request %lld's decode %lld fails\n", n_req, n_dec);
+            return -1;
+        }
+        return llama_decode(ctx, b);
+    }
+    void next_request() {
+        ++n_req;
+        n_dec = 0;
+    }
+
     int last_row = 0;
     const float* row(int i) { return llama_get_logits_ith(ctx, i); }
     bool is_eos(int t) const { return llama_vocab_is_eog(vocab, t); }
@@ -989,6 +1045,7 @@ struct Serve {
         const char* where = "none";
         std::vector<float> kept;   // a cut answer continued at exactly its held tokens: the logits it left
         std::vector<int64_t> stops;
+        q4s::Point base;   // base_point
         bool retried = false;
         Clock::time_point t_q, t0;
         double read_ms = 0.0, wait_ms = 0.0;   // its own chunks' time; queued before it started
@@ -999,6 +1056,7 @@ struct Serve {
     // the decoding slots' share of the time while a read runs (SAGUARO_Q4M_BESIDE_SHARE); credit: their window time owed
     double share = 0.55, credit = 0.0;
     bool async_fetch = true;   // a saved conversation read on a worker thread (SAGUARO_Q4M_ASYNC_RESTORE=0: on this one)
+    int window_fails = 0;   // decode windows failed in a row
     int yield_want = -1;   // BYIELD <slot> during a solo read: the part read goes to that slot at the next chunk
 
     bool reading(int b) const {
@@ -1077,8 +1135,14 @@ struct Serve {
             E.batch.seq_id[r][0] = b;
             E.batch.logits[r] = 1;
         }
-        if (llama_decode(E.ctx, E.batch) != 0) {
+        if (E.decode(E.batch) != 0) {
+            // the contexts made again (one more layer's experts on the CPU), each slot's conversation put back to its
+            // last restore point plus what came after; its token goes in the next window.  Twice in a row: they end
+            E.recover();
+            const bool again = ++window_fails <= 1;
+            int kept_n = 0;
             for (int b : act) {
+                if (again && E.repair(b)) { ++kept_n; continue; }
                 std::printf("BDONE %d %lld cancel %.1f\n", b, (long long) slots[(size_t) b].produced,
                             ms_since(slots[(size_t) b].t0));
                 slots[(size_t) b].active = false;
@@ -1087,10 +1151,11 @@ struct Serve {
                 --n_active;
             }
             std::fflush(stdout);
-            std::fprintf(stderr, "saguaro-qwen4-metal: a decode window failed; its slots ended\n");
-            E.recover();
+            std::fprintf(stderr, "saguaro-qwen4-metal: a decode window failed: %d of %zu slots carried over and go on\n", kept_n,
+                         act.size());
             return false;
         }
+        window_fails = 0;
         std::vector<int> ended;
         for (size_t r = 0; r < act.size(); ++r) {
             const int b = act[r];
@@ -1423,7 +1488,7 @@ struct Serve {
             E.batch.seq_id[i][0] = s;
             E.batch.logits[i] = 1;
         }
-        if (llama_decode(E.ctx, E.batch) != 0) return -1;
+        if (E.decode(E.batch) != 0) return -1;
         ss.live.push_back(x);
         ss.live.insert(ss.live.end(), dr.begin(), dr.end());
         picks.assign((size_t) D + 1, 0);
@@ -1433,7 +1498,7 @@ struct Serve {
             if (cut || a >= D || picks[(size_t) a] != dr[(size_t) a]) break;
         }
         // the target's state back to x and the kept drafts (the recurrent part from its snapshots: --mtp's n_rs_seq)
-        if (a < D && !llama_memory_seq_rm(E.mem(), s, Pp + a + 1, -1)) return -1;
+        if (a < D && !llama_memory_seq_rm(E.mem(), s, Pp + a + 1, -1)) { ss.live.resize((size_t) P); return -1; }
         ss.live.resize((size_t) (P + a + 1));
         E.dft_accepted(s, a);
         return a;
@@ -1600,6 +1665,7 @@ struct Serve {
         double beside_ms = 0.0;   // the slots' windows between its chunks: not this read's time (read_ms=)
         int yielded = -1;         // BYIELD: the slot the part read went to
         yield_want = -1;
+        const q4s::Point base = base_point(s, reuse);
         auto tchunk = Clock::now();
         for (bool retried = false;; retried = true) {
             // the read, stopping at the restore point (the turn boundary the next turn goes on from) to keep it
@@ -1646,13 +1712,16 @@ struct Serve {
             }
             // a read the GPU ran out of room for: once more from the start, with one more layer's experts on the CPU
             if (!failed || cancelled || retried || !E.B->grow || E.B->fixed) break;
-            E.clear_seq(s);
-            E.recover();
+            E.recover();   // (from the last good place: a restore point or the restored context, not token 0)
+            const int64_t failed_at = (int64_t) reuse + got;
+            const int64_t back = E.rollback(s, base.pos > 0 ? &base : nullptr);
             kept.clear();
-            reuse = 0;
-            fresh = (int64_t) ids.size();
-            got = 0;
+            if (back >= (int64_t) reuse) got = back - (int64_t) reuse;
+            else { reuse = (size_t) back; got = 0; }
+            fresh = (int64_t) ids.size() - (int64_t) reuse;
             failed = false;
+            std::fprintf(stderr, "saguaro serve: session %d: the prompt read failed at %lld of %zu tokens; it goes on from %lld\n",
+                         s, (long long) failed_at, ids.size(), (long long) back);
         }
         ss.active = false;
         const double prompt_ms = ms_since(t0);
@@ -1766,8 +1835,21 @@ struct Serve {
         };
         long long offered = 0, accepted = 0, n_steps = 0;
         double t_draft = 0, t_verify = 0;   // (SAGUARO_Q4M_MTP_TIMES=1: where a drafting step's time goes)
+        // a failed step (the GPU out of room): the contexts made again with one more layer's experts on the CPU, the
+        // conversation carried over and put back to its last restore point plus what came after, the step again (once)
+        bool again = false;
+        int fixes = 0;
+        auto retry = [&]() {
+            if (fixes++ > 0) return false;
+            E.recover();
+            const bool ok = E.repair(s);
+            std::fprintf(stderr, "saguaro-qwen4-metal: a decode step failed at %zu tokens: %s\n", ss.live.size(),
+                         ok ? "the conversation carried over to the new contexts, the step again" : "no restore point to go back to");
+            return ok;
+        };
         for (;;) {
-            if (!emit(nx, true)) break;
+            if (!again && !emit(nx, true)) break;
+            again = false;
             if ((int64_t) ss.live.size() + 1 >= E.n_ctx) break;
             if (!E.room(std::min<int64_t>((int64_t) ss.live.size() + E.n_draft + 2, E.n_ctx))) {
                 std::fprintf(stderr, "saguaro-qwen4-metal: the K/V could not grow past %lld tokens; the answer ends here\n",
@@ -1786,7 +1868,11 @@ struct Serve {
                 t_draft += std::chrono::duration<double, std::milli>(tq1 - tq0).count();
                 t_verify += ms_since(tq1);
                 ++n_steps;
-                if (a < 0) { failed = true; break; }
+                if (a < 0) {
+                    if (retry()) { again = true; continue; }
+                    failed = true;
+                    break;
+                }
                 offered += (long long) drafts.size();
                 accepted += a;
                 bool ended = false;
@@ -1798,7 +1884,11 @@ struct Serve {
                 continue;
             }
             const int32_t one = nx;
-            if (E.feed(s, &one, 1, [](int64_t) { return true; }) < 0) { failed = true; break; }
+            if (E.feed(s, &one, 1, [](int64_t) { return true; }) < 0) {
+                if (retry()) { again = true; continue; }
+                failed = true;
+                break;
+            }
             row = E.last_row;
             nx = pick();
         }
@@ -1836,6 +1926,17 @@ struct Serve {
                 it = std::any_of(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos == it->first; })
                      ? std::next(it) : ss.hpts.erase(it);
         }
+    }
+    /// The recurrent state at `reuse` (a restored context's end) when no restore point is there: a read that fails goes
+    /// on from it after recover(), not from token 0 (a 1.4 s restore was once lost to a 619 s read).
+    q4s::Point base_point(int s, size_t reuse) {
+        q4s::Point b;
+        const Sess& ss = E.sess[(size_t) s];
+        if (reuse == 0 || !E.B->grow || E.B->fixed || reuse != ss.live.size()) return b;
+        for (const q4s::Point& x : ss.points)
+            if (x.pos == (int64_t) reuse) return b;
+        if (E.get_state(s, b.rs, true)) b.pos = (int64_t) reuse;
+        return b;
     }
     /// Where a read of ids from `from` stops before its end: the turn boundary (its restore point).
     std::vector<int64_t> stops_of(const std::vector<int32_t>& ids, int64_t from) const {
@@ -1946,6 +2047,7 @@ struct Serve {
         r.t0 = Clock::now();
         r.wait_ms = std::chrono::duration<double, std::milli>(r.t0 - r.t_q).count();
         r.stops = stops_of(ids, (int64_t) r.reuse);
+        r.base = base_point(r.s, r.reuse);
         r.st = Read::READING;
         if (r.fresh == 0) finish_read(r);
     }
@@ -1970,15 +2072,17 @@ struct Serve {
         const double ms = ms_since(t1);
         r.read_ms += ms;
         if (k < 0) {
-            if (!r.retried && E.B->grow && !E.B->fixed) {   // once more from the start, one more layer's experts on the CPU
-                r.retried = true;
-                E.clear_seq(r.s);
+            if (!r.retried && E.B->grow && !E.B->fixed) {   // once more, one more layer's experts on the CPU, from the
+                r.retried = true;                            // last good place (a restore point or the restored context)
                 E.recover();
+                const int64_t back = E.rollback(r.s, r.base.pos > 0 ? &r.base : nullptr);
                 r.kept.clear();
-                r.reuse = 0;
-                r.got = 0;
-                r.fresh = (int64_t) ids.size();
-                r.stops = stops_of(ids, 0);
+                if (back >= (int64_t) r.reuse) r.got = back - (int64_t) r.reuse;
+                else { r.reuse = (size_t) back; r.got = 0; }
+                r.fresh = (int64_t) ids.size() - (int64_t) r.reuse;
+                r.stops = stops_of(ids, (int64_t) r.reuse);
+                std::fprintf(stderr, "saguaro batch: slot %d: its read failed at %lld of %zu tokens; it goes on from %lld\n", r.s,
+                             (long long) at, ids.size(), (long long) back);
                 return ms;
             }
             E.clear_seq(r.s);
@@ -2168,8 +2272,10 @@ struct Serve {
             if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
         } else if (line.rfind("BYIELD", 0) == 0) {   // (no read on the control lines to give way)
         } else if (slot_admit && line.rfind("BGEN", 0) == 0) {
+            E.next_request();
             admit(line);
         } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
+            E.next_request();
             request(line);
         } else if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
             session_cmd(line);
@@ -2342,6 +2448,7 @@ int main(int argc, char** argv) {
     Engine E;
     E.B = &B;
     if (shrink_s) E.shrink_idle_s = std::max(0.0, std::atof(shrink_s));
+    if (const char* v = std::getenv("SAGUARO_Q4M_TEST_FAIL")) std::sscanf(v, "%lld:%lld", &E.fail_req, &E.fail_n);
     E.model = model;
     E.vision = vision;
     if (!E.open_contexts(cap0)) {
