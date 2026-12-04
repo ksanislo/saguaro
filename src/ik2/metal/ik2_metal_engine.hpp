@@ -395,10 +395,11 @@ struct VisitSt {
     int l = 0, pass = 0, cap = 0;
     Buf kc, vc;               // [cap][KV][D] F16
     Buf h_k, h_v, h_attn, h_mlp;   // [3][row] F32
-    Buf rec[4];               // (drafting) the four convs' histories before a window and its inputs, [3 + kWin][row]
+    Buf rec[4][4];            // (drafting) the last 4 recorded forwards: the four convs' histories before, then the inputs
 };
 
-constexpr int kWin = 8;   // the widest verify window (the anchor and 7 drafts)
+constexpr int kWin = 8;     // the widest verify window (the anchor and 7 drafts)
+constexpr int kRecSets = 4; // recorded forwards kept: trim_to() goes back into any of them
 
 class Engine {
 public:
@@ -418,6 +419,9 @@ public:
     // keep the first `keep` tokens of the last verify window: the position and the convs' histories go back to them
     // (the caches' rows past them are overwritten as positions come)
     void rollback(int keep);
+    // back to position p inside the recorded forwards (forward(.., rec) since the last unrecorded one, the last
+    // kRecSets): a resent prompt shorter than the history; false where p is not in them (nothing changes)
+    bool trim_to(int p);
     // the token embedding of id, RMS-normed as the model's input (the drafter's anchor row), into y [C]
     void embed_row(int id, const Buf& y);
     Ops& ops() { return *ops_; }
@@ -426,7 +430,7 @@ public:
     int head_argmax();
     const float* head_logits();
     int pos() const { return pos_; }
-    void set_pos(int p) { pos_ = p; }   // (a bench: the caches past p are overwritten as positions come)
+    void set_pos(int p) { pos_ = p, rs_n_ = 0; }   // (a bench: the caches past p are overwritten as positions come)
     void sync() { ops_->sync(); }
     int chunk() const { return chunk_; }
     int n_rows() const { return c_.n_rows; }
@@ -455,6 +459,7 @@ public:
 private:
     void head_rows();
     void final_rows(int T);   // fh_ [T][C]: the last forward's rows through the output residual and norm
+    void restore(int s, int keep);   // the convs' histories from record s after `keep` of its inputs; pos_ there
 
     Ik2Config c_;
     Ops* ops_ = nullptr;
@@ -471,6 +476,8 @@ private:
     Buf taps_, fh_, amax_;
     bool draft_ = false;
     int fh_rows_ = 0;   // (the rows of the last forward fh_ holds: 0 none)
+    // the recorded forwards: rs_n_ of them (the newest rs_cur_), each its start, and the inputs kept of it
+    int rs_n_ = 0, rs_cur_ = 0, rs_start_[kRecSets] = {}, rs_keep_[kRecSets] = {};
     int HD_ = 0, KD_ = 0, HR_ = 0, n_bank_max_ = 0;
 };
 
@@ -746,6 +753,7 @@ inline void Engine::reset() {
     for (VisitSt& Vi : V_)
         for (Buf* b : {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp}) std::memset(b->p, 0, b->bytes);
     pos_ = 0;
+    rs_n_ = 0;
 }
 
 inline void Engine::enable_draft() {
@@ -753,7 +761,8 @@ inline void Engine::enable_draft() {
     draft_ = true;
     const size_t C = (size_t) c_.C, KD = (size_t) KD_;
     for (VisitSt& Vi : V_)
-        for (int i = 0; i < 4; ++i) Vi.rec[i] = ops_->alloc((size_t) (3 + kWin) * (i < 2 ? KD : C) * 4);
+        for (int s = 0; s < kRecSets; ++s)
+            for (int i = 0; i < 4; ++i) Vi.rec[s][i] = ops_->alloc((size_t) (3 + kWin) * (i < 2 ? KD : C) * 4);
 }
 
 inline void Engine::embed_row(int id, const Buf& y) {
@@ -785,25 +794,49 @@ inline void Engine::window_argmax(int* out) {
     for (int t = 0; t < fh_rows_; ++t) out[t] = amax_.as<int>()[t];
 }
 
-inline void Engine::rollback(int keep) {
-    ops_->sync();
-    const int T = last_T_;
-    if (keep >= T) return;
-    pos_ -= T - keep;
+inline void Engine::restore(int s, int keep) {
     const size_t C = (size_t) c_.C, KD = (size_t) KD_;
     for (VisitSt& Vi : V_) {
         Buf* h[4] = {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp};
         for (int i = 0; i < 4; ++i) {   // (the history after `keep` of the inputs: rows keep .. keep + 2 of the record)
             const size_t row = (i < 2 ? KD : C) * 4;
-            std::memcpy(h[i]->p, Vi.rec[i].p + (size_t) keep * row, 3 * row);
+            std::memcpy(h[i]->p, Vi.rec[s][i].p + (size_t) keep * row, 3 * row);
         }
     }
+    pos_ = rs_start_[s] + keep, rs_keep_[s] = keep;
+}
+
+inline void Engine::rollback(int keep) {
+    ops_->sync();
+    if (rs_n_ == 0 || keep >= rs_keep_[rs_cur_]) return;
+    restore(rs_cur_, keep);
+}
+
+inline bool Engine::trim_to(int p) {
+    if (p == pos_) return true;
+    ops_->sync();
+    for (int j = 0; j < rs_n_; ++j) {   // (newest first: each starts where the one before it kept up to)
+        const int s = (rs_cur_ - j + kRecSets) % kRecSets;
+        if (p >= rs_start_[s] && p <= rs_start_[s] + rs_keep_[s]) {
+            restore(s, p - rs_start_[s]);
+            rs_cur_ = s, rs_n_ -= j;
+            return true;
+        }
+    }
+    return false;
 }
 
 inline void Engine::forward(const int* ids, int T, bool rec) {
     Ops& ops = *ops_;
     rec = rec && draft_ && T <= kWin;
     fh_rows_ = 0;
+    int rs = 0;
+    if (rec) {
+        rs = rs_cur_ = (rs_cur_ + 1) % kRecSets;
+        rs_start_[rs] = pos_, rs_keep_[rs] = T, rs_n_ = std::min(rs_n_ + 1, kRecSets);
+    } else {
+        rs_n_ = 0;   // (an unrecorded forward: nothing before it can be gone back to)
+    }
     const Ik2Config& c = c_;
     const size_t C = (size_t) c.C, TC = (size_t) T * C;
     const size_t HD = (size_t) HD_, KD = (size_t) KD_, HR = (size_t) HR_;
@@ -874,10 +907,10 @@ inline void Engine::forward(const int* ids, int T, bool rec) {
             const Buf dk = Buf::sub(dyn_, 0), dv = Buf::sub(dyn_, (size_t) T * c.KV * 4 * 4);
             ops.mv_blocks(Ly.tyk, Buf{nullptr, (uint8_t*) Ly.wk, 0}, (int) KD, c.C, ik, kk_, T);
             if (!Ly.sliding) ops.mv_f16(Ly.sc_k_dyn, c.KV * 4, c.C, xk_, dk, T);
-            ops.conv4(kk_, Vi.h_k, Ly.sc_k, Ly.sliding ? Buf{} : dk, c.KV, T, (int) KD, Buf{}, kk2_, rec ? Vi.rec[0] : Buf{});
+            ops.conv4(kk_, Vi.h_k, Ly.sc_k, Ly.sliding ? Buf{} : dk, c.KV, T, (int) KD, Buf{}, kk2_, rec ? Vi.rec[rs][0] : Buf{});
             ops.mv_blocks(Ly.tyv, Buf{nullptr, (uint8_t*) Ly.wv, 0}, (int) KD, c.C, iv, vv_, T);
             if (!Ly.sliding) ops.mv_f16(Ly.sc_v_dyn, c.KV * 4, c.C, xv_, dv, T);
-            ops.conv4(vv_, Vi.h_v, Ly.sc_v, Ly.sliding ? Buf{} : dv, c.KV, T, (int) KD, Buf{}, vv2_, rec ? Vi.rec[1] : Buf{});
+            ops.conv4(vv_, Vi.h_v, Ly.sc_v, Ly.sliding ? Buf{} : dv, c.KV, T, (int) KD, Buf{}, vv2_, rec ? Vi.rec[rs][1] : Buf{});
         }
         ops.mv_blocks(Ly.tyr, Buf{nullptr, (uint8_t*) Ly.wr, 0}, (int) HR, c.C, xq_, rr_, T);
         ops.mv_blocks(Ly.tygate, Buf{nullptr, (uint8_t*) Ly.wgate, 0}, (int) HD, c.C, xq_, gate_, T);
@@ -893,7 +926,7 @@ inline void Engine::forward(const int* ids, int T, bool rec) {
         // the output projection with its conv and the stream; a block's first layer starts a block state
         const bool first = l % c.block == 0;
         ops.mv_blocks(Ly.tywo, Buf{nullptr, (uint8_t*) Ly.wo, 0}, (int) C, (int) HD, o_, tmp_, T);
-        ops.conv4(tmp_, Vi.h_attn, Ly.sc_attn, Buf{}, 1, T, (int) C, first ? Buf{} : h_, r_, rec ? Vi.rec[2] : Buf{});
+        ops.conv4(tmp_, Vi.h_attn, Ly.sc_attn, Buf{}, 1, T, (int) C, first ? Buf{} : h_, r_, rec ? Vi.rec[rs][2] : Buf{});
         if (first) {
             ops.copy_f32(h_, 0, blocks_, nb * SS, TC);
             ++nb;
@@ -921,7 +954,7 @@ inline void Engine::forward(const int* ids, int T, bool rec) {
         ma.route_scale = c.route_scale, ma.gcap = c.gate_cap, ma.ucap = c.up_cap;
         ma.x = xq_, ma.top = top_, ma.wgt = wgt_, ma.wt = wt_, ma.sgu = sgu_, ma.h16 = h16_, ma.y32 = y32_;
         ma.hist = Vi.h_mlp, ma.conv_w = Ly.sc_mlp, ma.res = r_, ma.out = h_;
-        if (rec) ma.rec = Vi.rec[3];
+        if (rec) ma.rec = Vi.rec[rs][3];
         ops.moe(ma);
     }
     pos_ += T;

@@ -137,6 +137,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
     }).detach();
     const std::vector<int> stops = {200006, 199999};   // (the GGUF's eos and Inkling 2's <|endoftext|>)
     std::vector<int> hist;                             // the tokens the engine's state holds, in order
+    size_t prompt_end = SIZE_MAX;                      // where the last request's prompt ended in hist (its answer after)
     for (;;) {
         std::string line;
         {
@@ -179,13 +180,24 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
         g_cancel = false;
         g_busy = true;
         const double t0 = now_s();
-        // the state continues only where the new prompt extends what it holds by at least one token
+        // the state continues where the new prompt extends what it holds by at least one token; a prompt that ends
+        // inside the history (a thinking budget's close after a window ran on) goes back to it where the records reach
         size_t L = 0;
         while (L < hist.size() && L < ids.size() && hist[L] == ids[L]) ++L;
-        if (L < hist.size() || L == ids.size()) {
-            eng.reset();
-            hist.clear();
-            L = 0;
+        if (L == ids.size() && L > 0) --L;   // (at least one token to read: its logits)
+        const char* went = nullptr;   // (a prompt inside the history: how it was met, logged after the read)
+        const size_t past = L < hist.size() ? hist.size() - L : 0;
+        if (L < hist.size()) {
+            static const bool trim = !std::getenv("SAGUARO_IK2_TRIM") || std::atoi(std::getenv("SAGUARO_IK2_TRIM"));
+            if (L > 0 && trim && eng.trim_to((int) L)) {
+                hist.resize(L);
+                went = "went back to it";
+            } else {
+                if (L >= prompt_end) went = "past the records: read again from the start";   // (a resume, not a new one)
+                eng.reset();
+                hist.clear();
+                L = 0;
+            }
         }
         const int cached = (int) L;
         bool cancelled = false;
@@ -205,6 +217,9 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
                         (p0 - L) / std::max(1e-3, ms / 1e3), cached, p0 - L, read_ms);
             std::fflush(stdout);
         }
+        if (went)
+            std::fprintf(stderr, "ik2-metal: the prompt ends %zu tokens inside the history, %s (%zu tokens read in "
+                         "%.0f ms)\n", past, went, ids.size() - L, read_ms);
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now_s() - t0) * 1e3, cached);
             std::fflush(stdout);
@@ -213,6 +228,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
         }
         std::mt19937_64 rng(seed >= 0 ? (uint64_t) seed : std::random_device{}());
         // (drafting for this request: spec=1 asks for none; the lookup's history the prompt; its noise a draw of rng)
+        prompt_end = ids.size();
         const bool req_spec = spec_on && spec_key != 1;
         const int req_wmax = spec_key >= 2 ? std::min(spec_key, metal::kWin) : metal::kWin;
         const uint64_t salt = req_spec ? rng() : 0;
@@ -252,7 +268,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
             }
             const double tp = now_s();
             const int at = eng.pos();
-            eng.forward(&tok, 1);
+            eng.forward(&tok, 1, sp != nullptr);   // (recorded where drafting is: a resent prompt can go back into it)
             if (sp) sp->context(1, at);
             hist.push_back(tok);
             tok = temp <= 0 ? eng.head_argmax() : sample(eng.head_logits(), eng.n_rows(), temp, top_p, top_k, rng);
