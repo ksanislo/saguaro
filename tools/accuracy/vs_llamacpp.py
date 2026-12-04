@@ -466,7 +466,7 @@ class RefRows:
         return self._top1
 
 
-def read_ref_logits(path) -> tuple[RefRows, dict]:
+def read_ref_logits(path, max_token_id: int = 0) -> tuple[RefRows, dict]:
     """llama-perplexity's KL-divergence base file: the header llama.cpp's perplexity.cpp writes (row count and
     n_vocab as u64 or u32, in both orders - sniffed from the first 16 bytes, reported) and n_rows x n_vocab
     little-endian float32 rows, one per scored token.  Returns (RefRows, {"n_rows", "n_vocab", "shape",
@@ -474,7 +474,12 @@ def read_ref_logits(path) -> tuple[RefRows, dict]:
     rows that are flat uniform over the whole vocabulary (top probability under 1.5/n_vocab: a padded
     position, nothing was really predicted there); the coverage floor in compare drops them from the scoring
     wherever one lands, the count keeps the index honest.  A file that is not a whole number of float32 words,
-    or whose header cannot be sniffed, is refused with a clean SystemExit (no numpy view traceback)."""
+    or whose header cannot be sniffed, is refused with a clean SystemExit (no numpy view traceback).
+
+    max_token_id is the largest token id the run produced (the set's ids, or a run's logpos ids): the
+    reference vocabulary must exceed every one of them, so a header orientation whose vocab axis does not
+    clear this floor cannot be the vocabulary.  That breaks the rows/vocab symmetry the size test alone
+    leaves (review Medium 4); with no floor (0) an ambiguous header is refused rather than guessed."""
     import numpy as np
     import struct
     fsize = os.path.getsize(str(path))
@@ -491,17 +496,34 @@ def read_ref_logits(path) -> tuple[RefRows, dict]:
     if len(head) >= 8:
         i0, i1 = struct.unpack("<II", head[:8])
         cands += [(i0, i1, "u32"), (i1, i0, "u32 swap")]
-    n_rows = n_vocab = 0
-    shape = ""
+    size_ok = []
     for a, v, s in cands:      # a = rows, v = vocab (or the swap of it); the data must fill the rest of the file
         if 1000 < v < 10_000_000 and 0 < a < 100_000_000 and a * v <= n_floats and (n_floats - a * v) < max(4 * v, 4096):
-            n_rows, n_vocab, shape = a, v, s
-            break
-    if not n_vocab:
+            size_ok.append((a, v, s))
+    if not size_ok:
         raise SystemExit(f"vs_llamacpp: {path}: no logits header found in {n_floats} floats - a llama-perplexity "
                          f"base file should start with (n_rows, n_vocab) or (n_vocab, n_rows) as two integers "
                          f"(u64 or u32); if this build writes another header, say so in the report and extend "
                          f"the sniff here")
+    # The size test is symmetric in rows/vocab: once BOTH dims clear the 1000 floor (any real run: rows
+    # ~16K, vocab ~248K) (rows, vocab) and (vocab, rows) both fit and the file would be read transposed.
+    # The run's token ids lower-bound the vocabulary (vocab > every id), so an orientation whose vocab axis
+    # does not clear max_token_id cannot be the vocabulary - that breaks the tie.  If several still fit,
+    # refuse loudly rather than guess (the old code took the first and silently transposed).
+    fits: dict[tuple[int, int], str] = {}
+    for a, v, s in size_ok:
+        if v > max_token_id:
+            fits.setdefault((a, v), s)
+    if not fits:
+        raise SystemExit(f"vs_llamacpp: {path}: no header orientation has a vocab over {max_token_id} (the run's "
+                         f"largest token id) - the reference vocabulary would be smaller than a token the engine "
+                         f"produced, so this is the wrong file or the wrong quant")
+    if len(fits) > 1:
+        desc = ", ".join(f"(rows={a}, vocab={v}, {s})" for (a, v), s in fits.items())
+        raise SystemExit(f"vs_llamacpp: {path}: header is ambiguous - {desc} all fit the file size and the vocab "
+                         f"floor (>{max_token_id}); the rows/vocab order cannot be told apart.  Report the file's "
+                         f"true shape, or use a build that writes a self-describing header")
+    (n_rows, n_vocab), shape = next(iter(fits.items()))
     off = 4 if shape.startswith("u64") else 2     # the header's own size in float32 words
     if n_floats < off + n_rows * n_vocab:         # a short file: score the rows it really holds
         n_rows = (n_floats - off) // n_vocab
@@ -517,6 +539,13 @@ def read_ref_logits(path) -> tuple[RefRows, dict]:
         c /= c.sum(axis=1, keepdims=True)
         flat += int((c.max(axis=1) < thr).sum())
     return RefRows(mm), {"n_rows": n_rows, "n_vocab": n_vocab, "shape": shape, "rows_flat": flat}
+
+
+def set_max_token_id(setp) -> int:
+    """The largest token id anywhere in the set's prompts - a lower bound on the reference vocabulary (the
+    reference's vocab must exceed every id the engine can produce).  Passed to read_ref_logits as the floor
+    that breaks the header's rows/vocab symmetry (review Medium 4).  0 when the set carries no ids."""
+    return max((max(p["ids"]) for p in setp.get("prompts", []) if p.get("ids")), default=0)
 
 
 # ------------------------------------------------------------------ the llama.cpp reference (the manager runs it on a card)
@@ -557,6 +586,7 @@ def cmd_ref(a) -> int:
     """Produce the reference logits for every text of the set: with --exec on a card (GPU: the manager's), by
     default only the commands, so the plan's dry run prints everything (ref-cmds is the same without meta)."""
     setp = json.loads((pathlib.Path(a.set) / "set.json").read_text(encoding="utf-8"))
+    max_id = set_max_token_id(setp)        # vocab floor: breaks the header's rows/vocab symmetry (Medium 4)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     meta = {"gguf": a.gguf, "llama_bin": a.llama_bin, "ctx": a.ctx, "chunks": a.chunks, "ngl": a.ngl,
@@ -580,7 +610,7 @@ def cmd_ref(a) -> int:
                 binp = out / f"{pr['name']}.bin"
                 rec["bin"] = str(binp)
                 try:
-                    _rows, hdr = read_ref_logits(binp)
+                    _rows, hdr = read_ref_logits(binp, max_token_id=max_id)
                     rec["header"] = hdr
                     print(f"{pr['name']}: {hdr['n_rows']} rows x {hdr['n_vocab']} vocab ({hdr['shape']}), "
                           f"{hdr['rows_flat']} flat rows", flush=True)
@@ -749,13 +779,14 @@ def cmd_compare(a) -> int:
     """The reference .bin rows against every run dir: the alignment per prompt (printed, provable, pinnable),
     then KLD / same-top / NLL / PPL / top-K coverage per prompt and per position bucket, and a json blob."""
     setp = json.loads((pathlib.Path(a.set) / "set.json").read_text(encoding="utf-8"))
+    max_id = set_max_token_id(setp)        # vocab floor: breaks the header's rows/vocab symmetry (Medium 4)
     ref_dir = pathlib.Path(a.ref)
     ref_rows = {}
     for pr in setp["prompts"]:
         binp = ref_dir / f"{pr['name']}.bin"
         if not binp.exists():
             raise SystemExit(f"vs_llamacpp: no reference logits at {binp}: run `ref --exec` first")
-        rows, hdr = read_ref_logits(binp)
+        rows, hdr = read_ref_logits(binp, max_token_id=max_id)
         ref_rows[pr["name"]] = rows
         print(f"reference {pr['name']}: {hdr['n_rows']} rows x {hdr['n_vocab']} vocab "
               f"({hdr['shape']}), {hdr['rows_flat']} flat rows")

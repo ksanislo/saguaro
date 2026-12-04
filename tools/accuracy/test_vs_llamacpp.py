@@ -229,6 +229,30 @@ class RefLogits(unittest.TestCase):
         with self.assertRaises(SystemExit):
             V.read_ref_logits(notword)
 
+    def test_ambiguous_header_needs_vocab_floor(self):
+        # Medium 4: the size test a*v <= n_floats is symmetric in rows/vocab, so once BOTH header dims
+        # clear the 1000 floor (any real run: rows ~16K, vocab ~248K) (rows,vocab) and (vocab,rows) both
+        # fit and the old sniff silently took the first - transposing the file.  The run's max token id
+        # lower-bounds the vocabulary (vocab > every id), so it breaks the tie; when it cannot (or is
+        # absent) the read must refuse loudly, not guess.  Fixture: a (vocab=2048, rows=1500) header -
+        # both dims > 1000 - over 1500x2048 data with a spike at row 7, col 5 to pin the orientation.
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        rows, vocab = 1500, 2048
+        p = SCRATCH / "ref-ambiguous.bin"
+        data = [[0.0] * vocab for _ in range(rows)]
+        data[7][5] = 10.0
+        self._write(p, [(vocab, "<Q"), (rows, "<Q")], vocab, data)   # header in (vocab, rows) order
+        with self.assertRaises(SystemExit):                          # no floor: both orders fit -> ambiguous
+            V.read_ref_logits(p)
+        with self.assertRaises(SystemExit):                          # floor below both dims: still ambiguous
+            V.read_ref_logits(p, max_token_id=100)
+        got, meta = V.read_ref_logits(p, max_token_id=1800)          # floor between rows and vocab
+        self.assertEqual(meta["n_rows"], rows)                       # only the v=vocab orientation survives
+        self.assertEqual(meta["n_vocab"], vocab)
+        self.assertGreater(math.exp(got[7][5]), 0.9)                 # spike at row 7 col 5: right way round
+        with self.assertRaises(SystemExit):                          # floor above vocab: no orientation fits
+            V.read_ref_logits(p, max_token_id=3000)
+
 
 class Summarize(unittest.TestCase):
     def _rows(self):
