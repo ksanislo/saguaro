@@ -4798,8 +4798,9 @@ struct Engine {
         const int N = (int) m->g.n_embd;
         const auto sp0 = Clock::now();
         // (the slots move at every kRebalanceEvery-th position: a window never steps over one - a split: any GPU's)
-        if (parts.empty() ? main_hybrid : m->hybrid)
-            D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        bool hyb = main_hybrid;   // (only the MTP block's slots moving does not change the text: no clamp then)
+        for (const Engine* P : parts) hyb = hyb || P->main_hybrid;
+        if (hyb) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         need(cur, pos + D + 1);   // (the drafts' MTP cells and the verify window)
         CK(cudaStreamSynchronize(st));
@@ -5228,6 +5229,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         std::vector<Layer*> ls;
         size_t total = 0, per_slot = 0, max_layer = 0, fr = 0, staging = 0;
         bool hy = false;
+        bool mtp_only = false;   // the last card: its layers' experts all in VRAM, only the MTP block's on slots + the CPU pool
         int S = 0;
     };
     std::vector<Card> cards(eng.size());
@@ -5277,6 +5279,21 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         }
         if (!c.hy) continue;
         any_hy = true;
+        // the last card's own layers fit, the MTP block's experts not also (as on one card, place_experts' mtp_only): the
+        // layers all in VRAM - their text and speed as without drafting - and the block's experts on slots + the CPU pool
+        // (its drafts only).  SAGUARO_Q36_NO_MTP_CPU=1: the plain hybrid mode over the card's layers and the block
+        if (E.mtp_here() && slots <= 0 && vram_gib < 0 && std::getenv("SAGUARO_Q36_NO_MTP_CPU") == nullptr) {
+            const size_t mb = m.mtp.stride * (size_t) ne + kMmqTail;
+            const size_t bufs = (size_t) E.tmax * (size_t) m.top_k * ((size_t) g.n_embd * 4 + 4);
+            if (c.total - mb + bufs + ((size_t) 64 << 20) <= budget) {
+                c.mtp_only = true;
+                c.per_slot = m.mtp.stride;
+                c.staging = 0;   // (the block's prompt pass runs its rows through the slots + the pool: no streaming)
+                c.S = (int) std::min<size_t>((size_t) ne, (budget - (c.total - mb) - bufs) / std::max<size_t>(1, c.per_slot));
+                host += mb;
+                continue;
+            }
+        }
         c.staging = E.use_mmq ? 2 * (c.max_layer + kMmqTail) : 0;
         const size_t bufs = (size_t) E.tmax * (size_t) m.top_k * ((size_t) g.n_embd * 4 + 4);   // the CPU part's outputs
         size_t slot_bytes = budget > c.staging + bufs ? budget - c.staging - bufs : 0;
@@ -5313,6 +5330,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         for (Card& c : cards)
             if (c.hy)
                 for (Layer* L : c.ls) {
+                    if (c.mtp_only && L != &m.mtp) continue;   // (in VRAM whole)
                     fill.emplace_back(L, arena + off);
                     L->hblobs = arena + off;
                     off += L->stride * (size_t) ne + kMmqTail;
@@ -5344,8 +5362,23 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
             continue;
         }
 #if defined(SAGUARO_Q36_CPU_POOL)
-        E.main_hybrid = true;
-        E.use_graph = false;
+        if (c.mtp_only) {   // the card's own layers: every expert in VRAM, before the hybrid buffers and the block's slots
+            std::vector<uint8_t> blob;
+            for (Layer* L : c.ls) {
+                if (L == &m.mtp) continue;
+                CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
+                CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kMmqTail));
+                blob.assign(L->L.bytes, 0);
+                for (int64_t e = 0; e < ne; ++e) {
+                    expert_blob(*L, e, blob.data());
+                    CK(cudaMemcpy(L->blobs + (size_t) e * L->stride, blob.data(), L->L.bytes, cudaMemcpyHostToDevice));
+                }
+                L->n_slots = (int) ne;
+            }
+        } else {
+            E.main_hybrid = true;
+            E.use_graph = false;
+        }
         E.mtp_graph = false;
         E.hybrid_t = E.use_mmq ? std::max(1, std::min(hybrid_t, E.tmax)) : E.tmax;
         const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
@@ -5371,7 +5404,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         {   // the slots from the room left once the buffers above are allocated (an estimate made before them ran short)
             size_t f = 0, t = 0;
             CK(cudaMemGetInfo(&f, &t));
-            const size_t keep = ((size_t) 256 << 20) + (size_t) kMmqTail * c.ls.size() + E.kv_hold;
+            const size_t keep = ((size_t) 256 << 20) + (size_t) kMmqTail * (c.mtp_only ? 1 : c.ls.size()) + E.kv_hold;
             const int fit = f > keep ? (int) std::min<size_t>((size_t) ne, (f - keep) / c.per_slot) : 0;
             if (slots <= 0 && fit < c.S) {
                 std::fprintf(stderr, "saguaro q36: GPU %d: %d expert slots a layer instead of %d (the free VRAM after the "
@@ -5381,6 +5414,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         }
         const int S = c.S;
         for (Layer* Lp : c.ls) {
+            if (c.mtp_only && Lp != &m.mtp) continue;   // (placed whole above)
             Layer& L = *Lp;
             const size_t li = Lp == &m.mtp ? m.layers.size() : (size_t) (Lp - m.layers.data());
             L.n_slots = S;
@@ -5407,6 +5441,12 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         }
         E.pool = pool;
         CK(cudaDeviceSynchronize());
+        if (c.mtp_only)
+            std::fprintf(stderr, "saguaro q36: GPU %d: every routed expert of its %zu layers in VRAM (%.2f GiB); the MTP block's "
+                         "experts hybrid: %d of %lld in VRAM, the rest of its rows on the CPU pool (drafts only; "
+                         "SAGUARO_Q36_NO_MTP_CPU=1: the plain hybrid mode)\n", E.dev, c.ls.size() - 1,
+                         (double) (c.total - m.mtp.stride * (size_t) ne - kMmqTail) / GiB, S, (long long) ne);
+        else
         std::fprintf(stderr, "saguaro q36: GPU %d: hybrid experts: %d of %lld per layer of its %zu layers in VRAM (%.2f GiB), "
                      "all %.2f GiB in %s host memory, the rest of a batch of <= %d rows on the CPU pool, bigger prompt "
                      "chunks streamed (%.2f GiB staging)\n", E.dev, S, (long long) ne, c.ls.size(),
@@ -5419,7 +5459,8 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
     size_t vram = 0, all = 0;
     for (const Card& c : cards) {
         all += c.total;
-        vram += c.hy ? (size_t) c.S * c.per_slot : c.total;
+        vram += !c.hy ? c.total : c.mtp_only ? c.total - m.mtp.stride * (size_t) ne + (size_t) c.S * c.per_slot
+                                             : (size_t) c.S * c.per_slot;
     }
     std::fprintf(stderr, "saguaro q36: split experts: %.2f of %.2f GiB in VRAM (%.0f%%)%s; %.1f s\n", (double) vram / GiB,
                  (double) all / GiB, all ? 100.0 * (double) vram / (double) all : 100.0,
