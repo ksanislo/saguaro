@@ -1,7 +1,7 @@
 # Setting up Saguaro
 
 The setup in detail: what its first run does, starting again and updating, its options, and what to do if the build
-fails. Back to the
+fails. Once it runs, [what we ask a tester to run and send for a release](TESTING.md). Back to the
 [README](../README.md).
 
 ## What you need
