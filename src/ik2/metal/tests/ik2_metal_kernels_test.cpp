@@ -239,6 +239,9 @@ void kernels(metal::MetalOps& mo) {
             ++g_checks;
             if (!same) ++g_fail;
             std::printf("%s %s picks\n", same ? "ok  " : "FAIL", n.c_str());
+            if (!same)
+                for (int k = 0; k < K; ++k) std::printf("  pick %d: CPU %d %.4f, Metal %d %.4f\n", k, top.c.as<int>()[k],
+                                                        wg.c.as<float>()[k], top.m.as<int>()[k], wg.m.as<float>()[k]);
             cmp16((n + " h").c_str(), h16.c.as<uint16_t>(), h16.m.as<uint16_t>(), (size_t) T * K * F, 2e-3f);
             cmp((n + " out").c_str(), out.c.as<float>(), out.m.as<float>(), (size_t) T * C, 1e-4f);
             cmp((n + " history").c_str(), hist.c.as<float>(), hist.m.as<float>(), 3 * C, 1e-4f);
@@ -306,9 +309,63 @@ void engine(mtl::Context& ctx) {
 
 }  // namespace
 
-int main() {
+// --bench: the decode's big reads at Inkling-2-Mini's shapes, GPU time and bytes a second (random weights)
+void bench(metal::MetalOps& mo) {
+    metal::CpuOps co;
+    const int C = 2304, F = 1152, K = 8, E = 128;
+    auto timeit = [&](const char* what, double bytes, auto&& fn) {
+        const double w0 = mtl::now_s();
+        while (mtl::now_s() - w0 < 0.4) {   // (out of the GPU's idle clocks first)
+            for (int i = 0; i < 20; ++i) fn();
+            mo.sync();
+        }
+        const double g0 = mo.gpu_seconds();
+        const int reps = 50;
+        for (int i = 0; i < reps; ++i) fn();
+        mo.sync();
+        const double s = (mo.gpu_seconds() - g0) / reps;
+        std::printf("bench %-34s %8.1f us  %6.1f GB/s\n", what, s * 1e6, bytes / s / 1e9);
+    };
+    for (int ty : {mref::kQ8_0, mref::kNVFP4}) {
+        Pair W = blocks(co, mo, ty, 3072, C), x = f32s(co, mo, C), y = make(co, mo, 3072 * 4);
+        timeit(ty == mref::kQ8_0 ? "mv Q8_0 3072x2304" : "mv NVFP4 3072x2304", (double) mref::row_bytes(ty, C) * 3072,
+               [&] { mo.mv_blocks(ty, W.m, 3072, C, x.m, y.m, 1); });
+    }
+    {
+        Pair W = blocks(co, mo, mref::kQ8_0, 200064, C), x = f32s(co, mo, C), y = make(co, mo, 200064 * 4);
+        timeit("mv Q8_0 head 200064x2304", (double) mref::row_bytes(mref::kQ8_0, C) * 200064,
+               [&] { mo.mv_blocks(mref::kQ8_0, W.m, 200064, C, x.m, y.m, 1); });
+    }
+    for (int ty : {mref::kNVFP4, mref::kQ8_0}) {
+        const size_t gu_rb = mref::row_bytes(ty, C), gu_per = 2 * F * gu_rb, dn_per = C * mref::row_bytes(ty, F);
+        Pair gu = blocks(co, mo, ty, 2 * F * E, C), dn = blocks(co, mo, ty, C * E, F);
+        for (int T : {1, 128}) {
+            Pair lg = f32s(co, mo, (size_t) T * E, 4), pb = f32s(co, mo, E, 0.1f), gs = f32s(co, mo, E, 1), ds = f32s(co, mo, E, 1);
+            Pair x = f32s(co, mo, (size_t) T * C, 0.5f), hist = f32s(co, mo, 3 * C), cw = f32s(co, mo, 4 * C), res = f32s(co, mo, T * C);
+            Pair top = make(co, mo, T * K * 4), wg = make(co, mo, T * K * 4), wt = make(co, mo, T * K * 4), sgu = make(co, mo, T * K * 4);
+            Pair h16 = make(co, mo, (size_t) T * K * F * 2), y32 = make(co, mo, (size_t) T * K * C * 4), out = make(co, mo, T * C * 4);
+            metal::MoeArgs a;
+            a.logits = lg.m, a.probs_b = pb.m, a.gu_scale = gs.m, a.dn_scale = ds.m;
+            a.gu = gu.m.p, a.dn = dn.m.p, a.gu_per = gu_per, a.dn_per = dn_per, a.gu_rb = gu_rb;
+            a.tygu = a.tydn = ty, a.E = E, a.K = K, a.C = C, a.F = F, a.T = T;
+            a.route_scale = 8.0f, a.gcap = 4.0f, a.ucap = 25.0f;
+            a.x = x.m, a.top = top.m, a.wgt = wg.m, a.wt = wt.m, a.sgu = sgu.m, a.h16 = h16.m, a.y32 = y32.m;
+            a.hist = hist.m, a.conv_w = cw.m, a.res = res.m, a.out = out.m;
+            const double bytes = T == 1 ? (double) K * (gu_per + dn_per) : (double) E * (gu_per + dn_per);
+            const std::string n = std::string("moe ") + (ty == mref::kNVFP4 ? "NVFP4" : "Q8_0") + " T" + std::to_string(T);
+            timeit(n.c_str(), bytes, [&] { mo.moe(a); });
+        }
+    }
+}
+
+int main(int argc, char** argv) {
     mtl::Context ctx;
     std::printf("device: %s\n", ctx.device_name().c_str());
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+        metal::MetalOps mo(ctx);
+        bench(mo);
+        return 0;
+    }
     {
         metal::MetalOps mo(ctx);
         kernels(mo);

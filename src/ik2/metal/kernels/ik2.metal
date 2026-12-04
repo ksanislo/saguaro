@@ -73,16 +73,22 @@ template <typename X> inline float4 ld4(device const X* x, int i) { return float
 // one 16-value unit (unit u of a row) decoded: lo = values 0..7, hi = 8..15 of the unit (float4 pairs), scale apart -
 // NVFP4's sub-block u (its codes; the UE4M3 scale returned), or half u of Q8_0 block u/2 (int8s; the F16 scale)
 struct Unit { float4 a, b, c, d; float s; };   // values 0-3, 4-7, 8-11, 12-15
+// an NVFP4 code's doubled e2m1 value from the low 4 bits of q: the magnitudes 0 1 2 3 4 6 8 12 packed as nibbles
+// (a shift, not a table: a divergent constant-memory lookup serializes the simdgroup)
+inline float nv(uint q) {
+    const float m = (float) ((0xC8643210u >> ((q & 7u) * 4u)) & 0xFu);
+    return (q & 8u) ? -m : m;
+}
 template <int TY> inline Unit unit_decode(device const uchar* row, int u) {
     Unit w;
     if (TY == kNVFP4) {
         device const uchar* b = row + (u >> 2) * 36;
         const int sb = u & 3;
         const uint2 q = *(device const uint2*) (b + 4 + sb * 8);   // (36-byte blocks: 4-aligned)
-        w.a = float4(kNV[q.x & 0xF], kNV[(q.x >> 8) & 0xF], kNV[(q.x >> 16) & 0xF], kNV[(q.x >> 24) & 0xF]);
-        w.b = float4(kNV[q.y & 0xF], kNV[(q.y >> 8) & 0xF], kNV[(q.y >> 16) & 0xF], kNV[(q.y >> 24) & 0xF]);
-        w.c = float4(kNV[(q.x >> 4) & 0xF], kNV[(q.x >> 12) & 0xF], kNV[(q.x >> 20) & 0xF], kNV[(q.x >> 28) & 0xF]);
-        w.d = float4(kNV[(q.y >> 4) & 0xF], kNV[(q.y >> 12) & 0xF], kNV[(q.y >> 20) & 0xF], kNV[(q.y >> 28) & 0xF]);
+        w.a = float4(nv(q.x), nv(q.x >> 8), nv(q.x >> 16), nv(q.x >> 24));
+        w.b = float4(nv(q.y), nv(q.y >> 8), nv(q.y >> 16), nv(q.y >> 24));
+        w.c = float4(nv(q.x >> 4), nv(q.x >> 12), nv(q.x >> 20), nv(q.x >> 28));
+        w.d = float4(nv(q.y >> 4), nv(q.y >> 12), nv(q.y >> 20), nv(q.y >> 28));
         w.s = ue4m3(b[sb]);
     } else {   // Q8_0
         device const uchar* b = row + (u >> 1) * 34;
@@ -99,40 +105,63 @@ template <typename X> inline float unit_dot_x(thread const Unit& w, device const
             dot(w.d, ld4(x, base + 12))) * w.s;
 }
 
-// a row's dots with nt <= 8 token rows of x (stride K) by one simdgroup: lane-strided units, simd_sum each
-template <int TY, typename X>
-inline void row_dots(device const uchar* row, device const X* x, int K, int nt, ushort lane, thread float* out) {
-    float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+// a row's dots with NT token rows of x (stride K) by one simdgroup: lane-strided units, simd_sum each (NT a
+// compile-time count: the accumulators stay in registers)
+template <int TY, typename X, int NT>
+inline void row_dots(device const uchar* row, device const X* x, int K, ushort lane, thread float* out) {
+    float a[NT];
+    for (int j = 0; j < NT; ++j) a[j] = 0.0f;
     if (TY == kNVFP4 || TY == kQ8_0) {
         for (int u = lane; u < K / 16; u += 32) {
             const Unit w = unit_decode<TY>(row, u);
-            for (int j = 0; j < nt; ++j) a[j] += unit_dot_x(w, x + (ulong) j * K, u);
+            for (int j = 0; j < NT; ++j) a[j] += unit_dot_x(w, x + (ulong) j * K, u);
         }
     } else {
         for (int v = lane; v < K; v += 32) {
             const float w = decode_value(TY, row, (ulong) v);
-            for (int j = 0; j < nt; ++j) a[j] += w * (float) x[(ulong) j * K + v];
+            for (int j = 0; j < NT; ++j) a[j] += w * (float) x[(ulong) j * K + v];
         }
     }
-    for (int j = 0; j < nt; ++j) out[j] = simd_sum(a[j]);
+    for (int j = 0; j < NT; ++j) out[j] = simd_sum(a[j]);
+}
+// one token's dots with NR rows at once (x's 16 values loaded once for all of them)
+template <int TY, typename X, int NR>
+inline void rows_dot(device const uchar* const thread* rows, device const X* x, int K, ushort lane, thread float* out) {
+    float a[NR];
+    for (int r = 0; r < NR; ++r) a[r] = 0.0f;
+    if (TY == kNVFP4 || TY == kQ8_0) {
+        for (int u = lane; u < K / 16; u += 32) {
+            const int base = u * 16;
+            const float4 x0 = ld4(x, base), x1 = ld4(x, base + 4), x2 = ld4(x, base + 8), x3 = ld4(x, base + 12);
+            for (int r = 0; r < NR; ++r) {
+                const Unit w = unit_decode<TY>(rows[r], u);
+                a[r] += (dot(w.a, x0) + dot(w.b, x1) + dot(w.c, x2) + dot(w.d, x3)) * w.s;
+            }
+        }
+    } else {
+        for (int v = lane; v < K; v += 32)
+            for (int r = 0; r < NR; ++r) a[r] += decode_value(TY, rows[r], (ulong) v) * (float) x[v];
+    }
+    for (int r = 0; r < NR; ++r) out[r] = simd_sum(a[r]);
 }
 // the same over gathered rows: token j's x at x + idx[j] * K
-template <int TY, typename X>
-inline void row_dots_idx(device const uchar* row, device const X* x, int K, thread const int* idx, int nt,
-                         ushort lane, thread float* out) {
-    float a[4] = {0, 0, 0, 0};
+template <int TY, typename X, int NT>
+inline void row_dots_idx(device const uchar* row, device const X* x, int K, thread const int* idx, ushort lane,
+                         thread float* out) {
+    float a[NT];
+    for (int j = 0; j < NT; ++j) a[j] = 0.0f;
     if (TY == kNVFP4 || TY == kQ8_0) {
         for (int u = lane; u < K / 16; u += 32) {
             const Unit w = unit_decode<TY>(row, u);
-            for (int j = 0; j < nt; ++j) a[j] += unit_dot_x(w, x + (ulong) idx[j] * K, u);
+            for (int j = 0; j < NT; ++j) a[j] += unit_dot_x(w, x + (ulong) idx[j] * K, u);
         }
     } else {
         for (int v = lane; v < K; v += 32) {
             const float w = decode_value(TY, row, (ulong) v);
-            for (int j = 0; j < nt; ++j) a[j] += w * (float) x[(ulong) idx[j] * K + v];
+            for (int j = 0; j < NT; ++j) a[j] += w * (float) x[(ulong) idx[j] * K + v];
         }
     }
-    for (int j = 0; j < nt; ++j) out[j] = simd_sum(a[j]);
+    for (int j = 0; j < NT; ++j) out[j] = simd_sum(a[j]);
 }
 
 // ---------------------------------------------------------------- products
@@ -142,12 +171,17 @@ struct MvArgs { int N, K, ty, T; };
 template <int TY>
 inline void mv_body(constant MvArgs& a, device const uchar* W, device const float* x, device float* y, int r, ushort lane) {
     device const uchar* row = W + (ulong) r * row_bytes(a.ty, a.K);
-    for (int t0 = 0; t0 < a.T; t0 += 8) {
-        const int nt = min(8, a.T - t0);
+    int t0 = 0;
+    for (; t0 + 8 <= a.T; t0 += 8) {
         float o[8];
-        row_dots<TY, float>(row, x + (ulong) t0 * a.K, a.K, nt, lane, o);
+        row_dots<TY, float, 8>(row, x + (ulong) t0 * a.K, a.K, lane, o);
         if (lane == 0)
-            for (int j = 0; j < nt; ++j) y[(ulong) (t0 + j) * a.N + r] = o[j];
+            for (int j = 0; j < 8; ++j) y[(ulong) (t0 + j) * a.N + r] = o[j];
+    }
+    for (; t0 < a.T; ++t0) {
+        float o;
+        row_dots<TY, float, 1>(row, x + (ulong) t0 * a.K, a.K, lane, &o);
+        if (lane == 0) y[(ulong) t0 * a.N + r] = o;
     }
 }
 kernel void ik2_mv_blocks(constant MvArgs& a [[buffer(0)]], device const uchar* W [[buffer(1)]],
@@ -161,6 +195,30 @@ kernel void ik2_mv_blocks(constant MvArgs& a [[buffer(0)]], device const uchar* 
     else if (a.ty == kQ4_K) mv_body<kQ4_K>(a, W, x, y, r, lane);
     else if (a.ty == kQ5_K) mv_body<kQ5_K>(a, W, x, y, r, lane);
     else mv_body<kQ6_K>(a, W, x, y, r, lane);
+}
+// one token: two rows a simdgroup, 16 a threadgroup
+template <int TY>
+inline void mv1_body(constant MvArgs& a, device const uchar* W, device const float* x, device float* y, int r, ushort lane) {
+    const ulong rb = row_bytes(a.ty, a.K);
+    device const uchar* rows[2] = {W + (ulong) r * rb, W + (ulong) min(r + 1, a.N - 1) * rb};
+    float o[2];
+    rows_dot<TY, float, 2>(rows, x, a.K, lane, o);
+    if (lane == 0) {
+        y[r] = o[0];
+        if (r + 1 < a.N) y[r + 1] = o[1];
+    }
+}
+kernel void ik2_mv1_blocks(constant MvArgs& a [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                           device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = ((int) tg * 8 + sg) * 2;
+    if (r >= a.N) return;
+    if (a.ty == kNVFP4) mv1_body<kNVFP4>(a, W, x, y, r, lane);
+    else if (a.ty == kQ8_0) mv1_body<kQ8_0>(a, W, x, y, r, lane);
+    else if (a.ty == kQ4_K) mv1_body<kQ4_K>(a, W, x, y, r, lane);
+    else if (a.ty == kQ5_K) mv1_body<kQ5_K>(a, W, x, y, r, lane);
+    else mv1_body<kQ6_K>(a, W, x, y, r, lane);
 }
 
 kernel void ik2_mv_f16(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
@@ -483,42 +541,60 @@ kernel void ik2_loop_gate_y(constant GateArgs& a [[buffer(0)]], device const flo
 
 // ---------------------------------------------------------------- the MoE
 
-// the router (ref route), a thread a token: E <= 256, K <= 64.  wt[t][k] gets the down tensor's per-expert scale
-// folded in, sgu[t][k] the gate_up one (1 where the tensor has none: the caller's scale buffers are ones)
+// the router (ref route), a threadgroup (256) a token: E <= 256, K <= 64.  The K picks one at a time, each the largest
+// of sigmoid + bias not yet taken (ties: the lower expert), then ascending.  wt[t][k] gets the down tensor's
+// per-expert scale folded in, sgu[t][k] the gate_up one (1 where the tensor has none: the caller's buffers are ones)
 struct RouteArgs { int E, K, T; float scale; };
 kernel void ik2_route(constant RouteArgs& a [[buffer(0)]], device const float* logits [[buffer(1)]],
                       device const float* bias [[buffer(2)]], device const float* gu_scale [[buffer(3)]],
                       device const float* dn_scale [[buffer(4)]], device int* top [[buffer(5)]],
                       device float* w [[buffer(6)]], device float* wt [[buffer(7)]], device float* sgu [[buffer(8)]],
-                      uint t [[thread_position_in_grid]]) {
-    if ((int) t >= a.T) return;
+                      uint t [[threadgroup_position_in_grid]], ushort e [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[8];
+    threadgroup int bi[8];
+    threadgroup int picks[64];
     logits += (ulong) t * a.E;
-    float v[256];
-    bool taken[256];
-    for (int e = 0; e < a.E; ++e) v[e] = 1.0f / (1.0f + exp(-logits[e])) + bias[e], taken[e] = false;
-    int tp[64];
+    const bool on = e < a.E;
+    const float sig = on ? 1.0f / (1.0f + exp(-logits[e])) : 0.0f;
+    float v = on ? sig + bias[e] : -INFINITY;
     for (int k = 0; k < a.K; ++k) {
-        int best = -1;
-        for (int e = 0; e < a.E; ++e)
-            if (!taken[e] && (best < 0 || v[e] > v[best])) best = e;
-        taken[best] = true;
-        tp[k] = best;
+        float mv = v;
+        int mi = on && v > -INFINITY ? (int) e : 0x7FFFFFFF;
+        for (ushort o = 16; o > 0; o >>= 1) {
+            const float ov = simd_shuffle_down(mv, o);
+            const int oi = simd_shuffle_down(mi, o);
+            if (ov > mv || (ov == mv && oi < mi)) mv = ov, mi = oi;
+        }
+        if (lane == 0) bv[sg] = mv, bi[sg] = mi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float best = bv[0];
+        int besti = bi[0];
+        for (int i = 1; i < 8; ++i)
+            if (bv[i] > best || (bv[i] == best && bi[i] < besti)) best = bv[i], besti = bi[i];
+        if ((int) e == besti) v = -INFINITY;   // (taken)
+        if (e == 0) picks[k] = besti;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int i = 1; i < a.K; ++i) {
-        const int x = tp[i];
-        int b = i - 1;
-        for (; b >= 0 && tp[b] > x; --b) tp[b + 1] = tp[b];
-        tp[b + 1] = x;
-    }
-    float sum = 0.0f, ww[64];
-    for (int k = 0; k < a.K; ++k) sum += (ww[k] = 1.0f / (1.0f + exp(-logits[tp[k]])));
-    for (int k = 0; k < a.K; ++k) {
-        const float x = ww[k] / (sum + 1e-20f) * a.scale;
-        const int i = (int) t * a.K + k;
-        top[i] = tp[k];
-        w[i] = x;
-        wt[i] = x * dn_scale[tp[k]];
-        sgu[i] = gu_scale[tp[k]];
+    if (e == 0) {
+        int tp[64];
+        for (int k = 0; k < a.K; ++k) tp[k] = picks[k];
+        for (int i = 1; i < a.K; ++i) {
+            const int x = tp[i];
+            int b = i - 1;
+            for (; b >= 0 && tp[b] > x; --b) tp[b + 1] = tp[b];
+            tp[b + 1] = x;
+        }
+        float sum = 0.0f, ww[64];
+        for (int k = 0; k < a.K; ++k) sum += (ww[k] = 1.0f / (1.0f + exp(-logits[tp[k]])));
+        for (int k = 0; k < a.K; ++k) {
+            const float x = ww[k] / (sum + 1e-20f) * a.scale;
+            const int i = (int) t * a.K + k;
+            top[i] = tp[k];
+            w[i] = x;
+            wt[i] = x * dn_scale[tp[k]];
+            sgu[i] = gu_scale[tp[k]];
+        }
     }
 }
 
@@ -535,10 +611,10 @@ inline void gate_up_body(constant ExpArgs& a, device const uchar* gu, device con
     const int i = (int) tg.x * 8 + sg, k = (int) tg.y;
     if (i >= a.F) return;
     device const uchar* ex = gu + (ulong) top[k] * a.per;
-    float gd, ud;
-    row_dots<TY, float>(ex + (ulong) i * a.rb, x, a.C, 1, lane, &gd);
-    row_dots<TY, float>(ex + (ulong) (a.F + i) * a.rb, x, a.C, 1, lane, &ud);
-    if (lane == 0) h[k * a.F + i] = (half) swiglu_cap(gd * sgu[k], ud * sgu[k], a.gcap, a.ucap);
+    device const uchar* rows[2] = {ex + (ulong) i * a.rb, ex + (ulong) (a.F + i) * a.rb};   // (gate's, up's)
+    float o[2];
+    rows_dot<TY, float, 2>(rows, x, a.C, lane, o);
+    if (lane == 0) h[k * a.F + i] = (half) swiglu_cap(o[0] * sgu[k], o[1] * sgu[k], a.gcap, a.ucap);
 }
 kernel void ik2_experts_gate_up(constant ExpArgs& a [[buffer(0)]], device const uchar* gu [[buffer(1)]],
                                 device const int* top [[buffer(2)]], device const float* sgu [[buffer(3)]],
@@ -549,16 +625,20 @@ kernel void ik2_experts_gate_up(constant ExpArgs& a [[buffer(0)]], device const 
     else if (a.ty == kQ8_0) gate_up_body<kQ8_0>(a, gu, top, sgu, x, h, tg, sg, lane);
     else gate_up_body<kQ4_K>(a, gu, top, sgu, x, h, tg, sg, lane);   // (any other: the generic decoder)
 }
-// down rows: y[k][C] = down_e . h16[k], grid (C / 8, K)
+// down rows: y[k][C] = down_e . h16[k], grid (C / 16, K): two rows a simdgroup
 template <int TY>
 inline void down_body(constant ExpArgs& a, device const uchar* dn, device const int* top, device const half* h,
                       device float* y, uint2 tg, ushort sg, ushort lane) {
-    const int r = (int) tg.x * 8 + sg, k = (int) tg.y;
+    const int r = ((int) tg.x * 8 + sg) * 2, k = (int) tg.y;
     if (r >= a.C) return;
     device const uchar* ex = dn + (ulong) top[k] * a.per;
-    float v;
-    row_dots<TY, half>(ex + (ulong) r * a.rb, h + k * a.F, a.F, 1, lane, &v);
-    if (lane == 0) y[k * a.C + r] = v;
+    device const uchar* rows[2] = {ex + (ulong) r * a.rb, ex + (ulong) min(r + 1, a.C - 1) * a.rb};
+    float o[2];
+    rows_dot<TY, half, 2>(rows, h + k * a.F, a.F, lane, o);
+    if (lane == 0) {
+        y[k * a.C + r] = o[0];
+        if (r + 1 < a.C) y[k * a.C + r + 1] = o[1];
+    }
 }
 kernel void ik2_experts_down(constant ExpArgs& a [[buffer(0)]], device const uchar* dn [[buffer(1)]],
                              device const int* top [[buffer(2)]], device const half* h [[buffer(3)]],
@@ -580,22 +660,26 @@ inline int gather_picks(constant ExpArgs& a, device const int* top, int e, threa
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return atomic_load_explicit(cnt, memory_order_relaxed);
 }
+template <int TY, int NT>
+inline void gate_up_grp_n(constant ExpArgs& a, device const uchar* ex, device const float* sgu, device const float* x,
+                          device half* h, threadgroup ushort* list, int j0, int i, ushort lane) {
+    int tok[NT], pr[NT];
+    for (int j = 0; j < NT; ++j) pr[j] = list[j0 + j], tok[j] = pr[j] / a.K;
+    float gd[NT], ud[NT];
+    row_dots_idx<TY, float, NT>(ex + (ulong) i * a.rb, x, a.C, tok, lane, gd);
+    row_dots_idx<TY, float, NT>(ex + (ulong) (a.F + i) * a.rb, x, a.C, tok, lane, ud);
+    if (lane == 0)
+        for (int j = 0; j < NT; ++j)
+            h[(ulong) pr[j] * a.F + i] = (half) swiglu_cap(gd[j] * sgu[pr[j]], ud[j] * sgu[pr[j]], a.gcap, a.ucap);
+}
 template <int TY>
 inline void gate_up_grp_body(constant ExpArgs& a, device const uchar* gu, device const int* top, device const float* sgu,
                              device const float* x, device half* h, threadgroup ushort* list, int n, int e, int i,
                              ushort lane) {
     device const uchar* ex = gu + (ulong) e * a.per;
-    for (int j0 = 0; j0 < n; j0 += 4) {
-        const int nt = min(4, n - j0);
-        int tok[4], pr[4];
-        for (int j = 0; j < nt; ++j) pr[j] = list[j0 + j], tok[j] = pr[j] / a.K;
-        float gd[4], ud[4];
-        row_dots_idx<TY, float>(ex + (ulong) i * a.rb, x, a.C, tok, nt, lane, gd);
-        row_dots_idx<TY, float>(ex + (ulong) (a.F + i) * a.rb, x, a.C, tok, nt, lane, ud);
-        if (lane == 0)
-            for (int j = 0; j < nt; ++j)
-                h[(ulong) pr[j] * a.F + i] = (half) swiglu_cap(gd[j] * sgu[pr[j]], ud[j] * sgu[pr[j]], a.gcap, a.ucap);
-    }
+    int j0 = 0;
+    for (; j0 + 4 <= n; j0 += 4) gate_up_grp_n<TY, 4>(a, ex, sgu, x, h, list, j0, i, lane);
+    for (; j0 < n; ++j0) gate_up_grp_n<TY, 1>(a, ex, sgu, x, h, list, j0, i, lane);
 }
 kernel void ik2_experts_gate_up_grp(constant ExpArgs& a [[buffer(0)]], device const uchar* gu [[buffer(1)]],
                                     device const int* top [[buffer(2)]], device const float* sgu [[buffer(3)]],
@@ -610,19 +694,23 @@ kernel void ik2_experts_gate_up_grp(constant ExpArgs& a [[buffer(0)]], device co
     else if (a.ty == kQ8_0) gate_up_grp_body<kQ8_0>(a, gu, top, sgu, x, h, list, n, e, i, lane);
     else gate_up_grp_body<kQ4_K>(a, gu, top, sgu, x, h, list, n, e, i, lane);
 }
+template <int TY, int NT>
+inline void down_grp_n(constant ExpArgs& a, device const uchar* row, device const half* h, device float* y,
+                       threadgroup ushort* list, int j0, int r, ushort lane) {
+    int pr[NT];
+    for (int j = 0; j < NT; ++j) pr[j] = list[j0 + j];
+    float v[NT];
+    row_dots_idx<TY, half, NT>(row, h, a.F, pr, lane, v);
+    if (lane == 0)
+        for (int j = 0; j < NT; ++j) y[(ulong) pr[j] * a.C + r] = v[j];
+}
 template <int TY>
 inline void down_grp_body(constant ExpArgs& a, device const uchar* dn, device const half* h, device float* y,
                           threadgroup ushort* list, int n, int e, int r, ushort lane) {
     device const uchar* row = dn + (ulong) e * a.per + (ulong) r * a.rb;
-    for (int j0 = 0; j0 < n; j0 += 4) {
-        const int nt = min(4, n - j0);
-        int pr[4];
-        for (int j = 0; j < nt; ++j) pr[j] = list[j0 + j];
-        float v[4];
-        row_dots_idx<TY, half>(row, h, a.F, pr, nt, lane, v);
-        if (lane == 0)
-            for (int j = 0; j < nt; ++j) y[(ulong) pr[j] * a.C + r] = v[j];
-    }
+    int j0 = 0;
+    for (; j0 + 4 <= n; j0 += 4) down_grp_n<TY, 4>(a, row, h, y, list, j0, r, lane);
+    for (; j0 < n; ++j0) down_grp_n<TY, 1>(a, row, h, y, list, j0, r, lane);
 }
 kernel void ik2_experts_down_grp(constant ExpArgs& a [[buffer(0)]], device const uchar* dn [[buffer(1)]],
                                  device const int* top [[buffer(2)]], device const half* h [[buffer(3)]],

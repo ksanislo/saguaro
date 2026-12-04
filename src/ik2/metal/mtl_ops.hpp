@@ -30,7 +30,7 @@ public:
     explicit MetalOps(mtl::Context& ctx) : ctx_(ctx) {
         const int lib = ctx_.compile({kernel_path()}, "#define NO_GGML_COMMON 1\n");
         auto P = [&](const char* n) { return ctx_.pipeline(lib, n); };
-        mv_blocks_ = P("ik2_mv_blocks"), mv_f16_ = P("ik2_mv_f16"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
+        mv_blocks_ = P("ik2_mv_blocks"), mv1_blocks_ = P("ik2_mv1_blocks"), mv_f16_ = P("ik2_mv_f16"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
         softcap_ = P("ik2_softcap"), gate_mul_ = P("ik2_gate_mul"), copy_ = P("ik2_copy"), argmax_ = P("ik2_argmax");
         l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write");
         attn_split_ = P("ik2_attn_split"), attn_comb_ = P("ik2_attn_combine"), conv4_ = P("ik2_conv4");
@@ -91,7 +91,8 @@ public:
     }
     void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         struct { int N, K, ty, T; } a{N, K, ty, T};
-        go(mv_blocks_, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
+        if (T == 1) go(mv1_blocks_, {V(a), B(W), B(x), B(y)}, (N + 15) / 16, 256);
+        else go(mv_blocks_, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         struct { int N, K, ty, T; } a{N, K, 0, T};
@@ -155,7 +156,7 @@ public:
         if (m.T > 1024) die("moe: more than 1024 tokens in a chunk");
         struct { int E, K, T; float scale; } ar{m.E, m.K, m.T, m.route_scale};
         go(route_, {V(ar), B(m.logits), B(m.probs_b), B(m.gu_scale), B(m.dn_scale), B(m.top), B(m.wgt), B(m.wt),
-                    B(m.sgu)}, (uint32_t) (m.T + 31) / 32, 32);
+                    B(m.sgu)}, (uint32_t) m.T, 256);
         struct { int C, F, ty, T, K; uint64_t per, rb; float gcap, ucap; } ag{m.C, m.F, m.tygu, m.T, m.K, m.gu_per,
                                                                              m.gu_rb, m.gcap, m.ucap};
         struct { int C, F, ty, T, K; uint64_t per, rb; float gcap, ucap; } ad{m.C, m.F, m.tydn, m.T, m.K, m.dn_per,
@@ -164,7 +165,7 @@ public:
         if (m.T == 1) {   // (a token: its K experts, a threadgroup row-block a slot)
             go(gate_up_, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
                (uint32_t) m.K);
-            go(down_, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 7) / 8, 256, (uint32_t) m.K);
+            go(down_, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 15) / 16, 256, (uint32_t) m.K);
         } else {          // (a chunk: by expert, each row read once for its tokens)
             go(gate_up_grp_, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
                (uint32_t) m.E);
@@ -240,7 +241,7 @@ private:
     std::vector<mtl::Dispatch> q_;
     mtl::Pipeline mv_blocks_, mv_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
-    mtl::Pipeline gate_up_grp_, down_grp_;
+    mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_;
     Buf argmax_out_, dummy_, part_;
     const bool prof_ = std::getenv("SAGUARO_IK2_METAL_PROF") != nullptr;
     std::map<std::string, std::pair<double, long>> prof_t_;
