@@ -9831,7 +9831,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
-    best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, no drafter on a split; what VRAM does not hold
+    best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, the drafter on the last card; what VRAM does not hold
     computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
     Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block)."""
     step(9, "the configuration and the start script")
@@ -9889,7 +9889,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
         amd = pc.get("backend") == "hip"     # 1.2.9: Qwen4 MTP drafting hangs on HIP (gfx1201) - off on AMD until fixed
-        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus and not amd:
+        # (a MoE split drafts too: the MTP block on its last card, beside the head; a dense split does not)
+        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not (split_gpus and dense) and not amd:
             # the MTP drafter's own GGUF (a quant without the block), else the block inside the model file (blk.40)
             if mtp is not None:
                 args += ["--mtp", str(mtp)]
