@@ -12,6 +12,7 @@
 #pragma once
 
 #include "strata/artifact/model_family.hpp"
+#include "strata/core/compiled_geo.hpp"
 
 #include <cstdint>
 
@@ -80,8 +81,45 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
+/// Qwen4-35B-A3B as the shipped GGUF gives it (indexer 4 x 128, PLE on layer 1 with row 128, hc_lr 256; the in-file
+/// MTP block blk.40 is subtracted from the trunk by the readers, so n_mtp_layers stays 0).
+constexpr ModelGeometry qwen4_35b_a3b() {
+    ModelGeometry g;
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.ssm_k_heads = 16;
+    g.ssm_v_heads = 32;
+    g.ssm_value_dim = 128 * 32;
+    g.ssm_conv_channels = 2 * 128 * 16 + 128 * 32;
+    g.n_head = 16;
+    g.n_head_kv = 2;
+    g.idx_q_heads = 4;
+    g.idx_key_dim = 128;
+    g.hc_lr = 256;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = g.n_ff_shexp = 512;
+    g.n_ple_layers = 1;
+    g.ple_layer = 1;
+    g.ple_dim = 128;
+    return g;
+}
+
 /// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+#if defined(SAGUARO_GEO_QWEN4)
+inline constexpr ModelGeometry kCompiledGeometry = qwen4_35b_a3b();
+#else
 inline constexpr ModelGeometry kCompiledGeometry{};
+#endif
+static_assert(kCompiledGeometry.n_embd == geo::kN && kCompiledGeometry.n_layers == geo::kLayers &&
+                  kCompiledGeometry.n_head == geo::kNHead && kCompiledGeometry.n_head_kv == geo::kNKV &&
+                  kCompiledGeometry.ssm_v_heads == geo::kVHeads && kCompiledGeometry.ssm_value_dim == geo::kZV &&
+                  kCompiledGeometry.ssm_conv_channels == geo::kC && kCompiledGeometry.hc_lr == geo::kLR &&
+                  kCompiledGeometry.hc == geo::kHC && kCompiledGeometry.n_ff == geo::kFF &&
+                  kCompiledGeometry.n_expert == geo::kNE && kCompiledGeometry.n_expert_used == geo::kTopK &&
+                  kCompiledGeometry.ple_dim == geo::kPleRow && kCompiledGeometry.head_dim == geo::kHD &&
+                  kCompiledGeometry.ssm_state_size == geo::kS && kCompiledGeometry.ssm_k_heads == geo::kHK,
+              "core/geometry.hpp and core/compiled_geo.hpp disagree");
 
 /// The indexer shapes the compiled kernels take: Flash-Next's 128 x 4, and the wide scorer's 256 x {4, 8, 16} and
 /// 128 x {8, 16} (kernels/cuda/qsa_select.cu scores_wide, native_qsa_indexer's D = 128 | 256).
