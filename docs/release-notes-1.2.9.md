@@ -1,4 +1,4 @@
-Qwen4 runs on Saguaro: Qwen4-35B-A3B from day one, on one GPU plus RAM - pick it in the setup, with a quant for 8, 12, 16, 24 and 32 GB cards and a Q8_0.
+Qwen4 runs on Saguaro: Qwen4-35B-A3B from day one, on one GPU plus RAM - pick it in the setup, with a quant for 8, 12, 16, 24 and 32 GB cards and an 8-bit one.
 
 Based on Project Maya v1.1.90 (as 1.2.8). 1.2.8 with Qwen4 added; the rest of our work follows in 1.2.10.
 
