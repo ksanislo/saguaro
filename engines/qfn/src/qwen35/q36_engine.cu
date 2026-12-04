@@ -4540,6 +4540,7 @@ struct Serve {
         Engine::Sess& ss = E.sess[(size_t) s];
         SessX& x = sx[(size_t) s];
         if (ss.live.empty() || (int64_t) ss.live.size() != ss.pos) return;
+        if ((int64_t) ss.live.size() < o.cache_min_tokens && x.file.empty()) return;   // (a short side request: not kept)
         const auto t0 = Clock::now();
         Folder::Job j;
         j.why = why;
