@@ -11586,9 +11586,11 @@ def main() -> int:
                          "(issue #1: e.g. 61 to build on a newer PC for a Tesla P40, or when nvidia-smi's "
                          "compute_cap is wrong; all of them below 75 still asks for a CUDA 12.x toolkit)")
     ap.add_argument("--isa-floor", choices=("auto", "avx", "none"), default="auto",
-                    help="CPU instruction floor of an all-pre-Turing (Pascal / Volta) engine build (issue #1): auto "
-                         "(default) names 'avx' for a CPU without AVX2 - Ivy Bridge and the like - and 'none' below "
-                         "AVX; avx or none say it directly, for building on one PC to run on an older one")
+                    help="CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build (issue #1; "
+                         "the QFN engine is the only one with the knob - on other targets the switch is accepted "
+                         "and ignored): auto (default) names 'avx' for a CPU without AVX2 - Ivy Bridge and the "
+                         "like - and 'none' below AVX; avx or none say it directly, for building on one PC to run "
+                         "on an older one")
     ap.add_argument("--host-compiler", help="the C++ compiler nvcc uses, e.g. g++-12 (when the default g++ is newer "
                                             "than your CUDA accepts)")
     ap.add_argument("--llama-dir", help="a llama.cpp checkout at the pinned commit, instead of downloading its source")
