@@ -77,8 +77,8 @@ It first asks which model to set up:
   fits the card), UD-Q6_K (32) from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), and Q8_0 from
   [ggml-org's](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) - the default being the best one that fits the card.
   Each unsloth quant is two files, the model and its n-gram table (11.5-21.8 GB), which stays in RAM / the page cache,
-  never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux; up to a 1M context; text only and
-  no drafting yet. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
+  never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux; up to a 1M context; text only, drafting
+  with its MTP block. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
 - **Hy4-Flash** (`--model hy4-flash-maya-s`, or `hy4-flash` to be asked the size; `--hy4-quant maya-xs|maya-s|maya-m|maya-l`)
   - Project Maya's GGUF quants of Tencent's model on its own engine (`build/saguaro-hy4`): NVIDIA and AMD, Linux. The setup
   downloads the size's trunk, the n-gram table every size shares (63 GB, linked from another size's folder when one has

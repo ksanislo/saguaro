@@ -33,11 +33,14 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   file takes. The compiled engine also takes Qwen4's 256-wide QSA indexer (4 / 8 / 16 heads) and a Qwen4 file's own PLE
   hash constants, so a Flash-Next-sized Qwen4 with PLE runs at Flash-Next's speed; its in-file MTP block builds the
   drafter (tools/mtp_from_gguf.py, `--mtp-hnorm stream`). tools/qwen4/ writes a synthetic Flash-sized Qwen4 and
-  cross-checks the two engine paths on it. Not on the runtime driver yet: Qwen4 MTP drafting, pictures.
+  cross-checks the two engine paths on it. The runtime driver drafts with Qwen4's MTP block (the file's own blk.40, or
+  the drafter's GGUF: `--mtp 3` / `--mtp FILE`, `--spec N` drafts a step): verify windows put back the GDN state, the PLE
+  history and n-gram window; a greedy answer is the plain greedy answer and a sampled one takes the same draws. Not on
+  the runtime driver yet: pictures.
 - **Qwen4-35B-A3B on saguaro-qfn:** unsloth's GGUFs (UD-IQ1_M to UD-Q8_K_XL, UD-Q4_K_XL the default), each the model
   plus its n-gram table kept in RAM; one GPU on the engine's runtime path; Qwen's template (compact thinking, xhigh /
-  high / low / off, tool turns) and `qwen4` tokenizer in the server; the MTP drafter downloaded, drafting and pictures
-  off for now. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
+  high / low / off, tool turns) and `qwen4` tokenizer in the server; drafting with the model file's MTP block (ggml-org's
+  Q8_0 has none: the drafter's own file is downloaded for it), pictures off for now. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
 - **New model: Qwen4-35B-A3B** (Qwen, Apache 2.0; 35B, 3B active a token, a 20B n-gram table, a native 1M context) on
   `saguaro-qfn`'s runtime path, one GPU: `--model qwen4-35b-a3b`, or pick it in the setup's model list. Its quant menu
   has one row per card size - UD-IQ1_M (8 GB), UD-IQ2_XXS (12 GB), UD-IQ2_M (16 GB: Tesla T4, RX 9070 XT),
@@ -45,7 +48,7 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   the default is the best one that fits the card (`--qwen4-quant`, `q4` / `q8`, for no question). Each unsloth quant's
   n-gram table (its second file) stays in RAM, never VRAM; the experts that do not fit the card are computed on the
   CPU. Qwen's own chat template: thinking levels xhigh / high (default) / low / off, tool calls, `qwen4` tokenizer.
-  Not in yet: MTP drafting, pictures, the BF16 files. Qwen4-27B and a Flash-sized Qwen4 are listed for their release.
+  MTP drafting while a conversation decodes alone. Not in yet: pictures, the BF16 files. Qwen4-27B and a Flash-sized Qwen4 are listed for their release.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
